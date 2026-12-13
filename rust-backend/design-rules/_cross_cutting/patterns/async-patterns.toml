@@ -292,52 +292,70 @@ use shared_kernel_domain::{Clock, IdFactory};
 use crate::errors::ApplicationError;
 use crate::messages::commands::CreateLoanCommand;
 use crate::transformation::mappers::LoanItemMapper;
+use crate::transformation::validators::CreateLoanValidator;
 
-// ✅ Use generics - compiler generates specialized code for each unit-of-work type
-pub struct CreateLoanHandler<R, S, I, C>
+// Uses generics for zero-cost abstraction (compile-time monomorphization)
+pub struct CreateLoanHandler<U, S, F, C>
 where
-    R: LoanUnitOfWork,
+    U: LoanUnitOfWork,
     S: EventSerializerPort<LoanCreated>,
-    I: IdFactory,
+    F: IdFactory,
     C: Clock,
 {
-    unit_of_work: R,
+    unit_of_work: U,
     events: S,
-    ids: I,
+    id_factory: F,
     clock: C,
+    item_mapper: LoanItemMapper,
 }
 
-impl<R, S, I, C> CreateLoanHandler<R, S, I, C>
+impl<U, S, F, C> CreateLoanHandler<U, S, F, C>
 where
-    R: LoanUnitOfWork,
+    U: LoanUnitOfWork,
     S: EventSerializerPort<LoanCreated>,
-    I: IdFactory,
+    F: IdFactory,
     C: Clock,
 {
-    pub fn new(unit_of_work: R, events: S, ids: I, clock: C) -> Self {
-        Self { unit_of_work, events, ids, clock }
+    pub fn new(unit_of_work: U, events: S, id_factory: F, clock: C) -> Self {
+        Self {
+            unit_of_work,
+            events,
+            id_factory,
+            clock,
+            item_mapper: LoanItemMapper::new(),
+        }
     }
 
-    pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
-        // The primary item from book_id plus the extra items, ids from the IdFactory
-        let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
-        let id = LoanId::from_bytes(self.ids.new_id());
+    pub async fn handle(&self, command: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+        if let Some(id) = command.claim.committed_resource_id {
+            return Ok(LoanId::from_bytes(id));
+        }
+        // ValidationError -> ApplicationError (#[from]); the item count includes the book
+        CreateLoanValidator::validate(&command)?;
+        // The primary book first, then the extra items, each under a minted ItemId
+        let items =
+            self.item_mapper
+                .to_domain(&self.id_factory, command.book_id, &command.items)?;
+        let loan_id = LoanId::from_bytes(self.id_factory.new_id());
+        // LoanError -> ApplicationError (#[from]); the time is the injected Clock's reading
         let now = self.clock.now();
-        let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), now)?;
-
-        // RepositoryError (the module's one port error) -> ApplicationError::Repository via
-        // #[from]. The event is encoded by the infrastructure serializer and committed with the
-        // loan in the outbox; the relay, never this handler, publishes it under its type
-        let event = LoanCreated::from_loan(&loan, EventId::from_bytes(self.ids.new_id()), now);
+        let loan = Loan::new(loan_id, command.owner_id, items, command.note, now)?;
+        // The unit of work commits the loan, the claim result and the encoded event together.
+        // Only the relay publishes the event.
+        let event = LoanCreated::from_loan(
+            &loan,
+            EventId::from_bytes(self.id_factory.new_id()),
+            now,
+        );
         let payload = self.events.serialize(&event)?;
         self.unit_of_work
             .save_loan_with_events(
-                cmd.owner_id,
+                command.claim.claim_id,
+                command.owner_id,
                 &loan,
-                &[OutboxEvent::new(event.event_type(), payload)],
+                &[OutboxEvent::new(event.event_id, event.event_type(), payload)],
             )
             .await?;
-
         Ok(loan.id())
     }
 }
@@ -449,7 +467,9 @@ impl FinePaymentProviderAdapter for AnyFinePaymentProviderAdapter {
 2. A hand-written object-safe companion trait (std only) for an open set.
    The `BoxFuture<'a, T>` alias is defined once, in the kernel
    (`shared_kernel_domain`, `interfaces/technical_contracts/box_future.rs`); it is
-   imported, never redeclared in a workspace crate (L-102):
+   imported, never redeclared in a workspace crate (L-102). It already includes Send.
+   The scheduler's JobHandler uses fn handle<'a>(&'a self, job: &'a Job) ->
+   BoxFuture<'a, Result<(), RepositoryError>>.
 ```rust
 use shared_kernel_domain::BoxFuture;
 
@@ -554,20 +574,21 @@ pub trait LoanRepository: Send + Sync {
 """
 
 associated_types = """
-RPITIT with associated types:
+The publisher factory selects a concrete publisher through its associated type. Each delivery
+uses the stable id, routing key and payload stored together in the outbox.
 
 // crates/lending/domain/src/interfaces/technical_contracts/event_publisher.rs
 pub trait EventPublisherPort: Send + Sync {
-    type Event: DomainEvent;
-
     fn publish(
         &self,
-        event: Self::Event,
+        event_id: EventId,
+        event_type: &str,
+        payload: &str,
     ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
 
     fn publish_batch(
         &self,
-        events: Vec<Self::Event>,
+        events: Vec<(EventId, &str, &str)>,
     ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
 }
 

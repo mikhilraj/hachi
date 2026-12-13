@@ -104,7 +104,7 @@ secondary_sort = "alphabetical"
 # DOCUMENTATION
 # ============================================================
 [documentation]
-comment_structure_ref = "comment-structures/shared/_template/application/orchestration/services/"
+comment_structure_ref = "comment-structures/application/orchestration/services/"
 use_comment_structure = true
 
 # ============================================================
@@ -762,15 +762,19 @@ loan_service_examples = """
 // [example]). crates/lending/application/src/orchestration/services/loan_services.rs holds the
 // use-case contracts and the one generic implementation; the cancellation contract is re-exported
 // from lending_application::ports for the command-line handlers.
+use std::sync::Arc;
+
 use lending_domain::events::LoanCreated;
 use lending_domain::interfaces::repositories::{LoanRepository, LoanUnitOfWork, OutboxEvent};
 use lending_domain::interfaces::technical_contracts::EventSerializerPort;
-use lending_domain::models::types::identifiers::{EventId, LoanId};
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::types::identifiers::{AccountId, EventId, LoanId};
 use shared_kernel_domain::{BoxFuture, Clock, IdFactory, UserId};
 
+use crate::constants::{FIELD_ACCOUNT_ID, FIELD_CURSOR, MSG_ACCOUNT_ID_REQUIRED, MSG_INVALID_CURSOR};
 use crate::dtos::{LoanDto, LoanListDto};
-use crate::errors::ApplicationError;
-use crate::messages::commands::{CancelLoanCommand, CancelLoansCommand, CreateLoanCommand};
+use crate::errors::{ApplicationError, ValidationError};
+use crate::messages::commands::{CancelLoansCommand, CreateLoanCommand, ReturnLoanCommand};
 use crate::messages::queries::{GetLoanQuery, ListLoansQuery};
 use crate::transformation::mappers::{LoanItemMapper, LoanMapper};
 use crate::transformation::validators::CreateLoanValidator;
@@ -809,7 +813,7 @@ pub struct LoanApplicationService {
     create: Arc<dyn LoanUseCase<CreateLoanCommand, LoanDto>>,
     get: Arc<dyn LoanUseCase<GetLoanQuery, LoanDto>>,
     list: Arc<dyn LoanUseCase<ListLoansQuery, LoanListDto>>,
-    cancel: Arc<dyn LoanUseCase<CancelLoanCommand, LoanDto>>,
+    return_loan: Arc<dyn LoanUseCase<ReturnLoanCommand, LoanDto>>,
 }
 
 impl LoanApplicationService {
@@ -817,13 +821,13 @@ impl LoanApplicationService {
         create: Arc<dyn LoanUseCase<CreateLoanCommand, LoanDto>>,
         get: Arc<dyn LoanUseCase<GetLoanQuery, LoanDto>>,
         list: Arc<dyn LoanUseCase<ListLoansQuery, LoanListDto>>,
-        cancel: Arc<dyn LoanUseCase<CancelLoanCommand, LoanDto>>,
+        return_loan: Arc<dyn LoanUseCase<ReturnLoanCommand, LoanDto>>,
     ) -> Self {
         Self {
             create,
             get,
             list,
-            cancel,
+            return_loan,
         }
     }
 
@@ -846,11 +850,11 @@ impl LoanApplicationService {
         self.list.run(query).await
     }
 
-    pub async fn cancel_loan(
+    pub async fn return_loan(
         &self,
-        command: CancelLoanCommand,
+        command: ReturnLoanCommand,
     ) -> Result<LoanDto, ApplicationError> {
-        self.cancel.run(command).await
+        self.return_loan.run(command).await
     }
 }
 
@@ -925,6 +929,12 @@ where
 {
     fn run(&self, command: CreateLoanCommand) -> BoxFuture<'_, Result<LoanDto, ApplicationError>> {
         Box::pin(async move {
+            // A crash between commit and completion leaves this id on the key. Recover
+            // the owner's result before minting ids, creating a loan or emitting an event.
+            if let Some(id) = command.claim.committed_resource_id {
+                let loan = self.loans.get_by_id(command.owner_id, LoanId::from_bytes(id)).await?;
+                return Ok(self.mapper.to_dto(&loan));
+            }
             CreateLoanValidator::validate(&command)?;
             let items = self
                 .item_mapper
@@ -943,9 +953,10 @@ where
             let payload = self.events.serialize(&event)?;
             self.loans
                 .save_loan_with_events(
+                    command.claim.claim_id,
                     command.owner_id,
                     &loan,
-                    &[OutboxEvent::new(event.event_type(), payload)],
+                    &[OutboxEvent::new(event.event_id, event.event_type(), payload)],
                 )
                 .await?;
             Ok(self.mapper.to_dto(&loan))
@@ -1023,16 +1034,25 @@ where
     }
 }
 
-impl<R, S, I, C> LoanUseCase<CancelLoanCommand, LoanDto> for LoanUseCases<R, S, I, C>
+impl<R, S, I, C> LoanUseCase<ReturnLoanCommand, LoanDto> for LoanUseCases<R, S, I, C>
 where
     R: LoanRepository + LoanUnitOfWork,
     S: EventSerializerPort<LoanCreated>,
     I: IdFactory,
     C: Clock,
 {
-    fn run(&self, command: CancelLoanCommand) -> BoxFuture<'_, Result<LoanDto, ApplicationError>> {
-        // The HTTP route records no reason
-        Box::pin(self.cancel_one(command.user_id, command.loan_id, None))
+    fn run(&self, command: ReturnLoanCommand) -> BoxFuture<'_, Result<LoanDto, ApplicationError>> {
+        Box::pin(async move {
+            let mut loan = self.loans.get_by_id(command.user_id, command.loan_id).await?;
+            // The fingerprint includes this loan's path. A recovered return is read-only.
+            if command.claim.committed_resource_id.is_none() {
+                loan.mark_returned(self.clock.now())?;
+                self.loans
+                    .save_loan_with_events(command.claim.claim_id, command.user_id, &loan, &[])
+                    .await?;
+            }
+            Ok(self.mapper.to_dto(&loan))
+        })
     }
 }
 

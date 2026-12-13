@@ -120,7 +120,7 @@ secondary_sort = "alphabetical"
 # DOCUMENTATION
 # ============================================================
 [documentation]
-comment_structure_ref = "comment-structures/modules/_template/domain/interfaces/repositories/"
+comment_structure_ref = "comment-structures/domain/interfaces/repositories/"
 use_comment_structure = true
 
 # ============================================================
@@ -764,6 +764,13 @@ loan_and_session_repository_examples = """
 // PostgresLoanRepository are written against
 // (design-rules/_cross_cutting/patterns/repository-pattern.toml domain_layer_trait).
 // crates/lending/domain/src/interfaces/repositories/loan_repository.rs
+use shared_kernel_domain::UserId;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::Loan;
+use crate::models::types::enums::LoanStatus;
+use crate::models::types::identifiers::{EventId, LoanId};
+
 pub trait LoanRepository: Send + Sync {
     /// Save a new loan or update an existing one owned by `owner` (L-138)
     fn save(
@@ -825,17 +832,24 @@ pub trait LoanRepository: Send + Sync {
 /// One domain event, encoded by its infrastructure serializer, waiting in the module's outbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxEvent {
+    event_id: EventId,
     event_type: String,
     payload: Vec<u8>,
 }
 
 impl OutboxEvent {
     /// An event under its registered type (the broker's routing key) and its encoded payload.
-    pub fn new(event_type: impl Into<String>, payload: impl Into<String>) -> Self {
+    pub fn new(event_id: EventId, event_type: impl Into<String>, payload: impl Into<String>) -> Self {
         Self {
+            event_id,
             event_type: event_type.into(),
             payload: payload.into().into_bytes(),
         }
+    }
+
+    /// The id minted before serialization, reused on every delivery attempt.
+    pub fn event_id(&self) -> EventId {
+        self.event_id
     }
 
     /// The event's registered type, the broker's routing key.
@@ -853,12 +867,12 @@ impl OutboxEvent {
 /// the outbox record of the events it raised commit in one database transaction, so a stored loan
 /// always has a durable record of its event.
 pub trait LoanUnitOfWork: Send + Sync {
-    /// Persists the owner's loan and appends each encoded event to the module's outbox in one
-    /// transaction. A failed append rolls the save back; once the call answers Ok the event is
-    /// durable and the outbox relay publishes it from the record. The caller never publishes it,
-    /// so the event goes out once and the committed save never turns into a 5xx.
+    /// Commit the loan, its events and the loan id on the unique idempotency row together.
+    /// An expired, replaced or already committed claim aborts every write. Only the relay
+    /// publishes the encoded events.
     fn save_loan_with_events(
         &self,
+        claim_id: i64,
         owner: UserId,
         loan: &Loan,
         events: &[OutboxEvent],

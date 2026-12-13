@@ -19,7 +19,7 @@ required = true
 type = "text"
 description = "Clear explanation of what this method does and its role in use case execution. Include: (1) what use case workflow this method executes or supports, (2) what domain operations it coordinates, (3) what infrastructure services it orchestrates, (4) what value it returns, and (5) how it contributes to the overall use case. Minimum 40 words to ensure adequate detail."
 validation = "min_length:40"
-example = "Executes the Create Loan use case workflow by orchestrating Loan aggregate creation, validation, and persistence with the outbox record of its LoanCreated event. Coordinates domain operations invoking LoanFactory to create Loan with business rules enforced, calls Loan.validate() ensuring invariants satisfied, orchestrates infrastructure via LoanRepository for persistence and EventSerializerPort for the encoded event the outbox records. Manages application transaction wrapping the repository save and the outbox record in one atomic transaction with rollback on failures; the outbox relay publishes the event after the commit, never this use case. Validates CreateLoanCommand built by presentation from its CreateLoanCommand (presentation/requests) before domain operations ensuring input meets format requirements. Transforms successful Loan aggregate to LoanDto for presentation layer response. Returns LoanDto on success or ApplicationError on validation failure, account not found, business rule violation, or infrastructure failure."
+example = "The create use case accepts a CreateLoanCommand carrying the authenticated owner and the middleware's MutationClaim. It recovers an already committed loan by owner and id. For a fresh claim it validates the input, constructs the loan and saves it together with its encoded LoanCreated event and the claim's resource id."
 
 # Section 2: Parameters
 [[sections]]
@@ -32,10 +32,8 @@ description = "Method parameters with their purpose in use case execution. For e
 allow_none = true
 none_meaning = "This method takes no parameters"
 example = """
-- `request: CreateLoanCommand`: DTO from presentation layer containing loan creation data
-  (owner_id, the primary book_id, the optional note, the extra items) - validated for the item
-  limit and each extra item's copies, used to invoke loan_factory.create_loan() after validation
-  passes
+- `command: CreateLoanCommand`: The middleware's MutationClaim, the authenticated owner_id,
+  the parsed book_id, the optional note and the extra items
 """
 
 # Section 3: Workflow Orchestration
@@ -45,7 +43,7 @@ name = "Workflow Orchestration"
 required = true
 type = "text"
 description = "Step-by-step workflow this method orchestrates. Explain the sequence of operations, decision points, transaction boundaries, domain coordination, infrastructure orchestration, and error handling flow. This is the 'HOW' - the workflow execution strategy."
-example = "Workflow orchestration: (1) Validate request DTO via validate_request() checking required fields, format correctness, returning ValidationError on failures, (2) Check account eligibility via shared-contracts-application AccountSummaryPort (read model, never another module's repository) returning NotFound if absent or LoanError::InvalidBranch if ineligible, (3) Begin transaction via transaction_manager.begin(), (4) Create Loan aggregate via loan_factory.create_loan(request.owner_id, request.book_id, request.note, request.items) delegating business rule enforcement to domain (Loan::new(id, user_id, items, note, now)), (5) Validate Loan via loan.validate() ensuring all invariants satisfied, (6) Persist Loan via loan_repository.save(request.owner_id, &loan) within transaction (L-138), (7) Record the LoanCreated event in the module's outbox within that transaction: LoanCreated::from_loan(&loan, EventId::from_bytes(id_factory.new_id()), now), encoded through EventSerializerPort into OutboxEvent::new(event.event_type(), payload) and recorded by save_loan_with_events in that same transaction; the outbox relay, not the workflow, publishes it after the commit, (8) Commit transaction via transaction_manager.commit(), (9) Transform Loan to LoanDto via map_to_dto(), (10) Return LoanDto. The client's Idempotency-Key is settled by idempotency_middleware.rs before this method runs, so the workflow holds no idempotency step. Error handling: any step failure triggers transaction rollback via transaction_manager.rollback() and error propagation to caller."
+example = "If command.claim.committed_resource_id is present, load the owner's loan via get_by_id(command.owner_id, LoanId::from_bytes(id)) and return its DTO before minting ids or creating an event. Otherwise validate the command, map the items, call Loan::new and build LoanCreated::from_loan with a fresh EventId. Encode the event before calling save_loan_with_events and return the mapped loan after commit."
 
 # Section 4: Domain Coordination
 [[sections]]
@@ -54,7 +52,7 @@ name = "Domain Coordination"
 required = true
 type = "text"
 description = "How this method coordinates domain models and operations. Explain which domain aggregates/entities are involved, what domain methods are called, what business rules are enforced (by domain), and how domain logic is orchestrated from application layer."
-example = "Coordinates Loan aggregate creation and validation. Delegates Loan creation to LoanFactory domain service - factory enforces business rules (the minimum loan items, a valid loan period, borrowed item constraints) returning validated Loan or LoanError. Method does not implement business logic - orchestrates domain operations. After factory returns Loan, calls loan.validate() for final invariant check ensuring aggregate in valid state (total matches borrowed items, status correct, account_id set). If domain validation fails (LoanError returned), wraps it as ApplicationError::Loan via #[from] and rolls back the transaction. Domain fully responsible for business rules - application responsible for coordinating domain with infrastructure in correct sequence maintaining transactional consistency."
+example = "LoanItemMapper builds the domain items. Loan::new(id, command.owner_id, items, command.note, now) enforces the aggregate's invariants. LoanCreated::from_loan captures the new loan, a fresh EventId and the same timestamp."
 
 # Section 5: Infrastructure Coordination
 [[sections]]
@@ -65,24 +63,11 @@ type = "list"
 item_prefix = "- "
 description = "How this method coordinates infrastructure services during execution. List each infrastructure service used, what it's used for, when it's called in the workflow, and how errors are handled. Focus on application-level orchestration of technical services."
 example = """
-- `account_summary_port.get_summary()`: Shared read-model query port (shared-contracts-application,
-  never a cross-module repository) called early to validate account eligibility (fail-fast
-  approach), returns Result<Option<AccountSummary>, RepositoryError>, None mapped to
-  ApplicationError::Repository(RepositoryError::NotFound { resource: NotFoundResource::Loan })
-- `loan_factory.create_loan()`: Called after account validation to create Loan aggregate with
-  infrastructure dependencies wired (ID generation, timestamps), returns Result<Loan, LoanError>,
-  errors wrapped as ApplicationError::Loan via #[from]
-- `transaction_manager.begin()`: Called before persistence operations to start atomic transaction,
-  failure surfaces as RepositoryError::Unavailable wrapped as ApplicationError::Repository via
-  #[from]
-- `loan_repository.save()`: Called within transaction to persist Loan, failure triggers automatic
-  rollback, returns Result<(), RepositoryError> (NotFound/Conflict/Unavailable) wrapped as
-  ApplicationError::Repository via #[from]
-- `events.serialize()` and the outbox insert: Called within transaction after persistence to
-  record the encoded LoanCreated event, failure triggers rollback so no loan exists without its
-  event record; the outbox relay publishes the committed record, never this method
-- `transaction_manager.commit()`: Called after all operations succeed to commit transaction, failure
-  triggers rollback and returns error
+- `loans.get_by_id` recovers a committed loan under its authenticated owner
+- `events.serialize(&event)` encodes LoanCreated before persistence
+- `loans.save_loan_with_events(command.claim.claim_id, command.owner_id, &loan,
+  &[OutboxEvent::new(event.event_id, event.event_type(), payload)])` commits all writes
+- The outbox relay publishes the stored payload using the original event_id
 """
 
 # Section 6: Transaction Management
@@ -95,12 +80,11 @@ allow_none = true
 none_meaning = "N/A - no transactional operations"
 description = "How this method manages transactional boundaries and consistency. Explain what operations are wrapped in transaction, what isolation level is used, how rollback is triggered, and what consistency guarantees are provided."
 common_values = [
-    "Wraps repository and event operations in atomic transaction with automatic rollback on errors",
-    "Uses TransactionManager with Read Committed isolation for consistency without blocking",
+    "Uses the unit of work to commit the aggregate, outbox and claim together",
     "Single repository operation provides atomicity - no explicit transaction needed",
     "N/A - read-only method with no transactional requirements"
 ]
-example = "Manages explicit transaction wrapping loan persistence and the outbox record of its event ensuring atomic all-or-nothing execution. Transaction scope: transaction_manager.begin() before loan_repository.save(), includes the LoanCreated outbox insert, ends with transaction_manager.commit() on success. Isolation level: Read Committed balancing consistency with concurrency (prevents dirty reads, allows concurrent loan creation). Rollback triggered automatically on any error within transaction scope: repository failure, outbox insert failure, validation error after persistence. Guarantees: either loan persisted AND its event recorded in the outbox OR neither occurs (no partial state); the broker stays outside the transaction, because the outbox relay publishes the committed record. Prevents inconsistent system state where loan exists without the event record that notifies downstream systems. Transaction committed only when all operations complete successfully."
+example = "LoanUnitOfWork::save_loan_with_events commits the loan, its outbox record and the loan id on the claim together. An expired, replaced or already committed claim rolls back every write. Only the outbox relay publishes the event after commit."
 
 # Section 7: Input Validation
 [[sections]]
@@ -117,7 +101,7 @@ common_values = [
     "Application validates input format, domain validates business rules",
     "N/A - no input validation required (domain object inputs)"
 ]
-example = "Validates CreateLoanCommand before domain operations: (1) Validates owner_id / account_id field present (presentation already decoded the UUID string with shared_id_application::parse - the application never touches the uuid crate), (2) Validates the extra items stay within the item limit with the primary book counted, (3) For each extra item validates: book_id present, copies in 1..=MAX_COPIES, and the copies times fine_amount_minor total fits integer minor units. Application validation focuses on input format and technical constraints - NOT business rules. Business rules validated by domain: Loan aggregate checks the item limit, duplicate books, the total limit and account eligibility through its specification. Returns ValidationError { field: 'items[0].copies', message: 'must be positive integer' } (application/errors/validation_error.rs), wrapped as ApplicationError::Validation via #[from]. Prevents malformed inputs from reaching domain reducing domain complexity."
+example = "Presentation calls request.into_command(user.user_id(), claim) on CreateLoanRequest. The authenticated principal supplies owner_id and middleware supplies the MutationClaim. On a fresh claim CreateLoanValidator checks the item limit and copies before the mapper builds domain items."
 
 # Section 8: Return Value
 [[sections]]
@@ -126,7 +110,7 @@ name = "Return Value"
 required = true
 type = "text"
 description = "What this method returns and under what conditions. Explain successful return value type and state, error cases and their meanings, and any guarantees about returned objects. For Result types, describe both Ok and Err variants with application context."
-example = "Returns Result<LoanDto, ApplicationError> with following semantics: Ok(loan_dto) contains successfully created loan data ready for presentation layer - LoanDto has id (the loan's hyphenated UUID text), user_id, kind and status (the LoanKind and LoanStatus vocabulary enums), title, items (Vec<LoanItemDto>), total_amount_minor with its currency code, and created_at_ms and updated_at_ms (unix milliseconds). Guarantees: the loan, its loan_lines rows and the outbox record of its LoanCreated event committed in one transaction; the outbox relay publishes the event after the commit, and the idempotency record belongs to idempotency_middleware.rs, never to this use case. Err variant contains ApplicationError (application/errors/application_error.rs, #[derive(Debug, thiserror::Error)]) with specific failure reason: Validation(ValidationError) (DTO validation failed, includes field and message), Repository(RepositoryError::NotFound { resource: NotFoundResource::Loan }) (account doesn't exist), Loan(LoanError) (domain business rule failed, wrapped via #[from]), Repository(RepositoryError) (NotFound/Conflict/Unavailable, wrapped via #[from]; technical detail logged by infrastructure via shared_observability_infrastructure, never carried in the variant). All errors include use case context for observability while protecting internal details from leaking to clients."
+example = "Returns Result<LoanDto, ApplicationError>. Success represents the newly committed loan or an owner-scoped read of a previously committed loan. Middleware records the response for replay after the handler returns."
 
 # Section 9: Side Effects
 [[sections]]
@@ -136,14 +120,14 @@ required = true
 type = "text"
 allow_none = true
 none_meaning = "No side effects - pure function"
-description = "Observable effects beyond return value from application perspective. Explain state mutations (database writes, event publishing), external interactions (logging, metrics), resource allocations, or system impacts. For pure functions with no side effects, use 'None'."
+description = "Observable effects beyond return value from application perspective. Explain state mutations (database writes, outbox records), external interactions (logging, metrics), resource allocations, or system impacts. For pure functions with no side effects, use 'None'."
 common_values = [
-    "Persists Loan to database, publishes domain event, records metrics",
+    "Commits the loan, its outbox row and the resource id on the claim together",
     "Read-only operation with logging side effect only",
     "Allocates domain aggregate and DTO, no external side effects",
     "None - pure function with no side effects"
 ]
-example = "Persists Loan aggregate to database via loan_repository.save() creating the loan record and its loan_lines rows. Records the encoded LoanCreated domain event in the module's outbox in that same save transaction; the outbox relay publishes it to the message broker from that committed record, notifying downstream systems (availability, hold, notification services), and this use case never publishes it, so the event goes out once. The idempotency key mapping belongs to idempotency_middleware.rs, never to this use case. Records use case execution metrics: latency, success/failure count, error types for observability. Logs use case execution at INFO level including loan_id, account_id, total for audit trail. Allocates memory: Loan aggregate, LoanDto, event objects, transaction context. Does not mutate service state (service remains stateless after call). The loan, its loan_lines rows and the outbox record commit in one transaction - either all occur or none occur on rollback, and a broker outage never turns the committed save into a 5xx."
+example = "A fresh claim writes the loan, its lines, the encoded LoanCreated outbox row and the committed resource id in one transaction. Recovery only reads the owner's loan. The relay publishes from the committed row."
 
 # Section 10: Error Handling
 [[sections]]
@@ -160,7 +144,7 @@ common_values = [
     "Returns detailed error information enabling proper HTTP status code selection",
     "N/A - method is infallible (returns concrete value, not Result)"
 ]
-example = "Wraps errors from domain and infrastructure into the module-level ApplicationError via thiserror #[from] conversions and the ? operator. Domain errors: LoanError::ItemNotFound from Loan.validate() becomes ApplicationError::Loan(LoanError::ItemNotFound), which presentation (ApiError) maps to a 400 response. Persistence errors: RepositoryError::Unavailable from loan_repository.save(&loan) becomes ApplicationError::Repository(RepositoryError::Unavailable), triggering transaction rollback and a 503 Service Unavailable response (client should retry); the technical cause was already logged by the infrastructure adapter via shared_observability_infrastructure. Validation errors: ValidationError { field: 'account_id', message: 'must be present' } becomes ApplicationError::Validation for a 400 Bad Request with field-level details. All errors logged with full context (stack trace, request details) while returned errors sanitized to prevent internal details leakage. Transaction automatically rolled back on any error via TransactionManager."
+example = "ValidationError, LoanError and RepositoryError propagate through ApplicationError via #[from]. An encoding failure occurs before persistence. A failed unit of work leaves no partial save."
 
 # Section 11: Performance Characteristics
 [[sections]]
@@ -177,7 +161,7 @@ common_values = [
     "Includes blocking I/O - suitable for synchronous request-response patterns",
     "Dominant cost is database operations - optimization requires caching or async"
 ]
-example = "Workflow O(n) complexity where n is number of loan borrowed items (loop in loan_factory.create_loan()). Total latency breakdown: DTO validation (~1ms, CPU-bound), account lookup (~10ms, database I/O), loan creation (~2ms, CPU-bound), loan persistence (~30ms, database I/O), outbox insert (~1ms, same transaction), DTO mapping (~1ms, CPU-bound). Total ~45ms typical, within 100ms SLA for synchronous API. Database operations dominate latency accounting for ~40ms - optimization requires caching account data (reduces ~10ms) or batch operations (not applicable for single loan). The outbox relay publishes the event asynchronously from its committed record, so the request never waits on the broker and never loses the event. Throughput limited by database connection pool: 10 connections support ~500 loans/second (assuming 20ms average database time per loan). Horizontal scaling increases throughput linearly (stateless service). Memory allocation ~5KB per request (Loan aggregate, DTO, event objects)."
+example = "Loan creation maps n items in O(n) and commits once. Recovery reads the owner's existing loan. The request never waits for broker delivery."
 
 # Section 12: Thread Safety
 [[sections]]
@@ -192,7 +176,7 @@ common_values = [
     "Not thread-safe - must be called from single thread or protected with mutex",
     "Thread-safe but transaction isolation prevents conflicts"
 ]
-example = "Thread-safe - multiple threads can invoke execute() concurrently without coordination. Service stateless with no shared mutable state between requests. Each request executes in isolated transaction scope preventing cross-request interference (Read Committed isolation). Infrastructure dependencies (repositories, event publisher, transaction manager) thread-safe with internal synchronization (connection pool thread-safe acquisition, event publisher thread-safe). Loan aggregate created per-request and owned exclusively by executing thread eliminating aliasing. Concurrent requests for same account execute independently with database providing serialization if needed (optimistic locking in repository prevents conflicts). Safe to share service instance across request handler threads in web server - common pattern: Arc<CreateLoanService> shared in web framework."
+example = "LoanUseCases shares Send + Sync dependencies. Each invocation owns its command and the unit of work checks the claim before committing."
 
 # Section 13: Testing Support
 [[sections]]
@@ -201,7 +185,7 @@ name = "Testing Support"
 required = true
 type = "text"
 description = "How this method supports testing through design choices. Explain what can be tested in isolation, what test doubles are useful, what testing scenarios are enabled, and any testing-specific considerations."
-example = "Supports comprehensive testing via dependency injection enabling isolation of workflow logic from infrastructure. Unit tests inject mock LoanRepository returning predefined results testing workflow without database: MockRepository::succeeds() for happy path, MockRepository::fails(RepositoryError::Unavailable) for infrastructure failure path. No stub broker is needed, because the use case never publishes: the mock repository records the LoanCreated outbox record written beside the loan for verification. Spy TransactionManager confirms transaction boundaries: SpyTransactionManager::new() tracks begin()/commit()/rollback() calls. Example test: execute() with MockRepository::fails() verifies transaction rollback and ApplicationError::Repository(RepositoryError::Unavailable) returned. Integration tests use real repository with test database for end-to-end validation. Workflow logic testable independent of infrastructure enabling fast unit tests (<1ms) supplemented by slower integration tests (~100ms)."
+example = "Inject a fake repository and unit of work, serializer, IdFactory and Clock. Verify one save with the expected claim id and event id on creation. A recovered claim must read only the owner's loan, mint no ids and perform no save."
 
 # Section 14: Usage Context
 [[sections]]
@@ -212,12 +196,8 @@ type = "list"
 item_prefix = "- "
 description = "Where and when this method should be called. Identify specific presentation layer components (REST controllers, message handlers) that invoke this method. Helps developers understand proper usage patterns."
 example = """
-- REST API POST /loans endpoint handler invokes execute() with CreateLoanCommand from HTTP body
-- GraphQL createLoan mutation resolver calls execute() with CreateLoanCommand from GraphQL input
-- gRPC CreateLoan RPC method implementation uses execute() with CreateLoanCommand from protobuf
-- Message consumer handling LoanRequested events from external system invokes execute()
-- Background job processing batch loan CSV imports calls execute() for each row
-- Admin UI loan creation form submits to execute() via API gateway
+- The controller passes the authenticated owner and middleware claim to CreateLoanRequest::into_command
+- LoanApplicationService::create_loan delegates the command to the create use case
 """
 
 # Section 15: Examples
@@ -229,53 +209,10 @@ type = "code"
 description = "Code examples demonstrating common usage patterns, typical inputs, expected outputs, and error handling approaches. Include realistic scenarios showing method in application context."
 example = """
 ```rust
-// Success case - create loan with valid request
-let service = CreateLoanService::new(
-    Arc::new(loan_repository),
-    Arc::new(loan_factory),
-    Arc::new(event_serializer),
-    Arc::new(account_summary_port),
-    Arc::new(transaction_manager),
-);
-
-// Ids were decoded from UUID strings by presentation via shared_id_application::parse
-let request = CreateLoanCommand {
-    owner_id,
-    book_id,
-    note: Some("Hold it at the front desk".to_string()),
-    items: vec![LoanItemDto { book_id: second_book_id, copies: 2, fine_amount_minor: 1_000 }],
-};
-
-// The client's Idempotency-Key was settled by idempotency_middleware.rs before this call
-match service.execute(request).await {
-    Ok(loan_dto) => {
-        // The loan and its LoanCreated outbox record committed; the relay publishes the event
-        println!("Loan created: {}", loan_dto.id);
-    },
-    Err(ApplicationError::Validation(ValidationError { field, message })) => {
-        // Invalid input - return 400 Bad Request
-        eprintln!("Validation error on {}: {}", field, message);
-    },
-    Err(ApplicationError::Repository(RepositoryError::NotFound {
-        resource: NotFoundResource::Loan,
-    })) => {
-        // Account not found - return 404 Not Found
-        eprintln!("Account not found");
-    },
-    Err(ApplicationError::Loan(loan_error)) => {
-        // Domain business rule failed ({Aggregate}Error) - return 400 Bad Request (409 for state
-        // conflicts)
-        eprintln!("Business rule violated: {}", loan_error);
-    },
-    Err(ApplicationError::Repository(RepositoryError::Unavailable)) => {
-        // Storage unavailable - return 503 so the client retries
-        eprintln!("Temporary failure, retry request");
-    },
-    Err(ApplicationError::Repository(repository_error)) => {
-        // Conflict -> 409
-        eprintln!("Persistence error: {}", repository_error);
-    },
-}
+// Presentation binds the authenticated owner and the middleware's MutationClaim.
+let command = request.into_command(user.user_id(), claim)?;
+let loan = service.create_loan(command).await?;
+// Middleware records the response after the handler returns.
 ```
 """
 
@@ -291,7 +228,7 @@ common_values = [
     "pub(crate) - internal to application layer, not exposed to presentation",
     "private - internal helper method for use case implementation"
 ]
-example = "pub - public use case entry point invoked by presentation layer (REST controllers, message handlers, GraphQL resolvers). Must be public to fulfill application service role as boundary between presentation and domain. Primary method for executing Create Loan use case - all presentation layer components route loan creation requests through this method ensuring consistent workflow execution, transaction management, error handling. Callers are presentation layer only - domain layer never calls application services (violates dependency rules), infrastructure called by service (not caller)."
+example = "LoanApplicationService::create_loan is the public entry point. It delegates to LoanUseCase<CreateLoanCommand, LoanDto>::run."
 
 # Section 17: Panics
 [[sections]]
@@ -308,7 +245,7 @@ common_values = [
     "Panics on integer overflow in debug mode (checked arithmetic)",
     "None - this method never panics"
 ]
-example = "None - this method never panics. All error conditions returned via Result<LoanDto, ApplicationError>. Domain errors from loan_factory.create_loan() propagated as ApplicationError::Loan via #[from]. Repository errors propagated as ApplicationError::Repository via #[from]. Validation errors returned as ApplicationError::Validation. Defensive programming: checks for null/empty before operations, uses ? operator for explicit error propagation avoiding panics on unwrap(). Transaction manager ensures cleanup on errors preventing resource leaks without panicking."
+example = "Validation, construction, serialization and persistence failures propagate via Result without panicking."
 
 # Section 18: Generics
 [[sections]]

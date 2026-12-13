@@ -81,11 +81,10 @@ provider = "The provider behind each tool port is product data (`product/contrac
 # ============================================================
 # Dependency firewall: external crates only through their owner crates
 # (shared_http_infrastructure for reqwest, shared_id_infrastructure for uuid,
-# shared_observability_infrastructure for
-# tracing, ...). Adapters implement domain contracts and map technical
-# failures onto the contract's error type ({Aggregate}Error business variant
-# or RepositoryError) - logging the technical detail through
-# shared_observability_infrastructure, never putting it into a variant.
+# shared_observability_infrastructure for tracing, ...). Provider adapters
+# map failures to RepositoryError or the port's typed contract error. They
+# log technical details through shared_observability_infrastructure and
+# keep those details out of the returned variant.
 [imports]
 std = ["std::sync::Arc"]
 external = ["shared_http_infrastructure::reqwest", "shared_observability_infrastructure::tracing"]
@@ -114,7 +113,7 @@ secondary_sort = "alphabetical"
 # DOCUMENTATION
 # ============================================================
 [documentation]
-comment_structure_ref = "comment-structures/modules/_template/infrastructure/adapters/"
+comment_structure_ref = "comment-structures/infrastructure/adapters/"
 use_comment_structure = true
 
 # ============================================================
@@ -124,7 +123,7 @@ use_comment_structure = true
 output_example = """
 // crates/user/infrastructure/src/adapters/smtp_email_adapter.rs
 use shared_observability_infrastructure::tracing;
-use user_domain::errors::UserError;
+use user_domain::errors::RepositoryError;
 use user_domain::interfaces::business_contracts::EmailService;
 use user_domain::models::aggregates::User;
 use user_domain::models::value_objects::EmailAddress;
@@ -138,9 +137,7 @@ sends the welcome, password-reset and verification emails through SmtpClient, wh
 SMTP server through its owner crate, and builds the reset and verification links from the
 configured base URL. The contract methods are async fns in the trait impl (RPITIT), with no
 async-trait crate. A delivery failure is logged with its technical detail through
-shared_observability_infrastructure and surfaces as the business variant
-UserError::NotificationNotDelivered,
-never as a technical String.
+shared_observability_infrastructure and returned as RepositoryError::Unavailable.
 
 Implements: EmailService trait from domain/interfaces/business_contracts/ (user module)
 
@@ -153,7 +150,7 @@ Authentication: The SMTP credentials of EmailConfig, used by SmtpClient
 
 Integration Approach:
 - One async send per email: each contract method renders the body, then calls `deliver`
-- `deliver` sends through SmtpClient and translates its error into the business variant
+- `deliver` sends through SmtpClient and maps its error to RepositoryError::Unavailable
 - The links in emails are built from `config.base_url` and the token
 
 Performance Considerations:
@@ -161,7 +158,7 @@ Connection pooling: SmtpClient owns the connection handling; the adapter adds no
 Timeout: The SMTP client's own timeouts; the adapter sets none
 
 Error Handling:
-- SmtpError mapped to UserError::NotificationNotDelivered (detail logged via
+- SmtpError mapped to RepositoryError::Unavailable (detail logged via
   shared_observability_infrastructure)
 
 Fields: `config`: the email configuration (sender, base URL and SMTP settings), `client`: the
@@ -193,10 +190,9 @@ pub struct SmtpEmailAdapter {
 
 /*
 Description: Inherent methods of SmtpEmailAdapter: the constructor, the body renderer and the
-one delivery path that every EmailService method uses. `deliver` is where the SMTP failure
-becomes the business variant: the technical detail is logged with the subject through
-shared_observability_infrastructure and UserError::NotificationNotDelivered is returned, so the
-contract methods stay two lines each.
+one delivery path that every EmailService method uses. On SMTP failure, `deliver` logs the
+cause through shared_observability_infrastructure and returns RepositoryError::Unavailable.
+The error variant carries no transport details.
 
 External Operations:
 - SMTP send of one message through SmtpClient::send_email (in `deliver`)
@@ -209,7 +205,7 @@ Authentication: Handled by SmtpClient with the SMTP credentials of EmailConfig; 
 passes none itself.
 
 Error Translation:
-- SmtpError → UserError::NotificationNotDelivered (detail logged, never stored in the variant)
+- SmtpError → RepositoryError::Unavailable (detail logged, never stored in the variant)
 
 Retry Logic: None - no retry logic; a failed email is reported to the caller, which decides
 whether to retry
@@ -221,7 +217,7 @@ Performance Optimizations:
 Methods Overview:
 `new`: Builds the SmtpClient from the configuration and stores both
 `render_template`: Formats the body of a named template for a user (private helper)
-`deliver`: Sends one email and maps an SmtpError to UserError::NotificationNotDelivered
+`deliver`: Sends one email and maps an SmtpError to RepositoryError::Unavailable
   (private helper)
 
 Generics: None
@@ -296,14 +292,14 @@ impl SmtpEmailAdapter {
         format!("Email content for {}", user.name().as_str())
     }
 
-    async fn deliver(&self, to: &str, subject: &str, body: &str) -> Result<(), UserError> {
+    async fn deliver(&self, to: &str, subject: &str, body: &str) -> Result<(), RepositoryError> {
         self.client
             .send_email(to, subject, body)
             .await
             .map_err(|error| {
                 // Technical detail is logged here and never stored in the variant.
                 tracing::error!(error = %error, "{}", LOG_SMTP_DELIVERY_FAILED);
-                UserError::NotificationNotDelivered
+                RepositoryError::Unavailable
             })
     }
 }
@@ -319,8 +315,8 @@ Implementation Approach: Async fns in the trait impl (RPITIT), with no async-tra
 method renders its body with `render_template` or `format!`, then awaits `deliver` with the
 recipient and the subject; `deliver` owns the SMTP call and the error translation.
 
-Error Handling: Returns Result<(), UserError>: an SMTP failure becomes
-UserError::NotificationNotDelivered in `deliver`, with the technical detail logged and never
+Error Handling: Returns Result<(), RepositoryError>: an SMTP failure becomes
+RepositoryError::Unavailable in `deliver`, with the technical detail logged and never
 stored in the variant.
 
 Usage Context:
@@ -338,7 +334,11 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 impl EmailService for SmtpEmailAdapter {
-    async fn send_welcome_email(&self, to: &EmailAddress, user: &User) -> Result<(), UserError> {
+    async fn send_welcome_email(
+        &self,
+        to: &EmailAddress,
+        user: &User,
+    ) -> Result<(), RepositoryError> {
         let body = self.render_template("welcome", user);
         self.deliver(to.as_str(), "Welcome!", &body).await
     }
@@ -348,7 +348,7 @@ impl EmailService for SmtpEmailAdapter {
         to: &EmailAddress,
         _user: &User,
         reset_token: &str,
-    ) -> Result<(), UserError> {
+    ) -> Result<(), RepositoryError> {
         let body = format!(
             "Click here to reset your password: {}/reset#token={}",
             self.config.base_url, reset_token
@@ -362,7 +362,7 @@ impl EmailService for SmtpEmailAdapter {
         to: &EmailAddress,
         _user: &User,
         verification_token: &str,
-    ) -> Result<(), UserError> {
+    ) -> Result<(), RepositoryError> {
         let body = format!(
             "Click here to verify your email: {}/verify#token={}",
             self.config.base_url, verification_token
@@ -376,9 +376,8 @@ impl EmailService for SmtpEmailAdapter {
 Description: Technical failure of the SMTP client: the error SmtpClient::send_email returns
 when the server cannot be reached, refuses the credentials or rejects the message. It is
 infrastructure-internal and never crosses the domain contract: SmtpEmailAdapter logs it with
-its detail through shared_observability_infrastructure and replaces it with the business variant
-UserError::NotificationNotDelivered. Display and std::error::Error come from the thiserror
-derive, the one external crate every layer may use directly.
+its detail through shared_observability_infrastructure and returns RepositoryError::Unavailable.
+Display and std::error::Error come from the thiserror derive.
 
 Implements: No domain contract; std::error::Error and Display through the thiserror derive
 
@@ -389,14 +388,14 @@ Serialization: None - the detail is a plain String, displayed as `smtp send fail
 
 Integration Approach:
 - Returned by SmtpClient::send_email
-- Logged by SmtpEmailAdapter::deliver, then replaced by UserError::NotificationNotDelivered
+- Logged by SmtpEmailAdapter::deliver, then replaced by RepositoryError::Unavailable
 
 Performance Considerations:
 Connection pooling: N/A - an error value holds no connection
 Timeout: N/A - a timed-out send is reported as one of these errors
 
 Error Handling:
-- SmtpError mapped to UserError::NotificationNotDelivered by SmtpEmailAdapter::deliver
+- SmtpError mapped to RepositoryError::Unavailable by SmtpEmailAdapter::deliver
 
 Fields: `0`: the technical message of the SMTP library, kept for the log only
 
@@ -424,7 +423,7 @@ shared_email_infrastructure behind shared_email_domain), so
 that SmtpEmailAdapter depends on one small interface instead of the library itself. It is
 built from EmailConfig and sends one plain-text message at a time. It implements no domain
 contract: its failures are the technical SmtpError, which the adapter logs and translates into
-the business variant UserError::NotificationNotDelivered. The stack names no SMTP library yet, so
+RepositoryError::Unavailable. The stack names no SMTP library yet, so
 the send below refuses with an explicit error instead of reporting a delivery that never
 happened; a deployment adds its owner crate (or is built over shared_http_infrastructure with a
 provider API) first and sends through it.
@@ -448,7 +447,7 @@ Timeout: The SMTP library's connection and send timeouts
 
 Error Handling:
 - SMTP library errors mapped to SmtpError (which the adapter maps to
-  UserError::NotificationNotDelivered)
+  RepositoryError::Unavailable)
 
 Fields: The SMTP library handle of the owner crate (elided in this example)
 
@@ -477,7 +476,7 @@ pub struct SmtpClient {
 /*
 Description: Inherent methods of SmtpClient: the constructor and the one send operation. The
 client hides the SMTP library of its owner crate behind these two methods, returns the
-technical SmtpError on failure and leaves the translation into business errors to
+technical SmtpError on failure and leaves the translation into port errors to
 SmtpEmailAdapter, so no business type appears in the client. The stack names no SMTP library,
 so the send refuses with SmtpError(MSG_SMTP_NOT_CONFIGURED) instead of reporting a delivery;
 a deployment wires its owner crate behind these same two methods.
@@ -576,7 +575,7 @@ impl SmtpClient {
     Description: Sends one plain-text email to a recipient through the SMTP server. It is the
     only I/O of the email integration: SmtpEmailAdapter::deliver calls it for every contract
     method. A failure is returned as the technical SmtpError, carrying the library's message
-    for the log; the adapter, not the client, turns it into a business error. This skeleton has
+    for the log. The adapter maps it to RepositoryError::Unavailable. This skeleton has
     no SMTP library to call (the stack names no email owner crate), so it refuses the send with
     SmtpError: an email is never silently dropped and never reported delivered. A deployment
     that emails adds its owner crate and sends through its handle here before it accepts traffic.
@@ -598,7 +597,7 @@ impl SmtpClient {
     - No SMTP transport configured - this deployment names no email library yet
 
     Domain Errors: None - the technical SmtpError is returned; SmtpEmailAdapter maps it to
-    UserError::NotificationNotDelivered
+    RepositoryError::Unavailable
 
     Pre/Post Conditions:
     Pre: The client was built from a validated configuration
@@ -1415,6 +1414,38 @@ pub const LOG_RATE_LIMIT_BUCKET_FAILURE: &str = "rate limit bucket store failure
 """
 
 
+loan_created_serializer_example = """
+// crates/lending/infrastructure/src/adapters/loan_created_serializer.rs
+use lending_domain::errors::RepositoryError;
+use lending_domain::events::LoanCreated;
+use lending_domain::interfaces::technical_contracts::EventSerializerPort;
+use shared_id_domain::to_hyphenated;
+use shared_observability_infrastructure::tracing;
+use shared_serialization_infrastructure::{json, to_json};
+
+use crate::constants::LOG_LOAN_EVENT_ENCODING_FAILED;
+
+pub struct LoanCreatedSerializer;
+
+impl EventSerializerPort<LoanCreated> for LoanCreatedSerializer {
+    fn serialize(&self, event: &LoanCreated) -> Result<String, RepositoryError> {
+        let payload = json!({
+            "event_id": to_hyphenated(event.event_id.as_bytes()),
+            "occurred_at_ms": event.occurred_at.as_unix_millis(),
+            "aggregate_id": to_hyphenated(event.aggregate_id.as_bytes()),
+            "loan_id": to_hyphenated(event.loan_id.as_bytes()),
+            "account_id": to_hyphenated(event.account_id.as_bytes()),
+            "total_minor": event.total.minor_units(),
+            "currency": event.total.currency().as_str(),
+        });
+        to_json(&payload).map_err(|_| {
+            tracing::error!("{}", LOG_LOAN_EVENT_ENCODING_FAILED);
+            RepositoryError::Unavailable
+        })
+    }
+}
+"""
+
 idempotency_store_adapter_example = """
 // crates/shared/common/infrastructure/src/adapters/postgres_idempotency_store.rs
 // The idempotency_keys rows (design-rules/infrastructure/models/persistence.toml
@@ -1425,7 +1456,7 @@ idempotency_store_adapter_example = """
 // lease was lost to a retry can neither record nor give back the record.
 use shared_common_domain::errors::RepositoryError;
 use shared_common_domain::interfaces::technical_contracts::{
-    ClaimWrite, IdempotencyClaim, IdempotencyStore,
+    ClaimWrite, IdempotencyClaim, IdempotencyStore, MutationClaim,
 };
 use shared_kernel_domain::{BoxFuture, DeviceId};
 use shared_observability_infrastructure::tracing;
@@ -1435,49 +1466,56 @@ use crate::constants::{
     IDEMPOTENCY_LEASE_SECONDS, IDEMPOTENCY_WINDOW_HOURS, LOG_IDEMPOTENCY_STORE_FAILURE,
 };
 
-/// $1 the device, $2 the key, $3 the body hash, $4 the lease in seconds, $5 the window in hours:
-/// a row comes back only when this request claimed the key (a new key, an unanswered record whose
-/// lease ran out after a crash, or an answered record older than the window)
+/// Claim a fresh window or recover the same fingerprint after a crash. A retry rotates
+/// the fence, preserving the original window and any resource committed before completion.
+/// A different fingerprint must wait for the window to expire, even after a lease lapses.
 const CLAIM_KEY: &str = "
     INSERT INTO idempotency_keys AS record
         (device_id, idempotency_key, body_hash, created_at, lease_expires_at)
     VALUES ($1, $2, $3, statement_timestamp(),
-            statement_timestamp() + make_interval(secs => $4))
+            statement_timestamp() + make_interval(secs => $4::integer))
     ON CONFLICT (device_id, idempotency_key) DO UPDATE SET
         claim_id = DEFAULT,
         body_hash = EXCLUDED.body_hash,
         status_code = NULL,
         response_body = NULL,
-        created_at = EXCLUDED.created_at,
+        committed_resource_id = CASE
+            WHEN record.created_at <= statement_timestamp() - make_interval(hours => $5)
+            THEN NULL ELSE record.committed_resource_id END,
+        created_at = CASE
+            WHEN record.created_at <= statement_timestamp() - make_interval(hours => $5)
+            THEN EXCLUDED.created_at ELSE record.created_at END,
         lease_expires_at = EXCLUDED.lease_expires_at
-    WHERE (record.status_code IS NULL AND record.lease_expires_at <= statement_timestamp())
-       OR (record.status_code IS NOT NULL
-           AND record.created_at <= statement_timestamp() - make_interval(hours => $5))
-    RETURNING record.claim_id";
+    WHERE (record.status_code IS NULL AND record.lease_expires_at <= statement_timestamp()
+           AND record.body_hash = EXCLUDED.body_hash)
+       OR (record.created_at <= statement_timestamp() - make_interval(hours => $5)
+           AND (record.status_code IS NOT NULL OR record.lease_expires_at <= statement_timestamp()))
+    RETURNING record.claim_id, record.committed_resource_id";
 
 /// What an unclaimable key holds: its body hash and, once answered, the answer
 const READ_KEY: &str = "
     SELECT body_hash, status_code, response_body FROM idempotency_keys
     WHERE device_id = $1 AND idempotency_key = $2";
 
-/// The answer of the claiming request; a record already answered is never overwritten, and a
-/// claim whose lease was reclaimed updates no row (the caller reports the lost claim)
+/// Never cache a failed recovery over a committed mutation.
 const COMPLETE_KEY: &str = "
     UPDATE idempotency_keys SET status_code = $4, response_body = $5
-    WHERE device_id = $1 AND idempotency_key = $2 AND claim_id = $3 AND status_code IS NULL";
+    WHERE device_id = $1 AND idempotency_key = $2 AND claim_id = $3 AND status_code IS NULL
+      AND lease_expires_at > clock_timestamp()
+      AND (committed_resource_id IS NULL OR $4 BETWEEN 200 AND 299)";
 
-/// Extends a running claim's lease on the database clock; a claim whose record was reclaimed or
-/// answered updates no row
+/// An expired fence cannot be revived.
 const RENEW_KEY: &str = "
     UPDATE idempotency_keys
-    SET lease_expires_at = statement_timestamp() + make_interval(secs => $4)
-    WHERE device_id = $1 AND idempotency_key = $2 AND claim_id = $3 AND status_code IS NULL";
+    SET lease_expires_at = clock_timestamp() + make_interval(secs => $4::integer)
+    WHERE device_id = $1 AND idempotency_key = $2 AND claim_id = $3 AND status_code IS NULL
+      AND lease_expires_at > clock_timestamp()";
 
-/// A claimed key given back: only a record still waiting for its answer is removed, and only
-/// while this claim still owns it
+/// A commit can race a timeout or a failed response. Never delete its recovery marker.
 const RELEASE_KEY: &str = "
     DELETE FROM idempotency_keys
-    WHERE device_id = $1 AND idempotency_key = $2 AND claim_id = $3 AND status_code IS NULL";
+    WHERE device_id = $1 AND idempotency_key = $2 AND claim_id = $3 AND status_code IS NULL
+      AND lease_expires_at > clock_timestamp() AND committed_resource_id IS NULL";
 
 #[derive(Clone)]
 pub struct PostgresIdempotencyStore {
@@ -1507,11 +1545,11 @@ impl IdempotencyStore for PostgresIdempotencyStore {
     ) -> BoxFuture<'a, Result<IdempotencyClaim, RepositoryError>> {
         Box::pin(async move {
             let device = shared_id_infrastructure::to_uuid(*device.as_bytes());
-            // One extra attempt: a request that ended without an answer (a 5xx, a 429 or a panic)
-            // releases its claim between this claim's INSERT and its read, and the retry must
-            // claim the freed key, never report Conflict
+            // Retry once if an uncommitted failure releases the key between INSERT and SELECT.
             for _attempt in 0..2 {
-                let claimed = sqlx::query_scalar::<_, i64>(CLAIM_KEY)
+                let claimed = sqlx::query_as::<_, (i64, Option<shared_id_infrastructure::Uuid>)>(
+                    CLAIM_KEY,
+                )
                     .bind(device)
                     .bind(key)
                     .bind(body_hash.as_slice())
@@ -1520,8 +1558,11 @@ impl IdempotencyStore for PostgresIdempotencyStore {
                     .fetch_optional(&self.pool)
                     .await
                     .map_err(unavailable("claim"))?;
-                if let Some(claim_id) = claimed {
-                    return Ok(IdempotencyClaim::Claimed { claim_id });
+                if let Some((claim_id, resource)) = claimed {
+                    return Ok(IdempotencyClaim::Claimed(MutationClaim {
+                        claim_id,
+                        committed_resource_id: resource.map(shared_id_infrastructure::from_uuid),
+                    }));
                 }
                 let held = sqlx::query(READ_KEY)
                     .bind(device)
@@ -1629,10 +1670,8 @@ fn claim_write(rows_affected: u64) -> ClaimWrite {
 /// The idempotency window in hours (_cross_target wire-contract.toml [idempotency] window_hours)
 pub const IDEMPOTENCY_WINDOW_HOURS: i32 = 24;
 
-/// The lease of an unanswered claim in seconds: a request that never records its answer (the
-/// process died, or the record failed) is reclaimable after this, never after the window. A
-/// running request renews it every IDEMPOTENCY_LEASE_RENEW_SECONDS (the presentation constant),
-/// so only a stalled or dead process loses its claim.
+/// A retry with the same fingerprint can reclaim an unanswered key after this many seconds.
+/// Each renewal extends the lease by the same interval.
 pub const IDEMPOTENCY_LEASE_SECONDS: i32 = 30;
 
 /// Log: the idempotency store could not be read or written

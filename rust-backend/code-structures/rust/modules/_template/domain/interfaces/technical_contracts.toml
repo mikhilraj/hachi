@@ -122,7 +122,7 @@ secondary_sort = "alphabetical"
 # DOCUMENTATION
 # ============================================================
 [documentation]
-comment_structure_ref = "comment-structures/modules/_template/domain/interfaces/technical_contracts/"
+comment_structure_ref = "comment-structures/domain/interfaces/technical_contracts/"
 use_comment_structure = true
 
 # ============================================================
@@ -475,35 +475,37 @@ pub trait CachePort: Send + Sync {
     ) -> impl std::future::Future<Output = Result<bool, RepositoryError>> + Send;
 }
 
+use crate::models::types::identifiers::EventId;
+
 /*
-Description: Technical contract for publishing domain events to a message broker or event bus. The
-payload is encoded by an infrastructure event-publisher adapter or serializer (via
-shared_serialization_infrastructure), because neither domain events nor application code carry
-serde (S-65); the port only moves the encoded text, tagged with its event type, to the subscribers
-of that type. Its methods use RPITIT for zero-cost async.
+Description: Technical contract for publishing domain events to a message broker or event bus.
+The relay passes the event's original identity, registered type and encoded text from the outbox.
+The infrastructure serializer owns the encoding (S-65). The port uses RPITIT for async I/O.
 
 Technical Requirements:
+- event_id is the original domain event identifier, stable across all attempts
 - event_type names the event (such as user.registered) and routes it to its subscribers
 - The payload is sent as given; the port never decodes or re-encodes it
 - A batch keeps its order and is published all or nothing where the broker supports it
-- A broker failure is RepositoryError::Unavailable; a duplicate message is RepositoryError::Conflict
+- Only a confirmed prior acceptance of the same event_id can yield RepositoryError::Conflict
+- An unconfirmed publish, including a timeout, yields RepositoryError::Unavailable
 - The broker is reached through its dependency owner, never a broker client crate directly
 
 Contract Guarantees:
 - The events of one publish_batch call are published in the order given
 - publish_batch is atomic where the broker supports it: every event is published or none is
-- An event that was already published is reported as Conflict, never delivered twice by the port
+- Delivery is at least once. Consumers deduplicate by event_id
 - The returned futures are Send, and failures are never technical strings
 
 Implementation Responsibilities:
 - Publish through the dependency owner of the broker, with the event type as the routing key
-- Give each event a message id so that duplicates can be detected
-- Map broker errors to RepositoryError::Unavailable and duplicates to Conflict
+- Use the caller's event_id as the broker message id on every attempt. Never mint a replacement
+- Treat an already-published acknowledgement for that event_id as idempotent success
 - Log the technical cause of each failure through shared_observability_infrastructure
 
 Usage Context:
-- Application services publishing the events an aggregate raised, once its change is stored
-- Outbox relays that forward stored events to the broker after a restart or failure
+- The outbox relay alone publishes committed events. It calls publish for each row in a bounded
+  batch so it can mark only confirmed rows published (infrastructure/repositories.toml outbox_relay)
 - Publishers created per topic by EventPublisherFactoryPort
 
 Methods:
@@ -524,12 +526,12 @@ Related_tickets: N/A
 */
 pub trait EventPublisherPort: Send + Sync {
     /*
-    Description: Publish one domain event, already encoded, to the broker under its event type. The
-    subscribers of that event type receive the payload, and the future completes once the broker has
-    accepted the event, so the caller knows the event left the process before it reports success.
+    Description: Publish one encoded event under its event type. If the relay crashes after the
+    broker accepts the event but before the relay marks its row published, the next attempt uses
+    the same event_id. A confirmed duplicate completes that row.
 
-    Algorithm: Tag, send, then wait for the broker to accept the event
-    1. Give the event a message id for duplicate detection
+    Algorithm: Send the event and await the broker's acknowledgement
+    1. Use the stored event_id as the message id for duplicate detection
     2. Send payload to the broker with event_type as the routing key
     3. Wait for the broker to accept the event and map its answer to a result
 
@@ -540,26 +542,28 @@ pub trait EventPublisherPort: Send + Sync {
 
     Validation Steps:
     1. Check that the broker connection is open, else return RepositoryError::Unavailable
-    2. Check that the message id was not published before, else return RepositoryError::Conflict
-    3. Check that the broker accepted the event, else return RepositoryError::Unavailable
+    2. Return Ok(()) on acceptance, including an idempotent acknowledgement
+    3. Map an explicit already-published response for this event_id to RepositoryError::Conflict
+    4. Return RepositoryError::Unavailable if acceptance is uncertain
 
     Side Effects:
-    - The event is published to the broker
-    - The subscribers of event_type receive the payload
+    - The broker routes accepted events to the subscribers of event_type
     - A failed publish is logged through shared_observability_infrastructure
 
     Technical Errors:
     - RepositoryError::Unavailable - The broker could not be reached, failed the publish or did not
       confirm in time; the cause is logged via shared_observability_infrastructure
-    - RepositoryError::Conflict - The event was already published (a duplicate message id)
+    - RepositoryError::Conflict - The broker confirmed it already accepted this event_id
 
     Pre-conditions:
+    - event_id identifies this immutable event, including its type and payload
     - event_type is the registered name of a domain event of the module
     - payload is the event encoded by its mapper, within the message size limit of the broker
 
     Post-conditions:
-    - On Ok, the broker has accepted the event and will deliver it to the subscribers of event_type
-    - On Unavailable, the event may or may not have reached the broker
+    - On Ok(()) or a confirmed duplicate (RepositoryError::Conflict), the relay marks this row
+      published. Both acknowledge this event_id
+    - On Unavailable, the relay leaves the row pending and retries with the same event_id
 
     Performance: O(n) in the size of the payload, plus one broker round trip
 
@@ -573,11 +577,12 @@ pub trait EventPublisherPort: Send + Sync {
 
     Parameters:
     - self: Reference to the event publisher implementation
+    - event_id: The stable identifier the caller recorded with this event
     - event_type: The name of the domain event, used to route it to its subscribers
     - payload: The event encoded by its mapper, sent unchanged
 
-    Returns: A Send future resolving to Ok(()) once the broker accepted the event, or a
-    RepositoryError (Unavailable, Conflict) when the publish fails
+    Returns: A Send future resolving to Ok(()) for acceptance, Err(RepositoryError::Conflict)
+    for confirmed prior acceptance, or Err(RepositoryError::Unavailable) otherwise
 
     Generics: None
     Lifetimes: None
@@ -593,6 +598,7 @@ pub trait EventPublisherPort: Send + Sync {
     */
     fn publish(
         &self,
+        event_id: EventId,
         event_type: &str,
         payload: &str,
     ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
@@ -603,7 +609,7 @@ pub trait EventPublisherPort: Send + Sync {
     reach their subscribers together or not at all, and no subscriber sees half of a change.
 
     Algorithm: Tag each event, then send them in order in one broker transaction
-    1. Give each event a message id for duplicate detection
+    1. Use each event's original event_id as its message id
     2. Open a broker transaction when the broker supports one
     3. Send the events in the order given, each routed by its own event type
     4. Commit the transaction and map the answer of the broker to a result
@@ -617,8 +623,8 @@ pub trait EventPublisherPort: Send + Sync {
     Validation Steps:
     1. Return Ok(()) for an empty batch without contacting the broker
     2. Check that the broker connection is open, else return RepositoryError::Unavailable
-    3. Check that no message id was published before, else return RepositoryError::Conflict
-    4. Check that the broker committed the batch, else return RepositoryError::Unavailable
+    3. Count a confirmed duplicate only for its own event_id
+    4. Require confirmation for every event, else return RepositoryError::Unavailable
 
     Side Effects:
     - Every event of the batch is published to the broker, in order
@@ -628,15 +634,16 @@ pub trait EventPublisherPort: Send + Sync {
     Technical Errors:
     - RepositoryError::Unavailable - The broker could not be reached or failed the batch; the cause
       is logged via shared_observability_infrastructure, never put in the variant
-    - RepositoryError::Conflict - A batch event was already published (a duplicate message id)
+    - RepositoryError::Conflict - The broker confirmed prior acceptance of every event_id
 
     Pre-conditions:
-    - Each pair is (event_type, payload): a registered event name and the mapper's encoding of it
+    - Each tuple is (event_id, event_type, payload) with the original id, type and encoding
     - The batch fits the transaction size limit of the broker
 
     Post-conditions:
-    - On Ok, the broker accepted every event, in the order given
-    - On Err with a transactional broker, none of the events is published
+    - Ok(()) and a confirmed whole-batch duplicate both acknowledge every event
+    - A partial or uncertain outcome leaves unconfirmed events pending. The outbox relay uses
+      publish per row so that one duplicate can never acknowledge a different event
 
     Performance: O(n) where n is the number of events, in one broker transaction
 
@@ -649,10 +656,11 @@ pub trait EventPublisherPort: Send + Sync {
 
     Parameters:
     - self: Reference to the event publisher implementation
-    - events: The (event_type, payload) pairs to publish, in order, each encoded by its mapper
+    - events: The (event_id, event_type, payload) tuples to publish in order
 
-    Returns: A Send future resolving to Ok(()) once the broker accepted every event, or a
-    RepositoryError (Unavailable, Conflict) when the batch fails
+    Returns: A Send future resolving to Ok(()) for acceptance, Err(RepositoryError::Conflict)
+    for confirmed prior acceptance of the entire batch, or Err(RepositoryError::Unavailable)
+    otherwise
 
     Generics: None
     Lifetimes: None
@@ -668,7 +676,7 @@ pub trait EventPublisherPort: Send + Sync {
     */
     fn publish_batch(
         &self,
-        events: Vec<(&str, &str)>,
+        events: Vec<(EventId, &str, &str)>,
     ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
 }
 
@@ -676,9 +684,9 @@ pub trait EventPublisherPort: Send + Sync {
 Description: Technical contract that encodes one kind of domain event into the payload text
 EventPublisherPort sends. Neither domain events nor application code carry serde (S-65), so the
 handler that raised an event passes it to this port, implemented in infrastructure over
-shared_serialization_infrastructure, and publishes the returned text under the event's own
-event_type(). One implementation encodes one event type; the payload's shape is the contract its
-subscribers read.
+shared_serialization_infrastructure. The handler saves the returned text with event.event_id
+and event.event_type() in the same transaction as the aggregate. The relay publishes that row
+after commit.
 
 Technical Requirements:
 - The payload holds the event's fields only, in the encoding every subscriber of its type reads
@@ -695,7 +703,7 @@ Implementation Responsibilities:
 - Log the technical cause of a failure through shared_observability_infrastructure
 
 Usage Context:
-- Command handlers that save an aggregate and then publish the event its change raised
+- Command handlers that save an aggregate and its encoded event together
   (design-rules/application/orchestration/handlers.toml [example])
 - Tests, which use an in-memory implementation that records the events instead
 
@@ -738,10 +746,10 @@ pub trait EventSerializerPort<E>: Send + Sync {
       shared_observability_infrastructure
 
     Pre-conditions:
-    - event is a domain event the module raised for a change it has stored
+    - event is a domain event the module raised for a change it is about to store
 
     Post-conditions:
-    - On Ok, the text is ready for EventPublisherPort::publish under event.event_type()
+    - On Ok, the text is ready for the outbox alongside event.event_id and event.event_type()
 
     Performance: O(n) in the size of the event
 
@@ -1059,7 +1067,8 @@ idempotency_store_port_example = """
 // the hooks routes) are outside this port: they carry no Principal to key a record on and are
 // protected by their rate limits, single-use credentials and provider delivery ids. Object-safe
 // (BoxFuture) because IdempotencyMiddleware holds it as Arc<dyn IdempotencyStore>;
-// shared_common_application::ports re-exports it and ClaimWrite for presentation.
+// shared_common_application::ports re-exports the port, ClaimWrite, IdempotencyClaim and
+// MutationClaim for presentation and application commands.
 use shared_kernel_domain::{BoxFuture, DeviceId};
 
 use crate::errors::RepositoryError;
@@ -1075,13 +1084,19 @@ pub enum ClaimWrite {
     Lost,
 }
 
+/// Trusted request context. The database issues a unique fence per attempt and retains the
+/// resource id across attempts when a business transaction has already committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MutationClaim {
+    pub claim_id: i64,
+    pub committed_resource_id: Option<[u8; 16]>,
+}
+
 /// What claiming a key finds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdempotencyClaim {
-    /// The key is new, its record outlived the window, or an unanswered claim's lease ran out:
-    /// the request runs and renews its lease, then complete records its answer, or release gives
-    /// the key back when it did not answer
-    Claimed { claim_id: i64 },
+    /// A new attempt. Recover a committed result by id without repeating its mutation.
+    Claimed(MutationClaim),
     /// The same key with the same body answered before: its status, and its body unless the route
     /// keeps no copy of a one-time credential (None)
     Answered { status: u16, body: Option<Vec<u8>> },
@@ -1127,9 +1142,8 @@ pub trait IdempotencyStore: Send + Sync {
         body: Option<&'a [u8]>,
     ) -> BoxFuture<'a, Result<ClaimWrite, RepositoryError>>;
 
-    /// Gives a claimed key back when its request did not answer (a 5xx, a 429, a panic or a
-    /// cancelled task), so a retry runs again. Answers Lost when the claim no longer owns the
-    /// record: there is nothing to give back.
+    /// Releases only an uncommitted, unanswered attempt after a transient failure. Lost also
+    /// covers an already committed effect: its resource id must survive for recovery.
     fn release<'a>(
         &'a self,
         device: DeviceId,

@@ -73,6 +73,7 @@ use lending_application::dtos::BookId;
 use lending_application::errors::ValidationError;
 use lending_application::messages::commands::CreateLoanCommand;
 use shared_api_application::dtos::UserId;
+use shared_common_application::ports::MutationClaim;
 use shared_serialization_presentation::Decode;
 
 use crate::constants::{
@@ -86,7 +87,11 @@ pub struct CreateLoanRequest(pub shared_api_presentation::requests::CreateLoanRe
 impl CreateLoanRequest {
     /// Validates every field and builds the command, binding owner_id from AuthenticatedUser
     /// (L-138).
-    pub fn into_command(self, owner_id: UserId) -> Result<CreateLoanCommand, Vec<ValidationError>> {
+    pub fn into_command(
+        self,
+        owner_id: UserId,
+        claim: MutationClaim,
+    ) -> Result<CreateLoanCommand, Vec<ValidationError>> {
         let mut errors = Vec::new();
         let wire = self.0;
 
@@ -110,6 +115,7 @@ impl CreateLoanRequest {
 
         match book_id {
             Some(book_id) if errors.is_empty() => Ok(CreateLoanCommand {
+                claim,
                 owner_id,
                 book_id,
                 note: wire.note,
@@ -121,13 +127,16 @@ impl CreateLoanRequest {
 }
 
 // crates/lending/presentation/src/endpoints/controllers/loan_controller.rs
+use shared_web_presentation::axum::Extension;
+
 pub async fn create_loan(
     State(service): State<Arc<LoanApplicationService>>,
     user: AuthenticatedUser,
+    Extension(claim): Extension<MutationClaim>,
     body: Result<Json<CreateLoanRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ApiResponse<LoanResponse>>), ApiError> {
     let Json(request) = body?;
-    let cmd = request.into_command(user.user_id())?; // Vec<ValidationError> -> ApiError (400)
+    let cmd = request.into_command(user.user_id(), claim)?; // Vec<ValidationError> -> ApiError (400)
     let loan = service.create_loan(cmd).await?; // ApplicationError -> ApiError
     // The complete LoanDto, projected into the wire LoanResponse
     Ok((StatusCode::CREATED, Json(ApiResponse::success(LoanResponse::from(loan)))))
@@ -512,7 +521,7 @@ use shared_serialization_presentation::Decode;
 #[serde(crate = "shared_serialization_presentation::__serde", transparent)]
 pub struct CreateLoanRequest(pub shared_api_presentation::requests::CreateLoanRequest);
 
-// ...then request.into_command(user.user_id()) as shown above (a collect-all helper such as
+// ...then request.into_command(user.user_id(), claim) as shown above (a collect-all helper such as
 // validation_errors() is a private helper called inside into_command, not a second API).
 
 ❌ Custom #[serde(deserialize_with = "...")] validators:
@@ -553,9 +562,12 @@ test_validation = """
 mod tests {
     use super::*;
 
+    const CLAIM: MutationClaim = MutationClaim { claim_id: 1, committed_resource_id: None };
+
     #[test]
     fn test_validation_rejects_an_item_without_copies() {
         let cmd = CreateLoanCommand {
+            claim: CLAIM,
             owner_id: UserId::from_bytes([2; 16]),
             book_id: BookId::from_bytes([1; 16]),
             note: Some("for the reading group".to_string()),
@@ -583,7 +595,7 @@ mod tests {
             note: Some("é".repeat(MAX_NOTE_LENGTH)), // 500 characters, 1000 bytes: accepted
         });
 
-        let cmd = request.into_command(owner_id).unwrap();
+        let cmd = request.into_command(owner_id, CLAIM).unwrap();
 
         assert!(cmd.items.is_empty());
         assert_eq!(cmd.note.map(|note| note.chars().count()), Some(MAX_NOTE_LENGTH));
@@ -597,7 +609,7 @@ mod tests {
             note: Some("x".repeat(MAX_NOTE_LENGTH + 1)), // ← Error 2
         });
 
-        let errors = request.into_command(owner_id).unwrap_err();
+        let errors = request.into_command(owner_id, CLAIM).unwrap_err();
 
         let fields: Vec<&str> = errors.iter().map(|e| e.field.as_str()).collect();
         assert_eq!(fields, ["book_id", "note"]);

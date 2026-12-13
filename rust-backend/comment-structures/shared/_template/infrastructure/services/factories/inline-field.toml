@@ -6,7 +6,7 @@ layer = "infrastructure"
 category = "factories"
 element_type = "inline-field"
 comment_format = "doc_comment"  # ///
-description = "Inline documentation for infrastructure factory struct fields (shared_kernel_domain IdFactory and Clock contract implementations, event publishers, configuration, and technical infrastructure for creating domain objects with infrastructure concerns)"
+description = "Inline documentation for infrastructure factory fields, including shared_kernel_domain IdFactory and Clock implementations"
 
 # Section 1: Field Purpose
 line_prefix = ""  # No asterisk on each line - clean format
@@ -30,7 +30,7 @@ description = "Rust type of this field. Explain contract bounds (shared_kernel_d
 common_values = [
     "I: IdFactory - shared_kernel_domain IdFactory contract (implemented only in shared-id-infrastructure), compile-time monomorphization",
     "C: Clock - shared_kernel_domain Clock contract returning a shared_kernel_domain Timestamp, enabling test time control",
-    "E: EventPublisher - generic event publisher for domain event publishing from factory-created entities",
+    "FakeIdFactory supplies deterministic identifiers in tests",
     "R: RandomGenerator - generic secure random number generator for nonces and tokens, implemented behind its dependency-owner crate",
     "Arc<Configuration> - infrastructure configuration providing feature flags, limits, validation rules",
     "S: EncryptionService - generic encryption service for encrypting sensitive entity fields at creation"
@@ -44,7 +44,7 @@ name = "Field Data Source"
 required = true
 type = "text"
 description = "Where this field's data or configuration originates. Explain initialization, configuration loading, and dependency injection."
-example = "Injected from the root binary's src/bootstrap/ wiring at startup: (1) bootstrap builds the shared-id-infrastructure IdFactory implementation once (its own configuration decides uuid v4 vs v7), (2) the implementation is wrapped in Arc and stored in AppState, (3) the factory receives it via constructor injection: LoanFactory::new(id_factory, clock, event_publisher) where dependencies are Arc-cloned from AppState. This module holds no id-generation configuration of its own. Test injection: FakeIdFactory::with_sequence([[1u8; 16], [2u8; 16], [3u8; 16]]) provides predetermined payloads for assertion verification."
+example = "Bootstrap injects the shared-id-infrastructure implementation of IdFactory. Tests can supply a deterministic sequence through the same contract."
 
 # Section 4: Field Initialization
 [[sections]]
@@ -53,7 +53,7 @@ name = "Field Initialization"
 required = true
 type = "text"
 description = "How and when this field is initialized. Explain construction, dependency setup, readiness verification, and lifecycle management."
-example = "Initialized at application startup in the root binary's src/bootstrap/ wiring: (1) Clock created: let clock = Arc::new(SystemClock::new()) implementing the shared_kernel_domain Clock contract (system time read through the shared_time_infrastructure owner facade - no direct chrono), (2) IdFactory obtained from the shared-id-infrastructure owner crate: let id_factory = Arc::new(shared_id_infrastructure::UuidIdFactory::default()), (3) Event publisher initialized: let event_publisher = Arc::new(EventPublisherImpl::new(event_publisher)) for domain event publishing, (4) Configuration loaded: let config = Arc::new(FactoryConfig::from_file(\"config/factories.toml\")?), (5) Factory constructed with all dependencies: LoanFactory::new(id_factory, clock, event_publisher, config), (6) Factory wrapped in Arc and registered in AppState for sharing across services. Initialization order: contracts before factory, event publisher before factory (factory publishes events). Initialization failure: if a dependency is unavailable, startup fails fast with descriptive error. Test initialization: TestFactory::builder().id_factory(fake_ids).clock(fixed_clock).build() for controlled test environment."
+example = "The composition root supplies the IdFactory and Clock implementations at startup. Tests use FakeIdFactory and FixedClock."
 
 # Section 5: Usage Context
 [[sections]]
@@ -61,8 +61,8 @@ order = 5
 name = "Usage Context"
 required = true
 type = "text"
-description = "Which factory methods use this field and in what execution flow. Explain entity creation, ID assignment, timestamp setting, event publishing."
-example = "Used in create_loan() method for constructing Loan aggregate: (1) Factory mints identity: let loan_id = LoanId::from_bytes(self.id_factory.new_id()), (2) Factory reads time: let created_at = self.clock.now() returning a shared_kernel_domain Timestamp, (3) Factory constructs Loan entity: Loan::new(loan_id, account_id, items, created_at), (4) Factory publishes LoanCreated domain event: self.event_publisher.publish(LoanCreatedEvent::new(loan_id, account_id, created_at)) for event-driven architecture, (5) Factory returns created Loan to caller (application service). IdFactory invoked exactly once per entity (plus once per correlation id). Clock invoked for all timestamp fields: created_at, updated_at (initialized same as created_at), expires_at (calculated as created_at + duration). Factory coordinates technical concerns (identity, timestamps, events) allowing domain logic to focus on business rules (item validation, fine_amount calculation). Used by application services: CreateLoanService calls factory.create_loan() receiving a fully-constructed aggregate ready for repository.save(&loan)."
+description = "Explain where the caller obtains identifiers and timestamps, and how those values reach the aggregate."
+example = "For a new loan, the create use case obtains the loan id from IdFactory and the timestamp from Clock. It calls Loan::new(id, command.owner_id, items, command.note, now), builds LoanCreated::from_loan with a fresh EventId and encodes it. save_loan_with_events commits the loan, outbox record and claim result. The relay alone publishes the event."
 
 # Section 6: Service Integration
 [[sections]]
@@ -71,7 +71,7 @@ name = "Service Integration"
 required = true
 type = "text"
 description = "How this field integrates with other infrastructure services. Explain service coordination, dependency chains, and cross-cutting concerns."
-example = "The IdFactory contract integrates with other infrastructure concerns: (1) Database - minted [u8; 16] ids become UUID primary keys via shared_id_infrastructure conversions; the shared-id-infrastructure v7 mode improves PostgreSQL B-tree insertion locality, (2) Event publisher - minted ids are used as event ids for idempotency and tracing, (3) Monitoring - factory records creation metrics via shared_observability_infrastructure, (4) Caching - ids used as cache keys. Service coordination: factory orchestrates in order (mint id -> read clock -> construct entity -> publish events); contracts are stateless and concurrent-safe enabling parallel factory invocations. Error propagation: IdFactory and Clock are infallible, so only business rule failures from Loan::new (LoanError) propagate; the factory never returns partially-constructed entities."
+example = "IdFactory supplies distinct identifiers for the loan and LoanCreated. The unit of work preserves the event id in the outbox so the relay can reuse it on every delivery attempt."
 
 # Section 7: Thread Safety
 [[sections]]
@@ -94,7 +94,7 @@ name = "Testing Support"
 required = true
 type = "text"
 description = "How this field is mocked or stubbed in factory tests. Explain test doubles, deterministic behavior, and verification strategies."
-example = "Faked via FakeIdFactory implementing the shared_kernel_domain IdFactory contract for deterministic testing: (1) Predefined sequence: FakeIdFactory::with_sequence(vec![[1u8; 16], [2u8; 16], [3u8; 16]]) returns payloads in order, test calls factory.create_loan() three times and asserts loan.id().as_bytes() matches each payload, (2) Verification: the fake tracks new_id() invocation count, test asserts it equals the number of entities plus correlation ids, (3) Collision simulation: the fake returns a duplicate payload, test verifies the repository reports RepositoryError::Conflict on save. FixedClock implements the Clock contract: FixedClock::at(Timestamp::from_unix_millis(1_705_314_600_000)) returns constant time, test asserts entity.created_at matches exactly. MockEventPublisher captures published events: mock.published_events() returns Vec<DomainEvent>, test verifies LoanCreatedEvent published with correct entity_id. Integration tests use the real shared-id-infrastructure implementation. Test helpers: FactoryTestFixture::builder().with_deterministic_ids().with_fixed_time().build() configures the factory with all fakes for isolated testing."
+example = "Inject FakeIdFactory and FixedClock to verify the loan and event use distinct ids and the same timestamp. A claim with a committed_resource_id recovers the owner's loan without minting any ids."
 
 # Section 9: Error Handling
 [[sections]]
@@ -103,7 +103,7 @@ name = "Error Handling"
 required = true
 type = "text"
 description = "How factory processes errors from this field. Explain error classification, retry logic, fallback strategies, and error propagation."
-example = "IdFactory-related failure handling: (1) Minting cannot fail - the shared_kernel_domain IdFactory contract is infallible (new_id() -> [u8; 16]), so there is no id-generation error path, (2) Uniqueness collision (practically impossible with 122 random bits) - if a database uniqueness constraint is violated during persistence, the repository returns RepositoryError::Conflict and the application service may retry factory.create_loan() with a new id (max 3 retries with exponential backoff 100ms->200ms->400ms), (3) Clock - the shared_kernel_domain Clock contract is infallible; the production implementation reads system time through shared_time_infrastructure, so the factory never calls chrono directly, (4) Event publishing failure - publisher returns its error, factory logs a warning via shared_observability_infrastructure but completes entity creation (eventual consistency, event republished via outbox pattern), including compensation_id in logs for troubleshooting. Error enrichment: technical context (entity_type, trace_id) is logged via shared_observability_infrastructure; no Infrastructure(String) or technical factory error variant is ever returned. The factory never returns partially-constructed entities (all-or-nothing)."
+example = "IdFactory::new_id and Clock::now are infallible. Loan::new returns LoanError on a broken invariant. The use case propagates serialization and persistence failures through ApplicationError."
 
 # Section 10: Performance Considerations
 [[sections]]
@@ -114,7 +114,7 @@ type = "text"
 allow_none = true
 none_meaning = "No specific performance concerns - standard infrastructure service patterns"
 description = "Performance implications of using this field in factory operations. Explain latency, throughput, optimization strategies, and monitoring."
-example = "Id minting is cheap and needs no pooling in this module: the shared-id-infrastructure IdFactory implementation produces a random (v4-style) id in ~200ns or a time-ordered (v7-style) id in ~300ns - pure CPU work with no I/O. Factory creation latency breakdown: id minting ~300ns, clock read ~50ns, entity construction ~1μs (struct allocation), event creation ~500ns, total ~2μs for the in-memory factory operation (excluding event publishing which is async). Monitoring: factory records creation duration histograms via shared_observability_infrastructure for p50/p95/p99 tracking; id-generation tuning (batching, pooling) is a shared-id-infrastructure concern, not this module's."
+example = "IdFactory mints identifiers in memory. The create use case handles persistence and the relay handles broker I/O independently."
 
 # Section 11: Configuration
 [[sections]]
@@ -126,9 +126,9 @@ description = "How this field is configured. Explain configuration options, envi
 common_values = [
     "Not configured here - the IdFactory implementation and its v4/v7 mode are configured inside the shared-id-infrastructure owner crate",
     "Injected in the root binary's src/bootstrap/ wiring and passed to the factory constructor",
-    "Runtime configuration for this factory only: retry attempts after RepositoryError::Conflict, event publishing mode"
+    "Tests inject deterministic identifiers and a fixed clock"
 ]
-example = "This module holds no id-generation configuration: the shared-id-infrastructure owner crate implements the shared_kernel_domain IdFactory contract and decides uuid v4 vs v7 internally; the root binary's src/bootstrap/ wiring constructs it once and injects it. Factory-level configuration (config/factories.toml) covers only factory behaviour such as retry attempts after RepositoryError::Conflict and event publishing mode. Test configuration swaps in FakeIdFactory and FixedClock through the same constructor. Configuration validation happens at startup; invalid values fail fast with a helpful error."
+example = "The shared-id-infrastructure crate supplies IdFactory and owns the choice of id format. The lending module requires no id generation settings."
 
 # Section 12: Lifecycle and Initialization
 [[sections]]
@@ -142,7 +142,7 @@ common_values = [
     "Lazy initialization on first factory invocation with background pool warmup",
     "Per-request scope with connection acquisition from shared pool"
 ]
-example = "Initialized at application startup in the root binary's src/bootstrap/ wiring: (1) Configuration loading: FactoryConfig::from_file() loads factory settings, (2) Dependency initialization: the Clock implementation (SystemClock, or FixedClock in tests) and the shared-id-infrastructure IdFactory implementation are created first, (3) Factory construction: LoanFactory::new(id_factory, clock, event_publisher, config) with all dependencies, (4) Registration: Arc-wrapped factory registered in AppState for sharing across services. Lifetime: entire application runtime - dependencies initialized once, shared across all factory invocations via Arc, dropped on graceful shutdown. Health check: factory.health_check() verifies the event publisher is connected - included in /health endpoint. Graceful shutdown: on SIGTERM, factory completes in-flight entity creations, flushes the event publisher queue (ensures events sent), then drops dependencies. Startup failure: if a dependency fails to initialize, startup aborts with error, no partial initialization."
+example = "Bootstrap constructs IdFactory and Clock once and injects both into LoanUseCases::new(loans, events, ids, clock). The events argument encodes LoanCreated. The dependencies live as long as the use cases."
 
 # Stakeholder Metadata Sections
 

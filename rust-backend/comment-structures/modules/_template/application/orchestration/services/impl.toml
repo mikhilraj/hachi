@@ -18,7 +18,7 @@ required = true
 type = "text"
 description = "Comprehensive explanation of what this implementation block provides and the key use case operations it handles. Include: (1) what this impl block contains and its role in the service, (2) major use case workflows provided, (3) domain coordination performed, (4) infrastructure orchestration handled, (5) transaction management approach, and (6) error handling strategy. For trait implementations, explain which trait is being implemented and why. Minimum 50 words to ensure comprehensive coverage."
 validation = "min_length:50"
-example = "Core implementation block for CreateLoanService providing Create Loan use case execution. Contains use case workflow method coordinating domain Loan aggregate creation with infrastructure persistence and event publication. Orchestrates domain operations invoking LoanFactory for aggregate creation with business rules enforcement, LoanRepository for persistence, EventPublisher for domain event distribution. Manages application transaction boundaries wrapping repository and event operations in atomic transaction with rollback on failures. Handles input validation of CreateLoanCommand built by presentation from its CreateLoanCommand (presentation/requests) before domain operations. Coordinates cross-cutting concerns including use case logging, performance metrics collection, audit trail recording. Implements comprehensive error handling wrapping domain errors (LoanError) and port errors (RepositoryError) into the module-level ApplicationError via thiserror #[from] for presentation layer consumption. Ensures idempotent use case execution preventing duplicate loans on retry via idempotency key checking. Provides output transformation mapping Loan aggregate to LoanDto for API response."
+example = "LoanUseCases implements LoanUseCase<CreateLoanCommand, LoanDto>. It checks the claim for a committed resource before constructing a loan. For a fresh claim it validates the command, creates the aggregate and encodes LoanCreated. The unit of work records the loan, outbox event and committed resource id together. The outbox relay publishes the stored event after commit, independently of the request."
 
 # Section 2: Use Case Orchestration
 [[sections]]
@@ -29,19 +29,11 @@ type = "list"
 item_prefix = "- "
 description = "How this impl block orchestrates the use case workflow coordinating domain and infrastructure. Describe workflow steps, coordination sequence, transaction scope, error handling flow, and cross-cutting concern integration."
 example = """
-- Input validation: Validates CreateLoanCommand for required fields, format correctness, basic
-  constraints before domain operations
-- Application preconditions: Checks account summary via shared-contracts-application read port
-  (never another module's repository) and checks active loan limits in loan_repository before loan
-  creation
-- Domain coordination: Invokes loan_factory.create_loan() delegating business rule enforcement to
-  domain
-- Aggregate validation: Calls loan.validate() ensuring all domain invariants satisfied before
-  persistence
-- Transaction management: Wraps repository.save() and event_publisher.publish() in atomic
-  transaction via transaction_manager
-- Event publication: Publishes LoanCreated domain event within transaction ensuring consistency with
-  persistence
+- Recover the owner's loan first if the claim carries a committed resource id
+- Validate a fresh command and construct the aggregate with Loan::new
+- Construct and serialize LoanCreated before saving
+- Save through LoanUnitOfWork::save_loan_with_events with command.claim.claim_id
+- Leave publication of the committed event to the outbox relay
 - Output transformation: Maps Loan aggregate to LoanDto for presentation layer response
 - Error translation: Wraps LoanError, RepositoryError and ValidationError into ApplicationError via
   #[from] (module-level error in application/errors/application_error.rs)
@@ -54,7 +46,7 @@ name = "Implementation Details"
 required = true
 type = "text"
 description = "Technical approach and design decisions for implementing use case workflows. Explain architecture choices, design patterns used, code organization strategy, and technical trade-offs. This is the 'HOW' - the technical implementation strategy for orchestrating the use case."
-example = "Implements Command pattern with service as command handler executing CreateLoan command. Design choice: Dependencies injected as generics (R: LoanRepository, S: EventSerializerPort, etc.) enabling compile-time monomorphization, testing with mocks, and thread-safe service sharing via Arc<Service<R, S, ...>>. Compared to Arc<dyn Trait>: no heap allocation for trait objects, no vtable lookup overhead. Workflow implemented as sequential steps with early returns on validation failures (fail-fast minimizing wasted work). Uses Result<T, ApplicationError> for explicit error handling with the module-level thiserror-derived ApplicationError (no per-service error enum required). Transaction management via explicit TransactionManager calls wrapping the repository save and the outbox record of its event (the outbox relay publishes it after the commit) - no automatic transaction boundaries to maintain explicit control. Error handling uses ? operator for propagation; #[from] conversions wrap LoanError and RepositoryError into ApplicationError. Idempotency belongs to idempotency_middleware.rs, which runs each authenticated client-tree POST once per Idempotency-Key and replays its recorded answer, so the service checks no key and a retry never creates a second loan. Thread safety via immutable service state - no interior mutability, all operations stateless per-request."
+example = "LoanUnitOfWork::save_loan_with_events commits the loan, its outbox record and the loan id on the claim together. An expired, replaced or already committed claim rolls back every write. Only the outbox relay publishes the event after commit."
 
 # Section 4: Error Handling
 [[sections]]
@@ -63,7 +55,7 @@ name = "Error Handling"
 required = true
 type = "text"
 description = "Application-level error management strategy and failure handling approach. Explain what errors can occur (domain errors, infrastructure errors, validation errors), how they're handled, what error types are returned to presentation layer, and what error recovery mechanisms exist."
-example = "Returns Result<LoanDto, ApplicationError> with the module-level variants: ApplicationError::Validation(ValidationError) for DTO validation failures (field + message for client error messages), ApplicationError::Repository(RepositoryError::NotFound { resource: NotFoundResource::Loan }) for account not found (404 HTTP status), ApplicationError::Loan(LoanError) for domain business-rule failures (wrapped via #[from]), ApplicationError::Repository(RepositoryError) for persistence failures (NotFound/Conflict/Unavailable, wrapped via #[from]). Example: Loan::validate() returning LoanError::ItemNotFound becomes ApplicationError::Loan(LoanError::ItemNotFound). Technical details are logged by the infrastructure adapter via shared_observability_infrastructure and never carried in RepositoryError, so nothing internal leaks to clients. Transaction rollback automatic on any error via TransactionManager."
+example = "ValidationError, LoanError and RepositoryError propagate through ApplicationError via #[from]. An encoding failure occurs before persistence. A failed unit of work leaves no partial save."
 
 # Section 5: Performance Considerations
 [[sections]]
@@ -80,7 +72,7 @@ common_values = [
     "Includes blocking I/O operations - typical latency 50-200ms suitable for synchronous API",
     "Could optimize with parallel operations but sequential execution simplifies error handling"
 ]
-example = "Use case execution O(n) complexity where n is loan borrowed items (loop creating domain entities). Total latency ~70ms typical: account validation (~10ms blocking DB call), loan creation (~1ms), loan persistence (~30ms blocking DB call), event publishing (event publish (~1ms, in-process)), DTO mapping (~1ms). Database operations dominate latency accounting for ~40ms. Potential optimization: parallel account validation and loan creation reducing latency ~10ms, but sequential execution simplifies error handling (avoid partial state on failures). Event publishing synchronous ensuring delivery guarantee but adds ~20ms - async publishing reduces latency but risks event loss on crash. Current design prioritizes correctness over latency. Throughput limited by database connection pool - supports ~500 loans/second per service instance with 10-connection pool. Horizontal scaling increases throughput linearly."
+example = "Loan creation maps n items in O(n) and commits once. Recovery reads the owner's existing loan. The request never waits for broker delivery."
 
 # Section 6: Methods Overview
 [[sections]]
@@ -92,23 +84,9 @@ item_format = "`{method_name}`: {implementation_approach}"
 description = "Complete list of ALL methods in this impl block focusing on HOW they accomplish their goals from an implementation perspective. Describe the implementation approach, workflow orchestration, infrastructure coordination, transaction handling, validation strategy, and error management. Group logically if helpful (public use case methods, private helpers)."
 note = "Focus on implementation approach, not business capability"
 example = """
-`new()`: Constructs CreateLoanService by accepting Arc-wrapped dependencies (loan_repository,
-  loan_factory, event_publisher, account_summary_port, transaction_manager), storing references for
-  use case execution, no validation of dependencies performed (caller provides valid
-  implementations)
-`execute()`: Orchestrates Create Loan use case: (1) validate CreateLoanCommand, (2) check account
-  eligibility via shared-contracts-application AccountSummaryPort (read model, never another
-  module's repository), (3) begin transaction via transaction_manager, (4) create Loan via
-  loan_factory, (5) validate Loan via loan.validate(), (6) persist via
-  loan_repository.save(owner_id, &loan), (7) publish LoanCreated event via event_publisher, (8)
-  commit transaction, (9) map Loan to LoanDto, (10) return DTO or rollback and propagate errors
-`validate_request()`: Private helper validating CreateLoanCommand: checks the extra items stay
-  within the item limit with the primary book counted (ids already decoded by presentation via
-  shared_id_application::parse), each extra item's copies are in range and the fine total fits
-  integer minor units, returns ValidationError { field, message } on failures
-`map_to_dto()`: Private helper transforming Loan aggregate to LoanDto: maps fields (id, account_id,
-  total, status, items), excludes internal fields (version, events, metadata), carries Money as
-  MoneyDto { minor_units, currency } (never floats or decimal strings), returns pure in-process DTO
+`new(loans, events, ids, clock)`: Injects the repository and unit of work, serializer, IdFactory and Clock
+`run(command)`: Returns the owner's committed loan on recovery. Otherwise creates the loan,
+  encodes LoanCreated and commits the loan, outbox row and claim result before mapping to LoanDto
 """
 
 # Section 7: Trait Implementation
@@ -120,7 +98,7 @@ type = "text"
 description = "Details of which interface trait this impl block implements (if any) and how it fulfills the contract. Reference the specific trait from domain/interfaces/, list methods being implemented, explain how dependencies are used to satisfy trait requirements, and describe any trait-specific constraints or guarantees."
 allow_none = true
 none_meaning = "N/A - this is a non-trait impl block (inherent methods only)"
-example = "N/A - this is an inherent impl block providing CreateLoanService methods. Service does not implement external trait - instead provides public execute() method as primary use case entry point called by presentation layer. If service implements a CreateLoanUseCase trait, would explain: trait defines execute(CreateLoanCommand) -> Result<LoanDto, ApplicationError> contract, implementation fulfills by orchestrating workflow and ensuring Either loan created and persisted with event published OR transaction rolled back with appropriate error returned."
+example = "LoanUseCases implements LoanUseCase<CreateLoanCommand, LoanDto>. LoanApplicationService::create_loan delegates to run(command)."
 
 # Section 8: Generics
 [[sections]]
@@ -131,7 +109,7 @@ type = "text"
 description = "Description of generic type parameters used specifically in this impl block. Explain what types each parameter accepts, trait bounds required, why this impl needs generics, and how the generic parameters affect the method implementations. If implementing for a generic struct, also explain any additional constraints or specializations in this impl. Use 'None' if this impl block has no generic parameters."
 allow_none = true
 none_meaning = "No generic parameters in this impl"
-example = "None"
+example = "R: LoanRepository + LoanUnitOfWork, S: EventSerializerPort<LoanCreated>, I: IdFactory, C: Clock"
 
 # Section 9: Lifetimes
 [[sections]]

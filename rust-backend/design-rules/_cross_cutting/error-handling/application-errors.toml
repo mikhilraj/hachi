@@ -5,7 +5,7 @@ description = "Error handling patterns for application layer"
 
 [core_principles]
 one_error_per_module = "Each application crate has ONE module-level ApplicationError in crates/{module}/application/src/errors/application_error.rs, re-exported from errors/mod.rs. Handlers and services return Result<T, ApplicationError>."
-wrap_domain_errors = "ApplicationError wraps every {Aggregate}Error of the module, the port error RepositoryError, ValidationError and the two shared errors a use case reaches - TransitionError (Transition(#[from] TransitionError)) and LlmFailure (Llm(#[from] LlmFailure)) - with #[from]"
+wrap_domain_errors = "ApplicationError wraps each {Aggregate}Error, RepositoryError, ValidationError and the shared errors its use cases reach with #[from]. Lending wraps PlanError, TransitionError and LlmFailure."
 one_validation_error_shape = "ValidationError has exactly one shape: pub struct ValidationError { pub field: String, pub message: String } in crates/{module}/application/src/errors/validation_error.rs"
 add_context = "Application-specific variants add context the domain cannot know (which record was missing, which port failed, the time left in a use-case limit, a spent credential)"
 bridge_layers = "Application errors bridge domain errors and port errors; presentation maps them to HTTP"
@@ -16,9 +16,9 @@ per_handler_errors_optional = "Per-handler error enums are optional. When a hand
 
 module_error = """
 // crates/lending/application/src/errors/application_error.rs
-use shared_api_domain::errors::TransitionError;
-use shared_llm_domain::models::value_objects::LlmFailure;
 use lending_domain::errors::{HoldError, LoanError, RepositoryError};
+use shared_api_domain::errors::{PlanError, TransitionError};
+use shared_llm_domain::models::value_objects::LlmFailure;
 
 use crate::errors::ValidationError;
 
@@ -32,6 +32,12 @@ pub enum ApplicationError {
     #[error("hold rule violated")]
     Hold(#[from] HoldError),
 
+    #[error("plan step conflict")]
+    Plan(#[from] PlanError),
+
+    #[error("loan not found")]
+    LoanNotFound,
+
     // The shared transition vocabulary refused the state edge
     #[error("invalid transition")]
     Transition(#[from] TransitionError),
@@ -41,7 +47,7 @@ pub enum ApplicationError {
     Repository(#[from] RepositoryError),
 
     // The model port failed; presentation answers DECISION_UNAVAILABLE
-    #[error("model decision unavailable")]
+    #[error("decision unavailable")]
     Llm(#[from] LlmFailure),
 
     // Input that failed application validation
@@ -70,7 +76,7 @@ pub use validation_error::ValidationError;
 thiserror = { workspace = true }          # the one direct external crate every layer may use
 lending-domain = { path = "../domain" }
 shared-kernel-domain.workspace = true
-shared-api-domain.workspace = true        # TransitionError
+shared-api-domain.workspace = true        # PlanError and TransitionError
 shared-llm-domain.workspace = true        # LlmFailure
 
 ✅ One error type for the module's use cases
@@ -79,19 +85,10 @@ shared-llm-domain.workspace = true        # LlmFailure
 """
 
 application_specific_variants = """
-Add a variant only for context the domain does not have. Keep payloads typed:
-
-// The lending module's own ApplicationError (crates/lending/application/src/errors/
-// application_error.rs); the template's worked sample is the user module's enum and has no
-// Loan or Hold variant.
-#[derive(Debug, thiserror::Error)]
-pub enum ApplicationError {
-    // ... #[from] variants above ...
-
-    // Missing loan in the lending use case (maps to 404 LOAN_RECORD_NOT_FOUND)
-    #[error("loan not found")]
-    LoanNotFound,
-}
+Add a variant only for context the domain does not have. Keep payloads typed.
+The lending enum above carries LoanNotFound for a missing loan in a use case.
+Presentation maps it to 404 LOAN_RECORD_NOT_FOUND, just as it does for
+RepositoryError::NotFound { resource: NotFoundResource::Loan }.
 
 // Every infrastructure-implemented port of the module (repositories, technical
 // contracts such as a payment provider adapter or event publisher, technical factories)
@@ -106,9 +103,11 @@ pub enum ApplicationError {
 
 command_result = """
 // crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
-use lending_domain::interfaces::repositories::LoanRepository;
+use lending_domain::events::LoanCreated;
+use lending_domain::interfaces::repositories::{LoanUnitOfWork, OutboxEvent};
+use lending_domain::interfaces::technical_contracts::EventSerializerPort;
 use lending_domain::models::aggregates::Loan;
-use lending_domain::models::types::identifiers::LoanId;
+use lending_domain::models::types::identifiers::{EventId, LoanId};
 use shared_kernel_domain::{Clock, IdFactory};
 
 use crate::errors::ApplicationError;
@@ -116,36 +115,73 @@ use crate::messages::commands::CreateLoanCommand;
 use crate::transformation::mappers::LoanItemMapper;
 use crate::transformation::validators::CreateLoanValidator;
 
-pub struct CreateLoanHandler<R, I, C>
+pub struct CreateLoanHandler<U, S, F, C>
 where
-    R: LoanRepository,
-    I: IdFactory,
+    U: LoanUnitOfWork,
+    S: EventSerializerPort<LoanCreated>,
+    F: IdFactory,
     C: Clock,
 {
-    loans: R,
-    ids: I,
+    unit_of_work: U,
+    events: S,
+    id_factory: F,
     clock: C,
+    item_mapper: LoanItemMapper,
 }
 
-impl<R, I, C> CreateLoanHandler<R, I, C>
+impl<U, S, F, C> CreateLoanHandler<U, S, F, C>
 where
-    R: LoanRepository,
-    I: IdFactory,
+    U: LoanUnitOfWork,
+    S: EventSerializerPort<LoanCreated>,
+    F: IdFactory,
     C: Clock,
 {
-    pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    pub fn new(unit_of_work: U, events: S, id_factory: F, clock: C) -> Self {
+        Self {
+            unit_of_work,
+            events,
+            id_factory,
+            clock,
+            item_mapper: LoanItemMapper::new(),
+        }
+    }
+
+    pub async fn handle(&self, command: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+        // A recovered claim already has a loan and an outbox record.
+        if let Some(id) = command.claim.committed_resource_id {
+            return Ok(LoanId::from_bytes(id));
+        }
+
         // ValidationError -> ApplicationError::Validation
-        CreateLoanValidator::validate(&cmd)?;
+        CreateLoanValidator::validate(&command)?;
 
         // The primary item from book_id plus the extra items, ids from the IdFactory
         // (ValidationError -> ApplicationError::Validation, LoanError -> ApplicationError::Loan)
-        let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
-        let id = LoanId::from_bytes(self.ids.new_id());
-        let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
+        let items = self
+            .item_mapper
+            .to_domain(&self.id_factory, command.book_id, &command.items)?;
+        let loan_id = LoanId::from_bytes(self.id_factory.new_id());
+        let now = self.clock.now();
+        let loan = Loan::new(loan_id, command.owner_id, items, command.note, now)?;
 
-        // RepositoryError -> ApplicationError::Repository (L-138 owner-scoped)
-        self.loans.save(cmd.owner_id, &loan).await?;
+        // Both serialization and persistence return RepositoryError. Encode first, then commit
+        // the owner's loan, its outbox record and the claim result in one transaction.
+        let event = LoanCreated::from_loan(
+            &loan,
+            EventId::from_bytes(self.id_factory.new_id()),
+            now,
+        );
+        let payload = self.events.serialize(&event)?;
+        self.unit_of_work
+            .save_loan_with_events(
+                command.claim.claim_id,
+                command.owner_id,
+                &loan,
+                &[OutboxEvent::new(event.event_id, event.event_type(), payload)],
+            )
+            .await?;
 
+        // Only the outbox relay publishes LoanCreated.
         Ok(loan.id())
     }
 }
@@ -162,17 +198,22 @@ A module with several aggregates gets one #[from] variant per aggregate error.
 The handler uses ? everywhere; each error lands in its own variant:
 
 pub async fn handle(&self, cmd: ReturnLoanCommand) -> Result<(), ApplicationError> {
-    // ← RepositoryError (L-138)
-    let mut loan = self.loans.get_by_id(cmd.owner_id, cmd.loan_id).await?;
-    loan.mark_returned(self.clock.now())?;                                   // ← LoanError
+    if cmd.claim.committed_resource_id.is_some() {
+        return Ok(());
+    }
 
-    let hold_id = HoldId::from_bytes(self.ids.new_id());
-    let hold = Hold::place(hold_id, loan.id(), cmd.branch_id)?;              // ← HoldError
+    let mut loan = self.loans.get_by_id(cmd.user_id, cmd.loan_id).await?; // RepositoryError
+    loan.mark_returned(self.clock.now())?; // LoanError
 
-    self.loans.save(cmd.owner_id, &loan).await?;                             // ← RepositoryError
-    self.holds.save(cmd.owner_id, &hold).await?;                             // ← RepositoryError
+    // Commit the owner's change with the claim. This operation raises no events.
+    self.unit_of_work
+        .save_loan_with_events(cmd.claim.claim_id, cmd.user_id, &loan, &[])
+        .await?;
     Ok(())
 }
+
+// In the hold use case, the same module-level error wraps HoldError:
+let hold = Hold::place(hold_id, loan_id, branch_id)?; // ApplicationError::Hold
 
 ✅ All error types convert automatically
 ✅ Clean handler code with ?
@@ -240,11 +281,8 @@ impl CreateLoanValidator {
     }
 }
 
-// Use in handler:
-pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
-    CreateLoanValidator::validate(&cmd)?;  // ValidationError -> ApplicationError::Validation
-    // ...
-}
+// In CreateLoanHandler::handle for a new claim:
+CreateLoanValidator::validate(&command)?;  // ValidationError -> ApplicationError::Validation
 
 Collecting EVERY field error for one HTTP response is done at the presentation
 boundary (crates/{module}/presentation/src/requests/{name}_request.rs returns Vec<ValidationError>);
@@ -295,21 +333,18 @@ pub trait CommandHandler<C, R>: Send + Sync {
     fn handle(&self, command: C) -> impl Future<Output = Result<R, Self::Error>> + Send;
 }
 
-impl<R, I, C> CommandHandler<CreateLoanCommand, LoanId> for CreateLoanHandler<R, I, C>
+impl<U, S, F, C> CommandHandler<CreateLoanCommand, LoanId> for CreateLoanHandler<U, S, F, C>
 where
-    R: LoanRepository,
-    I: IdFactory,
+    U: LoanUnitOfWork,
+    S: EventSerializerPort<LoanCreated>,
+    F: IdFactory,
     C: Clock,
 {
     type Error = ApplicationError;
 
-    async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
-        let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
-        let id = LoanId::from_bytes(self.ids.new_id());
-        let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
-        self.loans.save(cmd.owner_id, &loan).await?;
-
-        Ok(loan.id())
+    async fn handle(&self, command: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+        // The inherent method in command_result owns the entire transaction.
+        CreateLoanHandler::handle(self, command).await
     }
 }
 
@@ -329,8 +364,9 @@ use std::sync::Arc;
 
 use lending_application::orchestration::services::LoanApplicationService;
 use shared_api_presentation::responses::ApiResponse;
+use shared_common_application::ports::MutationClaim;
 use shared_web_presentation::axum::extract::{rejection::JsonRejection, State};
-use shared_web_presentation::axum::{http::StatusCode, Json};
+use shared_web_presentation::axum::{http::StatusCode, Extension, Json};
 
 use crate::extractors::AuthenticatedUser;
 use crate::requests::CreateLoanRequest;
@@ -340,10 +376,11 @@ use crate::responses::responses::LoanResponse;
 pub async fn create_loan(
     State(service): State<Arc<LoanApplicationService>>,
     user: AuthenticatedUser,
+    Extension(claim): Extension<MutationClaim>,
     body: Result<Json<CreateLoanRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ApiResponse<LoanResponse>>), ApiError> {
     let Json(request) = body?;
-    let cmd = request.into_command(user.user_id())?; // Vec<ValidationError> -> ApiError
+    let cmd = request.into_command(user.user_id(), claim)?; // Vec<ValidationError> -> ApiError
     let loan = service.create_loan(cmd).await?; // ApplicationError -> ApiError (From impl)
 
     // The complete LoanDto, projected into the wire LoanResponse inside the one envelope
@@ -380,7 +417,7 @@ Why:
 testing_error_paths = """
 #[cfg(test)]
 mod tests {
-    use lending_domain::errors::{NotFoundResource, RepositoryError, LoanError};
+    use lending_domain::errors::RepositoryError;
     use shared_async_infrastructure::tokio;
 
     use super::*;
@@ -389,7 +426,8 @@ mod tests {
     #[tokio::test(crate = "shared_async_infrastructure::tokio")]
     async fn test_create_loan_storage_unavailable() {
         let handler = CreateLoanHandler::new(
-            FailingLoanRepository::new(RepositoryError::Unavailable),
+            FailingLoanUnitOfWork::new(RepositoryError::Unavailable),
+            TestEventSerializer::new(),
             FixedIdFactory::new([1; 16]),
             FixedClock::at_millis(0),
         );
@@ -400,6 +438,20 @@ mod tests {
             result,
             Err(ApplicationError::Repository(RepositoryError::Unavailable))
         ));
+    }
+
+    #[tokio::test(crate = "shared_async_infrastructure::tokio")]
+    async fn test_recovered_claim_returns_the_committed_loan_without_another_write() {
+        let handler = CreateLoanHandler::new(
+            FailingLoanUnitOfWork::new(RepositoryError::Unavailable),
+            TestEventSerializer::new(),
+            FixedIdFactory::new([1; 16]),
+            FixedClock::at_millis(0),
+        );
+        let mut command = CreateLoanCommand::test_valid();
+        command.claim.committed_resource_id = Some([2; 16]);
+        let result = handler.handle(command).await;
+        assert!(matches!(result, Ok(id) if id == LoanId::from_bytes([2; 16])));
     }
 
     #[tokio::test(crate = "shared_async_infrastructure::tokio")]
@@ -425,13 +477,8 @@ mod tests {
 
 one_error_type_per_module = """
 ✅ One ApplicationError per module crate:
-impl<R, I, C> CreateLoanHandler<R, I, C> {
-    pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> { }
-}
-
-impl<R> CancelLoanHandler<R> {
-    pub async fn handle(&self, cmd: CancelLoanCommand) -> Result<(), ApplicationError> { }
-}
+// CreateLoanHandler::handle(CreateLoanCommand) -> Result<LoanId, ApplicationError>
+// CancelLoanHandler::handle(CancelLoanCommand) -> Result<(), ApplicationError>
 
 ✅ Optional narrower error for one handler, when its callers must match on it:
 // crates/lending/application/src/errors/fine_payment_error.rs
@@ -448,16 +495,10 @@ pub enum FinePaymentError {
 """
 
 use_thiserror = """
-✅ Use thiserror for application errors:
+✅ Derive thiserror::Error on the module's ApplicationError as in module_error above.
 
-// The lending module's own ApplicationError (crates/lending/application/src/errors/
-// application_error.rs), never the template's user-module enum.
-#[derive(Debug, thiserror::Error)]
-pub enum ApplicationError {
-    #[error("loan rule violated")]
-    Loan(#[from] LoanError),
-    // ...
-}
+let error = ApplicationError::from(LoanError::ItemNotFound);
+assert!(matches!(error, ApplicationError::Loan(LoanError::ItemNotFound)));
 
 ✅ Automatic From implementation (#[from])
 ✅ Automatic Display implementation (#[error])
@@ -473,7 +514,8 @@ log_errors_at_boundary = """
 use std::error::Error;
 
 pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
-    let result = self.try_handle(cmd).await;
+    // The boundary delegates to the create handler in command_result.
+    let result = self.create_loan_handler.handle(cmd).await;
 
     if let Err(ref e) = result {
         let mut chain = e.to_string();
@@ -496,40 +538,28 @@ pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, Application
 [anti_patterns]
 
 anti_pattern_1 = """
-❌ Swallowing errors
-
-pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
-    if let Err(e) = self.notifications.send(loan_id).await {
-        tracing::warn!(error = %e, "failed to send notification");
-        // ❌ Error is lost - and nothing says this was intended
-    }
-
-    Ok(loan_id)
+❌ Swallowing errors in a LoanCreated subscriber
+if let Err(e) = self.notifications.send(event.loan_id).await {
+    tracing::warn!(error = %e, "failed to send notification");
+    // ❌ Error is lost - and nothing says this was intended
 }
 
 ✅ Either propagate the error or make ignoring it explicit:
 // If notification failure is acceptable:
-let _ = self.notifications.send(loan_id).await;  // Explicit ignore
+let _ = self.notifications.send(event.loan_id).await;  // Explicit ignore
 
-// If notification failure should fail the operation:
-self.notifications.send(loan_id).await?;
+// If notification failure should fail the subscriber:
+self.notifications.send(event.loan_id).await?;
 """
 
 anti_pattern_2 = """
 ❌ Converting all errors to String
 
-pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, String> {
-    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), now)
-        .map_err(|e| e.to_string())?;  // ❌ Loses type information
-
-    // ...
-}
+let loan = Loan::new(loan_id, command.owner_id, items, command.note, now)
+    .map_err(|e| e.to_string())?;  // ❌ Loses type information
 
 ✅ Preserve error types:
-pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
-    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), now)?;  // ✅ Type-safe
-    // ...
-}
+let loan = Loan::new(loan_id, command.owner_id, items, command.note, now)?;  // ✅ Type-safe
 """
 
 anti_pattern_3 = """

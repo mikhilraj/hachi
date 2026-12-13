@@ -19,7 +19,7 @@ required = true
 type = "text"
 description = "Comprehensive explanation of what state change this command represents and why it exists. Include: (1) what business operation this command encapsulates (create, update, delete), (2) what aggregate it affects, (3) what data it carries for the operation, (4) how it differs from a service call, and (5) what handler processes this command. Minimum 60 words to ensure comprehensive coverage."
 validation = "min_length:60"
-example = """Command representing the intent to create a new Loan in the system. Encapsulates all data required for loan creation: account identifier, borrowed items with books/copies/fine amounts, loan period, member branch. Differs from direct CreateLoanService call by providing: (1) serializable representation of operation (can be queued, logged, replayed), (2) validation before execution (command validated independently of handler), (3) audit trail (command stored for compliance), (4) async execution capability (handler processes when ready, not synchronously). Processed by CreateLoanCommandHandler which validates command, invokes CreateLoanService, publishes domain events, and returns success/failure result. Used in CQRS architecture separating write operations (commands) from read operations (queries). Immutable after construction preventing accidental modification during processing. Supports command pattern enabling undo/redo, command queuing for batch processing, and command sourcing for audit."""
+example = "CreateLoanCommand requests a loan for the authenticated owner. Presentation parses the primary book id and checks the optional note. It supplies the owner from AuthenticatedUser and the MutationClaim from middleware, keeping both fields outside the request body. The create use case reads an existing committed result before creating a new loan. For a fresh claim it records the loan, event and resource id together."
 
 # Section 2: Command Data
 [[sections]]
@@ -28,7 +28,7 @@ name = "Command Data"
 required = true
 type = "text"
 description = "What data this command carries for the operation. Explain fields included, their purpose, what they represent, and how they're used by the handler. Distinguish from domain models."
-example = "Carries loan creation data: owner_id (UserId, bound strictly from AuthenticatedUser by presentation via into_command(owner_id) — never accepted from the request body, L-138), book_id (the primary book, already parsed from its UUID string via shared_id_application::parse), note (optional text of at most MAX_NOTE_LENGTH characters), items (the extra items, each a book_id with copies and fine_amount_minor; empty on the HTTP route, whose wire body is {\"book_id\", \"note\"}). Idempotency is a middleware concern (idempotency_middleware.rs), never a command field. Fields represent operation intent, not domain state - pure in-process command struct optimized for command execution, not domain modeling or wire serialization (zero serde derives; presentation decodes HTTP requests via shared_serialization_presentation and converts them via into_command, while infrastructure persistence/outbox adapters serialize dedicated records via shared_serialization_infrastructure). Handler extracts data, validates, transforms to domain types (fine_amount_minor → shared_kernel_domain Money), invokes domain operations."
+example = "The command carries claim: shared_common_application::ports::MutationClaim, owner_id: UserId, book_id: BookId, note: Option<String> and items: Vec<LoanItemDto>. The HTTP conversion uses an empty extra item list."
 
 # Section 3: Validation Rules
 [[sections]]
@@ -37,7 +37,7 @@ name = "Validation Rules"
 required = true
 type = "text"
 description = "Validation rules applied to command data before handler execution. Explain what constraints are enforced, when validation occurs, what validator is used, and what happens on validation failure."
-example = "Validated by the hand-written CreateLoanCommandValidator (transformation/validators) before handler execution - no validator crate. Constraints: owner_id bound from AuthenticatedUser (typed UserId, never client-supplied, L-138), book_id parsed, the extra items within the item limit with the primary book counted, each with a parsed BookId and copies in 1..=MAX_COPIES, and the copies times fine_amount_minor total within integer minor units. Validation occurs in two stages: (1) presentation {Name}Request decoding (shared_serialization_presentation ensures required fields present, types correct; shared_id_application::parse decodes item ids), (2) command constraint validation (validator checks rules before handler invocation). Validation failure returns ValidationError { field, message } (wrapped as ApplicationError::Validation) preventing invalid commands from reaching domain. Separates input validation from domain validation - command validates data format/presence, domain validates business rules."
+example = "Presentation calls request.into_command(user.user_id(), claim) on CreateLoanRequest. The authenticated principal supplies owner_id and middleware supplies the MutationClaim. On a fresh claim CreateLoanValidator checks the item limit and copies before the mapper builds domain items."
 
 # Section 4: Immutability
 [[sections]]
@@ -50,9 +50,9 @@ common_values = [
     "Fully immutable - all fields non-pub, no setters, constructed via new() or from DTO",
     "Immutable after validation - fields frozen after validator approval",
     "Immutable command pattern - represents fixed intent that cannot change",
-    "Logically immutable - fields pub for serialization but never modified"
+    "Public fields hold typed inputs that the use case consumes by value"
 ]
-example = "Fully immutable after construction - all fields private with only getters, no setters provided. Constructed via CreateLoanCommand::new() or deserialized from JSON/MessagePack. Immutability ensures: (1) command represents fixed intent that cannot be altered during processing, (2) safe to pass command across threads without synchronization (command handlers may process concurrently), (3) command suitable for storage/logging (state won't change after storage), (4) replay correctness (replaying stored command produces same result). Rust ownership prevents mutation - command moved into handler consuming it, or passed as &Command reference preventing modification. Only exception: derived Clone for command duplication if needed for multiple handlers, but clones are independent immutable instances."
+example = "Presentation constructs CreateLoanCommand { claim, owner_id, book_id, note, items: Vec::new() } once. The use case consumes the command by value."
 
 # Section 5: Serialization Support
 [[sections]]
@@ -61,7 +61,7 @@ name = "Serialization Support"
 required = true
 type = "text"
 description = "Boundary serialization policy for this command. Application commands are pure in-process structs with NO serde derives and NO shared-serialization-* dependencies (S-65); explain how presentation request DTOs convert into this command and how infrastructure job/outbox adapters serialize dedicated records if queued."
-example = "No serde derives on this application command (pure in-process struct deriving Debug, Clone, PartialEq; application never depends on shared_serialization_*). HTTP/CLI intake lives in presentation {Name}Request / {Name}Args types (HTTP requests derive Decode via shared_serialization_presentation and call into_command() to construct this command). When a command must be queued or audited, an infrastructure adapter maps it to/from a dedicated infrastructure persistence/outbox model serialized via shared_serialization_infrastructure. Typed ids are held as [u8; 16] newtypes in-process (formatted/parsed via shared_id_domain in application, shared_id_application in presentation, or shared_id_infrastructure at persistence boundaries)."
+example = "The application command is an in-process value. Presentation decodes CreateLoanRequest, then supplies the authenticated owner and middleware claim during conversion. Neither value is accepted from the HTTP body."
 
 # Section 6: Handler Reference
 [[sections]]
@@ -70,7 +70,7 @@ name = "Handler Reference"
 required = true
 type = "text"
 description = "Which handler processes this command and how. Reference the handler implementation, explain handler responsibilities, and describe command processing flow."
-example = "Processed by CreateLoanCommandHandler in crates/{module}/application/src/orchestration/handlers/create_loan_handler.rs. Handler responsibilities: (1) validate command data (redundant validation since command pre-validated but defense-in-depth), (2) invoke CreateLoanService with command data transforming to service parameters, (3) handle service result (success: publish CommandSucceeded event, failure: publish CommandFailed event with error), (4) return CommandResult<LoanId> to caller. Processing flow: mediator receives command → routes to handler → handler validates → calls service → service executes use case → handler wraps result → returns to mediator. Handler stateless - new handler instance per command or single handler shared across commands depending on mediator implementation. Handler may log command execution, record metrics (latency, success rate), implement retry logic for transient failures."
+example = "LoanApplicationService::create_loan delegates to LoanUseCases. If command.claim.committed_resource_id is present, load the owner's loan via get_by_id(command.owner_id, LoanId::from_bytes(id)) and return its DTO before minting ids or creating an event. A fresh command goes through validation and save_loan_with_events."
 
 # Section 7: Usage Context
 [[sections]]
@@ -81,13 +81,8 @@ type = "list"
 item_prefix = "- "
 description = "Where and when this command is created and dispatched. Identify presentation layer components creating commands and how they're sent to handlers."
 example = """
-- REST API POST /loans endpoint deserializes JSON to CreateLoanCommand, dispatches via mediator
-- GraphQL createLoan mutation constructs CreateLoanCommand from mutation args, dispatches to handler
-- gRPC CreateLoan RPC constructs command from protobuf message, processes via mediator
-- Message consumer receives LoanRequested event from external system, creates CreateLoanCommand,
-  processes
-- Batch job processing CSV imports creates CreateLoanCommand for each row, dispatches to handler
-- Admin UI loan creation form submits CreateLoanCommand via API gateway
+- The controller passes the authenticated owner and middleware claim to CreateLoanRequest::into_command
+- LoanApplicationService::create_loan delegates the command to the create use case
 """
 
 # Section 8: Command Metadata
@@ -105,7 +100,7 @@ common_values = [
     "No metadata - only operation data fields",
     "Metadata added by mediator/handler, not stored in command"
 ]
-example = "Includes metadata for tracking and audit: command_id (CommandId minted through the shared_kernel_domain IdFactory contract at creation), correlation_id (id linking related operations across services for distributed tracing), issued_at (shared_kernel_domain Timestamp from the Clock contract when command created), issued_by (User ID who initiated command, for audit trail and authorization); never the client's Idempotency-Key, which idempotency_middleware.rs settles before a command exists. Metadata separate from operation data enabling: command deduplication (check if command_id already processed), request correlation (trace command through distributed system), audit compliance (who did what when), command ordering (process commands in issued_at loan if needed). Metadata immutable like operation data."
+example = "Middleware supplies MutationClaim. Its claim_id identifies the reservation and committed_resource_id lets the use case recover a completed write if response recording was interrupted."
 
 # Section 9: Fields Overview
 [[sections]]
@@ -115,7 +110,7 @@ required = true
 type = "text"
 description = "High-level overview of command fields organized by category. Group related fields conceptually (operation data, metadata, identifiers). Explain what categories of data the command carries. Note that each individual field must also have its own detailed inline /// comment."
 note = "Each field must also have inline /// comment"
-example = "Contains loan creation operation data and command metadata: Operation data (owner_id UserId bound from AuthenticatedUser for L-138 ownership scoping, book_id BookId of the primary book, note Option<String>, items Vec<LoanItemDto> with book_id/copies/fine_amount_minor per extra item); no command metadata travels in it: the correlation id is the request's (correlation_id_middleware) and idempotency is the middleware's (idempotency_middleware.rs). The fields are public data holders built by into_command. Fields checked by the hand-written command validator before handler processing."
+example = "claim and owner_id bind the operation to a reservation and an authenticated owner. book_id, note and items describe the requested loan."
 
 # Section 10: Generics
 [[sections]]

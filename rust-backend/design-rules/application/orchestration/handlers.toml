@@ -19,10 +19,10 @@ orchestrates_only = "Delegates to domain and services"
 inject_dependencies = "Constructor injection with generics"
 module_error = "Return the module-level ApplicationError (crate::errors::ApplicationError); per-handler error enums are not required"
 ids_via_factory = "Mint new ids with the shared_kernel_domain IdFactory contract (LoanId::from_bytes(id_factory.new_id()))"
-scheduler_job_handlers = "A scheduler job handler is also an application handler: `{JobName}JobHandler` implements `shared_scheduler_domain::interfaces::technical_contracts::JobHandler` (the object-safe `fn handle<'a>(&'a self, job: &'a Job) -> BoxFuture<'a, Result<(), RepositoryError>> + Send`), returns `job_kind() -> &'static str` from a module constant, and is idempotent because the scheduler may deliver the same job twice after a restart. `PlanStepDeadlineJobHandler` is the agent split's one (code-structures/.../application/orchestration/handlers.toml [scheduler_job_handlers])."
+scheduler_job_handlers = "A scheduler job handler is also an application handler: `{JobName}JobHandler` implements `shared_scheduler_domain::interfaces::technical_contracts::JobHandler` (the object-safe `fn handle<'a>(&'a self, job: &'a Job) -> BoxFuture<'a, Result<(), RepositoryError>>`), returns `job_kind() -> &'static str` from a module constant, and is idempotent because the scheduler may deliver the same job twice after a restart. `PlanStepDeadlineJobHandler` is one example (code-structures/.../application/orchestration/handlers.toml [scheduler_job_handlers])."
 event_handlers = "An event handler reacts to another module's event without importing that module: `LoanEventsHandler` subscribes to `LoanCreated`, `LoanCancelled` and `ApprovalDecided` through shared-events-domain and calls the module's own application services; it never calls the publishing module's infrastructure and never writes that module's row. It is idempotent for the same reason a job handler is (module-communication.toml pattern_1_domain_events, pattern_4_agent_split)."
 not_a_second_use_case = "A job or event handler holds no business rule of its own: it loads the aggregate, checks that the work is still needed and delegates to the same application service the HTTP route uses."
-committed_effect = "A handler that saves a change and raises an event records the encoded event in the same database transaction as the save (the lending unit of work's save_loan_with_events, repository-pattern.toml transaction_management) and never publishes it itself: the outbox relay (infrastructure/repositories.toml outbox_relay) is the event's one publisher, so the event is published once, never by the handler and again by the relay, and a broker that fails or stalls never reaches the request. A committed save therefore always answers 2xx, never a 5xx, so idempotency_middleware.rs completes the operation's key and a retry replays the answer instead of releasing the key and running the save again."
+committed_effect = "A handler uses LoanUnitOfWork::save_loan_with_events to commit the loan, the claim's resource id and each encoded event together (repository-pattern.toml transaction_management). Only the relay publishes, using the original event_id for every attempt. Broker outages leave rows pending. If the client response cannot be finalized after commit, the retry recovers the stored result without repeating the mutation or queuing another event."
 
 [dependency_injection]
 style = "generics"
@@ -76,6 +76,9 @@ where
     }
 
     pub async fn handle(&self, command: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+        if let Some(id) = command.claim.committed_resource_id {
+            return Ok(LoanId::from_bytes(id));
+        }
         // ValidationError -> ApplicationError (#[from]); the item count includes the book
         CreateLoanValidator::validate(&command)?;
         // The primary book first, then the extra items, each under a minted ItemId
@@ -86,10 +89,8 @@ where
         // LoanError -> ApplicationError (#[from]); the time is the injected Clock's reading
         let now = self.clock.now();
         let loan = Loan::new(loan_id, command.owner_id, items, command.note, now)?;
-        // RepositoryError -> ApplicationError (#[from]). The loan and the outbox record of its
-        // event commit in one transaction, and the outbox relay publishes the event from that
-        // record: the handler never publishes it, so the event goes out once and a committed
-        // save never answers 5xx
+        // The unit of work commits the loan, the claim result and the encoded event together.
+        // Only the relay publishes the event.
         let event = LoanCreated::from_loan(
             &loan,
             EventId::from_bytes(self.id_factory.new_id()),
@@ -98,9 +99,10 @@ where
         let payload = self.events.serialize(&event)?;
         self.unit_of_work
             .save_loan_with_events(
+                command.claim.claim_id,
                 command.owner_id,
                 &loan,
-                &[OutboxEvent::new(event.event_type(), payload.as_str())],
+                &[OutboxEvent::new(event.event_id, event.event_type(), payload)],
             )
             .await?;
         Ok(loan.id())

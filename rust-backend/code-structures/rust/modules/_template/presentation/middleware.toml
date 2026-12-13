@@ -108,7 +108,7 @@ secondary_sort = "alphabetical"
 # DOCUMENTATION
 # ============================================================
 [documentation]
-comment_structure_ref = "comment-structures/modules/_template/presentation/middleware/"
+comment_structure_ref = "comment-structures/presentation/middleware/"
 use_comment_structure = true
 
 # ============================================================
@@ -1661,7 +1661,7 @@ use shared_crypto_application::Hasher;
 use shared_identity_application::dtos::{DeviceId, Principal};
 use shared_web_presentation::axum::{
     body::{Body, to_bytes},
-    extract::{Request, State},
+    extract::{MatchedPath, Request, State},
     http::{HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -1687,7 +1687,7 @@ pub enum ReplayPolicy {
 }
 
 /// The state of idempotency_middleware: the record store, the hasher of the request fingerprint,
-/// the task spawner a claimed request runs on, the ticker that renews a running claim's lease and
+/// the spawner for settlement, the ticker that renews the running claim's lease and
 /// the route group's replay policy, built by the composition root (src/server/ wiring).
 #[derive(Clone)]
 pub struct IdempotencyMiddleware {
@@ -1695,7 +1695,7 @@ pub struct IdempotencyMiddleware {
     store: Arc<dyn IdempotencyStore>,
     /// The SHA-256 of the route path and the body (shared_crypto_application::Hasher)
     hasher: Arc<dyn Hasher>,
-    /// Runs a claimed request, and the settling of its claim, as tasks of their own
+    /// Spawns one settlement task that owns and polls the handler future
     tasks: Arc<dyn TaskSpawner<Response>>,
     /// Ticks while a claimed request runs, so its claim's lease is renewed
     tickers: Arc<dyn TickerFactory>,
@@ -1721,20 +1721,9 @@ impl IdempotencyMiddleware {
     }
 }
 
-/// Runs every authenticated client-tree POST once per (device, Idempotency-Key): the first
-/// request claims the key and its answer is recorded; the same key and body replay that answer
-/// (Replay), and a different body, another route or a repeat after a credential route answered
-/// (NoCopy) answer 409 IDEMPOTENCY_CONFLICT without running the handler, while the same key and
-/// body still running answers the retryable 503 BACKEND_UNAVAILABLE so the client retries
-/// instead of treating it as a conflict. The claimed request runs as a task of its own that
-/// settles the claim, so a client that disconnects or times out never stops it half-way: an
-/// operation that committed records its answer and the retry replays it. While it runs, it
-/// renews the claim's lease, so a request slower than one lease keeps its key instead of letting
-/// a retry start the operation again; a claim whose lease was still lost to a retry (a stalled
-/// process) does not record its answer, and the client gets the retryable 503. A 5xx, a 429 or a
-/// panic is no answer: the key is given back, so a retry runs again and re-evaluates the rate
-/// limit; a crash leaves the claim to its 30-second lease. A missing or malformed key is 400
-/// VALIDATION_FAILED, a store outage 503.
+/// Claims the verified device's key for this route and body. A retry replays an answer,
+/// recovers a committed resource or waits for a live lease (503). Reusing a key for a
+/// different fingerprint or a consumed credential returns 409. Invalid keys return 400.
 pub async fn idempotency_middleware(
     State(state): State<Arc<IdempotencyMiddleware>>,
     request: Request,
@@ -1775,8 +1764,8 @@ pub async fn idempotency_middleware(
         code: ERR_BACKEND_UNAVAILABLE,
     };
     let claim = state.store.claim(device, &key, body_hash).await;
-    let claim_id = match claim.map_err(unavailable)? {
-        IdempotencyClaim::Claimed { claim_id } => claim_id,
+    let claim = match claim.map_err(unavailable)? {
+        IdempotencyClaim::Claimed(claim) => claim,
         IdempotencyClaim::InFlight => {
             // The same body is still running under its lease: a retryable answer, never
             // IDEMPOTENCY_CONFLICT, which the registry reserves for a different body or a
@@ -1796,22 +1785,28 @@ pub async fn idempotency_middleware(
         }
     };
 
-    // The handler and the settling of its claim run as a task of their own: a client that
-    // disconnects or gives up at its timeout only stops this request waiting, never the
-    // operation half-way, so an operation that committed always records its answer
-    let request = Request::from_parts(parts, Body::from(bytes));
-    let settled = settle(Arc::clone(&state), device, key, claim_id, request, next);
+    // A committed credential cannot be minted again, even if its first response was lost.
+    if state.policy == ReplayPolicy::NoCopy && claim.committed_resource_id.is_some() {
+        return Err(ApiError::Conflict {
+            code: ERR_IDEMPOTENCY_CONFLICT,
+        });
+    }
+
+    // Only settlement is detached from the client. The handler belongs to that task.
+    let mut request = Request::from_parts(parts, Body::from(bytes));
+    request.extensions_mut().insert(claim);
+    let settled = settle(Arc::clone(&state), device, key, claim.claim_id, request, next);
     state
         .tasks
         .spawn(Box::pin(settled))
         .await
-        .map_err(|_| ApiError::InternalServerError)
+        .map_err(|_| ApiError::ServiceUnavailable {
+            code: ERR_BACKEND_UNAVAILABLE,
+        })
 }
 
-/// Runs a claimed request as a task of its own and settles its claim from how it ended: an
-/// answer is recorded, and a 5xx, a 429, a panic or a cancelled task gives the key back. It
-/// renews the claim's lease while the handler runs, so only a stalled or dead process loses the
-/// key. It runs detached from the client's connection, so a disconnect never skips the settling.
+/// Disconnects leave settlement running. If it panics, the next attempt can reclaim the
+/// expired lease and recover any committed effect. The handler cannot outlive settlement.
 async fn settle(
     state: Arc<IdempotencyMiddleware>,
     device: DeviceId,
@@ -1820,62 +1815,41 @@ async fn settle(
     request: Request,
     next: Next,
 ) -> Response {
-    // The handler and a renewal ticker race: a tick renews the lease on the database clock, and
-    // the handler's answer ends the loop. Dropping the handler's answer future only detaches the
-    // task, which still runs to its end (the TaskSpawner contract).
-    let mut running = state.tasks.spawn(Box::pin(next.run(request)));
+    let unavailable = || ApiError::ServiceUnavailable {
+        code: ERR_BACKEND_UNAVAILABLE,
+    }.into_response();
+    let mut running = Box::pin(next.run(request));
     let mut renewals = state
         .tickers
         .every(Duration::from_secs(IDEMPOTENCY_LEASE_RENEW_SECONDS));
-    let ended = loop {
-        // One tick per iteration: the ticker is borrowed only for the race, so the next
-        // iteration can ask for the following tick
-        let mut renewal = renewals.tick();
-        match race(&mut running, &mut renewal).await {
-            RaceOutcome::First(ended) => break ended,
+    let response = loop {
+        match race(&mut running, renewals.tick()).await {
+            RaceOutcome::First(response) => break response,
             RaceOutcome::Second(()) => match state.store.renew(device, &key, claim_id).await {
                 Ok(ClaimWrite::Written) => continue,
-                Ok(ClaimWrite::Lost) => {
-                    // Renewal came after the lease ran out and a retry reclaimed the key: this
-                    // claim owns nothing, so its answer must not be reported as final. The
-                    // handler task keeps running detached; the client gets the retryable 503
-                    // and its next retry follows the claim that now owns the key.
-                    return ApiError::ServiceUnavailable {
-                        code: ERR_BACKEND_UNAVAILABLE,
-                    }
-                    .into_response();
+                Ok(ClaimWrite::Lost) | Err(_) => {
+                    // Cancel the handler. A transaction already sent to the database is also
+                    // fenced by claim_id and writes its resource id in the same commit.
+                    drop(running);
+                    return unavailable();
                 }
-                // A store outage is logged by the store: stop renewing and let the handler
-                // finish; the completion below reports the outage and leaves the key to its
-                // lease
-                Err(_) => break running.await,
             },
         }
     };
 
-    let response = match ended {
-        // A 2xx, 3xx or 4xx other than 429 is the operation's answer and is recorded. A 5xx and
-        // a 429 are transient: a retry must re-run the handler, and a rate limit must be
-        // re-evaluated, so its Retry-After is current and never replayed stale.
-        Ok(response) if !is_transient(response.status()) => response,
-        ended => {
-            // No answer to keep: the key is given back at once so a retry runs again. A failed
-            // release is logged by the store and leaves the key to its renewed lease; the 5xx or
-            // 429 (a 500 for a panic) still reaches the client
-            let _released = state.store.release(device, &key, claim_id).await;
-            return ended.unwrap_or_else(|_| ApiError::InternalServerError.into_response());
-        }
-    };
+    if is_transient(response.status()) {
+        // A transient failure before commit frees the key. A committed result survives even
+        // if the database connection failed during COMMIT.
+        return match state.store.release(device, &key, claim_id).await {
+            Ok(ClaimWrite::Written) => response,
+            Ok(ClaimWrite::Lost) | Err(_) => unavailable(),
+        };
+    }
 
-    // The answer is recorded: its status always, its body only where it may be replayed. A
-    // failed record is logged by the store and leaves the claim unanswered: a retry answers the
-    // retryable 503 while the lease runs and may run the operation again after it, while this
-    // answer still reaches the client. A lost claim (the lease ran out before this record) is
-    // not this request's to complete: the answer is not durable, so it fails retryably instead
-    // of reading as final
+    // Give the caller a final answer only after the fenced completion succeeds.
     let (parts, body) = response.into_parts();
     let Ok(bytes) = to_bytes(body, MAX_JSON_BODY_BYTES).await else {
-        return ApiError::InternalServerError.into_response();
+        return unavailable();
     };
     let stored = match state.policy {
         ReplayPolicy::Replay => Some(bytes.as_ref()),
@@ -1887,39 +1861,32 @@ async fn settle(
         .await;
     match complete {
         Ok(ClaimWrite::Written) => Response::from_parts(parts, Body::from(bytes)),
-        Ok(ClaimWrite::Lost) => ApiError::ServiceUnavailable {
-            code: ERR_BACKEND_UNAVAILABLE,
-        }
-        .into_response(),
-        Err(_) => Response::from_parts(parts, Body::from(bytes)),
+        Ok(ClaimWrite::Lost) | Err(_) => unavailable(),
     }
 }
 
-/// Whether a status is transient: a 5xx or a 429 is not an answer to keep, because a retry must
-/// run the handler again and re-evaluate the failure or the rate limit.
+/// Never cache transient errors or a previous rate limit's Retry-After.
 fn is_transient(status: StatusCode) -> bool {
     status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
 }
 
-/// The budget the body is buffered under before the handler sees it. A multipart route buffers
-/// under its own multipart budget (covers: the audio part; decide: the JSON request part beside
-/// its image part), never under the JSON limit, which a legal upload may exceed; every other
-/// route keeps MAX_JSON_BODY_BYTES. The route's DefaultBodyLimit still enforces its own limit
-/// when the handler reads the parts.
+/// Use the route template after routing. The URI has a concrete task id where
+/// PATH_STEPS_DECIDE has {task_id}. DefaultBodyLimit caps the whole form and the
+/// handler checks each field as it reads it.
 fn body_limit(parts: &Parts) -> usize {
     let multipart = parts
         .headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with(MULTIPART_FORM_DATA));
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case(MULTIPART_FORM_DATA));
     if !multipart {
         return MAX_JSON_BODY_BYTES;
     }
-    match parts.uri.path() {
-        PATH_COVERS => MAX_AUDIO_CHUNK_BYTES,
-        PATH_STEPS_DECIDE => MAX_JSON_BODY_BYTES.saturating_add(MAX_GRID_IMAGE_BYTES),
-        // A multipart body on a route the product did not declare as multipart keeps the JSON
-        // limit; the route's extractor rejects it anyway
+    match parts.extensions.get::<MatchedPath>().map(MatchedPath::as_str) {
+        Some(PATH_COVERS) => MAX_AUDIO_CHUNK_BYTES,
+        Some(PATH_STEPS_DECIDE) => MAX_JSON_BODY_BYTES.saturating_add(MAX_GRID_IMAGE_BYTES),
+        // A missing match or a multipart body on any other route keeps the JSON limit.
         _ => MAX_JSON_BODY_BYTES,
     }
 }

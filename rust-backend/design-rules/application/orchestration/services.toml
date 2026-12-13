@@ -44,62 +44,36 @@ check = """
 
 [example]
 code = """
-// crates/lending/application/src/orchestration/services/loan_services.rs (excerpt: the full
-// LoanUseCases, with the create, get, list and bulk-cancel use cases, is code-structures
-// application/orchestration/services.toml loan_service_examples)
-use lending_domain::interfaces::repositories::LoanRepository;
-use lending_domain::models::types::identifiers::LoanId;
-use shared_kernel_domain::{BoxFuture, Clock, IdFactory, UserId};
+// Excerpt from loan_service_examples in application/orchestration/services.toml.
+// POST PATH_LOAN_RETURN delegates to this use case. Bulk cancellation stays on the CLI.
+use lending_domain::events::LoanCreated;
+use lending_domain::interfaces::repositories::{LoanRepository, LoanUnitOfWork};
+use lending_domain::interfaces::technical_contracts::EventSerializerPort;
+use shared_kernel_domain::{BoxFuture, Clock, IdFactory};
 
 use crate::dtos::LoanDto;
 use crate::errors::ApplicationError;
-use crate::messages::commands::CancelLoanCommand;
-use crate::transformation::mappers::LoanMapper;
+use crate::messages::commands::ReturnLoanCommand;
 
-// Uses generics for zero-cost abstraction (compile-time monomorphization); the composition root
-// hands it to LoanApplicationService as the Arc<dyn LoanUseCase<..>> companion form
-pub struct LoanUseCases<R, I, C>
+impl<R, S, I, C> LoanUseCase<ReturnLoanCommand, LoanDto> for LoanUseCases<R, S, I, C>
 where
-    R: LoanRepository,
+    R: LoanRepository + LoanUnitOfWork,
+    S: EventSerializerPort<LoanCreated>,
     I: IdFactory,
     C: Clock,
 {
-    loans: R,
-    ids: I,
-    clock: C,
-    mapper: LoanMapper,
-}
-
-impl<R, I, C> LoanUseCases<R, I, C>
-where
-    R: LoanRepository,
-    I: IdFactory,
-    C: Clock,
-{
-    async fn cancel_one(
-        &self,
-        owner: UserId,
-        loan_id: LoanId,
-        reason: Option<String>,
-    ) -> Result<LoanDto, ApplicationError> {
-        let mut loan = self.loans.get_by_id(owner, loan_id).await?; // ✅ owner-scoped (L-138)
-        // ✅ Domain logic in the aggregate (LoanError via #[from]): one transition that records
-        // the reason and advances the version once, so the save updates the loaded row
-        loan.cancel(reason, self.clock.now())?;
-        self.loans.save(owner, &loan).await?; // ✅ save(owner, &Loan)
-        Ok(self.mapper.to_dto(&loan))
-    }
-}
-
-impl<R, I, C> LoanUseCase<CancelLoanCommand, LoanDto> for LoanUseCases<R, I, C>
-where
-    R: LoanRepository,
-    I: IdFactory,
-    C: Clock,
-{
-    fn run(&self, command: CancelLoanCommand) -> BoxFuture<'_, Result<LoanDto, ApplicationError>> {
-        // The HTTP route records no reason; the bulk command passes its --reason
-        Box::pin(self.cancel_one(command.user_id, command.loan_id, None))
+    fn run(&self, command: ReturnLoanCommand) -> BoxFuture<'_, Result<LoanDto, ApplicationError>> {
+        Box::pin(async move {
+            let mut loan = self.loans.get_by_id(command.user_id, command.loan_id).await?;
+            // The fingerprint includes this loan's path. A recovered return is read-only.
+            if command.claim.committed_resource_id.is_none() {
+                loan.mark_returned(self.clock.now())?;
+                self.loans
+                    .save_loan_with_events(command.claim.claim_id, command.user_id, &loan, &[])
+                    .await?;
+            }
+            Ok(self.mapper.to_dto(&loan))
+        })
     }
 }
 """

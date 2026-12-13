@@ -45,7 +45,7 @@ name = "Field Data Source"
 required = true
 type = "text"
 description = "Where this field's data or configuration originates. Explain configuration loading, URL construction, credential management, and service discovery."
-example = "Base URL loaded from environment-specific configuration: PAYMENT_PROVIDER_ADAPTER_URL env var (prod: https://api.fine-payment.prod.example.com/v2, staging: https://api.fine-payment.staging.example.com/v2, dev: http://localhost:8080). URL validated at startup via Url::parse() ensuring valid scheme (https in prod, http allowed in dev) and reachable host. Authentication token loaded from AWS Secrets Manager in prod (secret: fine-payment-provider/api-key rotated monthly), from .env file in dev (PAYMENT_API_KEY), wrapped in SecretString preventing plain-text logging. Timeout configuration from config/clients.toml [fine_payment_provider_adapter] section: connect_timeout=5s, request_timeout=30s with environment overrides. Service discovery: base URL may include service mesh endpoint (e.g., http://fine-payment-provider.svc.cluster.local) resolved via Kubernetes DNS."
+example = "At startup the payment client configuration reads {PROJECT}_PAYMENT_PROVIDER_ADAPTER_URL through ENV_PAYMENT_PROVIDER_ADAPTER_URL and {PROJECT}_PAYMENT_API_KEY through ENV_PAYMENT_API_KEY. The owning infrastructure crate defines both constants. Validate the endpoint and wrap the credential in SecretString before constructing the client."
 
 # Section 4: Field Initialization
 [[sections]]
@@ -54,7 +54,7 @@ name = "Field Initialization"
 required = true
 type = "text"
 description = "How and when this field is initialized. Explain client construction, connection pool setup, middleware configuration, and readiness verification."
-example = "Initialized at application startup in infrastructure setup phase: (1) Load configuration from env vars + config files, (2) Build shared_http_infrastructure::reqwest::Client via ClientBuilder: client = shared_http_infrastructure::reqwest::Client::builder().timeout(Duration::from_secs(30)).connect_timeout(Duration::from_secs(5)).pool_max_idle_per_host(10).user_agent(\"LoanService/1.2.3\").default_headers(headers).build()?, (3) Parse and validate base URL: base_url = Url::parse(&env::var(\"PAYMENT_PROVIDER_ADAPTER_URL\")?), (4) Load authentication token from secret manager: api_key = SecretString::from_secret_manager(\"fine-payment-provider/api-key\").await?, (5) Initialize retry policy: retry_policy = RetryPolicy::exponential(initial=200ms, max=5s, retries=3), (6) Construct client struct with all fields, wrap in Arc for sharing. Health check at startup: client.get(base_url.join(\"/health\")).send().await verifies service reachability before accepting traffic. Initialization failure: if service unreachable, logs warning and continues (graceful degradation), if invalid URL/credentials, fails startup fast."
+example = "Bootstrap loads the client settings from the environment, validates the endpoint and required credential, and passes them to the constructor. Build the shared_http_infrastructure::reqwest::Client once with the configured timeout and connection pool limits. The application shares the resulting client for the lifetime of the process."
 
 # Section 5: Usage Context
 [[sections]]
@@ -71,14 +71,13 @@ order = 6
 name = "Configuration Source"
 required = true
 type = "text"
-description = "Where configuration for this field comes from. Explain config files, environment variables, secret management, and environment-specific settings."
+description = "Document each {PROJECT}_{NAME} key, its ENV_{NAME} constant and any DEFAULT_{NAME} fallback. Explain how the client keeps credentials out of diagnostics."
 common_values = [
-    "Environment variables: SERVICE_BASE_URL, SERVICE_API_KEY with validation",
-    "Loaded from environment variables only; there is no config file (D28)",
-    "AWS Secrets Manager in production, .env file in development/test",
-    "Service mesh discovery: URL from Kubernetes DNS or Consul"
+    "Required endpoint and credential read through ENV_PAYMENT_PROVIDER_ADAPTER_URL and ENV_PAYMENT_API_KEY",
+    "Optional timeout read through ENV_PAYMENT_PROVIDER_ADAPTER_TIMEOUT with DEFAULT_PAYMENT_PROVIDER_ADAPTER_TIMEOUT",
+    "A test supplies a client configuration directly"
 ]
-example = "Configuration comes from environment variables only (D28: no config file): (1) PAYMENT_PROVIDER_ADAPTER_URL (required), PAYMENT_PROVIDER_ADAPTER_TIMEOUT (optional), PAYMENT_PROVIDER_ADAPTER_MAX_RETRIES (optional), PAYMENT_PROVIDER_ADAPTER_POOL_SIZE (optional), PAYMENT_API_KEY_SECRET_ARN (required in prod), (2) no file layer: nothing is read from disk, (3) Secrets loaded via AWS SDK: SecretString::from_arn(&secret_arn) for API key with automatic rotation support, client refreshes credentials every hour, (4) Feature flags: ENABLE_PAYMENT_RETRY (controls retry behavior), PAYMENT_CLIENT_VERSION (v1 vs v2 API endpoint). Environment-specific: prod uses HTTPS + mTLS + rotated credentials from Secrets Manager, dev uses HTTP + static API key from .env, test uses in-memory mock client. Validation at startup: base_url must have https scheme in prod (enforced), API key must not be empty string."
+example = "Configuration comes from environment variables only (D28). from_env reads each {PROJECT}_{NAME} through the corresponding ENV_{NAME} constant. Optional client settings use the adjacent DEFAULT_{NAME} constants. A missing endpoint or API key stops startup with an error naming the key. Neither diagnostics nor Debug output includes the credential."
 
 # Section 7: Connection Management
 [[sections]]
@@ -138,13 +137,13 @@ order = 12
 name = "Lifecycle and Initialization"
 required = true
 type = "text"
-description = "When and how this field is initialized and its lifetime scope. Explain startup, connection establishment, health checks, credential rotation, graceful shutdown, and resource cleanup."
+description = "Describe when the client reads settings, how long it shares connections and how shutdown releases resources."
 common_values = [
     "Initialized at application startup with eager health check, lives entire program lifetime",
     "Lazy initialization on first client operation with connection pool warmup",
     "Per-request scope with connection acquisition from shared pool and release after operation"
 ]
-example = "Initialized at application startup during infrastructure bootstrap: (1) Load configuration: base URL from PAYMENT_PROVIDER_ADAPTER_URL, timeouts from config file, (2) Load credentials: API key from AWS Secrets Manager with automatic refresh every hour via background task (shared_async_infrastructure::tokio::spawn(refresh_credentials_loop)), (3) Build shared_http_infrastructure::reqwest::Client with configuration, (4) Health check: client.get(base_url.join(\"/health\")).send().await validates service reachability and authentication before app starts accepting traffic, (5) Warmup connection pool: client sends dummy request to establish connection proactively reducing first request latency, (6) Client wrapped in Arc and registered in AppState. Lifetime: entire application runtime - client maintained until graceful shutdown, connection pool persists. Credential rotation: background task checks secret version every hour, if new version available, creates new SecretString and updates client field using Arc<RwLock<SecretString>> for atomic credential swap without client reconstruction. Graceful shutdown: on SIGTERM, client closes idle connections (no abrupt connection termination), allows in-flight requests to complete (timeout 30s), drops connection pool cleaning up resources. Startup failure modes: if gateway unreachable, logs warning and initializes client anyway (graceful degradation, circuit breaker will handle runtime failures), if credentials unavailable, fails startup fast with authentication error. Background resources: client spawns async tasks (tokio via shared_async_infrastructure) for connection keep-alive, DNS refresh, credential rotation - tasks terminated on client drop during shutdown."
+example = "Bootstrap reads the project-prefixed settings once, validates them and builds the shared HTTP client before serving traffic. Requests reuse the client and its connection pool. To rotate the credential, supply the new environment value at the next startup. Shutdown drains in-flight requests before dropping the client."
 
 # Stakeholder Metadata Sections
 

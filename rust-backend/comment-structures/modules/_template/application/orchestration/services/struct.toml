@@ -16,9 +16,9 @@ order = 1
 name = "Purpose"
 required = true
 type = "text"
-description = "Comprehensive explanation of what use case this service orchestrates and why it exists. Include: (1) what business use case this service handles, (2) what domain aggregates/entities it coordinates, (3) what infrastructure services it uses (repositories, event publishers), (4) what application workflow it implements, (5) how it implements domain service or business contract interfaces if applicable. This is the 'WHAT and WHY' from an application orchestration perspective. Minimum 80 words to ensure comprehensive coverage."
+description = "Comprehensive explanation of what use case this service orchestrates and why it exists. Include: (1) what business use case this service handles, (2) what domain aggregates/entities it coordinates, (3) what infrastructure services it uses (repositories, units of work, event serializers), (4) what application workflow it implements, (5) how it implements domain service or business contract interfaces if applicable. This is the 'WHAT and WHY' from an application orchestration perspective. Minimum 80 words to ensure comprehensive coverage."
 validation = "min_length:80"
-example = """Application service orchestrating the 'Create Loan' use case in the loan management workflow. Implements CreateLoanService interface from domain/interfaces/services/. Coordinates Loan aggregate creation using domain factories, persists loans via LoanRepository, publishes domain events via EventPublisher, and manages transactional consistency across the workflow. Encapsulates the complete create loan workflow including: validating account eligibility, generating loan ID via infrastructure factory, constructing Loan aggregate with business rules enforcement, persisting loan to database, publishing LoanCreated event for downstream consumers, and handling rollback on failures. Serves as entry point for presentation layer (REST API, message handlers) to execute loan creation without knowing infrastructure details. Ensures use case executes with proper error handling, transaction management, and event publication following application layer responsibilities. Provides clear separation between presentation concerns (HTTP request handling) and business logic (Loan aggregate invariants)."""
+example = "LoanUseCases coordinates loan creation for LoanApplicationService. The controller binds the authenticated owner and the middleware's MutationClaim when converting the request. The use case first checks whether an earlier attempt already committed the loan. If so, it retrieves that owner's loan and returns its DTO without repeating the mutation. A new command goes through input validation, item mapping and aggregate construction. The unit of work commits the loan, its encoded LoanCreated outbox event and the resource id on the claim together. A separate relay delivers the event."
 
 # Section 2: Use Case Responsibilities
 [[sections]]
@@ -29,18 +29,10 @@ type = "list"
 item_prefix = "- "
 description = "Specific application-level responsibilities this service handles for the use case. Focus on workflow orchestration, not domain logic. List what this service coordinates, validates at application level, and ensures across the workflow."
 example = """
-- Orchestrate Loan aggregate creation workflow coordinating domain factory, repository, and event
-  publisher
-- Validate application-level preconditions (account exists, account not blocked) before invoking
-  domain logic
-- Manage transactional boundaries ensuring loan persistence and event publication occur atomically
-  or rollback together
-- Coordinate infrastructure services in correct sequence (generate ID → create aggregate → validate
-  → persist → publish events)
-- Translate presentation layer requests (DTOs, API models) into domain operations on aggregates
-- Handle cross-cutting concerns (logging use case execution, recording metrics, audit trail)
-- Ensure idempotency for use case execution preventing duplicate loan creation on retry
-- Manage error translation from domain/infrastructure errors to application-specific error responses
+- Recover a committed loan by owner and resource id before performing new work
+- Validate fresh commands, map their items and construct the aggregate
+- Encode LoanCreated and pass the event with the loan and claim id to the unit of work
+- Return the mapped loan or propagate the typed application error
 """
 
 # Section 3: Domain Coordination
@@ -50,7 +42,7 @@ name = "Domain Coordination"
 required = true
 type = "text"
 description = "How this service coordinates domain models and enforces business rules. Explain which domain aggregates/entities are involved, what domain services are called, what business invariants are maintained, and how domain logic is orchestrated. Focus on application-level coordination of domain concepts."
-example = "Coordinates Loan aggregate lifecycle from creation to persistence. Calls LoanFactory domain service to construct valid Loan with all business invariants enforced (the minimum loan items, a valid loan period, account eligibility). Ensures Loan aggregate created in valid state before persistence attempted. Does NOT implement business rules (domain handles that) - instead orchestrates domain operations in correct workflow sequence. Invokes Loan.add_item() for each borrowed item maintaining loan total consistency. Delegates business validation to Loan aggregate (Loan.validate()) before persistence. Manages Loan aggregate state transitions coordinating with infrastructure for persistence and events."
+example = "Loan::new validates the owner's loan items and optional note. LoanCreated::from_loan takes the resulting aggregate, a new EventId and the same creation timestamp."
 
 # Section 4: Infrastructure Dependencies
 [[sections]]
@@ -61,16 +53,9 @@ type = "list"
 item_prefix = "- "
 description = "Infrastructure services this application service depends on to execute the use case. List repositories, adapters, factories, and other infrastructure components required, explaining what each provides and how it's used in the workflow."
 example = """
-- `loan_repository: R where R: LoanRepository`: Generic repository for Loan aggregate persistence
-  (compile-time monomorphization)
-- `loan_factory: F where F: LoanFactory`: Generic factory for Loan aggregate creation with
-  infrastructure dependencies wired
-- `event_publisher: E where E: EventPublisher`: Generic event publisher for domain events to message
-  broker
-- `account_summary_port: A where A: AccountSummaryPort`: Shared read-model query port
-  (shared-contracts-application; never another module's repository) for account eligibility checks
-- `transaction_manager: T where T: TransactionManager`: Generic transaction manager for atomic
-  repository operations
+- `loans: R` implements LoanRepository and LoanUnitOfWork for owner-scoped reads and atomic writes
+- `events: S` implements EventSerializerPort<LoanCreated> for the outbox payload
+- `ids: I` and `clock: C` provide IdFactory and Clock
 """
 
 # Section 5: Workflow Description
@@ -80,7 +65,7 @@ name = "Workflow Description"
 required = true
 type = "text"
 description = "Step-by-step description of the use case workflow this service orchestrates. Explain the sequence of operations, decision points, error handling, and transaction boundaries. This is the 'HOW' - the application workflow strategy."
-example = "Workflow: (1) Validate input DTO (the extra items within the item limit, each with copies in range), (2) Begin application transaction via transaction_manager, (3) Validate account eligibility via shared-contracts-application account_summary_port.get_summary() (read model, never another module's repository), (4) Create Loan aggregate via loan_factory.create_loan() with validated inputs (domain factory enforces business rules), (5) Validate Loan aggregate state via loan.validate() ensuring all invariants satisfied, (6) Persist Loan via loan_repository.save(owner_id, &loan) within transaction (L-138), (7) Publish LoanCreated event via event_publisher.publish() within same transaction, (8) Commit transaction if all steps succeed, (9) Rollback transaction on any failure returning appropriate error. Error handling: missing account returns ApplicationError::Repository(RepositoryError::NotFound { resource: NotFoundResource::Loan }), LoanError from the domain is wrapped as ApplicationError::Loan, invalid input returns ApplicationError::Validation(ValidationError), RepositoryError triggers transaction rollback and is wrapped as ApplicationError::Repository (all via #[from])."
+example = "If command.claim.committed_resource_id is present, load the owner's loan via get_by_id(command.owner_id, LoanId::from_bytes(id)) and return its DTO before minting ids or creating an event. Otherwise validate the command, map the items, call Loan::new and build LoanCreated::from_loan with a fresh EventId. Encode the event before calling save_loan_with_events and return the mapped loan after commit."
 
 # Section 6: Transaction Management
 [[sections]]
@@ -92,12 +77,11 @@ allow_none = true
 none_meaning = "N/A - no transactional requirements"
 description = "How this service manages transactional boundaries and ensures consistency. Explain what operations are transactional, what isolation level is used, how rollback is handled, and what consistency guarantees are provided."
 common_values = [
-    "Uses TransactionManager for atomic repository and event operations with rollback on errors",
-    "Wraps use case in single transaction ensuring all-or-nothing execution",
+    "Passes the claim, loan and events to the lending unit of work for a single commit",
     "No explicit transactions - single repository operation provides atomicity",
     "N/A - no transactional requirements (read-only service)"
 ]
-example = "Uses TransactionManager with Read Committed isolation to wrap loan creation workflow in atomic transaction. Transaction scope includes: loan persistence via repository.save() and event publication via event_publisher.publish(). Both operations must succeed or both rollback ensuring consistency (loan never persisted without corresponding event). Transaction committed only after all infrastructure operations complete successfully. Rollback triggered automatically on any error (repository failure, event publishing failure, validation error). Ensures no partial state where loan exists in database but event not published, preventing inconsistent system state."
+example = "LoanUnitOfWork::save_loan_with_events commits the loan, its outbox record and the loan id on the claim together. An expired, replaced or already committed claim rolls back every write. Only the outbox relay publishes the event after commit."
 
 # Section 7: Error Handling
 [[sections]]
@@ -106,7 +90,7 @@ name = "Error Handling"
 required = true
 type = "text"
 description = "Application-level error management strategy. Explain what errors can occur (domain errors, infrastructure errors, validation errors), how they're handled, what error types are returned to presentation layer, and any error recovery mechanisms."
-example = "Returns Result<LoanDto, ApplicationError> with the module-level variants: ApplicationError::Validation(ValidationError) for input validation failures (field + message), ApplicationError::Repository(RepositoryError::NotFound { resource: NotFoundResource::Loan }) for account not found, ApplicationError::Loan(LoanError) for domain business-rule failures (wrapped via #[from]), ApplicationError::Repository(RepositoryError) for persistence failures (NotFound/Conflict/Unavailable, wrapped via #[from]). Example: LoanError::InvalidStatus becomes ApplicationError::Loan(LoanError::InvalidStatus). Technical context is logged by the infrastructure adapter via shared_observability_infrastructure; RepositoryError itself carries no technical strings. No automatic retry - caller (presentation layer) decides retry strategy based on error type."
+example = "ValidationError, LoanError and RepositoryError propagate through ApplicationError via #[from]. An encoding failure occurs before persistence. A failed unit of work leaves no partial save."
 
 # Section 8: Input Validation
 [[sections]]
@@ -115,7 +99,7 @@ name = "Input Validation"
 required = true
 type = "text"
 description = "Application-level input validation before domain operations. Explain what inputs are validated (DTOs from presentation layer), what validations are performed (format, presence, basic constraints), and how validation errors are returned. Distinguish from domain validation."
-example = "Validates CreateLoanCommand built by presentation from its CreateLoanRequest (presentation/requests) via request.into_command(user.user_id()): (1) owner_id bound strictly from AuthenticatedUser (never from the client request body, L-138), (2) book_id parsed (decoded from its UUID string by presentation via shared_id_application::parse), (3) the extra items within the item limit with the primary book counted, each with copies in 1..=MAX_COPIES and a fine total that fits integer minor units. Application validation focuses on input format and technical constraints, NOT business rules. Business rules validated by domain (Loan aggregate checks the item limit, duplicate books and the total limit). Returns ValidationError { field: 'items', message: 'too many items' } for the client (wrapped as ApplicationError::Validation). Prevents invalid inputs from reaching domain layer reducing domain complexity."
+example = "Presentation calls request.into_command(user.user_id(), claim) on CreateLoanRequest. The authenticated principal supplies owner_id and middleware supplies the MutationClaim. On a fresh claim CreateLoanValidator checks the item limit and copies before the mapper builds domain items."
 
 # Section 9: Output Transformation
 [[sections]]
@@ -141,7 +125,7 @@ common_values = [
     "Includes blocking database calls - typical latency 50-200ms suitable for synchronous API",
     "Caches account data to avoid repeated lookups within same use case execution"
 ]
-example = "Workflow O(n) complexity where n is number of loan borrowed items (loop adding items to aggregate). Includes async I/O: account_summary_port.get_summary() (~10ms), loan_factory.create_loan() (~1ms), loan_repository.save() (~30ms), event_publisher.publish() (~20ms). Total latency ~70ms typical, suitable for synchronous REST API (<200ms SLA). Database calls dominate latency - repository operations account for ~40ms. Could optimize with parallel account summary lookup and loan creation if account validation independent, reducing latency ~20%. Event publishing uses async infrastructure but service waits for ack ensuring delivery guarantee (adds ~20ms latency but prevents event loss). Throughput limited by database connection pool - supports ~500 loans/second per service instance with 10-connection pool."
+example = "Loan creation maps n items in O(n) and commits once. Recovery reads the owner's existing loan. The request never waits for broker delivery."
 
 # Section 11: Thread Safety
 [[sections]]
@@ -156,7 +140,7 @@ common_values = [
     "No shared mutable state - each request independent",
     "Not thread-safe - must be used from single thread or protected with mutex"
 ]
-example = "Thread-safe - service immutable after construction with generic infrastructure dependencies (R, F, E, T all implement Send + Sync). Service itself wrapped in Arc for thread-safe sharing: Arc<CreateLoanService<R, F, E, T>>. Multiple threads can invoke execute() concurrently without coordination. Each request executes independently with isolated transaction scope preventing cross-request interference. Generic dependencies responsible for their own thread safety - repositories use connection pooling, event publisher uses thread-safe producer. No shared mutable state between requests. Loan aggregates created per-request and owned exclusively by executing thread. Safe to share service instance across request handler threads in web server."
+example = "LoanUseCases shares Send + Sync dependencies. Its methods hold no mutable request state between calls."
 
 # Section 12: Testing Support
 [[sections]]
@@ -165,7 +149,7 @@ name = "Testing Support"
 required = true
 type = "text"
 description = "How this service supports testing through dependency injection and design. Explain what dependencies can be mocked, how test doubles are injected, what testing capabilities this enables (unit tests without infrastructure, integration tests with test doubles)."
-example = "Supports comprehensive testing via constructor injection with generic type parameters. Unit tests inject mock types directly: CreateLoanService::<MockLoanRepository, StubEventPublisher, SpyTransactionManager, _>::new(mock_repo, stub_pub, spy_tx, ...). No Arc wrapping needed for mocks - generics enable direct injection. Compile-time verification that mocks implement required traits. Example test: let service = CreateLoanService::new(MockLoanRepository::succeeds(), SpyEventPublisher::new()) enables testing use case workflow independent of infrastructure. Integration tests can inject real repository with test database for end-to-end validation. Dependency injection enables testing error paths: inject FailingRepository to verify rollback behavior, inject SlowRepository to test timeout handling."
+example = "Inject a fake repository and unit of work, serializer, IdFactory and Clock. Verify one save with the expected claim id and event id on creation. A recovered claim must read only the owner's loan, mint no ids and perform no save."
 
 # Section 13: Usage Context
 [[sections]]
@@ -176,12 +160,8 @@ type = "list"
 item_prefix = "- "
 description = "Where and when this service should be used in application architecture. Identify specific presentation layer components (REST controllers, message handlers, GraphQL resolvers) that invoke this service. Helps developers understand when to use this service vs other services."
 example = """
-- REST API POST /loans endpoint handler invokes service to create loan from HTTP request
-- GraphQL createLoan mutation resolver calls service to execute use case
-- gRPC CreateLoan RPC method implementation uses service for loan creation
-- Message consumer handling LoanRequested events from external system calls service
-- Background job processing batch loan imports invokes service for each loan
-- Admin UI loan creation form submits to service via API
+- The controller passes the authenticated owner and middleware claim to CreateLoanRequest::into_command
+- LoanApplicationService::create_loan delegates the command to the create use case
 """
 
 # Section 14: Fields
@@ -192,7 +172,7 @@ required = true
 type = "text"
 description = "High-level overview of service's infrastructure dependencies organized by role. Group related fields conceptually (repositories, factories, adapters, domain services). Explain what categories of dependencies the service requires and why each is necessary for the use case. Note that each individual field must also have its own detailed inline /// comment above the field declaration."
 note = "Each field must also have inline /// comment"
-example = "Contains dependencies for Create Loan use case via generics: loan_repository (R: LoanRepository - persists Loan aggregates, injected for testing with mock), loan_factory (F: LoanFactory - creates Loans with dependencies wired, enables deterministic testing with stub), event_publisher (E: EventPublisher - publishes LoanCreated events, spy in tests verifies event publication), account_summary_port (A: AccountSummaryPort - shared-contracts-application read-model port checking account eligibility without coupling to another module's repository), transaction_manager (T: TransactionManager - coordinates atomic operations, spy in tests confirms transaction boundaries). Generic type parameters enable compile-time monomorphization (no vtable lookup) and inlining. Service wrapped in Arc for thread-safe sharing across request handler threads."
+example = "loans owns the repository and unit-of-work implementation. events encodes LoanCreated. ids and clock supply identifiers and timestamps. mapper and item_mapper convert between application and domain values."
 
 # Section 15: Generics
 [[sections]]
@@ -203,7 +183,7 @@ type = "text"
 allow_none = true
 none_meaning = "No generic type parameters used"
 description = "Generic type parameters and their constraints with application-level justification. Explain why generics are needed and what flexibility they provide for use case execution. If none, use 'None'."
-example = "None"
+example = "R: LoanRepository + LoanUnitOfWork, S: EventSerializerPort<LoanCreated>, I: IdFactory, C: Clock. Tests can supply deterministic implementations."
 
 # Section 16: Lifetimes
 [[sections]]

@@ -85,7 +85,7 @@ secondary_sort = "alphabetical"
 # DOCUMENTATION
 # ============================================================
 [documentation]
-comment_structure_ref = "comment-structures/shared/_template/presentation/endpoints/handlers/"
+comment_structure_ref = "comment-structures/presentation/endpoints/handlers/"
 use_comment_structure = true
 
 # ============================================================
@@ -97,7 +97,7 @@ output_example = """
 use std::sync::Arc;
 
 use shared_api_presentation::constants::{PATH_HEALTH, PATH_USER, PATH_USERS};
-use shared_api_presentation::responses::ApiResponse;
+use shared_api_presentation::responses::{ApiResponse, HealthResponse};
 use shared_id_application::IdFactory;
 use shared_time_application::Clock;
 use shared_web_presentation::axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -538,11 +538,12 @@ where
 /*
 Description: Builds the router of the two probes, GET PATH_HEALTH (liveness) and GET
 READINESS_CHECK_PATH (/ready, readiness), each mapped to its handler through
-shared_web_presentation's axum routing; it needs no state, and create_router merges it at root.
+shared_web_presentation's axum routing. create_router merges it outside the bearer check.
 
-Parameters: None
+Parameters:
+`clock` - the clock the composition root supplies for the client health response
 
-Returns: The Router of the two probe routes, without state.
+Returns: The Router of the two probe routes with its clock installed.
 
 Errors: None - infallible
 
@@ -560,24 +561,25 @@ Review_date: N/A
 Domain_expert: API Architect
 Related_tickets: N/A
 */
-pub fn health_routes() -> Router {
+pub fn health_routes(clock: Arc<dyn Clock>) -> Router {
     Router::new()
         .route(PATH_HEALTH, routing::get(health_check_handler))
         .route(READINESS_CHECK_PATH, routing::get(readiness_check_handler))
+        .with_state(clock)
 }
 
 /*
-Description: Handles GET /health, the liveness probe: it answers 200 OK with no body whenever the
-process can serve a request at all, so an orchestrator restarts the service only when it stops
-answering.
+Description: Handles unauthenticated GET PATH_HEALTH. The client reads the server clock from
+the success envelope. Dependency checks belong to the separate readiness probe.
 
-Parameters: None
+Parameters:
+`clock` - the injected server clock
 
-Returns: StatusCode::OK.
+Returns: 200 OK with HealthResponse in ApiResponse, carrying server_time_ms in Unix milliseconds.
 
 Errors: None - infallible
 
-Side Effects: None - builds values only
+Side Effects: Reads the clock once
 
 Generics: None
 Lifetimes: None
@@ -591,8 +593,12 @@ Review_date: N/A
 Domain_expert: API Architect
 Related_tickets: N/A
 */
-pub async fn health_check_handler() -> StatusCode {
-    StatusCode::OK
+pub async fn health_check_handler(
+    State(clock): State<Arc<dyn Clock>>,
+) -> Json<ApiResponse<HealthResponse>> {
+    Json(ApiResponse::success(HealthResponse {
+        server_time_ms: clock.now().as_unix_millis(),
+    }))
 }
 
 /*
@@ -649,6 +655,7 @@ Parameters:
 `rate_limit` - the process's one RateLimitMiddleware, the state of rate_limit_middleware
 `idempotency` - the IdempotencyMiddleware over the idempotency store (ReplayPolicy::Replay), the
 state of idempotency_middleware
+`clock` - the server clock for the unauthenticated client health route
 
 Returns: The Router of the user module: the authenticated full-path user routes and the two
 probes.
@@ -675,6 +682,7 @@ pub fn create_router<R, I, C>(
     auth: AuthMiddleware,
     rate_limit: Arc<RateLimitMiddleware>,
     idempotency: Arc<IdempotencyMiddleware>,
+    clock: Arc<dyn Clock>,
 ) -> Router
 where
     R: UserRepository + 'static,
@@ -689,6 +697,107 @@ where
         .layer(from_fn_with_state(idempotency, idempotency_middleware))
         .layer(from_fn_with_state(rate_limit, rate_limit_middleware))
         .layer(from_fn_with_state(auth, auth_middleware));
-    Router::new().merge(authenticated).merge(health_routes())
+    Router::new().merge(authenticated).merge(health_routes(clock))
+}
+"""
+
+multipart_example = """
+// Multipart handlers for covers and decide. The JSON-only branch keeps MAX_JSON_BODY_BYTES.
+use shared_api_application::constants::{
+    MAX_AUDIO_CHUNK_BYTES, MAX_GRID_IMAGE_BYTES, MAX_JSON_BODY_BYTES,
+};
+use shared_web_presentation::axum::{
+    extract::{
+        Multipart,
+        multipart::{Field, MultipartRejection},
+    },
+    http::StatusCode,
+};
+
+use crate::constants::{FIELD_AUDIO, FIELD_GRID_IMAGE, FIELD_METADATA, FIELD_PART, FIELD_REQUEST};
+use crate::responses::errors::ApiError;
+
+/// The covers route requires both metadata and audio.
+async fn read_cover_parts(
+    body: Result<Multipart, MultipartRejection>,
+) -> Result<(Vec<u8>, Vec<u8>), ApiError> {
+    let (metadata, audio) = read_parts(
+        body?,
+        MAX_AUDIO_CHUNK_BYTES,
+        FIELD_METADATA,
+        FIELD_AUDIO,
+        MAX_AUDIO_CHUNK_BYTES,
+    ).await?;
+    let audio = audio.ok_or_else(|| {
+        ApiError::from_multipart_part(FIELD_AUDIO, StatusCode::BAD_REQUEST, MAX_AUDIO_CHUNK_BYTES)
+    })?;
+    Ok((metadata, audio))
+}
+
+/// The decide route requires request JSON and accepts one optional image.
+async fn read_decide_parts(
+    body: Result<Multipart, MultipartRejection>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), ApiError> {
+    let form_limit = MAX_JSON_BODY_BYTES.saturating_add(MAX_GRID_IMAGE_BYTES);
+    let form = body
+        .map_err(|error| ApiError::from_multipart_part(FIELD_PART, error.status(), form_limit))?;
+    read_parts(form, form_limit, FIELD_REQUEST, FIELD_GRID_IMAGE, MAX_GRID_IMAGE_BYTES).await
+}
+
+/// The form limit protects the whole stream. Count each field independently and reject repeats.
+async fn read_parts(
+    mut form: Multipart,
+    form_limit: usize,
+    json_name: &'static str,
+    binary_name: &'static str,
+    binary_limit: usize,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), ApiError> {
+    let mut json = None;
+    let mut binary = None;
+    while let Some(field) = form
+        .next_field()
+        .await
+        .map_err(|error| ApiError::from_multipart_part(FIELD_PART, error.status(), form_limit))?
+    {
+        let (slot, part, max_bytes) = match field.name() {
+            Some(name) if name == json_name => (&mut json, json_name, MAX_JSON_BODY_BYTES),
+            Some(name) if name == binary_name => (&mut binary, binary_name, binary_limit),
+            _ => continue,
+        };
+        if slot.is_some() {
+            return Err(ApiError::from_multipart_part(
+                part,
+                StatusCode::BAD_REQUEST,
+                max_bytes,
+            ));
+        }
+        *slot = Some(read_part(field, part, max_bytes).await?);
+    }
+    let json = json.ok_or_else(|| {
+        ApiError::from_multipart_part(json_name, StatusCode::BAD_REQUEST, MAX_JSON_BODY_BYTES)
+    })?;
+    Ok((json, binary))
+}
+
+/// Check the next chunk before appending it.
+async fn read_part(
+    mut field: Field<'_>,
+    part: &'static str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ApiError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = field.chunk().await.map_err(|error| {
+        ApiError::from_multipart_part(part, error.status(), max_bytes)
+    })? {
+        if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+            return Err(ApiError::from_multipart_part(
+                part,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                max_bytes,
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 """

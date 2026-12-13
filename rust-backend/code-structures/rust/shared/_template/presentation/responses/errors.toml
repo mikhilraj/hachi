@@ -120,7 +120,7 @@ secondary_sort = "alphabetical"
 # DOCUMENTATION
 # ============================================================
 [documentation]
-comment_structure_ref = "comment-structures/shared/_template/presentation/responses/errors/"
+comment_structure_ref = "comment-structures/presentation/responses/errors/"
 use_comment_structure = true
 
 # ============================================================
@@ -130,14 +130,15 @@ use_comment_structure = true
 output_example = """
 // crates/lending/presentation/src/responses/errors/api_error.rs - e.g. the library example's
 // codes (stack/examples/library/product/contracts/error-codes.toml)
-use lending_application::errors::{ApplicationError, ValidationError};
-use lending_application::errors::{NotFoundResource, RepositoryError};
+use lending_application::errors::{
+    ApplicationError, LoanError, NotFoundResource, RepositoryError, ValidationError,
+};
 use shared_api_application::constants::{
     ERR_BACKEND_UNAVAILABLE, ERR_DECISION_UNAVAILABLE, ERR_INTERNAL, ERR_INVALID_LOAN_TRANSITION,
     ERR_LOAN_PLAN_NOT_FOUND, ERR_LOAN_PLAN_STEP_NOT_FOUND, ERR_LOAN_PLAN_STEP_SUPERSEDED,
     ERR_LOAN_RECORD_NOT_FOUND, ERR_PAYLOAD_TOO_LARGE, ERR_RATE_LIMITED,
     ERR_READING_NOTE_NOT_FOUND, ERR_RECEIPT_NOT_FOUND, ERR_RENEWAL_REQUEST_NOT_FOUND,
-    ERR_UNAUTHENTICATED, ERR_VALIDATION_FAILED, MAX_JSON_BODY_BYTES,
+    ERR_UNAUTHENTICATED, ERR_VALIDATION_FAILED, MAX_AUDIO_CHUNK_BYTES, MAX_JSON_BODY_BYTES,
 };
 use shared_api_application::dtos::ErrorCode;
 use shared_api_application::errors::{PlanError, TransitionError};
@@ -162,10 +163,10 @@ Purpose: The one HTTP error type of the lending-presentation crate (responses/er
 one per presentation crate, none in the wire crate): every controller, endpoint handler and
 extractor returns Result<_, ApiError>. Each variant fixes an HTTP status and answers a stable code
 of the error-code registry through code(), and the IntoResponse impl renders it as the wire crate's
-ErrorResponse body inside ApiResponse. It is built from three sources only: From<ApplicationError>
-(the single application-to-HTTP mapping), From<Vec<ValidationError>> (the fields a request's
-into_command rejected) and From<ValidationError> (one rejected field, such as a malformed id).
-Clients branch on the code, never on the message, and no storage detail reaches the body.
+ErrorResponse body inside ApiResponse. From<ApplicationError> maps application failures.
+From<Vec<ValidationError>> and From<ValidationError> handle rejected fields. Extractor
+rejections and multipart read errors use the same envelope. Clients branch on the code,
+and no storage detail reaches the body.
 
 Error Category: Mixed - one variant per category: Bad Request (BadRequest, Validation),
 Unauthorized, Forbidden, Not Found, Conflict, Payload Too Large, Upgrade Required, Too Many
@@ -186,8 +187,9 @@ HEADER_CORRELATION_ID response header and never in the body, and TooManyRequests
 Retry-After. Content-Type: application/json.
 
 Source Errors: (1) From<ApplicationError>: Validation(e) becomes Validation(vec![e]);
-Transition(TransitionError::NotAllowed) becomes Conflict { code: ERR_INVALID_LOAN_TRANSITION } and
-any other Loan(LoanError) BadRequest { code: ERR_VALIDATION_FAILED, message }; LoanNotFound becomes
+Loan(LoanError::InvalidStatus) and Transition(TransitionError::NotAllowed) become Conflict {
+code: ERR_INVALID_LOAN_TRANSITION }. Other Loan errors and Hold errors become BadRequest {
+code: ERR_VALIDATION_FAILED, message }. LoanNotFound becomes
 NotFound { code: ERR_LOAN_RECORD_NOT_FOUND }; Repository(RepositoryError::NotFound { resource })
 becomes NotFound { code } with that resource's code (loan -> ERR_LOAN_RECORD_NOT_FOUND, approval
 -> ERR_RENEWAL_REQUEST_NOT_FOUND, receipt -> ERR_RECEIPT_NOT_FOUND, reading note ->
@@ -212,7 +214,7 @@ code: ERR_IDEMPOTENCY_CONFLICT } is built only by idempotency_middleware.rs on t
 idempotency-key table; it is not an ApplicationError arm.
 
 Error Details: Each code-carrying variant holds a registry ErrorCode; BadRequest adds the rule's
-client-safe text (the LoanError message), which becomes the message through the #[error] Display
+client-safe text (the LoanError or HoldError message), rendered through the #[error] Display
 text; Validation carries the ValidationErrors themselves, rendered one per details entry;
 PayloadTooLarge carries the limit in bytes and TooManyRequests the retry delay, also sent as
 Retry-After; InternalServerError carries nothing.
@@ -238,10 +240,10 @@ type.
 
 Testing Support: Unit tests build each source and assert the mapping:
 ApiError::from(ApplicationError::Repository(RepositoryError::Unavailable)) is ServiceUnavailable {
-code: ERR_BACKEND_UNAVAILABLE } and TransitionError::NotAllowed is Conflict { code:
-ERR_INVALID_LOAN_TRANSITION }; status_code() and code() are asserted per variant, and every code()
-is an ALL_ERROR_CODES entry with an http_status; into_response() is called directly and its status
-and JSON body (code, message, details) are read back.
+code: ERR_BACKEND_UNAVAILABLE }. LoanError::InvalidStatus and TransitionError::NotAllowed both
+give Conflict { code: ERR_INVALID_LOAN_TRANSITION }. Assert status_code() and code() for each
+variant and check the registry's http_status in ALL_ERROR_CODES. Call into_response() and read
+back its status and JSON body (code, message, details).
 
 Related Errors: ApplicationError and ValidationError (application layer) are the sources; LoanError
 and RepositoryError (domain) and TransitionError (shared-api-application) reach ApiError only
@@ -571,9 +573,9 @@ Response Construction: It builds no response: it returns the ApiError variant, a
 impl renders it when the handler returns Err.
 
 Error Mapping: Validation(e) becomes Validation(vec![e]) (400 VALIDATION_FAILED);
-Transition(TransitionError::NotAllowed) becomes Conflict { code: ERR_INVALID_LOAN_TRANSITION }
-(409);
-any other Loan(e) becomes BadRequest { code: ERR_VALIDATION_FAILED, message: e.to_string() } (400);
+Loan(LoanError::InvalidStatus) and Transition(TransitionError::NotAllowed) become Conflict {
+code: ERR_INVALID_LOAN_TRANSITION } (409). Other Loan(e) errors and Hold(e) become BadRequest {
+code: ERR_VALIDATION_FAILED, message: e.to_string() } (400).
 LoanNotFound becomes NotFound { code: ERR_LOAN_RECORD_NOT_FOUND }, and
 Repository(RepositoryError::NotFound
 { resource }) answers that resource's code (ERR_LOAN_RECORD_NOT_FOUND,
@@ -608,8 +610,9 @@ Helper Methods: None
 
 Testing Support: One test per arm: build the ApplicationError, convert it with ApiError::from and
 assert the variant, its code and its status (Repository(Unavailable) gives ServiceUnavailable {
-code: ERR_BACKEND_UNAVAILABLE } and 503, TransitionError::NotAllowed gives Conflict { code:
-ERR_INVALID_LOAN_TRANSITION } and 409, Repository(Conflict) gives Conflict { code:
+code: ERR_BACKEND_UNAVAILABLE } and 503, LoanError::InvalidStatus and TransitionError::NotAllowed
+each give Conflict { code: ERR_INVALID_LOAN_TRANSITION } and 409, other Loan errors and Hold errors
+give BadRequest with ERR_VALIDATION_FAILED and 400, Repository(Conflict) gives Conflict { code:
 ERR_INVALID_LOAN_TRANSITION } and 409, Repository(NotFound { resource: NotFoundResource::Approval })
 gives NotFound { code: ERR_RENEWAL_REQUEST_NOT_FOUND } and 404, and only idempotency_middleware.rs
 answers ERR_IDEMPOTENCY_CONFLICT).
@@ -651,7 +654,8 @@ impl From<ApplicationError> for ApiError {
             // Business rule violations -> 409 for a refused status edge, 400 otherwise; a
             // repository conflict is the same state conflict (the refused-transition code), and
             // idempotency_middleware.rs is the only source of IDEMPOTENCY_CONFLICT
-            ApplicationError::Transition(TransitionError::NotAllowed { .. })
+            ApplicationError::Loan(LoanError::InvalidStatus { .. })
+            | ApplicationError::Transition(TransitionError::NotAllowed { .. })
             | ApplicationError::Repository(RepositoryError::Conflict) => Self::Conflict {
                 code: ERR_INVALID_LOAN_TRANSITION,
             },
@@ -660,6 +664,10 @@ impl From<ApplicationError> for ApiError {
             // ApprovalError::AlreadyDecided -> ERR_RENEWAL_REQUEST_ALREADY_DECIDED) map from the
             // aggregate error enum.
             ApplicationError::Loan(e) => Self::BadRequest {
+                code: ERR_VALIDATION_FAILED,
+                message: e.to_string(),
+            },
+            ApplicationError::Hold(e) => Self::BadRequest {
                 code: ERR_VALIDATION_FAILED,
                 message: e.to_string(),
             },
@@ -706,7 +714,7 @@ impl From<ApplicationError> for ApiError {
 /*
 Purpose: Trait impl of From<Vec<ValidationError>> that turns the field errors a request's
 into_command collected into ApiError::Validation, so a controller writes
-payload.into_command(user.user_id())? and
+payload.into_command(user.user_id(), claim)? and
 every rejected field reaches the client in one 400 VALIDATION_FAILED response. The list is kept
 whole and in order, one details entry per field, instead of stopping at the first error, which lets
 a form show all of its problems at once.
@@ -737,8 +745,9 @@ Generics: None
 
 Trait Bounds: None
 
-Usage Example: `let command = payload.into_command(user.user_id())?;` in LoanController::create_loan
-returns early with ApiError::Validation(errors) when any field of CreateLoanRequest is rejected.
+Usage Example: In LoanController::create_loan,
+`let command = payload.into_command(user.user_id(), claim)?;` returns early with
+ApiError::Validation(errors) when any field of CreateLoanRequest is rejected.
 
 Created_on: 29th-Sep-2026
 Created_by: Rusty
@@ -916,17 +925,18 @@ impl From<QueryRejection> for ApiError {
 }
 
 /*
-Purpose: Trait impl of From<MultipartRejection> for a multipart/form-data request axum could not
-open (a missing or malformed boundary). Handlers on a multipart route take the body as
-Result<Multipart, MultipartRejection> and apply ?, so the failure leaves as the ApiResponse error
-envelope, never as axum's own rejection body.
+Purpose: Convert a multipart form that axum could not open (a missing or malformed boundary).
+The covers route uses the audio budget. The decide route uses its combined form budget. If a crate
+serves multiple budgets, the handler passes the route's limit explicitly with map_err, as in
+endpoints/handlers.toml multipart_example.
 
 Implementation Type: Trait impl: From<MultipartRejection> - a form the extractor could not open
 
 Response Construction: It builds no response: IntoResponse renders the Validation variant.
 
-Error Mapping: A rejection whose status() is 413 becomes PayloadTooLarge(MAX_AUDIO_CHUNK_BYTES);
-any other becomes Validation(vec![ValidationError::new(FIELD_PART, MSG_MALFORMED_PART)]).
+Error Mapping: A 413 rejection becomes PayloadTooLarge with the whole form's limit
+(MAX_AUDIO_CHUNK_BYTES for covers, MAX_JSON_BODY_BYTES plus MAX_GRID_IMAGE_BYTES for decide).
+Other rejections become Validation(vec![ValidationError::new(FIELD_PART, MSG_MALFORMED_PART)]).
 
 Status Code Selection: 413 for a form over the route's multipart budget, 400 otherwise.
 
@@ -949,8 +959,8 @@ Generics: None
 
 Trait Bounds: None
 
-Usage Example: `let Result::<Multipart, MultipartRejection>::Ok(mut form) = body else { ... };` in
-the covers handler, where body is Result<Multipart, MultipartRejection>.
+Usage Example: `let mut form = body?;` in the covers handler, where body is
+Result<Multipart, MultipartRejection>.
 
 Created_on: 13th-Dec-2026
 Created_by: Rusty
@@ -963,23 +973,20 @@ Related_tickets: N/A
 */
 impl From<MultipartRejection> for ApiError {
     fn from(rejection: MultipartRejection) -> Self {
-        Self::from_multipart_part(FIELD_PART, rejection.status())
+        Self::from_multipart_part(FIELD_PART, rejection.status(), MAX_AUDIO_CHUNK_BYTES)
     }
 }
 
 /*
-Purpose: The one conversion of a multipart part failure into ApiError. A part axum could not read
-after the form opened - broken framing, a truncated body, a part over the route's budget or an
-abandoned stream - reaches it from Multipart::next_field and from Field::bytes/text as a
-MultipartError; rather than a blanket From (which cannot name the part), the handler calls this
-with the part it was reading and the error's status(), so the details entry names the part. The
-From<MultipartRejection> impl above calls it for a form that could not open.
+Purpose: Convert multipart failures into ApiError. The handler knows which field it was
+reading and which limit failed. Opening the form or advancing Multipart::next_field uses the
+whole form budget. A field that exceeds its own byte count uses the field budget.
 
-Implementation Type: Inherent constructor: a part name and the failed error's status()
+Implementation Type: Inherent constructor taking a part name, HTTP status and byte limit
 
 Response Construction: It builds no response: IntoResponse renders the variant it returns.
 
-Error Mapping: A status of 413 becomes PayloadTooLarge(MAX_AUDIO_CHUNK_BYTES); any other becomes
+Error Mapping: A status of 413 becomes PayloadTooLarge with max_bytes. Any other status becomes
 Validation(vec![ValidationError::new(part, MSG_MALFORMED_PART)]).
 
 Status Code Selection: 413 for a part over its budget, 400 for every other read failure.
@@ -994,18 +1001,19 @@ Display Implementation: N/A - no Display implementation in this impl
 
 Error Trait Implementation: N/A - no Error trait implementation in this impl
 
-Helper Methods: `from_multipart_part(part, status)`
+Helper Methods: `from_multipart_part(part, status, max_bytes)`
 
-Testing Support: Send the covers route a truncated multipart body and assert 400 VALIDATION_FAILED
-with the details entry on the part; send one over MAX_AUDIO_CHUNK_BYTES and assert 413
-PAYLOAD_TOO_LARGE.
+Testing Support: Assert 400 VALIDATION_FAILED naming the truncated field. For a 413, assert the
+reported byte limit for covers, the full decide form, and each decide field. Exercise a request
+and a grid_image each one byte over its own limit while the whole form stays under its limit.
 
 Generics: None
 
 Trait Bounds: None
 
-Usage Example: `let audio = field.bytes().await.map_err(|error| {
-ApiError::from_multipart_part(FIELD_AUDIO, error.status()) })?;` in the covers handler.
+Usage Example: `ApiError::from_multipart_part(FIELD_AUDIO, error.status(), MAX_AUDIO_CHUNK_BYTES)`
+for covers. The decide handler counts request and grid_image bytes separately, using
+MAX_JSON_BODY_BYTES and MAX_GRID_IMAGE_BYTES respectively (endpoints/handlers.toml).
 
 Created_on: 13th-Dec-2026
 Created_by: Rusty
@@ -1017,13 +1025,10 @@ Domain_expert: API Architect
 Related_tickets: N/A
 */
 impl ApiError {
-    /// Converts one multipart part failure: 413 over the route's multipart budget, else a
-    /// Validation error on the part the handler names.
-    pub fn from_multipart_part(part: &'static str, status: StatusCode) -> Self {
+    /// Report the exceeded route or field limit, or name the malformed part.
+    pub fn from_multipart_part(part: &'static str, status: StatusCode, max_bytes: usize) -> Self {
         if status == StatusCode::PAYLOAD_TOO_LARGE {
-            return Self::PayloadTooLarge(
-                u64::try_from(MAX_AUDIO_CHUNK_BYTES).unwrap_or(u64::MAX),
-            );
+            return Self::PayloadTooLarge(u64::try_from(max_bytes).unwrap_or(u64::MAX));
         }
         Self::Validation(vec![ValidationError::new(part, MSG_MALFORMED_PART)])
     }

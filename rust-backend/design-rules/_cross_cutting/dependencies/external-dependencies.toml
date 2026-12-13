@@ -146,21 +146,24 @@ use std::sync::Arc;
 
 use lending_application::orchestration::services::LoanApplicationService;
 use shared_api_presentation::responses::ApiResponse;
+use shared_common_application::ports::MutationClaim;
 // ✅ axum through shared-web-presentation
 use shared_web_presentation::axum::{
-    extract::{rejection::JsonRejection, State}, http::StatusCode, Json,
+    extract::{rejection::JsonRejection, State}, http::StatusCode, Extension, Json,
 };
 use crate::extractors::AuthenticatedUser;
 use crate::requests::CreateLoanRequest;
+use crate::responses::errors::ApiError;
 use crate::responses::responses::LoanResponse;
 
 pub async fn create_loan(
     State(service): State<Arc<LoanApplicationService>>,
     user: AuthenticatedUser,
+    Extension(claim): Extension<MutationClaim>,
     body: Result<Json<CreateLoanRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ApiResponse<LoanResponse>>), ApiError> {
     let Json(request) = body?;
-    let cmd = request.into_command(user.user_id())?;
+    let cmd = request.into_command(user.user_id(), claim)?;
     // Delegate to application layer: the complete LoanDto, projected into the wire response
     let loan = service.create_loan(cmd).await?;
     Ok((StatusCode::CREATED, Json(ApiResponse::success(LoanResponse::from(loan)))))
@@ -280,51 +283,8 @@ When to use Arc<dyn Trait>:
 - Object must be stored in heterogeneous collections
 - Code size is more important than performance
 
-// ✅ PREFERRED: Generics for compile-time optimization
-pub struct LoanHandler<R, S, I, C>
-where
-    R: LoanUnitOfWork,
-    S: EventSerializerPort<LoanCreated>,
-    I: IdFactory,
-    C: Clock,
-{
-    unit_of_work: R,
-    events: S,
-    ids: I,
-    clock: C,
-}
-
-impl<R, S, I, C> LoanHandler<R, S, I, C>
-where
-    R: LoanUnitOfWork,
-    S: EventSerializerPort<LoanCreated>,
-    I: IdFactory,
-    C: Clock,
-{
-    pub fn new(unit_of_work: R, events: S, ids: I, clock: C) -> Self {
-        Self { unit_of_work, events, ids, clock }
-    }
-
-    pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
-        // The primary item from book_id plus the extra items, ids from the IdFactory
-        let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
-        let id = LoanId::from_bytes(self.ids.new_id());
-        let now = self.clock.now();
-        let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), now)?;
-        // The loan and the outbox record of its event commit in one transaction; the relay
-        // publishes the event, never this handler
-        let event = LoanCreated::from_loan(&loan, EventId::from_bytes(self.ids.new_id()), now);
-        let payload = self.events.serialize(&event)?;
-        self.unit_of_work
-            .save_loan_with_events(
-                cmd.owner_id,
-                &loan,
-                &[OutboxEvent::new(event.event_type(), payload)],
-            )
-            .await?;
-        Ok(loan.id())
-    }
-}
+// ✅ The generic CreateLoanHandler in [dependency_injection] takes its unit of work and
+// event serializer by value. The outbox relay owns the publisher.
 
 // ❌ AVOID: Dynamic dispatch (slower at runtime)
 pub struct LoanHandler {
@@ -470,33 +430,103 @@ Dependency Injection - Avoid heavy DI frameworks
 - Manual DI (passing dependencies in constructors)
 - Builder pattern for complex setup
 
-// Manual DI (preferred — generic bounds for non-dyn-compatible RPITIT traits)
-pub struct CreateLoanHandler<R, E>
+// Manual DI. The handler owns the call to LoanUnitOfWork::save_loan_with_events.
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+use lending_domain::events::LoanCreated;
+use lending_domain::interfaces::repositories::{LoanUnitOfWork, OutboxEvent};
+use lending_domain::interfaces::technical_contracts::EventSerializerPort;
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::types::identifiers::{EventId, LoanId};
+use shared_kernel_domain::{Clock, IdFactory};
+
+use crate::errors::ApplicationError;
+use crate::messages::commands::CreateLoanCommand;
+use crate::transformation::mappers::LoanItemMapper;
+use crate::transformation::validators::CreateLoanValidator;
+
+// Uses generics for zero-cost abstraction (compile-time monomorphization)
+pub struct CreateLoanHandler<U, S, F, C>
 where
-    R: LoanRepository,
-    E: EventPublisherPort,
+    U: LoanUnitOfWork,
+    S: EventSerializerPort<LoanCreated>,
+    F: IdFactory,
+    C: Clock,
 {
-    loan_repo: R,
-    event_bus: E,
+    unit_of_work: U,
+    events: S,
+    id_factory: F,
+    clock: C,
+    item_mapper: LoanItemMapper,
 }
 
-impl<R, E> CreateLoanHandler<R, E>
+impl<U, S, F, C> CreateLoanHandler<U, S, F, C>
 where
-    R: LoanRepository,
-    E: EventPublisherPort,
+    U: LoanUnitOfWork,
+    S: EventSerializerPort<LoanCreated>,
+    F: IdFactory,
+    C: Clock,
 {
-    pub fn new(loan_repo: R, event_bus: E) -> Self {
-        Self { loan_repo, event_bus }
+    pub fn new(unit_of_work: U, events: S, id_factory: F, clock: C) -> Self {
+        Self {
+            unit_of_work,
+            events,
+            id_factory,
+            clock,
+            item_mapper: LoanItemMapper::new(),
+        }
+    }
+
+    pub async fn handle(&self, command: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+        if let Some(id) = command.claim.committed_resource_id {
+            return Ok(LoanId::from_bytes(id));
+        }
+        // ValidationError -> ApplicationError (#[from]); the item count includes the book
+        CreateLoanValidator::validate(&command)?;
+        // The primary book first, then the extra items, each under a minted ItemId
+        let items =
+            self.item_mapper
+                .to_domain(&self.id_factory, command.book_id, &command.items)?;
+        let loan_id = LoanId::from_bytes(self.id_factory.new_id());
+        // LoanError -> ApplicationError (#[from]); the time is the injected Clock's reading
+        let now = self.clock.now();
+        let loan = Loan::new(loan_id, command.owner_id, items, command.note, now)?;
+        // The unit of work commits the loan, the claim result and the encoded event together.
+        // Only the relay publishes the event.
+        let event = LoanCreated::from_loan(
+            &loan,
+            EventId::from_bytes(self.id_factory.new_id()),
+            now,
+        );
+        let payload = self.events.serialize(&event)?;
+        self.unit_of_work
+            .save_loan_with_events(
+                command.claim.claim_id,
+                command.owner_id,
+                &loan,
+                &[OutboxEvent::new(event.event_id, event.event_type(), payload)],
+            )
+            .await?;
+        Ok(loan.id())
     }
 }
 
-// Setup in the composition root's per-module wiring (src/server/loan_wiring.rs)
+// src/server/loan_wiring.rs
+use lending_application::orchestration::handlers::CreateLoanHandler;
+use lending_infrastructure::adapters::LoanCreatedSerializer;
+use lending_infrastructure::repositories::PostgresLoanRepository;
+use shared_id_infrastructure::UuidIdFactory;
+use shared_persistence_infrastructure::sqlx::PgPool;
+use shared_time_infrastructure::SystemClock;
+
 fn build_create_loan_handler(
     pool: PgPool,
-) -> CreateLoanHandler<LoanRepositoryImpl, EventPublisherImpl> {
-    let loan_repo = LoanRepositoryImpl::new(pool);
-    let event_bus = EventPublisherImpl::new();
-    CreateLoanHandler::new(loan_repo, event_bus)
+) -> CreateLoanHandler<PostgresLoanRepository, LoanCreatedSerializer, UuidIdFactory, SystemClock> {
+    CreateLoanHandler::new(
+        PostgresLoanRepository::new(pool),
+        LoanCreatedSerializer,
+        UuidIdFactory,
+        SystemClock,
+    )
 }
 
 ✅ Simple, explicit
