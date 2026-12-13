@@ -114,10 +114,11 @@ timeout = """\
     shared-api-domain, re-exported by shared_api_application::constants and through \
     shared_common_application::constants for the root package {project}-core so sdk/Cargo.toml \
     never names a contracts crate directly, never defined under sdk/); a late result is discarded \
-    as TimedOut. The waiter and the blocking task share one Arc<AtomicBool> claim: the task swaps \
-    it immediately before it calls the host, and the waiter sets it when the deadline passes, so a \
-    task scheduled after TimedOut returns without calling the host and a late perform has no side \
-    effect"""
+    as TimedOut. The caller turns the timeout into one absolute Instant deadline and passes it \
+    into the blocking task. The waiter and the task share one Arc<AtomicBool> claim, and the task \
+    checks Instant::now() < deadline before it claims and invokes the host: a task that starts at \
+    or after the deadline returns without calling the host, the waiter sets the claim when the \
+    deadline passes, and so no host side effect starts after the deadline"""
 one_directional = """\
     A callback never calls an exported method on its own stack: the host posts to its own scope \
     and calls after returning"""
@@ -231,6 +232,7 @@ pub trait KioskController: Send + Sync {
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
+use std::time::Instant;
 
 use circulation_domain::errors::ActionExecutorError;
 use circulation_domain::interfaces::technical_contracts::ActionExecutor;
@@ -319,20 +321,23 @@ impl ActionExecutor for KioskControllerAdapter {
     fn perform(&self, action: &ResolvedAction) -> Result<ActionOutcome, ActionExecutorError> {
         let record = (self.project_action)(action)?;
         let controller = Arc::clone(&self.controller);
-        let deadline = self.timeout.as_duration();
+        let deadline = Instant::now()
+            .checked_add(self.timeout.as_duration())
+            .ok_or(ActionExecutorError::Unexpected)?;
         let (tx, rx) = mpsc::sync_channel(1);
-        // Invariant: claimed by whichever side moves first; a task that runs after TimedOut
-        // never acts.
+        // Invariant: the absolute deadline and the claim are both checked before the host call;
+        // a task that starts at or after TimedOut never acts.
         let claimed = Arc::new(AtomicBool::new(false));
         let task_claim = Arc::clone(&claimed);
         let _handle = self.runtime.spawn_blocking(move || {
-            if task_claim.swap(true, Ordering::AcqRel) {
+            if Instant::now() >= deadline || task_claim.swap(true, Ordering::AcqRel) {
                 return;
             }
             let _in_callback = CallbackScope::enter();
             let _ = tx.send(controller.perform(record));
         });
-        match tokio::task::block_in_place(|| rx.recv_timeout(deadline)) {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match tokio::task::block_in_place(|| rx.recv_timeout(wait)) {
             Ok(Ok(outcome)) => Ok(outcome_record_to_domain(outcome)),
             Ok(Err(error)) => Err(map_controller_error(error)),
             Err(RecvTimeoutError::Timeout) => {

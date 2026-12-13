@@ -152,21 +152,30 @@ visibility = "pub"
 [instruction_stream_recovery]
 frame_mapping = """\
     InstructionStreamActor maps each ServerMessage to its one event and sends no acknowledgement. \
-    From the moment a connection opens it holds every DeviceStepRequested, DeviceStepCancelled \
-    and LoanStatusChanged frame until the connection's recovery merge. The pending pull runs only \
-    at the points recovery_order and refused_follows name and as the one confirming pull an \
-    unfenced step frame triggers, never more than one in flight per connection"""
+    It starts the heartbeat as soon as the connection opens and authenticates: the first Ping \
+    goes out then and one every WS_PING_INTERVAL_MS from then on, before recovery step 1 and \
+    throughout recovery. From the moment a connection opens it holds every DeviceStepRequested \
+    and LoanStatusChanged frame until the connection's recovery merge, and every \
+    DeviceStepCancelled that takes the fenced \
+    path; a fallback-path cancellation (no active fence yet, or an unusable sequence) is never \
+    held and applies as it arrives. The pending pull runs only at the points recovery_order and \
+    refused_follows name and as the one confirming pull an unfenced DeviceStepRequested triggers, \
+    never more than one in flight per connection"""
 recovery_order = """\
-    Every connect and reconnect: (1) walk the task list (PATH_TASKS) completely, following \
-    ResponseMetadata.next_cursor until a page carries none; (2) Subscribe every non-terminal \
-    task, most recent first, then one Ping; (3) on that Ping's Pong, walk the task list again \
-    completely, and only once that walk has completed refresh the message list from its persisted \
-    cursor and pull the pending steps (PATH_DEVICE_STEPS_PENDING); (4) once all three have \
-    answered, reconcile the cache from the second walk and the held status frames, hand on each \
-    refreshed message once by message_id, subscribe each non-terminal task the walk lists that is \
-    not subscribed, merge the pull with the held step frames under its X-Stream-Sequence so each \
-    (step_id, attempt) reaches `agent` at most once, and only then drop from unfollowed_tasks what \
-    refused_follows allows; (5) pass later frames through the same fence and status rule. A \
+    Every connect and reconnect: the heartbeat starts as soon as the connection opens and \
+    authenticates, before step 1; (1) walk the task list (PATH_TASKS) by a bounded walk from the \
+    first page, which \
+    starts a fresh sweep; (2) Subscribe every non-terminal task, most recent first, then one \
+    Ping, the recovery barrier; (3) on that Ping's Pong, walk the task list again from the first \
+    page, and only once that walk has ended (natural end or a bounded stop with a next_cursor \
+    still pending) refresh the message list from its persisted cursor and pull the pending steps \
+    (PATH_DEVICE_STEPS_PENDING); (4) once all three have answered, reconcile the cache from the \
+    second walk and the held status frames, hand on each refreshed message once by message_id and \
+    only then persist the refresh's continuation point, subscribe each non-terminal task the walk \
+    lists that is not subscribed, merge the pull with the held step frames under its \
+    X-Stream-Sequence so each (step_id, attempt) reaches `agent` at most once, and only then drop \
+    from unfollowed_tasks what refused_follows allows; (5) pass later frames through the same \
+    fence and status rule. No fallback cycle or continuation runs before step 4 completes. A \
     failed page, message refresh or pull retries on the same connection while it holds the \
     frames; a page that failed shows no task absent"""
 sequence_fence = """\
@@ -176,33 +185,48 @@ sequence_fence = """\
     valid value is below the highest one applied, or when it equals that value or is unusable and \
     its pull was sent before an applied pull. An applied valid value raises the fence to it (never \
     lowers it) and makes it active; an applied unusable one makes it inactive and keeps the \
-    highest valid value. A frame is fenced only while the fence is active and its own sequence is \
-    Some(n) with n >= 1: one at or below the fence is dropped, held or live; held frames above it \
-    apply over the snapshot in ascending sequence; and a step the pull omits is dropped or stopped \
-    only when its own number is at or below the fence or the actor knew it before the pull"""
+    highest valid value. Until the first valid fence is applied the fence is inactive, so a \
+    numbered cancellation during recovery step 3 takes the fallback and applies on arrival. A \
+    frame is fenced only while the fence is active and its own sequence is Some(n) with n >= 1: \
+    one at or below the fence is dropped, held or live; held frames above it apply over the \
+    snapshot in ascending sequence. When both the pull's header and the step's own number are \
+    valid, the numbers alone decide an omission (a pull answering 4 preserves a running attempt \
+    numbered 5); the known-before-pull test applies only where that comparison is unavailable (a \
+    step with no valid number, or a pull with no valid header)"""
 sequence_fallback = """\
-    Every other step frame, numbered or not, takes the fallback: a DeviceStepCancelled applies and \
-    keeps its key from starting, a DeviceStepRequested the latest applied pull lists is dropped, \
-    and any other starts only once an applied pull sent after it arrived lists its key; the frame \
-    triggers that one coalesced pull, and a key the pull omits is dropped"""
+    Every other step frame, numbered or not, takes the fallback: a DeviceStepCancelled applies \
+    immediately as it arrives, even during recovery step 3, and keeps its key from starting; the \
+    initial pull's later fence never restarts or reclassifies it. A DeviceStepRequested the latest \
+    applied pull lists is dropped, and any other starts only once an applied pull sent after it \
+    arrived lists its key; the frame triggers that one coalesced pull, and a key the pull omits is \
+    dropped"""
 refused_follows = """\
-    The actor keeps unfollowed_tasks: a task whose Subscribe an Error answered, and a task \
-    subscribed after step 2, which a Ping follows at once, until that Ping's Pong arrives with no \
-    Error for it. While the set is non-empty, and once after an Error that answers no Subscribe \
-    of the connection (a refused follow of a task the owner created while connected), each later \
-    Pong runs one fallback cycle on the healthy connection with step 3's reads in step 3's order: \
-    a complete task-list walk merged as the post-follow one, the message refresh, then a pending \
-    pull fenced as step 4. A task a complete walk shows terminal or no longer lists leaves the set \
-    only once that cycle's message refresh has completed and an applied pull sent after the walk \
-    lists none of its steps while the actor holds or runs none; a failed page drops nothing. A \
-    refused follow delays a dispatch by at most one heartbeat (WS_PING_INTERVAL_MS) and never \
-    strands it"""
+    The actor keeps unfollowed_tasks: a task whose Subscribe an Error answered, a task subscribed \
+    after step 2 (which a Ping follows at once, until that Ping's Pong arrives with no Error for \
+    it), and a task a pending pull names that the connection neither follows nor has subscribed, \
+    which the actor subscribes and adds before the entry's step starts. It also keeps \
+    needs_post_refusal_sweep, set by every Error that answers no Subscribe and paired with a \
+    latest_refusal_generation each such Error advances, and needs_legacy_discovery_polling, set \
+    whenever a task-list response omits snapshot. While the set is non-empty or either flag is \
+    set, one fallback cycle runs per eligible Pong after recovery step 4, only one at a time, with \
+    step 3's reads in step 3's order: a bounded task-list walk from the kept cursor or the first \
+    page, merged as the post-follow one, then the message refresh, then a pending pull fenced as \
+    step 4. A task leaves only by a complete qualifying sweep (a snapshot keyset sweep, or a \
+    legacy page-1 response with no next_cursor) with that cycle's message refresh and an applied \
+    pull that lists none of its steps and leaves none running, absence counting only for the \
+    sweep's pre-pull candidates; or by follow confirmation, which also needs a post-Pong task-list \
+    page that lists and merges it and the covering pull. needs_post_refusal_sweep clears only on a \
+    sweep of the latest refusal generation that can prove absence. A failed page drops nothing and \
+    the next eligible heartbeat starts a fresh sweep. A refused follow delays a dispatch by at \
+    most the next eligible heartbeat cycle plus its read latency, and never strands one"""
 message_refresh = """\
     The message refresh of every recovery and fallback cycle walks the product's message-list \
     route (MessageListResponse, from the [data] paths file; the stack has no PATH_MESSAGES) from \
-    the persisted message cursor to the last page, persists the cursor that fetched the last page \
-    it read, and hands each message on once by message_id; a failed page keeps the cursor of the \
-    last complete page"""
+    the persisted message cursor, bounded by MAX_WALK_PAGES and the returned snapshot or a local \
+    start bound, and hands each message on once by message_id before it persists. A bounded stop \
+    persists the next_cursor of its last delivered page, a natural end the cursor that fetched \
+    its last page; the cursor never moves backward, a superseded connection's write is rejected, \
+    a failed page keeps the cursor, and a malformed cursor resets it to the first page"""
 task_status_merge = """\
     The tasks cache keeps each status with its updated_at_ms. A list entry applies at or above the \
     cached value; a LoanStatusChanged, held or live, applies above it, or equal to it when moving \
@@ -225,10 +249,12 @@ output_example = """
 // It never spawns an OS thread and never blocks a runtime worker.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use shared_async_infrastructure::CancellationToken;
 use shared_async_infrastructure::tokio;
 use shared_kernel_domain::Clock;
+use shared_observability_infrastructure::tracing;
 use replication_application::errors::ApplicationError;
 use replication_application::orchestration::services::FlushQueueApplicationService;
 use replication_domain::interfaces::repositories::UploadQueueRepository;
@@ -309,12 +335,26 @@ impl UploadFlushHandle {
     }
 
     /// Cancels the loop, sends the last message, drains the channel's replies and awaits the task.
+    /// A JoinError is never discarded: a panic logs a redacted diagnostic and cancels the token
+    /// the owning wiring shares, so its failure state or reconnect path runs; the queue rows stay
+    /// pending in the store for the next core.
     pub async fn shutdown(&self) {
         self.cancel.cancel();
         let _ = self.tx.send(UploadFlushMsg::Shutdown).await;
         let join = self.join.lock().await.take();
         if let Some(join) = join {
-            let _ = join.await;
+            if let Err(error) = join.await {
+                if error.is_panic() {
+                    tracing::error!(
+                        error_code = shared_api_application::constants::ERR_INTERNAL_PANIC
+                            .as_str(),
+                        "upload flush actor ended with a JoinError; queued rows stay pending"
+                    );
+                    self.cancel.cancel();
+                } else {
+                    tracing::debug!("upload flush actor task was cancelled");
+                }
+            }
         }
     }
 }
@@ -429,24 +469,28 @@ Pause Rules:
 Failure Rules:
 - A cycle fails when the flush answers any error but a pause or a terminal rejection (a queue
   read or write failed, so its row may still be due), or when the stored schedule cannot be read
-- Each failed cycle counts one more consecutive failure, and the timer waits at least
-  BackoffPolicy::delay_for(consecutive_failures, sample): a row a failed write left due is never
-  resent at once, and the wait doubles up to the policy's cap
+- Each failed cycle counts one more consecutive failure and records the absolute deadline of
+  BackoffPolicy::delay_for(consecutive_failures, sample): every flush trigger, an enqueue,
+  foreground or connectivity signal and FlushNow included, checks that deadline before it calls
+  the use case, so a row a failed write left due is never resent at once, and the wait doubles up
+  to the policy's cap
 - Clean progress (a row delivered, rescheduled, dropped or terminally rejected, or nothing due)
-  resets the count, and the timer follows the stored schedule again
+  resets the count and clears the deadline, and the timer follows the stored schedule again
 - A failed cycle that leaves no row pending still arms nothing
+- A pause supersedes the deadline; clearing the pause flushes at once
 
 Construction Rules:
 - `spawn_upload_flush` creates a bounded channel, spawns the loop on the runtime and stores the
   JoinHandle in the handle the root keeps
-- The actor starts with no pause, no timer and no failure; it is built once per core, and a
-  second core create after shutdown builds a new one
+- The actor starts with no pause, no timer, no failure deadline and no failure; it is built once
+  per core, and a second core create after shutdown builds a new one
 
 Methods Overview:
 `spawn_upload_flush()`: spawns the actor
 `run()`: the select! loop
 `flush_once_and_update()`: the one guarded flush path, with the pause and failure bookkeeping
-`arm_timer()`: the stored next-due wait, floored by the backoff after a failed cycle
+`arm_timer()`: the stored next-due wait and the failure-backoff deadline after a failed cycle
+`flush_due()`: whether the failure backoff has elapsed before any trigger sends
 `flush_racing_cancel()`: races one flush against the token
 
 Generics: Q: UploadQueueRepository, G: ReportGateway, C: Clock (all Send + Sync + 'static)
@@ -478,6 +522,10 @@ where
 
     /// The armed timer's wait; None while no row is pending or the queue is paused
     wake: Option<std::time::Duration>,
+
+    /// The failure backoff's absolute deadline; no flush trigger sends a row before it, and a
+    /// pause or clean progress clears it
+    next_due_at: Option<Instant>,
 
     /// Flush cycles in a row whose queue access failed; clean progress resets it
     consecutive_failures: u32,
@@ -544,23 +592,26 @@ where
             backoff,
             paused: None,
             wake: None,
+            next_due_at: None,
             consecutive_failures: 0,
         }
     }
 
     /*
     Purpose: Runs the select! loop: biased on cancellation, then a message, then the actor's one
-    timer. A FlushNow message calls the use case and answers it; ConnectivityChanged (Online),
+    timer. A FlushNow message calls the use case and answers it, unless the pause or the
+    unfinished failure backoff defers it with Ok; ConnectivityChanged (Online),
     Foregrounded and Enqueued schedule a flush when not paused; SessionRestored and an accepting
     HandshakeAccepted clear the pause and flush. Shutdown breaks the loop. Every flush races the
     cancellation token, and the loop drains the channel on exit, answering every pending FlushNow
     with ShutDown. The timer is the queue's own stored schedule: `arm_timer` arms the wait until
     the earliest pending row is due (Retry-After included), or nothing when no row is pending, so
     an empty queue or a pause arms no timer and the actor never polls. After a failed cycle the
-    wait is at least the failure backoff, which doubles per consecutive failure, so a row a failed
-    queue write left due is never resent in a loop. A pause disarms the timer until its clearing
-    message; a start reads only the stored next-due time. The queue itself is owned by the use
-    case, so its rows stay pending.
+    wait is at least the failure backoff, which doubles per consecutive failure, and every flush
+    trigger checks the same absolute deadline before it calls the use case, so a row a failed
+    queue write left due is never resent in a loop, not even through an enqueue or a FlushNow. A
+    pause disarms the timer until its clearing message; a start reads only the stored next-due
+    time. The queue itself is owned by the use case, so its rows stay pending.
 
     Parameters:
     - `rx: mpsc::Receiver<UploadFlushMsg>`: the actor's channel
@@ -604,7 +655,13 @@ where
                 message = rx.recv() => {
                     match message {
                         Some(UploadFlushMsg::FlushNow { respond }) => {
-                            let result = self.flush_once_and_update(&cancel).await;
+                            let result = if self.flush_due() {
+                                self.flush_once_and_update(&cancel).await
+                            } else {
+                                // Invariant: the failure backoff has not elapsed; the armed timer
+                                // retries at its deadline, so this trigger sends nothing.
+                                Ok(())
+                            };
                             let _ = respond.send(result);
                         }
                         Some(UploadFlushMsg::ConnectivityChanged { state }) => {
@@ -612,17 +669,18 @@ where
                                 state,
                                 shared_common_domain::ConnectivityState::Online
                             ) && self.paused.is_none()
+                                && self.flush_due()
                             {
                                 let _ = self.flush_once_and_update(&cancel).await;
                             }
                         }
                         Some(UploadFlushMsg::Foregrounded) => {
-                            if self.paused.is_none() {
+                            if self.paused.is_none() && self.flush_due() {
                                 let _ = self.flush_once_and_update(&cancel).await;
                             }
                         }
                         Some(UploadFlushMsg::Enqueued) => {
-                            if self.paused.is_none() {
+                            if self.paused.is_none() && self.flush_due() {
                                 let _ = self.flush_once_and_update(&cancel).await;
                             }
                         }
@@ -633,7 +691,9 @@ where
                             };
                             if clears {
                                 self.paused = None;
-                                let _ = self.flush_once_and_update(&cancel).await;
+                                if self.flush_due() {
+                                    let _ = self.flush_once_and_update(&cancel).await;
+                                }
                             }
                         }
                         Some(UploadFlushMsg::HandshakeAccepted { allowed }) => {
@@ -644,14 +704,16 @@ where
                                 };
                             if clears {
                                 self.paused = None;
-                                let _ = self.flush_once_and_update(&cancel).await;
+                                if self.flush_due() {
+                                    let _ = self.flush_once_and_update(&cancel).await;
+                                }
                             }
                         }
                         Some(UploadFlushMsg::Shutdown) | None => break,
                     }
                 },
                 _ = wait_for_wake(self.wake) => {
-                    if self.paused.is_none() {
+                    if self.paused.is_none() && self.flush_due() {
                         let _ = self.flush_once_and_update(&cancel).await;
                     }
                 }
@@ -682,9 +744,11 @@ where
             .await
             .unwrap_or(Err(ApplicationError::ShutDown));
         if let Some(reason) = result.as_ref().err().and_then(PauseReason::from_error) {
-            // Invariant: a pause arms no timer; its clearing message is the only wake.
+            // Invariant: a pause arms no timer and supersedes any failure backoff; its clearing
+            // message is the only wake.
             self.paused = Some(reason);
             self.wake = None;
+            self.next_due_at = None;
         } else {
             // Business rule: progress (a row moved, nothing due, or a terminal rejection whose row
             // left the due set) resets the count; any other error may have left its row due.
@@ -698,13 +762,15 @@ where
     }
 
     /// Arms the one timer from the queue's stored schedule. A failed cycle, or a schedule that
-    /// cannot be read, counts one more consecutive failure and waits at least that failure's
-    /// jittered backoff, so a row a failed write left due is never resent at once; clean
-    /// progress resets the count. With no pending row the timer stays disarmed.
+    /// cannot be read, counts one more consecutive failure, records the absolute instant of that
+    /// failure's jittered backoff and waits at least it, so every trigger checks the same
+    /// deadline and a row a failed write left due is never resent at once; clean progress resets
+    /// the count and the deadline. With no pending row the timer stays disarmed.
     async fn arm_timer(&mut self, failed: bool) {
         match self.flush.next_wake().await {
             Ok(wake) if !failed => {
                 self.consecutive_failures = 0;
+                self.next_due_at = None;
                 self.wake = wake;
             }
             stored => {
@@ -716,8 +782,19 @@ where
                     // Edge case: an unreadable schedule may still hold a row; the backoff alone.
                     Err(_) => Some(backoff),
                 };
+                // Invariant: every flush trigger, not only the timer, checks this deadline.
+                self.next_due_at = self
+                    .wake
+                    .and_then(|wait| Instant::now().checked_add(wait));
             }
         }
+    }
+
+    /// Whether the failure backoff has elapsed; while it has not, no trigger sends a row and the
+    /// armed timer is the one wake that retries.
+    fn flush_due(&self) -> bool {
+        self.next_due_at
+            .is_none_or(|deadline| Instant::now() >= deadline)
     }
 
     /// Races one flush against the shutdown token; None means the token won and the queue keeps

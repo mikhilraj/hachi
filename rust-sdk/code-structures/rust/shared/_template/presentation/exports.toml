@@ -330,23 +330,25 @@ fn approval_record(dto: ApprovalDto) -> ApprovalRecord {
 /// Projects all client-visible plan fields locally; the shared record owns no module DTO impl.
 fn plan_progress_record(dto: PlanProgressDto) -> PlanProgressRecord {
     PlanProgressRecord {
-        loan_id: shared_id_application::to_hyphenated(dto.loan_id.as_bytes()),
+        task_id: shared_id_application::to_hyphenated(dto.task_id.as_bytes()),
         plan_id: shared_id_application::to_hyphenated(dto.plan_id.as_bytes()),
         revision: dto.revision,
         steps: dto.steps.into_iter().map(|step| PlanStepRecord {
             step_id: shared_id_application::to_hyphenated(step.step_id.as_bytes()),
             seq: step.seq,
             executor: match step.executor {
-                StepExecutor::Device => StepExecutorRecord::Device,
-                StepExecutor::Server => StepExecutorRecord::Server,
+                Some(StepExecutor::Device) => StepExecutorRecord::Device,
+                Some(StepExecutor::Server) => StepExecutorRecord::Server,
+                None => StepExecutorRecord::Unknown,
             },
             status: match step.status {
-                PlanStepStatus::Pending => PlanStepStatusRecord::Pending,
-                PlanStepStatus::Running => PlanStepStatusRecord::Running,
-                PlanStepStatus::AwaitingInput => PlanStepStatusRecord::AwaitingInput,
-                PlanStepStatus::Done => PlanStepStatusRecord::Done,
-                PlanStepStatus::Failed => PlanStepStatusRecord::Failed,
-                PlanStepStatus::Skipped => PlanStepStatusRecord::Skipped,
+                Some(PlanStepStatus::Pending) => PlanStepStatusRecord::Pending,
+                Some(PlanStepStatus::Running) => PlanStepStatusRecord::Running,
+                Some(PlanStepStatus::AwaitingInput) => PlanStepStatusRecord::AwaitingInput,
+                Some(PlanStepStatus::Done) => PlanStepStatusRecord::Done,
+                Some(PlanStepStatus::Failed) => PlanStepStatusRecord::Failed,
+                Some(PlanStepStatus::Skipped) => PlanStepStatusRecord::Skipped,
+                None => PlanStepStatusRecord::Unknown,
             },
             label: step.label,
             error_code: step.error_code,
@@ -525,24 +527,26 @@ impl CirculationApi {
         run_id: String,
     ) -> Result<RunStatusRecord, CirculationError> {
         reject_if_reentrant()?;
-        let query = GetRunStatusQuery::from_hyphenated(&run_id).map_err(|_| {
-            CirculationError::Validation {
-                code: ERR_VALIDATION_FAILED.as_str().to_owned(),
-                field: "run_id".to_owned(),
-            }
-        })?;
         let facade = Arc::clone(&self.facade);
-        let joined = AbortOnDrop::new(
-            self.runtime
-                .spawn(async move { facade.run_status(query).await }),
-        )
+        // Invariant: record -> command and DTO -> record run on the owned runtime.
+        let joined = AbortOnDrop::new(self.runtime.spawn(async move {
+            let query = GetRunStatusQuery::from_hyphenated(&run_id).map_err(|_| {
+                CirculationError::Validation {
+                    code: ERR_VALIDATION_FAILED.as_str().to_owned(),
+                    field: "run_id".to_owned(),
+                }
+            })?;
+            let dto = facade
+                .run_status(query)
+                .await
+                .map_err(CirculationError::from)?;
+            Ok::<RunStatusRecord, CirculationError>(run_status_record(dto))
+        }))
         .await
         .map_err(|_| CirculationError::Internal {
             code: ERR_INTERNAL_PANIC.as_str().to_owned(),
         })?;
         joined
-            .map_err(CirculationError::from)
-            .map(run_status_record)
     }
 
     /*
@@ -592,18 +596,23 @@ impl CirculationApi {
         record: StartRunRecord,
     ) -> Result<RunStatusRecord, CirculationError> {
         reject_if_reentrant()?;
-        let command = record.into_command()?;
         let facade = Arc::clone(&self.facade);
         let joined = self
             .runtime
-            .spawn(async move { facade.start_run(command).await })
+            .spawn(async move {
+                // Invariant: record -> command and DTO -> record run on the owned runtime.
+                let command = record.into_command()?;
+                let dto = facade
+                    .start_run(command)
+                    .await
+                    .map_err(CirculationError::from)?;
+                Ok::<RunStatusRecord, CirculationError>(run_status_record(dto))
+            })
             .await
             .map_err(|_| CirculationError::Internal {
                 code: ERR_INTERNAL_PANIC.as_str().to_owned(),
             })?;
         joined
-            .map_err(CirculationError::from)
-            .map(run_status_record)
     }
 
     /*
@@ -653,42 +662,110 @@ impl CirculationApi {
         record: DecideApprovalRecord,
     ) -> Result<ApprovalRecord, CirculationError> {
         reject_if_reentrant()?;
-        let command = record.into_command(ApprovalDecision::Approved)?;
         let facade = Arc::clone(&self.facade);
         let joined = self
             .runtime
-            .spawn(async move { facade.approve_step(command).await })
+            .spawn(async move {
+                let command = record.into_command(ApprovalDecision::Approved)?;
+                let dto = facade
+                    .approve_step(command)
+                    .await
+                    .map_err(CirculationError::from)?;
+                Ok::<ApprovalRecord, CirculationError>(approval_record(dto))
+            })
             .await
             .map_err(|_| CirculationError::Internal {
                 code: ERR_INTERNAL_PANIC.as_str().to_owned(),
             })?;
         joined
-            .map_err(CirculationError::from)
-            .map(approval_record)
     }
 
     /*
     Purpose: Denies the identified approval and awaits the run-to-completion facade operation.
-    Parameters: record identifies the approval.
-    Returns: The decided approval or the mapped application error.
+    The host calls it when a person rejects a pending step, most often a payment approval; it
+    lifts the approval id into a DecideApprovalCommand carrying ApprovalDecision::Denied,
+    dispatches it on the owned runtime and returns the decided ApprovalRecord. It decides
+    nothing itself: whether the approval was still open is the facade's decision.
+
+    Foreign Name: denyStep on the generated CirculationApi class, a suspend fun because the
+    method is async; the Swift scaffolding emits denyStep from the same Rust name.
+
+    Dispatch Class: run_to_completion - a detached self.runtime.spawn(..).await without
+    abort-on-drop, because the decision changes state; an abandoned call loses only the reply.
+
+    Parameters:
+    - `record: DecideApprovalRecord`: the approval id; the exported verb supplies Denied
+
+    Lifting & Lowering: DecideApprovalRecord::into_command lowers the hyphenated approval id and
+    the Denied decision; the returned ApprovalDto is projected by approval_record into
+    ApprovalRecord, its kind as wire text and its amount as minor units plus currency.
+
+    Delegation: the spawned task calls facade.deny_step(command) through the Arc<dyn
+    CirculationFacade>; no gateway call, store access or business rule runs in this method.
+
+    Return Value: Ok(ApprovalRecord) with the decided approval and any checkout hand-off, or
+    Err(CirculationError).
+
+    Error Handling: an already-decided or expired approval is Conflict { code:
+    "INVALID_LOAN_TRANSITION" }; an offline call is Unavailable; a malformed id is Validation;
+    every other ApplicationError maps through From.
+
+    Panic Safety: no panic crosses the FFI; a JoinError becomes Internal { code:
+    INTERNAL_PANIC }, and the IN_CALLBACK check runs before anything else.
+
+    Side Effects: one HTTP POST through the gateway and one run save.
+
+    Performance Characteristics: bounded by HTTP_TIMEOUT_MS and off the caller's thread.
+
+    Thread Safety: any host thread may call it; the object is Send + Sync.
+
+    Cancellation & Abandonment: dropping the host future leaves the detached task running; the
+    decision completes and its outcome reaches the host as AgentEventRecord events.
+
+    Correlation: the application mints the correlation id used for the operation's events;
+    ApprovalRecord identifies the approval with approval_id and its schema carries no
+    correlation id.
+
+    Examples: `api.denyStep(record)` returns the ApprovalRecord, or throws the typed
+    CirculationException variant.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Visibility: pub - deny_step on CirculationApi.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: {developer.name}
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Mobile Platform Lead
+    Related_tickets: N/A
     */
     pub async fn deny_step(
         &self,
         record: DecideApprovalRecord,
     ) -> Result<ApprovalRecord, CirculationError> {
         reject_if_reentrant()?;
-        let command = record.into_command(ApprovalDecision::Denied)?;
         let facade = Arc::clone(&self.facade);
         let joined = self
             .runtime
-            .spawn(async move { facade.deny_step(command).await })
+            .spawn(async move {
+                let command = record.into_command(ApprovalDecision::Denied)?;
+                let dto = facade
+                    .deny_step(command)
+                    .await
+                    .map_err(CirculationError::from)?;
+                Ok::<ApprovalRecord, CirculationError>(approval_record(dto))
+            })
             .await
             .map_err(|_| CirculationError::Internal {
                 code: ERR_INTERNAL_PANIC.as_str().to_owned(),
             })?;
         joined
-            .map_err(CirculationError::from)
-            .map(approval_record)
     }
 
     /*
@@ -739,23 +816,27 @@ impl CirculationApi {
         loan_id: String,
     ) -> Result<PlanProgressRecord, CirculationError> {
         reject_if_reentrant()?;
-        let loan_id = LoanId::from_bytes(
-            shared_id_application::parse(&loan_id).map_err(|_| CirculationError::Validation {
-                code: ERR_VALIDATION_FAILED.as_str().to_owned(),
-                field: "loan_id".to_owned(),
-            })?,
-        );
         let facade = Arc::clone(&self.facade);
         let joined = AbortOnDrop::new(self.runtime.spawn(async move {
-            facade.task_plan(loan_id).await
+            let loan_id = LoanId::from_bytes(
+                shared_id_application::parse(&loan_id).map_err(|_| {
+                    CirculationError::Validation {
+                        code: ERR_VALIDATION_FAILED.as_str().to_owned(),
+                        field: "loan_id".to_owned(),
+                    }
+                })?,
+            );
+            let dto = facade
+                .task_plan(loan_id)
+                .await
+                .map_err(CirculationError::from)?;
+            Ok::<PlanProgressRecord, CirculationError>(plan_progress_record(dto))
         }))
         .await
         .map_err(|_| CirculationError::Internal {
             code: ERR_INTERNAL_PANIC.as_str().to_owned(),
         })?;
         joined
-            .map_err(CirculationError::from)
-            .map(plan_progress_record)
     }
 
     /*
@@ -804,20 +885,26 @@ impl CirculationApi {
         loan_id: String,
     ) -> Result<PlanProgressRecord, CirculationError> {
         reject_if_reentrant()?;
-        let loan_id = LoanId::from_bytes(
-            shared_id_application::parse(&loan_id).map_err(|_| CirculationError::Validation {
-                code: ERR_VALIDATION_FAILED.as_str().to_owned(),
-                field: "loan_id".to_owned(),
-            })?,
-        );
         let facade = Arc::clone(&self.facade);
-        let task = self.runtime.spawn(async move { facade.refresh_plan(loan_id).await });
-        let joined = task.await.map_err(|_| CirculationError::Internal {
-            code: ERR_INTERNAL_PANIC.as_str().to_owned(),
-        })?;
-        joined
-            .map_err(CirculationError::from)
-            .map(plan_progress_record)
+        let task = self.runtime.spawn(async move {
+            let loan_id = LoanId::from_bytes(
+                shared_id_application::parse(&loan_id).map_err(|_| {
+                    CirculationError::Validation {
+                        code: ERR_VALIDATION_FAILED.as_str().to_owned(),
+                        field: "loan_id".to_owned(),
+                    }
+                })?,
+            );
+            let dto = facade
+                .refresh_plan(loan_id)
+                .await
+                .map_err(CirculationError::from)?;
+            Ok::<PlanProgressRecord, CirculationError>(plan_progress_record(dto))
+        });
+        task.await
+            .map_err(|_| CirculationError::Internal {
+                code: ERR_INTERNAL_PANIC.as_str().to_owned(),
+            })?
     }
 }
 """

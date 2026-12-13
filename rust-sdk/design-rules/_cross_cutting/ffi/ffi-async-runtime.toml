@@ -238,9 +238,10 @@ join_error = """\
     A `JoinError` (the task panicked) is `{Object}Error::Internal { code: \"INTERNAL_PANIC\" }` in \
     both classes (`ffi-panic-safety.toml`)"""
 conversion = """\
-    Each method converts record → command, dispatches on the owned runtime, converts DTO → record \
-    and `?`s into `{Object}Error`; the conversion runs on the runtime worker, never on the host's \
-    calling thread for more than the record copy"""
+    Each method builds its command or query and projects its DTO to a record inside the spawned \
+    task on the owned runtime, around the facade call, and `?`s into `{Object}Error`; only the \
+    `IN_CALLBACK` check, the record copy and the JoinError mapping run on the host's calling \
+    thread, so conversion never executes there"""
 no_locks_across_await = """\
     No `std::sync::MutexGuard` is held across `.await`; clippy's `await_holding_lock` is denied"""
 no_block_on = """\
@@ -333,7 +334,8 @@ pub async fn run_status(&self, run_id: String) -> Result<RunStatusRecord, Circul
 """
 good_abandon_safe = """
 ```rust
-// ✅ A query: abandoning the coroutine aborts only this task and loses only the reply.
+// ✅ A query: abandoning the coroutine aborts only this task and loses only the reply. The
+// command and the record projection run on the owned runtime.
 #[uniffi::export]
 impl CirculationApi {
     pub async fn run_status(&self, run_id: String) -> Result<RunStatusRecord, CirculationError> {
@@ -342,27 +344,35 @@ impl CirculationApi {
                 code: shared_api_application::constants::ERR_REENTRANT_CALL.as_str().to_owned(),
             });
         }
-        let query =
-            circulation_application::messages::queries::GetRunStatusQuery::from_hyphenated(&run_id)
-            .map_err(|_| CirculationError::Validation {
-                code: shared_api_application::constants::ERR_VALIDATION_FAILED.as_str().to_owned(),
-                field: "run_id".to_owned(),
-            })?;
         let facade = Arc::clone(&self.facade);
-        let handle = self.runtime.spawn(async move { facade.run_status(query).await });
-        let dto = AbortOnDrop::new(handle)
+        let handle = self.runtime.spawn(async move {
+            let query = circulation_application::messages::queries::GetRunStatusQuery::
+                from_hyphenated(&run_id)
+                .map_err(|_| CirculationError::Validation {
+                    code: shared_api_application::constants::ERR_VALIDATION_FAILED
+                        .as_str()
+                        .to_owned(),
+                    field: "run_id".to_owned(),
+                })?;
+            let dto = facade
+                .run_status(query)
+                .await
+                .map_err(CirculationError::from)?;
+            Ok::<RunStatusRecord, CirculationError>(run_status_record(dto))
+        });
+        AbortOnDrop::new(handle)
             .await
             .map_err(|_| CirculationError::Internal {
                 code: shared_api_application::constants::ERR_INTERNAL_PANIC.as_str().to_owned(),
-            })??;
-        Ok(run_status_record(dto))
+            })?
     }
 }
 ```
 """
 good_run_to_completion = """
 ```rust
-// ✅ A state change: the detached task finishes even if Kotlin abandons the call.
+// ✅ A state change: the detached task finishes even if Kotlin abandons the call. The command
+// and the record projection run on the owned runtime.
 #[uniffi::export]
 impl CirculationApi {
     pub async fn approve_step(
@@ -374,15 +384,21 @@ impl CirculationApi {
                 code: shared_api_application::constants::ERR_REENTRANT_CALL.as_str().to_owned(),
             });
         }
-        let command = record.into_command(shared_api_application::ApprovalDecision::Approved)?;
         let facade = Arc::clone(&self.facade);
-        let handle = self.runtime.spawn(async move { facade.approve_step(command).await });
-        let dto = handle
+        let handle = self.runtime.spawn(async move {
+            let command =
+                record.into_command(shared_api_application::ApprovalDecision::Approved)?;
+            let dto = facade
+                .approve_step(command)
+                .await
+                .map_err(CirculationError::from)?;
+            Ok::<ApprovalRecord, CirculationError>(approval_record(dto))
+        });
+        handle
             .await
             .map_err(|_| CirculationError::Internal {
                 code: shared_api_application::constants::ERR_INTERNAL_PANIC.as_str().to_owned(),
-            })??;
-        Ok(approval_record(dto))
+            })?
     }
 }
 ```

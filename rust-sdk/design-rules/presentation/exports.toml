@@ -176,8 +176,9 @@ root_object = """\
     #[uniffi::export] fns sdk_version() and sdk_api_version() sit beside it, free because the host \
     calls them before create"""
 convert_delegate_convert = """\
-    Every exported method does three things in this order: record -> command/query, delegate on \
-    the owned runtime through the facade, DTO -> record; no other step, no business rule"""
+    Every exported method does three things in one spawned task on the owned runtime, in this \
+    order: record -> command/query, delegate through the facade, DTO -> record; no other step, \
+    no business rule"""
 dispatch = """\
     An async method dispatches on the owned runtime and awaits the JoinHandle; it never runs the \
     future on the caller's thread and never uses async_runtime = \"tokio\""""
@@ -201,7 +202,9 @@ join_error = """\
     host"""
 correlation_id = """\
     Every result record carries the correlation_id the service minted, so the host can match the \
-    reply to its spans"""
+    reply to its spans, except a record whose schema defines none: ApprovalRecord identifies its \
+    approval with approval_id and PlanProgressRecord its task with task_id, and neither carries a \
+    correlation id (comment-structures/presentation/exports/method.toml Correlation section)"""
 reentrant = """\
     Every exported method checks the IN_CALLBACK thread-local first and returns Reentrant { code: \
     REENTRANT_CALL } instead of deadlocking"""
@@ -566,22 +569,27 @@ impl CirculationApi {
     /// abandon-safe: a cancelled coroutine aborts this task and loses only the reply.
     pub async fn run_status(&self, run_id: String) -> Result<RunStatusRecord, CirculationError> {
         reject_if_reentrant()?;
-        let query = GetRunStatusQuery::from_hyphenated(&run_id).map_err(|_| {
-            CirculationError::Validation {
-                code: ERR_VALIDATION_FAILED.as_str().to_owned(),
-                field: "run_id".to_owned(),
-            }
-        })?;
         let facade = Arc::clone(&self.facade);
-        let task = self
-            .runtime
-            .spawn(async move { facade.run_status(query).await });
-        let dto = AbortOnDrop::new(task)
+        let task = self.runtime.spawn(async move {
+            // Invariant: record -> command and DTO -> record run on the owned runtime, not on
+            // the host's calling thread.
+            let query = GetRunStatusQuery::from_hyphenated(&run_id).map_err(|_| {
+                CirculationError::Validation {
+                    code: ERR_VALIDATION_FAILED.as_str().to_owned(),
+                    field: "run_id".to_owned(),
+                }
+            })?;
+            let dto = facade
+                .run_status(query)
+                .await
+                .map_err(CirculationError::from)?;
+            Ok::<RunStatusRecord, CirculationError>(run_status_record(dto))
+        });
+        AbortOnDrop::new(task)
             .await
             .map_err(|_| CirculationError::Internal {
                 code: ERR_INTERNAL_PANIC.as_str().to_owned(),
-            })??;
-        Ok(run_status_record(dto))
+            })?
     }
 
     /// run-to-completion: abandoning the call leaves the run running and reports through the sink.
@@ -590,15 +598,18 @@ impl CirculationApi {
         record: crate::records::start_run_record::StartRunRecord,
     ) -> Result<RunStatusRecord, CirculationError> {
         reject_if_reentrant()?;
-        let command = record.into_command()?;
         let facade = Arc::clone(&self.facade);
-        let task = self
-            .runtime
-            .spawn(async move { facade.start_run(command).await });
-        let dto = task.await.map_err(|_| CirculationError::Internal {
+        let task = self.runtime.spawn(async move {
+            let command = record.into_command()?;
+            let dto = facade
+                .start_run(command)
+                .await
+                .map_err(CirculationError::from)?;
+            Ok::<RunStatusRecord, CirculationError>(run_status_record(dto))
+        });
+        task.await.map_err(|_| CirculationError::Internal {
             code: ERR_INTERNAL_PANIC.as_str().to_owned(),
-        })??;
-        Ok(run_status_record(dto))
+        })?
     }
 }
 """

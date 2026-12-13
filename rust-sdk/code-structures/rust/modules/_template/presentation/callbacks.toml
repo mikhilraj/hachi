@@ -276,6 +276,7 @@ pub trait KioskController: Send + Sync {
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
+use std::time::Instant;
 
 use circulation_domain::errors::ActionExecutorError;
 use circulation_domain::interfaces::technical_contracts::{ActionExecutor, ScreenSource};
@@ -396,32 +397,35 @@ impl KioskControllerAdapter {
         }
     }
 
-    /// Runs one synchronous foreign callback on a blocking thread under `self.timeout`
-    /// with the `IN_CALLBACK` reentrancy guard set; a late result is discarded as `TimedOut`.
-    /// One shared flag is claimed by whichever side moves first: the blocking task immediately
-    /// before it calls the host, or this waiter when the deadline passes. A task that runs
-    /// after `TimedOut` was reported finds the flag claimed and returns without calling the
-    /// host, so a queued `perform` never acts after its caller gave up on it.
+    /// Runs one synchronous foreign callback on a blocking thread under one absolute
+    /// `Instant` deadline with the `IN_CALLBACK` reentrancy guard set; a late result is
+    /// discarded as `TimedOut`. The blocking task checks `Instant::now() < deadline` before it
+    /// claims the shared flag and calls the host, and this waiter claims the flag when the
+    /// deadline passes, so a task that starts after `TimedOut` returns without calling the host
+    /// and no late side effect begins.
     fn run_foreign<T, F>(&self, call: F) -> Result<T, ActionExecutorError>
     where
         T: Send + 'static,
         F: FnOnce(Arc<dyn KioskController>) -> Result<T, KioskControllerError> + Send + 'static,
     {
         let controller = Arc::clone(&self.controller);
-        let deadline = self.timeout.as_duration();
+        let deadline = Instant::now()
+            .checked_add(self.timeout.as_duration())
+            .ok_or(ActionExecutorError::Unexpected)?;
         let (tx, rx) = mpsc::sync_channel(1);
         let claimed = Arc::new(AtomicBool::new(false));
         let task_claim = Arc::clone(&claimed);
         let _handle = self.runtime.spawn_blocking(move || {
-            // Edge case: the waiter timed out before this task ran, so no host call and no side
-            // effect.
-            if task_claim.swap(true, Ordering::AcqRel) {
+            // Edge case: the absolute deadline or a waiter that timed out before this task ran
+            // stops it, so no host call and no late side effect.
+            if Instant::now() >= deadline || task_claim.swap(true, Ordering::AcqRel) {
                 return;
             }
             let _in_callback = CallbackScope::enter();
             let _ = tx.send(call(controller));
         });
-        match tokio::task::block_in_place(|| rx.recv_timeout(deadline)) {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match tokio::task::block_in_place(|| rx.recv_timeout(wait)) {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => Err(map_controller_error(error)),
             Err(RecvTimeoutError::Timeout) => {

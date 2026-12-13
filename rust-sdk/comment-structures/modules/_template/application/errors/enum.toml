@@ -40,8 +40,8 @@ Explicit From implementations flatten gateway errors
 and preserve validation failures in field order, so handlers can propagate errors with ?.
 It adds the failures only orchestration knows: RunNotFound, BudgetExhausted,
 ConsentRequired { purpose }, Unauthenticated, CodeRefused, Unavailable,
-UpdateRequired { min_app_version }, ProtocolMismatch { min_app_version }, Rejected { code } and
-ShutDown. It has no panic variant, because a panic is caught at the FFI seam
+UpdateRequired { min_app_version }, ProtocolMismatch { min_app_version }, Rejected { code, field }
+and ShutDown. It has no panic variant, because a panic is caught at the FFI seam
 and becomes Internal, and no variant carries an infrastructure String: technical detail is logged by
 the infrastructure adapter through shared_observability_domain and never crosses a boundary."""
 
@@ -57,7 +57,7 @@ description = """\
     next action, not about which layer raised the failure."""
 example = """
 - Caller errors: the input is malformed or refused - `Validation`, the wrapped `{Aggregate}Error`,
-  `Rejected { code }`
+  `Rejected { code, field }`
 - State errors: the run cannot continue as asked - `RunNotFound`, `BudgetExhausted`
 - Consent and identity: the host must ask the user or re-authenticate - `ConsentRequired { purpose
   }`, `Unauthenticated`, `CodeRefused`
@@ -89,7 +89,8 @@ example = """
   wrong-code text and asks again, never re-runs login
 - `BudgetExhausted` is a normal end of a run, not a crash: the host marks the task and offers to
   retry later
-- `Rejected { code }` keeps the backend's registry code, so the host can branch on
+- `Rejected { code, field }` keeps the backend's registry code (and the offending request part
+  of a 413), so the host can branch on
   `LOAN_LIMIT_REACHED` or `RATE_LIMITED` without parsing text
 - `Unavailable` is transient: the input is kept and the same operation is retried, with the sdk's
   own idempotency key
@@ -160,7 +161,8 @@ the aggregate error
 entity; technical cause logged, never carried
 GatewayError is never a variant: its host-visible shapes flatten through one hand-written
 From impl into Unauthenticated (or CodeRefused on PATH_SESSION_VERIFY), Unavailable,
-UpdateRequired { min_app_version }, ProtocolMismatch { min_app_version } and Rejected { code }
+UpdateRequired { min_app_version }, ProtocolMismatch { min_app_version } and
+Rejected { code, field }
 `Decision(DecisionError)`: the cascade returned no usable decision; retried with the same
 correlation id, then DECISION_UNAVAILABLE
 `Device`: the host callback refused or failed; a vanished target is an outcome, never this error
@@ -178,8 +180,8 @@ call that was refused
 `UpdateRequired { min_app_version: String }`: a 426 or a handshake minimum; code APP_UPDATE_REQUIRED
 `ProtocolMismatch { min_app_version: String }`: the server speaks a newer protocol; code
 PROTOCOL_UNSUPPORTED
-`Rejected { code: ErrorCode }`: a backend rejection kept verbatim, e.g. `LOAN_LIMIT_REACHED` or
-`RENEWAL_TIME_BOX_ENDED`
+`Rejected { code: ErrorCode, field: Option<String> }`: a backend rejection kept verbatim, e.g.
+`LOAN_LIMIT_REACHED` or `RENEWAL_TIME_BOX_ENDED`; field names the offending request part of a 413
 `ShutDown`: the core was shut down; the host creates a new one
 """
 
@@ -222,7 +224,7 @@ their source, flattens gateway errors through one From, and adds the failures on
 knows. No variant carries an infrastructure String, and a panic is caught at the FFI seam.
 
 Error Categories:
-- Caller errors: `Validation`, `Run`, `Policy { reason }`, `Rejected { code }`
+- Caller errors: `Validation`, `Run`, `Policy { reason }`, `Rejected { code, field }`
 - State errors: `RunNotFound`, `BudgetExhausted`
 - Consent and identity: `ConsentRequired { purpose }`, `Unauthenticated`, `CodeRefused`
 - Availability: `Unavailable`, `UpdateRequired { min_app_version }`, `ProtocolMismatch { .. }`
@@ -232,7 +234,7 @@ Error Categories:
 Caller Implications:
 - A `Validation` failure names the field the host passed, so the host highlights that input
 - `ConsentRequired` names the SharingPurpose, so the host opens the matching consent screen
-- `Rejected { code }` keeps the backend's registry code, so the host branches without parsing
+- `Rejected { code, field }` keeps the backend's registry code, so the host branches without parsing
 
 Recovery Guidance:
 - `Validation`: correct the named field and call again
@@ -258,7 +260,8 @@ Variants:
 `Unavailable`: the backend cannot be reached; BACKEND_UNAVAILABLE
 `UpdateRequired { min_app_version }`: the app must be updated; APP_UPDATE_REQUIRED
 `ProtocolMismatch { min_app_version }`: the protocol is not supported; PROTOCOL_UNSUPPORTED
-`Rejected { code }`: a backend rejection kept verbatim; its own code
+`Rejected { code, field }`: a backend rejection kept verbatim; its own code and, for a 413, the
+request part
 `ShutDown`: the core has shut down; SHUT_DOWN
 `Reentrant`: an exported method was called from inside a foreign callback; REENTRANT_CALL
 
@@ -332,9 +335,12 @@ pub enum ApplicationError {
     #[error("the protocol version is not supported")]
     ProtocolMismatch { min_app_version: String },
 
-    /// A backend rejection kept verbatim
+    /// A backend rejection kept verbatim, with the offending request part of a 413 when named
     #[error("rejected by the backend: {code}")]
-    Rejected { code: ErrorCode },
+    Rejected {
+        code: ErrorCode,
+        field: Option<String>,
+    },
 
     /// The core has shut down
     #[error("the core has shut down")]

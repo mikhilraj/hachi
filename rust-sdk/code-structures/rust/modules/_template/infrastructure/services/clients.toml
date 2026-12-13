@@ -202,8 +202,11 @@ Connection Rules:
 - No acknowledgement frame is sent: the server protocol has none
 - DeviceStepRequested and DeviceStepCancelled carry an optional sequence: the actor fences a
   frame only while its fence is active and the frame's sequence is Some(n) with n >= 1, drops a
-  fenced frame at or below the fence, applies one above it over the snapshot, and confirms every
-  other step frame through the sequence fallback's pull; this client never fences
+  fenced frame at or below the fence, and applies one above it over the snapshot. Every other
+  step frame takes sequence_fallback: a DeviceStepCancelled applies at once as it arrives, even
+  during recovery step 3, and never waits for a pull, while a DeviceStepRequested starts only
+  once a pending pull sent after it arrived lists its key, so only a request takes the confirming
+  pull; this client never fences
 - A frame over MAX_WS_FRAME_BYTES is refused before it is buffered or parsed: the read fails,
   next_frame answers Unavailable, and the actor closes and reconnects; the reconnect's task
   refresh and pending pull refetch what the frame carried
@@ -822,7 +825,21 @@ where
                     Some(wait) if backoff(wait, budget_start).await => {}
                     _ => return Err(GatewayError::Unavailable),
                 },
-                200..=299 => return read_body(deadline, response).await,
+                200..=299 => match read_body(deadline, response).await {
+                    Ok(bytes) => return Ok(bytes),
+                    // Edge case: a connection drop while the body is delivered is a connection
+                    // loss; an eligible idempotent call retries under the same key, while a
+                    // one-attempt credential route returns it at once. An oversized body stays
+                    // a deterministic MalformedResponse.
+                    Err(GatewayError::Unavailable) => {
+                        let elapsed = budget_start.elapsed();
+                        match next_attempt(attempt, attempts, elapsed, None) {
+                            Some(wait) if backoff(wait, budget_start).await => continue,
+                            _ => return Err(GatewayError::Unavailable),
+                        }
+                    }
+                    Err(error) => return Err(error),
+                },
                 500..=599 => return Err(GatewayError::Unavailable),
                 _ => {
                     let error = rejection(deadline, response).await;
@@ -933,8 +950,9 @@ fn attempt_limit(route_template: &str) -> u32 {
 /// Reads one response body under the call's deadline and MAX_RESPONSE_BYTES. A declared length
 /// over the cap is refused before a byte is read; the body is read chunk by chunk, each chunk
 /// checked against the cap and reserved with try_reserve_exact before it is copied, so no
-/// wire-chosen length allocates past the cap. The deadline is Unavailable; a read failure or an
-/// oversized body is MalformedResponse.
+/// wire-chosen length allocates past the cap. The deadline and a transport failure mid-body are
+/// Unavailable (a connection loss an eligible idempotent call may retry); an oversized body is
+/// MalformedResponse.
 async fn read_body(
     deadline: Instant,
     mut response: reqwest::Response,
@@ -947,7 +965,7 @@ async fn read_body(
     while let Some(chunk) = within(deadline, response.chunk())
         .await
         .ok_or(GatewayError::Unavailable)?
-        .map_err(|_| GatewayError::MalformedResponse)?
+        .map_err(|_| GatewayError::Unavailable)?
     {
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
             return Err(GatewayError::MalformedResponse);
