@@ -3651,10 +3651,11 @@ def _helper_environment() -> dict[str, str]:
 
 async def _feed(stdin: asyncio.StreamWriter, request: bytes) -> None:
     """Writes the request to the helper's stdin and closes it."""
-    with contextlib.suppress(ConnectionError):
+    try:
         stdin.write(request)
         await stdin.drain()
-    stdin.close()
+    finally:
+        stdin.close()
 
 
 async def _bounded_reply(stdout: asyncio.StreamReader) -> bytes:
@@ -3798,7 +3799,7 @@ class DoclingExtractor:
         Raises:
             ToolTimeoutError: The conversion outran EXTRACT_TIMEOUT_SECONDS; the helper was killed.
             ToolRefusedError: Docling refused the document.
-            ToolUnavailableError: The helper or Docling could not run, or close() ended it.
+            ToolUnavailableError: The helper or Docling failed, a pipe broke or close() ended it.
         """
         if self._closed:
             raise ToolUnavailableError()
@@ -3822,6 +3823,15 @@ class DoclingExtractor:
                 await helper.wait()
         except TimeoutError as error:
             raise ToolTimeoutError() from error
+        except OSError as error:
+            raise ToolUnavailableError() from error
+        except ExceptionGroup as error:
+            # Both pipes can fail in one TaskGroup. Translate the whole exchange once.
+            if error.subgroup(TimeoutError) is not None:
+                raise ToolTimeoutError() from error
+            if error.subgroup(OSError) is not None:
+                raise ToolUnavailableError() from error
+            raise
         finally:
             # Unless close() already killed the session, this cleanup kills it, once, and stops
             # tracking the helper before its reap, so no later close() signals a reaped helper.
@@ -3881,10 +3891,11 @@ from {worker_package}.infrastructure.ocr.constants import TESSERACT_ARGV
 
 async def _feed(stdin: asyncio.StreamWriter, data: bytes) -> None:
     """Writes the image to the CLI's stdin and closes it."""
-    with contextlib.suppress(ConnectionError):
+    try:
         stdin.write(data)
         await stdin.drain()
-    stdin.close()
+    finally:
+        stdin.close()
 
 
 async def _bounded_output(stdout: asyncio.StreamReader) -> bytes:
@@ -3990,7 +4001,7 @@ class TesseractOcr:
             The recognized text, capped at MAX_TOOL_TEXT_CHARS.
 
         Raises:
-            ToolUnavailableError: The CLI could not be started: missing, not executable or refused.
+            ToolUnavailableError: The CLI could not start or one of its pipes failed.
             ToolTimeoutError: The CLI outran TESSERACT_TIMEOUT_SECONDS.
             ToolRefusedError: The CLI exited non-zero.
         """
@@ -4011,6 +4022,15 @@ class TesseractOcr:
                 returncode = await process.wait()
         except TimeoutError as error:
             raise ToolTimeoutError() from error
+        except OSError as error:
+            raise ToolUnavailableError() from error
+        except ExceptionGroup as error:
+            # Both pipes can fail in one TaskGroup. Translate the whole exchange once.
+            if error.subgroup(TimeoutError) is not None:
+                raise ToolTimeoutError() from error
+            if error.subgroup(OSError) is not None:
+                raise ToolUnavailableError() from error
+            raise
         finally:
             _kill(process)
             await _reap(process)
@@ -4046,6 +4066,7 @@ check = """
 ✅ a forwarded request loses every hop-by-hop field, the ones its Connection header names included
 ✅ Chromium's own browser_ui targets are ignored; every other secondary target is closed and refused
 ✅ a missing runtime, browser, proxy socket or OCR CLI that cannot start (any OSError) is ToolUnavailableError, a timeout ToolTimeoutError, a refusal ToolRefusedError
+✅ a failed Docling or OCR pipe raises ToolUnavailableError even when TaskGroup groups the errors, and the caller gets its answer only after the child is reaped
 ✅ every Docling step, from the stream to the page count, is inside one typed boundary, a lookup failure included
 ✅ the Markdown is written item by item and stops at MAX_TOOL_TEXT_CHARS: a text item is told by its label before its text is read, a numbered list item keeps its marker and indents its later lines to it, a list item's text starts at its first line that is not blank and a task box ([ ], [x] or [X]) opening it stays text, its gap a character reference no cut splits, a title or heading stays one line, code is fenced, a line-leading mark or ordinal (digits, one letter or a Roman numeral before a dot or a parenthesis) and every inline mark are escaped, every written character counts, an item's marks and closing fence are reserved before its text is cut and no cut parts an escape or leaves a line ending in a bare ordinal and delimiter (that delimiter escaped when the escape fits, else dropped), a cut code item keeps its longest prefix whose own fences fit, no item is read past the cap and each text is cut to the room its marks leave before it is copied; a row with no cell and a table with no row are dropped, and a cell whose text is not a string is ToolRefusedError
 ✅ every helper and the OCR CLI starts in its own POSIX session; the render, Docling and OCR cleanups kill each session once, before its reap, with a guarded process-group SIGKILL (the render cleanup first stops the helper's group and kills each group its members started), even after the helper itself exited, so no descendant holding inherited stdout delays reap or cancellation; a helper already reaped with its stdout ended is never signalled, and the direct-kill fallback (doubles, non-POSIX, PermissionError) kills only a helper still running

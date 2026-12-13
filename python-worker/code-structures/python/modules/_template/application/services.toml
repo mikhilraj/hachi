@@ -117,7 +117,7 @@ stdlib = [
     "import contextlib",
     "import functools",
     "import logging",
-    "from collections.abc import Coroutine, Iterator, Sequence",
+    "from collections.abc import AsyncIterator, Coroutine, Iterator, Sequence",
     "from typing import Final, Literal",
 ]
 third_party = []
@@ -209,7 +209,7 @@ import asyncio
 import contextlib
 import functools
 import logging
-from collections.abc import Coroutine, Iterator, Sequence
+from collections.abc import AsyncIterator, Coroutine, Iterator, Sequence
 from typing import Final, Literal
 
 from {worker_package}.application.errors import (
@@ -1024,13 +1024,17 @@ class MediaSessionService:
             # provider opened the leg still leaves that leg to this start's release or shutdown's.
             with self._opening_leg("media", session):
                 await self._transport.attach(session_id=media_session_id, stream_url=stream_url)
-            terminal = await self._release_if_terminal(session, late_leg="media")
+            terminal = await self._release_if_terminal(
+                session, late_leg="media", handled_from=handled_from
+            )
             if terminal is not None:
                 return terminal
             opening_leg = "speech"
             with self._opening_leg("speech", session):
                 await self._speech.start(session)
-            terminal = await self._release_if_terminal(session, late_leg="speech")
+            terminal = await self._release_if_terminal(
+                session, late_leg="speech", handled_from=handled_from
+            )
             if terminal is not None:
                 return terminal
             live = self._registry.activate(session_id=media_session_id, at_ms=now_ms)
@@ -1039,7 +1043,9 @@ class MediaSessionService:
             await self._fail_session(session, handled_from=handled_from)
             raise
         except Exception:  # sanctioned start cleanup (L-126(3))
-            terminal = await self._release_if_terminal(session, late_leg=opening_leg)
+            terminal = await self._release_if_terminal(
+                session, late_leg=opening_leg, handled_from=handled_from
+            )
             if terminal is not None:
                 # L-127(2): a stop won the race; answer the view it recorded.
                 return terminal
@@ -1075,7 +1081,7 @@ class MediaSessionService:
             opening.set()
 
     async def _release_if_terminal(
-        self, session: MediaSession, *, late_leg: _Leg
+        self, session: MediaSession, *, late_leg: _Leg, handled_from: int
     ) -> MediaSession | None:
         """Releases the leg this start just opened and answers a stop's terminal view.
 
@@ -1086,6 +1092,7 @@ class MediaSessionService:
         Args:
             session: The session a start is still opening.
             late_leg: The leg whose open call this start has just settled.
+            handled_from: The first shutdown generation overlapping this start.
 
         Returns:
             The terminal view after the late leg's release was attempted, or None while starting.
@@ -1095,7 +1102,7 @@ class MediaSessionService:
             return None
         # A failed late release logs itself and keeps its slot; it must not turn the terminal
         # view into a 500 (L-126(3)).
-        await self._release_one_leg(late_leg, terminal, None)
+        await self._release_one_leg(late_leg, terminal, None, handled_from=handled_from)
         return terminal
 
     def _held_count(self) -> int:
@@ -1322,7 +1329,7 @@ class MediaSessionService:
         session: MediaSession,
         first_error: PortError | None,
         *,
-        handled_from: int | None = None,
+        handled_from: int,
     ) -> tuple[PortError | None, bool]:
         """Releases one leg through its one shared release, shutdown's task included.
 
@@ -1336,7 +1343,7 @@ class MediaSessionService:
             session: The session the leg belongs to.
             first_error: The first release failure an earlier leg already met, if any.
             handled_from: The first shutdown generation whose handled legs this caller
-                consumes instead of releasing again, or None for no such generation.
+                consumes instead of releasing again.
 
         Returns:
             The first release failure so far, and whether the caller stops releasing
@@ -1373,7 +1380,7 @@ class MediaSessionService:
         session: MediaSession,
         first_error: PortError | None,
         *,
-        handled_from: int | None = None,
+        handled_from: int,
     ) -> tuple[PortError | None, bool]:
         """Releases a still-tracked leg whose shutdown task was abandoned unattempted.
 
@@ -1387,7 +1394,7 @@ class MediaSessionService:
             session: The session the leg belongs to.
             first_error: The first release failure an earlier leg already met, if any.
             handled_from: The first shutdown generation whose handled legs this caller
-                consumes instead of releasing again, or None for no such generation.
+                consumes instead of releasing again.
 
         Returns:
             The first release failure so far, and whether the caller stops releasing
@@ -1489,7 +1496,7 @@ class MediaSessionService:
         return self._speech_started if leg == "speech" else self._media_attached
 
     def _awaited_release(
-        self, leg: _Leg, session: MediaSession, *, handled_from: int | None = None
+        self, leg: _Leg, session: MediaSession, *, handled_from: int
     ) -> asyncio.Task[None] | None:
         """Returns the task a caller releasing one leg awaits.
 
@@ -1502,7 +1509,7 @@ class MediaSessionService:
             leg: Which of the session's two legs to release.
             session: The session the leg belongs to.
             handled_from: The first shutdown generation whose handled legs this caller
-                consumes instead of releasing again, or None for no such generation.
+                consumes instead of releasing again.
 
         Returns:
             The task to await, or None when no release should run now: the leg is untracked, its
@@ -1514,7 +1521,7 @@ class MediaSessionService:
             return owner
         if key in self._shutdown_exhausted:
             return None
-        if handled_from is not None and self._shutdown_handled.get(key, 0) >= handled_from:
+        if self._shutdown_handled.get(key, 0) >= handled_from:
             return None
         return self._release_task(leg, session)
 
@@ -1701,7 +1708,7 @@ class MediaSessionService:
         self._relay_stop_events[session.media_session_id] = stop_event
         self._relay_queues[session.media_session_id] = queue
         self._relay_tasks[session.media_session_id] = asyncio.create_task(
-            self._run_relay(
+            self._consume_relay_queue(
                 session,
                 queue=queue,
                 producer=producer,
@@ -1710,42 +1717,26 @@ class MediaSessionService:
             name=f"transcript-relay-{session.media_session_id}",
         )
 
-    async def _run_relay(
-        self,
-        session: MediaSession,
-        *,
-        queue: asyncio.Queue[TranscriptSegment | None],
-        producer: asyncio.Task[None],
-        stop_event: asyncio.Event,
-    ) -> None:
-        """Feeds a bounded queue from the speech port and posts each segment in order.
+    @contextlib.asynccontextmanager
+    async def _run_relay(self, session: MediaSession) -> AsyncIterator[None]:
+        """Fails the session in whichever relay task encounters an error first.
 
-        The stream lasts as long as the leg. The provider's explicit close ends the LIVE session
-        through the closed path; any other end or failure fails it through the one failure path
-        (L-126(3), L-130(2), L-133(1)). A stop sets stop_event, so the relay takes no new segment
-        and delivers what is already queued (L-136); a producer that already failed still fails the
-        session instead of closing it cleanly.
+        A speech failure aborts the queue and cancels any in-flight post before waiting
+        for leg cleanup, even if the post resists cancellation.
 
         Args:
-            session: The LIVE session whose segments are relayed.
-            queue: The bounded queue the producer fills.
-            producer: The task reading the speech port into the queue.
-            stop_event: Set by a stop or an abort, so no new segment is taken.
+            session: The session whose producer or consumer is running.
+
+        Yields:
+            None: the caller reads speech or posts queued segments inside the guard.
         """
         try:
-            try:
-                await self._consume_relay_queue(
-                    session, queue=queue, producer=producer, stop_event=stop_event
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # noqa: BLE001  # sanctioned relay stream guard (L-130(2))
-                if session.media_session_id not in self._relay_aborted:
-                    await self._handle_relay_error(session, error)
-                return
-            await self._close_after_relay(session, stop_event=stop_event)
-        finally:
-            await self._cleanup_relay(session.media_session_id, producer)
+            yield
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001  # sanctioned relay stream guard (L-130(2))
+            if session.media_session_id not in self._relay_aborted:
+                await self._handle_relay_error(session, error)
 
     async def _consume_relay_queue(
         self,
@@ -1762,33 +1753,23 @@ class MediaSessionService:
             queue: The bounded queue the producer fills.
             producer: The task reading the speech port into the queue.
             stop_event: Set by a stop or an abort, so no new segment is taken.
-
-        Raises:
-            PortError: the speech stream failed, even when a stop set stop_event meanwhile; any
-                other error that ended the producer, a cancellation aside, is re-raised as it is,
-                so the relay fails the session (L-130(2)).
         """
         session_id = session.media_session_id
-        while True:
-            if (producer.done() or stop_event.is_set()) and queue.empty():
-                break
-            segment = await queue.get()
-            try:
-                if segment is None or session_id in self._relay_aborted:
-                    break
-                self._relay_in_flight.add(session_id)
-                await self.relay_segment(session_id=session_id, segment=segment)
-                self._relay_in_flight.discard(session_id)
-            finally:
-                queue.task_done()
-        if producer.done():
-            # A producer that already failed still fails the session when stop_event is set, so a
-            # concurrent stop never turns an existing PortError into a clean close (L-130(2),
-            # L-133(1)). A CancelledError is the stop's or an abort's own cancellation.
-            outcome = await asyncio.gather(producer, return_exceptions=True)
-            error = outcome[0]
-            if isinstance(error, BaseException) and not isinstance(error, asyncio.CancelledError):
-                raise error
+        try:
+            async with self._run_relay(session):
+                while not queue.empty() or not (producer.done() or stop_event.is_set()):
+                    segment = await queue.get()
+                    try:
+                        if segment is None or session_id in self._relay_aborted:
+                            break
+                        self._relay_in_flight.add(session_id)
+                        await self.relay_segment(session_id=session_id, segment=segment)
+                        self._relay_in_flight.discard(session_id)
+                    finally:
+                        queue.task_done()
+            await self._close_after_relay(session, stop_event=stop_event)
+        finally:
+            await self._cleanup_relay(session_id, producer)
 
     async def _handle_relay_error(self, session: MediaSession, error: Exception) -> None:
         """Logs only the code and fails a live session when the relay errors (L-130(2)).
@@ -1802,8 +1783,10 @@ class MediaSessionService:
         # session, unless a stop owns it.
         held = self._registry.find(session_id=session.media_session_id)
         if held is not None and held.state is MediaSessionState.LIVE:
-            # L-136: the failure path owns the release; a drain timeout waits for it.
-            self._relay_failing.add(session.media_session_id)
+            # A drain timeout may join a consumer releasing the legs. A producer failure
+            # must never make a stop wait for a blocked consumer.
+            if asyncio.current_task() is self._relay_tasks.get(session.media_session_id):
+                self._relay_failing.add(session.media_session_id)
             log_event(
                 "session_failed",
                 level=logging.ERROR,
@@ -1845,7 +1828,9 @@ class MediaSessionService:
             session_id: The session whose relay is ending.
             producer: The task reading the speech port into the relay's queue.
         """
-        producer.cancel()
+        # An abort already cancelled the producer or the producer itself owns the failure.
+        if session_id not in self._relay_aborted and not producer.cancelling():
+            producer.cancel()
         try:
             await asyncio.gather(producer, return_exceptions=True)
         except asyncio.CancelledError:
@@ -1869,49 +1854,21 @@ class MediaSessionService:
             stop_event: Set by a stop or an abort, so no new segment is taken.
         """
         try:
-            async for segment in self._speech.segments(session):
-                if stop_event.is_set():
-                    break
-                await queue.put(segment)
+            async with self._run_relay(session):
+                async for segment in self._speech.segments(session):
+                    if stop_event.is_set():
+                        break
+                    await queue.put(segment)
         finally:
-            # A full queue means the relay is being torn down: offer the sentinel without
-            # waiting, so cancelling a producer blocked on a full queue cannot deadlock.
-            if session.media_session_id not in self._relay_aborted:
-                with contextlib.suppress(asyncio.QueueFull):
-                    queue.put_nowait(None)
-
-    def _producer_failure(
-        self, session_id: MediaSessionId
-    ) -> tuple[MediaSession, Exception] | None:
-        """Returns the session and its producer's failure when that failure already settled.
-
-        A cancelled producer is the stop's or an abort's own cancellation and stays
-        exempt; only a genuine settled failure is returned (L-130(2)).
-
-        Args:
-            session_id: The session whose relay producer to inspect.
-
-        Returns:
-            The session with the producer's settled non-cancellation failure, or None
-            while the producer runs, ended cleanly, was cancelled or is untracked.
-        """
-        producer = self._relay_producers.get(session_id)
-        if producer is None or not producer.done() or producer.cancelled():
-            return None
-        error = producer.exception()
-        if not isinstance(error, Exception) or isinstance(error, asyncio.CancelledError):
-            return None
-        session = self._registry.find(session_id=session_id)
-        if session is None:
-            return None
-        return session, error
+            # Wake an idle consumer. A busy one sees producer.done() after its last post.
+            if not stop_event.is_set() and queue.empty():
+                queue.put_nowait(None)
 
     async def _drain_relay(self, session_id: MediaSessionId) -> int:
         """Stops new segments, drains the queue up to RELAY_DRAIN_SECONDS, then cancels.
 
-        A relay that has already started failing its session is never cancelled by the bound:
-        the drain waits for that release to finish (L-136). At the cutoff a producer that
-        already failed fails the session before any clean close can follow (L-130(2)).
+        A consumer that has already started failing its session is never cancelled by the
+        bound. A speech failure starts the same failure path before the producer settles.
 
         Args:
             session_id: The session whose relay a stop drains.
@@ -1922,15 +1879,14 @@ class MediaSessionService:
         task = self._relay_tasks.get(session_id)
         if task is None or task is asyncio.current_task() or session_id in self._relay_aborted:
             return 0
-        stop_event = self._relay_stop_events.get(session_id)
-        if stop_event is not None:
+        stop_event = self._relay_stop_events[session_id]
+        if not stop_event.is_set():
             stop_event.set()
-            queue = self._relay_queues.get(session_id)
-            if queue is not None:
-                # Wake a consumer parked on an empty queue; an already-queued segment keeps
-                # its place ahead of the sentinel, so the drain still delivers it first.
-                with contextlib.suppress(asyncio.QueueFull):
-                    queue.put_nowait(None)
+            # Interrupt a pending queue.put or speech poll before the consumer frees space.
+            self._relay_producers[session_id].cancel()
+            queue = self._relay_queues[session_id]
+            if queue.empty():
+                queue.put_nowait(None)
         try:
             # Shield the task: the timeout cancels this wait, not a failure path's release.
             await asyncio.wait_for(asyncio.shield(task), timeout=RELAY_DRAIN_SECONDS)
@@ -1939,15 +1895,8 @@ class MediaSessionService:
                 # L-136: let the failure path finish the release it owns.
                 await asyncio.gather(task, return_exceptions=True)
             else:
-                # Inspect the producer before the abort: one that already failed fails
-                # the session here, because aborting the blocked consumer first would
-                # turn that failure into a clean close (L-130(2), L-133(1)).
-                failure = self._producer_failure(session_id)
                 _, dropped = self._abort_relay(session_id)
                 self._forget_relay_when_ended(session_id)
-                if failure is not None:
-                    session, error = failure
-                    await self._handle_relay_error(session, error)
                 return dropped
         except asyncio.CancelledError:
             if _cancel_requested():

@@ -247,20 +247,23 @@ async def _stop_with_a_refused_detach(service: MediaSessionService, call: str) -
     return session.media_session_id
 
 
-def _relay_of(service: MediaSessionService, session: MediaSession) -> asyncio.Task[None]:
-    """Returns the relay task a start created, so a test can wait until it has ended.
+async def _wait_for_failed_relay(service: MediaSessionService, session: MediaSession) -> None:
+    """Waits for the failed relay's release and checks both tasks' outcomes.
 
-    The failed event leaves at the FAILED transition, before the legs are released, so a test
-    that checks the released legs awaits the relay, whose failure path ends with the release.
+    The task that encountered the failure releases the legs and cancels its peer.
 
     Args:
         service: The service under test.
         session: The live session the start returned.
-
-    Returns:
-        The session's relay task.
     """
-    return service._relay_tasks[session.media_session_id]
+    session_id = session.media_session_id
+    tasks = (service._relay_tasks[session_id], service._relay_producers[session_id])
+    done, pending = await asyncio.wait(tasks, timeout=1)
+    assert not pending
+    assert not all(task.cancelled() for task in done)
+    for task in done:
+        if not task.cancelled():
+            task.result()
 
 
 async def test_retried_start_while_starting_returns_the_same_session() -> None:
@@ -733,7 +736,10 @@ async def test_provider_close_ends_the_live_session_through_closed(
 async def test_relay_fails_when_the_speech_stream_ends_unexpectedly() -> None:
     """L-133(1): an unexpected stream end fails the LIVE session on the failure path."""
     transport = FakeMediaTransport()
-    speech = FakeSpeech(end_stream=True)
+    speech = FakeSpeech(
+        segments=[TranscriptSegment(step_index=0, text="invented", is_final=True)],
+        end_stream=True,
+    )
     sink = RecordingTranscriptSink()
     registry = SessionRegistry()
     service = _service(
@@ -745,8 +751,9 @@ async def test_relay_fails_when_the_speech_stream_ends_unexpectedly() -> None:
     )
 
     session = await _start(service)
-    await asyncio.wait_for(_relay_of(service, session), 1)
+    await _wait_for_failed_relay(service, session)
 
+    assert not sink.segment_started.is_set()
     remembered = registry.get(session_id=session.media_session_id)
     assert remembered.state is MediaSessionState.FAILED
     assert registry.live_count == 0
@@ -786,19 +793,10 @@ async def test_relay_failure_logs_one_session_failed_line(
 
 
 async def test_a_stop_does_not_hide_a_producer_failure_that_already_happened() -> None:
-    """L-130(2): a stop draining the queue never turns a failed producer into CLOSED.
-
-    The speech stream yields one segment and then ends unexpectedly while the consumer still
-    posts that segment; a stop starts draining meanwhile. The producer's failure is inspected
-    even though stop_event is set, so the session ends FAILED with one failed event, never CLOSED.
-    """
+    """A stop observes a settled speech failure even while the first post is blocked."""
     transport = FakeMediaTransport()
-    speech = FakeSpeech(
-        segments=[TranscriptSegment(step_index=0, text="invented", is_final=True)],
-        end_stream=True,
-    )
-    sink = RecordingTranscriptSink()
-    sink.segment_gate = asyncio.Event()
+    sink = _StubbornTranscriptSink()
+    speech = _FailingStreamSpeech(sink.segment_started)
     registry = SessionRegistry()
     service = _service(
         transport=transport,
@@ -808,14 +806,17 @@ async def test_a_stop_does_not_hide_a_producer_failure_that_already_happened() -
         clock=FrozenClock(),
     )
     session = await _start(service)
-    await asyncio.wait_for(sink.segment_started.wait(), 1)
-    # Let the producer settle its unexpected end while the consumer still holds the segment.
-    await asyncio.sleep(0)
-
-    stop_task = asyncio.create_task(service.stop_session(session_id=session.media_session_id))
-    await asyncio.sleep(0)
-    sink.segment_gate.set()
-    stopped = await asyncio.wait_for(stop_task, 1)
+    relay = service._relay_tasks[session.media_session_id]
+    producer = service._relay_producers[session.media_session_id]
+    try:
+        await asyncio.wait_for(producer, 1)
+        stopped = await asyncio.wait_for(
+            service.stop_session(session_id=session.media_session_id), 1
+        )
+        assert not relay.done()
+    finally:
+        sink.release.set()
+        await asyncio.wait_for(relay, 1)
 
     assert stopped.state is MediaSessionState.FAILED
     assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
@@ -840,7 +841,7 @@ async def test_relay_fails_the_session_when_the_speech_adapter_raises_a_non_port
     )
 
     session = await _start(service)
-    await asyncio.wait_for(_relay_of(service, session), 1)
+    await _wait_for_failed_relay(service, session)
 
     remembered = registry.get(session_id=session.media_session_id)
     assert remembered.state is MediaSessionState.FAILED
@@ -855,7 +856,6 @@ async def test_transcript_webhook_failure_fails_the_session_and_releases_legs() 
     transport = FakeMediaTransport()
     speech = FakeSpeech(
         segments=[TranscriptSegment(step_index=0, text="invented", is_final=True)],
-        end_stream=True,
     )
     sink = RecordingTranscriptSink(fail_transcript=True)
     registry = SessionRegistry()
@@ -868,8 +868,9 @@ async def test_transcript_webhook_failure_fails_the_session_and_releases_legs() 
     )
 
     session = await _start(service)
-    await asyncio.wait_for(_relay_of(service, session), 1)
+    await _wait_for_failed_relay(service, session)
 
+    assert sink.segment_started.is_set()
     remembered = registry.get(session_id=session.media_session_id)
     assert remembered.state is MediaSessionState.FAILED
     assert registry.live_count == 0
@@ -1519,18 +1520,19 @@ async def test_two_stops_that_both_observe_live_both_answer_200(
     assert [event[2] for event in sink.lifecycle_events] == ["opened", "closed"]
 
 
-async def test_stop_with_a_full_transcript_queue_drains_and_closes() -> None:
-    """A full queue applies backpressure; a stop drains it and closes, losing nothing."""
-    count = TRANSCRIPT_QUEUE_SIZE + 2
+async def test_stop_interrupts_a_full_queue_put_before_another_speech_poll() -> None:
+    """Drain only the in-flight post and full queue, without advancing the reader again."""
+    admitted = TRANSCRIPT_QUEUE_SIZE + 1
     speech = FakeSpeech(
         segments=[
             TranscriptSegment(step_index=index, text="invented", is_final=False)
-            for index in range(count)
+            for index in range(admitted + 2)
         ],
-        filled_at=TRANSCRIPT_QUEUE_SIZE + 1,
+        filled_at=admitted + 1,
     )
-    sink = RecordingTranscriptSink(expected_segments=count)
-    sink.segment_gate = asyncio.Event()
+    sink = RecordingTranscriptSink()
+    first_post = asyncio.Event()
+    sink.segment_gate = first_post
     registry = SessionRegistry()
     service = _service(
         transport=FakeMediaTransport(),
@@ -1542,16 +1544,22 @@ async def test_stop_with_a_full_transcript_queue_drains_and_closes() -> None:
     session = await _start(service)
     await asyncio.wait_for(sink.segment_started.wait(), 1)
     await asyncio.wait_for(speech.filled.wait(), 1)
+    assert service._relay_queues[session.media_session_id].full()
 
+    draining = service._relay_stop_events[session.media_session_id]
     stop_task = asyncio.create_task(service.stop_session(session_id=session.media_session_id))
-    await asyncio.sleep(0)
+    await asyncio.wait_for(draining.wait(), 1)
+    # The second post holds the consumer after it frees the slot the producer was awaiting.
+    sink.segment_started.clear()
+    sink.segment_gate = asyncio.Event()
+    first_post.set()
+    await asyncio.wait_for(sink.segment_started.wait(), 1)
     sink.segment_gate.set()
     closed = await asyncio.wait_for(stop_task, 1)
 
     assert closed.state is MediaSessionState.CLOSED
-    delivered = [segment.step_index for _, segment in sink.segments]
-    assert delivered == list(range(len(delivered)))
-    assert len(delivered) >= TRANSCRIPT_QUEUE_SIZE
+    assert [segment.step_index for _, segment in sink.segments] == list(range(admitted))
+    assert [segment.step_index for segment in speech.produced] == list(range(admitted + 1))
     assert registry.live_count == 0
     assert [event[2] for event in sink.lifecycle_events] == ["opened", "closed"]
 
@@ -2436,6 +2444,57 @@ class _StubbornTranscriptSink(RecordingTranscriptSink):
         await super().transcript_segment(
             call_id=call_id, session_id=session_id, correlation_id=correlation_id, segment=segment
         )
+
+
+class _FailingStreamSpeech(FakeSpeech):
+    """Fails with two queued segments once the first post has started."""
+
+    def __init__(self, post_started: asyncio.Event) -> None:
+        super().__init__()
+        self._post_started = post_started
+
+    async def segments(self, session: MediaSession) -> AsyncIterator[TranscriptSegment]:
+        """Waits for the first post before yielding the rest of the batch and failing."""
+        yield TranscriptSegment(step_index=0, text="invented", is_final=False)
+        await self._post_started.wait()
+        yield TranscriptSegment(step_index=1, text="invented", is_final=False)
+        yield TranscriptSegment(step_index=2, text="invented", is_final=True)
+        raise SpeechUnavailableError()
+
+
+async def test_speech_failure_discards_the_queue_while_a_post_resists_cancellation() -> None:
+    """Speech failure reaches FAILED and releases both legs before the blocked post returns."""
+    sink = _StubbornTranscriptSink()
+    speech = _FailingStreamSpeech(sink.segment_started)
+    transport = FakeMediaTransport()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=sink,
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    session_id = (await _start(service)).media_session_id
+    queue = service._relay_queues[session_id]
+    relay = service._relay_tasks[session_id]
+    try:
+        await asyncio.wait_for(sink.failed_event.wait(), 1)
+        assert registry.get(session_id=session_id).state is MediaSessionState.FAILED
+        assert queue.empty()
+        assert not relay.done()
+        assert sink.segments == []
+        await asyncio.wait_for(transport.detach_started.wait(), 1)
+        assert speech.stopped == [str(session_id)]
+        assert transport.detached == [session_id]
+    finally:
+        sink.release.set()
+        await asyncio.wait_for(relay, 1)
+
+    assert sink.attempts == [0]
+    assert sink.lifecycle_attempts == ["opened", "failed"]
+    assert service._relay_producers == {}
+    assert service._relay_tasks == {}
 
 
 @pytest.mark.parametrize("stop_kind", ["detach-refused", "cancel-draining", "cancel-releasing"])
@@ -4195,6 +4254,7 @@ class _RetryStalledTransport(FakeMediaTransport):
         super().__init__()
         self.retry_started = asyncio.Event()
         self.retry_gate = asyncio.Event()
+        self.cancel_gate: asyncio.Event | None = None
 
     async def detach(self, *, session_id: MediaSessionId) -> None:
         """Refuses the first detach, stalls the second on its gate, allows a third.
@@ -4212,10 +4272,60 @@ class _RetryStalledTransport(FakeMediaTransport):
             raise MediaLegFailedError(msg)
         if self.detach_calls == 2:
             self.retry_started.set()
-            await self.retry_gate.wait()
+            try:
+                await self.retry_gate.wait()
+            except asyncio.CancelledError:
+                while self.cancel_gate is not None and not self.cancel_gate.is_set():
+                    try:
+                        await self.cancel_gate.wait()
+                    except asyncio.CancelledError:
+                        continue
+                raise
             msg = "the media leg refused the detach"
             raise MediaLegFailedError(msg)
         self.detached.append(session_id)
+
+
+async def test_late_attach_honours_a_cancelled_retry_after_shutdown_returns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An attach settling during shutdown never retries the cancelled second detach."""
+    monkeypatch.setattr(media_session_service, "SHUTDOWN_GRACE_SECONDS", 0.2)
+    transport = _RetryStalledTransport()
+    transport.attach_gate = asyncio.Event()
+    transport.cancel_gate = asyncio.Event()
+    sink = RecordingTranscriptSink()
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=sink,
+        registry=SessionRegistry(),
+        clock=FrozenClock(),
+    )
+    start = asyncio.create_task(_start(service))
+    await asyncio.wait_for(transport.attach_started.wait(), 1)
+    shutdown = asyncio.create_task(service.shutdown())
+    try:
+        await asyncio.wait_for(sink.failed_event.wait(), 1)
+        transport.attach_gate.set()
+        await asyncio.wait_for(transport.retry_started.wait(), 1)
+        await asyncio.wait_for(shutdown, 1)
+        assert not start.done()
+        assert transport.detach_calls == 2
+    finally:
+        transport.cancel_gate.set()
+        transport.attach_gate.set()
+    terminal = await asyncio.wait_for(start, 1)
+
+    assert terminal.state is MediaSessionState.FAILED
+    assert transport.detach_calls == 2
+    assert transport.open_legs == {terminal.media_session_id}
+    assert service._held_count() == 1
+
+    # A later shutdown has its own budget and can reclaim the slot.
+    await asyncio.wait_for(service.shutdown(), 1)
+    assert transport.open_legs == set()
+    assert service._held_count() == 0
 
 
 async def test_a_cancelled_shutdown_retry_spends_its_budget_without_a_third_detach() -> None:
@@ -4248,24 +4358,26 @@ async def test_a_cancelled_shutdown_retry_spends_its_budget_without_a_third_deta
     assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
 
 
+class _FailingPollSpeech(FakeSpeech):
+    """Reports a speech failure when the stop interrupts a pending poll."""
+
+    async def segments(self, session: MediaSession) -> AsyncIterator[TranscriptSegment]:
+        """Yields a segment and fails while unwinding the next poll."""
+        yield TranscriptSegment(step_index=0, text="invented", is_final=True)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as error:
+            raise SpeechUnavailableError() from error
+
+
 async def test_drain_cutoff_preserves_an_already_failed_producer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """L-130(2), L-136: the drain bound never turns a failed producer into CLOSED.
-
-    The speech stream yields one segment and ends unexpectedly while the segment's
-    post stays blocked past the drain bound. At the cutoff the producer's settled
-    failure fails the session, so the stop answers FAILED with one failed event,
-    never CLOSED. The sink gate opens last, only to release the blocked post.
-    """
+    """An interrupted poll fails before the drain bound while the first post stays blocked."""
     monkeypatch.setattr(media_session_service, "RELAY_DRAIN_SECONDS", 0.05)
     transport = FakeMediaTransport()
-    speech = FakeSpeech(
-        segments=[TranscriptSegment(step_index=0, text="invented", is_final=True)],
-        end_stream=True,
-    )
-    sink = RecordingTranscriptSink()
-    sink.segment_gate = asyncio.Event()
+    speech = _FailingPollSpeech()
+    sink = _StubbornTranscriptSink()
     registry = SessionRegistry()
     service = _service(
         transport=transport,
@@ -4275,17 +4387,16 @@ async def test_drain_cutoff_preserves_an_already_failed_producer(
         clock=FrozenClock(),
     )
     session = await _start(service)
+    relay = service._relay_tasks[session.media_session_id]
     await asyncio.wait_for(sink.segment_started.wait(), 1)
-    # Let the producer settle its unexpected end while the post stays blocked.
-    for _ in range(3):
-        await asyncio.sleep(0)
-
     try:
         stopped = await asyncio.wait_for(
             service.stop_session(session_id=session.media_session_id), 1
         )
+        assert not relay.done()
     finally:
-        sink.segment_gate.set()
+        sink.release.set()
+        await asyncio.wait_for(relay, 1)
 
     assert stopped.state is MediaSessionState.FAILED
     assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
@@ -12738,10 +12849,12 @@ Related_tickets: N/A
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import sys
 from collections.abc import AsyncIterator, Iterator, Mapping
+from typing import cast
 
 import httpx
 import pytest
@@ -12770,9 +12883,11 @@ from {worker_package}.constants.worker_contract import (
     CONTROL_PATH_TOOL_RENDER,
 )
 from {worker_package}.infrastructure.config.settings import Settings
+from {worker_package}.infrastructure.extraction.docling_extractor import DoclingExtractor
+from {worker_package}.infrastructure.ocr.tesseract_ocr import TesseractOcr
 from {worker_package}.main import create_app
 
-from tests.conftest import json_body, signed_headers
+from tests.conftest import GatedProcess, json_body, signed_headers
 
 _CONTENT_TYPE = {"Content-Type": "application/json"}
 # The control body bound a test lowers, so a body passes it in a few small chunks.
@@ -13080,6 +13195,74 @@ async def test_signed_ocr_answers_recognized_text(
     assert response.status_code == 200
     assert response.json() == {"text": "Recognized text"}
     assert ocr.calls == [OcrInput(content_type="image/png", data=b"synthetic-png")]
+
+
+@pytest.mark.parametrize(
+    ("path", "content_type", "data"),
+    [
+        (CONTROL_PATH_TOOL_EXTRACT, "application/pdf", b"%PDF-1.7"),
+        (CONTROL_PATH_TOOL_OCR, "image/png", b"synthetic-png"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("failure", "status", "code"),
+    [
+        ("stdout", 502, codes.WORKER_TOOL_UNAVAILABLE),
+        ("stdin", 502, codes.WORKER_TOOL_UNAVAILABLE),
+        ("both", 502, codes.WORKER_TOOL_UNAVAILABLE),
+        ("timeout", 504, codes.WORKER_TOOL_TIMEOUT),
+    ],
+)
+async def test_signed_tool_reaps_helper_and_reports_pipe_failures(
+    settings: Settings,
+    media_sessions: MediaSessionService,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    content_type: str,
+    data: bytes,
+    failure: str,
+    status: int,
+    code: str,
+) -> None:
+    """Pipe errors and timeouts keep their typed answers after the helper is reaped."""
+    helper = GatedProcess()
+    helper.exit_gate.set()
+
+    async def _failed_drain() -> None:
+        if failure == "stdin":
+            raise BrokenPipeError()
+        msg = "the writer is closed"
+        raise RuntimeError(msg)
+
+    async def _spawn(*_argv: str, **_options: object) -> asyncio.subprocess.Process:
+        return cast(asyncio.subprocess.Process, helper)
+
+    if failure in {"stdout", "both"}:
+        helper.stdout.set_exception(OSError("the pipe failed"))
+    if failure == "timeout":
+        helper.stdout.set_exception(TimeoutError())
+    if failure in {"stdin", "both"}:
+        monkeypatch.setattr(helper.stdin, "drain", _failed_drain)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn)
+    tools = ToolService(
+        renderer=_RecordingRenderer(), extractor=DoclingExtractor(), ocr=TesseractOcr()
+    )
+    async with asyncio.timeout(1):
+        response = await _post(
+            settings=settings,
+            media_sessions=media_sessions,
+            tools=tools,
+            path=path,
+            payload={
+                "content_type": content_type,
+                "content_base64": base64.b64encode(data).decode("ascii"),
+            },
+        )
+
+    assert response.status_code == status
+    assert response.json()["error_code"] == code
+    assert helper.kills == 1
+    assert helper.returncode is not None
 
 
 @pytest.mark.parametrize("path", [CONTROL_PATH_TOOL_EXTRACT, CONTROL_PATH_START])
