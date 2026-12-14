@@ -12,9 +12,10 @@ description = """
 to `WearSnapshot`, writes `WearSnapshotStore` and asks the tile to refresh; it flushes on every
 change of the SDK's approvals while the activity is started, flushes once when the session turns
 signed in (a sign-in emits no approvals change, so the tile would otherwise stay signed out),
-requests the one-time `flushNow` (charging, unmetered network, a unique-work name and a backoff
-policy) and, on a reset (sign-out, a signed-out check or current-epoch expiry), voids a write
-still in flight and writes the empty snapshot unless a newer session already wrote. The worker
+and uses one worker class for wear-snapshot-flush and wear-snapshot-clear. Both are independent
+one-time requests with charging, unmetered network and exponential backoff. A reset (sign-out,
+a signed-out check or current-epoch expiry) voids a write still in flight and writes the empty
+snapshot unless a newer session already wrote. The worker
 recovers pending clears before startup. Only ordinary work uses WearWorkerStartup to share the guarded WearSdkStarter in production, calls the writer's
 `flush(deferred = true)`
 through a Hilt entry point and maps its real outcome to the WorkManager result; it never starts a
@@ -83,11 +84,72 @@ internal class WearSnapshotWriter @Inject constructor(
     /** Highest committed sequence, protected by writeLock. */
     private var committedRead = 0L
 
+    /** Concurrent status, Stop and approvals calls share one withdrawn grant per epoch. */
+    private var guardedEpoch = -1L
+    private var outstanding = 0
+
     suspend fun flush(deferred: Boolean = false): FlushResult =
         flush(epoch.get(), deferred)
 
+    /** No SDK dispatch until the cache is safe across process loss. */
+    internal suspend fun <T : Any> withSnapshotGuard(
+        started: Long = epoch.get(),
+        call: suspend () -> T,
+    ): T? {
+        currentCoroutineContext().ensureActive()
+        try {
+            writeLock.withLock {
+                if (epoch.get() != started) return null
+                withContext(NonCancellable) {
+                    recoverLocked()
+                    if (guardedEpoch != started || outstanding == 0) {
+                        store.setProcessOnly(true)
+                        guardedEpoch = started
+                        outstanding = 0
+                    }
+                    outstanding++
+                }
+            }
+        } catch (failure: IOException) {
+            logStoreFailure()
+            return null
+        }
+        val released: Boolean
+        val result = try {
+            currentCoroutineContext().ensureActive()
+            if (epoch.get() != started) return null
+            // Handle expiry inside the call, before finally can restore cold access.
+            call()
+        } finally {
+            released = withContext(NonCancellable) {
+                writeLock.withLock { releaseLocked(started) }
+            }
+        }
+        return result.takeIf { released }
+    }
+
+    /** A late return can neither decrement a new epoch's count nor grant access after reset. */
+    private suspend fun releaseLocked(started: Long): Boolean {
+        if (guardedEpoch != started) return true
+        outstanding--
+        if (outstanding != 0 || epoch.get() != started) return true
+        return try {
+            store.setProcessOnly(false)
+            true
+        } catch (failure: IOException) {
+            logStoreFailure()
+            store.invalidate()
+            requestWearTileUpdate(context)
+            false
+        }
+    }
+
+    private suspend fun flush(started: Long, deferred: Boolean): FlushResult =
+        withSnapshotGuard(started) { flushGuarded(started, deferred) }
+            ?: if (epoch.get() == started) FlushResult.RETRY else FlushResult.DONE
+
     /** Only a newer successful commit can supersede a read in the same epoch. */
-    private suspend fun flush(started: Long, deferred: Boolean): FlushResult {
+    private suspend fun flushGuarded(started: Long, deferred: Boolean): FlushResult {
         val sequence = readSequence.incrementAndGet()
         val approvals = when (val read = circulation.get().listApprovals()) {
             is Outcome.Ok -> read.value
@@ -179,6 +241,8 @@ internal class WearSnapshotWriter @Inject constructor(
 
     fun signOut(deferred: Boolean = false): Deferred<Boolean> {
         val reset = epoch.incrementAndGet()
+        store.invalidate()
+        requestWearTileUpdate(context)
         if (!deferred) WorkManager.getInstance(context).cancelUniqueWork(FLUSH_WORK_NAME)
         return ioScope.async {
             val cleared = clearBefore(reset)
@@ -190,26 +254,19 @@ internal class WearSnapshotWriter @Inject constructor(
     /** Only the session publisher can advance the epoch or act on this comparison. */
     internal fun isCurrentEpoch(started: Long): Boolean = epoch.get() == started
 
-    /** Once intent exists, a failed clear can safely transfer to durable work. */
-    private suspend fun clearBefore(reset: Long): Boolean {
-        var backoff = 1L
-        while (true) {
-            try {
-                return writeLock.withLock {
-                    if (writtenEpoch >= reset) return@withLock true
-                    store.beginClear()
-                    finishClearLocked()
-                }
-            } catch (failure: IOException) {
-                // No durable intent yet. Recheck ownership on every attempt.
-                logStoreFailure()
-                delay(backoff.seconds)
-                backoff = (backoff * 2).coerceAtMost(60L)
-            }
+    /** A missing grant survives failure to create the intent, including process death. */
+    private suspend fun clearBefore(reset: Long): Boolean = writeLock.withLock {
+        if (writtenEpoch >= reset) return@withLock true
+        try {
+            store.beginClear()
+            finishClearLocked()
+        } catch (failure: IOException) {
+            logStoreFailure()
+            false
         }
     }
 
-    /** Only the writer calls this, under writeLock with durable intent already in place. */
+    /** The marker stays in place until the post-commit refresh has been requested. */
     private suspend fun finishClearLocked(): Boolean =
         try {
             store.clear()
@@ -221,10 +278,11 @@ internal class WearSnapshotWriter @Inject constructor(
             false
         }
 
-    /** Every successful replacement consumes the old intent first, even across restarts. */
+    /** Recover directly from a missing grant or either clear file, without recreating intent. */
     private suspend fun recoverLocked() {
         if (!store.hasPendingClear()) return
-        store.beginClear()
+        store.invalidate()
+        requestWearTileUpdate(context)
         if (!finishClearLocked()) throw IOException("Snapshot recovery pending")
     }
 
@@ -307,7 +365,7 @@ While the activity is started, `followApprovals()` runs one
 After every committed write or clear the writer calls `requestWearTileUpdate(context)`,
 `:wear:tile`'s wrapper of
 `TileService.getUpdater(context).requestUpdate(...)`, so the displayed tile refreshes
-(`design-rules/tile/tile.toml` refresh). WorkManager constructs the worker from the unique request,
+(`design-rules/tile/tile.toml` refresh). WorkManager constructs the worker from either unique request,
 often in a cold process where no activity started the core, so it reads `WearWorkerStartup` and the
 writer through a Hilt entry point. A refused start or a failed SDK state ends the work without
 a read. SdkModule delegates to WearSdkStarter.awaitReady(). TestSdkModule supplies only
@@ -321,9 +379,11 @@ service awaits this completion before session-driven shutdown. External resets c
 ordinary flush. On clear failure they await durable enqueue of clear-only work. Use the same
 constrained worker under a separate unique name so cancellation cannot lose cleanup or displace
 a replacement session's flush. The expiring worker awaits its own reset in NonCancellable and
-returns retry on failure. Under writeLock persist intent before the clear marker. Both mask
-cold reads. Acknowledge intent after EMPTY and tile refresh. Recover first under the lock on
-every worker invocation and before any write. A later retry sees no intent after a newer commit.
+returns retry on failure. Under writeLock withdraw the cold grant before dispatch. A live call
+keeps process-local access only until expiry. Mask and request a signed-out tile immediately.
+Even without intent or marker, an ungranted signed-in cache requires recovery. Acknowledge
+after EMPTY and the final tile update request. Recover first under the lock on
+every worker invocation and before any write. A later retry leaves a newly granted commit intact.
 Clear-only work then succeeds without SDK startup. Only ordinary work proceeds to readiness.
 For an `Unauthenticated` read, the writer reports its starting epoch outside the write lock.
 `SdkWearSession` checks it and signs out under the same monitor used for every transition.
@@ -407,10 +467,16 @@ signature = "internal fun isCurrentEpoch(started: Long): Boolean"
 description = "Compare a failed read with the current epoch under the session publication monitor. Only the session changes the epoch."
 
 [[methods.common]]
+name = "withSnapshotGuard"
+visibility = "internal"
+signature = "internal suspend fun <T : Any> withSnapshotGuard(started: Long = epoch.get(), call: suspend () -> T): T?"
+description = "Under writeLock withdraw cold access before dispatch. Run the call and process expiry outside the lock. Failed admission skips dispatch. Only the final return in the same epoch can restore the grant. Failure at either boundary returns null so a worker retries."
+
+[[methods.common]]
 name = "recoverPendingClear"
 visibility = "internal"
 signature = "internal suspend fun recoverPendingClear(): Boolean"
-description = "Under writeLock recover persisted intent or marker before startup. Request a refresh after EMPTY and acknowledge intent before allowing a terminal worker result."
+description = "Under writeLock recover an ungranted signed-in cache, intent or marker before startup. Request a refresh after EMPTY and acknowledge intent before allowing a terminal worker result."
 
 [[methods.common]]
 name = "doWork"
@@ -504,9 +570,9 @@ WorkManager's worker base and parameters, Hilt's entry point and local WearWorke
 
 [imports.rules]
 one_writer = "the snapshot is written only here; the tile reads the store and never the writer"
-one_request = "enqueueFlush builds both constrained requests. KEEP ordinary FLUSH_WORK_NAME and REPLACE only CLEAR_WORK_NAME on failed external clear. signOut cancels only ordinary flushes"
+requests = "One worker class handles two independent one-time requests, wear-snapshot-flush (KEEP) and wear-snapshot-clear (REPLACE), both with charging, unmetered network and exponential backoff. External resets cancel ordinary flushes only. Deferred expiry never cancels itself."
 outcome = "the worker returns the flush's real outcome; DONE includes a read superseded by a session transition"
-tile_refresh = "every committed write and clear is followed by requestWearTileUpdate(context); the tile never schedules a refresh itself"
+tile_refresh = "call requestWearTileUpdate(context) immediately on invalidation, even on failed intent creation or clear, and after each successful write or clear"
 cold_start = "after recovery only ordinary work calls WearWorkerStartup.awaitReady() bound in production to WearSdkStarter.awaitReady() and flushes only on SdkState.Ready"
 
 [imports.ordering]
@@ -576,8 +642,9 @@ already written. It never writes text or an id the SDK did not expose.
 On sign-in, on every foreground approvals change and during one-time work after SDK readiness.
 A sign-out, a signed-out session check or a current-epoch signed-out flush resets the session.
 Only a read newer than the last committed read may write. Each write or clear requests a refresh.
-The worker awaits its own reset and retries on failure without cancelling itself. Persist intent
-before marker creation. External resets await recovery enqueue on failure. Recover under the lock
+The worker awaits its own reset and retries on failure without cancelling itself. Withdraw cold
+access before dispatch. Mask and request a refresh on expiry before attempting intent creation.
+External resets await recovery enqueue on failure. Recover under the lock
 before startup or a later write, through EMPTY and the tile refresh request.
 
 ## What It Never Writes
@@ -591,7 +658,7 @@ Composition root: the app module's one snapshot writer.
 ## Bounded Context: app
 app
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -797,6 +864,10 @@ internal class WearSnapshotWriter
         /** Highest committed sequence, protected by writeLock. */
         private var committedRead = 0L
 
+        /** Concurrent status, Stop and approvals calls share one withdrawn grant per epoch. */
+        private var guardedEpoch = -1L
+        private var outstanding = 0
+
         /**
          * Reads the SDK's public approvals once and writes the derived snapshot.
          *
@@ -835,8 +906,65 @@ internal class WearSnapshotWriter
         suspend fun flush(deferred: Boolean = false): FlushResult =
             flush(epoch.get(), deferred)
 
+        /** No SDK dispatch until the cache is safe across process loss. */
+        internal suspend fun <T : Any> withSnapshotGuard(
+            started: Long = epoch.get(),
+            call: suspend () -> T,
+        ): T? {
+            currentCoroutineContext().ensureActive()
+            try {
+                writeLock.withLock {
+                    if (epoch.get() != started) return null
+                    withContext(NonCancellable) {
+                        recoverLocked()
+                        if (guardedEpoch != started || outstanding == 0) {
+                            store.setProcessOnly(true)
+                            guardedEpoch = started
+                            outstanding = 0
+                        }
+                        outstanding++
+                    }
+                }
+            } catch (failure: IOException) {
+                logStoreFailure()
+                return null
+            }
+            val released: Boolean
+            val result = try {
+                currentCoroutineContext().ensureActive()
+                if (epoch.get() != started) return null
+                // Handle expiry inside the call, before finally can restore cold access.
+                call()
+            } finally {
+                released = withContext(NonCancellable) {
+                    writeLock.withLock { releaseLocked(started) }
+                }
+            }
+            return result.takeIf { released }
+        }
+
+        /** A late return can neither decrement a new epoch's count nor grant access after reset. */
+        private suspend fun releaseLocked(started: Long): Boolean {
+            if (guardedEpoch != started) return true
+            outstanding--
+            if (outstanding != 0 || epoch.get() != started) return true
+            return try {
+                store.setProcessOnly(false)
+                true
+            } catch (failure: IOException) {
+                logStoreFailure()
+                store.invalidate()
+                requestWearTileUpdate(context)
+                false
+            }
+        }
+
+        private suspend fun flush(started: Long, deferred: Boolean): FlushResult =
+            withSnapshotGuard(started) { flushGuarded(started, deferred) }
+                ?: if (epoch.get() == started) FlushResult.RETRY else FlushResult.DONE
+
         /** Only a newer successful commit can supersede a read in the same epoch. */
-        private suspend fun flush(started: Long, deferred: Boolean): FlushResult {
+        private suspend fun flushGuarded(started: Long, deferred: Boolean): FlushResult {
             val sequence = readSequence.incrementAndGet()
             val approvals = when (val read = circulation.get().listApprovals()) {
                 is Outcome.Ok -> read.value
@@ -968,9 +1096,9 @@ internal class WearSnapshotWriter
         /**
          * Requests the one deferred flush, run when the watch charges on an unmetered network.
          *
-         * Purpose: The activity requests an ordinary flush through the shared builder. It uses
-         * request with the charging and unmetered constraints and the exponential backoff the rules
-         * require and enqueues it under the one unique name, keeping a request already queued, so
+         * Purpose: The activity requests an ordinary flush through the shared builder. Both
+         * names use charging, unmetered network and exponential backoff. Ordinary work uses
+         * KEEP under wear-snapshot-flush, independent of wear-snapshot-clear (REPLACE), so
          * the watch never holds two flushes and never schedules periodic work or an alarm.
          *
          * Parameters:
@@ -1037,13 +1165,13 @@ internal class WearSnapshotWriter
          * Parameters:
          * - `deferred`: let the expiring worker retry instead of enqueuing recovery
          *
-         * Returns: Shared completion. False means durable intent remains for recovery.
+         * Returns: Shared completion. False means recovery is still required.
          *
          * State Changes: Advances the epoch and schedules the guarded clear.
          *
          * Threading: Non-suspending. The IO scope runs the clear for all callers.
          *
-         * Errors: Retry until intent persists. If clear fails, await durable WorkManager enqueue
+         * Errors: On intent or clear failure, await durable WorkManager enqueue
          * for an external reset or report false to the expiring worker for retry.
          *
          * Generics: None
@@ -1060,6 +1188,8 @@ internal class WearSnapshotWriter
 
         fun signOut(deferred: Boolean = false): Deferred<Boolean> {
             val reset = epoch.incrementAndGet()
+            store.invalidate()
+            requestWearTileUpdate(context)
             if (!deferred) WorkManager.getInstance(context).cancelUniqueWork(FLUSH_WORK_NAME)
             return ioScope.async {
                 val cleared = clearBefore(reset)
@@ -1071,26 +1201,19 @@ internal class WearSnapshotWriter
         /** Only the session publisher can advance the epoch or act on this comparison. */
         internal fun isCurrentEpoch(started: Long): Boolean = epoch.get() == started
 
-        /** Once intent exists, a failed clear can safely transfer to durable work. */
-        private suspend fun clearBefore(reset: Long): Boolean {
-            var backoff = 1L
-            while (true) {
-                try {
-                    return writeLock.withLock {
-                        if (writtenEpoch >= reset) return@withLock true
-                        store.beginClear()
-                        finishClearLocked()
-                    }
-                } catch (failure: IOException) {
-                    // No durable intent yet. Recheck ownership on every attempt.
-                    logStoreFailure()
-                    delay(backoff.seconds)
-                    backoff = (backoff * 2).coerceAtMost(60L)
-                }
+        /** A missing grant survives failure to create the intent, including process death. */
+        private suspend fun clearBefore(reset: Long): Boolean = writeLock.withLock {
+            if (writtenEpoch >= reset) return@withLock true
+            try {
+                store.beginClear()
+                finishClearLocked()
+            } catch (failure: IOException) {
+                logStoreFailure()
+                false
             }
         }
 
-        /** Only the writer calls this, under writeLock with durable intent already in place. */
+        /** The marker stays in place until the post-commit refresh has been requested. */
         private suspend fun finishClearLocked(): Boolean =
             try {
                 store.clear()
@@ -1102,10 +1225,11 @@ internal class WearSnapshotWriter
                 false
             }
 
-        /** Every successful replacement consumes the old intent first, even across restarts. */
+        /** Recover directly from a missing grant or either clear file, without recreating intent. */
         private suspend fun recoverLocked() {
             if (!store.hasPendingClear()) return
-            store.beginClear()
+            store.invalidate()
+            requestWearTileUpdate(context)
             if (!finishClearLocked()) throw IOException("Snapshot recovery pending")
         }
 
@@ -1148,7 +1272,7 @@ internal class WearSnapshotWriter
 //   WearSnapshotFlushWorker.kt
 /*
 # Wear Snapshot Flush Worker
-The watch's one WorkManager worker: the one-time flush WearSnapshotWriter requests, run only when
+The watch's one WorkManager worker: two independent one-time requests, run only when
 the watch is charging on an unmetered network. WorkManager builds it, often in a cold process the
 activity never started. Recover local invalidation first through the writer. A tagged recovery
 ends here. Ordinary work then starts the core through the guarded start and reports the outcome:
@@ -1169,7 +1293,7 @@ Composition root: the app module's one WorkManager worker.
 ## Bounded Context: app
 app
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty

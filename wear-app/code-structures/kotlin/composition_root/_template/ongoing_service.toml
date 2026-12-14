@@ -58,14 +58,27 @@ internal suspend fun startWatchRun(
     session: SdkWearSession,
     runStore: StartedHereStore,
     start: suspend () -> RunId?,
-) {
-    val expectedGeneration = session.runGeneration() ?: return
-    val runId = start() ?: return
-    if (!runStore.record(runId, expectedGeneration)) return
+): RunId? {
+    val expectedGeneration = session.runGeneration() ?: return null
+    val runId = start() ?: return null
     val command = Intent(context, WearOngoingService::class.java)
         .putExtra(NotificationExtras.EXTRA_RUN_ID, runId.value)
         .putExtra(EXTRA_RUN_GENERATION, expectedGeneration)
-    context.startForegroundService(command)
+    // Serialize registration and rollback with same-id replacements, removal and reset.
+    synchronized(runStore) {
+        val existing = runStore.contains(runId)
+        if (!runStore.record(runId, expectedGeneration)) return runId
+        val accepted = try {
+            context.startForegroundService(command) != null
+        } catch (_: IllegalStateException) {
+            // Includes ForegroundServiceStartNotAllowedException on API 31+.
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+        if (!accepted && !existing) runStore.remove(runId, expectedGeneration)
+    }
+    return runId
 }
 
 private val TERMINAL_RUN_STATES: Set<RunState> =
@@ -78,6 +91,9 @@ public class WearOngoingService : Service() {
     @Inject internal lateinit var notification: WearOngoingNotification
     /** Reports authentication loss only while this start still owns the session. */
     @Inject internal lateinit var session: SdkWearSession
+
+    /** Withdraw cold snapshot access before status or Stop can report expiry. */
+    @Inject internal lateinit var writer: WearSnapshotWriter
 
     @Inject internal lateinit var agent: Circulation
     @Inject internal lateinit var logger: Logger
@@ -115,20 +131,22 @@ public class WearOngoingService : Service() {
                 owns(run) && runStore.contains(run.id)
             ) {
                 run.calls.launch {
-                    if (!owns(run)) return@launch
-                    val result = agent.cancel(run.id)
-                    if (!owns(run)) return@launch
-                    when (result) {
-                        is Outcome.Err -> {
-                            logger.warn(
-                                LogEvents.RUN_CANCEL_FAILED,
-                                WearLogField.ErrorCode(result.error.code),
-                            )
-                            if (result.error is SdkError.Unauthenticated) {
-                                session.expireRun(run.owner)
+                    writer.withSnapshotGuard<Unit> {
+                        if (!owns(run)) return@withSnapshotGuard
+                        val result = agent.cancel(run.id)
+                        if (!owns(run)) return@withSnapshotGuard
+                        when (result) {
+                            is Outcome.Err -> {
+                                logger.warn(
+                                    LogEvents.RUN_CANCEL_FAILED,
+                                    WearLogField.ErrorCode(result.error.code),
+                                )
+                                if (result.error is SdkError.Unauthenticated) {
+                                    session.expireRun(run.owner)
+                                }
                             }
+                            is Outcome.Ok -> finish(run, retire = true)
                         }
-                        is Outcome.Ok -> finish(run, retire = true)
                     }
                 }
             }
@@ -185,24 +203,29 @@ public class WearOngoingService : Service() {
         }
         run.calls.launch {
             while (isActive && owns(run)) {
-                val status = agent.status(run.id)
-                if (!owns(run)) return@launch
-                val retire: Boolean? = when (status) {
-                    is Outcome.Ok -> if (status.value.state in TERMINAL_RUN_STATES) true else null
-                    is Outcome.Err -> when (val error = status.error) {
-                        is SdkError.NotFound -> true
-                        is SdkError.Unauthenticated -> {
-                            session.expireRun(run.owner)
-                            return@launch
+                writer.withSnapshotGuard<Unit> {
+                    if (!owns(run)) return@withSnapshotGuard
+                    val status = agent.status(run.id)
+                    if (!owns(run)) return@withSnapshotGuard
+                    val retire: Boolean? = when (status) {
+                        is Outcome.Ok ->
+                            if (status.value.state in TERMINAL_RUN_STATES) true else null
+                        is Outcome.Err -> when (val error = status.error) {
+                            is SdkError.NotFound -> true
+                            is SdkError.Unauthenticated -> {
+                                session.expireRun(run.owner)
+                                return@withSnapshotGuard
+                            }
+                            is SdkError.PermissionRequired -> false
+                            else -> if (error.retryable) null else false
                         }
-                        is SdkError.PermissionRequired -> false
-                        else -> if (error.retryable) null else false
+                    }
+                    if (retire != null) {
+                        finish(run, retire)
+                        return@withSnapshotGuard
                     }
                 }
-                if (retire != null) {
-                    finish(run, retire)
-                    return@launch
-                }
+                if (!owns(run)) return@launch
                 delay(RUN_STATUS_POLL_SECONDS.seconds)
             }
         }
@@ -294,8 +317,10 @@ The service is `START_NOT_STICKY`: a killed process does not resurrect a run the
 knows about. The explicit action invokes startWatchRun before any suspension. The feature supplies
 the SDK call, handles its errors and returns the successful RunId or null. The shell binds the
 application context, session and shared store. Capture the signed-in generation before dispatch,
-call record(runId, expectedGeneration) and send that same generation only on success. Validate
-the generation again under the publication monitor through startForeground. A stale start, a
+call record(runId, expectedGeneration) and send that same generation only on success. Keep the
+store monitor through the non-suspending launch and any rollback. A platform refusal leaves the
+SDK outcome intact and preserves pre-existing registrations. Never retry from the background.
+Validate the generation again under the publication monitor through startForeground. A stale start, a
 missing owner, an invalid id or an unrecorded run returns START_NOT_STICKY
 without posting a notification and calls `stopSelf(startId)` only while no run is active, because the
 newest start id would stop the service carrying an active run. After going foreground the service
@@ -337,6 +362,7 @@ No `@Composable` and no Compose types: this is a platform component.
 [properties]
 visibility = "private for the service's state; internal for the builder"
 mutability = "val"
+writer = "The singleton WearSnapshotWriter guards status and Stop across process loss"
 session = "lateinit var session: SdkWearSession - rechecks generation before signing out"
 run_store = "lateinit var runStore: StartedHereStore - the in-memory set of watch-started runs"
 notification = "lateinit var notification: WearOngoingNotification - the one builder"
@@ -359,8 +385,8 @@ constructor = "platform-constructed service; the builder takes @ApplicationConte
 [[methods.common]]
 name = "startWatchRun"
 visibility = "internal"
-signature = "internal suspend fun startWatchRun(context: Context, session: SdkWearSession, runStore: StartedHereStore, start: suspend () -> RunId?)"
-description = "Bind the app dependencies in the shell. Capture the session at the feature action before invoking its suspending SDK operation. On success, conditionally register the original owner and send it with the RunId."
+signature = "internal suspend fun startWatchRun(context: Context, session: SdkWearSession, runStore: StartedHereStore, start: suspend () -> RunId?): RunId?"
+description = "Bind the app dependencies in the shell. Capture the session at the feature action before invoking its suspending SDK operation. Return the successful RunId even if monitoring is refused. Only undo a registration inserted by this attempt."
 
 [[methods.common]]
 name = "onStartCommand"
@@ -452,6 +478,7 @@ stdlib = [
 compose = []
 first_party = [
     "{project_package}.wear.app.auth.SdkWearSession",
+    "{project_package}.wear.app.snapshot.WearSnapshotWriter",
     "{project_package}.sdk.lending.api.models.RunState",
     "{project_package}.sdk.NotificationExtras",
     "{project_package}.sdk.kernel.models.types.identifiers.RunId",
@@ -584,7 +611,7 @@ Composition root: the one foreground service.
 ## Bounded Context: app
 app
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -620,6 +647,7 @@ import {project_package}.sdk.lending.api.models.RunState
 import {project_package}.sdk.lending.api.surface.Circulation
 import {project_package}.sdk.shared.common.api.errors.SdkError
 import {project_package}.wear.app.auth.SdkWearSession
+import {project_package}.wear.app.snapshot.WearSnapshotWriter
 import {project_package}.wear.core.common.dispatchers.Dispatcher
 import {project_package}.wear.core.common.dispatchers.{Project}WearDispatchers
 import {project_package}.wear.core.common.logging.LogEvents
@@ -643,14 +671,27 @@ internal suspend fun startWatchRun(
     session: SdkWearSession,
     runStore: StartedHereStore,
     start: suspend () -> RunId?,
-) {
-    val expectedGeneration = session.runGeneration() ?: return
-    val runId = start() ?: return
-    if (!runStore.record(runId, expectedGeneration)) return
+): RunId? {
+    val expectedGeneration = session.runGeneration() ?: return null
+    val runId = start() ?: return null
     val command = Intent(context, WearOngoingService::class.java)
         .putExtra(NotificationExtras.EXTRA_RUN_ID, runId.value)
         .putExtra(EXTRA_RUN_GENERATION, expectedGeneration)
-    context.startForegroundService(command)
+    // Serialize registration and rollback with same-id replacements, removal and reset.
+    synchronized(runStore) {
+        val existing = runStore.contains(runId)
+        if (!runStore.record(runId, expectedGeneration)) return runId
+        val accepted = try {
+            context.startForegroundService(command) != null
+        } catch (_: IllegalStateException) {
+            // Includes ForegroundServiceStartNotAllowedException on API 31+.
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+        if (!accepted && !existing) runStore.remove(runId, expectedGeneration)
+    }
+    return runId
 }
 
 /** Seconds between two status reads of the active run while it has not reached an end state. */
@@ -713,6 +754,9 @@ public class WearOngoingService : Service() {
 
     /** Reports authentication loss only while this start still owns the session. */
     @Inject internal lateinit var session: SdkWearSession
+
+    /** Withdraw cold snapshot access before status or Stop can report expiry. */
+    @Inject internal lateinit var writer: WearSnapshotWriter
 
     /** The SDK surface whose status and cancel calls drive the run's foreground work; a Circulation
      * from SdkModule; called on the service scope; lateinit, set once by Hilt */
@@ -796,20 +840,22 @@ public class WearOngoingService : Service() {
                 owns(run) && runStore.contains(run.id)
             ) {
                 run.calls.launch {
-                    if (!owns(run)) return@launch
-                    val result = agent.cancel(run.id)
-                    if (!owns(run)) return@launch
-                    when (result) {
-                        is Outcome.Err -> {
-                            logger.warn(
-                                LogEvents.RUN_CANCEL_FAILED,
-                                WearLogField.ErrorCode(result.error.code),
-                            )
-                            if (result.error is SdkError.Unauthenticated) {
-                                session.expireRun(run.owner)
+                    writer.withSnapshotGuard<Unit> {
+                        if (!owns(run)) return@withSnapshotGuard
+                        val result = agent.cancel(run.id)
+                        if (!owns(run)) return@withSnapshotGuard
+                        when (result) {
+                            is Outcome.Err -> {
+                                logger.warn(
+                                    LogEvents.RUN_CANCEL_FAILED,
+                                    WearLogField.ErrorCode(result.error.code),
+                                )
+                                if (result.error is SdkError.Unauthenticated) {
+                                    session.expireRun(run.owner)
+                                }
                             }
+                            is Outcome.Ok -> finish(run, retire = true)
                         }
-                        is Outcome.Ok -> finish(run, retire = true)
                     }
                 }
             }
@@ -963,24 +1009,29 @@ public class WearOngoingService : Service() {
         }
         run.calls.launch {
             while (isActive && owns(run)) {
-                val status = agent.status(run.id)
-                if (!owns(run)) return@launch
-                val retire: Boolean? = when (status) {
-                    is Outcome.Ok -> if (status.value.state in TERMINAL_RUN_STATES) true else null
-                    is Outcome.Err -> when (val error = status.error) {
-                        is SdkError.NotFound -> true
-                        is SdkError.Unauthenticated -> {
-                            session.expireRun(run.owner)
-                            return@launch
+                writer.withSnapshotGuard<Unit> {
+                    if (!owns(run)) return@withSnapshotGuard
+                    val status = agent.status(run.id)
+                    if (!owns(run)) return@withSnapshotGuard
+                    val retire: Boolean? = when (status) {
+                        is Outcome.Ok ->
+                            if (status.value.state in TERMINAL_RUN_STATES) true else null
+                        is Outcome.Err -> when (val error = status.error) {
+                            is SdkError.NotFound -> true
+                            is SdkError.Unauthenticated -> {
+                                session.expireRun(run.owner)
+                                return@withSnapshotGuard
+                            }
+                            is SdkError.PermissionRequired -> false
+                            else -> if (error.retryable) null else false
                         }
-                        is SdkError.PermissionRequired -> false
-                        else -> if (error.retryable) null else false
+                    }
+                    if (retire != null) {
+                        finish(run, retire)
+                        return@withSnapshotGuard
                     }
                 }
-                if (retire != null) {
-                    finish(run, retire)
-                    return@launch
-                }
+                if (!owns(run)) return@launch
                 delay(RUN_STATUS_POLL_SECONDS.seconds)
             }
         }
@@ -1023,7 +1074,7 @@ Composition root: wiring and platform adapters of the app module only.
 ## Bounded Context: app
 app, package {project_package}.wear.app.ongoing; this file's own declarations only.
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty

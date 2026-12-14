@@ -25,11 +25,11 @@ There is no periodic work, alarm or second service.
 """
 
 [started_here]
-admission = "Capture the signed-in generation under the session monitor when the feature admits the action, before the SDK run start can suspend. Compare and insert with record(runId, expectedGeneration) under the same lock as clear. Only on success send the original generation in EXTRA_RUN_GENERATION. Require that signed-in generation and record under the publication monitor through startForeground. Reject missing or stale owners even on RunId reuse."
+admission = "Capture the signed-in generation under the session monitor when the feature admits the action, before the SDK run start can suspend. Compare and insert with record(runId, expectedGeneration) under the same lock as clear. Only on success send the original generation in EXTRA_RUN_GENERATION. Require that signed-in generation and record under the publication monitor through startForeground. Reject missing or stale owners even on RunId reuse. At startForegroundService handle IllegalStateException (including ForegroundServiceStartNotAllowedException on API 31+) and SecurityException. Preserve the successful RunId. Serialize launch and rollback under the store lock and remove only a newly inserted id in its original generation. Preserve existing and replacement monitors."
 record = ":wear:core:data's StartedHereStore holds the RunId set the watch started; it is in memory and clears on process death; the service retires one ended run with remove(runId, owner) only under its captured generation, and clear() is reserved for sign-out, the whole-session reset"
 decision = "A run that arrives from the SDK's event flow without a record is phone-started; it gets no ongoing notification and no foreground service"
 lifecycle = "The service starts only from an explicit user action in a feature for a watch-started run; it observes that run through Circulation.status until a terminal RunState (DONE, FAILED or CANCELLED) or a non-retryable error, then removes the notification and stops; a confirmed stop action ends it the same way, and on target 37 onTimeout(startId, fgsType) stops the dataSync service at once, inside the platform's grace period"
-session_reset = "StartedHereStore.clear() changes its session StateFlow. Observe it independently of status. Install the reset completion before advancing StartedHereStore.session. Cancel SDK calls immediately. Outside the monitor await the guarded clear and tile refresh or durable intent and confirmed WorkManager recovery before removing the notification and stopping the same start. Check the generation and exact active start before SDK dispatch and on return. Only that start may finish. Retire a record under the same generation lock as clear. After verifying the exact active start on MAIN, report Unauthenticated from status or cancel to SdkWearSession.expireRun(owner). Recheck the generation under the publication monitor before whole-session sign-out. PermissionRequired stops status monitoring but retains the record, and a refused Stop for permission only logs the failure."
+session_reset = "StartedHereStore.clear() changes its session StateFlow. Observe it independently of status. Install the reset completion before advancing StartedHereStore.session. Cancel SDK calls immediately. Outside the monitor await the clear and tile request or revoked access and confirmed recovery enqueue before stopping the same start. Platform onTimeout still stops immediately. Guard status and Stop with withSnapshotGuard. Recheck generation and exact active start after guard admission, before SDK dispatch and on return. Only that start may finish. Retire a record under the same generation lock as clear. After verifying the exact active start on MAIN, report Unauthenticated from status or cancel to SdkWearSession.expireRun(owner). Recheck the generation under the publication monitor before whole-session sign-out. PermissionRequired stops status monitoring but retains the record, and a refused Stop for permission only logs the failure."
 no_retro = "An in-flight run from before process death is not adopted as watch-started; the record is gone and the run is treated as phone-started"
 
 [foreground_service]
@@ -50,8 +50,8 @@ bridged = "A bridged phone notification is left to the system; the watch never r
 
 [work_manager]
 network = "NetworkType.UNMETERED checks metering status regardless of transport."
-use = "one-time flushNow and its clear recovery when charging and on an unmetered network, each with a unique name and exponential backoff"
-worker = "WearSnapshotFlushWorker.kt; WorkManager often starts it in a cold process, so it calls WearWorkerStartup, bound in production to MainActivity.kt’s WearSdkStarter.awaitReady(), flushing only on Ready and returning failure without a read on refusal or Failed. Run recoverPendingClear under writeLock before SDK startup on every invocation. Retry failed recovery before any read or terminal result. External resets cancel ordinary flushes only. On a failed clear await enqueue of unique wear-snapshot-clear work with REPLACE, using the same constrained one-time worker and backoff. This tagged invocation recovers locally without SDK startup. Deferred expiry awaits its own reset in NonCancellable outside the publication monitor and retries on failure without self-cancellation."
+use = "one worker class with two independent one-time requests, wear-snapshot-flush (KEEP) and wear-snapshot-clear (REPLACE), both requiring charging, unmetered network and exponential backoff. External resets cancel only wear-snapshot-flush"
+worker = "WearSnapshotFlushWorker.kt; WorkManager often starts it in a cold process, so it calls WearWorkerStartup, bound in production to MainActivity.kt’s WearSdkStarter.awaitReady(), flushing only on Ready and returning failure without a read on refusal or Failed. Run recoverPendingClear under writeLock before SDK startup on every invocation, including for an ungranted signed-in cache with no clear files. Retry failed recovery before any read or terminal result. External resets cancel ordinary flushes only. On failed intent creation or clear, external resets await enqueue of unique wear-snapshot-clear work with REPLACE, using the same constrained one-time worker and backoff. This tagged invocation recovers locally without SDK startup. Deferred expiry awaits its own reset in NonCancellable outside the publication monitor and retries on failure without self-cancellation."
 file = "android/wear/app/.../snapshot/WearSnapshotWriter.kt and its worker, WearSnapshotFlushWorker.kt"
 never = ["a periodic request", "an exact alarm", "a second worker", "a wake lock", "a job that starts a feature"]
 
@@ -67,7 +67,7 @@ owner = "the watch owns only the work it starts (D34 amended by S-21)"
 started_here = "StartedHereStore records the RunIds the watch started; a run without a record is phone-started"
 service = "one foreground service, dataSync, started by a feature action and stopped with the run or session"
 notification = "one ongoing notification, ids only, cancelled with the run or session; a bridged phone notification is left to the system"
-deferrable = "one-time flushNow and its clear recovery when charging and on an unmetered network, each with a unique name and exponential backoff"
+deferrable = "one worker class with two independent one-time requests, wear-snapshot-flush (KEEP) and wear-snapshot-clear (REPLACE), both requiring charging, unmetered network and exponential backoff. External resets cancel only wear-snapshot-flush"
 never = ["a periodic request", "an exact alarm", "a second foreground service", "a wake lock", "a BroadcastReceiver as a scheduler"]
 
 [quick_check]
@@ -86,14 +86,33 @@ check = """
 [example]
 code = '''
 // The signed-in feature action invokes the shell callback with its suspending SDK operation.
-val expectedGeneration = session.runGeneration() ?: return
-val runId = start() ?: return
-if (!runStore.record(runId, expectedGeneration)) return
-context.startForegroundService(
-    Intent(context, WearOngoingService::class.java)
+internal suspend fun startWatchRun(
+    context: Context,
+    session: SdkWearSession,
+    runStore: StartedHereStore,
+    start: suspend () -> RunId?,
+): RunId? {
+    val expectedGeneration = session.runGeneration() ?: return null
+    val runId = start() ?: return null
+    val command = Intent(context, WearOngoingService::class.java)
         .putExtra(NotificationExtras.EXTRA_RUN_ID, runId.value)
-        .putExtra(EXTRA_RUN_GENERATION, expectedGeneration),
-)
+        .putExtra(EXTRA_RUN_GENERATION, expectedGeneration)
+    // Serialize registration and rollback with same-id replacements, removal and reset.
+    synchronized(runStore) {
+        val existing = runStore.contains(runId)
+        if (!runStore.record(runId, expectedGeneration)) return runId
+        val accepted = try {
+            context.startForegroundService(command) != null
+        } catch (_: IllegalStateException) {
+            // Includes ForegroundServiceStartNotAllowedException on API 31+.
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+        if (!accepted && !existing) runStore.remove(runId, expectedGeneration)
+    }
+    return runId
+}
 
 // WearOngoingService.onStartCommand, after handling Stop and parsing the id.
 val owner = intent?.getLongExtra(EXTRA_RUN_GENERATION, -1L) ?: -1L
@@ -116,8 +135,8 @@ val run = synchronized(session) {
 }
 watch(run)
 
-// The only deferrable work: a one-time flush when charging and on an unmetered network.
-val flush = OneTimeWorkRequestBuilder<WearSnapshotFlushWorker>()
+// Both one-time requests use this builder. Only clear recovery skips SDK startup.
+val request = OneTimeWorkRequestBuilder<WearSnapshotFlushWorker>()
     .setConstraints(
         Constraints.Builder()
             .setRequiresCharging(true)
@@ -125,7 +144,11 @@ val flush = OneTimeWorkRequestBuilder<WearSnapshotFlushWorker>()
             .build(),
     )
     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.MINUTES)
+    .apply { if (recovery) addTag(CLEAR_WORK_NAME) }
     .build()
+val name = if (recovery) CLEAR_WORK_NAME else FLUSH_WORK_NAME
+val policy = if (recovery) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+WorkManager.getInstance(context).enqueueUniqueWork(name, policy, request)
 '''
 
 [cross_cutting]

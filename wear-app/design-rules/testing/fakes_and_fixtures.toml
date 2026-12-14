@@ -38,7 +38,7 @@ must_read = [
 
 [fake_rules]
 ports_only = "A fake implements one app-owned port or one SDK surface; it implements no production class and no final type"
-in_memory = "A fake holds its state in memory, exposes a constructor value or a setter a test drives, and its Flow is a MutableStateFlow"
+in_memory = "A fake holds its state in memory, exposes a constructor value or a setter a test drives, and its Flow is driven by MutableStateFlow values"
 surface_fakes = "The SDK surface fakes belong to :sdk:testing-android (declared in test configurations by the feature plugin for every feature and by :wear:app's own build file, never in :wear:core:testing's main source set) and are never re-implemented by the watch"
 recording = "RecordingLogger records the event and field list; a test asserts the exact fields, so a new field is a visible change"
 clock = "FakeClock is a kernel Clock a test advances explicitly; production code receives the kernel Clock, never a System.currentTimeMillis() call"
@@ -62,28 +62,39 @@ public class FakeWearSnapshotStore(initial: WearSnapshot = WearSnapshot.EMPTY) :
     private val state = MutableStateFlow(initial)
 
     /** In-memory clear intent, retained across failed clear attempts. */
-    private var pendingClear = false
-    override val snapshot: Flow<WearSnapshot> = state
-    override suspend fun current(): WearSnapshot = state.value
+    private val pendingClear = MutableStateFlow(false)
+    override val snapshot: Flow<WearSnapshot> = state.combine(pendingClear) { _, hidden ->
+        val value = state.value
+        if (hidden || pendingClear.value || !value.signedIn) WearSnapshot.EMPTY else value
+    }
 
-    /** Mask the value until cleanup completes. */
+    override suspend fun current(): WearSnapshot = snapshot.first()
+
+    /** All fake values are already process-local. */
+    override suspend fun setProcessOnly(enabled: Boolean) = Unit
+
+    /** Mask without changing the last committed snapshot. */
+    override fun invalidate() {
+        pendingClear.value = true
+    }
+
+    /** Match the production signal before attempting the write. */
     override suspend fun beginClear() {
-        pendingClear = true
-        state.value = WearSnapshot.EMPTY
+        invalidate()
     }
 
     /** Inspect outstanding cleanup without reading the SDK. */
-    override suspend fun hasPendingClear(): Boolean = pendingClear
+    override suspend fun hasPendingClear(): Boolean = pendingClear.value
 
     /** Acknowledge the requested update. */
     override suspend fun acknowledgeClear() {
-        pendingClear = false
+        pendingClear.value = false
     }
 
     public var writeFailure: Throwable? = null
 
     override suspend fun write(snapshot: WearSnapshot) {
-        check(!pendingClear)
+        check(!pendingClear.value)
         writeFailure?.let { throw it }
         state.value = snapshot
     }

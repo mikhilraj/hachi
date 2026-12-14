@@ -72,36 +72,66 @@ public interface WearSnapshotStore {
     public val snapshot: Flow<WearSnapshot>
     public suspend fun current(): WearSnapshot
     public suspend fun write(snapshot: WearSnapshot)
-    /** Persist intent before marker creation. Both paths mask cold reads. */
+
+    /** Restrict visibility to this process while an authentication result is outstanding. */
+    public suspend fun setProcessOnly(enabled: Boolean)
+
+    /** Hide the snapshot synchronously, even from existing collectors. */
+    public fun invalidate()
+
+    /** Revoke cold access and persist intent before marker creation. */
     public suspend fun beginClear()
 
-    /** Check the intent and marker on disk before worker startup or any write. */
+    /** Check the grant, intent and marker before startup or any write. */
     public suspend fun hasPendingClear(): Boolean
 
-    /** Remove intent only after EMPTY commits and the tile refresh is requested. */
+    /** Remove both clear files only after EMPTY commits and the tile refresh is requested. */
     public suspend fun acknowledgeClear()
 
     public suspend fun clear()
 }
 
+@Singleton
 internal class DataStoreWearSnapshotStore @Inject constructor(
     private val dataStore: DataStore<WearSnapshot>,
     @ApplicationContext private val context: Context,
     @Dispatcher({Project}WearDispatchers.IO) private val io: CoroutineDispatcher,
 ) : WearSnapshotStore {
-    /** Both files are empty and private. The intent spans the clear and tile refresh. */
+    /** All three files are private, zero-byte sentinels. */
     private val directory by lazy { context.noBackupFilesDir.toPath() }
-    /** Outstanding reset, independent of the next SDK response. */
+    /** Only an authenticated value with this grant survives a cold bind. */
+    private val grant by lazy { directory.resolve("wear-snapshot.active") }
+    /** A reset has requested persistent cleanup. */
     private val intent by lazy { directory.resolve("wear-snapshot.pending") }
-    /** DataStore replacement is in progress. */
+    /** EMPTY or its refresh is outstanding. */
     private val marker by lazy { directory.resolve("wear-snapshot.clear") }
 
-    /** Unknown file status fails closed. */
-    private fun pending(): Boolean = !Files.notExists(intent) || !Files.notExists(marker)
+    /** Only this process can still read during a guarded SDK call. */
+    @Volatile private var processOnly = false
 
-    /** Hide the old value even on a cold bind during recovery. */
+    /** Shared by the writer and every tile or app collector. */
+    private val masked = MutableStateFlow(false)
+
+    /** Unknown file status never authorizes a read or a destructive repair. */
+    private fun present(path: Path): Boolean = when {
+        Files.exists(path) -> true
+        Files.notExists(path) -> false
+        else -> throw IOException("Unknown snapshot state")
+    }
+
+    private fun pending(): Boolean = masked.value || present(intent) || present(marker)
+
+    /** On unmask, re-read the committed value instead of replaying a buffered old count. */
     override val snapshot: Flow<WearSnapshot> = dataStore.data
-        .map { if (pending()) WearSnapshot.EMPTY else it }
+        .combine(masked) { _, hidden ->
+            if (hidden || pending()) return@combine WearSnapshot.EMPTY
+            val value = dataStore.data.first()
+            if (value.signedIn && (processOnly || present(grant)) && !pending()) {
+                value
+            } else {
+                WearSnapshot.EMPTY
+            }
+        }
         .catch { failure ->
             if (failure !is IOException) throw failure
             emit(WearSnapshot.EMPTY)
@@ -110,40 +140,68 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
 
     override suspend fun current(): WearSnapshot = snapshot.first()
 
-    /** The writer recovers pending invalidation under the same lock before any write. */
+    /** The writer holds writeLock and has recovered any prior invalidation. */
     override suspend fun write(snapshot: WearSnapshot) {
         withContext(io) {
-            if (pending()) throw IOException("Snapshot clear pending")
+            if (hasPendingClear()) throw IOException("Snapshot clear pending")
+            if (!processOnly && snapshot.signedIn && !present(grant)) Files.createFile(grant)
             dataStore.updateData { snapshot }
         }
     }
 
-    /** Persist intent independently of marker creation and SDK availability. */
-    override suspend fun beginClear() {
-        withContext(io) { Files.write(intent, byteArrayOf()) }
-    }
-
-    /** Cold processes also recognize an interrupted clear from an earlier installation. */
-    override suspend fun hasPendingClear(): Boolean = withContext(io) {
-        when {
-            Files.exists(intent) || Files.exists(marker) -> true
-            !pending() -> false
-            else -> throw IOException("Cannot determine snapshot invalidation state")
+    /** Called under writeLock only on first admission and last safe return. */
+    override suspend fun setProcessOnly(enabled: Boolean) {
+        withContext(io) {
+            if (enabled) {
+                Files.deleteIfExists(grant)
+                processOnly = true
+            } else if (processOnly) {
+                try {
+                    if (!pending() && dataStore.data.first().signedIn) Files.createFile(grant)
+                } finally {
+                    processOnly = false
+                }
+            }
         }
     }
 
-    /** Leave intent in place until the writer requests a tile refresh. */
+    /** Synchronous, including when the writer is waiting for the disk lock. */
+    override fun invalidate() {
+        masked.value = true
+    }
+
+    /** Guarded expiry has already withdrawn the grant before the SDK call. */
+    override suspend fun beginClear() {
+        invalidate()
+        withContext(io) {
+            processOnly = false
+            Files.deleteIfExists(grant)
+            Files.write(intent, byteArrayOf())
+        }
+    }
+
+    /** A cold signed-in cache without a grant needs repair even without either clear file. */
+    override suspend fun hasPendingClear(): Boolean = withContext(io) {
+        pending() || (!processOnly && !present(grant) && dataStore.data.first().signedIn)
+    }
+
+    /** Recovery can proceed directly from a missing grant even if intent creation failed. */
     override suspend fun clear() {
         withContext(io) {
+            processOnly = false
+            Files.deleteIfExists(grant)
             Files.write(marker, byteArrayOf())
             dataStore.updateData { WearSnapshot.EMPTY }
-            Files.deleteIfExists(marker)
         }
     }
 
-    /** No later snapshot can commit between the clear and its acknowledgement. */
+    /** Retain the marker through the final refresh even on a marker-only recovery. */
     override suspend fun acknowledgeClear() {
-        withContext(io) { Files.deleteIfExists(intent) }
+        withContext(io) {
+            Files.deleteIfExists(marker)
+            Files.deleteIfExists(intent)
+            masked.value = false
+        }
     }
 }
 
@@ -427,7 +485,7 @@ notes = """
 is never imported here: every field of `WearSnapshot` is a `val` primitive, enum or kernel value
 type that Compose's strong skipping infers as stable. `StartedHereStore` is annotated `@Singleton`
 so the shell and service share one thread-safe set. `DataStoreWearSnapshotStore`
-uses injected IO and application context for the private clear intent and marker.
+is a singleton so every collector observes invalidation. Its grant and clear files use injected IO.
 The serializer implements `Serializer<WearSnapshot>` with no
 reflective annotation.
 """
@@ -473,28 +531,40 @@ signature = "suspend fun write(snapshot: WearSnapshot)"
 description = "The writer must recover any pending clear before replacing the stored snapshot in one transaction. A failed replacement leaves the previous valid value or EMPTY."
 
 [[methods.common]]
+name = "setProcessOnly"
+visibility = "public"
+signature = "suspend fun setProcessOnly(enabled: Boolean)"
+description = "Withdraw the grant before SDK dispatch. Restore it on the final safe return only."
+
+[[methods.common]]
+name = "invalidate"
+visibility = "public"
+signature = "fun invalidate()"
+description = "Signal EMPTY without waiting for a DataStore emission."
+
+[[methods.common]]
 name = "beginClear"
 visibility = "public"
 signature = "suspend fun beginClear()"
-description = "Persist intent before marker creation. Both paths mask cold reads."
+description = "Mask the snapshot, revoke the grant and persist intent before marker creation."
 
 [[methods.common]]
 name = "hasPendingClear"
 visibility = "public"
 signature = "suspend fun hasPendingClear(): Boolean"
-description = "Check the intent and marker on disk before worker startup or any write."
+description = "Check the grant, intent and marker before startup or any write."
 
 [[methods.common]]
 name = "acknowledgeClear"
 visibility = "public"
 signature = "suspend fun acknowledgeClear()"
-description = "Remove intent only after EMPTY commits and the tile refresh is requested."
+description = "Remove both clear files only after EMPTY commits and the tile refresh is requested."
 
 [[methods.common]]
 name = "clear"
 visibility = "public"
 signature = "suspend fun clear()"
-description = "Mark the snapshot invalid, commit EMPTY and only then remove the marker on sign-out. The session separately clears StartedHereStore and thereby stops the ongoing service"
+description = "Keep the marker from before EMPTY through acknowledgement of the refresh request. The session separately clears StartedHereStore and thereby stops the ongoing service"
 
 [[methods.common]]
 name = "readFrom"
@@ -572,6 +642,7 @@ names either.
 stdlib = [
     "java.io.IOException",
     "java.nio.file.Files",
+    "java.nio.file.Path",
     "kotlinx.coroutines.CoroutineDispatcher",
     "kotlinx.coroutines.flow.flowOn",
     "kotlinx.coroutines.withContext",
@@ -607,7 +678,7 @@ external = [
     "javax.inject.Inject",
     "javax.inject.Singleton",
     "kotlinx.coroutines.flow.catch",
-    "kotlinx.coroutines.flow.map",
+    "kotlinx.coroutines.flow.combine",
 ]
 forbidden = [
     "androidx.compose.runtime.Immutable (:wear:core:data is Compose-free)",
@@ -726,7 +797,7 @@ snapshot, package {project_package}.wear.core.data.snapshot; this file's own dec
 ## Gradle Project
 :wear:core:data
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -871,7 +942,7 @@ data, package {project_package}.wear.core.data.snapshot; this file's own declara
 ## Gradle Project
 :wear:core:data
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -900,7 +971,8 @@ import kotlinx.coroutines.flow.Flow
  * - `snapshot`: emits the stored value or `EMPTY` when unset or pending a clear
  * - `current()`: reads the stored value once without blocking the caller
  * - `write(snapshot)`: replaces the whole stored value in one transaction
- * - beginClear, hasPendingClear and acknowledgeClear: durable intent through tile refresh
+ * - setProcessOnly and invalidate: guard cold reads and signal live collectors
+ * - beginClear, hasPendingClear and acknowledgeClear: durable invalidation through refresh
  * - `clear()`: writes `EMPTY` on sign-out, the whole-session reset
  *
  * Threading: Every call is main-safe: the DataStore implementation runs its file work on its own IO
@@ -995,13 +1067,19 @@ public interface WearSnapshotStore {
 
     public suspend fun write(snapshot: WearSnapshot)
 
-    /** Persist intent before marker creation. Both paths mask cold reads. */
+    /** Restrict visibility to this process while an authentication result is outstanding. */
+    public suspend fun setProcessOnly(enabled: Boolean)
+
+    /** Hide the snapshot synchronously, even from existing collectors. */
+    public fun invalidate()
+
+    /** Revoke cold access and persist intent before marker creation. */
     public suspend fun beginClear()
 
-    /** Check the intent and marker on disk before worker startup or any write. */
+    /** Check the grant, intent and marker before startup or any write. */
     public suspend fun hasPendingClear(): Boolean
 
-    /** Remove intent only after EMPTY commits and the tile refresh is requested. */
+    /** Remove both clear files only after EMPTY commits and the tile refresh is requested. */
     public suspend fun acknowledgeClear()
 
     /**
@@ -1010,7 +1088,7 @@ public interface WearSnapshotStore {
      * Purpose: Ends the session's cache: sign-out writes `EMPTY` here so the tile shows the
      * signed-out state at once and no count or loan of the ended session survives. The session
      * reset also clears `StartedHereStore` in the same path, so no other session data outlives the
-     * sign-out. A pending clear masks cold reads as EMPTY until the store persists EMPTY.
+     * sign-out. A missing grant masks cold reads even before intent creation.
      * The next guarded write completes any interrupted clear before installing its own value.
      *
      * Parameters:
@@ -1061,7 +1139,7 @@ this file's own declarations only.
 ## Gradle Project
 :wear:core:data
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1156,7 +1234,7 @@ snapshot, package {project_package}.wear.core.data.snapshot; this file's own dec
 ## Gradle Project
 :wear:core:data
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1387,7 +1465,7 @@ snapshot, package {project_package}.wear.core.data.snapshot; run ownership for n
 ## Gradle Project
 :wear:core:data
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1622,7 +1700,7 @@ snapshot, package {project_package}.wear.core.data.snapshot; this file's own dec
 ## Gradle Project
 :wear:core:data
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1712,7 +1790,7 @@ this file's own declarations only.
 ## Gradle Project
 :wear:core:data
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1822,7 +1900,7 @@ companion, package {project_package}.wear.core.data.companion; the pairing seam 
 ## Gradle Project
 :wear:core:data
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -2034,7 +2112,7 @@ this file's own declarations only.
 ## Gradle Project
 :wear:core:data
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -2115,7 +2193,7 @@ this file's own declarations only.
 ## Gradle Project
 :wear:core:data
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -2299,7 +2377,7 @@ the sign-in flow and the session state only.
 ## Gradle Project
 :wear:core:data
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
