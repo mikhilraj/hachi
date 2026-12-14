@@ -32,7 +32,7 @@ one_result = "the result type is Outcome<T, SdkError>; an app-side Result or a n
 flags = "feature flags and registry codes come from the SDK (:sdk:kernel / :sdk:runtime); no second flag table"
 
 [state]
-approvals = "Use flatMapLatest on session.featureEpochs. Clear to Loading immediately on every epoch, including null. Cancel the old collector and subscribe to pendingApprovals only while signed in. Treat replay and later emissions only as signals for withFeatureGuard(epoch) { agent.listApprovals() }. Discard stale results before mapping. Only a fresh success in the live epoch can produce Empty or Content with that sessionEpoch."
+approvals = "Use flatMapLatest on session.featureEpochs. Clear to Loading immediately on every epoch, including null. Cancel the old collector and subscribe to pendingApprovals only while signed in. Increment pendingRefresh on every epoch change and every pendingApprovals signal, including replay, before cancellation can suspend. Use mapLatest to run withFeatureGuard(epoch) { agent.listApprovals() } for each signal. Discard results with an older ticket or epoch before mapping. Only the latest live Outcome.Ok can publish Empty or Content and then set confirmedRefresh to its ticket. Failures leave decisions blocked. Check both counters for equality before claiming submission and again inside the guard before approval or denial."
 flow = "a surface Flow becomes StateFlow with stateIn(viewModelScope, WhileSubscribed(5_000), Initial)"
 refresh = "one-shot refreshes are surface calls the ViewModel makes; a poll, a timer or a manual cache refresh is banned"
 process = "after process death the ViewModel re-reads from the surface with the route id; it restores no model from saved state"
@@ -58,23 +58,32 @@ check = """
 code = '''
 // RenewalDetailViewModel collects directly from its injected Circulation surface.
 // The subscription and retry scope is defined in presentation/viewmodels.toml.
+private val pendingRefresh = AtomicLong(0L)
+
+private val confirmedRefresh = AtomicLong(0L)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 private suspend fun observe() {
     session.featureEpochs.onEach {
         // Clear before flatMapLatest waits for the previous guard to release.
+        pendingRefresh.incrementAndGet()
         contentState.value = RenewalDetailUiState.Loading
     }.flatMapLatest { epoch ->
         if (epoch == null) return@flatMapLatest emptyFlow()
 
-        // Even the initial StateFlow replay is only a signal to read this session.
+        // Invalidate on receipt, before mapLatest waits for a superseded read.
         agent.pendingApprovals.map {
-            epoch to session.withFeatureGuard(epoch) { agent.listApprovals() }
+            pendingRefresh.incrementAndGet()
+        }.mapLatest { ticket ->
+            val result = session.withFeatureGuard(epoch) { agent.listApprovals() }
+            Triple(epoch, ticket, result)
         }.catch { failure ->
             if (failure is CancellationException) throw failure
-            emit(epoch to null)
+            emit(Triple(epoch, pendingRefresh.incrementAndGet(), null))
         }
-    }.collect { (epoch, result) ->
-        // A result may already be buffered when the owner changes.
+    }.collect { (epoch, ticket, result) ->
+        // A newer signal or session can supersede an already buffered result.
+        if (ticket != pendingRefresh.get()) return@collect
         if (epoch != session.featureEpoch()) return@collect
         val mapped = when (result) {
             is Outcome.Ok ->
@@ -99,6 +108,7 @@ private suspend fun observe() {
             }
         }
         contentState.update { previous -> mapped.keepingReviewFrom(previous) }
+        if (result is Outcome.Ok) confirmedRefresh.set(ticket)
     }
 }
 '''

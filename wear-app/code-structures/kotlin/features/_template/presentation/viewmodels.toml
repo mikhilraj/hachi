@@ -69,6 +69,10 @@ internal class {Screen}ViewModel @Inject constructor(
 
     private val submitting = MutableStateFlow(false)
 
+    private val pendingRefresh = AtomicLong(0L)
+
+    private val confirmedRefresh = AtomicLong(0L)
+
     private val retries = MutableStateFlow(0)
 
     val uiState: StateFlow<{Screen}UiState> =
@@ -122,6 +126,7 @@ internal class {Screen}ViewModel @Inject constructor(
         val started = displayed.sessionEpoch
         fun isCurrent() =
             started == session.featureEpoch() &&
+                pendingRefresh.get() == confirmedRefresh.get() &&
                 matches(uiState.value) &&
                 matches(contentState.value)
 
@@ -171,19 +176,24 @@ internal class {Screen}ViewModel @Inject constructor(
     private suspend fun observe() {
         session.featureEpochs.onEach {
             // Clear before flatMapLatest waits for the previous guard to release.
+            pendingRefresh.incrementAndGet()
             contentState.value = {Screen}UiState.Loading
         }.flatMapLatest { epoch ->
             if (epoch == null) return@flatMapLatest emptyFlow()
 
-            // Even the initial StateFlow replay is only a signal to read this session.
+            // Invalidate on receipt, before mapLatest waits for a superseded read.
             agent.pendingApprovals.map {
-                epoch to session.withFeatureGuard(epoch) { agent.listApprovals() }
+                pendingRefresh.incrementAndGet()
+            }.mapLatest { ticket ->
+                val result = session.withFeatureGuard(epoch) { agent.listApprovals() }
+                Triple(epoch, ticket, result)
             }.catch { failure ->
                 if (failure is CancellationException) throw failure
-                emit(epoch to null)
+                emit(Triple(epoch, pendingRefresh.incrementAndGet(), null))
             }
-        }.collect { (epoch, result) ->
-            // A result may already be buffered when the owner changes.
+        }.collect { (epoch, ticket, result) ->
+            // A newer signal or session can supersede an already buffered result.
+            if (ticket != pendingRefresh.get()) return@collect
             if (epoch != session.featureEpoch()) return@collect
             val mapped = when (result) {
                 is Outcome.Ok ->
@@ -208,6 +218,7 @@ internal class {Screen}ViewModel @Inject constructor(
                 }
             }
             contentState.update { previous -> mapped.keepingReviewFrom(previous) }
+            if (result is Outcome.Ok) confirmedRefresh.set(ticket)
         }
     }
 }
@@ -222,11 +233,12 @@ tap cannot submit twice, and `HoldConfirmed` is refused before the guard is take
 state is reviewed Content for the screen's subject: a hold that reaches the ViewModel on an
 unreviewed or expired state makes no SDK call. Clear content on each epoch before
 `flatMapLatest` cancels the old subscription. Treat each `pendingApprovals` value, including
-replay, as a signal only. Map the guarded `listApprovals()` result only in its starting epoch.
-Pass each mapping through `keepingReviewFrom(previous)`. Only matching fields and epoch keep a
-review. A new epoch closes the gate even when sign-out is conflated. Compare the displayed
-Content with both state flows before claiming submission and again after admission. A mismatch
-after admission cancels only the decision coroutine and releases both guards without an effect.
+replay, as a signal only. Advance `pendingRefresh` on every epoch and signal before cancellation.
+Only the latest guarded read in the live epoch can publish. Apply `keepingReviewFrom(previous)`
+before confirming a successful read. Only matching fields and epoch keep a review, even when
+sign-out is conflated. Require a confirmed refresh and compare the displayed Content with both
+state flows before claiming submission and again after admission. If either check fails inside
+the guard, cancel only the decision coroutine and release both guards without an effect.
 """
 
 # ============================================================
@@ -237,7 +249,7 @@ standard = ["@HiltViewModel"]
 compose = []
 hilt = ["@HiltViewModel", "@Inject constructor"]
 serialization = []
-opt_in = ["@OptIn(ExperimentalCoroutinesApi::class) on observe for flatMapLatest"]
+opt_in = ["@OptIn(ExperimentalCoroutinesApi::class) on observe for flatMapLatest and mapLatest"]
 notes = """
 No `@Composable`, no `@Stable` and no `@Immutable` here: a ViewModel is not a Compose type. The
 state types it exposes are annotated at their own declaration (`state.toml`).
@@ -247,6 +259,7 @@ state types it exposes are annotated at their own declaration (`state.toml`).
 # PROPERTIES
 # ============================================================
 [properties]
+refresh = "Private AtomicLong counters pendingRefresh and confirmedRefresh live across retries and subscriptions. Only a successful current read brings them back into agreement."
 current_epoch = "val currentSessionEpoch: Long? - reads session.featureEpoch() at delivery without caching"
 state_flow = "val uiState: StateFlow<{Screen}UiState> - read-only, backed by a private MutableStateFlow that only the class writes"
 effects_flow = "val effects: Flow<{Screen}UiEffect> - the receive side of a private Channel(BUFFERED)"
@@ -280,14 +293,15 @@ visibility = "private"
 signature = "private suspend fun observe()"
 description = """
 Resets to Loading on each epoch and uses flatMapLatest to subscribe only while signed in.
-Each signal triggers a guarded read. Only the live epoch can publish its result or failure.
+Use mapLatest for guarded reads. Discard superseded tickets and epochs, including failures.
+Confirm only after publishing the latest successful read on the main thread.
 """
 
 [[methods.common]]
 name = "submit"
 visibility = "private"
 signature = "private fun submit(displayed: {Screen}UiState.Content, approve: Boolean)"
-description = "Use event.displayed from HoldConfirmed or DenyClicked. Require displayed.sessionEpoch to match session.featureEpoch(). Check the epoch, route id, title and lines against both uiState.value and contentState.value before claiming submitting and again inside withFeatureGuard immediately before SDK dispatch. Approval requires reviewed Content in the event and both flows. Denial needs no review. Ignore a stale event before submission or cancel only the stale decision after admission. Make no SDK call, emit no effect and log no failure. After withFeatureGuard returns, discard even a completed result if the session epoch changed. Check before handling null, navigating, logging, showing a message or setting Failed. Send the starting epoch with each decision effect. Release acquired guards in finally."
+description = "Use event.displayed from HoldConfirmed or DenyClicked. Require displayed.sessionEpoch to match session.featureEpoch(). Require pendingRefresh.get() == confirmedRefresh.get() and match the epoch, route id, title and lines against both uiState.value and contentState.value before claiming submitting and again inside withFeatureGuard immediately before SDK dispatch. Approval requires reviewed Content in the event and both flows. Denial needs no review. Ignore a stale event before submission or cancel only the stale decision after admission. Make no SDK call, emit no effect and log no failure. After withFeatureGuard returns, discard even a completed result if the session epoch changed. Check before handling null, navigating, logging, showing a message or setting Failed. Send the starting epoch with each decision effect. Release acquired guards in finally."
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -317,6 +331,7 @@ ViewModel that needs the snapshot injects `WearSnapshotStore`, never the writer.
 # ============================================================
 [imports]
 stdlib = [
+    "java.util.concurrent.atomic.AtomicLong",
     "kotlinx.coroutines.CancellationException",
     "kotlinx.coroutines.CoroutineDispatcher",
     "kotlinx.coroutines.ExperimentalCoroutinesApi",
@@ -333,6 +348,7 @@ stdlib = [
     "kotlinx.coroutines.flow.emptyFlow",
     "kotlinx.coroutines.flow.flatMapLatest",
     "kotlinx.coroutines.flow.map",
+    "kotlinx.coroutines.flow.mapLatest",
     "kotlinx.coroutines.flow.onCompletion",
     "kotlinx.coroutines.flow.onEach",
     "kotlinx.coroutines.flow.receiveAsFlow",
@@ -499,6 +515,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -525,6 +542,7 @@ import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailU
 import {project_package}.wear.feature.renewals.presentation.state.keepingReviewFrom
 import {project_package}.wear.feature.renewals.presentation.state.withReviewed
 import {project_package}.wear.feature.renewals.presentation.state.withSubmitting
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 
 /** Milliseconds the state stays shared after the last collector leaves, surviving a rotation. */
@@ -563,7 +581,8 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
  * Flows & Lifecycle: Sharing starts the approvals collector on subscription and cancels it
  * five seconds after the last subscriber leaves. Retry replaces it through `collectLatest`.
  * A new subscription after the timeout starts at Loading with no stale review.
- * Each epoch starts at Loading. Only a fresh guarded read can supply the displayed fields.
+ * Each epoch starts at Loading. Each signal blocks both decisions until the latest guarded
+ * read succeeds. Matching fields in the same session retain the completed review.
  *
  * Error Handling: The guard handles authentication loss. The ViewModel discards results from
  * an expired session before logging or updating the screen. In the same session it logs a
@@ -622,6 +641,12 @@ internal class RenewalDetailViewModel
         /** The shared flag that blocks duplicate approval and denial requests. Boolean
          * MutableStateFlow in this class. Updated on main thread. Never null, initially false. */
         private val submitting = MutableStateFlow(false)
+
+        /** The latest epoch or approval signal. Incremented on main before cancellation. */
+        private val pendingRefresh = AtomicLong(0L)
+
+        /** The last successful read published on main. A failed read leaves this behind. */
+        private val confirmedRefresh = AtomicLong(0L)
 
         /** The counter that replaces the active approvals collection after each retry. Int
          * MutableStateFlow in this class. Updated on main thread. Never null, initially zero. */
@@ -708,7 +733,7 @@ internal class RenewalDetailViewModel
             contentState.update { state -> state.withReviewed(displayed) }
         }
 
-        /** Both decisions guard matching content. Approval also requires review. */
+        /** Both decisions require confirmed, matching content. Approval also requires review. */
         private fun submit(displayed: RenewalDetailUiState.Content, approve: Boolean) {
             if (displayed.approvalId != approvalId || (approve && !displayed.reviewed)) return
 
@@ -721,6 +746,7 @@ internal class RenewalDetailViewModel
             val started = displayed.sessionEpoch
             fun isCurrent() =
                 started == session.featureEpoch() &&
+                    pendingRefresh.get() == confirmedRefresh.get() &&
                     matches(uiState.value) &&
                     matches(contentState.value)
 
@@ -774,19 +800,24 @@ internal class RenewalDetailViewModel
         private suspend fun observe() {
             session.featureEpochs.onEach {
                 // Clear before flatMapLatest waits for the previous guard to release.
+                pendingRefresh.incrementAndGet()
                 contentState.value = RenewalDetailUiState.Loading
             }.flatMapLatest { epoch ->
                 if (epoch == null) return@flatMapLatest emptyFlow()
 
-                // Even the initial StateFlow replay is only a signal to read this session.
+                // Invalidate on receipt, before mapLatest waits for a superseded read.
                 agent.pendingApprovals.map {
-                    epoch to session.withFeatureGuard(epoch) { agent.listApprovals() }
+                    pendingRefresh.incrementAndGet()
+                }.mapLatest { ticket ->
+                    val result = session.withFeatureGuard(epoch) { agent.listApprovals() }
+                    Triple(epoch, ticket, result)
                 }.catch { failure ->
                     if (failure is CancellationException) throw failure
-                    emit(epoch to null)
+                    emit(Triple(epoch, pendingRefresh.incrementAndGet(), null))
                 }
-            }.collect { (epoch, result) ->
-                // A result may already be buffered when the owner changes.
+            }.collect { (epoch, ticket, result) ->
+                // A newer signal or session can supersede an already buffered result.
+                if (ticket != pendingRefresh.get()) return@collect
                 if (epoch != session.featureEpoch()) return@collect
                 val mapped = when (result) {
                     is Outcome.Ok ->
@@ -811,6 +842,7 @@ internal class RenewalDetailViewModel
                     }
                 }
                 contentState.update { previous -> mapped.keepingReviewFrom(previous) }
+                if (result is Outcome.Ok) confirmedRefresh.set(ticket)
             }
         }
     }
