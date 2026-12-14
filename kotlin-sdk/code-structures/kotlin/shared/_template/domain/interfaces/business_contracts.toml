@@ -57,10 +57,11 @@ implementation chooses its dispatcher and the consumer chooses the scope.
 # ============================================================
 [annotations]
 standard = []
-opt_in = ["@{Project}InternalApi when the contract is not part of a public project's ABI"]
+opt_in = ["@OptIn({Project}InternalApi::class) for contracts using marked types"]
 notes = """
-None on the interface itself: a business contract is a type of the domain, not platform-bound, so
-no `@RequiresApi`. An `@OptIn` is not needed because the interface declares no experimental type.
+A business contract is platform-free, so it needs no `@RequiresApi`. Use declaration-level
+`@OptIn({Project}InternalApi::class)` for marked types such as PermissionGateContract's
+PermissionSnapshot.
 """
 
 # ============================================================
@@ -82,9 +83,9 @@ No property by default. A contract that must expose a stream declares `val x: Fl
 # ============================================================
 [methods]
 notes = """
-One `suspend fun` per operation, named as a verb phrase (`mayStartRun`, `check`, `capture`), never
-`get`/`set`. A member that cannot fail in normal operation still returns `Outcome<T, PortError>`,
-so a later implementation that does fail does not change the interface. Overloads are allowed only
+One `suspend fun` per operation, named as a verb phrase (`checkRun`, `check`, `capture`), never
+`get`/`set`. Fallible reads return `Outcome<T, PortError>`. Only the passive relay shortcut
+`isGranted` folds a failed read into false. Overloads are allowed only
 for a list form that fans out to the single-item form, as `grantConsent` does.
 """
 
@@ -158,8 +159,8 @@ output_example = """
 # Shared Gate Contract: PermissionGateContract
 Declares PermissionGateContract, the business contract the lending and kiosk modules ask before a
 run or a capture starts, in :sdk:shared:gate:domain. check reads one live snapshot of exactly the
-special accesses an operation needs and answers a PortError when a probe cannot run, and mayStartRun
-decides the run rule from that snapshot without probing again. Living in the shared gate domain
+special accesses an operation needs and answers a PortError when a probe cannot run, and checkRun
+asks the entry specification for the full run decision. Living in the shared gate domain
 keeps the lending and entry modules from importing each other, and the contract names no platform
 type, because PermissionWatchService in the entry module does the probing.
 
@@ -187,6 +188,7 @@ package {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.models.types.enums.PermissionKind
+import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSnapshot
 
@@ -217,7 +219,7 @@ import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSn
  * Implementation Responsibilities:
  * - `PermissionWatchService` in `:sdk:entry:application` is the only implementation
  * - It probes the platform on the main thread for every call and returns on the caller's dispatcher
- * - It never caches a grant and decides nothing beyond `mayStartRun`'s rule
+ * - It delegates checkRun to entry's RunGateService and never caches a grant
  *
  * Usage Context:
  * - `StartRunHandler` in the lending module, before `startRun`
@@ -225,7 +227,7 @@ import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSn
  *
  * Methods:
  * - `check(required)`: one live snapshot of exactly the requested permissions, or a `PortError`
- * - `mayStartRun(snapshot)`: the run rule, decided from a snapshot without probing again
+ * - `checkRun(consentGate)`: the full run decision with the first actionable refusal
  *
  * Threading: The implementation hops to the main thread for the platform probes and returns on
  * the caller's dispatcher; the interface itself names no dispatcher.
@@ -288,7 +290,7 @@ public interface PermissionGateContract {
      * without importing the entry module.
      *
      * Usage Context:
-     * - `StartRunHandler`, before it asks `mayStartRun` and calls `startRun`
+     * - Entry’s RunGateService, before it checks consent
      * - The kiosk capture relays, before a screenshot or a screen read
      *
      * Created_on: 22nd-Oct-2026
@@ -303,65 +305,29 @@ public interface PermissionGateContract {
     public suspend fun check(required: Set<PermissionKind>): Outcome<PermissionSnapshot, PortError>
 
     /**
-     * Whether a run may start with this snapshot.
-     *
-     * Purpose: The lending's one yes/no question before `startRun`, kept on the same contract so
-     * the rule that decides it cannot be re-implemented differently in the device or the agent.
-     * It reads only the snapshot: it never probes again, so a caller that asked `check` uses the
-     * answer it already has.
-     *
-     * Parameters:
-     * - `snapshot`: the snapshot `check` returned for the run's required set
-     *
-     * Returns:
-     * `true` when every required permission is `Granted` and no conflicting host is present;
-     * `false` otherwise.
-     *
-     * Behaviour: Read each required permission's state from the snapshot Answer `true` only when
-     * every required permission is `Granted` and no conflicting host is present Never probe the
-     * platform again
-     *
-     * Business Rules:
-     * - The run rule lives on the contract, so the device and the agent cannot decide it
-     *   differently
-     * - Denied and not-asked both refuse the run
-     *
-     * Validation: No validation beyond reading the snapshot: an absent entry counts as not granted
-     *
-     * Exceptions:
-     * - None: it reads an immutable snapshot and answers a Boolean, so no input can make it throw
-     *
-     * Side Effects:
-     * - None: it never probes the platform, writes no log line and changes no state anywhere
-     *
-     * Pre/Post Conditions: Before the call the snapshot came from `check` for the run's required
-     * set; afterwards it is unchanged, and the answer depends on it alone.
-     *
-     * Threading: Pure and non-suspending, so any thread may call it with a snapshot in hand.
-     *
-     * Visibility: Public on a shared gate contract, so the lending and kiosk modules call it
-     * without importing the entry module.
-     *
-     * Usage Context:
-     * - `StartRunHandler`, after `check`, to decide whether `startRun` may run
-     * - Tests that assert the run rule from a snapshot they build
-     *
-     * Created_on: 22nd-Oct-2026
-     * Created_by: Rusty
-     * Updated_on: 8th-Dec-2026
-     * Updated_by: Rusty
-     * Reviewed_by: Tech Lead
-     * Review_date: N/A
-     * Domain_expert: Product Owner
-     * Related_tickets: N/A
+     * Checks the configured run requirements through entry's RunGateService.
+     * Ok(null) allows the run. Ok(refusal) carries the failed clause. Err means a probe
+     * failed. Cancellation propagates. Neither the handler nor the fake needs entry types.
      */
-    public fun mayStartRun(snapshot: PermissionSnapshot): Boolean
+    public suspend fun checkRun(consentGate: ConsentGateContract): Outcome<RunRefusal?, PortError>
+
+    /** The cross-module projection of the entry specification's refusal. */
+    public sealed interface RunRefusal {
+        /** The required grant to request. */
+        public data class PermissionMissing(public val kind: PermissionKind) : RunRefusal
+
+        /** The other host holding the role. */
+        public data class HostConflict(public val packageName: String) : RunRefusal
+
+        /** All required purposes without current consent. */
+        public data class ConsentRequired(public val purposes: Set<SharingPurpose>) : RunRefusal
+    }
 }
 """
 
 [gate_contracts]
 note = """
-The cross-module gate contract the rules name. `ConsentGateContract` answers one purpose at a time
+The cross-module gate contract the rules name. `ConsentGateContract` checks a set or one purpose
 and is one of the two gates a run asks before `startRun` (blueprint §4.1
 `interfaces/business_contracts`; shared-vs-modules rule [shared]).
 """
@@ -409,7 +375,7 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * implementation reads the recorded consent and never grants a purpose itself.
  *
  * Methods:
- * - check(purposes): Ok when every purpose is granted, otherwise a PortError
+ * - check(purposes): Ok with all missing purposes, or Err for a failed read
  * - isGranted(purpose): one purpose as a Boolean
  *
  * Threading: Main-safe suspend members; a cancelled caller abandons only that call.
@@ -420,7 +386,7 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  *
  * Contract Guarantees:
  * - `check` answers the purposes still missing, never throws
- * - `isGranted` answers one purpose from the current state
+ * - `isGranted` is the passive relay shortcut. It returns false on a missing grant or read error.
  *
  * Implementation Responsibilities:
  * - Read the user's current ConsentState
@@ -441,14 +407,14 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  */
 public interface ConsentGateContract {
     /**
-     * Answers `Outcome.Ok(Unit)` when the user granted every purpose in `purposes`, otherwise a
-     * PortError (Denied for a missing purpose); the gate refuses the run on an error.
+     * Answers Ok with every requested purpose absent, withdrawn or stale against the current
+     * handshake notice versions. Only the empty set grants all. A failed read returns Err.
      */
     public suspend fun check(
         purposes: Set<SharingPurpose>,
-    ): Outcome<Unit, PortError>
+    ): Outcome<Set<SharingPurpose>, PortError>
 
-    /** Whether the recorded consent grants `purpose`; reading it never grants anything. */
+    /** Fail closed on a read error. A run uses check to retain the error and missing set. */
     public suspend fun isGranted(purpose: SharingPurpose): Boolean
 }
 """

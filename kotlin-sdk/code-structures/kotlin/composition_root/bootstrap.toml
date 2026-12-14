@@ -103,6 +103,7 @@ constructor_properties = false
 mutable_state = [
     "`graph: SdkGraph?`, the private `stateFlow: MutableStateFlow<SdkState>` exposed only as `state = stateFlow.asStateFlow()` (flows.toml [state_flow].shape: a host never receives the writable flow), `started: Boolean` (written under the lifecycle monitor, read through `hasStarted`)",
     "`initialized: Boolean` and `coreVersionValue: String`",
+    "`calls: CoreCalls`, shared by all operations on this core",
     "`closeRequested: CompletableDeferred<Unit>`, completed after component detachment",
 ]
 notes = """
@@ -113,6 +114,10 @@ publication closes the candidate overlay and leaves core close to the start-up c
 If the version read or event start throws, publication releases the candidate once and fails
 Starting with CoreStartFailed(INTERNAL). Unexpected asynchronous phase exceptions follow
 the same failure path. Cancellation propagates and a shutdown that already won keeps its state.
+CorePhase wraps the native contract before wiring any consumer. The same CoreCalls instance
+guards host and SDK calls. Shutdown stops admission before withdrawing the graph. A host
+resuming from a gate then receives CoreError.ShutDown even if it retained its surface.
+Hold each admission through actual native completion or safe abandonment, including cancellation.
 CorePhase owns the new core until it returns a graph. It closes the unbound handle on its
 worker if construction fails or is cancelled. Bind a single CoreEventRelayService
 with the SDK scope and injected kernel clock before create. The bridge factory adapts that relay,
@@ -189,6 +194,7 @@ first_party = [
     "{project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig",
     "{project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig",
     "{project_package}.sdk.bootstrap.{Name}Phase",
+    "{project_package}.sdk.bootstrap.CoreCalls",
     "{project_package}.sdk.kernel.generated.ErrorCodes",
     "{project_package}.sdk.kernel.models.types.primitives.ErrorCode",
     "{project_package}.sdk.kernel.models.types.results.Outcome",
@@ -410,6 +416,9 @@ internal object Bootstrap {
     /** One start per process. Release signals the core owner even if detachment throws. */
     private val closeRequested: CompletableDeferred<Unit> = CompletableDeferred()
 
+    /** One admission boundary for the single start attempt, including unpublished graphs. */
+    private val calls = CoreCalls()
+
     /** The writable lifecycle state; hosts only ever see `state`. */
     private val stateFlow: MutableStateFlow<SdkState> = MutableStateFlow(SdkState.Starting)
 
@@ -580,7 +589,7 @@ internal object Bootstrap {
      * A failure on io reaches the SDK coroutine exception handler.
      *
      * Workflow Orchestration: Returns at once when `state` already holds `Failed(ShutDown)`;
-     * otherwise marks the SDK started and uninitialised, clears the core version, takes the graph
+     * otherwise stops core admission, marks the SDK started and uninitialised, clears the core version, takes the graph
      * out, publishes `Failed(ShutDown)`, restores the configured language and then releases the old
      * graph: stop events, cancel the SDK scope, close overlays on main, detach registries and
      * signal the core owner in the last finally.
@@ -616,6 +625,7 @@ internal object Bootstrap {
     public fun shutdown() {
         if ((stateFlow.value as? SdkState.Failed)?.error == SdkError.ShutDown) return
         check(Looper.myLooper() == Looper.getMainLooper())
+        calls.stop()
         started = true
         initialized = false
         coreVersionValue = ""
@@ -699,6 +709,7 @@ internal object Bootstrap {
 
     /** Publishes Failed with the mapped error and releases the candidate. */
     private fun fail(error: BootstrapError, current: SdkGraph? = null): SdkResult<Unit> {
+        calls.stop()
         val sdkError = error.toSdkError()
         stateFlow.value = SdkState.Failed(sdkError)
         languageState.value = configuredLanguageValue
@@ -778,7 +789,7 @@ internal object Bootstrap {
                     is Outcome.Ok -> Unit
                     is Outcome.Err -> return failAsync(result.error)
                 }
-                CorePhase.run(components, bootstrapConfig, coreConfig, databaseKey, context)
+                CorePhase.run(components, bootstrapConfig, coreConfig, databaseKey, context, calls)
             } finally {
                 // Clear every reference to the borrowed key before handing the graph to main.
                 keyHolder.get()?.fill(0)
@@ -811,11 +822,101 @@ internal object Bootstrap {
                 // Stay a child of the SDK job. Its cancellation cannot skip or race detachment.
                 withContext(NonCancellable + components.dispatchers.io) {
                     closeRequested.await()
+                    calls.awaitDrained()
                     core.close()
                 }
             }
         }
     }
+}
+
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/CoreCalls.kt
+package {project_package}.sdk.bootstrap
+
+import kotlinx.coroutines.CompletableDeferred
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.generated.ErrorCodes
+import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
+import {project_package}.sdk.kernel.models.types.identifiers.RunId
+import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.shared.core.domain.errors.CoreError
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
+import {project_package}.sdk.shared.core.domain.models.types.enums.CallVerdict
+import {project_package}.sdk.shared.core.domain.models.valueobjects.Handshake
+import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
+import {project_package}.sdk.shared.core.domain.models.valueobjects.RunStatus
+
+/**
+ * Counts calls across suspension, independent of the caller's job. The monitor protects only
+ * admission and release. No native call, suspension or continuation runs under it.
+ */
+@OptIn({Project}InternalApi::class)
+internal class CoreCalls {
+    /** Independent of SDK cancellation so teardown can await the last caller. */
+    private val drained = CompletableDeferred<Unit>()
+    /** Once false, this core never accepts another operation. */
+    private var accepting = true
+    /** In-flight host and SDK operations. */
+    private var active = 0
+
+    /** Stop new calls synchronously without waiting for existing ones on main. */
+    internal fun stop() {
+        val idle = synchronized(this) {
+            accepting = false
+            active == 0
+        }
+        if (idle) drained.complete(Unit)
+    }
+
+    /** The sole owner awaits this after stop, outside the bootstrap monitor. */
+    internal suspend fun awaitDrained() = drained.await()
+
+    /** Release admission on success, error or cancellation after the adapter is done. */
+    private suspend fun <T> call(
+        operation: suspend () -> Outcome<T, CoreError>,
+    ): Outcome<T, CoreError> {
+        synchronized(this) {
+            if (!accepting) return Outcome.Err(CoreError.ShutDown(ErrorCodes.SHUT_DOWN))
+            active++
+        }
+        return try {
+            operation()
+        } finally {
+            val last = synchronized(this) {
+                active--
+                !accepting && active == 0
+            }
+            if (last) drained.complete(Unit)
+        }
+    }
+
+    /** Wrap every export explicitly so a new operation cannot silently bypass admission. */
+    internal fun guard(core: CirculationCoreContract): CirculationCoreContract =
+        object : CirculationCoreContract {
+            override suspend fun startRun(
+                goal: String,
+                correlationId: CorrelationId?,
+            ): Outcome<RunStatus, CoreError> = call { core.startRun(goal, correlationId) }
+
+            override suspend fun language(): Outcome<LanguageTag, CoreError> =
+                call { core.language() }
+
+            override suspend fun handshake(): Outcome<Handshake, CoreError> =
+                call { core.handshake() }
+
+            override suspend fun cancelRun(runId: RunId): Outcome<Unit, CoreError> =
+                call { core.cancelRun(runId) }
+
+            override suspend fun screenCall(call: IncomingCall): Outcome<CallVerdict, CoreError> =
+                this@CoreCalls.call { core.screenCall(call) }
+
+            // Generate every other operation with the same call block. No delegation by default.
+            // Only the owner reads the version before publication and closes after draining.
+            override fun coreVersion(): String = core.coreVersion()
+            override fun close(): Unit = core.close()
+        }
 }
 
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/BootstrapConfig.kt
@@ -1759,6 +1860,9 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.bootstrap
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+
 import android.content.Context
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
@@ -1816,6 +1920,7 @@ internal object CorePhase : BootstrapPhase {
         coreConfig: CoreConfig,
         databaseKey: ByteArray,
         context: Context,
+        calls: CoreCalls,
     ): BootstrapOutcome<SdkGraph> {
         // The generated native factory setup binds this relay to the callback before create.
         val eventRelay: CoreEventRelayService = ...
@@ -1825,9 +1930,14 @@ internal object CorePhase : BootstrapPhase {
         // here.
         val core: CirculationCoreContract = ...
         try {
-            return Outcome.Ok(SdkGraph.build(components, core, context, config, eventRelay))
+            val guarded = calls.guard(core)
+            return Outcome.Ok(SdkGraph.build(components, guarded, context, config, eventRelay))
         } catch (failure: Throwable) {
-            core.close()
+            calls.stop()
+            withContext(NonCancellable) {
+                calls.awaitDrained()
+                core.close()
+            }
             throw failure
         }
     }

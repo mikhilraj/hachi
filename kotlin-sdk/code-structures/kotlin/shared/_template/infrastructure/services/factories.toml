@@ -678,11 +678,13 @@ import {project_package}.sdk.kiosk.infrastructure.adapters.NodeTreeReaderAdapter
 import {project_package}.sdk.kiosk.infrastructure.adapters.NotificationReplyAdapter
 import {project_package}.sdk.kiosk.infrastructure.adapters.ScreenshotAdapter
 import {project_package}.sdk.kiosk.infrastructure.adapters.SetTextInputAdapter
-import {project_package}.sdk.kiosk.infrastructure.components.DeviceComponentRegistry
 import {project_package}.sdk.kiosk.infrastructure.adapters.TreeCopier
+import {project_package}.sdk.kiosk.infrastructure.components.DeviceComponentRegistry
 import {project_package}.sdk.kiosk.infrastructure.constants.DeviceInfrastructureConstants
 import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract
 
 /**
  * The kiosk module's one cross-project factory.
@@ -809,7 +811,8 @@ public object DeviceFactory {
      *
      * Examples:
      * val graph = DeviceFactory.create(
-     *     scope, core, context, DeviceFactory::accessibilityService, isWear, config, main,
+     *     scope, core, context, DeviceFactory::accessibilityService, isWear, config,
+     *     dispatchers, entry.permissionGate, entry.consentGate,
      * )
      *
      * Created_on: 22nd-Oct-2026
@@ -975,12 +978,16 @@ public object DeviceFactory {
         isWear: Boolean,
         overlayConfig: OverlayConfig,
         dispatchers: SdkDispatchers,
+        permissionGate: PermissionGateContract,
+        consentGate: ConsentGateContract,
     ): DeviceComponents {
+        // Inject permissionGate and consentGate into each generated capture service and
+        // consentGate into each passive relay. Keep these checks off the core callback stack.
         val screenReader = NodeTreeReaderAdapter(
             dispatchers = dispatchers,
             rootProvider = { accessibility()?.rootInActiveWindow },
         )
-        val screenshot = ScreenshotAdapter(context, dispatchers)
+        val screenshot = ScreenshotAdapter(accessibility, dispatchers)
         val stopRun: (RunId) -> Unit = { runId -> scope.launch { core.cancelRun(runId) } }
         // Business rule: one watch flag, computed once, for the controller and the overlay (W2).
         val watch: Boolean = isWear ||
@@ -1179,6 +1186,99 @@ public object DeviceFactory {
 }
 """
 
+[gate_factories]
+note = """
+Signatures and handoff for the generated module factories. {AccessHandlers} stands for the
+entry application handlers shared with its surface factory. Their signatures use application
+and kernel types only. Keep the shared domain contracts on the runtime side of that boundary.
+"""
+example = """
+// android/sdk/entry/infrastructure/src/main/kotlin/{project_package_path}/sdk/entry/infrastructure/services/factories/AccessFactory.kt
+package {project_package}.sdk.entry.infrastructure.services.factories
+
+import kotlinx.coroutines.CoroutineScope
+
+import android.content.Context
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract
+
+/** Build the gate owners once for both the public access handlers and cross-module checks. */
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public object AccessFactory {
+    /** Bind the live probes and the current consent reader. */
+    public fun create(
+        scope: CoroutineScope,
+        core: CirculationCoreContract,
+        context: Context,
+    ): AccessComponents {
+        // Supply the host overlay declaration to RunGateService. PermissionWatchService
+        // delegates checkRun(consentGate) to runGate.check(this, consentGate).
+        val permissionGate: PermissionGateContract = ...
+        val consentGate: ConsentGateContract = ...
+        val access: {AccessHandlers} = ... // Build from these same services.
+        return AccessComponents(access, permissionGate, consentGate)
+    }
+}
+
+// AccessComponents.kt
+/** The runtime sends only the handlers to AccessSurfaceFactory. */
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public class AccessComponents(
+    public val access: {AccessHandlers},
+    public val permissionGate: PermissionGateContract,
+    public val consentGate: ConsentGateContract,
+)
+
+// android/sdk/lending/infrastructure/src/main/kotlin/{project_package_path}/sdk/lending/infrastructure/services/factories/CirculationFactory.kt
+package {project_package}.sdk.lending.infrastructure.services.factories
+
+import kotlinx.coroutines.CoroutineScope
+
+import android.content.Context
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.lending.application.orchestration.handlers.StartRunHandler
+import {project_package}.sdk.lending.application.orchestration.services.CoreEventRelayService
+import {project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract
+
+/** Build lending handlers over the guarded core and the gates owned by entry. */
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public object CirculationFactory {
+    /** Return the start handler with the other lending services and the original relay. */
+    public fun create(
+        scope: CoroutineScope,
+        core: CirculationCoreContract,
+        context: Context,
+        channels: NotificationChannelConfig,
+        relay: CoreEventRelayService,
+        permissionGate: PermissionGateContract,
+        consentGate: ConsentGateContract,
+    ): CirculationComponents {
+        val startRun = StartRunHandler(core, permissionGate, consentGate)
+        return CirculationComponents(startRun, relay, ...)
+    }
+}
+
+// CirculationComponents.kt
+/** Hand the relay to the surface factory as CirculationEventsContract. */
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public class CirculationComponents(
+    public val startRun: StartRunHandler,
+    public val relay: CoreEventRelayService,
+    ...
+)
+"""
+
 [kiosk_adapters]
 note = """
 The kiosk adapters the module factory constructs (blueprint §4.3 `adapters`): each is an
@@ -1233,6 +1333,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
+import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.models.types.primitives.NodeId
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
@@ -1273,7 +1374,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  * Error Handling:
  * - A missing root, including after a service disconnect, is `PortError.Unavailable`
  * - Lost access during acquisition or traversal is `PortError.Denied`
- * - A stale window during a read or a vanished tap target is `PortError.Interrupted`
+ * - A stale window is `PortError.Interrupted`, a vanished tap target is `PortError.NotFound`
  * - Cancellation propagates unchanged
  * - Every platform node is released in a finally
  *
@@ -1367,24 +1468,24 @@ internal class NodeTreeReaderAdapter(
     /**
      * Clicks the node `id` of the last copied tree on the live screen.
      *
-     * Interrupted when the node is gone or no longer matches, Unavailable without a root; the
+     * NotFound when the node is gone or no longer matches, Unavailable without a root; the
      * caller runs it on main.
      */
     internal suspend fun tap(id: NodeId): Outcome<Unit, PortError> {
         val expected = lastTree?.nodes?.getOrNull(id.value)
-            ?: return Outcome.Err(PortError.Interrupted)
+            ?: return Outcome.Err(PortError.NotFound(ErrorCodes.NOT_FOUND))
         val root = rootProvider() ?: return Outcome.Err(PortError.Unavailable)
         return try {
-            val clicked: Boolean = TreeCopier.click(
+            val clicked = TreeCopier.click(
                 root,
                 expected,
                 DeviceConstants.MAX_NODES,
                 DeviceConstants.MAX_DEPTH,
             )
-            if (clicked) {
-                Outcome.Ok(Unit)
-            } else {
-                Outcome.Err(PortError.Interrupted)
+            when (clicked) {
+                null -> Outcome.Err(PortError.NotFound(ErrorCodes.NOT_FOUND))
+                false -> Outcome.Err(PortError.Interrupted)
+                true -> Outcome.Ok(Unit)
             }
         } finally {
             TreeCopier.release(root)
@@ -1429,7 +1530,7 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.kiosk.infrastructure.adapters
 
-import android.content.Context
+import android.accessibilityservice.AccessibilityService
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
@@ -1456,19 +1557,20 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCaptur
  * - Answer a PortError for every platform refusal
  *
  * Constructor Dependencies:
- * - `context`: the application context the platform screenshot call needs
+ * - `accessibility`: live service provider, read on main for each capture and retry
  * - `dispatchers`: the graph's SdkDispatchers passed by DeviceFactory
  *
- * Properties: Only the injected context and dispatchers. No capture is kept between calls.
+ * Properties: Only the provider and dispatchers. Never retain a service or capture.
  *
  * Threading: Use dispatchers.main for the platform call and dispatchers.screenReader for the
  * buffer copy and downscale (threading.toml [main_thread_obligations].screenshot).
  *
- * Api Level: No API-level branch beyond the shared minSdk floor of min-sdk-and-api-levels.toml;
- * every platform call it makes exists there.
+ * Api Level: On API 34+ use takeScreenshotOfWindow for a known window ID. Otherwise use
+ * takeScreenshot on the display (always on API 30–33). Guard with VERSION_CODES.UPSIDE_DOWN_CAKE.
  *
  * Error Handling:
- * - A refused capture is `PortError.Denied` or `Unavailable`
+ * - No connected service returns Unavailable. Refused access returns Denied.
+ * - Retry an interval error once, then return Interrupted. Close every delivered buffer.
  * - Cancellation is rethrown
  *
  * Invariants:
@@ -1499,12 +1601,12 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCaptur
  */
 @OptIn({Project}InternalApi::class)
 internal class ScreenshotAdapter(
-    /** The application context the platform screenshot call needs. */
-    private val context: Context,
+    /** Resolve the currently connected service on main for each attempt. */
+    private val accessibility: () -> AccessibilityService?,
     /** Main for capture and screenReader for pixel conversion. */
     private val dispatchers: SdkDispatchers,
 ) : ScreenshotContract {
-    /** Captures and downscales one screenshot. */
+    /** Resolve accessibility() on main, capture there and downscale on screenReader. */
     public override suspend fun capture(
         maxLongEdge: Pixels,
     ): Outcome<ScreenCapture, PortError> { ... }
@@ -1642,7 +1744,7 @@ internal class SetTextInputAdapter(
 Implements GestureContract for :sdk:kiosk:infrastructure: tap switches to the injected main
 dispatcher and asks NodeTreeReaderAdapter to click the node of its last copied tree, so a tap always
 targets a node the core saw. A SecurityException from the platform becomes PortError.Denied and a
-vanished node becomes Interrupted. The adapter holds no node and no tree of its own; the screen
+vanished node becomes NotFound. The adapter holds no node and no tree of its own; the screen
 reader owns both and releases every platform node it reads. DeviceFactory.create builds it once per
 graph over the shared screen reader instance.
 
@@ -1672,6 +1774,7 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.kiosk.infrastructure.adapters
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 
@@ -1685,7 +1788,7 @@ import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.GestureC
  *
  * Purpose: Switches to the injected main dispatcher and asks NodeTreeReaderAdapter to click the
  * node of its last copied tree, so a tap always targets a node the core saw. A SecurityException
- * from the platform becomes PortError.Denied and a vanished node becomes Interrupted. The adapter
+ * from the platform becomes PortError.Denied and a vanished node becomes NotFound. The adapter
  * holds no node and no tree of its own; the screen reader owns both and releases every platform
  * node it reads.
  *
@@ -1709,7 +1812,7 @@ import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.GestureC
  *
  * Error Handling:
  * - A SecurityException is `PortError.Denied`
- * - A vanished node is `Interrupted`
+ * - A vanished node is `NotFound`. A failed click or stale window is `Interrupted`.
  *
  * Invariants:
  * - A tap targets only a node of the last copied tree
@@ -1747,8 +1850,12 @@ internal class GestureAdapter(
     public override suspend fun tap(target: NodeId): Outcome<Unit, PortError> = withContext(main) {
         try {
             screenReader.tap(target)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: SecurityException) {
             Outcome.Err(PortError.Denied)
+        } catch (_: IllegalStateException) {
+            Outcome.Err(PortError.Interrupted)
         }
     }
 }

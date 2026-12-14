@@ -33,7 +33,7 @@ usage-limit block, a call verdict — is the Rust core's, and Kotlin only applie
 
 [where]
 specification = ":sdk:{module}:domain, specifications/{Name}Spec.kt"
-gate = ":sdk:{module}:application, RunGateService asks the specifications and the shared/gate contracts"
+gate = ":sdk:entry:application, RunGateService asks the specifications and the shared/gate contracts"
 command = ":sdk:{module}:application, messages/commands/{Verb}{Noun}Command.validate() (input-validation.toml)"
 value_object = "the value class's init or companion.of (constraint-validation.toml)"
 api = "none: a surface converts and calls a handler, it does not validate a business rule"
@@ -56,13 +56,13 @@ composition = "two specs compose with `and`/`or` helpers, not with nested `if`"
 test = "a table test per rule; no Android test needed"
 
 [specifications.run_may_start]
-input = "PermissionSnapshot, ConsentState, HostConflict?"
+input = "PermissionSnapshot, missing purposes from the complete consent check, HostConflict?"
 checks = [
-  "every required permission is Granted (accessibility, notification access, microphone, post notifications; overlay fallback only when the host declared it)",
   "no ConflictingHost: another app holds the accessibility or notification-listener role",
+  "every required permission is Granted (accessibility, notification access, microphone, post notifications; overlay fallback only when the host declared it)",
   "consent for the purposes of product/contracts/kotlin-sdk-permissions.toml [gates].run_purposes",
 ]
-why_not = "PermissionRequired(kind) / ConflictingHost(packageName) / ConsentRequired(purposes)"
+why_not = "EntryError.PermissionMissing(kind) / HostConflict(packageName) / ConsentRequired(purposes)"
 used_by = "RunGateService, before every startRun and before a server-requested run is surfaced"
 
 [specifications.restricted_settings_apply]
@@ -115,21 +115,69 @@ good = """
 ✅  * ...
 ✅  */
 ✅ @OptIn({Project}InternalApi::class)
-✅ public class RunMayStartSpec {
+✅ public class RunMayStartSpec(private val required: Set<PermissionKind>) {
 ✅     public fun isSatisfiedBy(input: RunGateInput): Boolean = whyNot(input) == null
-✅     public fun whyNot(input: RunGateInput): EntryError? = when {
-✅         input.hostConflict != null ->
-✅             EntryError.HostConflict(input.hostConflict.packageName)
-✅         !input.permissions.isGranted(PermissionKind.ACCESSIBILITY) ->
-✅             EntryError.PermissionMissing(PermissionKind.ACCESSIBILITY)
-✅         !input.consent.isGranted(SharingPurpose.LOAN_HISTORY) ->
-✅             EntryError.ConsentRequired(setOf(SharingPurpose.LOAN_HISTORY))
-✅         else -> null
+✅
+✅     public fun whyNot(input: RunGateInput): EntryError? =
+✅         permissionRefusal(input.permissions, input.hostConflict)
+✅             ?: input.missingPurposes.takeIf { it.isNotEmpty() }
+✅                 ?.let { EntryError.ConsentRequired(it) }
+✅
+✅     public fun permissionRefusal(snapshot: PermissionSnapshot, conflict: HostConflict?): EntryError? {
+✅         conflict?.let { return EntryError.HostConflict(it.packageName) }
+✅         for (kind in required) {
+✅             val state = snapshot.states[kind]
+✅             if (state is PermissionState.ConflictingHost) {
+✅                 return EntryError.HostConflict(state.packageName)
+✅             }
+✅             if (!snapshot.isGranted(kind)) return EntryError.PermissionMissing(kind)
+✅         }
+✅         return null
 ✅     }
 ✅ }
-✅ // the application asks the domain spec, lifts EntryError -> GateReason, then calls the core once
-✅ val refusal = runMayStart.whyNot(input)
-✅ if (refusal != null) return Outcome.Err(ApplicationError.from(refusal))
+✅ // In entry application, PermissionWatchService implements PermissionGateContract:
+✅ override suspend fun checkRun(consentGate: ConsentGateContract): Outcome<RunRefusal?, PortError> =
+✅     runGate.check(this, consentGate)
+✅
+✅ // RunGateService.kt imports PermissionGateContract.RunRefusal from shared gate domain.
+✅ // AccessFactory supplies the host manifest declaration regardless of the current grant.
+✅ // Generate the ordered set from [specifications.run_may_start].checks.
+✅ @OptIn({Project}InternalApi::class)
+✅ @{Project}InternalApi
+✅ public class RunGateService(overlayDeclared: Boolean) {
+✅     private val required = buildSet {
+✅         add(PermissionKind.ACCESSIBILITY)
+✅         add(PermissionKind.NOTIFICATION_ACCESS)
+✅         add(PermissionKind.MICROPHONE)
+✅         add(PermissionKind.POST_NOTIFICATIONS)
+✅         if (overlayDeclared) add(PermissionKind.OVERLAY)
+✅     }
+✅     // Generate from product/contracts/kotlin-sdk-permissions.toml [gates].run_purposes.
+✅     private val purposes = setOf(SharingPurpose.MEMBER_CARD_SCAN, SharingPurpose.LOAN_HISTORY)
+✅     private val spec = RunMayStartSpec(required)
+✅
+✅     // PermissionWatchService.checkRun delegates here with itself and the supplied consent gate.
+✅     internal suspend fun check(
+✅         permissions: PermissionGateContract,
+✅         consent: ConsentGateContract,
+✅     ): Outcome<RunRefusal?, PortError> = permissions.check(required).andThen { snapshot ->
+✅         val conflict = required.firstNotNullOfOrNull { kind ->
+✅             val state = snapshot.states[kind] as? PermissionState.ConflictingHost
+✅             state?.let { HostConflict(it.packageName) }
+✅         }
+✅         val refusal = spec.permissionRefusal(snapshot, conflict)
+✅         if (refusal != null) return@andThen Outcome.Ok(refusal.toRefusal())
+✅         consent.check(purposes).map { missing ->
+✅             spec.whyNot(RunGateInput(snapshot, missing, conflict))?.toRefusal()
+✅         }
+✅     }
+✅
+✅     private fun EntryError.toRefusal(): RunRefusal = when (this) {
+✅         is EntryError.PermissionMissing -> RunRefusal.PermissionMissing(kind)
+✅         is EntryError.HostConflict -> RunRefusal.HostConflict(packageName)
+✅         is EntryError.ConsentRequired -> RunRefusal.ConsentRequired(purposes)
+✅     }
+✅ }
 """
 
 [examples.text_entry]

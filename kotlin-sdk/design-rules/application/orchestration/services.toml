@@ -27,7 +27,7 @@ must_read = [
 
 [rules]
 scope_lifetime = "A service lives for the SDK scope and is created once by its module's infrastructure factory, which the runtime's wiring calls. It takes the SDK CoroutineScope and the kernel SdkDispatchers by constructor and starts no scope of its own; the facade's shutdown() cancels it."
-one_use_case_per_method = "Each public method is one use case. A service that accumulates unrelated operations becomes two services; the module's set is the one the blueprint lists (KioskControllerService, CaptureService, NotificationRelayService, NotificationReplyService, CallScreeningRelayService, UsageRelayService, ConnectivityRelayService, OverlayService, DeviceComponentService, CoreEventRelayService, NotificationService, DiagnosticsService, AgentComponentService, PermissionWatchService, ConsentService, SessionService)."
+one_use_case_per_method = "Each public method is one use case. A service that accumulates unrelated operations becomes two services; the module's set is the one the blueprint lists (KioskControllerService, CaptureService, NotificationRelayService, NotificationReplyService, CallScreeningRelayService, UsageRelayService, ConnectivityRelayService, OverlayService, DeviceComponentService, CoreEventRelayService, NotificationService, DiagnosticsService, AgentComponentService, PermissionWatchService, RunGateService, ConsentService, SessionService)."
 lossless_events = "CoreEventRelayService receives the core's callback on the core's runtime worker and enqueues it with a non-blocking trySend into an unlimited FIFO channel (Channel.UNLIMITED) shared with approval snapshots, so onEvent returns at once and never blocks that worker (_cross_target uniffi-contract.toml [callback_interfaces] report_only). The SDK-scope drain records approval changes and hands events to an unlimited FIFO outbox with trySend. A single child emits them in order into MutableSharedFlow(extraBufferCapacity = EVENT_BUFFER, onBufferOverflow = SUSPEND). Back-pressure never delays reconciliation or its acknowledgements. After shutdown cancels the inbox, trySend refuses the event instead of queueing it. The sender never re-enters a core export. The consumer drains only after startDelivery(), which EventsWiring calls from its collector's onSubscription: the inbox accepts every callback from the moment the core exists, so an event raised while the graph is built reaches the mandatory subscribers, and a host collector that subscribes later sees only later events (replay 0). DROP_OLDEST is only for a telemetry flow named in Threading:."
 gate_contracts = "A service may implement a shared/gate contract exactly as declared: PermissionWatchService implements PermissionGateContract, ConsentService implements ConsentGateContract, CaptureService implements CaptureControlContract. The implementation calls the contract's collaborators and holds no policy."
 cross_project = "A service the api project or :sdk:runtime calls is public with @{Project}InternalApi. It is not host API: no Since:, no ABI dump."
@@ -45,8 +45,9 @@ empty list. An `ApprovalRequested` event or a resolution drained before that ans
 nothing: the state stays `null`, and only the reads in flight record the change.
 `DefaultCirculation` in `:sdk:lending:api` maps `null` to `Loadable.Loading` and a non-null list
 to `Loadable.Loaded(mapped)`, and `CirculationGate` delegates that flow as it is. No code path
-publishes `Loaded(emptyList())` or a partial list before that first real answer. The list is
-newest first: a request removes its earlier occurrence and is prepended.
+publishes `Loaded(emptyList())` or a partial list before that first real answer. The list is sorted
+by descending requestedAt, then ascending approvalId.value. A request replaces the same ID
+and is ordered by this comparator, both live and during replay.
 A list read uses the same inbox. Under the window `Mutex`, `syncApprovals` checks the SDK
 scope and enqueues a start marker. An inactive scope or refused start cancels the window
 without calling the core. The drain sorts an answer newest first by `requestedAt` and reapplies
@@ -180,6 +181,10 @@ public class CoreEventRelayService(
     /** Serialises the read windows; `onEvent` and `onApprovalResolved` never take it. */
     private val readWindow: kotlinx.coroutines.sync.Mutex = kotlinx.coroutines.sync.Mutex()
 
+    /** Same order for snapshots, replay and live changes, even when the clock moves back. */
+    private val approvalOrder = compareByDescending<PendingApprovalDto> { it.requestedAt.unixMillis }
+        .thenBy { it.approvalId.value }
+
     private val _coreEvents: MutableSharedFlow<CoreEvent> = MutableSharedFlow(
         replay = 0,
         extraBufferCapacity = CirculationApplicationConstants.EVENT_BUFFER,
@@ -218,7 +223,7 @@ public class CoreEventRelayService(
                             input.values?.let { answer: List<PendingApprovalDto> ->
                                 // Sort the snapshot before replaying the changes.
                                 val newestFirst: List<PendingApprovalDto> =
-                                    answer.sortedByDescending { it.requestedAt.unixMillis }
+                                    answer.sortedWith(approvalOrder)
                                 val snapshot = missed.fold(newestFirst, ::applyChange)
                                 _pendingApprovals.value = snapshot
                                 reconciled = snapshot
@@ -339,9 +344,10 @@ public class CoreEventRelayService(
         items: List<PendingApprovalDto>,
         change: Change,
     ): List<PendingApprovalDto> = when (change) {
-        // Newest first: a request drops its earlier occurrence and goes to the front.
+        // Observation time can precede a snapshot timestamp, including during replay.
         is Change.Requested ->
-            listOf(change.item) + items.filterNot { it.approvalId == change.item.approvalId }
+            (items.filterNot { it.approvalId == change.item.approvalId } + change.item)
+                .sortedWith(approvalOrder)
         is Change.Resolved -> items.filterNot { it.approvalId == change.id }
     }
 }

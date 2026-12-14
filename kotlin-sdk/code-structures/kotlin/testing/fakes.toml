@@ -1901,7 +1901,7 @@ public class FakeCirculation : Circulation {
      * of its own, keeps the value in memory only and never reaches the core or the platform.
      *
      * Parameters:
-     * - approvals: the pending approvals to publish, newest first, possibly empty
+     * - approvals: the pending approvals to publish, possibly empty and in any order
      *
      * Returns: Nothing; collectors of pendingApprovals see the new value, as soon as the value is
      * stored.
@@ -1910,7 +1910,7 @@ public class FakeCirculation : Circulation {
      * - None: it stores a value or appends to a list and cannot throw
      *
      * Side Effects:
-     * - Sets pendingApprovals to Loaded(approvals)
+     * - Publishes Loaded in descending requestedAt order, then ascending approvalId.value
      * - No other state of the fake changes, and nothing is logged or posted
      *
      * Preconditions: None: a test may arm it at any point before the call it scripts.
@@ -1936,7 +1936,7 @@ public class FakeCirculation : Circulation {
      * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
      * the next matching call.
      *
-     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     * Performance: One sorted copy per scripted list, with no I/O.
      *
      * Visibility: Public on a public test fake, so host and SDK tests call it directly.
      *
@@ -1967,7 +1967,9 @@ public class FakeCirculation : Circulation {
      * Related_tickets: N/A
      */
     public fun emitApprovals(approvals: List<PendingApproval>) {
-        _pendingApprovals.value = Loadable.Loaded(approvals)
+        val order = compareByDescending<PendingApproval> { it.requestedAt.unixMillis }
+            .thenBy { it.approvalId.value }
+        _pendingApprovals.value = Loadable.Loaded(approvals.sortedWith(order))
     }
 
     /**
@@ -2996,15 +2998,15 @@ public class FakeAgentCore : AgentCoreContract {
 /*
 # FakePermissionGate.kt (test fake)
 Declares FakePermissionGate, the fake of PermissionGateContract in :sdk:testing. It answers check
-with every required kind Granted or Denied, as its allowed flag says, and mayStartRun with that
-flag, so an application test drives the code under test through the allowed and the refused path
+with every required kind Granted or Denied, as its allowed flag says, and checkRun with a
+scripted refusal or the consent result. Tests exercise both allowed and refused paths
 without the real adapter, the platform or the core. The fake holds no platform type, keeps no state
 beyond what its constructor or arming call set, and is created fresh by each test that needs it; it
 is not thread-safe by design, because a test drives it from one thread.
 
 ## Provides
 - FakePermissionGate: the scriptable PermissionGateContract that answers check with every required
-  kind Granted or Denied, as its allowed flag says, and mayStartRun with that flag
+  kind Granted or Denied, as its allowed flag says, and checkRun with the complete gate result
 
 ## Related Files
 - The contract it fakes: PermissionGateContract in the shared domain
@@ -3032,17 +3034,21 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.models.types.enums.PermissionKind
 import {project_package}.sdk.kernel.models.types.enums.PermissionState
+import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
 import {project_package}.sdk.kernel.models.types.primitives.Timestamp
 import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.types.results.map
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract.RunRefusal
 import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSnapshot
 
 /**
  * The fake of PermissionGateContract for application tests.
  *
  * Purpose: Answers check with every required kind Granted or Denied, as `allowed` says, and
- * mayStartRun with `allowed`, so a test drives the code under test through the allowed and the
- * refused path without the platform.
+ * checkRun with a scripted refusal or the injected consent result. Tests can exercise both
+ * paths without the platform.
  *
  * Properties:
  * - `allowed`: whether every check grants
@@ -3074,12 +3080,21 @@ import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSn
 public class FakePermissionGate(
     /** Whether every check grants. */
     public val allowed: Boolean,
+    /** A scripted failure to exercise a particular missing kind or conflicting package. */
+    public val refusal: RunRefusal? = null,
+    /** First denied permission for an all-denied snapshot. */
+    public val firstRequired: PermissionKind = PermissionKind.ACCESSIBILITY,
+    /** The generated product run purposes, overridable for another fixture. */
+    public val purposes: Set<SharingPurpose> =
+        setOf(SharingPurpose.MEMBER_CARD_SCAN, SharingPurpose.LOAN_HISTORY),
+    /** A failure to probe is separate from a negative decision. */
+    public val failure: PortError? = null,
 ) : PermissionGateContract {
     /** A snapshot with every required kind Granted when `allowed`, otherwise Denied. */
     public override suspend fun check(
         required: Set<PermissionKind>,
     ): Outcome<PermissionSnapshot, PortError> =
-        Outcome.Ok(
+        if (failure != null) Outcome.Err(failure) else Outcome.Ok(
             PermissionSnapshot(
                 checkedAt = Timestamp(0L),
                 states = required.associateWith {
@@ -3088,24 +3103,28 @@ public class FakePermissionGate(
             ),
         )
 
-    /** Answers `allowed`, whatever the snapshot holds. */
-    public override fun mayStartRun(snapshot: PermissionSnapshot): Boolean = allowed
+    /** A probe error or a permission refusal stops before the consent read. */
+    public override suspend fun checkRun(
+        consentGate: ConsentGateContract,
+    ): Outcome<RunRefusal?, PortError> {
+        failure?.let { return Outcome.Err(it) }
+        refusal?.let { return Outcome.Ok(it) }
+        if (!allowed) return Outcome.Ok(RunRefusal.PermissionMissing(firstRequired))
+        return consentGate.check(purposes).map { missing ->
+            if (missing.isEmpty()) null else RunRefusal.ConsentRequired(missing)
+        }
+    }
 }
 
 // android/sdk/testing/src/main/kotlin/{project_package_path}/sdk/testing/fakes/FakeConsentGate.kt
 /*
 # FakeConsentGate.kt (test fake)
-Declares FakeConsentGate, the fake of ConsentGateContract in :sdk:testing. It answers check with Ok
-or PortError.Denied, and isGranted with its allowed flag, so an application test drives the code
-under test through the allowed and the refused path without the real adapter, the platform or the
-core. The fake holds no platform type, keeps no state beyond what its constructor or arming call
-set, and is created fresh by each test that needs it; it is not thread-safe by design, because a
-test drives it from one thread. It is not thread-safe by design: a test drives it from one thread,
-as runTest does.
+Declares FakeConsentGate, the fake of ConsentGateContract in :sdk:testing. Tests can script
+missing purposes independently of a read failure. Each test creates a fresh instance and drives
+it on a single test thread, without the platform or the core.
 
 ## Provides
-- FakeConsentGate: the scriptable ConsentGateContract that answers check with Ok or
-  PortError.Denied, and isGranted with its allowed flag
+- FakeConsentGate: check returns the missing subset or a read failure. isGranted checks one purpose.
 
 ## Related Files
 - The contract it fakes: ConsentGateContract in the shared domain
@@ -3137,7 +3156,7 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Con
 /**
  * The fake of ConsentGateContract for application tests.
  *
- * Purpose: Answers check with Ok or PortError.Denied and isGranted with `allowed`, so a test drives
+ * Purpose: Answers check with missing purposes or a read failure, so a test drives
  * the code under test through the allowed and the refused path without the recorded consent.
  *
  * Properties:
@@ -3169,14 +3188,21 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Con
 public class FakeConsentGate(
     /** Whether every purpose counts as granted. */
     public val allowed: Boolean,
+    /** Individual missing grants when the other purposes are allowed. */
+    public val missing: Set<SharingPurpose> = emptySet(),
+    /** An optional read failure. */
+    public val failure: PortError? = null,
 ) : ConsentGateContract {
-    /** Answers `Ok(Unit)` when `allowed`, otherwise PortError.Denied. */
+    /** Reports every requested purpose that lacks consent. */
     public override suspend fun check(
         purposes: Set<SharingPurpose>,
-    ): Outcome<Unit, PortError> = if (allowed) Outcome.Ok(Unit) else Outcome.Err(PortError.Denied)
+    ): Outcome<Set<SharingPurpose>, PortError> =
+        if (failure != null) Outcome.Err(failure)
+        else Outcome.Ok(if (allowed) purposes.intersect(missing) else purposes.toSet())
 
-    /** Answers `allowed` for every purpose. */
-    public override suspend fun isGranted(purpose: SharingPurpose): Boolean = allowed
+    /** A passive signal requires an affirmative answer. */
+    public override suspend fun isGranted(purpose: SharingPurpose): Boolean =
+        failure == null && allowed && purpose !in missing
 }
 """
 

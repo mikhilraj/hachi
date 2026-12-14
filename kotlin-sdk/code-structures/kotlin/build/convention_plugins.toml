@@ -1560,6 +1560,7 @@ import org.gradle.api.Project
 import org.gradle.api.artifacts.ExternalModuleDependency
 import org.gradle.api.artifacts.FileCollectionDependency
 import org.gradle.api.artifacts.ProjectDependency
+import org.gradle.api.attributes.Usage
 import org.gradle.api.provider.Provider
 
 /**
@@ -1571,7 +1572,9 @@ import org.gradle.api.provider.Provider
  * it; every distinct (configuration, edge) pair is checked, so a `compileOnly` declaration can
  * never hide the same edge's `releaseApi` exposure, including in tests. Only library edges
  * already checked in production are elided from tests. Derived configurations also contribute
- * inherited project edges. AGP's variant-prefixed test classpaths carry test status only as
+ * inherited project edges. A consumable java-api variant exposes every inherited project
+ * edge regardless of its name. API tests cannot import the domain-bearing JVM fakes.
+ * AGP's variant-prefixed test classpaths carry test status only as
  * resolution-only consumers, never as additional places to declare fakes.
  * `checkDependencyOwners` parses `android/sdk/dependency-owners.toml` as typed TOML (a comment or
  * a quoted word outside a value grants nothing, `libraries` and `wraps` must be flat string arrays
@@ -1702,15 +1705,20 @@ private val PLATFORM_STD: Set<String> = setOf(
 private val ANDROID_ONLY: Set<String> = setOf("org.jetbrains.kotlinx:kotlinx-coroutines-android")
 
 /**
- * Project inputs record configuration, kind, path and test status. Library and local inputs use
+ * Project inputs record configuration, kind, path, test status and compile exposure.
+ * Library and local inputs use
  * `configuration|module|g:a` or `configuration|files|local`. Only libraries skip duplicate checks.
  */
 private fun declaredDependencies(project: Project, android: Boolean): List<String> {
     val entries: List<Pair<String, String>> = project.configurations
-        .filter { it.isCanBeDeclared || it.extendsFrom.isNotEmpty() }
+        .filter { it.isCanBeDeclared || it.isCanBeConsumed || it.extendsFrom.isNotEmpty() }
         .sortedBy { it.name }
         .flatMap { configuration ->
             val name = configuration.name
+            val usage = configuration.attributes.getAttribute(Usage.USAGE_ATTRIBUTE)?.name
+            val compileVariant = configuration.isCanBeConsumed &&
+                (usage == Usage.JAVA_API || name.endsWith("apiElements", ignoreCase = true))
+            val exposed = compileVariant || name.endsWith("api", ignoreCase = true)
             val test = isTest(name) || (
                 android && !configuration.isCanBeDeclared && configuration.isCanBeResolved &&
                     !configuration.isCanBeConsumed && ANDROID_TEST_CLASSPATH.matches(name)
@@ -1720,13 +1728,11 @@ private fun declaredDependencies(project: Project, android: Boolean): List<Strin
             val dependencies = if (configuration.isCanBeDeclared) {
                 configuration.allDependencies
             } else {
-                configuration.extendsFrom.flatMap { parent ->
-                    parent.allDependencies.withType(ProjectDependency::class.java)
-                }
+                configuration.allDependencies.withType(ProjectDependency::class.java)
             }
             dependencies.mapNotNull { dependency ->
                 when (dependency) {
-                    is ProjectDependency -> name to "project|${dependency.path}|$test"
+                    is ProjectDependency -> name to "project|${dependency.path}|$test|$exposed"
                     is ExternalModuleDependency ->
                         name to "module|${dependency.group}:${dependency.name}"
                     // Edge case: a local jar has no coordinate; it is kept so the owner check
@@ -2176,9 +2182,11 @@ private fun edgeFailures(
     sharedPathFailure(projectPath)?.let(failures::add)
     declared.map { it.split('|') }
         .filter { (_, kind, _) -> kind == "project" }
-        .forEach { (configuration, _, to, test) ->
+        .forEach { (configuration, _, to, test, exposed) ->
             sharedPathFailure(to)?.let(failures::add)
-            val reason = layerEdgeFailure(projectPath, to, configuration, android, test.toBoolean())
+            val reason = layerEdgeFailure(
+                projectPath, to, exposed.toBoolean(), android, test.toBoolean(),
+            )
             if (reason != null) failures += "$configuration $projectPath -> $to: $reason"
         }
     return failures.distinct()
@@ -2208,7 +2216,7 @@ private fun sharedPathFailure(path: String): String? =
 private fun layerEdgeFailure(
     from: String,
     to: String,
-    configuration: String,
+    exposed: Boolean,
     android: Boolean,
     test: Boolean,
 ): String? {
@@ -2217,13 +2225,14 @@ private fun layerEdgeFailure(
     return when {
         !to.startsWith(":sdk:") -> "only first-party SDK projects are allowed"
         from == to -> "a project cannot depend on itself"
-        // Test source sets add only the designated fake projects to the normal layer table.
+        exposed && to in TEST_PROJECTS -> "test fakes cannot be exported"
+        exposed && from !in TEST_PROJECTS && (!isPublicProject(from) || !isPublicProject(to)) ->
+            "an api dependency is allowed only between public SDK projects"
+        // JVM fakes export domain contracts onto the consumer's compile classpath.
+        to == ":sdk:testing" && layerOf(from) == "api" -> "api tests cannot import domain fakes"
         test && to == ":sdk:testing" -> null
         test && android && to == ":sdk:testing-android" -> null
         to in TEST_PROJECTS -> "test-only dependency or Android fakes in a JVM project"
-        configuration.endsWith("api", ignoreCase = true) &&
-            from !in TEST_PROJECTS && (!isPublicProject(from) || !isPublicProject(to)) ->
-            "an api dependency is allowed only between public SDK projects"
         to == FFI_OWNER -> if (from == ":sdk:shared:core:infrastructure") null
             else "only :sdk:shared:core:infrastructure reaches $FFI_OWNER"
         to == FIXTURE -> "the fixture is a host application"

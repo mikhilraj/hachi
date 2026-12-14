@@ -229,7 +229,8 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  * generated callback adapter in `:sdk:shared:core:infrastructure` stays a thin synchronous wrapper.
  * The service holds the five capability ports rather than the adapters, so a test substitutes the
  * fakes and the same class runs on a JVM. It never throws to the callback: every platform failure
- * is a `PortError` and the adapter maps it onto the generated `KioskControllerException`. On Wear
+ * is a `PortError`. The bridge maps a missing target to TargetMissing and other errors to
+ * the generated `KioskControllerException`. On Wear
  * (`isWear` true) each method answers `PortError.Unsupported` before any platform call, so no
  * phone-only component the manifest overlay removed is touched (S-52, W2). It implements
  * `KioskControllerContract`: `readScreen`, `takeScreenshot` and `perform`.
@@ -393,8 +394,8 @@ public class KioskControllerService(
      *
      * Returns:
      * `Outcome.Ok(ActionOutcome)` with `Done`, `TargetMissing` or `Failed`; a `PortError` for a
-     * refused permission or a failed platform call. A vanished target is an outcome, not an
-     * error. `Action.Unknown` is refused with `PortError.Unsupported`.
+     * refused permission or failed call. A tap preserves PortError.NotFound for the bridge
+     * to return TargetMissing. `Action.Unknown` is refused with `PortError.Unsupported`.
      *
      * Cancellation: A gesture or a text entry already dispatched is not rolled back; cancelling
      * loses only the reply.
@@ -1356,6 +1357,10 @@ public class CoreEventRelayService(
     /** Serialises the read windows; `onEvent` and `onApprovalResolved` never take it. */
     private val readWindow: kotlinx.coroutines.sync.Mutex = kotlinx.coroutines.sync.Mutex()
 
+    /** Same order for snapshots, replay and live changes, even when the clock moves back. */
+    private val approvalOrder = compareByDescending<PendingApprovalDto> { it.requestedAt.unixMillis }
+        .thenBy { it.approvalId.value }
+
     /** The writable replay-zero event stream behind `coreEvents`. */
     private val _coreEvents: MutableSharedFlow<CoreEvent> = MutableSharedFlow(
         replay = 0,
@@ -1397,7 +1402,7 @@ public class CoreEventRelayService(
                             input.values?.let { answer: List<PendingApprovalDto> ->
                                 // Sort the snapshot before replaying the changes.
                                 val newestFirst: List<PendingApprovalDto> =
-                                    answer.sortedByDescending { it.requestedAt.unixMillis }
+                                    answer.sortedWith(approvalOrder)
                                 val snapshot = missed.fold(newestFirst, ::applyChange)
                                 _pendingApprovals.value = snapshot
                                 reconciled = snapshot
@@ -1574,9 +1579,10 @@ public class CoreEventRelayService(
         items: List<PendingApprovalDto>,
         change: Change,
     ): List<PendingApprovalDto> = when (change) {
-        // Newest first: a request drops its earlier occurrence and goes to the front.
+        // Observation time can precede a snapshot timestamp, including during replay.
         is Change.Requested ->
-            listOf(change.item) + items.filterNot { it.approvalId == change.item.approvalId }
+            (items.filterNot { it.approvalId == change.item.approvalId } + change.item)
+                .sortedWith(approvalOrder)
         is Change.Resolved -> items.filterNot { it.approvalId == change.id }
     }
 }

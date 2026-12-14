@@ -201,8 +201,6 @@ Related_tickets: N/A
 package {project_package}.sdk.lending.application.orchestration.handlers
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
-import {project_package}.sdk.kernel.models.types.enums.PermissionKind
-import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kernel.models.types.results.andThen
 import {project_package}.sdk.kernel.models.types.results.map
@@ -216,6 +214,7 @@ import {project_package}.sdk.lending.domain.models.types.primitives.GoalText
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract.RunRefusal
 
 /**
  * Starts one run for a goal the user stated.
@@ -242,10 +241,9 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
  *
  * Workflow Description: `handle` (1) runs `command.validate()` and maps a failure to
  * `ApplicationError.Validation`, (2) builds the domain `GoalText` through `GoalText.of`, (3) asks
- * `permissionGate.check` for the run's required set and refuses with
- * `GateRefused(MissingPermission)` when `mayStartRun` says no, (4) asks `consentGate.check` for the
- * run's purposes and stops with the gate's `PortError` as `ApplicationError.Port`, (5) calls
- * `core.startRun` with the goal's value and the correlation id, (6) maps the returned `RunStatus`
+ * `permissionGate.checkRun(consentGate)` for the complete entry decision, (4) maps a refusal
+ * to GateRefused with its permission, package or missing purposes and a probe failure to Port,
+ * (5) calls `core.startRun` with the goal and correlation id, (6) maps the returned RunStatus
  * to `RunStartedDto`.
  *
  * Error Handling: Every step returns `Outcome`; the chain short-circuits on the first `Err` and
@@ -253,7 +251,7 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
  * `toCoreFailure()` into `ApplicationError.Core(CoreFailure)` and keeps its registry code, so the
  * api mapper can split `CoreFailure.Rejected` without importing `:sdk:shared:core:domain` (S-68).
  *
- * Threading: `handle` is called on the SDK scope and awaits the core's `suspend` call; it does no
+ * Threading: `handle` runs in the caller’s coroutine and awaits the core's `suspend` call; it does no
  * blocking work and holds no lock. `FakeCirculationCore` and the gate fakes let a test cover every
  * refusal path on the JVM without a device.
  *
@@ -307,18 +305,17 @@ public class StartRunHandler(
      * correlation-id check; the handler then builds the `GoalText` it sends, so the core receives
      * exactly the value the rule accepted.
      *
-     * Workflow Orchestration: Validate, build the goal, ask `permissionGate.check` and
-     * `mayStartRun`, ask `consentGate.check`, call `core.startRun(goal.value,
-     * command.correlationId)` and map the `RunStatus` with `RunStartedMapper`; each step runs only
-     * when the previous one answered `Ok`. No step is retried.
+     * Workflow Orchestration: Validate, build the goal, ask `permissionGate.checkRun(consentGate)`,
+     * call `core.startRun(goal.value, command.correlationId)` and map with `RunStartedMapper`.
+     * Each step runs only after an `Ok`. No step is retried.
      *
      * Error Handling: The chain short-circuits on the first `Err`, and each layer's error is
      * converted once with `ApplicationError.from`, keeping its registry code.
      *
      * Side Effects: One core call, made only after both gates passed.
      *
-     * Threading: Suspends on the caller's dispatcher, the SDK scope, while the gates and the core
-     * answer; it blocks no thread and holds no lock.
+     * Threading: Suspends in the caller's coroutine while the gates and the core answer.
+     * The core guard checks admission after the gates, even for a host-owned coroutine.
      *
      * Cancellation: Cancelling the caller abandons this call; the core's `startRun` is
      * abandon-safe, so a cancelled start loses only its reply and the run does not exist.
@@ -344,24 +341,12 @@ public class StartRunHandler(
                 GoalText.of(command.goal).mapErr(ApplicationError::from)
             }
             .andThen { goal ->
-                permissionGate.check(RUN_PERMISSIONS)
+                permissionGate.checkRun(consentGate)
                     .mapErr(ApplicationError::from)
-                    .andThen { snapshot ->
-                        if (permissionGate.mayStartRun(snapshot)) {
-                            Outcome.Ok(goal)
-                        } else {
-                            Outcome.Err(
-                                ApplicationError.GateRefused(
-                                    GateReason.MissingPermission(PermissionKind.ACCESSIBILITY),
-                                ),
-                            )
-                        }
+                    .andThen { refusal ->
+                        if (refusal == null) Outcome.Ok(goal)
+                        else Outcome.Err(ApplicationError.GateRefused(refusal.toGateReason()))
                     }
-            }
-            .andThen { goal ->
-                consentGate.check(RUN_PURPOSES)
-                    .mapErr(ApplicationError::from)
-                    .map { goal }
             }
             .andThen { goal ->
                 core.startRun(goal.value, command.correlationId)
@@ -369,15 +354,11 @@ public class StartRunHandler(
             }
             .map(mapper::toDto)
 
-    /** The permissions and purposes every run needs. */
-    private companion object {
-        /** The permissions a run needs before it starts. */
-        private val RUN_PERMISSIONS: Set<PermissionKind> =
-            setOf(PermissionKind.ACCESSIBILITY)
-
-        /** The sharing purposes a run needs consent for. */
-        private val RUN_PURPOSES: Set<SharingPurpose> =
-            setOf(SharingPurpose.MEMBER_CARD_SCAN)
+    /** Preserve the failed clause without exposing a shared domain type to the api. */
+    private fun RunRefusal.toGateReason(): GateReason = when (this) {
+        is RunRefusal.PermissionMissing -> GateReason.MissingPermission(kind)
+        is RunRefusal.HostConflict -> GateReason.ConflictingHost(packageName)
+        is RunRefusal.ConsentRequired -> GateReason.MissingConsent(purposes)
     }
 }
 """

@@ -43,8 +43,7 @@ public class {Name}Spec {
 }
 """
 # One file per rule: specifications/{name}_spec.kt -> {Name}Spec.kt. The class is stateless and
-# holds no constructor dependency unless the rule needs a time source; that source is injected as
-# a kernel `Clock`, never read from the platform.
+# takes only immutable rule inputs or an injected kernel Clock, never a platform dependency.
 notes = """
 `isSatisfiedBy` is defined in terms of `whyNot`, so the two answers can never disagree and a
 caller that needs the reason calls `whyNot` once. `whyNot` returns the module error as its first
@@ -60,7 +59,7 @@ the composing caller asks each one and maps the reasons.
 standard = []
 opt_in = ["@{Project}InternalApi where a specification is used across projects"]
 notes = """
-None on the class. A specification that must run on a platform type is the wrong shape: the
+Opt in at the declaration for marked inputs such as PermissionSnapshot. The
 adapter converts the platform value into the domain candidate first.
 """
 
@@ -82,10 +81,10 @@ answers for every candidate.
 # METHODS
 # ============================================================
 [methods]
-constructor = "none"
+constructor = "none by default, immutable rule inputs or Clock when required"
 notes = """
-No constructor is generated when the rule is pure; a time-bound rule takes `clock: Clock` in its
-primary constructor. There is no companion: the rule has no factory and no default instance.
+RunMayStartSpec takes the configured permission set in its primary constructor.
+A time-bound rule takes `clock: Clock`. There is no companion: the rule has no factory and no default instance.
 """
 
 [[methods.common]]
@@ -477,18 +476,51 @@ The three device facts `RunMayStartSpec` reads, kept as one value so the specifi
 and testable (blueprint §4.1 `specifications`; business-validation rule [examples]).
 """
 example = """
+// android/sdk/entry/domain/src/main/kotlin/{project_package_path}/sdk/entry/domain/specifications/RunMayStartSpec.kt
+package {project_package}.sdk.entry.domain.specifications
+
+import {project_package}.sdk.entry.domain.errors.EntryError
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.models.types.enums.PermissionKind
+import {project_package}.sdk.kernel.models.types.enums.PermissionState
+import {project_package}.sdk.shared.gate.domain.models.valueobjects.HostConflict
+import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSnapshot
+
+/** Evaluates the complete run gate using the same ordered permissions as the live probe. */
+@OptIn({Project}InternalApi::class)
+public class RunMayStartSpec(private val required: Set<PermissionKind>) {
+    public fun isSatisfiedBy(input: RunGateInput): Boolean = whyNot(input) == null
+
+    public fun whyNot(input: RunGateInput): EntryError? =
+        permissionRefusal(input.permissions, input.hostConflict)
+            ?: input.missingPurposes.takeIf { it.isNotEmpty() }
+                ?.let { EntryError.ConsentRequired(it) }
+
+    public fun permissionRefusal(snapshot: PermissionSnapshot, conflict: HostConflict?): EntryError? {
+        conflict?.let { return EntryError.HostConflict(it.packageName) }
+        for (kind in required) {
+            val state = snapshot.states[kind]
+            if (state is PermissionState.ConflictingHost) {
+                return EntryError.HostConflict(state.packageName)
+            }
+            if (!snapshot.isGranted(kind)) return EntryError.PermissionMissing(kind)
+        }
+        return null
+    }
+}
+
 // android/sdk/entry/domain/src/main/kotlin/{project_package_path}/sdk/entry/domain/specifications/RunGateInput.kt
 /*
 # Entry Specification: RunGateInput
 Declares RunGateInput, the three device facts RunMayStartSpec reads, in :sdk:entry:domain: the
-permission snapshot, the consent state and the optional conflicting host. Keeping them in one value
+permission snapshot, the missing consent purposes and the optional conflicting host. Keeping them in one value
 lets the specification stay pure and testable: the application gate gathers the facts from its
 ports, and the specification answers the first failed clause as an EntryError naming the missing
 access, the conflicting host or the missing consent. The value is immutable, built per check and
 never stored, and it carries no platform type.
 
 ## Provides
-- RunGateInput in :sdk:entry:domain: the permission snapshot, consent state and optional host
+- RunGateInput in :sdk:entry:domain: the permission snapshot, missing purposes and optional host
   conflict
 - One immutable value per check, so RunMayStartSpec reads domain facts only and never a platform
   object
@@ -510,7 +542,7 @@ Related_tickets: N/A
 package {project_package}.sdk.entry.domain.specifications
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
-import {project_package}.sdk.shared.gate.domain.models.valueobjects.ConsentState
+import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
 import {project_package}.sdk.shared.gate.domain.models.valueobjects.HostConflict
 import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSnapshot
 
@@ -523,7 +555,7 @@ import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSn
  *
  * Properties:
  * - `permissions`: the PermissionSnapshot of every grant the run needs
- * - `consent`: the user's ConsentState
+ * - `missingPurposes`: every run purpose without current consent
  * - `hostConflict`: another app holding the SDK's accesses, or null
  *
  * Lifecycle: built per check and never stored; it carries no platform type.
@@ -533,12 +565,12 @@ import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSn
  * Business Rules:
  * - A run starts only with every grant, consent and no host conflict
  *
- * Evaluation Criteria: RunMayStartSpec reads the PermissionSnapshot, the ConsentState and the
+ * Evaluation Criteria: RunMayStartSpec reads the PermissionSnapshot, the missing purposes and the
  * HostConflict together, so one value answers the whole gate.
  *
  * Usage Context:
  * - RunMayStartSpec, which evaluates it
- * - StartRunHandler, which builds it
+ * - RunGateService in entry, which builds it
  *
  * Composability: A plain value: other specifications may read the same input, and the spec composes
  * with them through `and`.
@@ -556,8 +588,8 @@ import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSn
 public data class RunGateInput(
     /** The PermissionSnapshot of every grant the run needs. */
     public val permissions: PermissionSnapshot,
-    /** The user's ConsentState. */
-    public val consent: ConsentState,
+    /** Every missing purpose from ConsentGateContract.check. */
+    public val missingPurposes: Set<SharingPurpose>,
     /** Another app holding the SDK's accesses, or null. */
     public val hostConflict: HostConflict?,
 )
