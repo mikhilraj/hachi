@@ -60,7 +60,7 @@ cancel = "the last subscriber leaving stops the SDK collector after five seconds
 
 [errors]
 mapping = "An unauthenticated decision resets its session inside the guard, a retryable refusal keeps reviewed content and emits ShowMessage, and a permanent refusal sets Failed. Stream failures use ErrorMessageMapper.map(ErrorCodes.INTERNAL)."
-decision = "Atomically compare the displayed id, title and lines in ReviewCompleted with current Content before marking it reviewed. Capture the displayed Content at confirmation or denial. Inside withFeatureGuard immediately before dispatch, match its id, title and lines against both uiState and the latest contentState. Require review for approval at both checks. Cancel only the stale decision with no SDK call, error or effect. Release both guards in finally."
+decision = "Atomically compare the displayed id, title and lines in ReviewCompleted with current Content before marking it reviewed. Use event.displayed from HoldConfirmed or DenyClicked. Check its route id, title and lines against both uiState.value and contentState.value before claiming submitting and again inside withFeatureGuard immediately before SDK dispatch. Approval requires reviewed Content in the event and both flows. Denial needs no review. Ignore a stale event before submission or cancel only the stale decision after admission. Make no SDK call, emit no effect and log no failure. Release acquired guards in finally."
 unknown = "an unknown code uses the generic text; a correlation id is read only from a result model that carries one"
 no_throw = "an expected failure is returned, not thrown; a thrown exception is a defect the ViewModel logs and maps"
 
@@ -134,8 +134,8 @@ internal class RenewalDetailViewModel @Inject constructor(
     fun onEvent(event: RenewalDetailUiEvent) {
         when (event) {
             is RenewalDetailUiEvent.ReviewCompleted -> markReviewed(event.displayed)
-            RenewalDetailUiEvent.HoldConfirmed -> submit(approve = true)
-            RenewalDetailUiEvent.DenyClicked -> submit(approve = false)
+            is RenewalDetailUiEvent.HoldConfirmed -> submit(event.displayed, approve = true)
+            is RenewalDetailUiEvent.DenyClicked -> submit(event.displayed, approve = false)
             RenewalDetailUiEvent.RetryClicked -> retries.update { it + 1 }
         }
     }
@@ -144,23 +144,24 @@ internal class RenewalDetailViewModel @Inject constructor(
         contentState.update { state -> state.withReviewed(displayed) }
     }
 
-    private fun submit(approve: Boolean) {
-        val confirmed = uiState.value as? RenewalDetailUiState.Content ?: return
-        if (confirmed.approvalId != approvalId || (approve && !confirmed.reviewed)) return
+    private fun submit(displayed: RenewalDetailUiState.Content, approve: Boolean) {
+        if (displayed.approvalId != approvalId || (approve && !displayed.reviewed)) return
 
         fun matches(state: RenewalDetailUiState): Boolean =
             state is RenewalDetailUiState.Content &&
-                state.hasSameFields(confirmed) &&
+                state.hasSameFields(displayed) &&
                 (!approve || state.reviewed)
 
-        if (!matches(contentState.value)) return
+        // The shared UI flow can trail its source. Check both against the event.
+        fun isCurrent() = matches(uiState.value) && matches(contentState.value)
+
+        if (!isCurrent()) return
         val started = session.featureEpoch() ?: return
         if (!submitting.compareAndSet(expect = false, update = true)) return
         viewModelScope.launch {
             try {
                 val result = session.withFeatureGuard(started) {
-                    // The shared UI flow can trail its source during admission.
-                    if (!matches(uiState.value) || !matches(contentState.value)) {
+                    if (!isCurrent()) {
                         throw CancellationException("Decision is no longer current")
                     }
                     if (approve) agent.approveStep(approvalId) else agent.denyStep(approvalId)

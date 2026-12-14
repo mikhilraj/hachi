@@ -92,8 +92,8 @@ internal class {Screen}ViewModel @Inject constructor(
     fun onEvent(event: {Screen}UiEvent) {
         when (event) {
             is {Screen}UiEvent.ReviewCompleted -> markReviewed(event.displayed)
-            {Screen}UiEvent.HoldConfirmed -> submit(approve = true)
-            {Screen}UiEvent.DenyClicked -> submit(approve = false)
+            is {Screen}UiEvent.HoldConfirmed -> submit(event.displayed, approve = true)
+            is {Screen}UiEvent.DenyClicked -> submit(event.displayed, approve = false)
             {Screen}UiEvent.RetryClicked -> retries.update { it + 1 }
         }
     }
@@ -102,23 +102,24 @@ internal class {Screen}ViewModel @Inject constructor(
         contentState.update { state -> state.withReviewed(displayed) }
     }
 
-    private fun submit(approve: Boolean) {
-        val confirmed = uiState.value as? {Screen}UiState.Content ?: return
-        if (confirmed.{id} != {id} || (approve && !confirmed.reviewed)) return
+    private fun submit(displayed: {Screen}UiState.Content, approve: Boolean) {
+        if (displayed.{id} != {id} || (approve && !displayed.reviewed)) return
 
         fun matches(state: {Screen}UiState): Boolean =
             state is {Screen}UiState.Content &&
-                state.hasSameFields(confirmed) &&
+                state.hasSameFields(displayed) &&
                 (!approve || state.reviewed)
 
-        if (!matches(contentState.value)) return
+        // The shared UI flow can trail its source. Check both against the event.
+        fun isCurrent() = matches(uiState.value) && matches(contentState.value)
+
+        if (!isCurrent()) return
         val started = session.featureEpoch() ?: return
         if (!submitting.compareAndSet(expect = false, update = true)) return
         viewModelScope.launch {
             try {
                 val result = session.withFeatureGuard(started) {
-                    // The shared UI flow can trail its source during admission.
-                    if (!matches(uiState.value) || !matches(contentState.value)) {
+                    if (!isCurrent()) {
                         throw CancellationException("Decision is no longer current")
                     }
                     if (approve) agent.approveStep({id}) else agent.denyStep({id})
@@ -185,9 +186,9 @@ tap cannot submit twice, and `HoldConfirmed` is refused before the guard is take
 state is reviewed Content for the screen's subject: a hold that reaches the ViewModel on an
 unreviewed, expired or failed state makes no SDK call. Each stream emission is mapped and passed
 through `keepingReviewFrom(previous)`, so an unrelated update keeps the member's review and a
-changed displayed field closes the gate for a fresh review. Both decisions capture immutable
-Content and recheck it after admission. A mismatch cancels only the decision coroutine, unwinding
-the session and submitting guards without a failure message or navigation.
+changed displayed field closes the gate for a fresh review. Both decisions compare the event's
+Content with both state flows before claiming submission and again after admission. A mismatch
+after admission cancels only the decision coroutine and releases both guards without an effect.
 """
 
 # ============================================================
@@ -246,8 +247,8 @@ emission, maps the loaded value into the UiState variants, and maps a failure in
 [[methods.common]]
 name = "submit"
 visibility = "private"
-signature = "private fun submit(approve: Boolean)"
-description = "Capture the displayed Content at confirmation or denial. Inside withFeatureGuard immediately before dispatch, match its id, title and lines against both uiState and the latest contentState. Require review for approval at both checks. Cancel only the stale decision with no SDK call, error or effect. Release both guards in finally."
+signature = "private fun submit(displayed: {Screen}UiState.Content, approve: Boolean)"
+description = "Use event.displayed from HoldConfirmed or DenyClicked. Check its route id, title and lines against both uiState.value and contentState.value before claiming submitting and again inside withFeatureGuard immediately before SDK dispatch. Approval requires reviewed Content in the event and both flows. Denial needs no review. Ignore a stale event before submission or cancel only the stale decision after admission. Make no SDK call, emit no effect and log no failure. Release acquired guards in finally."
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -496,8 +497,8 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
  *
  * Events Handled:
  * - `ReviewCompleted`: opens the gate only for the same id, title and lines
- * - `HoldConfirmed`: approves, only when the current content is reviewed
- * - `DenyClicked`: denies the current approval while no other call runs
+ * - `HoldConfirmed`: approves only if the displayed fields still match reviewed content
+ * - `DenyClicked`: denies only if the displayed fields still match, even without review
  * - `RetryClicked`: restarts the observation of the pending approvals stream
  *
  * Effects Emitted:
@@ -597,9 +598,9 @@ internal class RenewalDetailViewModel
          * Handles one member action from the screen.
          *
          * Purpose: The screen's single intent entry point. Each event maps to exactly one private
-         * handler: a matching review opens the gate, a confirmed hold approves only reviewed
-         * content of this approval, a deny tap denies, and a retry restarts the observation. The
-         * `when` is exhaustive, so a new event fails the build until it has a handler.
+         * handler. Review and decisions require matching displayed fields. Approval also needs
+         * review. Retry restarts observation. The exhaustive `when` requires a handler for every
+         * new event.
          *
          * Parameters:
          * - `event`: the member action the stateless screen reported through its callback
@@ -628,8 +629,8 @@ internal class RenewalDetailViewModel
         fun onEvent(event: RenewalDetailUiEvent) {
             when (event) {
                 is RenewalDetailUiEvent.ReviewCompleted -> markReviewed(event.displayed)
-                RenewalDetailUiEvent.HoldConfirmed -> submit(approve = true)
-                RenewalDetailUiEvent.DenyClicked -> submit(approve = false)
+                is RenewalDetailUiEvent.HoldConfirmed -> submit(event.displayed, approve = true)
+                is RenewalDetailUiEvent.DenyClicked -> submit(event.displayed, approve = false)
                 RenewalDetailUiEvent.RetryClicked -> retries.update { it + 1 }
             }
         }
@@ -640,23 +641,24 @@ internal class RenewalDetailViewModel
         }
 
         /** Both decisions guard matching content. Approval also requires review. */
-        private fun submit(approve: Boolean) {
-            val confirmed = uiState.value as? RenewalDetailUiState.Content ?: return
-            if (confirmed.approvalId != approvalId || (approve && !confirmed.reviewed)) return
+        private fun submit(displayed: RenewalDetailUiState.Content, approve: Boolean) {
+            if (displayed.approvalId != approvalId || (approve && !displayed.reviewed)) return
 
             fun matches(state: RenewalDetailUiState): Boolean =
                 state is RenewalDetailUiState.Content &&
-                    state.hasSameFields(confirmed) &&
+                    state.hasSameFields(displayed) &&
                     (!approve || state.reviewed)
 
-            if (!matches(contentState.value)) return
+            // The shared UI flow can trail its source. Check both against the event.
+            fun isCurrent() = matches(uiState.value) && matches(contentState.value)
+
+            if (!isCurrent()) return
             val started = session.featureEpoch() ?: return
             if (!submitting.compareAndSet(expect = false, update = true)) return
             viewModelScope.launch {
                 try {
                     val result = session.withFeatureGuard(started) {
-                        // The shared UI flow can trail its source during admission.
-                        if (!matches(uiState.value) || !matches(contentState.value)) {
+                        if (!isCurrent()) {
                             throw CancellationException("Decision is no longer current")
                         }
                         if (approve) agent.approveStep(approvalId) else agent.denyStep(approvalId)

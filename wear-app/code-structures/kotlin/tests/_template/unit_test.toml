@@ -139,7 +139,7 @@ description = "PairingCodeValidatorTest: with CompanionProtocol's length and alp
 name = "shares startup across callers"
 visibility = "internal"
 signature = "@Test fun `concurrent starts and recreation share acceptance`()"
-description = "WearSdkStarterTest: Construct the production WearSdkStarter with a counting initializer that performs no caching and a controlled state flow. Verify zero calls at construction. Race activity and ordinary worker calls to awaitReady on one instance, then call again for recreation. Require one initialization and the same answer for every caller, separately for acceptance with Ready and synchronous refusal. Never resolve the SDK or use TestSdkModule.Startup here."
+description = "WearSdkStarterTest: Construct the production WearSdkStarter with a counting initializer that performs no caching and a controlled state flow. Verify zero calls at construction. Keep the activity initializer blocked until the ordinary worker is blocked inside awaitReady on the same starter. Bound the wait and fail on a second initializer or early return. Release startup and call again for recreation. Require one initialization and the same answer for every caller, separately for acceptance with Ready and synchronous refusal. Never resolve the SDK or use TestSdkModule.Startup here."
 
 [[methods.common]]
 name = "round-trips the snapshot"
@@ -174,6 +174,7 @@ stdlib = [
     "java.nio.ByteBuffer",
     "java.time.Duration",
     "java.util.Locale",
+    "java.util.concurrent.CompletableFuture",
     "java.util.concurrent.CountDownLatch",
     "java.util.concurrent.Executors",
     "java.util.concurrent.TimeUnit",
@@ -636,6 +637,7 @@ import {project_package}.sdk.shared.common.api.models.SdkState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -651,13 +653,13 @@ internal class WearSdkStarterTest {
     private fun checkSharing(accepted: Boolean) {
         val calls = AtomicInteger()
         val initializing = CountDownLatch(1)
-        val workerStarted = CountDownLatch(1)
+        val release = CountDownLatch(1)
         val ready = MutableStateFlow<SdkState>(SdkState.Ready)
         val starter = WearSdkStarter(
             initialize = {
-                calls.incrementAndGet()
+                assertEquals(1, calls.incrementAndGet())
                 initializing.countDown()
-                assertTrue(workerStarted.await(5, TimeUnit.SECONDS))
+                assertTrue(release.await(10, TimeUnit.SECONDS))
                 accepted
             },
             state = {
@@ -667,23 +669,42 @@ internal class WearSdkStarterTest {
         )
         assertEquals(0, calls.get())
         val pool = Executors.newFixedThreadPool(2)
+        val workerThread = CompletableFuture<Thread>()
         try {
             val activity = pool.submit<Boolean> { runBlocking { starter.awaitReady() } }
             assertTrue(initializing.await(5, TimeUnit.SECONDS))
             val worker = pool.submit<Boolean> {
                 runBlocking {
-                    workerStarted.countDown()
+                    workerThread.complete(Thread.currentThread())
                     starter.awaitReady()
                 }
             }
+            val contender = workerThread.get(5, TimeUnit.SECONDS)
+            // Keep the initializer locked until the worker actually contends in awaitReady.
+            val timeout = TimeUnit.SECONDS.toNanos(5)
+            val start = System.nanoTime()
+            while (!blockedInAwaitReady(contender)) {
+                assertEquals(1, calls.get())
+                assertTrue("Worker returned before release", !worker.isDone)
+                assertTrue("No startup contention", System.nanoTime() - start < timeout)
+                Thread.yield()
+            }
+            release.countDown()
             assertEquals(accepted, activity.get(5, TimeUnit.SECONDS))
             assertEquals(accepted, worker.get(5, TimeUnit.SECONDS))
             // A recreated activity reaches the same singleton after both callers finish.
             assertEquals(accepted, runBlocking { starter.awaitReady() })
             assertEquals(1, calls.get())
         } finally {
+            release.countDown()
             pool.shutdownNow()
         }
     }
+
+    private fun blockedInAwaitReady(worker: Thread): Boolean =
+        worker.state == Thread.State.BLOCKED &&
+            worker.stackTrace.any {
+                it.className == WearSdkStarter::class.java.name && it.methodName == "awaitReady"
+            }
 }
 """
