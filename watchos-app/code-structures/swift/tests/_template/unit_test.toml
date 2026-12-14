@@ -194,7 +194,8 @@ review = "a test without an assertion or with a copied fixture is a blocking fin
 
 [test_expectations]
 files = ["every public behaviour has a test and every boundary value has a row"]
-shell_state = "WatchAppStateTests (shell_state_example) asserts the no-snapshot gate, retry after failure or queueing without data, exact stale threshold, exhausted page refresh, off-page watermark, blocked queued and matched-reply reloads after failed saves, the sign-out watermark (a snapshot generated at or before the sign-out stays refused, a stale phone event keeps a newer snapshot, a same-instant tie signs out in either arrival order, gate sign-out covers watch time and discarded freshness, and a fresh snapshot signs back in), the event freshness watermark and its relaunch baseline, the per-action reply buffer (a reopened screen and a lapsed reservation), and the contract-mismatch refusal"
+detail_reply = "RenewalDetailViewModelTests checks restored replies and the exact recorded and rendered fields for known, unknown and free-text rejection codes"
+shell_state = "WatchAppStateTests (shell_state_example) asserts the no-snapshot gate, retry after failure or queueing without data, exact stale threshold, exhausted page refresh, pre-snapshot and off-page watermarks, blocked queued and matched-reply reloads after failed saves, the sign-out watermark (a snapshot generated at or before the sign-out stays refused, a stale phone event keeps a newer snapshot, a same-instant tie signs out in either arrival order, gate sign-out covers watch time and discarded freshness, and a fresh snapshot signs back in), the event freshness watermark and its relaunch baseline, the per-action reply buffer (a reopened screen and a lapsed reservation), and the contract-mismatch refusal"
 review = "each table row has a positive case and a failure case"
 
 [edge_cases]
@@ -470,6 +471,47 @@ func restoredActionFindsReply() async throws {
     #expect(model.state == .decided(.applied))
     #expect(model.bufferedReply(in: replies) == nil)
 }
+
+@Test(
+    "given a rejected reply then only registered error codes are recorded and rendered",
+    arguments: [
+        ("RATE_LIMITED", "RATE_LIMITED"),
+        ("PROTOCOL_UNSUPPORTED", "PROTOCOL_UNSUPPORTED"),
+        ("CODE_FROM_A_NEWER_RELEASE", "INTERNAL"),
+        ("unexpected diagnostic text", "INTERNAL"),
+        ("", "INTERNAL"),
+    ],
+)
+@MainActor
+func rejectedReplyLog(code: String, expected: String) async throws {
+    let action = ActionFixtures.approved
+    let reservations = ActionReservations()
+    try #require(reservations.reserve(action, until: .now.advanced(by: .seconds(10))))
+    let logger = RecordingLogger()
+    let model = RenewalDetailViewModel(
+        argument: action.approvalId,
+        relay: FakeRelaySession(),
+        clock: FakeAppClock(),
+        logger: logger,
+        reservations: reservations,
+    )
+    await model.load()
+    let reply = ReplyFixtures.applied
+    await model.onReply(
+        .init(
+            actionId: action.actionId,
+            outcome: .rejected(reason: .unknown, code: code),
+            correlationId: reply.correlationId,
+            decidedAt: reply.decidedAt,
+        ),
+    )
+    let reference = reply.correlationId.rawValue
+    #expect(logger.events == ["approval_decision_failed"])
+    #expect(logger.fields == [[.errorCode(expected), .correlationId(reference)]])
+    let fields = try #require(logger.fields.first)
+    let payload = fields.map { "\\($0.key)=\\($0.text)" }.joined(separator: " ")
+    #expect(payload == "error_code=\\(expected) correlation_id=\\(reference)")
+}
 """
 
 shell_state_example = """
@@ -480,7 +522,8 @@ shell_state_example = """
 // start with an empty store waits in loading while the phone is reachable; a snapshot generated at
 // or before a sign-out never undoes it, and a same-instant pair leaves the session signed out in
 // either arrival order. A stale phone event keeps a newer snapshot. Gate sign-out always clears
-// and covers watch time and discarded freshness. An older snapshot never restores a removed
+// and covers watch time and discarded freshness. Even before the first snapshot, a decision
+// blocks older and equal deliveries and store reads. An older snapshot never restores a removed
 // row for the run, and a relaunch re-baselines at the stored snapshot; two replies in one turn keep
 // their own actions, a reopened screen takes its buffered reply and a lapsed reservation prunes
 // it. A failed save blocks queued and reply-triggered reloads until a successful save or verified
@@ -573,6 +616,65 @@ struct WatchAppStateTests {
         let state = makeState(store: store)
         await state.start()
         #expect(state.gate == .stale)
+    }
+
+    @Test("given a decision before any snapshot then only a newer page can load")
+    func decisionBeforeFirstSnapshot() async throws {
+        let store = FakeSnapshotStore()
+        let relay = FakeRelaySession()
+        let reloader = FakeComplicationReloader()
+        let state = makeState(store: store, relay: relay, reloader: reloader)
+        await state.start()
+        state.setReachability(true)
+        let date = base.addingTimeInterval(30)
+        let event = SnapshotFixtures.event(at: date)
+        #expect(!state.handle(SnapshotFixtures.envelope(.event(event))))
+        await state.replacementTask?.value
+        #expect(relay.snapshotRequests == 2)
+        #expect(!state.apply(SnapshotFixtures.event(at: base)))
+        let older = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(20))
+        let equal = try SnapshotFixtures.snapshot(at: date)
+        #expect(!state.apply(older))
+        #expect(!state.apply(equal))
+        #expect(state.snapshot == nil)
+        #expect(state.gate == .loading)
+        #expect(store.stored == nil)
+        #expect(state.reloadTask == nil)
+        #expect(reloader.reloads == 0)
+        let newer = try SnapshotFixtures.snapshot(at: date.addingTimeInterval(1), ids: [])
+        #expect(state.apply(newer))
+        #expect(state.snapshot == newer)
+        #expect(state.gate == .ready)
+        #expect(store.stored == newer)
+        await state.reloadTask?.value
+        #expect(reloader.reloads == 1)
+    }
+
+    @Test("given a decision before start then launch and foreground reject covered store data")
+    func decisionBeforeStoreRead() async throws {
+        let store = FakeSnapshotStore(stored: try SnapshotFixtures.snapshot(at: base))
+        let relay = FakeRelaySession()
+        let state = makeState(store: store, relay: relay)
+        let date = base.addingTimeInterval(30)
+        #expect(!state.apply(SnapshotFixtures.event(at: date)))
+        await state.start()
+        #expect(state.snapshot == nil)
+        #expect(relay.snapshotRequests == 1)
+        store.stored = try SnapshotFixtures.snapshot(at: date)
+        await state.onGateEvent(.reloadStore)
+        #expect(state.snapshot == nil)
+        #expect(state.reloadTask == nil)
+        await state.onGateEvent(.signOut)
+        #expect(!state.apply(try SnapshotFixtures.snapshot(at: date)))
+        let later = date.addingTimeInterval(1)
+        #expect(!state.apply(SnapshotFixtures.event(at: later)))
+        #expect(state.gate == .signedOut)
+        #expect(state.apply(try SnapshotFixtures.snapshot(at: later)))
+        state.markContractMismatch()
+        #expect(!state.apply(SnapshotFixtures.event(at: later)))
+        #expect(state.gate == .contractMismatch)
+        #expect(state.replacementTask == nil)
+        #expect(relay.snapshotRequests == 1)
     }
 
     @Test("given an off-page event when an intermediate snapshot arrives then it is refused")

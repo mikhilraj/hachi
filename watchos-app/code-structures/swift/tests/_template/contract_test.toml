@@ -65,6 +65,26 @@ struct RelayContractFixtureTests {
         }
     }
 
+    @Test("given an unknown kind when decoded then it is .unknown")
+    func unknownKindIsNotAnError() throws {
+        let data = Data(#"{"contract_version":1,"kind":"refresh","body":{}}"#.utf8)
+        #expect(try RelayCodec().decode(data).kind == .unknown)
+    }
+
+    @Test("given an unknown kind without a body object then the envelope is malformed")
+    func unknownKindRequiresBody() {
+        let inputs = [
+            #"{"contract_version":1,"kind":"refresh"}"#,
+            #"{"contract_version":1,"kind":"refresh","body":null}"#,
+            #"{"contract_version":1,"kind":"refresh","body":[]}"#,
+        ]
+        for input in inputs {
+            #expect(throws: RelayError.malformed(kind: .unknown)) {
+                try RelayCodec().decode(Data(input.utf8))
+            }
+        }
+    }
+
     @Test("given duplicate approval ids when building or decoding a snapshot then reject it")
     func duplicateApprovalIdsAreMalformed() throws {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
@@ -179,21 +199,21 @@ returns = "Void"
 notes = "every relay spelling equals the fixture's; the watch declares no second type"
 
 [[methods.common]]
-name = "logFieldParity"
-signature = "@Test func logFieldParity() throws"
+name = "everyKeyIsAllowed"
+signature = "@Test func everyKeyIsAllowed() throws"
 returns = "Void"
 notes = "every AppLogField.key is in the allow-list and every used allow-list field has a case"
 
 [test_table]
 fixture = "the five kinds decode, one row each"
 round_trip = "snapshot, event, action, reply and request re-encode and decode to the same value"
-unknown = "an unknown kind, status, decision and outcome decodes to .unknown"
+unknown = "unknown enum values decode to .unknown. An unknown kind still requires a body object"
 version = "version 2 is refused; version 1 is accepted"
 snapshot = "duplicate approval ids are malformed at construction and decoding. Replaying a decision leaves the remaining rows and count unchanged"
 caps = "16 KiB + 1 is tooLarge before decode; a 65-character label is caught by the vocabulary test"
 store = "save, load and delete in a temporary directory; a missing file is nil"
 write_budget = "the write time is measured and asserted with a generous bound"
-log = "the five keys and the allow-list rows agree"
+log = "every emitted key is checked against fields in [log_field_allowlist] only, ignoring other tables, comments and spacing. An unregistered error field renders INTERNAL"
 
 [concurrency]
 isolation = "the suite is nonisolated; a store test may be main-actor isolated"
@@ -326,6 +346,26 @@ struct RelayContractFixtureTests {
         }
     }
 
+    @Test("given an unknown kind when decoded then it is .unknown")
+    func unknownKindIsNotAnError() throws {
+        let data = Data(#"{"contract_version":1,"kind":"refresh","body":{}}"#.utf8)
+        #expect(try RelayCodec().decode(data).kind == .unknown)
+    }
+
+    @Test("given an unknown kind without a body object then the envelope is malformed")
+    func unknownKindRequiresBody() {
+        let inputs = [
+            #"{"contract_version":1,"kind":"refresh"}"#,
+            #"{"contract_version":1,"kind":"refresh","body":null}"#,
+            #"{"contract_version":1,"kind":"refresh","body":[]}"#,
+        ]
+        for input in inputs {
+            #expect(throws: RelayError.malformed(kind: .unknown)) {
+                try RelayCodec().decode(Data(input.utf8))
+            }
+        }
+    }
+
     @Test("given duplicate approval ids when building or decoding a snapshot then reject it")
     func duplicateApprovalIdsAreMalformed() throws {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
@@ -372,12 +412,6 @@ struct RelayContractFixtureTests {
         #expect(json.contains(#""action_id":"a1000000-0000-0000-0000-000000000001""#))
         let decoded = try RelayCodec().decode(data)
         #expect(decoded.body == .action(action))
-    }
-
-    @Test("given an unknown kind when decoded then it is .unknown")
-    func unknownKindIsNotAnError() throws {
-        let data = Data(#"{"contract_version":1,"kind":"refresh","body":{}}"#.utf8)
-        #expect(try RelayCodec().decode(data).kind == .unknown)
     }
 
     @Test("given each of the five bodies when encoded then it round-trips independently")
@@ -435,7 +469,7 @@ log_field_parity_example = """
 //
 // # LogFieldParityTests.swift (the log allow-list parity suite)
 // Reads the product's log allow-list from product/contracts/observability.toml through the
-// one fixture loader and asserts that every key an AppLogField case can emit is listed there.
+// one fixture loader. Only fields in [log_field_allowlist] can authorise an AppLogField key.
 // The case list is exhaustive by construction, so a new case fails to compile until the suite
 // names it, and a case whose key the product omits, such as action_kind for the library, fails.
 //
@@ -465,12 +499,13 @@ import {Project}WatchCommon
 import {Project}WatchTesting
 import Testing
 
-/// Asserts that every emitted log key is in the product's allow-list.
+/// Checks the product allow-list and the registry fallback for rendered error codes.
 @Suite("Log field parity")
 struct LogFieldParityTests {
     @Test("given the product allow-list when every field is emitted then every key is allowed")
     func everyKeyIsAllowed() throws {
-        let allowed = try Self.allowList()
+        let data = try FixtureLoader.load("observability.toml")
+        let allowed = Self.allowList(in: String(decoding: data, as: UTF8.self))
         #expect(!allowed.isEmpty)
         for field in Self.everyField() {
             #expect(allowed.contains(field.key), "\\(field.key) is not in the product allow-list")
@@ -479,7 +514,7 @@ struct LogFieldParityTests {
 
     private static func everyField() -> [AppLogField] {
         let fields: [AppLogField] = [
-            .correlationId("c"), .status("s"), .errorCode("E"), .durationMillis(1),
+            .correlationId("c"), .status("pending"), .errorCode("INTERNAL"), .durationMillis(1),
         ]
         for field in fields {
             switch field {
@@ -490,22 +525,57 @@ struct LogFieldParityTests {
         return fields
     }
 
-    private static func allowList() throws -> Set<String> {
-        let text = String(decoding: try FixtureLoader.load("observability.toml"), as: UTF8.self)
-        guard let start = text.range(of: "fields = ["),
-            let end = text[start.upperBound...].firstIndex(of: "]")
-        else { return [] }
-        var keys: Set<String> = []
-        for line in text[start.upperBound..<end].split(separator: "\\n") {
-            let code =
-                line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first
-                ?? ""
-            let parts = code.split(separator: "\\"", omittingEmptySubsequences: false)
-            for (index, part) in parts.enumerated() where index % 2 == 1 {
-                keys.insert(String(part))
+    @Test("given other fields arrays then only the log allow-list supplies keys")
+    func scopedAllowList() {
+        let text = [
+            "[other]",
+            #"fields = ["unrelated"]"#,
+            "[ log_field_allowlist ] # fields = []",
+            "fields=[ # ]",
+            #"  'status', "error_code", # "ignored""#,
+            "]",
+            "[next]",
+            #"fields = ["later"]"#,
+        ].joined(separator: "\\n")
+        #expect(Self.allowList(in: text) == ["status", "error_code"])
+        let missing = "[log_field_allowlist]\\n[next]\\nfields = ['wrong']"
+        #expect(Self.allowList(in: missing).isEmpty)
+    }
+
+    @Test("given an unchecked error field then its rendered value is still a registry code")
+    func renderedErrorCode() {
+        #expect(AppLogField.errorCode("unexpected diagnostic text").text == "INTERNAL")
+        #expect(AppLogField.errorCode("OFFLINE").text == "OFFLINE")
+    }
+
+    /// Read the field-name array from the product log table, ignoring comments and other tables.
+    private static func allowList(in text: String) -> Set<String> {
+        var inTable = false
+        var array: String?
+        for line in text.split(whereSeparator: \\.isNewline) {
+            let code = line.prefix { $0 != "#" }.trimmingCharacters(in: .whitespaces)
+            if array == nil {
+                if code.hasPrefix("[") {
+                    inTable = code.wholeMatch(of: /\\[\\s*log_field_allowlist\\s*\\]/) != nil
+                    continue
+                }
+                guard inTable, let start = code.prefixMatch(of: /fields\\s*=\\s*\\[/) else {
+                    continue
+                }
+                array = String(code[start.range.upperBound...])
+            } else {
+                array?.append(code)
             }
+            guard let array, let end = array.firstIndex(of: "]") else { continue }
+            return Set(array[..<end].split(separator: ",").compactMap { item in
+                let key = item.trimmingCharacters(in: .whitespaces)
+                guard let quote = key.first, quote == "\\"" || quote == "'",
+                    key.last == quote, key.count > 2
+                else { return nil }
+                return String(key.dropFirst().dropLast())
+            })
         }
-        return keys
+        return []
     }
 }
 """

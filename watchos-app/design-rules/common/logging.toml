@@ -28,6 +28,7 @@ no telemetry.
 [cross_cutting]
 inherit_from = [".code-generation-config/stack/watchos-app/design-rules/common/_common_rules.toml"]
 must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
   ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
   ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
   ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
@@ -41,6 +42,7 @@ event_names = "an event is a LogEvents constant, not an interpolated sentence"
 levels = "debug, info, warn and error; warn is a retryable failure, error a terminal one the user saw"
 once = "one line per failure at the boundary that handled it; a mapper does not also log"
 correlation = "the phone mints the correlation id; the watch logs and displays it and never mints one"
+registry = "Generate AppLogField.registryCodes from the shared and product error-code [[registry]] rows. The example lists the shared entries. Use validatedErrorCode on rejected replies before logging. It and text return only an exact registry literal or INTERNAL"
 no_free_text = "the fields are the whole log payload; a label, a note or an id's raw text is a finding"
 no_telemetry = "OSLog is local; the watch ships no exporter and no analytics SDK"
 one_implementation = "OSLogLogger in the shell is the only os.Logger call site; every other target logs through the port"
@@ -67,8 +69,8 @@ why = "the fields are the whole allow-list; a free-text log line is a privacy fi
 [levels]
 debug = "a development detail; compiled in, emitted only in a debug build"
 info = "a state change worth one line: a snapshot applied, a reply received"
-warn = "a retryable failure: a timeout, an offline send, an unknown code"
-error = "a terminal failure the user saw: a version mismatch or a store failure"
+warn = "a retryable failure: a timeout or an offline send"
+error = "a terminal failure the user saw: a rejected decision, a version mismatch or a store failure"
 once = "one line per failure, at the boundary that handled it; a layer that maps an error does not also log it"
 
 [invariant]
@@ -81,7 +83,7 @@ allowed = "logger.info(LogEvents.snapshotApplied, [.correlationId(id), .status(\
 forbidden = "logger.info(\"snapshot applied for \\(label)\")"
 
 [enforcement]
-compliance_scan = "Read Logger, AppLogField, LogEvents and every call site. Flag a sixth case, a free-text field, a label or payload in a line, a second logger, an invented event string and a registry code rendered as a message. Report file:line and the field that should carry the value."
+compliance_scan = "Read Logger, AppLogField, LogEvents and every call site. Flag a sixth case, an unchecked reply code, a free-text field, a label or payload in a line, a second logger, an invented event string and a registry code rendered as a message. Report file:line and the field that should carry the value."
 
 [quick_check]
 check = """
@@ -89,12 +91,13 @@ check = """
 ✅ Does every log call pass AppLogField values only?
 ✅ Is the correlation id the phone's and never minted here?
 ✅ Is there one logger implementation and one os.Logger call site?
+✅ Do unknown reply codes become INTERNAL before recording and rendering?
 ✅ Is there no telemetry and no free text?
 """
 
 [test_expectations]
 files = ["Tests/{Project}WatchCommonTests/Logging/LogFieldParityTests.swift", "Tests/{Project}WatchCommonTests/Logging/LoggerTests.swift"]
-rule = "the parity suite asserts every key against the product allow-list and every allow-list field the watch uses has a case"
+rule = "the parity suite asserts every key against the product allow-list and every allow-list field the watch uses has a case. RenewalDetailViewModelTests checks recorded fields and rendered text for known and unrecognised reply codes"
 
 [example]
 code = '''
@@ -105,12 +108,42 @@ public enum AppLogField: Sendable, Equatable {
     case errorCode(String)
     case durationMillis(Int)
 
+    private static let registryCodes = [
+        "VALIDATION_FAILED", "UNAUTHENTICATED", "TOKEN_EXPIRED", "CONSENT_REQUIRED",
+        "IDEMPOTENCY_CONFLICT", "PAYLOAD_TOO_LARGE", "APP_UPDATE_REQUIRED",
+        "PROTOCOL_UNSUPPORTED", "RATE_LIMITED", "BACKEND_UNAVAILABLE", "DECISION_UNAVAILABLE",
+        "INTERNAL", "POLICY_BLOCKED", "BUDGET_EXHAUSTED", "DEVICE_UNAVAILABLE", "STORE_LOCKED",
+        "STORE_SCHEMA_TOO_NEW", "OFFLINE", "INTERNAL_PANIC", "SDK_API_MISMATCH",
+        "CORE_ALREADY_CREATED", "REENTRANT_CALL", "SHUT_DOWN", "INVALID_CONFIG",
+        "RUN_NOT_FOUND", "NOT_INITIALISED", "PERMISSION_REQUIRED", "CONFLICTING_HOST",
+        "CAPABILITY_UNSUPPORTED", "NOT_FOUND",
+    ]
+
+    public static func validatedErrorCode(_ value: String) -> Self {
+        .errorCode(registryCode(value))
+    }
+
+    private static func registryCode(_ value: String) -> String {
+        registryCodes.first { $0.utf8.elementsEqual(value.utf8) } ?? "INTERNAL"
+    }
+
     public var key: String {
         switch self {
         case .correlationId: "correlation_id"
         case .status: "status"
         case .errorCode: "error_code"
         case .durationMillis: "duration_ms"
+        }
+    }
+
+    public var text: String {
+        switch self {
+        case .correlationId(let value), .status(let value):
+            value
+        case .errorCode(let value):
+            Self.registryCode(value)
+        case .durationMillis(let value):
+            String(value)
         }
     }
 }
