@@ -86,8 +86,10 @@ returning `Outcome`.
 # ============================================================
 [methods]
 notes = """
-Every operation is `suspend` and cancellable, except a pure capability such as `Clock.now()`,
-which is a plain `fun` because it cannot fail and cannot block. A write that must not be lost
+Operations suspend unless they are pure capabilities or resident reads such as `Clock.now()`,
+the off-main `KeyProvider.databaseKey()`, or the nonblocking `CaptureControlContract.commit()`
+signal. Only commit changes capture state synchronously. It never opens audio, waits or calls
+the core. A write that must not be lost
 documents its retry or back-pressure in the method's `Cancellation:` section. Overloads are not
 generated: a new parameter is a new signature, never a default that changes an existing ABI.
 """
@@ -900,14 +902,34 @@ public interface CaptureControlContract {
      */
     public suspend fun start(kind: RecordingKind): Outcome<CaptureRefusal?, PortError>
 
-    /** Signal the prepared producer after core admission. Never suspend or reopen audio. */
-    public fun commit()
+    /** A missing or different active kind leaves both capture and core untouched. */
+    public enum class StopRefusal { NO_MATCHING_RECORDING }
 
     /**
-     * Stop a pending or committed capture idempotently, including on failed admission.
-     * Cancellation: Unblock reads, join the producer and release audio before propagating.
+     * Nonblocking atomic handoff after core success. Return the intervening withdrawal
+     * instead of enabling frames if the pending session was invalidated.
      */
-    public suspend fun stop(): Outcome<Unit, PortError>
+    public fun commit(): CaptureRefusal.ConsentRequired?
+
+    /**
+     * Release the newly prepared capture independent of kind. Only a successful core
+     * start without a commit requires a compensating core stop.
+     * Cancellation: Finish both steps under NonCancellable before returning.
+     */
+    public suspend fun rollback(coreAdmitted: Boolean)
+
+    /**
+     * Claim only the matching committed capture. Ok(refusal) alone skips core stop.
+     * Ok(null) and Err both mean teardown has finished and the caller owes core stop.
+     * Cancellation: The handler shields teardown and core finalization together.
+     */
+    public suspend fun stop(kind: RecordingKind): Outcome<StopRefusal?, PortError>
+
+    /**
+     * Invalidate affected preparation immediately or terminate the committed session.
+     * Cancellation: Finish claimed cleanup before propagating cancellation.
+     */
+    public suspend fun onConsentWithdrawn(purpose: SharingPurpose)
 }
 
 // kiosk/domain/interfaces/technicalcontracts/AudioCaptureContract.kt

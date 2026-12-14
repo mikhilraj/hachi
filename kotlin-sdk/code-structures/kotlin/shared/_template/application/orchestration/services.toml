@@ -8,7 +8,7 @@ description = """
 An application service is a `class {Name}Service` that lives for the SDK scope and coordinates a
 capability the module owns: it implements a domain contract, injects the module's ports and
 returns `Outcome<T, ApplicationError>`. It holds no business rule of its own and no mutable
-state beyond the flows it derives; the wiring builds one instance and the root keeps it.
+state beyond its flows and private coordination state. The root keeps one instance.
 """
 kotlin_type = "class"
 file_pattern = "{Name}Service.kt"
@@ -50,7 +50,7 @@ notes = """
 A service is constructed once by the module's wiring and lives as long as the SDK scope. It owns
 no dispatcher and no scope of its own: work that must hop uses an injected `CoroutineDispatcher`
 or the caller's coroutine. A service exposes mutable state only through read-only flows.
-CoreEventRelayService also owns the private coordination state listed in [properties].
+CoreEventRelayService and CaptureService own the private coordination state listed in [properties].
 Use-case methods return `Outcome` and name their `PortError` or `ApplicationError` in the KDoc.
 Event callbacks and delivery triggers return Unit. Screening returns a CallVerdict.
 """
@@ -76,6 +76,7 @@ val_only = true
 constructor_properties = true
 mutable_state = [
     "a private MutableStateFlow exposed as a read-only StateFlow",
+    "CaptureService only: the current session, its phase and its bounded audio producer",
     "CoreEventRelayService only: the private MutableSharedFlow, inbox and outbox channels, delivery and acknowledgement deferreds, change logs and read-window mutex",
 ]
 notes = """
@@ -111,12 +112,15 @@ application error.
 [imports]
 kotlin = []
 kotlinx = [
+    "kotlinx.coroutines.NonCancellable",
     "kotlinx.coroutines.currentCoroutineContext",
     "kotlinx.coroutines.delay",
     "kotlinx.coroutines.ensureActive",
     "kotlinx.coroutines.flow.MutableStateFlow",
     "kotlinx.coroutines.flow.StateFlow",
     "kotlinx.coroutines.flow.asStateFlow",
+    "kotlinx.coroutines.flow.getAndUpdate",
+    "kotlinx.coroutines.withContext",
 ]
 android = []
 first_party = [
@@ -442,11 +446,17 @@ example = """
 package {project_package}.sdk.kiosk.application.orchestration.services
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.withContext
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.models.types.enums.PermissionKind
 import {project_package}.sdk.kernel.models.types.enums.RecordingKind
+import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.AudioCaptureContract
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
@@ -469,8 +479,49 @@ public class CaptureService(
     private val consentGate: ConsentGateContract,
     private val audio: AudioCaptureContract,
 ) : CaptureControlContract {
-    /** Cancellation: openPending releases audio if cancellation prevents the handoff. */
+    /** A withdrawal and a commit compete for the same pending state. */
+    private sealed interface Phase {
+        data object Pending : Phase
+        data object Active : Phase
+        data object Stopping : Phase
+        data class Revoked(val purpose: SharingPurpose) : Phase
+    }
+
+    /** Each reservation has its own identity, even for consecutive captures of one kind. */
+    private class Session(val kind: RecordingKind, val purposes: Set<SharingPurpose>) {
+        val phase = MutableStateFlow<Phase>(Phase.Pending)
+    }
+
+    /** Reserve before either probe so even a withdrawal during a stale read is observed. */
+    private val current = MutableStateFlow<Session?>(null)
+
+    /** Cancellation: Release any partial open before returning control to the handler. */
     public override suspend fun start(kind: RecordingKind): Outcome<CaptureRefusal?, PortError> {
+        scope.ensureActive()
+        val session = Session(kind, requiredPurposes(kind))
+        if (!current.compareAndSet(null, session)) return Outcome.Err(PortError.Unavailable)
+        var handedOff = false
+        try {
+            val result = prepare(session)
+            if (result is Outcome.Ok && result.value == null) {
+                revoked(session)?.let { return Outcome.Ok(it) }
+                scope.ensureActive()
+                handedOff = true
+            }
+            return result
+        } finally {
+            if (!handedOff) finish(session, stopCore = false)
+        }
+    }
+
+    /** Return the original purpose even if the gate read completed after withdrawal. */
+    private fun revoked(session: Session): CaptureRefusal.ConsentRequired? {
+        val reason = session.phase.value as? Phase.Revoked ?: return null
+        return CaptureRefusal.ConsentRequired(setOf(reason.purpose))
+    }
+
+    /** Check the exact purposes reserved for this attempt. */
+    private suspend fun prepare(session: Session): Outcome<CaptureRefusal?, PortError> {
         val mic = PermissionKind.MICROPHONE
         when (val probe = permissionGate.check(setOf(mic))) {
             is Outcome.Err -> return probe
@@ -478,26 +529,88 @@ public class CaptureService(
                 return Outcome.Ok(CaptureRefusal.PermissionMissing(mic))
             }
         }
-        when (val consent = consentGate.check(requiredPurposes(kind))) {
+        when (val consent = consentGate.check(session.purposes)) {
             is Outcome.Err -> return consent
             is Outcome.Ok -> if (consent.value.isNotEmpty()) {
                 return Outcome.Ok(CaptureRefusal.ConsentRequired(consent.value))
             }
         }
-        // Reject overlap without replacing the active capture. Only a new open returns Ok(null).
-        return openPending()
+        revoked(session)?.let { return Outcome.Ok(it) }
+        return openPending(session)
     }
 
-    /** Allow the pending producer to push frames to the guarded core until stop or the bound. */
-    public override fun commit() { ... }
+    /** Signal the producer with one atomic transition. No dispatcher hop or audio work. */
+    public override fun commit(): CaptureRefusal.ConsentRequired? {
+        val session = checkNotNull(current.value)
+        scope.ensureActive()
+        if (session.phase.compareAndSet(Phase.Pending, Phase.Active)) return null
+        return checkNotNull(revoked(session))
+    }
+
+    /** Cancellation: Only the start owner can release this uncommitted reservation. */
+    public override suspend fun rollback(coreAdmitted: Boolean) {
+        val session = current.value ?: return
+        val previous = session.phase.getAndUpdate {
+            if (it == Phase.Pending || it is Phase.Revoked) Phase.Stopping else it
+        }
+        if (previous == Phase.Pending || previous is Phase.Revoked) {
+            finish(session, stopCore = coreAdmitted)
+        }
+    }
+
+    /** Cancellation: The handler holds the shared lock through the following core stop. */
+    public override suspend fun stop(
+        kind: RecordingKind,
+    ): Outcome<CaptureControlContract.StopRefusal?, PortError> {
+        val session = current.value
+        if (session == null || session.kind != kind ||
+            !session.phase.compareAndSet(Phase.Active, Phase.Stopping)
+        ) return Outcome.Ok(CaptureControlContract.StopRefusal.NO_MATCHING_RECORDING)
+        return when (val local = finish(session, stopCore = false)) {
+            is Outcome.Err -> local
+            is Outcome.Ok -> Outcome.Ok(null)
+        }
+    }
+
+    /** Cancellation: Invalidate before waiting. Never take the handlers' admission lock. */
+    public override suspend fun onConsentWithdrawn(purpose: SharingPurpose) {
+        val session = current.value ?: return
+        if (purpose !in session.purposes) return
+        if (session.phase.compareAndSet(Phase.Pending, Phase.Revoked(purpose))) {
+            // Keep the reservation for the start owner, who alone knows the core result.
+            withContext(NonCancellable) { closeAudio(session) }
+        } else if (session.phase.compareAndSet(Phase.Active, Phase.Stopping)) {
+            finish(session, stopCore = true)
+        }
+    }
+
+    /** Keep the slot through any service-owned core stop. A port error cannot skip it. */
+    private suspend fun finish(session: Session, stopCore: Boolean): Outcome<Unit, PortError> =
+        withContext(NonCancellable) {
+            try {
+                closeAudio(session)
+            } finally {
+                try {
+                    if (stopCore) core.stopRecording()
+                } finally {
+                    current.compareAndSet(session, null)
+                }
+            }
+        }
 
     /**
-     * Cancellation: Share one idempotent cleanup with open failure, the bound and SDK
-     * cancellation. External stop cancels the producer, unblocks reads and awaits completion.
-     * The producer releases audio in its NonCancellable finally, including on port failure.
-     * Never join the producer from itself or launch cleanup on a cancelled scope.
+     * Install SDK cleanup before handing off. Couple open to this session's phase so
+     * invalidation cancels a partial open and releases even a late recorder. Wait for Active
+     * before reading. Check Active again after each read and before admitting pushFrames.
      */
-    public override suspend fun stop(): Outcome<Unit, PortError> { ... }
+    private suspend fun openPending(session: Session): Outcome<CaptureRefusal?, PortError> { ... }
+
+    /**
+     * Idempotent per session, including concurrent withdrawal and rollback. Cancel the
+     * producer, unblock reads and join. Its NonCancellable finally releases audio exactly
+     * once, even on port failure. Await the same release for a partial open. Never self-join.
+     */
+    private suspend fun closeAudio(session: Session): Outcome<Unit, PortError> { ... }
 }
 
 // lending/application/orchestration/services/AgentComponentService.kt

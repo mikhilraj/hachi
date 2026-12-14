@@ -28,26 +28,41 @@ must_read = [
 [rules]
 one_public_operation = "One handler per public operation and one method, suspend fun handle(command): Outcome<{Noun}Dto, ApplicationError>. A handler with two public methods is two handlers."
 fixed_shape = "The body is validate -> gate (only when the operation starts a run, starts a capture, or pushes a consent-bound signal) -> one core call -> map. No branch selects a different core call, and no loop calls the core twice."
-never_two_core_calls = "At most one core call. StartVoiceNoteHandler and StartRecordingHandler call captureControl.start(kind) then core.startRecording(kind). StopVoiceNoteHandler and StopRecordingHandler call captureControl.stop() then core.stopRecording(), without rechecking grants. A capture refusal or port failure short-circuits before the core."
+never_two_core_calls = "One direct core call per handler. Only CaptureService.rollback may compensate a successfully admitted but uncommitted recording. Preparation errors and refusals never reach the core."
 capture_transaction = """
-Serialize all four handlers with the same injected Mutex. Only Ok(null) acquires a new capture.
-Check cancellation before the core call and before commit. Only an active caller with a
-successful core result commits frame delivery. Until then a finally block must await
-captureControl.stop() under NonCancellable on failure, exception or cancellation. This extra
-capture call is mandatory cleanup. Preserve the original error or rethrow cancellation.
-Never compensate a refused start, stop another recording or issue a second core call.
+One Mutex serializes all four handlers through reconciliation. Only captureControl.start(kind)
+returning Ok(null) transfers a new reservation. Capture the caller context and check it before
+dispatch. Await core.startRecording(kind) under NonCancellable so cancellation cannot hide a
+successful native return. Record raw Outcome.Ok before checking the caller again or mapping.
+Commit only on success with a live caller. A withdrawal that wins commit maps to MissingConsent.
+In finally, await rollback(coreAdmitted) under NonCancellable for every uncommitted reservation.
+For cancellation, require one compensating core.stopRecording() only after core success and
+before commit. Without core success, release only the new capture. After commit the
+SDK owns the recording even if cancellation wins result delivery. Preserve the original failure.
+"""
+capture_stop = """
+Check caller cancellation before claiming a stop. Under NonCancellable call captureControl.stop(kind)
+without probing grants. Only Ok(NO_MATCHING_RECORDING) maps to PortError.NotFound(ErrorCodes.NOT_FOUND)
+without touching audio or core. On Ok(null) or teardown Err, await exactly one core.stopRecording()
+before unlocking. A local PortError takes precedence over the core result. Recheck the original
+caller after reconciliation so cancellation propagates even when no dispatcher hop occurs.
 """
 no_business_logic = "A handler does not classify a notification, choose an action, compute a budget or decide a verdict. The core returns the decision; the handler passes it through."
 cross_project = "A handler is public with @{Project}InternalApi because the api project calls it across a Gradle boundary. It is not host API and carries no Since:."
 gate = "CaptureRefusal.PermissionMissing and ConsentRequired map to GateRefused with MissingPermission(kind) and MissingConsent(all missing purposes). A probe Err maps to Port. A run start asks PermissionGateContract and ConsentGateContract. A passive signal asks ConsentGateContract for its purpose. A refusal is GateRefused with CONSENT_REQUIRED, PERMISSION_REQUIRED or CONFLICTING_HOST, never a bespoke error."
 errors = "Every failure is an ApplicationError variant with its registry code; the api layer maps it to SdkError. A handler never names SdkError, a public model or an SdkResult."
 cancellation = "A handler is cancellable; cancelling a read abandons only the call. A run-to-completion operation still finishes and its outcome arrives as a AgentEvent, so the handler does not cancel the run on cancellation."
-test = "A handler test uses FakeAgentCore and a fake gate, asserts the one call, the mapped DTO and each error arm. For both kinds assert one startRecording and zero stopRecording on start, the inverse on stop. Fail core start and cancel before and during admission. Require one compensating capture stop, no producer or open recorder and no extra core call."
+test = """
+Use a fake core, gate and capture control. Assert call order, DTOs and every error arm for both
+kinds. Cancel before dispatch, during admission and between native success and commit. Count
+service compensation separately. Reject mismatches in both directions. Cancel during producer
+join and fail teardown separately, verifying finalization before returning or rethrowing.
+"""
 
 [quick_check]
 check = """
 ✅ One public operation, one suspend handle method, one {Noun}Dto result?
-✅ validate -> gate when needed -> one core call -> map, with no extra core call?
+✅ validate -> gate when needed -> one core call -> map, with compensation confined to rollback?
 ✅ No business rule, no classification, no budget and no verdict?
 ✅ GateRefused with a registry code on a refusal?
 ✅ ApplicationError only; no SdkError or public model named?

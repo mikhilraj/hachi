@@ -63,10 +63,8 @@ make. An implementing class takes this section; the interface it implements carr
 contract template.
 """
 example = """
-- ComponentLifecycleContract (domain/interfaces/technicalcontracts): attach, detach and the
-not-initialised behaviour
-- The platform's own callback surface (AccessibilityService, NotificationListenerService,
-CallScreeningService) as the second entry point
+- android.service.notification.NotificationListenerService for listener callbacks
+- android.telecom.CallScreeningService for stateless screening in the separate screening class
 """
 
 # Section 3: Responsibilities
@@ -83,11 +81,8 @@ testable; a responsibility that needs the network or a second module belongs bel
 class, not inside it.
 """
 example = """
-- Register with the platform and unregister on destroy without leaking the service instance
-- Answer incoming calls once within the platform deadline, ALLOW on doubt.
-Ignore outgoing and unknown directions before reading caller fields.
-- Check the special access and the consent purpose before doing work, and degrade to a no-op
-- Post the SDK's own notifications through the one notification poster
+- The notification listener connects its provider on onListenerConnected and detaches by identity
+- The separate screening service looks up the relay per incoming call without attaching
 """
 
 # Section 4: Constructor Dependencies
@@ -104,11 +99,7 @@ built here. Injection keeps the class replaceable by a fake in :sdk:testing and 
 class free of platform lookups.
 """
 example = """
-- adapter: the module adapter the component binds, injected by the factory or looked up in
-the graph
-- gate: SdkGate, read before any work
-- poster: NotificationPoster, the one place the SDK posts
-- log: SdkLog, structured only
+- None for the system-created listener, which calls DeviceComponentRegistry directly
 """
 
 # Section 5: Properties
@@ -125,9 +116,7 @@ backed by a StateFlow or a Flow, and which are computed at call time. Each prope
 carries its own one-line inline-property KDoc.
 """
 example = """
-- serviceScope: CoroutineScope, cancelled in onDestroy
-- bound: Boolean, the registration flag
-- overlay: the WindowManager overlay the controller owns, null when hidden
+- posted holds the listener's immutable provider lambda for active notifications
 """
 
 # Section 6: Threading
@@ -321,79 +310,59 @@ path = ".code-generation-config/stack/_cross_target/comment-structures/_stakehol
 [examples]
 complete = """
 /**
- * Purpose: The notification-listener service the SDK declares. It owns the platform lifecycle,
- * checks the special access and the MemberCardScan purpose, and delegates every posted notification
- * to NotificationListenerAdapter. It holds no business rule and no UI text. An Android component
- * the SDK declares: a service, a receiver or an overlay controller. It owns the platform lifecycle
- * (onCreate, onStartCommand, onDestroy or the accessibility callbacks), the special-access
- * declaration it depends on and the Play-policy behaviour it must honour. It delegates the event to
- * an adapter and the decision to the core; it holds no business rule and no user-facing prose.
+ * Purpose: Android creates this notification listener class in :sdk:kiosk:infrastructure when
+ * the user grants notification access. It provides DeviceComponentRegistry with a way to read
+ * active notifications while the listener is connected. The registry can be empty when Android
+ * connects the listener before initialization. In that case the listener requests an unbind
+ * and the registry coordinates a later rebind. The listener forwards posted and removed entries
+ * to the registry's observers. They dispatch work on the SDK scope and the relay checks consent
+ * before forwarding a snapshot to the core.
  *
  * Implements:
- * - ComponentLifecycleContract: attach, detach and the not-initialised no-op
- * - NotificationListenerService: the platform callback surface
+ * - android.service.notification.NotificationListenerService for connection, disconnection,
+ *   posted and removed notification callbacks
  *
  * Responsibilities:
- * - Register with the platform and unregister on destroy without leaking the service instance
- * - Answer incoming calls once within the platform deadline, ALLOW on doubt.
- *   Ignore outgoing and unknown directions before reading caller fields.
- * - Check the special access and the consent purpose before doing work, and degrade to a no-op
- * - Post the SDK's own notifications through the one notification poster
+ * - Offer the active notification provider to DeviceComponentRegistry on each connection
+ * - Forward posted and removed notifications and report the end of each connection
  *
  * Constructor Dependencies:
- * - adapter: the module adapter the component binds, injected by the factory or looked up in the
- *   graph
- * - gate: SdkGate, read before any work
- * - poster: NotificationPoster, the one place the SDK posts
- * - log: SdkLog, structured only
+ * - None. Android calls the no-argument constructor and the listener uses DeviceComponentRegistry.
  *
  * Properties:
- * - serviceScope: CoroutineScope, cancelled in onDestroy
- * - bound: Boolean, the registration flag
- * - overlay: the WindowManager overlay the controller owns, null when hidden
+ * - posted holds the provider lambda whose identity distinguishes this listener from a replacement
  *
- * Threading:
- * Main-thread callbacks copy and enqueue; the adapter does the work on IO.
+ * Threading: Callbacks run on main. Registry observers dispatch work on the SDK scope.
  *
- * Api Level: The accessibility service and the call-screening role exist from the shared minSdk
- * floor (`min-sdk-and-api-levels.toml`); POST_NOTIFICATIONS is requested at 33+; the specialUse FGS
- * type is declared at 34+ with a fallback type below it. No component is declared below minSdk.
+ * Api Level: Listener callbacks and rebind requests are available from the shared minSdk.
  *
- * Platform Policy:
- * Replaces READ_SMS, never declares it; the declaration is in play-policy.
+ * Platform Policy: The user grants notification access. The listener replaces READ_SMS under
+ * _cross_target security/security-privacy.toml [play_policy].
  *
  * Error Handling:
- * - PortError.Denied when the special access is revoked at runtime
- * - PortError.Unsupported when the role or the API is unavailable
- * - A platform exception is logged and the component returns a safe default, never a crash
+ * - On an empty slot the registry reports ServiceState.NotInitialised and the listener logs
+ *   COMPONENT_NOT_INITIALISED and calls requestUnbind()
+ * - The registry handles a refused rebind
  *
  * Invariants:
- * - The component is registered at most once and unregistered before destroy
- * - Only incoming calls get an answer, ALLOW when the core is not ready
- * - The overlay is removed on destroy and on process death it is rebuilt from state
+ * - A stale disconnect cannot detach the provider of a newer instance
+ * - Repeated disconnect reports end the connection only once
  *
- * Lifecycle: Created by the system, not by the composition root; attached to the runtime in
- * onCreate and detached in onDestroy. A reboot or a process death recreates it, and the gate then
- * decides whether it may do work.
+ * Lifecycle: onListenerConnected calls connectListener(posted). Both onListenerDisconnected
+ * and onDestroy call disconnectListener(posted). A destroy reports before super.onDestroy().
+ * The separate stateless screening service looks up the relay per incoming call and never
+ * attaches or detaches.
  *
- * Performance Characteristics: One main-thread hop per callback and one dispatch; the accessibility
- * tree is capped at 1,500 nodes and depth 40 before it crosses the FFI. The overlay adds one
- * window, not one per item.
+ * Performance Characteristics: One registry call per posted or removed notification.
  *
- * Testing Support: Robolectric drives the service lifecycle and asserts registration and detach; an
- * instrumented test on the fixture asserts the real accessibility and call-screening paths. A fake
- * adapter is used for the service tests.
+ * Testing Support: Drive connection before and after installation, replacement, disconnect
+ * and destruction with Robolectric. Assert provider identity and count unbind and rebind requests.
  *
  * Usage Context:
- * - The system binds {Project}NotificationListenerService on the user's grant
- * - {Project}CallScreeningService answers an incoming call
- * - The block screen shows through ScreenBlockOverlayController when the limit is reached
+ * - Android binds {Project}NotificationListenerService while notification access is granted
  *
  * Related Types:
- * - NotificationListenerAdapter and CallScreeningAdapter
- * - NotificationReaderConfig
- * - the manifest and the accessibility config XML
- * - FakeNotificationReader in :sdk:testing
+ * - DeviceComponentRegistry, ServiceState, StatusBarNotification and NotificationSnapshotAdapter
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: {developer.name}
@@ -404,14 +373,15 @@ complete = """
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-internal class {Project}NotificationListenerService(
+internal class {Project}NotificationListenerService :
+    android.service.notification.NotificationListenerService() {
 """
 
 [quick_check]
 check = """
 ✅ Purpose at least 80 words and names the service and its delegate?
-✅ Implements lists the lifecycle contract and the platform surface?
-✅ Threading names the main-thread callback and the IO hop?
+✅ Implements names only the actual platform callbacks and implemented contracts?
+✅ Threading names the callback thread and who dispatches further work?
 ✅ Platform Policy cites the declaration rule?
 ✅ Exactly ONE include entry?
 """

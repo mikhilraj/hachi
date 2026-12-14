@@ -5,10 +5,9 @@
 category = "concern_wiring"
 layer = "composition_root"
 description = """
-A concern wiring is the root's cross-module glue that is neither a module's own graph nor a
-phase: today the one `EventsWiring`, which fans a core event to the lending relay, the lending-desk
-surfaces and the SDK's notifications, and to the kiosk overlay. It holds no business rule; it
-routes values to the services that own them and is built once by the graph.
+The graph builds `EventsWiring` once. It collects the lending relay and routes consent
+withdrawals to capture control, then sends each event to notifications and the kiosk overlay.
+Each service owns its reaction.
 """
 kotlin_type = "internal class"
 file_pattern = "{Concern}Wiring.kt"
@@ -51,10 +50,10 @@ internal class {Concern}Wiring(
 notes = """
 The wiring starts one collector on the SDK scope in `start` and cancels it in `stop`; it owns no
 state beyond the `Job` it keeps. It routes a value to the service that owns the reaction and never
-decides what the reaction is: the lending relay, the notification service and the overlay service
-each keep their own rule. The lending notification service consumes its own event DTO. The kiosk
-overlay consumes the shared core event. The root maps the notification argument at the boundary. The
-wiring is built after every module wiring and started once, when the core is `Ready`.
+decides the reaction. Forward ConsentWithdrawn.purpose to the same capture control the handlers
+use before notification and overlay delivery. Only CaptureService checks purpose membership.
+The root maps each notification argument to the lending DTO. The kiosk overlay consumes the
+shared core event. Wiring starts once, when the core is `Ready`.
 """
 
 # ============================================================
@@ -99,7 +98,7 @@ returns = "Unit"
 description = """
 Launches the one collector that fans core events out and, once it is subscribed, releases the
 relay's drain (`relay.startDelivery()` in `onSubscription`), so a core event raised during start-up
-reaches both services. Idempotent while the job is active.
+reaches every interested service. Idempotent while the job is active.
 """
 
 [[methods.common]]
@@ -126,6 +125,8 @@ first_party = [
     "{project_package}.sdk.lending.application.orchestration.services.NotificationService",
     "{project_package}.sdk.lending.application.transformation.mappers.CirculationEventMapper",
     "{project_package}.sdk.kiosk.application.orchestration.services.OverlayService",
+    "{project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent",
+    "{project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract",
 ]
 
 [imports.rules]
@@ -176,13 +177,13 @@ output_example = """
 # EventsWiring
 Declares EventsWiring, the composition root's cross-module fan-out of the core's event stream, in
 :sdk:runtime. It collects the lending relay's lossless, ordered event flow once, releases the
-relay's drain as soon as it is subscribed, and hands each event first to NotificationService, as its
-application DTO, and then to the kiosk's OverlayService, so a notification and an overlay never
-disagree. Bootstrap starts it when the graph is published and stops it first on release. The wiring
-owns no buffer, no retry and no business rule.
+relay's drain on subscription and routes consent withdrawals to capture control. Every event
+then reaches NotificationService as its application DTO and OverlayService as the core event.
+Bootstrap starts the collector when publishing the graph and stops it first on release.
+The wiring owns no buffer, retry or business rule.
 
 ## Provides
-- One collector that feeds the lending relay, the notifications and the overlay
+- One collector for capture withdrawals, notifications and the overlay
 - The order the lending-desk alerts and the approval prompts are posted in
 - No business rule and no second buffer: the relay's lossless flow is the source
 
@@ -213,14 +214,17 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
 import {project_package}.sdk.lending.application.orchestration.services.CoreEventRelayService
 import {project_package}.sdk.lending.application.orchestration.services.NotificationService
 import {project_package}.sdk.lending.application.transformation.mappers.CirculationEventMapper
+import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
+import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract
 
 /**
  * Fans the core's events out to the services that react to them.
  *
  * Purpose: The one place the SDK decides who hears a core event. `CoreEventRelayService` already
  * owns the ordered core event stream and pending-approval state. The wiring collects
- * `relay.coreEvents` once and hands each event to `NotificationService` (the task, approval and
- * lending-desk notifications) and to `OverlayService` (the approval prompt and the block screen),
+ * `relay.coreEvents` once and forwards each withdrawn purpose to capture control. It then
+ * hands each event to `NotificationService` for task, approval and lending-desk notifications
+ * and to `OverlayService` for the approval prompt and the block screen,
  * in that order, so a notification and an overlay never disagree about the same event. It is
  * deliberately thin: it has no buffer or retry, because the relay is lossless and each service owns
  * its reaction. There is no speech playback to route: the product does not play synthesised speech
@@ -229,21 +233,23 @@ import {project_package}.sdk.lending.application.transformation.mappers.Circulat
  * Responsibilities:
  * - Collect the relay's ordered core event stream once
  * - Release the relay's drain once the collector is subscribed
+ * - Forward ConsentWithdrawn to the same capture service the recording handlers use
  * - Hand each event to the notification service and then to the overlay service, in that order
  *
  * Properties:
  * - `job`: the one active collector, or `null` before `start` and after `stop`
- * - `scope`, `relay`, `notifications` and `overlay`: the SDK scope and the three services it joins
+ * - `scope`, `relay`, `captureControl`, `notifications` and `overlay`: the scope and services
  *
  * Workflow Description: `start` launches one collector on the SDK scope. Once the collector is
  * subscribed it calls `relay.startDelivery()`, which releases the relay's drain: the callbacks
  * the core made while the graph was being built waited in the relay's unlimited inbox, so they
- * reach both services in order instead of a replay-zero flow nobody collected yet. For each
- * event it calls `notifications.onEvent(CirculationEventMapper.toDto(event))` and then
+ * reach the services in order. A ConsentWithdrawn first invalidates affected capture through
+ * `captureControl.onConsentWithdrawn(event.purpose)`. For every event the collector then calls
+ * `notifications.onEvent(CirculationEventMapper.toDto(event))` and then
  * `overlay.onEvent(event)`. `stop` cancels the collector.
  *
- * Threading: The collector runs on the SDK scope's default dispatcher; both services hop to main
- * themselves when they touch a notification or a window.
+ * Threading: The collector runs on the SDK scope's default dispatcher. Notification and
+ * overlay services hop to main when they touch a notification or a window.
  *
  * Lifecycle: Built once per start by `SdkGraph.build`; `Bootstrap` starts it when it publishes the
  * graph and stops it first when it releases the graph on `shutdown` or a failed start.
@@ -270,6 +276,8 @@ internal class EventsWiring(
     private val scope: CoroutineScope,
     /** The core event relay it collects. */
     private val relay: CoreEventRelayService,
+    /** The capture owner that handles consent withdrawal. */
+    private val captureControl: CaptureControlContract,
     /** The notification service it forwards to. */
     private val notifications: NotificationService,
     /** The overlay service it forwards to. */
@@ -282,7 +290,7 @@ internal class EventsWiring(
      * Starts the fan-out.
      *
      * Purpose: Collects the relay's event flow, releases the relay's drain once subscribed, and
-     * hands each event to the two reacting services. Idempotent while the collector is active,
+     * hands each event to the interested services. Idempotent while the collector is active,
      * so a second `Ready` does not double-post; a restart releases the drain again harmlessly.
      *
      * Parameters:
@@ -296,7 +304,7 @@ internal class EventsWiring(
      *
      * Workflow Orchestration: Returns at once when the collector is active; otherwise subscribes to
      * `relay.coreEvents`, calls `relay.startDelivery()` on subscription so the waiting inbox drains
-     * in order, and for each event calls
+     * in order. Forward withdrawn purposes to capture control first. For each event call
      * `notifications.onEvent(CirculationEventMapper.toDto(event))` and then
      * `overlay.onEvent(event)`.
      *
@@ -304,7 +312,7 @@ internal class EventsWiring(
      * reaction, so the wiring neither retries nor buffers an event a service failed to handle.
      *
      * Threading: Called under `Bootstrap`'s monitor while the graph is published; the collector
-     * itself runs on the SDK scope's default dispatcher, and both services hop to main themselves.
+     * runs on the SDK scope's default dispatcher. UI work hops to main inside each service.
      *
      * Cancellation: Not suspending; the collector it launches is cancelled by `stop` or by the SDK
      * scope's cancellation.
@@ -328,6 +336,9 @@ internal class EventsWiring(
         job = relay.coreEvents
             .onSubscription { relay.startDelivery() }
             .onEach { event ->
+                if (event is CoreEvent.ConsentWithdrawn) {
+                    captureControl.onConsentWithdrawn(event.purpose)
+                }
                 notifications.onEvent(CirculationEventMapper.toDto(event))
                 overlay.onEvent(event)
             }
@@ -344,8 +355,7 @@ internal class EventsWiring(
      * Parameters:
      * - None: it cancels the one collector `start` launched
      *
-     * Returns: Nothing; afterwards no event reaches the notification service or the overlay
-     * service.
+     * Returns: Nothing. An in-flight capture release finishes even if delivery is cancelled.
      *
      * Exceptions: None: cancelling a job and clearing a field cannot fail.
      *
