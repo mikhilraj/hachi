@@ -13,7 +13,7 @@ layer = "testing"
 description = """
 One @Suite per view model in the feature's test target, at Tests/{Project}Feature{Feature}Tests/
 ViewModels/. Each test builds the model from {Project}CoreTesting fakes, calls onEvent once and
-asserts the next state and the one effect. `AsyncStreams.singleConsumer(of:policy:)` builds the
+asserts the next state and the one effect. The model’s EffectQueue supplies the
 effects stream; TestLifetime owns the tasks and the clock. A view model test is the load-bearing
 test of a window; a snapshot alone does not replace it.
 """
@@ -741,7 +741,7 @@ No `@testable` on the SDK: the app uses its public contract and its surface fake
 visibility = "the test target's"
 lifetime = "one TestLifetime per test"
 fakes = "the SDK's surface fake and the app's fakes"
-recorder = "`AsyncStreams.singleConsumer(of:policy:)` builds the effects stream"
+recorder = "The model’s EffectQueue supplies the effects stream"
 notes = """
 The suite stores nothing between tests. Each test builds its own lifetime, surface fake, model and
 recorder. A stored model is a leak: its effects stream would outlive the test. The fake's recorded
@@ -912,7 +912,7 @@ implementations = [
     "the error table is the live one, because its output is what the test asserts",
     "the logger is a RecordingLogger, so a test can assert the one log line",
 ]
-wiring = "the test constructs the fake, the model and the lifetime; no view is involved"
+wiring = "the test constructs the fake, the model and the lifetime; only the named integration checks involve views"
 notes = """
 A view model test never builds the feature's dependencies struct when the model needs only a few
 fields; it passes the fake and the recording logger directly. The error table is the live mapper,
@@ -932,8 +932,11 @@ the FakeClock is advanced explicitly when time matters.
 [imports]
 ordering = "@testable import first, then alphabetical standard and first-party imports"
 notes = """
-The test imports Testing, the module under test and CoreTesting. It never imports XCTest, a view or
-AppKit. It never constructs a live store or an SDK object; the fakes come from CoreTesting.
+Model transitions use Testing and CoreTesting fakes without views. Only the route-identity
+file may import AppKit here. RenewalDetailRouteIdentityTests and DecisionHoldControlTests use
+off-screen windows. RenewalDetailFocusTests hosts without a window. The banner, sign-in,
+Settings and device-control render checks use SwiftUI without hosting. All are limited to
+`design-rules/testing/unit_tests.toml` [rules]. No XCTest, live store or SDK object.
 """
 
 [imports.rules]
@@ -943,7 +946,7 @@ sdk = "import {Project}SdkTestingSurfaces through {Project}CoreTesting; never a 
 foundation = "Foundation only where a fixture needs a Date or a URL"
 first_party = "{Project}CoreTesting for TestLifetime, fakes and fixtures"
 test_only = "import Testing; no XCTest"
-forbidden = "XCTest, a live store, a network, a sleep and a view"
+forbidden = "XCTest, a live store, a network, a sleep or UI outside the named integration checks"
 
 [documentation]
 comment_structure_ref = "comment-structures/features/_template/presentation/viewmodels/"
@@ -990,7 +993,7 @@ files = [
 cases = [
     "a second event while a read is in flight is handled after the read",
     "a cancelled load leaves the state unchanged",
-    "an unauthorised error raises the sign-in callback",
+    "an unauthorised error outside the sign-in form emits the sign-in effect",
     "an unknown error code maps to the generic text",
     "an empty page becomes the empty state",
     "the one effect is consumed exactly once",
@@ -1755,16 +1758,9 @@ import {Project}CoreTesting
 import {Project}CoreUI
 import {Project}Sdk
 
-@Suite("Renewal history view model")
+@Suite("Renewal history view model", .timeLimit(.minutes(1)))
 @MainActor
 struct RenewalHistoryViewModelTests {
-    /// The reads a model made and the shell callbacks it raised.
-    private final class Calls {
-        var reads: Int = 0
-        var signIn: Int = 0
-        var reports: [CorrelationId?] = []
-    }
-
     private let count = UiText.plain("Renewed twice")
 
     private func loanId() throws -> LoanId {
@@ -1775,28 +1771,22 @@ struct RenewalHistoryViewModelTests {
         read: @escaping @MainActor (LoanId) async throws -> UiText?,
         messages: ErrorMessageMapper = ErrorMessageMapper(),
         logger: RecordingLogger,
-        calls: Calls,
     ) throws -> RenewalHistoryViewModel {
         RenewalHistoryViewModel(
             loanId: try loanId(),
             read: read,
             messages: messages,
             logger: logger,
-            callbacks: RenewalsCallbacks(
-                onBack: {},
-                onSignInRequired: { calls.signIn += 1 },
-                onReport: { calls.reports.append($0) },
-            ),
         )
     }
 
     @Test("a loaded read shows the count, and a desk without the loan shows the empty state")
     func loadedAndEmpty() async throws {
         let count = count
-        let loaded = try model(read: { _ in count }, logger: RecordingLogger(), calls: Calls())
+        let loaded = try model(read: { _ in count }, logger: RecordingLogger())
         await loaded.onEvent(.appeared)
         #expect(loaded.state == .loaded(count))
-        let empty = try model(read: { _ in nil }, logger: RecordingLogger(), calls: Calls())
+        let empty = try model(read: { _ in nil }, logger: RecordingLogger())
         await empty.onEvent(.appeared)
         #expect(empty.state == .empty)
     }
@@ -1806,18 +1796,19 @@ struct RenewalHistoryViewModelTests {
     ])
     func authenticationRefusalRaisesSignIn(code: ErrorCode) async throws {
         let logger = RecordingLogger()
-        let calls = Calls()
         let model = try model(
             read: { _ in throw SdkError.codeRefused(code: code) },
             logger: logger,
-            calls: calls,
         )
         await model.onEvent(.appeared)
         #expect(model.state == .loading)
-        #expect(calls.signIn == 1)
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .signInRequired)
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
         await model.onEvent(.reportClicked)
-        #expect(calls.reports.isEmpty)
+        #expect(!model.state.offersReport)
+        await model.onEvent(.appeared)
+        #expect(await effects.next() == .signInRequired)
     }
 
     @Test("an unknown retryable code offers Retry and Report and logs once", arguments: [
@@ -1827,11 +1818,9 @@ struct RenewalHistoryViewModelTests {
         let unknown = ErrorCode(raw)
         #expect(!ErrorMessageMapper().knows(unknown))
         let logger = RecordingLogger()
-        let calls = Calls()
         let model = try model(
             read: { _ in throw SdkError.unavailable(code: unknown) },
             logger: logger,
-            calls: calls,
         )
         await model.onEvent(.appeared)
         #expect(model.state == .failed(
@@ -1840,25 +1829,24 @@ struct RenewalHistoryViewModelTests {
             unknownCode: true,
         ))
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
-        #expect(calls.signIn == 0)
         await model.onEvent(.reportClicked)
-        #expect(calls.reports == [nil])
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .report(nil))
     }
 
     @Test("a known retryable code offers Retry without Report, and Retry reads again")
     func knownRetryableCodeRetries() async throws {
-        let calls = Calls()
+        var reads = 0
         let count = count
         let model = try model(
             read: { _ in
-                calls.reads += 1
-                guard calls.reads > 1 else {
+                reads += 1
+                guard reads > 1 else {
                     throw SdkError.unavailable(code: ErrorCodes.backendUnavailable)
                 }
                 return count
             },
             logger: RecordingLogger(),
-            calls: calls,
         )
         await model.onEvent(.appeared)
         #expect(model.state == .failed(
@@ -1868,7 +1856,7 @@ struct RenewalHistoryViewModelTests {
         ))
         #expect(!model.state.offersReport)
         await model.onEvent(.retryClicked)
-        #expect(calls.reads == 2)
+        #expect(reads == 2)
         #expect(model.state == .loaded(count))
     }
 
@@ -1879,7 +1867,6 @@ struct RenewalHistoryViewModelTests {
             read: { _ in throw SdkError.unavailable(code: ErrorCodes.backendUnavailable) },
             messages: ErrorMessageMapper(overrides: [ErrorCodes.backendUnavailable: override]),
             logger: RecordingLogger(),
-            calls: Calls(),
         )
         await model.onEvent(.appeared)
         #expect(model.state == .failed(message: override, retryable: true, unknownCode: false))
@@ -1888,11 +1875,9 @@ struct RenewalHistoryViewModelTests {
     @Test("an error that is not an SdkError shows the generic text, Report and an INTERNAL log")
     func unexpectedErrorReports() async throws {
         let logger = RecordingLogger()
-        let calls = Calls()
         let model = try model(
             read: { _ in throw URLError(.cannotDecodeContentData) },
             logger: logger,
-            calls: calls,
         )
         await model.onEvent(.appeared)
         #expect(model.state == .failed(
@@ -1903,20 +1888,19 @@ struct RenewalHistoryViewModelTests {
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
         #expect(logger.entries.map(\\.fields) == [[.errorCode(ErrorCodes.internal)]])
         await model.onEvent(.reportClicked)
-        #expect(calls.reports == [nil])
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .report(nil))
     }
 
     @Test("a cancelled read and a read from an already cancelled task change nothing")
     func cancelledReadsChangeNothing() async throws {
         let logger = RecordingLogger()
-        let calls = Calls()
         let model = try model(
             read: { _ in
                 withUnsafeCurrentTask { $0?.cancel() }
                 throw SdkError.codeRefused(code: ErrorCodes.unauthenticated)
             },
             logger: logger,
-            calls: calls,
         )
         await Task { await model.onEvent(.appeared) }.value
         await Task {
@@ -1924,7 +1908,6 @@ struct RenewalHistoryViewModelTests {
             await model.onEvent(.appeared)
         }.value
         #expect(model.state == .loading)
-        #expect(calls.signIn == 0)
         #expect(logger.entries.isEmpty)
     }
 
@@ -1933,7 +1916,6 @@ struct RenewalHistoryViewModelTests {
         let loans = FakeLoans()
         await loans.setDesk(.failed(.codeRefused(code: ErrorCodes.tokenExpired)))
         let logger = RecordingLogger()
-        let calls = Calls()
         let dependencies = RenewalsDependencies(
             renewal: FakeApprovals(),
             loans: loans,
@@ -1946,14 +1928,11 @@ struct RenewalHistoryViewModelTests {
         )
         let model = dependencies.makeHistoryViewModel(
             loanId: try loanId(),
-            callbacks: RenewalsCallbacks(
-                onBack: {},
-                onSignInRequired: { calls.signIn += 1 },
-            ),
         )
         await model.onEvent(.appeared)
         #expect(model.state == .loading)
-        #expect(calls.signIn == 1)
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .signInRequired)
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
     }
 
@@ -1979,7 +1958,7 @@ struct RenewalHistoryViewModelTests {
         )
         let detail = dependencies.makeViewModel(id: RenewalFixtures.approvalId)
         await detail.onEvent(.appeared)
-        let history = dependencies.makeHistoryViewModel(loanId: try loanId(), callbacks: .noop)
+        let history = dependencies.makeHistoryViewModel(loanId: try loanId())
         await history.onEvent(.appeared)
         guard case .failed(let detailText, _, _, _) = detail.state,
             case .failed(let historyText, _, _) = history.state
@@ -2478,24 +2457,17 @@ import {Project}CoreTesting
 import {Project}CoreUI
 import {Project}Sdk
 
-@Suite("Settings sign-in")
+@Suite("Settings sign-in", .timeLimit(.minutes(1)))
 @MainActor
 struct SignInViewModelTests {
-    /// The references the form's Report handed to the Settings page.
-    private final class Reports {
-        var references: [CorrelationId?] = []
-    }
-
     private func model(
         _ members: Members,
         logger: RecordingLogger = RecordingLogger(),
-        reports: Reports = Reports(),
     ) -> SignInViewModel {
         SignInViewModel(
             members: members,
             messages: ErrorMessageMapper(),
             logger: logger,
-            onReport: { reports.references.append($0) },
         )
     }
 
@@ -2543,6 +2515,25 @@ struct SignInViewModelTests {
         await model.onEvent(.startOver)
         #expect(model.step == .phone)
         #expect(model.message == nil)
+    }
+
+    @Test("Send code authentication refusals stay on the phone step", arguments: [
+        ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
+    ])
+    func sendCodeRefused(code: ErrorCode) async {
+        let members = FakeMembers()
+        let logger = RecordingLogger()
+        let model = model(members, logger: logger)
+        let refusal = SdkError.codeRefused(code: code)
+        await members.failNext(with: refusal)
+        await model.onEvent(.sendCode("+447700900123"))
+        #expect(model.step == .phone)
+        #expect(model.message == ErrorMessageMapper().map(refusal))
+        #expect(model.notice?.reference == nil)
+        #expect(!model.isSubmitting)
+        #expect(await members.signInCalls.count == 1)
+        #expect(await members.verifyOtpCalls.isEmpty)
+        #expect(logger.entries.map(\\.fields) == [[.errorCode(code)]])
     }
 
     @Test("a refusal other than a wrong or expired code shows the error table's text")
@@ -2630,8 +2621,7 @@ struct SignInViewModelTests {
     func unknownFailureReports(verifying: Bool) async {
         let members = FakeMembers()
         let logger = RecordingLogger()
-        let reports = Reports()
-        let model = model(members, logger: logger, reports: reports)
+        let model = model(members, logger: logger)
         var reference: CorrelationId?
         if verifying {
             await model.onEvent(.sendCode("+447700900123"))
@@ -2661,7 +2651,8 @@ struct SignInViewModelTests {
             ?? [.errorCode(unknown)]
         #expect(logger.entries.map(\\.fields) == [fields])
         await model.onEvent(.reportClicked)
-        #expect(reports.references == [reference])
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .report(reference))
 
         if verifying {
             await model.onEvent(.verify("123456"))
@@ -2681,8 +2672,7 @@ struct SignInViewModelTests {
     func reportFollowsTheErrorContract() async {
         let members = FakeMembers()
         let logger = RecordingLogger()
-        let reports = Reports()
-        let model = model(members, logger: logger, reports: reports)
+        let model = model(members, logger: logger)
         await model.onEvent(.sendCode("07700"))
         #expect(model.notice?.offersReport == false)
         await model.onEvent(.reportClicked)
@@ -2714,7 +2704,8 @@ struct SignInViewModelTests {
         #expect(model.notice?.offersReport == false)
         await model.onEvent(.reportClicked)
 
-        #expect(reports.references == [nil])
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .report(nil))
         #expect(logger.entries.map(\\.fields) == [
             [.errorCode(ErrorCodes.backendUnavailable)],
             [.errorCode(ErrorCodes.storeLocked)],
@@ -2727,11 +2718,9 @@ struct SignInViewModelTests {
     )
     func unexpectedErrorReports(verifying: Bool) async {
         let logger = RecordingLogger()
-        let reports = Reports()
         let model = model(
             UnexpectedMembers(failsVerification: verifying),
             logger: logger,
-            reports: reports,
         )
         await model.onEvent(.sendCode("+447700900123"))
         var reference: CorrelationId?
@@ -2754,7 +2743,8 @@ struct SignInViewModelTests {
             + [.errorCode(ErrorCodes.internal)]
         #expect(logger.entries.map(\\.fields) == [fields])
         await model.onEvent(.reportClicked)
-        #expect(reports.references == [reference])
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .report(reference))
     }
 
     @Test("the form renders Report only for a failure that offers it")
@@ -2776,6 +2766,23 @@ struct SignInViewModelTests {
         #expect(terminal > retryable)
         #expect(unknown == terminal)
         #expect(height(.hint(text)) == retryable)
+    }
+
+    @Test("isolated Settings cannot construct sign-in or start a Settings or File export")
+    func isolatedSettingsActions() throws {
+        let dependencies = PreferencesDependencies(
+            diagnostics: nil,
+            members: nil,
+            loginItem: InertLoginItem(),
+            sdkState: .fixed(.ready),
+            preferences: FakePreferencesRepository(),
+            bookmarks: FakeBookmarkStore(),
+            messages: ErrorMessageMapper(),
+            logger: RecordingLogger(),
+        )
+        #expect(SignInRoute(dependencies: dependencies, onReport: { _ in }) == nil)
+        let exported = try PreferencesNavigation.exportDiagnostics(using: dependencies)
+        #expect(!exported)
     }
 
     @Test("both Settings destinations render the Settings page, and .support focuses its export")
@@ -3064,7 +3071,7 @@ loans_list_tests_example = """
 // Exercises successful reads, cancellation, authentication and recovery through typed events.
 //
 // ## Provides
-// - `LoansListViewModelTests`: desk transitions and shell callbacks
+// - `LoansListViewModelTests`: desk transitions and navigation effects
 //
 // ## Related Files
 // - `../../../Sources/{Project}FeatureLoans/ViewModels/LoansListViewModel.swift`: the model
@@ -3073,6 +3080,16 @@ loans_list_tests_example = """
 // ## Architecture Layer: Testing (feature)
 // ## Bounded Context: loans
 // ## Swift Package: {Project}FeatureLoansTests
+// ## Team: {Project} Team
+//
+// Created_on: 14th-Dec-2026
+// Created_by: Sample Developer
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
 //
 @testable import {Project}FeatureLoans
 import Foundation
@@ -3082,20 +3099,18 @@ import {Project}CoreTesting
 import {Project}CoreUI
 import {Project}Sdk
 
-@Suite("Loans list view model")
+@Suite("Loans list view model", .timeLimit(.minutes(1)))
 @MainActor
 struct LoansListViewModelTests {
     @Test("Only a loaded desk with no rows is empty. Retry reads once and Report reaches support.")
     func retryAndReport() async {
         let loans = FakeLoans()
         let logger = RecordingLogger()
-        var reports: [CorrelationId?] = []
         let code = ErrorCode("CODE_FROM_A_NEWER_RELEASE")
         let model = LoansListViewModel(
             source: LoansListSource(loans: loans),
             messages: ErrorMessageMapper(),
             logger: logger,
-            callbacks: LoansCallbacks(onReport: { reports.append($0) }),
         )
         #expect(model.state == .loading)
         await loans.setDesk(.failed(.unavailable(code: code)))
@@ -3104,11 +3119,17 @@ struct LoansListViewModelTests {
             message: CoreUIStrings.genericError, retryable: true, unknownCode: true,
         ))
         await model.onEvent(.reportClicked)
-        #expect(reports == [nil])
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .report(nil))
         await loans.setDesk(.loaded([]))
         await model.onEvent(.retryClicked)
         #expect(model.state == .empty)
-        #expect(logger.entries.map(\\.fields) == [[.errorCode(code)]])
+        await loans.setDesk(.failed(.codeRefused(code: ErrorCodes.tokenExpired)))
+        await model.onEvent(.retryClicked)
+        #expect(await effects.next() == .signInRequired)
+        #expect(logger.entries.map(\\.fields) == [
+            [.errorCode(code)], [.errorCode(ErrorCodes.tokenExpired)],
+        ])
     }
 
     @Test("Authentication opens sign-in without a failure banner", arguments: [
@@ -3116,16 +3137,15 @@ struct LoansListViewModelTests {
     ])
     func authentication(code: ErrorCode) async {
         let logger = RecordingLogger()
-        var signIns = 0
         let model = LoansListViewModel(
             source: LoansListSource(read: { throw SdkError.codeRefused(code: code) }),
             messages: ErrorMessageMapper(),
             logger: logger,
-            callbacks: LoansCallbacks(onSignInRequired: { signIns += 1 }),
         )
         await model.onEvent(.appeared)
         #expect(model.state == .loading)
-        #expect(signIns == 1)
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .signInRequired)
         #expect(logger.entries.map(\\.fields) == [[.errorCode(code)]])
     }
 
@@ -3138,7 +3158,6 @@ struct LoansListViewModelTests {
             source: LoansListSource(read: { throw SdkError.codeRefused(code: code) }),
             messages: ErrorMessageMapper(overrides: [code: text]),
             logger: logger,
-            callbacks: LoansCallbacks(),
         )
         await model.onEvent(.appeared)
         await model.onEvent(.retryClicked)
@@ -3158,6 +3177,7 @@ struct LoansListViewModelTests {
                 reads += 1
                 if reads == 1 { return [row] }
                 if reads == 2 { throw CancellationError() }
+                if reads == 4 { throw SdkError.codeRefused(code: ErrorCodes.storeLocked) }
                 withUnsafeCurrentTask { $0?.cancel() }
                 throw SdkError.codeRefused(code: ErrorCodes.tokenExpired)
             }
@@ -3168,7 +3188,6 @@ struct LoansListViewModelTests {
             source: LoansListSource(read: { try await desk.read(row) }),
             messages: ErrorMessageMapper(),
             logger: logger,
-            callbacks: LoansCallbacks(onSignInRequired: { Issue.record("Unexpected sign-in") }),
         )
         await model.onEvent(.appeared)
         #expect(model.state == .loaded([row]))
@@ -3177,6 +3196,12 @@ struct LoansListViewModelTests {
         await Task { await model.onEvent(.appeared) }.value
         #expect(model.state == .loaded([row]))
         #expect(logger.entries.isEmpty)
+
+        // The next eligible Report must be first in the queue, with no stale sign-in ahead.
+        await model.onEvent(.appeared)
+        await model.onEvent(.reportClicked)
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .report(nil))
     }
 }
 """

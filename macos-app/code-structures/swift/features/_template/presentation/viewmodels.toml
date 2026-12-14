@@ -46,7 +46,7 @@ enum has no `default`, so a new intent is a compile error.
 
 [template]
 access = "internal"
-name_pattern = "{Screen}ViewModel, {Feature}HistoryUiState, {Feature}HistoryUiEvent, {Feature}HistoryViewModel"
+name_pattern = "{Screen}ViewModel, {Feature}HistoryUiState, {Feature}HistoryUiEvent, {Feature}HistoryUiEffect, {Feature}HistoryViewModel"
 mutability = "mutable state behind private(set)"
 body = """
 @Observable @MainActor
@@ -240,6 +240,12 @@ nonisolated enum {Feature}HistoryUiEvent: Equatable, Sendable {
     case reportClicked
 }
 
+/// Navigation requests consumed once by the Route.
+nonisolated enum {Feature}HistoryUiEffect: Equatable, Sendable {
+    case signInRequired
+    case report(CorrelationId?)
+}
+
 @Observable @MainActor
 final class {Feature}HistoryViewModel {
     private(set) var state: {Feature}HistoryUiState = .loading
@@ -248,7 +254,7 @@ final class {Feature}HistoryViewModel {
     private let read: @MainActor (LoanId) async throws -> UiText?
     private let messages: ErrorMessageMapper
     private let logger: Logger
-    private let callbacks: {Feature}Callbacks
+    private let effectQueue = EffectQueue<{Feature}HistoryUiEffect>()
 
     @ObservationIgnored private var readGeneration = 0
 
@@ -257,13 +263,21 @@ final class {Feature}HistoryViewModel {
         read: @escaping @MainActor (LoanId) async throws -> UiText?,
         messages: ErrorMessageMapper,
         logger: Logger,
-        callbacks: {Feature}Callbacks,
     ) {
         self.loanId = loanId
         self.read = read
         self.messages = messages
         self.logger = logger
-        self.callbacks = callbacks
+    }
+
+    /// Opens a stream over the same queue the Route collects.
+    func effects() -> AsyncStream<{Feature}HistoryUiEffect> {
+        effectQueue.stream()
+    }
+
+    /// Claims each effect and starts its action in one main-actor turn.
+    func effects(_ perform: @MainActor ({Feature}HistoryUiEffect) async -> Void) async {
+        await effectQueue.collect(perform)
     }
 
     /// Accepts appearance and only the actions offered by the current failure.
@@ -276,11 +290,11 @@ final class {Feature}HistoryViewModel {
             guard case .failed(_, true, _) = state else { return }
             await load()
         case .reportClicked:
-            if state.offersReport { callbacks.onReport(nil) }
+            if state.offersReport { effectQueue.send(.report(nil)) }
         }
     }
 
-    /// Only the newest live read may update the window or call the shell.
+    /// Only the newest live read may update the window or queue an effect.
     private func load() async {
         guard !Task.isCancelled else { return }
         readGeneration += 1
@@ -310,7 +324,7 @@ final class {Feature}HistoryViewModel {
         logger.log(.featureActionFailed, [.errorCode(sdkError.code)])
         if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
             state = .loading
-            callbacks.onSignInRequired()
+            effectQueue.send(.signInRequired)
             return
         }
         state = .failed(
@@ -454,13 +468,13 @@ implementations = [
     "the preview model: the SDK's surface fake, the preview table and a RecordingLogger",
     "the test model: hand-built fakes, one of which can fail on the next call",
 ]
-wiring = "{Feature}Dependencies.makeViewModel(id:) constructs it; the Route owns the instance with @State and passes it into the Screen"
+wiring = "{Feature}Dependencies.makeViewModel(id:) constructs it; the Route owns the instance with @State and passes values into the Screen"
 notes = """
 The view model never constructs a dependency and never reads one from the environment. A test
 builds it with three fakes and no renderer, which is the point of keeping AppKit and SwiftUI out of
 this file. The feature's dependencies struct is the single factory, so a new dependency reaches one
-place. A callback the model must call (a cross-feature move) arrives as a closure in `init`, not
-through a global router. The renewals window receives its surface calls as the feature's
+place. The model emits typed navigation effects. The Route alone collects them and invokes
+the shell callbacks. The renewals window receives its surface calls as the feature's
 `RenewalDetailSource`, whose live value forwards each call to `Approvals` unchanged (D4); the value
 exists so a DEBUG UI-test fixture scripts the window without an SDK call.
 """
@@ -561,7 +575,7 @@ cases = [
     "an event that arrives while a read is in flight is handled after the read, never interleaved",
     "a second approve before the first finishes is ignored because the state is no longer review-ready",
     "a cancellation leaves the loading state unchanged and shows no banner",
-    "an unauthorised error raises onSignInRequired and never shows the backend text",
+    "an unauthorised error outside the sign-in form emits signInRequired and never shows the backend text",
     "a surface that returns an empty page becomes the empty state, not review with no rows",
     "a stale renewal becomes expired rather than an error, and an already-decided one is not an error",
     "a decision before the review is acknowledged is ignored, so no single click decides",
@@ -889,12 +903,13 @@ history_output_example = """
 // ## Provides
 // - `RenewalHistoryUiState`: the history window's loading, loaded, empty and failed states
 // - `RenewalHistoryUiEvent`: appearance, Retry and Report
+// - `RenewalHistoryUiEffect`: sign-in and Report navigation
 // - `RenewalHistoryViewModel`: the observable model the history Route owns with `@State`
 //
 // ## Related Files
 // - `../Windows/RenewalDetailRoute.swift`: `RenewalHistoryRoute`, which renders this model
 // - `../Dependencies/RenewalsDependencies.swift`: the history read and the factory that builds it
-// - `../Navigation/RenewalsCallbacks.swift`: the sign-in and Report callbacks the model calls
+// - `../Navigation/RenewalsCallbacks.swift`: the callbacks the Route runs for effects
 //
 // ## Architecture Layer: Presentation (feature)
 // ## Bounded Context: renewals
@@ -962,6 +977,12 @@ nonisolated enum RenewalHistoryUiEvent: Equatable, Sendable {
     case reportClicked
 }
 
+/// Navigation requests consumed once by the Route.
+nonisolated enum RenewalHistoryUiEffect: Equatable, Sendable {
+    case signInRequired
+    case report(CorrelationId?)
+}
+
 /// The read-only renewal history model.
 ///
 /// Purpose: Reads one loan's renewal count through the history read the feature's dependencies
@@ -978,7 +999,7 @@ nonisolated enum RenewalHistoryUiEvent: Equatable, Sendable {
 /// - `reportClicked`: hands a failure that offers Report to the shell's support route
 ///
 /// Effects Emitted:
-/// - none: the model calls the shell's `onSignInRequired` and `onReport` callbacks directly
+/// - `signInRequired` after authentication refusal and `report(nil)` on eligible Report
 ///
 /// Surfaces Used: the read `RenewalsDependencies.history(for:)` supplies, which awaits the first
 /// loaded snapshot of `Loans.desk` once per load.
@@ -991,7 +1012,7 @@ nonisolated enum RenewalHistoryUiEvent: Equatable, Sendable {
 /// newer one.
 ///
 /// Error Handling: `UNAUTHENTICATED` and `TOKEN_EXPIRED` log once with the code, return the window
-/// to `.loading` and call `onSignInRequired`; every other `SdkError` logs once with its code and
+/// to `.loading` and emit `signInRequired`; every other `SdkError` logs once with its code and
 /// becomes `.failed` through the injected `ErrorMessageMapper`, with `retryable` from the error
 /// and `unknownCode` when the table does not know the code; an error that is not an `SdkError`
 /// logs once with `ErrorCodes.internal`, the registry's `INTERNAL`, and shows
@@ -1013,7 +1034,7 @@ final class RenewalHistoryViewModel {
     private let read: @MainActor (LoanId) async throws -> UiText?
     private let messages: ErrorMessageMapper
     private let logger: Logger
-    private let callbacks: RenewalsCallbacks
+    private let effectQueue = EffectQueue<RenewalHistoryUiEffect>()
 
     @ObservationIgnored private var readGeneration = 0
 
@@ -1022,13 +1043,21 @@ final class RenewalHistoryViewModel {
         read: @escaping @MainActor (LoanId) async throws -> UiText?,
         messages: ErrorMessageMapper,
         logger: Logger,
-        callbacks: RenewalsCallbacks,
     ) {
         self.loanId = loanId
         self.read = read
         self.messages = messages
         self.logger = logger
-        self.callbacks = callbacks
+    }
+
+    /// Opens a stream over the same queue the Route collects.
+    func effects() -> AsyncStream<RenewalHistoryUiEffect> {
+        effectQueue.stream()
+    }
+
+    /// Claims each effect and starts its action in one main-actor turn.
+    func effects(_ perform: @MainActor (RenewalHistoryUiEffect) async -> Void) async {
+        await effectQueue.collect(perform)
     }
 
     /// Accepts appearance and only the actions offered by the current failure.
@@ -1041,11 +1070,11 @@ final class RenewalHistoryViewModel {
             guard case .failed(_, true, _) = state else { return }
             await load()
         case .reportClicked:
-            if state.offersReport { callbacks.onReport(nil) }
+            if state.offersReport { effectQueue.send(.report(nil)) }
         }
     }
 
-    /// Only the newest live read may update the window or call the shell.
+    /// Only the newest live read may update the window or queue an effect.
     private func load() async {
         guard !Task.isCancelled else { return }
         readGeneration += 1
@@ -1076,7 +1105,7 @@ final class RenewalHistoryViewModel {
         logger.log(.featureActionFailed, [.errorCode(sdkError.code)])
         if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
             state = .loading
-            callbacks.onSignInRequired()
+            effectQueue.send(.signInRequired)
             return
         }
         state = .failed(
@@ -1098,6 +1127,7 @@ sign_in_output_example = """
 // - `SignInStep`: the step the sign-in form shows
 // - `SignInNotice`: the inline hint or failure, with the failure's Report details
 // - `SignInUiEvent`: Send code, Verify, Send a new code and Report
+// - `SignInUiEffect`: the support request with its optional reference
 // - `SignInViewModel`: the observable model the sign-in Route owns with `@State`
 //
 // ## Related Files
@@ -1208,6 +1238,11 @@ nonisolated enum SignInUiEvent: Equatable, Sendable {
     case reportClicked
 }
 
+/// Navigation requests consumed once by the Route.
+nonisolated enum SignInUiEffect: Equatable, Sendable {
+    case report(CorrelationId?)
+}
+
 /// The Settings sign-in model.
 ///
 /// Purpose: The destination the shell opens after an `UNAUTHENTICATED` or `TOKEN_EXPIRED` refusal.
@@ -1221,7 +1256,7 @@ nonisolated enum SignInUiEvent: Equatable, Sendable {
 /// Events Handled: Send code and Verify submit the current input, Start over returns to the
 /// phone step and Report forwards the reference only for an eligible failure.
 ///
-/// Effects Emitted: none. Report calls the shell through the injected callback.
+/// Effects Emitted: `report(reference)` for an eligible Report request.
 ///
 /// Surfaces Used: `Members.signIn(phone:)` and `Members.verifyOtp(challenge:code:)`, once per
 /// submit.
@@ -1229,7 +1264,8 @@ nonisolated enum SignInUiEvent: Equatable, Sendable {
 /// Error Handling: a number that is not E.164 or a code that is not
 /// `KernelConstants.otpCodeLength` digits stays on its step with the inline hint and makes no
 /// call; a code the SDK refused as wrong or expired (`UNAUTHENTICATED` or `TOKEN_EXPIRED`) stays
-/// on the code step with the wrong-code hint and is never a sign-out. Any other failure of either
+/// on the code step with the wrong-code hint. The same codes on Send code keep the phone
+/// step and use the mapped inline failure without opening sign-in again. Any other failure of either
 /// call logs `.featureActionFailed` once, with the challenge's correlation reference for a Verify
 /// failure and then the error code, the SDK's own or `ErrorCodes.internal` for an error that is
 /// not an `SdkError`, and becomes `.failed` with that reference:
@@ -1237,7 +1273,7 @@ nonisolated enum SignInUiEvent: Equatable, Sendable {
 /// `ErrorMessageMapper` with `retryable` from the error and `unknownCode` when the table does not
 /// know the code, and an error that is not an `SdkError` shows `CoreUIStrings.genericError` as
 /// unknown. A Send code failure has no challenge, so its reference is nil. Send code and Verify
-/// stay available to submit again, and Report hands the failure's reference to `onReport` when it
+/// stay available to submit again, and Report emits the failure's reference when the failure
 /// is not retryable or its code is unknown.
 ///
 /// Cancellation: a call whose task was cancelled changes nothing, whether it returns or throws,
@@ -1263,7 +1299,7 @@ final class SignInViewModel {
     private let members: Members
     private let messages: ErrorMessageMapper
     private let logger: Logger
-    private let onReport: @MainActor (CorrelationId?) -> Void
+    private let effectQueue = EffectQueue<SignInUiEffect>()
 
     /// The refusal codes that mean the typed code was wrong or has expired.
     private static let wrongCodeRefusals: Set<ErrorCode> = [
@@ -1275,12 +1311,20 @@ final class SignInViewModel {
         members: Members,
         messages: ErrorMessageMapper,
         logger: Logger,
-        onReport: @escaping @MainActor (CorrelationId?) -> Void,
     ) {
         self.members = members
         self.messages = messages
         self.logger = logger
-        self.onReport = onReport
+    }
+
+    /// Opens a stream over the same queue the Route collects.
+    func effects() -> AsyncStream<SignInUiEffect> {
+        effectQueue.stream()
+    }
+
+    /// Claims each effect and starts its action in one main-actor turn.
+    func effects(_ perform: @MainActor (SignInUiEffect) async -> Void) async {
+        await effectQueue.collect(perform)
     }
 
     /// Handles each form intent through the same entry while the form is available.
@@ -1346,7 +1390,7 @@ final class SignInViewModel {
     /// failure that offers only a new submit ignores the intent.
     private func report() {
         guard let notice, notice.offersReport else { return }
-        onReport(notice.reference)
+        effectQueue.send(.report(notice.reference))
     }
 
     /// Logs a failed call once and shows its text with the Report details; a cancelled call
@@ -1386,7 +1430,7 @@ loans_list_output_example = """
 // Reads the desk once on appearance and once per requested retry.
 //
 // ## Provides
-// - `LoansListUiState` and `LoansListUiEvent`: the list states and actions
+// - `LoansListUiState`, `LoansListUiEvent` and `LoansListUiEffect`: states, intents and navigation
 // - `LoansListViewModel`: the observable model the Route owns
 //
 // ## Related Files
@@ -1397,6 +1441,16 @@ loans_list_output_example = """
 // ## Architecture Layer: Presentation (feature)
 // ## Bounded Context: loans
 // ## Swift Package: {Project}FeatureLoans
+// ## Team: {Project} Team
+//
+// Created_on: 14th-Dec-2026
+// Created_by: Sample Developer
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
 //
 import Foundation
 import Observation
@@ -1416,13 +1470,28 @@ nonisolated enum LoansListUiState: Equatable, Sendable {
         guard case .failed(_, let retryable, let unknownCode) = self else { return false }
         return !retryable || unknownCode
     }
+
+    #if DEBUG
+    /// The synthetic row shared by all loaded desk previews.
+    static var previewLoaded: Self? {
+        LoanId(rawValue: "LN-1042").map { id in
+            .loaded([.init(loanId: id, memberReference: "M-1042")])
+        }
+    }
+    #endif
 }
 
-/// The desk read and the two actions a failure may offer.
+/// Appearance, Retry from an empty or retryable state, and Report from an eligible failure.
 nonisolated enum LoansListUiEvent: Equatable, Sendable {
     case appeared
     case retryClicked
     case reportClicked
+}
+
+/// Navigation requests consumed once by the Route.
+nonisolated enum LoansListUiEffect: Equatable, Sendable {
+    case signInRequired
+    case report(CorrelationId?)
 }
 
 /// The loans list model.
@@ -1433,10 +1502,10 @@ nonisolated enum LoansListUiEvent: Equatable, Sendable {
 ///
 /// UI State: `LoansListUiState` starts at `.loading`, then becomes loaded, empty or failed.
 ///
-/// Events Handled: `appeared` reads once, `retryClicked` repeats a retryable read once and
+/// Events Handled: `appeared` reads once, `retryClicked` refreshes an empty list or retries once and
 /// `reportClicked` requests support for a non-retryable failure or an unknown code.
 ///
-/// Effects Emitted: none. The model calls the shell's sign-in and Report callbacks directly.
+/// Effects Emitted: `signInRequired` after authentication refusal and `report(nil)` on Report.
 ///
 /// Surfaces Used: `LoansListSource` reads `Loans.desk` or the fixture's scripted rows.
 ///
@@ -1453,7 +1522,7 @@ final class LoansListViewModel {
     private let source: LoansListSource
     private let messages: ErrorMessageMapper
     private let logger: Logger
-    private let callbacks: LoansCallbacks
+    private let effectQueue = EffectQueue<LoansListUiEffect>()
 
     @ObservationIgnored private var readGeneration = 0
 
@@ -1461,29 +1530,39 @@ final class LoansListViewModel {
         source: LoansListSource,
         messages: ErrorMessageMapper,
         logger: Logger,
-        callbacks: LoansCallbacks,
     ) {
         self.source = source
         self.messages = messages
         self.logger = logger
-        self.callbacks = callbacks
     }
 
-    /// Accepts appearance and only the actions offered by the current failure.
+    /// Opens a stream over the same queue the Route collects.
+    func effects() -> AsyncStream<LoansListUiEffect> {
+        effectQueue.stream()
+    }
+
+    /// Claims each effect and starts its action in one main-actor turn.
+    func effects(_ perform: @MainActor (LoansListUiEffect) async -> Void) async {
+        await effectQueue.collect(perform)
+    }
+
+    /// Accepts appearance and the recovery actions the current state offers.
     func onEvent(_ event: LoansListUiEvent) async {
         guard !Task.isCancelled else { return }
         switch event {
         case .appeared:
             await load()
         case .retryClicked:
-            guard case .failed(_, true, _) = state else { return }
-            await load()
+            switch state {
+            case .empty, .failed(_, true, _): await load()
+            case .loading, .loaded, .failed: return
+            }
         case .reportClicked:
-            if state.offersReport { callbacks.onReport(nil) }
+            if state.offersReport { effectQueue.send(.report(nil)) }
         }
     }
 
-    /// Only the newest live read may update the window or call the shell.
+    /// Only the newest live read may update the window or queue an effect.
     private func load() async {
         guard !Task.isCancelled else { return }
         readGeneration += 1
@@ -1514,7 +1593,7 @@ final class LoansListViewModel {
         logger.log(.featureActionFailed, [.errorCode(sdkError.code)])
         if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
             state = .loading
-            callbacks.onSignInRequired()
+            effectQueue.send(.signInRequired)
             return
         }
         state = .failed(
