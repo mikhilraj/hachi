@@ -4610,8 +4610,8 @@ def ledger_statuses(ctx, relative):
     return statuses
 
 
-_CITATION_JOIN = re.compile(r"\s*(?:[,;]\s*)?(?:(?:and(?:/or)?|or)\b|[&/+])\s*|\s*[,;]\s*", re.I)
-_CITATION_STYLES = ("**", "__", "*", "_", "`")
+_CITATION_JOIN = re.compile(r"\s*(?:[,;]\s*)?(?:(?:and(?:\s*/\s*or)?|or)\b|[&/+])\s*|\s*[,;]\s*", re.I)
+_CITATION_STYLE = re.compile(r"[*_`]*")
 
 
 def _citation_groups(text, start):
@@ -4631,16 +4631,17 @@ def _citation_groups(text, start):
 def _following_citations(line, marker, limit):
     """Read one citation list and return its ids and absolute end offset."""
     start = marker.end()
-    for style in _CITATION_STYLES:
-        if line.startswith(style, start) and line.endswith(style, 0, marker.start()):
-            start += len(style)
-            break
+    style = _CITATION_STYLE.match(line, start)
+    if line.endswith(style.group()[::-1], 0, marker.start()):
+        start = style.end()
     text = line[start:limit]
     ids, end = [], 0
     pos = len(text) - len(text.lstrip())
     while pos < len(text):
-        style = next((s for s in _CITATION_STYLES if text.startswith(s, pos)), "")
-        pos += len(style)
+        pos = _CITATION_STYLE.match(text, pos).end()
+        linked = text.startswith("[", pos)
+        if linked:
+            pos = _CITATION_STYLE.match(text, pos + 1).end()
         if cite := LEDGER_CITE.match(text, pos):
             ids.append(cite.group(1))
             end = cite.end()
@@ -4655,8 +4656,13 @@ def _following_citations(line, marker, limit):
                     break
             if end <= pos:
                 break
-        if style and text.startswith(style, end):
-            end += len(style)
+        end = _CITATION_STYLE.match(text, end).end()
+        if linked and text.startswith("](", end):
+            # Skip the entire link destination, including balanced parentheses.
+            destination = next(_citation_groups(text, end + 1), None)
+            if not destination:
+                break
+            end = _CITATION_STYLE.match(text, destination[1]).end()
         join = _CITATION_JOIN.match(text, end)
         if not join:
             break
@@ -4947,9 +4953,9 @@ def template_files(ctx):
             full = os.path.join(dirpath, name)
             if os.path.islink(full):
                 continue
-            # A Finder or editor dotfile is not part of the template set (.DS_Store and the
-            # like); .gitkeep is, because it carries the empty-folder skeleton the app copies.
-            if name.startswith(".") and name != ".gitkeep":
+            # Hidden templates, including .gitkeep, belong to the onboarding plan.
+            if (name in {".DS_Store", "Thumbs.db", "desktop.ini", ".git"}
+                    or name.startswith("._") or name.endswith((".swp", ".swo", ".tmp", "~"))):
                 continue
             relative = Path(os.path.relpath(full, str(root))).as_posix()
             if relative == "onboarding.toml":
@@ -5588,7 +5594,7 @@ class _DeclType:
     __slots__ = ("name", "kind", "lang", "target", "bases", "enclosing", "members", "fields",
                  "funcs", "cases", "statics", "inits", "required", "defaults", "body", "start",
                  "end", "complete", "concrete", "file", "line", "excerpt", "exported", "receiver",
-                 "abstract")
+                 "abstract", "namespace")
 
     def __init__(self, name, kind, lang, target):
         self.name = name
@@ -5616,6 +5622,7 @@ class _DeclType:
         self.exported = True
         self.receiver = None
         self.abstract = False
+        self.namespace = ""
 
 
 def _decl_quote_is_string(lang):
@@ -5675,7 +5682,7 @@ _DECL_TS_REGEX = re.compile(
     r"|[^/\\[\r\n\u2028\u2029])+/[a-zA-Z]*"
 )
 _DECL_TS_WORD = re.compile(r"[\w$]+")
-_DECL_TS_IDENTIFIER = r"[A-Za-z_$][\w$]*"
+_DECL_TS_IDENTIFIER = r"(?:[^\W\d]|\$)[\w$]*"
 _DECL_TS_TYPE_NAME = r"\$*[A-Z][\w$]*"
 _DECL_TS_EXTENDS = re.compile(r"(?<![\w$])extends(?![\w$])")
 _DECL_TS_NUMBER = re.compile(
@@ -6251,6 +6258,8 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                         scope.var_decl = None
                     value_expression()
                     blank(i, regex.end())
+                    if declaration_tokens and not interp_stack:
+                        out[regex.end() - 1] = "0"
                     ts_previous = "literal"
                     ts_label = False
                     ts_token_end = i = regex.end()
@@ -6835,8 +6844,11 @@ def _decl_type_application_end(text, pos):
 
 
 def _decl_calls(text, callee_pattern):
-    """Match a callee and the opening parenthesis after any type arguments."""
+    """Match an unqualified callee and the opening parenthesis after any type arguments."""
     for match in re.finditer(callee_pattern + r"\s*(?=[(<])", text):
+        # Comments are masked to spaces, including after a qualifying dot or ::.
+        if text[:match.start()].rstrip().endswith((".", "::")):
+            continue
         pos = match.end()
         if text[pos] == "<":
             pos = _decl_type_application_end(text, pos)
@@ -6845,7 +6857,7 @@ def _decl_calls(text, callee_pattern):
 
 
 def _decl_constructor_calls(text, name_pattern):
-    return _decl_calls(text, r"(?<![.\w`])(" + name_pattern + r")")
+    return _decl_calls(text, r"(?<![\w`])(" + name_pattern + r")")
 
 
 def _decl_top_lines(body):
@@ -7021,7 +7033,7 @@ def _decl_is_private(text, keyword, lang):
 
 
 _DECL_SPACE = re.compile(r"\s*")
-_DECL_KOTLIN_SEGMENT = r"(?:[A-Za-z_]\w*|`[^`\n]+`)"
+_DECL_KOTLIN_SEGMENT = r"(?:[^\W\d]\w*|`[^`\n]+`)"
 _DECL_KOTLIN_DECL_NAME = r"(?=[A-Z`])" + _DECL_KOTLIN_SEGMENT
 _DECL_KOTLIN_TYPE_NAME = r"(?:[A-Z]\w*|`[A-Z][^`\n]*`)"
 _DECL_KOTLIN_ANNOTATION = re.compile(
@@ -7202,6 +7214,15 @@ def _decl_ts_namespace_at(spans, pos):
     return ".".join(name for start, end, name in spans if start < pos < end)
 
 
+def _decl_ts_imported_name(name, aliases):
+    """A star import removes the module prefix. A named import renames only the root."""
+    root, dot, member = name.partition(".")
+    original = aliases.get(root, root)
+    if original is None:
+        return member if dot else name
+    return original + dot + member
+
+
 def _decl_ts_resolve(name, namespace, visible):
     """Prefer a declaration in the enclosing namespace over a global homonym."""
     while namespace:
@@ -7289,7 +7310,9 @@ def _decl_ts_continues(text):
     ))
 
 
-_DECL_TS_LEADING_OPERATOR = re.compile(r"[.(\[*/%^|&?:<]|\+(?!\+)|-(?!-)")
+_DECL_TS_LEADING_OPERATOR = re.compile(
+    r"[.(\[?:]|[!=]==?|>>>?|<<|[<>]=?|\*\*|&&|\|\||[*/%^|&]|\+(?!\+)|-(?!-)|(?:in|instanceof)\b"
+)
 
 
 def _decl_ts_member_heads(body, separators):
@@ -7319,13 +7342,8 @@ def _decl_ts_member_heads(body, separators):
             yield offset, match, pos
 
 
-def _decl_ts_callable_field(field):
-    """Classify the whole initializer, falling back to an uninitialized field's type."""
-    first = next(_decl_top_parts(field, "="), None)
-    if not first:
-        return False
-    end = len(first[1])
-    value = (field[end + 1:] if end < len(field) else field.removeprefix(":")).strip()
+def _decl_ts_callable_expression(value):
+    """Recognize a function or arrow, including grouping and callable-preserving suffixes."""
     while value.startswith("(") and _decl_group_end(value, 0, 1) == len(value):
         value = value[1:-1].strip()
     value = re.sub(r"^async\s+", "", value)
@@ -7334,16 +7352,43 @@ def _decl_ts_callable_field(field):
     if params is None:
         return False
     tail = _decl_ts_signature_tail(value, params)
-    if function:
-        if tail is None:
-            return False
-        if value.startswith(":", tail):
-            tail = value.find("{", tail)
-        return (tail >= 0 and value.startswith("{", tail) and value.endswith("}")
-                and _decl_brace_body(value, tail)[2] == len(value))
     if tail is None:
-        return bool(re.match(_DECL_TS_IDENTIFIER + r"\s*=>", value))
-    return bool(re.match(r"(?::[^=]+)?=>", value[tail:]))
+        return not function and bool(re.match(_DECL_TS_IDENTIFIER + r"\s*=>", value))
+    if function:
+        # The signature walker skips object return types before the executable body.
+        end = _decl_generic_scope_end(value, params, "typescript")
+        if not value[:end].endswith("}"):
+            return False
+    elif re.match(r"(?::[^=]+)?=>", value[tail:]):
+        return True
+    elif params == 0:
+        grouped, _ = _decl_balanced(value, 0)
+        if not _decl_ts_callable_expression(grouped.strip()):
+            return False
+        end = tail
+    else:
+        return False
+    suffix = value[end:].strip()
+    while bind := re.match(r"\.\s*bind\s*(?=\()", suffix):
+        after = _decl_group_end(suffix, bind.end(), 1)
+        if after is None:
+            return False
+        suffix = suffix[after:].strip()
+    if assertion := re.match(r"(?:as|satisfies)\s+", suffix):
+        return _decl_ts_callable_expression(suffix[assertion.end():])
+    return not suffix
+
+
+def _decl_ts_callable_field(field):
+    """A callable annotation can give a referenced function its field signature."""
+    first = next(_decl_top_parts(field, "="), None)
+    if not first:
+        return False
+    annotation = first[1].removeprefix(":").strip()
+    value = field[len(first[1]) + 1:].strip()
+    if not value or _DECL_TS_QUALIFIED.fullmatch(value):
+        return bool(annotation) and _decl_ts_callable_expression(annotation)
+    return _decl_ts_callable_expression(value)
 
 
 def _decl_typescript_members(declaration, body):
@@ -7413,13 +7458,6 @@ def _decl_parse(code, lang):
     elif lang == "typescript":
         namespaces = _decl_ts_namespaces(cleaned)
         aliases = {alias: name for name, alias, _ in _decl_ts_imports(cleaned) if alias}
-
-        def imported_base(base):
-            # Only a namespace import removes a module prefix from the exported name.
-            root, dot, member = base.partition(".")
-            if root in aliases and aliases[root] is None and dot:
-                return member
-            return aliases.get(base) or base
 
         name_group = r"(?P<name>" + _DECL_TS_TYPE_NAME + ")"
         patterns.append(_DECL_TS_NOMINAL)
@@ -7634,7 +7672,7 @@ def _decl_parse(code, lang):
             elif lang == "typescript" and match.groupdict().get("kind") == "type":
                 base = _decl_ts_alias_target(cleaned, assignment + 1)
                 if base:
-                    declaration.bases.add(imported_base(base))
+                    declaration.bases.add(_decl_ts_imported_name(base, aliases))
             elif lang == "typescript" and kind in ("class", "interface"):
                 opened, bases = _decl_ts_header(cleaned, match.end())
                 if name == _DECL_TS_ANONYMOUS and (opened is None or not bases):
@@ -7644,7 +7682,9 @@ def _decl_parse(code, lang):
                     declaration.body = body
                     declaration.start, declaration.end = opened, ended
                     # Resolve snippet-local aliases before merging declarations across files.
-                    declaration.bases.update(imported_base(base) for base, _ in bases if base != name)
+                    declaration.bases.update(
+                        _decl_ts_imported_name(base, aliases) for base, _ in bases if base != name
+                    )
             elif kind not in ("typealias", "type"):
                 body, opened, ended = _decl_brace_body(cleaned, match.end())
                 declaration.body = body
@@ -7835,9 +7875,9 @@ def _decl_parse(code, lang):
                                 required.add(field.group(1))
                         declaration.inits.append((labels, required))
             elif lang == "typescript":
-                namespace = _decl_ts_namespace_at(namespaces, match.start())
-                if namespace and name != _DECL_TS_ANONYMOUS:
-                    declaration.name = namespace + "." + name
+                declaration.namespace = _decl_ts_namespace_at(namespaces, match.start())
+                if declaration.namespace and name != _DECL_TS_ANONYMOUS:
+                    declaration.name = declaration.namespace + "." + name
                 _decl_typescript_members(declaration, body)
             elif lang == "python":
                 for line in _decl_top_lines(body):
@@ -7923,6 +7963,9 @@ def _decl_table_at(text, position):
 _DECL_TRIPLE = re.compile(
     r"(?ms)^([ \t]*)([A-Za-z0-9_.-]+)[ \t]*=[ \t]*(?P<delim>'''|\"\"\")(?P<body>.*?)(?P=delim)"
 )
+_DECL_FENCE = re.compile(
+    r"(?ms)^[ \t]*(?:```|~~~)([A-Za-z0-9_+#.-]*)[^\n]*\n(.*?)(?:^[ \t]*(?:```|~~~)[ \t]*$)"
+)
 _DECL_SINGLE = re.compile(r"^([ \t]*)([A-Za-z0-9_.-]+)[ \t]*=[ \t]*(.*)$")
 _DECL_QUOTED = re.compile(r'"((?:\\.|[^"\\])*)"|\'([^\']*)\'')
 _DECL_HEADER = re.compile(r"^\s*\[\[?([^\]]+?)\]\]?\s*(?:#.*)?$")
@@ -7948,13 +7991,19 @@ def _decl_example_key(key, segments):
     ))
 
 
-def _decl_normalize_placeholders(text):
+def _decl_normalize_placeholders(text, *, surrounding_code=False):
     """Keep compact named imports intact, including those in fenced snippets."""
     if "import" not in text or not DECLARATIONS_PLACEHOLDER.search(text):
         return DECLARATIONS_PLACEHOLDER.subn("Placeholder", text)
-    # Backtick fences would otherwise hide their contents as template strings.
-    source = re.sub(r"(?m)^[ \t]*```", lambda m: " " * len(m.group()), text)
-    imports = {pos for _, _, pos in _decl_ts_imports(_decl_clean(source, "typescript"))}
+    # A quote or comment in prose (or another fence) cannot change a sample's lexer state.
+    # Collect positions against the original value before replacing any placeholders.
+    spans = [fence.span(2) for fence in _DECL_FENCE.finditer(text)]
+    if not spans or surrounding_code:
+        spans.append((0, len(text)))
+    imports = set()
+    for left, right in spans:
+        source = _decl_clean(text[left:right], "typescript")
+        imports.update(left + pos for _, _, pos in _decl_ts_imports(source))
     count = 0
 
     def normalize(match):
@@ -7993,7 +8042,6 @@ def _decl_snippets(path, rel, target, target_langs):
         if DECLARATIONS_WRONG_TEXT.search(head):
             wrong = True
         excerpt = bool(DECLARATIONS_EXCERPT.search(body))
-        body, placeholders = _decl_normalize_placeholders(body)
         # Whether this key holds code, independently of whether the value happens to contain a
         # Markdown fence. A fence used to replace the surrounding code, but for a code key the
         # whole value is code in the target's language: a fenced block inside it is a sample
@@ -8004,10 +8052,7 @@ def _decl_snippets(path, rel, target, target_langs):
             or key in ("bad", "good", "wrong", "correct", "incorrect", "right")
         )
         contexts = []
-        fences = list(re.finditer(
-            r"(?ms)^[ \t]*(?:```|~~~)([A-Za-z0-9_+#.-]*)[^\n]*\n(.*?)(?:^[ \t]*(?:```|~~~)[ \t]*$)",
-            body
-        ))
+        fences = list(_DECL_FENCE.finditer(body))
         if fences:
             for fence in fences:
                 info = fence.group(1).lower()
@@ -8037,6 +8082,7 @@ def _decl_snippets(path, rel, target, target_langs):
         else:
             contexts.append((None, "prose", line, body))
         for lang, context, context_line, code in contexts:
+            code, placeholders = _decl_normalize_placeholders(code, surrounding_code=context.startswith("key:"))
             reason = _decl_manifest_reason(code, key, rel)
             if reason:
                 out.append(_DeclSnippet(target, None, rel, context_line, code, key, table,
@@ -8469,6 +8515,7 @@ def _decl_generic_types(cleaned, lang, *, type_arrows=(), method_params=()):
         identifier = _DECL_TS_IDENTIFIER
     boundary = r"(?<![\w$])" if ts else r"(?<![\w`])"
     token = re.compile(boundary + identifier)
+    type_path = re.compile(boundary + _DECL_TS_QUALIFIED.pattern) if ts else token
     # A declaration binds only the leading name of each top-level parameter.
     # Nested function signatures can introduce their own parameters inside a type list.
     # A keyword in one language can be a callable name in another, e.g.
@@ -8485,7 +8532,7 @@ def _decl_generic_types(cleaned, lang, *, type_arrows=(), method_params=()):
     header = re.compile(boundary + r"(?:" + head + r")\s*<")
     declarations = {
         match.end() - 1: match for match in header.finditer(cleaned)
-        if not ts or not cleaned[:match.start()].rstrip().endswith(".")
+        if not ts or not cleaned[:match.start()].rstrip().endswith((".", "#"))
     }
     extension_scopes = {}
     if lang == "swift":
@@ -8551,12 +8598,9 @@ def _decl_generic_types(cleaned, lang, *, type_arrows=(), method_params=()):
         if pos < end:
             continue  # The enclosing list already collected these uses.
         end = after
-        for match in token.finditer(cleaned, pos + 1, end - 1):
-            name = match.group().strip("`")
-            if not _decl_type_ok(name, lang):
-                continue
-            # As in a top-level type annotation, a qualified path names its root.
-            # A nested argument of that path is a new, independent type position.
+        for match in type_path.finditer(cleaned, pos + 1, end - 1):
+            name = "".join(match.group().split()) if ts else match.group().strip("`")
+            # Only the root starts a path. Nested type arguments start their own paths.
             if cleaned[:match.start()].rstrip().endswith((".", "::")):
                 continue
             # `Iterator<Item = Element>` binds an associated type on the left.
@@ -8713,7 +8757,8 @@ def _decl_annotation_types(text, lang, source, member_bodies):
                     pos = suffix.end()  # A tuple label or a function type's parameter name.
                     continue
                 kind = "heritage" if ts and head.group() == "extends" and previous is None else context
-                uses.append((word.partition(".")[0].strip(), match.start(1), kind))
+                name = "".join(word.split()) if ts else word.partition(".")[0].strip()
+                uses.append((name, match.start(1), kind))
                 operand = False
             else:
                 break
@@ -8730,6 +8775,7 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None):
     heritage = []
     if lang == "typescript":
         namespaces = _decl_ts_namespaces(cleaned)
+        local_namespaces = {name.partition(".")[0] for _, _, name in namespaces}
         for head in _DECL_TS_NOMINAL.finditer(cleaned):
             opened, bases = _decl_ts_header(cleaned, head.end())
             heritage.extend(bases)
@@ -8754,26 +8800,43 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None):
     # `import Mod` / `import a.b as Mod` in Python make `Ns.call()` a module call, never a
     # static call on a type. The names are per snippet because one snippet may import another.
     module_bindings = set()
+    aliases = {}
     if lang == "python":
-        for match in re.finditer(
-            r"(?m)^\s*import\s+([A-Za-z_]\w*(?:\.\w+)*)\s+as\s+([A-Za-z_]\w*)", cleaned
-        ):
-            module_bindings.add(match.group(2))
-        for match in re.finditer(r"(?m)^\s*import\s+([A-Za-z_]\w*)", cleaned):
-            module_bindings.add(match.group(1))
+        # Plain imports bind the first component unless an alias replaces it.
+        statements = cleaned.replace("\\\n", " ")
+        for statement in re.finditer(r"(?m)(?:^|;)[ \t]*import[ \t]+([^;\n]+)", statements):
+            for clause in statement.group(1).split(","):
+                binding = re.fullmatch(r"\s*(\w+)(?:\s*\.\s*\w+)*(?:\s+as\s+(\w+))?\s*", clause)
+                if binding:
+                    module_bindings.add(binding.group(2) or binding.group(1))
     used_positions = set()
 
     def add(name, position, context):
-        if any(start <= position < end for start, end in generic_params.get(name, ())):
+        root, dot, member = name.partition(".")
+        if any(start <= position < end for start, end in generic_params.get(root, ())):
             return
-        if name.partition(".")[0] in module_bindings and context != "import":
+        if root in module_bindings and context != "import":
             return
+        if lang == "typescript" and context != "import":
+            if root in aliases:
+                if not dot:
+                    return  # The original binding is checked at the import site.
+                name = _decl_ts_imported_name(name, aliases)
+                root = name.partition(".")[0]
+            namespace = _decl_ts_namespace_at(namespaces, position)
+            if dot and context != "heritage":
+                # External framework paths still resolve through their root. A local
+                # namespace, however, must declare the particular member being used.
+                owner = _decl_ts_resolve(root, namespace, visible)
+                name = owner
+                if owner in local_namespaces or (owner in visible and visible[owner].kind == "namespace"):
+                    name += "." + member
+            else:
+                name = _decl_ts_resolve(name, namespace, visible)
         if not _decl_type_ok(name, lang):
             return
         if name in DECLARATIONS_PRIMITIVES.get(lang, ()):
             return
-        if lang == "typescript" and namespaces and context != "import":
-            name = _decl_ts_resolve(name, _decl_ts_namespace_at(namespaces, position), visible)
         used_positions.add(position)
         found.append((name, cleaned[:position].count("\n"), context))
 
@@ -8811,7 +8874,7 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None):
             add(match.group(1), match.start(1), "import")
         # A static call on a type (`Fixture.sdkConfig(`, `Issue.record(`) is a use of the
         # receiver. Ignore receivers that are themselves part of a qualified path.
-        for match, _ in _decl_calls(cleaned, r"(?<![.\w])([A-Z]\w*)\s*\.\s*([^\W\d]\w*|`\w+`)"):
+        for match, _ in _decl_calls(cleaned, r"(?<!\w)([A-Z]\w*)\s*\??\.\s*([^\W\d]\w*|`\w+`)"):
             qualified = match.group(1) + "." + match.group(2).strip("`")
             if qualified in allowed:
                 add(qualified, match.start(1), "ctor")
@@ -8844,7 +8907,7 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None):
             add(match.group(1).strip("`"), match.start(1), "metatype")
         # A static call or an extension declaration on a type (`TopUpAmountValidator.validate(`,
         # `fun Fine.toUiModel(`) is a use of the receiver; a qualified path is not.
-        receiver_call = r"(?<![.\w`])" + type_name + r"\s*\.\s*(" + _DECL_KOTLIN_SEGMENT + ")"
+        receiver_call = r"(?<![\w`])" + type_name + r"\s*\??\.\s*(" + _DECL_KOTLIN_SEGMENT + ")"
         for match, _ in _decl_calls(cleaned, receiver_call):
             owner, member = (part.strip("`") for part in match.groups())
             # A template can declare a nested constructor such as
@@ -8914,7 +8977,9 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None):
         for name, alias, position in _decl_ts_imports(cleaned):
             if name:
                 add(name, position, "import")
-            if alias:
+            if alias and name:
+                aliases[alias] = name
+            elif alias:
                 module_bindings.add(alias)
         for match in re.finditer(r"(?<![\w$])new\s+" + type_name, cleaned):
             add(match.group(1), match.start(1), "ctor")
@@ -8932,7 +8997,7 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None):
                 add(match.group(1), position, "call")
         # A static call on a type (`AudioEncoder.isConfigSupported(`) is a use of the receiver;
         # `add` drops a name a namespace import binds, because that name is a module.
-        for match, _ in _decl_calls(cleaned, r"(?<![.\w$])" + type_name + r"(\s*)\.\s*" + _DECL_TS_IDENTIFIER):
+        for match, _ in _decl_calls(cleaned, r"(?<![\w$])" + type_name + r"(\s*)\??\.\s*" + _DECL_TS_IDENTIFIER):
             # A masked regex can have its own .test(), immediately after a UMD declaration.
             gap = code[match.start(2):match.end(2)]
             if gap.strip() and _decl_strip_comments(gap, lang).strip():
@@ -8956,7 +9021,7 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None):
                 add(match.group(1), match.start(1), "ctor")
         for match in re.finditer(r"\b(?:isinstance|issubclass)\s*\([^,]+,\s*([A-Z]\w*)", cleaned):
             add(match.group(1), match.start(1), "isinstance")
-        for match in re.finditer(r"(?m)^\s*from\s+[\w.]+\s+import\s+(?:\(([^)]*)\)|([^\n]+))", cleaned):
+        for match in re.finditer(r"(?m)(?:^|;)[ \t]*from\s+[\w.]+\s+import\s+(?:\(([^)]*)\)|([^;\n]+))", cleaned):
             group = match.group(1) or match.group(2)
             # match.start(1) is -1 for a single-line import (group 2), which used to put every
             # name at the end of the snippet; the group that matched owns the position.
@@ -9164,8 +9229,7 @@ def _decl_ancestors(declaration, visible):
     def bases(child):
         if child.lang != "typescript":
             return sorted(child.bases, reverse=True)
-        namespace = child.name.rpartition(".")[0]
-        return sorted((_decl_ts_resolve(base, namespace, visible) for base in child.bases), reverse=True)
+        return sorted((_decl_ts_resolve(base, child.namespace, visible) for base in child.bases), reverse=True)
 
     seen = set()
     work = bases(declaration)
@@ -9418,13 +9482,13 @@ def _decl_scan(ctx):
         target_wire = wire_sources.get(target, {})
         target_allow = allow_sources.get(target, {})
         for snippet in snippets[target]:
-            visible_sources, visible_callables = visible_declarations(
-                target, rule_binds.get(snippet.file) if target == ARBITER else None, True
-            )
+            binds = rule_binds.get(snippet.file) if target == ARBITER else None
+            visible_sources, visible_callables = visible_declarations(target, binds, True)
             lang = snippet.lang
             visible = visible_sources.get(lang, {})
+            types = visible_declarations(target, binds)[0].get(lang, {})
             for name, offset, context in _decl_type_uses(
-                snippet.text, lang, visible, allowed=target_allow, variants=kotlin_variants[target]
+                snippet.text, lang, types, allowed=target_allow, variants=kotlin_variants[target]
             ):
                 source = visible.get(name)
                 if source is None and context in ("ctor", "import"):
