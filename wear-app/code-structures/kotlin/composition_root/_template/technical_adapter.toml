@@ -626,18 +626,22 @@ internal class SdkWearSession @Inject constructor(
 
     override suspend fun check(): Outcome<AuthState, WearAuthError> {
         current.value?.let { return Outcome.Ok(it) }
-        val answer = when (val probe = circulation.listApprovals()) {
-            is Outcome.Ok -> AuthState.SignedIn
-            is Outcome.Err -> {
-                val error = probe.error
-                if (error !is SdkError.Unauthenticated) {
-                    return Outcome.Err(WearAuthError(error.code, error.retryable))
+        val probe = snapshotWriter.withSnapshotGuard {
+            circulation.listApprovals().also { result ->
+                if (result is Outcome.Err && result.error is SdkError.Unauthenticated) {
+                    publish(AuthState.SignedOut(), fromCheck = true)
                 }
-                AuthState.SignedOut()
             }
         }
-        publish(answer, fromCheck = true)
-        return Outcome.Ok(current.value ?: answer)
+        // On success release the probe before sign-in advances the epoch.
+        if (probe is Outcome.Ok) publish(AuthState.SignedIn, fromCheck = true)
+        current.value?.let { return Outcome.Ok(it) }
+        val failure = if (probe is Outcome.Err) {
+            WearAuthError(probe.error.code, probe.error.retryable)
+        } else {
+            WearAuthError(ErrorCodes.INTERNAL, retryable = true)
+        }
+        return Outcome.Err(failure)
     }
 
     /** Publish a committed authorization even if the originating gate has gone away. */
@@ -834,7 +838,7 @@ description = "The gate's renderer inside SecureScreen: progress, the device-cod
 name = "check"
 visibility = "public"
 signature = "override suspend fun check(): Outcome<AuthState, WearAuthError>"
-description = "SdkWearSession: asks the SDK through Circulation.listApprovals(); a successful read answers SignedIn and SdkError.Unauthenticated answers SignedOut, and only those conclusive answers are kept for the process; the check that settles SignedOut runs the same whole-session reset as signedOut(), so a cold start never keeps the previous member's snapshot; any other SDK failure returns Err(WearAuthError) and keeps the session unresolved so the shell offers a retry"
+description = "SdkWearSession: guard Circulation.listApprovals() with withSnapshotGuard and publish expiry before release. Failed guard admission skips dispatch and allows retry. A successful read answers SignedIn and SdkError.Unauthenticated answers SignedOut, and only those conclusive answers are kept for the process; the check that settles SignedOut runs the same whole-session reset as signedOut(), so a cold start never keeps the previous member's snapshot; any other SDK failure returns Err(WearAuthError) and keeps the session unresolved so the shell offers a retry"
 
 [[methods.common]]
 name = "signedIn"
@@ -1100,7 +1104,7 @@ Composition root: wiring and platform adapters of the app module only.
 ## Bounded Context: app
 app, package {project_package}.wear.app.platform; this file's own declarations only.
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1185,7 +1189,7 @@ Composition root: wiring and platform adapters of the app module only.
 ## Bounded Context: app
 app, package {project_package}.wear.app.platform; this file's own declarations only.
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1309,7 +1313,7 @@ Composition root: the one Play services import in the app module.
 ## Bounded Context: app
 app
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1519,7 +1523,7 @@ Composition root: the shell's sign-in gate.
 ## Bounded Context: app
 app
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1907,7 +1911,7 @@ Composition root: an auth adapter bound by AuthModule.
 ## Bounded Context: app
 app
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1925,6 +1929,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.lending.api.surface.Circulation
 import {project_package}.sdk.shared.common.api.errors.SdkError
@@ -1996,7 +2001,7 @@ internal class SdkWearSession
          * StartedHereStore of :wear:core:data; safe from any thread; never null, one per process */
         private val startedHere: StartedHereStore,
         /** The snapshot writer whose reset empties the tile's derived cache; the process
-         * WearSnapshotWriter singleton; non-blocking on any thread; never null, one per process */
+         * WearSnapshotWriter singleton; direct sign-out revokes cold access before returning */
         private val snapshotWriter: WearSnapshotWriter,
         /** The same pairing transport the auth port reads, scoped to one signed-out session. */
         private val transport: CompanionTransport,
@@ -2013,19 +2018,22 @@ internal class SdkWearSession
         /** Keeps only a conclusive SDK answer, resetting on signed-out; else Err for a retry. */
         override suspend fun check(): Outcome<AuthState, WearAuthError> {
             current.value?.let { return Outcome.Ok(it) }
-            val answer =
-                when (val probe = circulation.listApprovals()) {
-                    is Outcome.Ok -> AuthState.SignedIn
-                    is Outcome.Err -> {
-                        val error = probe.error
-                        if (error !is SdkError.Unauthenticated) {
-                            return Outcome.Err(WearAuthError(error.code, error.retryable))
-                        }
-                        AuthState.SignedOut()
+            val probe = snapshotWriter.withSnapshotGuard {
+                circulation.listApprovals().also { result ->
+                    if (result is Outcome.Err && result.error is SdkError.Unauthenticated) {
+                        publish(AuthState.SignedOut(), fromCheck = true)
                     }
                 }
-            publish(answer, fromCheck = true)
-            return Outcome.Ok(current.value ?: answer)
+            }
+            // On success release the probe before sign-in advances the epoch.
+            if (probe is Outcome.Ok) publish(AuthState.SignedIn, fromCheck = true)
+            current.value?.let { return Outcome.Ok(it) }
+            val failure = if (probe is Outcome.Err) {
+                WearAuthError(probe.error.code, probe.error.retryable)
+            } else {
+                WearAuthError(ErrorCodes.INTERNAL, retryable = true)
+            }
+            return Outcome.Err(failure)
         }
 
         /** Publish a committed authorization even if the originating gate has gone away. */

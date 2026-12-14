@@ -25,7 +25,7 @@ There is no periodic work, alarm or second service.
 """
 
 [started_here]
-admission = "Capture the signed-in generation under the session monitor when the feature admits the action, before the SDK run start can suspend. Compare and insert with record(runId, expectedGeneration) under the same lock as clear. Only on success send the original generation in EXTRA_RUN_GENERATION. Require that signed-in generation and record under the publication monitor through startForeground. Reject missing or stale owners even on RunId reuse. At startForegroundService handle IllegalStateException (including ForegroundServiceStartNotAllowedException on API 31+) and SecurityException. Preserve the successful RunId. Serialize launch and rollback under the store lock and remove only a newly inserted id in its original generation. Preserve existing and replacement monitors."
+admission = "Capture the signed-in generation under the session monitor when the feature admits the action, before the SDK run start can suspend. Under the store lock check the generation and send it in EXTRA_RUN_GENERATION with a fresh command identifier. Only an accepted startForegroundService registers a pending start. Under the session monitor consume only the matching RunId, generation and identifier, then call startForeground before recording the run, assigning activeRun or cancelling the prior scope. Handle IllegalStateException (including ForegroundServiceStartNotAllowedException on API 31+) and SecurityException at both boundaries. Preserve the successful RunId. On promotion refusal cancel only the candidate, preserve any prior monitor and newer registration, and call stopSelf(startId) promptly if idle."
 record = ":wear:core:data's StartedHereStore holds the RunId set the watch started; it is in memory and clears on process death; the service retires one ended run with remove(runId, owner) only under its captured generation, and clear() is reserved for sign-out, the whole-session reset"
 decision = "A run that arrives from the SDK's event flow without a record is phone-started; it gets no ongoing notification and no foreground service"
 lifecycle = "The service starts only from an explicit user action in a feature for a watch-started run; it observes that run through Circulation.status until a terminal RunState (DONE, FAILED or CANCELLED) or a non-retryable error, then removes the notification and stops; a confirmed stop action ends it the same way, and on target 37 onTimeout(startId, fgsType) stops the dataSync service at once, inside the platform's grace period"
@@ -94,13 +94,14 @@ internal suspend fun startWatchRun(
 ): RunId? {
     val expectedGeneration = session.runGeneration() ?: return null
     val runId = start() ?: return null
+    val identifier = UUID.randomUUID().toString()
     val command = Intent(context, WearOngoingService::class.java)
+        .setIdentifier(identifier)
         .putExtra(NotificationExtras.EXTRA_RUN_ID, runId.value)
         .putExtra(EXTRA_RUN_GENERATION, expectedGeneration)
-    // Serialize registration and rollback with same-id replacements, removal and reset.
+    // Delivery takes this lock too. A rejected launch leaves prior registrations intact.
     synchronized(runStore) {
-        val existing = runStore.contains(runId)
-        if (!runStore.record(runId, expectedGeneration)) return runId
+        if (runStore.session.value != expectedGeneration) return runId
         val accepted = try {
             context.startForegroundService(command) != null
         } catch (_: IllegalStateException) {
@@ -109,28 +110,46 @@ internal suspend fun startWatchRun(
         } catch (_: SecurityException) {
             false
         }
-        if (!accepted && !existing) runStore.remove(runId, expectedGeneration)
+        if (accepted) runStore.queueStart(runId, expectedGeneration, identifier)
     }
     return runId
 }
 
 // WearOngoingService.onStartCommand, after handling Stop and parsing the id.
 val owner = intent?.getLongExtra(EXTRA_RUN_GENERATION, -1L) ?: -1L
-// Serialize foreground admission with session publication, including a same-id reset.
+val identifier = intent?.identifier
+// The session monitor excludes reset through promotion and publication.
 val run = synchronized(session) {
-    if (runId == null || owner != session.runGeneration() || !runStore.contains(runId)) {
+    if (
+        runId == null || identifier == null || owner != session.runGeneration() ||
+        !runStore.takeStart(runId, owner, identifier)
+    ) {
         if (activeRun == null) stopSelf(startId)
         return START_NOT_STICKY
     }
     val next = ActiveRun(runId, owner, CoroutineScope(SupervisorJob() + mainDispatcher))
     val previous = activeRun
+    val promoted = try {
+        startForeground(
+            NOTIFICATION_ID,
+            notification.build(runId, next.stopId).build(),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+        true
+    } catch (_: IllegalStateException) {
+        // Includes ForegroundServiceStartNotAllowedException on API 31+.
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+    if (!promoted) {
+        next.scope.cancel()
+        if (previous == null) stopSelf(startId)
+        return START_NOT_STICKY
+    }
+    runStore.record(runId, owner)
     activeRun = next
     previous?.scope?.cancel()
-    startForeground(
-        NOTIFICATION_ID,
-        notification.build(runId, next.stopId).build(),
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-    )
     next
 }
 watch(run)

@@ -76,7 +76,7 @@ public interface WearSnapshotStore {
     /** Restrict visibility to this process while an authentication result is outstanding. */
     public suspend fun setProcessOnly(enabled: Boolean)
 
-    /** Hide the snapshot synchronously, even from existing collectors. */
+    /** Mask live collectors and revoke cold access synchronously on session loss. */
     public fun invalidate()
 
     /** Revoke cold access and persist intent before marker creation. */
@@ -106,6 +106,9 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
     /** EMPTY or its refresh is outstanding. */
     private val marker by lazy { directory.resolve("wear-snapshot.clear") }
 
+    /** Serializes synchronous sign-out with withdrawal and the last safe return. */
+    private val grantLock = Any()
+
     /** Only this process can still read during a guarded SDK call. */
     @Volatile private var processOnly = false
 
@@ -121,12 +124,16 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
 
     private fun pending(): Boolean = masked.value || present(intent) || present(marker)
 
+    /** Recheck under the lock if withdrawal started after the first volatile read. */
+    private fun authorized(): Boolean =
+        processOnly || synchronized(grantLock) { processOnly || present(grant) }
+
     /** On unmask, re-read the committed value instead of replaying a buffered old count. */
     override val snapshot: Flow<WearSnapshot> = dataStore.data
         .combine(masked) { _, hidden ->
             if (hidden || pending()) return@combine WearSnapshot.EMPTY
             val value = dataStore.data.first()
-            if (value.signedIn && (processOnly || present(grant)) && !pending()) {
+            if (value.signedIn && authorized() && !pending()) {
                 value
             } else {
                 WearSnapshot.EMPTY
@@ -144,37 +151,53 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
     override suspend fun write(snapshot: WearSnapshot) {
         withContext(io) {
             if (hasPendingClear()) throw IOException("Snapshot clear pending")
-            if (!processOnly && snapshot.signedIn && !present(grant)) Files.createFile(grant)
             dataStore.updateData { snapshot }
         }
     }
 
-    /** Called under writeLock only on first admission and last safe return. */
+    /** Only the writer's first admission and final safe return change live ownership. */
     override suspend fun setProcessOnly(enabled: Boolean) {
         withContext(io) {
             if (enabled) {
-                Files.deleteIfExists(grant)
-                processOnly = true
-            } else if (processOnly) {
-                try {
-                    if (!pending() && dataStore.data.first().signedIn) Files.createFile(grant)
-                } finally {
+                synchronized(grantLock) {
+                    processOnly = true
+                    try {
+                        Files.deleteIfExists(grant)
+                    } catch (failure: IOException) {
+                        processOnly = false
+                        throw failure
+                    }
+                }
+            } else {
+                val signedIn = dataStore.data.first().signedIn
+                synchronized(grantLock) {
+                    if (processOnly && signedIn && !pending()) Files.createFile(grant)
                     processOnly = false
                 }
             }
         }
     }
 
-    /** Synchronous, including when the writer is waiting for the disk lock. */
+    /** A guarded call already removed the grant. Direct reports must revoke it here. */
     override fun invalidate() {
-        masked.value = true
+        synchronized(grantLock) {
+            masked.value = true
+            if (!processOnly) {
+                try {
+                    Files.deleteIfExists(grant)
+                } catch (_: IOException) {
+                    // A pending file also denies cold access if unlink failed.
+                    Files.write(intent, byteArrayOf())
+                }
+            }
+            processOnly = false
+        }
     }
 
-    /** Guarded expiry has already withdrawn the grant before the SDK call. */
+    /** Delayed cleanup never releases a newer epoch's live guard. */
     override suspend fun beginClear() {
-        invalidate()
+        masked.value = true
         withContext(io) {
-            processOnly = false
             Files.deleteIfExists(grant)
             Files.write(intent, byteArrayOf())
         }
@@ -182,13 +205,12 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
 
     /** A cold signed-in cache without a grant needs repair even without either clear file. */
     override suspend fun hasPendingClear(): Boolean = withContext(io) {
-        pending() || (!processOnly && !present(grant) && dataStore.data.first().signedIn)
+        pending() || (!authorized() && dataStore.data.first().signedIn)
     }
 
     /** Recovery can proceed directly from a missing grant even if intent creation failed. */
     override suspend fun clear() {
         withContext(io) {
-            processOnly = false
             Files.deleteIfExists(grant)
             Files.write(marker, byteArrayOf())
             dataStore.updateData { WearSnapshot.EMPTY }
@@ -316,11 +338,25 @@ public class WearSnapshotSerializer @Inject constructor(
 public class StartedHereStore @Inject constructor() {
     private val runIds: MutableSet<RunId> = ConcurrentHashMap.newKeySet()
 
+    /** Latest accepted launch per id, separate from successfully promoted runs. */
+    private val pendingStarts = mutableMapOf<RunId, String>()
+
     /** Sign-out advances the generation even when the same id is recorded again immediately. */
     private val generation = MutableStateFlow(0L)
 
     /** The service observes this independently of status reads and rechecks it on dispatch. */
     public val session: StateFlow<Long> = generation.asStateFlow()
+
+    /** Called under the store monitor before an accepted launch can be consumed. */
+    @Synchronized
+    public fun queueStart(runId: RunId, owner: Long, identifier: String) {
+        if (owner == generation.value) pendingStarts[runId] = identifier
+    }
+
+    /** A stale or repeated command cannot consume a replacement's registration. */
+    @Synchronized
+    public fun takeStart(runId: RunId, owner: Long, identifier: String): Boolean =
+        owner == generation.value && pendingStarts.remove(runId, identifier)
 
     @Synchronized
     public fun record(runId: RunId, expectedGeneration: Long): Boolean {
@@ -338,6 +374,7 @@ public class StartedHereStore @Inject constructor() {
 
     @Synchronized
     public fun clear() {
+        pendingStarts.clear()
         runIds.clear()
         generation.value += 1L
     }
@@ -485,7 +522,8 @@ notes = """
 is never imported here: every field of `WearSnapshot` is a `val` primitive, enum or kernel value
 type that Compose's strong skipping infers as stable. `StartedHereStore` is annotated `@Singleton`
 so the shell and service share one thread-safe set. `DataStoreWearSnapshotStore`
-is a singleton so every collector observes invalidation. Its grant and clear files use injected IO.
+is a singleton so every collector observes invalidation. Only direct revocation may touch a
+sentinel synchronously. All suspending store operations use injected IO.
 The serializer implements `Serializer<WearSnapshot>` with no
 reflective annotation.
 """
@@ -498,7 +536,7 @@ visibility = "public for the model and ports; internal for the implementation"
 mutability = "val"
 fields = "generatedAt, signedIn, needsYou, waiting, nextDueAt, topLoanId, topStatus - exactly these, no text and no amount"
 version = "SNAPSHOT_VERSION is an Int the serializer writes first and checks on read; a change is append-only"
-started_here = "StartedHereStore is an in-memory Set<RunId>, cleared on process death; record(runId, expectedGeneration) checks the original owner under the reset lock. A run without a record is phone-started. remove(runId, owner) retires a finished run only in its session. Sign-out calls clear() to empty the set and advance the session StateFlow observed by the ongoing service"
+started_here = "StartedHereStore is an in-memory Set<RunId>, cleared on process death. Track pending starts separately by RunId and command identifier until consumed or reset. After promotion record(runId, expectedGeneration) checks the original owner under the reset lock. A run without a record is phone-started. remove(runId, owner) retires a finished run only in its session. Sign-out calls clear() to empty the set and advance the session StateFlow observed by the ongoing service"
 protocol = "CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION is the u32 the data-layer message carries; a mismatch shows the device-code path"
 notes = """
 The snapshot never stores a `String` of user text. `topLoanId` and `topStatus` are nullable because a
@@ -540,7 +578,7 @@ description = "Withdraw the grant before SDK dispatch. Restore it on the final s
 name = "invalidate"
 visibility = "public"
 signature = "fun invalidate()"
-description = "Signal EMPTY without waiting for a DataStore emission."
+description = "Signal EMPTY and synchronously revoke the grant under the same lock as restoration. Fall back to pending intent if deletion fails."
 
 [[methods.common]]
 name = "beginClear"
@@ -579,10 +617,22 @@ signature = "override suspend fun writeTo(t: WearSnapshot, output: OutputStream)
 description = "Writes the version, then the seven fields in declaration order; no JSON and no reflection"
 
 [[methods.common]]
+name = "queueStart"
+visibility = "public"
+signature = "fun StartedHereStore.queueStart(runId: RunId, owner: Long, identifier: String)"
+description = "While holding the launch lock, register the latest accepted command for this run and generation."
+
+[[methods.common]]
+name = "takeStart"
+visibility = "public"
+signature = "fun StartedHereStore.takeStart(runId: RunId, owner: Long, identifier: String): Boolean"
+description = "Consume only the exact pending command under the generation lock, leaving promoted records intact."
+
+[[methods.common]]
 name = "record"
 visibility = "public"
 signature = "fun StartedHereStore.record(runId: RunId, expectedGeneration: Long): Boolean"
-description = "Compare the generation captured before the SDK call and insert under the clear monitor. On mismatch return false and send no command."
+description = "After promotion commit the run under the clear monitor only for its original generation."
 
 [[methods.common]]
 name = "remove"
@@ -644,6 +694,8 @@ stdlib = [
     "java.nio.file.Files",
     "java.nio.file.Path",
     "kotlinx.coroutines.CoroutineDispatcher",
+    "kotlinx.coroutines.flow.catch",
+    "kotlinx.coroutines.flow.combine",
     "kotlinx.coroutines.flow.flowOn",
     "kotlinx.coroutines.withContext",
     "java.io.InputStream",
@@ -975,8 +1027,8 @@ import kotlinx.coroutines.flow.Flow
  * - beginClear, hasPendingClear and acknowledgeClear: durable invalidation through refresh
  * - `clear()`: writes `EMPTY` on sign-out, the whole-session reset
  *
- * Threading: Every call is main-safe: the DataStore implementation runs its file work on its own IO
- * dispatcher, and the fake works on the caller's test dispatcher.
+ * Threading: Suspending operations use injected IO. Direct invalidation synchronously
+ * revokes a zero-byte grant without waiting for DataStore. The fake runs on the caller.
  *
  * Trust Boundary: Only the app's writer, built from the SDK's public models, writes the value; the
  * tile reads it and never treats it as an authority for sign-in or money.
@@ -1070,7 +1122,7 @@ public interface WearSnapshotStore {
     /** Restrict visibility to this process while an authentication result is outstanding. */
     public suspend fun setProcessOnly(enabled: Boolean)
 
-    /** Hide the snapshot synchronously, even from existing collectors. */
+    /** Mask live collectors and revoke cold access synchronously on session loss. */
     public fun invalidate()
 
     /** Revoke cold access and persist intent before marker creation. */
@@ -1497,7 +1549,8 @@ import javax.inject.Singleton
  * `clear` is reserved for sign-out, and process death empties the whole set.
  *
  * Fields:
- * - `runIds`: the concurrent set of run ids this watch started and has not retired
+ * - `pendingStarts`: unconsumed private command identifiers guarded by the store monitor
+ * - `runIds`: the concurrent set of promoted run ids this watch has not retired
  * - `session`: the read-only view of the generation that changes on every whole-session reset
  *
  * Serialization: None; the record lives in memory only, so a restarted process treats every run as
@@ -1527,11 +1580,25 @@ public class StartedHereStore
         /** The concurrent set of run ids this watch started and has not yet retired. */
         private val runIds: MutableSet<RunId> = ConcurrentHashMap.newKeySet()
 
+        /** Latest accepted launch per id, separate from successfully promoted runs. */
+        private val pendingStarts = mutableMapOf<RunId, String>()
+
         /** Sign-out advances the generation even when the same id is recorded again immediately. */
         private val generation = MutableStateFlow(0L)
 
         /** The service observes this independently of status reads and rechecks it on dispatch. */
         public val session: StateFlow<Long> = generation.asStateFlow()
+
+        /** Called under the store monitor before an accepted launch can be consumed. */
+        @Synchronized
+        public fun queueStart(runId: RunId, owner: Long, identifier: String) {
+            if (owner == generation.value) pendingStarts[runId] = identifier
+        }
+
+        /** A stale or repeated command cannot consume a replacement's registration. */
+        @Synchronized
+        public fun takeStart(runId: RunId, owner: Long, identifier: String): Boolean =
+            owner == generation.value && pendingStarts.remove(runId, identifier)
 
         /**
          * Records a run this watch started.
@@ -1544,7 +1611,7 @@ public class StartedHereStore
          * - `runId`: the id the SDK returned when this watch started the run
          * - `expectedGeneration`: captured before dispatching the SDK operation
          *
-         * Returns: True for a current owner, including a repeated id. Only then send a start.
+         * Returns: True for a promoted run in the current generation, including a repeated id.
          *
          * State Changes: Adds the id only for the original generation.
          *
@@ -1674,6 +1741,7 @@ public class StartedHereStore
 
         @Synchronized
         public fun clear() {
+            pendingStarts.clear()
             runIds.clear()
             generation.value += 1L
         }
@@ -2716,9 +2784,9 @@ public interface WearSession {
      * the pairing instance and new deliveries. Invalidates ongoing work, clears every
      * `StartedHereStore` record and replaces the stored snapshot with `WearSnapshot.EMPTY`.
      *
-     * Threading: Non-suspending; safe on the main thread.
+     * Threading: Synchronously revoke cold access before returning. Clear on the IO scope.
      *
-     * Errors: None; the call cannot fail and deletes no SDK data.
+     * Errors: The writer logs storage failures and retries cleanup. SDK data stays intact.
      *
      * Generics: None
      *

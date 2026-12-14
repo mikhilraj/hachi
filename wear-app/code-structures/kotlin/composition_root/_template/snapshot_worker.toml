@@ -84,7 +84,7 @@ internal class WearSnapshotWriter @Inject constructor(
     /** Highest committed sequence, protected by writeLock. */
     private var committedRead = 0L
 
-    /** Concurrent status, Stop and approvals calls share one withdrawn grant per epoch. */
+    /** Session checks, status, Stop and flushes share one withdrawn grant per epoch. */
     private var guardedEpoch = -1L
     private var outstanding = 0
 
@@ -241,7 +241,13 @@ internal class WearSnapshotWriter @Inject constructor(
 
     fun signOut(deferred: Boolean = false): Deferred<Boolean> {
         val reset = epoch.incrementAndGet()
-        store.invalidate()
+        // Serialize direct expiry with grant restoration, even during a suspended write.
+        try {
+            store.invalidate()
+        } catch (failure: IOException) {
+            // Both revocation and fallback intent failed. Keep the mask and retry on IO.
+            logStoreFailure()
+        }
         requestWearTileUpdate(context)
         if (!deferred) WorkManager.getInstance(context).cancelUniqueWork(FLUSH_WORK_NAME)
         return ioScope.async {
@@ -281,7 +287,7 @@ internal class WearSnapshotWriter @Inject constructor(
     /** Recover directly from a missing grant or either clear file, without recreating intent. */
     private suspend fun recoverLocked() {
         if (!store.hasPendingClear()) return
-        store.invalidate()
+        // Pending reads already yield EMPTY. Recovery must preserve any live guard.
         requestWearTileUpdate(context)
         if (!finishClearLocked()) throw IOException("Snapshot recovery pending")
     }
@@ -380,7 +386,9 @@ ordinary flush. On clear failure they await durable enqueue of clear-only work. 
 constrained worker under a separate unique name so cancellation cannot lose cleanup or displace
 a replacement session's flush. The expiring worker awaits its own reset in NonCancellable and
 returns retry on failure. Under writeLock withdraw the cold grant before dispatch. A live call
-keeps process-local access only until expiry. Mask and request a signed-out tile immediately.
+keeps process-local access only until expiry. Session checks use the same guard. Writes and
+delayed clears never release it. Direct sign-out synchronously masks readers and revokes the
+grant under the store lock before requesting a signed-out tile and scheduling cleanup.
 Even without intent or marker, an ungranted signed-in cache requires recovery. Acknowledge
 after EMPTY and the final tile update request. Recover first under the lock on
 every worker invocation and before any write. A later retry leaves a newly granted commit intact.
@@ -458,7 +466,7 @@ description = "Enqueues the one unique one-time flush (charging, unmetered netwo
 name = "signOut"
 visibility = "internal"
 signature = "fun signOut(deferred: Boolean = false): Deferred<Boolean>"
-description = "Advance the epoch. Return shared completion for the guarded clear. External resets cancel ordinary work and await durable recovery enqueue on failure. The expiring worker awaits completion without cancelling itself and retries on false."
+description = "Advance the epoch and synchronously invalidate live and cold access before scheduling cleanup. Return shared completion for the guarded clear. External resets cancel ordinary work and await durable recovery enqueue on failure. The expiring worker awaits completion without cancelling itself and retries on false."
 
 [[methods.common]]
 name = "isCurrentEpoch"
@@ -805,8 +813,8 @@ internal enum class FlushResult {
  * meet the same epoch and lock; process death drops it with the in-memory epoch.
  *
  * Threading: `flush()` and `followApprovals()` suspend on the caller's coroutine and the store
- * moves its file work off the main thread; `requestFlush()`, `signOut()` and `flushOnSignIn()`
- * never block. Resets and sign-in use the IO scope. Service and worker await reset.
+ * moves their file work off the main thread. Direct sign-out revokes the grant synchronously.
+ * Resets and sign-in use the IO scope. Service and worker await reset.
  *
  * Implements: N/A; it is the concrete writer the session, the activity and the worker share, and
  * no port stands in front of it.
@@ -864,7 +872,7 @@ internal class WearSnapshotWriter
         /** Highest committed sequence, protected by writeLock. */
         private var committedRead = 0L
 
-        /** Concurrent status, Stop and approvals calls share one withdrawn grant per epoch. */
+        /** Session checks, status, Stop and flushes share one withdrawn grant per epoch. */
         private var guardedEpoch = -1L
         private var outstanding = 0
 
@@ -1167,9 +1175,9 @@ internal class WearSnapshotWriter
          *
          * Returns: Shared completion. False means recovery is still required.
          *
-         * State Changes: Advances the epoch and schedules the guarded clear.
+         * State Changes: Advances the epoch, revokes cold access and schedules the clear.
          *
-         * Threading: Non-suspending. The IO scope runs the clear for all callers.
+         * Threading: Only direct revocation is synchronous. The IO scope runs the clear.
          *
          * Errors: On intent or clear failure, await durable WorkManager enqueue
          * for an external reset or report false to the expiring worker for retry.
@@ -1188,7 +1196,13 @@ internal class WearSnapshotWriter
 
         fun signOut(deferred: Boolean = false): Deferred<Boolean> {
             val reset = epoch.incrementAndGet()
-            store.invalidate()
+            // Serialize direct expiry with grant restoration, even during a suspended write.
+            try {
+                store.invalidate()
+            } catch (failure: IOException) {
+                // Both revocation and fallback intent failed. Keep the mask and retry on IO.
+                logStoreFailure()
+            }
             requestWearTileUpdate(context)
             if (!deferred) WorkManager.getInstance(context).cancelUniqueWork(FLUSH_WORK_NAME)
             return ioScope.async {
@@ -1228,7 +1242,7 @@ internal class WearSnapshotWriter
         /** Recover directly from a missing grant or either clear file, without recreating intent. */
         private suspend fun recoverLocked() {
             if (!store.hasPendingClear()) return
-            store.invalidate()
+            // Pending reads already yield EMPTY. Recovery must preserve any live guard.
             requestWearTileUpdate(context)
             if (!finishClearLocked()) throw IOException("Snapshot recovery pending")
         }
