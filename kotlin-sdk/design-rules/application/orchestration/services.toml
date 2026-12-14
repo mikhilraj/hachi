@@ -29,27 +29,37 @@ must_read = [
 [rules]
 scope_lifetime = "A service lives for the SDK scope and is created once by its module's infrastructure factory, which the runtime's wiring calls. Inject the SDK scope and any dispatchers the service uses. CaptureService delegates recorder dispatch to its audio port. No service creates its own scope."
 one_use_case_per_method = "Each public method is one use case. A service that accumulates unrelated operations becomes two services; the module's set is the one the blueprint lists (KioskControllerService, CaptureService, NotificationRelayService, NotificationReplyService, CallScreeningRelayService, UsageRelayService, ConnectivityRelayService, OverlayService, DeviceComponentService, CoreEventRelayService, NotificationService, DiagnosticsService, AgentComponentService, PermissionWatchService, RunGateService, ConsentService, SessionService)."
-lossless_events = "CoreEventRelayService receives the core's callback on the core's runtime worker and enqueues it with a non-blocking trySend into an unlimited FIFO channel (Channel.UNLIMITED) shared with approval snapshots, so onEvent returns at once and never blocks that worker (_cross_target uniffi-contract.toml [callback_interfaces] report_only). The SDK-scope drain records approval changes and hands events to an unlimited FIFO outbox with trySend. A single child emits them in order into MutableSharedFlow(extraBufferCapacity = EVENT_BUFFER, onBufferOverflow = SUSPEND). Back-pressure never delays reconciliation or its acknowledgements. After shutdown cancels the inbox, trySend refuses the event instead of queueing it. The sender never re-enters a core export. The consumer drains only after startDelivery(), which EventsWiring calls from its collector's onSubscription: the inbox accepts every callback from the moment the core exists, so an event raised while the graph is built reaches the mandatory subscribers, and a host collector that subscribes later sees only later events (replay 0). DROP_OLDEST is only for a telemetry flow named in Threading:."
+lossless_events = "CoreEventRelayService receives the core's callback on the core's runtime worker and enqueues it with a non-blocking trySend into an unlimited FIFO channel (Channel.UNLIMITED) shared with approval snapshots, so onEvent returns at once and never blocks that worker (_cross_target uniffi-contract.toml [callback_interfaces] report_only). The SDK-scope drain records approval changes and hands events to an unlimited FIFO outbox with trySend. A single child emits them in order into MutableSharedFlow(extraBufferCapacity = EVENT_BUFFER, onBufferOverflow = SUSPEND). Back-pressure never delays reconciliation or its acknowledgements. After shutdown cancels the inbox, trySend refuses the event instead of queueing it. The sender never re-enters a core export. The consumer drains only after startDelivery(captureControl), which EventsWiring calls from its collector's onSubscription: the inbox accepts every callback from the moment the core exists, so an event raised while the graph is built reaches the mandatory subscribers, and a host collector that subscribes later sees only later events (replay 0). DROP_OLDEST is only for a telemetry flow named in Threading:."
 gate_contracts = "A service may implement a shared/gate contract exactly as declared: PermissionWatchService implements PermissionGateContract, ConsentService implements ConsentGateContract, CaptureService implements CaptureControlContract. The implementation calls the contract's collaborators and holds no policy."
 capture = """
 Reserve one session with its RecordingKind and required purposes before checking microphone and
 consent. Reject overlaps and inactive SDK scopes. Gate refusal, failed preparation and cancellation
 release only that session. Install SDK cleanup before returning Ok(null). Pending audio delivers
-nothing. The producer waits for Active and checks its session again before each read and frame push.
+nothing. Require a committed session with no pending checks before each read and frame push.
 A late read after invalidation is discarded. Stop unblocks reads, cancels and joins the producer
 and awaits its NonCancellable release. Partial open, rollback, withdrawal, bound and SDK shutdown
 share one idempotent release per session, even when a recorder arrives after cancellation.
-Never self-join. The bound uses the same active stop claim from outside the producer.
+Never self-join. The bound claims the same committed session from outside the producer.
 """
 capture_withdrawal = """
-EventsWiring forwards ConsentWithdrawn.purpose before notification and overlay delivery.
-Ignore unrelated purposes. Invalidate the observed session without waiting on the handler Mutex.
-A pending withdrawal atomically defeats commit and closes even a partial recorder. Keep the
-reservation until the start owner returns from preparation or reconciles the core answer.
-Only rollback(true) finalizes an admitted but uncommitted recording. A committed withdrawal
-and matching external stop compete for one Active to Stopping transition. The winner closes
-audio and finalizes the core once under NonCancellable, including on local failure. Hold the
-reservation or handler lock through core completion. A late callback cannot affect a replacement.
+EventsWiring binds the handlers' capture control when releasing the relay drain. Before queuing
+ConsentWithdrawn in the outbox the drain starts an undispatched child. Hold the observed session
+before the first suspension, independently of the emitter, collectors, UI and handler Mutex.
+Ignore unrelated purposes. Each delivery holds commit and frame delivery until its own fresh
+ConsentGateContract.check returns. A full grant clears only that check. A stale or duplicate
+event cannot end a replacement with current grants. Apply results only to the captured session.
+Fail closed for the event purpose on read failure. Accumulate all missing required purposes,
+including outstanding checks at synchronous handoff. A confirmed loss closes even a partial
+recorder. Keep pending ownership with the start transaction for rollback(coreAdmitted).
+Withdrawal after commit and matching stop compete for the same Stopping claim.
+"""
+capture_finalization = """
+Hold the session through local release and the raw core stop result under NonCancellable.
+Attempt core stop even on local PortError. Only Ok and CoreError.NotFound release the slot.
+Any other core failure after explicit stop, compensation, bound or withdrawal leaves the same
+kind in PendingCoreStop with audio closed. Reject all new starts. Only a matching stop can
+claim this phase and retry core stop once per call, without repeating teardown. Duplicate
+events never retry. Retain ownership on repeated failure. Skip core stop when admission failed.
 """
 cross_project = "A service the api project or :sdk:runtime calls is public with @{Project}InternalApi. It is not host API: no Since:, no ABI dump."
 no_api_types = "A service returns application DTOs and domain values. It never names a public model, SdkError, SdkResult or an api surface, and the root's wiring maps nothing at this layer."
@@ -116,6 +126,7 @@ package {project_package}.sdk.lending.application.orchestration.services
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -143,6 +154,7 @@ import {project_package}.sdk.lending.application.dtos.PendingApprovalDto
 import {project_package}.sdk.lending.application.transformation.mappers.CirculationEventMapper
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.AgentEventSinkContract
 import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
+import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract
 
 /**
  * The lossless core-event relay and the owner of the one pending-approval state.
@@ -191,7 +203,7 @@ public class CoreEventRelayService(
         },
     )
 
-    private val delivery: CompletableDeferred<Unit> = CompletableDeferred()
+    private val delivery: CompletableDeferred<CaptureControlContract> = CompletableDeferred()
 
     /** The sole drain hands events to the sole emitter without waiting for collectors. */
     private val outbox: Channel<CoreEvent> = Channel(Channel.UNLIMITED)
@@ -232,7 +244,7 @@ public class CoreEventRelayService(
     init {
         scope.launch {
             launch { emitEvents() }
-            delivery.await()
+            val captureControl = delivery.await()
             for (input in inbox) {
                 var reconciled: List<PendingApprovalDto>? = null
                 try {
@@ -256,6 +268,12 @@ public class CoreEventRelayService(
                             if (event is CoreEvent.ApprovalRequested) {
                                 val item = CirculationEventMapper.toPending(event, clock.now())
                                 record(Change.Requested(item))
+                            }
+                            if (event is CoreEvent.ConsentWithdrawn) {
+                                // Hold capture before queuing for UI, without awaiting I/O.
+                                launch(start = CoroutineStart.UNDISPATCHED) {
+                                    captureControl.onConsentWithdrawn(event.purpose)
+                                }
                             }
                             outbox.trySend(event).getOrThrow()
                         }
@@ -287,8 +305,8 @@ public class CoreEventRelayService(
      * replay-zero flow nobody collects yet.
      * ...
      */
-    public fun startDelivery() {
-        delivery.complete(Unit)
+    public fun startDelivery(captureControl: CaptureControlContract) {
+        delivery.complete(captureControl)
     }
 
     public override suspend fun <E> syncApprovals(

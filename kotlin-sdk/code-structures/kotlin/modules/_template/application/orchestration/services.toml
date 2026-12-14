@@ -458,7 +458,9 @@ import {project_package}.sdk.kernel.models.types.enums.PermissionKind
 import {project_package}.sdk.kernel.models.types.enums.RecordingKind
 import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
 import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.types.results.map
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.AudioCaptureContract
+import {project_package}.sdk.shared.core.domain.errors.CoreError
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract
@@ -466,8 +468,9 @@ import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.Ca
 import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract.CaptureRefusal
 
 /**
- * Own at most one pending or committed capture. Generate requiredPurposes(kind) from
- * the product's capture mappings. Read both gates afresh for each start.
+ * Own the capture slot from preparation through confirmed core termination.
+ * Generate requiredPurposes(kind) from the product's capture mappings.
+ * Implements: CaptureControlContract. Read both gates afresh for each start.
  * Threading: The SDK scope owns the producer. The audio adapter owns recorder dispatch.
  */
 @OptIn({Project}InternalApi::class)
@@ -479,17 +482,30 @@ public class CaptureService(
     private val consentGate: ConsentGateContract,
     private val audio: AudioCaptureContract,
 ) : CaptureControlContract {
-    /** A withdrawal and a commit compete for the same pending state. */
+    /** Each delivery owns one check, including concurrent duplicates of a purpose. */
+    private class Check(val purpose: SharingPurpose)
+
     private sealed interface Phase {
-        data object Pending : Phase
-        data object Active : Phase
+        /** Only a committed session with no outstanding checks may deliver frames. */
+        data class Open(
+            val committed: Boolean = false,
+            val checking: Set<Check> = emptySet(),
+            val missing: Set<SharingPurpose> = emptySet(),
+        ) : Phase {
+            /** Fail closed if the synchronous handoff races an unresolved check. */
+            fun refusal(): CaptureRefusal.ConsentRequired? {
+                if (checking.isEmpty() && missing.isEmpty()) return null
+                val denied = checking.mapTo(missing.toMutableSet()) { it.purpose }
+                return CaptureRefusal.ConsentRequired(denied)
+            }
+        }
         data object Stopping : Phase
-        data class Revoked(val purpose: SharingPurpose) : Phase
+        data object PendingCoreStop : Phase
     }
 
     /** Each reservation has its own identity, even for consecutive captures of one kind. */
     private class Session(val kind: RecordingKind, val purposes: Set<SharingPurpose>) {
-        val phase = MutableStateFlow<Phase>(Phase.Pending)
+        val phase = MutableStateFlow<Phase>(Phase.Open())
     }
 
     /** Reserve before either probe so even a withdrawal during a stale read is observed. */
@@ -504,21 +520,20 @@ public class CaptureService(
         try {
             val result = prepare(session)
             if (result is Outcome.Ok && result.value == null) {
-                revoked(session)?.let { return Outcome.Ok(it) }
                 scope.ensureActive()
                 handedOff = true
             }
             return result
         } finally {
-            if (!handedOff) finish(session, stopCore = false)
+            if (!handedOff) {
+                session.phase.value = Phase.Stopping
+                finish(session, stopCore = false)
+            }
         }
     }
 
-    /** Return the original purpose even if the gate read completed after withdrawal. */
-    private fun revoked(session: Session): CaptureRefusal.ConsentRequired? {
-        val reason = session.phase.value as? Phase.Revoked ?: return null
-        return CaptureRefusal.ConsentRequired(setOf(reason.purpose))
-    }
+    /** Only the start owner can leave preparation. */
+    private fun pending(session: Session): Phase.Open = session.phase.value as Phase.Open
 
     /** Check the exact purposes reserved for this attempt. */
     private suspend fun prepare(session: Session): Outcome<CaptureRefusal?, PortError> {
@@ -532,76 +547,122 @@ public class CaptureService(
         when (val consent = consentGate.check(session.purposes)) {
             is Outcome.Err -> return consent
             is Outcome.Ok -> if (consent.value.isNotEmpty()) {
-                return Outcome.Ok(CaptureRefusal.ConsentRequired(consent.value))
+                val withdrawn = pending(session).refusal()?.purposes.orEmpty()
+                return Outcome.Ok(CaptureRefusal.ConsentRequired(consent.value + withdrawn))
             }
         }
-        revoked(session)?.let { return Outcome.Ok(it) }
-        return openPending(session)
+        pending(session).refusal()?.let { return Outcome.Ok(it) }
+        val opened = openPending(session)
+        pending(session).refusal()?.let { return Outcome.Ok(it) }
+        return opened
     }
 
     /** Signal the producer with one atomic transition. No dispatcher hop or audio work. */
     public override fun commit(): CaptureRefusal.ConsentRequired? {
         val session = checkNotNull(current.value)
         scope.ensureActive()
-        if (session.phase.compareAndSet(Phase.Pending, Phase.Active)) return null
-        return checkNotNull(revoked(session))
+        val previous = session.phase.getAndUpdate {
+            if (it == Phase.Open()) Phase.Open(committed = true) else it
+        }
+        return (previous as Phase.Open).refusal()
     }
 
     /** Cancellation: Only the start owner can release this uncommitted reservation. */
     public override suspend fun rollback(coreAdmitted: Boolean) {
         val session = current.value ?: return
         val previous = session.phase.getAndUpdate {
-            if (it == Phase.Pending || it is Phase.Revoked) Phase.Stopping else it
+            if (it is Phase.Open && !it.committed) Phase.Stopping else it
         }
-        if (previous == Phase.Pending || previous is Phase.Revoked) {
+        if (previous is Phase.Open && !previous.committed) {
             finish(session, stopCore = coreAdmitted)
         }
     }
 
-    /** Cancellation: The handler holds the shared lock through the following core stop. */
+    /** Cancellation: The handler shields this claim through completeStop under its mutex. */
     public override suspend fun stop(
         kind: RecordingKind,
     ): Outcome<CaptureControlContract.StopRefusal?, PortError> {
         val session = current.value
-        if (session == null || session.kind != kind ||
-            !session.phase.compareAndSet(Phase.Active, Phase.Stopping)
-        ) return Outcome.Ok(CaptureControlContract.StopRefusal.NO_MATCHING_RECORDING)
-        return when (val local = finish(session, stopCore = false)) {
-            is Outcome.Err -> local
-            is Outcome.Ok -> Outcome.Ok(null)
+        val refused = CaptureControlContract.StopRefusal.NO_MATCHING_RECORDING
+        if (session == null || session.kind != kind) return Outcome.Ok(refused)
+        val previous = session.phase.getAndUpdate {
+            if (it == Phase.PendingCoreStop || (it is Phase.Open && it.committed)) {
+                Phase.Stopping
+            } else it
         }
+        if (previous == Phase.PendingCoreStop) return Outcome.Ok(null)
+        if (previous !is Phase.Open || !previous.committed) return Outcome.Ok(refused)
+        return closeAudio(session).map { null }
     }
 
-    /** Cancellation: Invalidate before waiting. Never take the handlers' admission lock. */
+    /** Cancellation: Only the successful stop claimant calls this, before unlocking. */
+    public override suspend fun completeStop(terminal: Boolean) {
+        settle(checkNotNull(current.value), terminal)
+    }
+
+    /**
+     * Hold reads, pushes and commit before the first suspension. The event carries no
+     * consent generation, so check the current grants against this exact session.
+     * Cancellation: Finish claimed teardown even if the SDK scope is cancelled.
+     */
     public override suspend fun onConsentWithdrawn(purpose: SharingPurpose) {
         val session = current.value ?: return
         if (purpose !in session.purposes) return
-        if (session.phase.compareAndSet(Phase.Pending, Phase.Revoked(purpose))) {
-            // Keep the reservation for the start owner, who alone knows the core result.
-            withContext(NonCancellable) { closeAudio(session) }
-        } else if (session.phase.compareAndSet(Phase.Active, Phase.Stopping)) {
+        val check = Check(purpose)
+        val observed = session.phase.getAndUpdate {
+            if (it is Phase.Open) it.copy(checking = it.checking + check) else it
+        }
+        if (observed !is Phase.Open) return
+        val missing = when (val grants = consentGate.check(session.purposes)) {
+            is Outcome.Ok -> grants.value
+            is Outcome.Err -> setOf(purpose)
+        }
+        val previous = session.phase.getAndUpdate {
+            when {
+                it !is Phase.Open -> it
+                it.committed && missing.isNotEmpty() -> Phase.Stopping
+                else -> it.copy(checking = it.checking - check, missing = it.missing + missing)
+            }
+        }
+        if (previous !is Phase.Open || missing.isEmpty()) return
+        if (previous.committed) {
             finish(session, stopCore = true)
+        } else if (previous.missing.isEmpty()) {
+            // Only the start owner knows whether the core admitted this capture.
+            withContext(NonCancellable) { closeAudio(session) }
         }
     }
 
-    /** Keep the slot through any service-owned core stop. A port error cannot skip it. */
-    private suspend fun finish(session: Session, stopCore: Boolean): Outcome<Unit, PortError> =
+    /** Keep the slot until core termination is confirmed, even after local failure. */
+    private suspend fun finish(session: Session, stopCore: Boolean) =
         withContext(NonCancellable) {
+            var terminal = !stopCore
             try {
-                closeAudio(session)
-            } finally {
                 try {
-                    if (stopCore) core.stopRecording()
+                    closeAudio(session)
                 } finally {
-                    current.compareAndSet(session, null)
+                    if (stopCore) {
+                        val result = core.stopRecording()
+                        terminal = result is Outcome.Ok ||
+                            (result is Outcome.Err && result.error is CoreError.NotFound)
+                    }
                 }
+            } finally {
+                settle(session, terminal)
             }
         }
 
+    /** A retry owns only the unresolved core stop, never another audio teardown. */
+    private fun settle(session: Session, terminal: Boolean) {
+        if (terminal) current.compareAndSet(session, null)
+        else session.phase.value = Phase.PendingCoreStop
+    }
+
     /**
-     * Install SDK cleanup before handing off. Couple open to this session's phase so
-     * invalidation cancels a partial open and releases even a late recorder. Wait for Active
-     * before reading. Check Active again after each read and before admitting pushFrames.
+     * Install SDK cleanup before handing off. Cancel a partial open on confirmed loss
+     * and release even a late recorder. Wait for Phase.Open(committed = true) before
+     * each read. Discard a late read unless still in that exact state before pushFrames.
+     * A provisional check pauses delivery. A fresh grant resumes the same producer.
      */
     private suspend fun openPending(session: Session): Outcome<CaptureRefusal?, PortError> { ... }
 
@@ -1447,6 +1508,7 @@ package {project_package}.sdk.lending.application.orchestration.services
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -1474,6 +1536,7 @@ import {project_package}.sdk.lending.application.dtos.PendingApprovalDto
 import {project_package}.sdk.lending.application.transformation.mappers.CirculationEventMapper
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.AgentEventSinkContract
 import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
+import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract
 
 /**
  * The lossless core-event relay and the owner of the one pending-approval state.
@@ -1492,6 +1555,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * applying the changes.
  *
  * Use Case Responsibilities:
+ * - Signal capture withdrawal in the drain before handing the event to the emitter
  * - Deliver every CoreEvent in core order on a replay-zero flow
  * - Own the pending-approval state and its read windows
  * - Apply every approval change drained during a read over that read's answer
@@ -1503,11 +1567,12 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * Dependencies:
  * - scope: the SDK scope the drain and background reads run on
  * - clock: the Clock that stamps a requested approval
+ * - captureControl: supplied once at subscription for direct withdrawal delivery
  *
- * Workflow Description: The drain waits for startDelivery, then takes inputs in order: events are
- * recorded then queued in order for a separate emitter. Only that child can suspend on a slow
- * collector. Start markers open a change log, end markers publish the reconciled answer and
- * acknowledge the window even when an event collector is itself awaiting a read.
+ * Workflow Description: The drain waits for startDelivery. It records approval changes and
+ * signals withdrawal before queuing events for a separate emitter. Only that child can
+ * suspend on a slow collector. Start markers open a change log. End markers publish and
+ * acknowledge the reconciled list even when an event collector is itself awaiting a read.
  *
  * Error Handling: A failed read publishes nothing; the drain acknowledges received end markers in
  * finally. Refused and undelivered markers complete with null, cancelling an unpublished success.
@@ -1522,8 +1587,8 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * Threading: onEvent and onApprovalResolved run on the caller's thread and only queue; the drain
  * runs on the SDK scope and is the only writer of the state and the change logs.
  *
- * Cancellation: Cancelling the SDK scope stops both jobs, cancels both queues and completes every
- * pending acknowledgement, so no read window outlives the scope.
+ * Cancellation: Cancelling the SDK scope stops the drain and its children, cancels both queues
+ * and completes every pending acknowledgement, so no read window outlives the scope.
  *
  * Testing Support: Test initial and collector-arrival reads, sorting and reconciliation.
  * Hold the reader while later events arrive. Cancel before and after dequeue and force a
@@ -1598,7 +1663,7 @@ public class CoreEventRelayService(
     )
 
     /** Completed by startDelivery once the mandatory subscriber is registered. */
-    private val delivery: CompletableDeferred<Unit> = CompletableDeferred()
+    private val delivery: CompletableDeferred<CaptureControlContract> = CompletableDeferred()
 
     /** The sole drain hands events to the sole emitter without waiting for collectors. */
     private val outbox: Channel<CoreEvent> = Channel(Channel.UNLIMITED)
@@ -1642,7 +1707,7 @@ public class CoreEventRelayService(
     init {
         scope.launch {
             launch { emitEvents() }
-            delivery.await()
+            val captureControl = delivery.await()
             for (input in inbox) {
                 var reconciled: List<PendingApprovalDto>? = null
                 try {
@@ -1666,6 +1731,12 @@ public class CoreEventRelayService(
                             if (event is CoreEvent.ApprovalRequested) {
                                 val item = CirculationEventMapper.toPending(event, clock.now())
                                 record(Change.Requested(item))
+                            }
+                            if (event is CoreEvent.ConsentWithdrawn) {
+                                // Hold capture before queuing for UI, without awaiting I/O.
+                                launch(start = CoroutineStart.UNDISPATCHED) {
+                                    captureControl.onConsentWithdrawn(event.purpose)
+                                }
                             }
                             outbox.trySend(event).getOrThrow()
                         }
@@ -1698,7 +1769,7 @@ public class CoreEventRelayService(
      * changes nothing.
      *
      * Parameters:
-     * - None: it completes the relay's own delivery gate
+     * - captureControl: the same capture owner used by both pairs of recording handlers
      *
      * Returns: Nothing; the drain begins taking the queued inputs when it next runs on the SDK
      * scope.
@@ -1709,8 +1780,8 @@ public class CoreEventRelayService(
      * processes every queued input in order, events, markers and resolutions included, and
      * continues with new ones as they arrive.
      *
-     * Domain Coordination: No domain rule applies: the gate only decides when the queued core
-     * events start flowing to the subscriber; the mapping and the approval rules run in the drain.
+     * Domain Coordination: The drain passes withdrawn purposes directly to capture control.
+     * Only capture control checks the current grant and claims the affected session.
      *
      * Infrastructure Coordination:
      * - None: no port is called; the inbox already holds the queued inputs
@@ -1718,8 +1789,8 @@ public class CoreEventRelayService(
      * Ordering And Consistency: Inputs queued before the call are delivered first and in core
      * order, so the subscriber sees no gap and no reordering.
      *
-     * Input Validation: None: the call takes no input and may arrive before or after any queued
-     * event or read marker.
+     * Input Validation: The graph supplies its single capture owner. Repeated calls keep
+     * the original binding.
      *
      * Error Handling: Nothing can fail: it is a single idempotent completion of a deferred the
      * relay owns, and a repeated call changes nothing.
@@ -1745,8 +1816,8 @@ public class CoreEventRelayService(
      * Domain_expert: Product Owner
      * Related_tickets: N/A
      */
-    public fun startDelivery() {
-        delivery.complete(Unit)
+    public fun startDelivery(captureControl: CaptureControlContract) {
+        delivery.complete(captureControl)
     }
 
     /**
