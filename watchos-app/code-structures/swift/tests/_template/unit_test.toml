@@ -194,7 +194,7 @@ review = "a test without an assertion or with a copied fixture is a blocking fin
 
 [test_expectations]
 files = ["every public behaviour has a test and every boundary value has a row"]
-shell_state = "WatchAppStateTests (shell_state_example) asserts the no-snapshot gate, retry after failure or queueing without data, exact stale threshold, exhausted page refresh, off-page watermark, the sign-out watermark (a snapshot generated at or before the sign-out stays refused, a stale phone event keeps a newer snapshot, a same-instant tie signs out in either arrival order, gate sign-out covers watch time and discarded freshness, and a fresh snapshot signs back in), the event freshness watermark and its relaunch baseline, the per-action reply buffer (a reopened screen and a lapsed reservation), and the contract-mismatch refusal"
+shell_state = "WatchAppStateTests (shell_state_example) asserts the no-snapshot gate, retry after failure or queueing without data, exact stale threshold, exhausted page refresh, off-page watermark, blocked queued and matched-reply reloads after failed saves, the sign-out watermark (a snapshot generated at or before the sign-out stays refused, a stale phone event keeps a newer snapshot, a same-instant tie signs out in either arrival order, gate sign-out covers watch time and discarded freshness, and a fresh snapshot signs back in), the event freshness watermark and its relaunch baseline, the per-action reply buffer (a reopened screen and a lapsed reservation), and the contract-mismatch refusal"
 review = "each table row has a positive case and a failure case"
 
 [edge_cases]
@@ -483,11 +483,12 @@ shell_state_example = """
 // and covers watch time and discarded freshness. An older snapshot never restores a removed
 // row for the run, and a relaunch re-baselines at the stored snapshot; two replies in one turn keep
 // their own actions, a reopened screen takes its buffered reply and a lapsed reservation prunes
-// it; and a contract mismatch applies and saves nothing later.
+// it. A failed save blocks queued and reply-triggered reloads until a successful save or verified
+// session clearance. A contract mismatch applies and saves nothing later.
 //
 // ## Provides
 // - `WatchAppStateTests`: cold-start retry, staleness, sign-out and event ordering,
-//   relaunch, the per-action reply buffer and the mismatch refusal
+//   relaunch, reloads after failed saves, the per-action reply buffer and the mismatch refusal
 //
 // ## Related Files
 // - `WatchAppState.swift`: the type under test
@@ -659,6 +660,54 @@ struct WatchAppStateTests {
         #expect(store.stored != nil)
         store.failsDeletion = false
         await state.onGateEvent(.reloadStore)
+        await state.reloadTask?.value
+        #expect(store.stored == nil)
+        #expect(reloader.reloads == 1)
+    }
+
+    @Test("given a queued reload when saving a removal fails then wait for a successful save")
+    func failedRemovalBlocksQueuedReload() async throws {
+        let store = FakeSnapshotStore()
+        let reloader = FakeComplicationReloader()
+        let state = makeState(store: store, reloader: reloader)
+        await state.start()
+        let initial = try SnapshotFixtures.snapshot(at: base)
+        #expect(state.apply(initial))
+        let queued = try #require(state.reloadTask)
+        store.failsSave = true
+        #expect(state.apply(SnapshotFixtures.event(at: base.addingTimeInterval(1))))
+        await queued.value
+        #expect(state.snapshot?.pendingCount == 0)
+        #expect(store.stored == initial)
+        #expect(reloader.reloads == 0)
+
+        store.failsSave = false
+        let next = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(2), ids: ["next"])
+        #expect(state.apply(next))
+        await state.reloadTask?.value
+        #expect(store.stored == next)
+        #expect(reloader.reloads == 1)
+    }
+
+    @Test("given a failed save when a reply matches then buffer it without reloading stale data")
+    func failedSaveBlocksReplyReloadUntilSignOut() async throws {
+        let initial = try SnapshotFixtures.snapshot(at: base)
+        let store = FakeSnapshotStore(stored: initial)
+        let reloader = FakeComplicationReloader()
+        let state = makeState(store: store, reloader: reloader)
+        await state.start()
+        store.failsSave = true
+        let next = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(1), ids: ["7f1c"])
+        #expect(state.apply(next))
+        let action = ActionFixtures.approved
+        try #require(state.reservations.reserve(action, until: .now.advanced(by: .seconds(10))))
+        #expect(state.apply(ReplyFixtures.applied))
+        await state.reloadTask?.value
+        #expect(state.replies[action.actionId] == ReplyFixtures.applied)
+        #expect(store.stored == initial)
+        #expect(reloader.reloads == 0)
+
+        await state.onGateEvent(.signOut)
         await state.reloadTask?.value
         #expect(store.stored == nil)
         #expect(reloader.reloads == 1)

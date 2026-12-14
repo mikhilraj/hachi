@@ -538,7 +538,9 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
     }
 
     private static func isValid(pendingCount: Int, renewals: [WatchRenewal]) -> Bool {
-        renewals.count <= RelayContract.maxPendingApprovals && pendingCount >= renewals.count
+        renewals.count <= RelayContract.maxPendingApprovals
+            && pendingCount >= renewals.count
+            && Set(renewals.map(\\.id)).count == renewals.count
     }
 }
 
@@ -566,8 +568,8 @@ body's `RelayBody.kind` throws `malformed(kind:)`, and the local `.unknown` sent
 compatible: an unrecognised kind still decodes to `.unknown`.
 
 `WatchSnapshot` validates at construction and at decoding: at most
-`RelayContract.maxPendingApprovals` visible rows and a `pending_count` that covers them (a total
-above five is valid). The throwing initialiser and the decoder refuse anything else, and
+`RelayContract.maxPendingApprovals` visible rows, distinct `ApprovalId` values and a `pending_count`
+that covers the rows (a total above five is valid). Both paths reject violations as malformed, and
 `empty(generatedAt:correlationId:)` builds the one value that is valid by construction.
 `nearestRenewal` (the earliest deadline) and `WatchRenewal.cappedLabel` (the label at the
 contract's cap) are the one display projection the glance and the rectangular complication share.
@@ -618,8 +620,9 @@ status = "RelayStatus is wire-only; RenewalUiMapper maps every case (including .
 notes = """
 A body has no computed display value and no view type. `WatchSnapshot` holds the pending count
 (optional on the wire, defaulting to `pending.count`), the pending renewals (at most the pending
-cap, encoded under `pending`), the optional phone-minted correlation id, the generated-at date and
-the runtime last-event watermark (never encoded; a relaunch starts it at nil); `WatchRenewal` holds
+cap, with distinct ids, encoded under `pending`), the optional phone-minted correlation id, the
+generated-at date and the runtime last-event watermark (never encoded, nil on relaunch).
+`WatchRenewal` holds
 the typed id, the short label (`short_label`), the status, the due date and
 the `high_value` flag; `WatchAction` holds the watch-minted lowercased-UUID action id, the approval
 id and the decision; `WatchReply` holds the action id, the outcome, the correlation id and the
@@ -629,23 +632,23 @@ phone-minted correlation id (the watch never mints a correlation id).
 """
 
 [methods]
-constructor = "the memberwise initialiser; a decoded type uses the synthesised Codable initialiser"
+constructor = "WatchSnapshot shares isValid(pendingCount:renewals:) between its throwing initialiser and decoder. Its empty factory is valid by construction"
 
 [[methods.common]]
 name = "init(from:)"
 signature = "public init(from decoder: any Decoder) throws"
 returns = "Self"
 notes = """
-A custom initialiser is written on `RelayEnvelope` to switch on `kind` and decode the one body,
-and on an enum whose raw value needs the `.unknown` fallback; every other type synthesises
-`Codable` with its explicit `CodingKeys`.
+`RelayEnvelope` switches on `kind` and decodes one body. `WatchSnapshot` defaults a missing count
+to the number of visible rows and checks the cap, count and unique approval ids. Enums with
+unknown raw values fall back to `.unknown`.
 """
 
 [[methods.common]]
 name = "encode(to:)"
 signature = "public func encode(to encoder: any Encoder) throws"
 returns = "Void"
-notes = "explicit on RelayEnvelope so the body is written under `body`; synthesised elsewhere, with the explicit CodingKeys that make the spelling reviewable"
+notes = "RelayEnvelope writes the body under `body`. WatchSnapshot encodes only its wire fields and omits the runtime event watermark"
 
 [[methods.common]]
 name = "activate"
@@ -800,14 +803,14 @@ script = "check-boundaries.sh asserts Foundation is this layer's only framework"
 review = "a contract type that imports SwiftUI or names a session is a blocking finding"
 
 [test_expectations]
-files = ["RelayContractFixtureTests decodes every kind from the one fixture", "RelayVocabularyMirrorTests compares every spelling", "every body has a round-trip test"]
+files = ["RelayContractFixtureTests decodes every kind from the one fixture, rejects duplicate approval ids and checks that replay removes a row only once", "RelayVocabularyMirrorTests compares every spelling", "every body has a round-trip test"]
 review = "each field has a JSON key row and a fixture example"
 
 [edge_cases]
 unknown_raw = "an unrecognised status, decision, outcome or kind decodes to .unknown and renders the generic text"
 version = "a version other than 1 throws versionMismatch and decodes nothing"
 label_cap = "a 65-character label is a contract violation the phone enforces; the watch displays at most 64"
-pending_cap = "a snapshot with six renewals, or a pending_count below its visible rows, throws at construction and is malformed at decode; a total above five is valid"
+pending_cap = "a snapshot with six renewals, duplicate approval ids or a pending_count below its visible rows throws at construction and is malformed at decode; a total above five is valid"
 missing_field = "a missing required field is malformed, never a defaulted value"
 duplicate_key = "a second envelope key is a malformed envelope, not a field to ignore"
 
@@ -818,8 +821,8 @@ output_example = """
 // # Relay Envelope and Watch Action
 // The relay's three-key envelope, its five kinds and the watch's one action body, plus the snapshot
 // and its one merge. Encoding refuses a kind that differs from its body and the local unknown
-// sentinel; a snapshot validates its row cap and count at construction and decoding, and an event
-// removes a renewal at most once.
+// sentinel. Construction and decoding check the snapshot row cap, count and unique approval ids.
+// A decision removes a renewal at most once.
 //
 // ## Provides
 // - `RelayEnvelope`: contract_version, kind and body
@@ -1026,17 +1029,17 @@ public struct WatchAction: Codable, Sendable, Equatable {
 ///
 /// Purpose: Holds the pending count, the renewals, the optional correlation id and the generated-at
 /// date. An event newer than the snapshot names one renewal that is no longer pending, so the
-/// snapshot removes that visible row once; an older or repeated event changes nothing, and an
-/// off-page decision asks for the phone's authoritative total instead of guessing a decrement.
+/// snapshot removes that visible row once. An event already covered by the snapshot is ignored.
+/// A repeated or off-page decision returns `.needsSnapshot` without decrementing the total.
 /// A positive total with no visible rows sets `needsRenewalPage` for the shell and list.
 /// The type carries no request and no view.
 ///
 /// Fields: `pendingCount` (`pending_count`), `renewals` (`pending`), `correlationId`
 /// (`correlation_id`) and `generatedAt` (`generated_at`).
 ///
-/// Invariants: at most `RelayContract.maxPendingApprovals` visible rows and a count that covers
-/// them; a total above five is valid. The throwing initialiser and the decoder both refuse a value
-/// that breaks either rule, `empty(generatedAt:correlationId:)` is valid by construction, and
+/// Invariants: at most `RelayContract.maxPendingApprovals` visible rows, distinct `ApprovalId`
+/// values and a count that covers the rows. A total above five is valid. Construction and decoding
+/// reject violations as malformed. `empty(generatedAt:correlationId:)` is valid by construction and
 /// `nearestRenewal` is the one row the glance and the complication show.
 ///
 /// JSON Keys: `pending`, `generated_at`, optional `pending_count` and optional `correlation_id`.
@@ -1168,7 +1171,9 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
     }
 
     private static func isValid(pendingCount: Int, renewals: [WatchRenewal]) -> Bool {
-        renewals.count <= RelayContract.maxPendingApprovals && pendingCount >= renewals.count
+        renewals.count <= RelayContract.maxPendingApprovals
+            && pendingCount >= renewals.count
+            && Set(renewals.map(\\.id)).count == renewals.count
     }
 }
 """

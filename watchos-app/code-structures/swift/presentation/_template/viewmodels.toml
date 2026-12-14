@@ -249,6 +249,7 @@ One class per screen, one file, plus one enum file each for the state and the ev
 The three ports are `private let` and typed as protocols; the concrete session, store, clock and
 logger stay in the shell. `ActionReservations` is the one concrete collaborator: the shell owns the
 instance for the app's lifetime, so the reservation outlives a reload and a rebuilt Route.
+Each lookup, including the check before reserving, drops expired entries for all approvals.
 `pendingActionId` mirrors this model's reservation: the action is reserved and the ten-second
 deadline starts on entering `waiting`, before the send is awaited, and the matching reply, a send
 failure, a cancellation or the deadline releases it. A late send completion checks that its
@@ -1105,8 +1106,9 @@ import {Project}WatchRelay
 ///
 /// Fields: one dictionary from `ApprovalId` to the reserved `WatchAction` and its deadline.
 ///
-/// Invariants: at most one live reservation per approval; a reservation past its deadline reads as
-/// absent. A reservation stays live after its reply arrives so the screen can still answer it: the
+/// Invariants: at most one live reservation per approval. Lookups and new reservations prune
+/// expired entries across all approvals, even after a detail model disappears. A reservation
+/// stays live after its reply arrives so the screen can still answer it. The
 /// screen that takes the reply releases it (through `release(_:)` or the shell's take path), as do
 /// a send failure, a cancellation and the deadline. `WatchAppState` reads the live action ids to
 /// prune buffered replies, so the reply buffer can never outlive the actions in flight.
@@ -1133,12 +1135,8 @@ public final class ActionReservations {
     public func reservation(
         for approvalId: ApprovalId,
     ) -> (action: WatchAction, deadline: ContinuousClock.Instant)? {
-        guard let entry = reserved[approvalId] else { return nil }
-        guard entry.deadline > .now else {
-            reserved[approvalId] = nil
-            return nil
-        }
-        return entry
+        pruneExpired()
+        return reserved[approvalId]
     }
 
     /// Reserves one action until its deadline; false when the approval already has one in flight.
@@ -1152,14 +1150,8 @@ public final class ActionReservations {
     public func reservation(
         forActionId actionId: UUID,
     ) -> (action: WatchAction, deadline: ContinuousClock.Instant)? {
-        guard let entry = reserved.first(where: { $0.value.action.actionId == actionId }) else {
-            return nil
-        }
-        guard entry.value.deadline > .now else {
-            reserved[entry.key] = nil
-            return nil
-        }
-        return entry.value
+        pruneExpired()
+        return reserved.first { $0.value.action.actionId == actionId }?.value
     }
 
     /// Releases the reservation of one action after a failure, a cancellation or its deadline.
@@ -1173,6 +1165,12 @@ public final class ActionReservations {
     /// Clears every reservation; the shell calls it on sign-out.
     public func releaseAll() {
         reserved.removeAll()
+    }
+
+    /// Discards expired actions even when their detail models have gone away.
+    private func pruneExpired() {
+        let now = ContinuousClock.now
+        reserved = reserved.filter { $0.value.deadline > now }
     }
 }
 """

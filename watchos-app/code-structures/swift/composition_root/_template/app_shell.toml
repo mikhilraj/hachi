@@ -63,6 +63,7 @@ public final class WatchAppState {
     let dependencies: WatchDependencies
     private var isLoaded = false
     private var deletionPending = false
+    private var hasUnsavedSnapshot = false
     private var hasContractMismatch = false
     private var isSignedOut = false
     private var signedOutAt: Date?
@@ -214,6 +215,7 @@ public final class WatchAppState {
             }
             if !isSignedOut, let stored = try? dependencies.store.load(), accepts(stored) {
                 snapshot = stored
+                hasUnsavedSnapshot = false
                 canRetrySnapshot = false
             }
             applyGate()
@@ -250,6 +252,7 @@ public final class WatchAppState {
         reservations.releaseAll()
         replies.removeAll()
         snapshot = nil
+        hasUnsavedSnapshot = false
         applyGate()
         deleteStoredSnapshot()
     }
@@ -279,8 +282,10 @@ public final class WatchAppState {
         do {
             try dependencies.store.save(value)
             deletionPending = false
+            hasUnsavedSnapshot = false
             scheduleReload()
         } catch {
+            hasUnsavedSnapshot = true
             dependencies.logger.error(LogEvents.storeFailed, diagnostics(code: error.code))
         }
     }
@@ -299,6 +304,7 @@ public final class WatchAppState {
     }
 
     private var canReload: Bool {
+        guard !hasUnsavedSnapshot else { return false }
         guard deletionPending else { return true }
         do {
             return try dependencies.store.load() == nil
@@ -697,8 +703,9 @@ generated before an applied event or an older foreground disk read never rolls s
 run holds the newer value. Those two watermarks live for the run: D20 makes the snapshot file the
 watch's only persisted value, so a relaunch re-baselines at the stored snapshot's `generatedAt` and
 starts a new sign-out epoch after the store was deleted, and the phone's next snapshot is the
-authority. A save failure is logged and the complication reloads only after a successful write; a
-contract mismatch clears the held snapshot and refuses every later snapshot until relaunch.
+authority. The shell logs a failed save and blocks queued and reply-triggered reloads until the
+current snapshot is persisted or the session is verifiably cleared. A contract mismatch clears
+the held snapshot and refuses every later snapshot until relaunch.
 Sign-out and mismatch clear reservations, replies and queued work before removing the file.
 Unlink failure falls back to protected JSON null, then mode 000 if replacement fails. The shell
 logs failures and retries cleanup on activation. One main-actor task combines pending reloads
@@ -742,7 +749,7 @@ through `@State`, and a detached task that captured it would be a concurrency er
 
 [properties]
 visibility = "private(set) on every WatchAppState property except path, which RootView binds; let on WatchDependencies"
-state = "path, gate, canRetrySnapshot, snapshot, reachability, replies and the owned ActionReservations. The shell tracks pending deletion cleanup privately"
+state = "path, gate, canRetrySnapshot, snapshot, reachability, replies and the owned ActionReservations. The shell tracks unsaved snapshot changes and pending deletion cleanup privately"
 navigation = "path is a settable [WatchRoute]; the back stack is not persisted and a cold start begins at .snapshot"
 relay = "snapshot, reservations and replies; the store is read once at start and on foreground activation (a newer held snapshot wins), and is deleted on sign-out and on a contract version mismatch; a snapshot generated before the last sign-out, before an applied event or after a mismatch is refused for the run, and a relaunch re-baselines at the stored snapshot (D20 keeps the two watermarks out of the store)"
 dependencies = "one internal let WatchDependencies in WatchAppState; RootScene builds it with WatchDependencies.live() and hands it to the environment"
@@ -789,7 +796,8 @@ A reply that matches a live reservation is buffered under its
 action id for the screen that is waiting or returns to take it, and any other reply is ignored. A
 refused snapshot or event returns false, so a background task is never told a delivery was applied
 when the shell refused it. A save failure is logged with the code and the correlation id, and the
-complication reloads only after a successful write, never in a loop.
+shared reload task checks the latest save result before calling the complication port, even
+when a matched reply scheduled it.
 """
 
 [[methods.common]]
@@ -840,7 +848,7 @@ notes = "removes the last route; the one back mutation RootView's onBack closure
 [state]
 snapshot = "the last applied WatchSnapshot, or nil before the store read, after a sign-out and after a contract mismatch; RootView hands it to every Route as the value its one .task(id:) reloads on, and its freshness watermark refuses a snapshot generated before an applied event while the run holds it; a relaunch re-baselines at the stored snapshot's generatedAt (D20 keeps the watermark out of the store)"
 signed_out_at = "the run's last sign-out: the phone event's occurredAt, or the later of the watch time and discarded freshnessDate for gate sign-out; a phone event generated before the held snapshot only advances it, one generated at or after it signs out, gate sign-out always clears, and a snapshot generated at or before it is refused. A relaunch starts a new epoch: the sign-out deleted the store, so the first snapshot the phone sends is the baseline"
-reservations = "the owned ActionReservations: at most one reserved action per approval; the screen that takes the matching reply releases it, as do a failed or cancelled send, the deadline and sign-out"
+reservations = "the owned ActionReservations: at most one reserved action per approval; the screen that takes the matching reply releases it, as do a failed or cancelled send, the deadline and session clearance. Each lookup prunes expired reservations across approvals"
 reachability = "the last WCSession.default.isReachable value; .unknown before activation"
 replies = "the matched WatchReply values awaiting their screens, keyed by action id, held only while their action's reservation is live; a reopened detail takes it with takeReply(for:), a lapsed reservation is pruned at the next gate re-resolve and sign-out clears the buffer"
 correlation = "the snapshot's correlation id; About and every log line read it from here"
@@ -980,7 +988,7 @@ script = "ios/watchos-app/scripts/check-boundaries.sh reads Package.swift and ev
 review = "a gate branch outside WatchGate.resolve or a route string is a blocking finding"
 
 [test_expectations]
-files = ["WatchGateTests covers every order step, the stale threshold and the no-snapshot gate (loading while reachable, noPhone otherwise)", "WatchAppStateTests (tests/_template/unit_test.toml shell_state_example) covers cold-start retry, reconnection after queueing, the exact stale threshold, off-page ordering, replacement of an exhausted page, blocked reload during unverified revocation, the three apply methods, the phone's sign-out event (a stale one before a newer snapshot, a fresh one, and a same-instant tie in both arrival orders), the gate's sign-out when the phone's stamp is ahead of the watch clock, the snapshot ordering after an event and across a relaunch, the matched-reply buffer (a reopened screen and a lapsed reservation), a pre-sign-out snapshot delivered after the sign-out and a snapshot delivered after a contract mismatch", "RootViewTests covers every destination and the snapshot each Route reloads on"]
+files = ["WatchGateTests covers every order step, the stale threshold and the no-snapshot gate (loading while reachable, noPhone otherwise)", "WatchAppStateTests (tests/_template/unit_test.toml shell_state_example) covers cold-start retry, reconnection after queueing, the exact stale threshold, off-page ordering, replacement of an exhausted page, blocked reloads after failed saves and during unverified revocation, the three apply methods, the phone's sign-out event (a stale one before a newer snapshot, a fresh one, and a same-instant tie in both arrival orders), the gate's sign-out when the phone's stamp is ahead of the watch clock, the snapshot ordering after an event and across a relaunch, the matched-reply buffer (a reopened screen and a lapsed reservation), a pre-sign-out snapshot delivered after the sign-out and a snapshot delivered after a contract mismatch", "RootViewTests covers every destination and the snapshot each Route reloads on"]
 review = "each gate has a test and each route has a destination"
 
 [edge_cases]
@@ -1000,7 +1008,7 @@ cases = [
     "a relaunch re-baselines the ordering at the stored snapshot: the two runtime watermarks are not persisted (D20)",
     "an older snapshot, a snapshot generated before an applied event, or an older foreground disk read never replaces a newer held state while the run holds it",
     "after unlink failure both readers treat protected null or mode 000 as nil. Unverified removal blocks every reload and cleanup retries on activation",
-    "a failed save is logged and the complication is not reloaded against the old file",
+    "a failed save blocks even a queued reload and later matched replies cannot reload the old file. A successful save or verified session clearance restores reloads",
     "deliveries in one main-actor turn apply once each and schedule one shared reload",
     "the app relaunches with a path that is not restored: it starts at .snapshot",
 ]
@@ -1077,8 +1085,9 @@ import {Project}WatchUI
 /// two watermarks are never persisted (D20), so a relaunch re-baselines at the stored snapshot. An
 /// event removes its visible renewal once and advances that watermark, or asks for the total; a
 /// reply is buffered under its action id only while its action's reservation is live, and the
-/// screen that takes it releases the reservation. One task combines pending reloads. Mismatch
-/// clears the session, blocks later snapshots and withholds reload until verified clearance.
+/// screen that takes it releases the reservation. One task combines pending reloads and checks
+/// for unsaved changes before calling the port, even for matched replies. Mismatch clears the
+/// session, blocks later snapshots and withholds reload until verified clearance.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -1110,6 +1119,7 @@ public final class WatchAppState {
     let dependencies: WatchDependencies
     private var isLoaded = false
     private var deletionPending = false
+    private var hasUnsavedSnapshot = false
     private var hasContractMismatch = false
     private var isSignedOut = false
     private var signedOutAt: Date?
@@ -1281,6 +1291,7 @@ public final class WatchAppState {
             }
             if !isSignedOut, let stored = try? dependencies.store.load(), accepts(stored) {
                 snapshot = stored
+                hasUnsavedSnapshot = false
                 canRetrySnapshot = false
             }
             applyGate()
@@ -1324,6 +1335,7 @@ public final class WatchAppState {
         reservations.releaseAll()
         replies.removeAll()
         snapshot = nil
+        hasUnsavedSnapshot = false
         applyGate()
         deleteStoredSnapshot()
     }
@@ -1357,8 +1369,10 @@ public final class WatchAppState {
         do {
             try dependencies.store.save(value)
             deletionPending = false
+            hasUnsavedSnapshot = false
             scheduleReload()
         } catch {
+            hasUnsavedSnapshot = true
             dependencies.logger.error(LogEvents.storeFailed, diagnostics(code: error.code))
         }
     }
@@ -1378,6 +1392,7 @@ public final class WatchAppState {
     }
 
     private var canReload: Bool {
+        guard !hasUnsavedSnapshot else { return false }
         guard deletionPending else { return true }
         do {
             return try dependencies.store.load() == nil
