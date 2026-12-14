@@ -280,15 +280,17 @@ final class {Feature}HistoryViewModel {
         await effectQueue.collect(perform)
     }
 
-    /// Accepts appearance and only the actions offered by the current failure.
+    /// Accepts appearance and the recovery actions the current state offers.
     func onEvent(_ event: {Feature}HistoryUiEvent) async {
         guard !Task.isCancelled else { return }
         switch event {
         case .appeared:
             await load()
         case .retryClicked:
-            guard case .failed(_, true, _) = state else { return }
-            await load()
+            switch state {
+            case .empty, .failed(_, true, _): await load()
+            case .loading, .loaded, .failed: return
+            }
         case .reportClicked:
             if state.offersReport { effectQueue.send(.report(nil)) }
         }
@@ -362,7 +364,8 @@ fields are `private let` and typed as the surface protocol, the error table and 
 is optional and no field is a singleton. The read-only history window has its own small model in
 its own file, `{Feature}HistoryViewModel`: it reads one loan's renewal count and maps a failed read
 through the same error contract, so an authentication refusal raises sign-in, a retryable error
-offers Retry, an unknown code offers Report and every failure logs once.
+offers Retry, an unknown code offers Report and every failure logs once. An empty history also
+offers Retry. Sign-in has no initial read and starts with a complete phone form in `SignInUiState`.
 """
 
 [attributes]
@@ -907,7 +910,7 @@ history_output_example = """
 // - `RenewalHistoryViewModel`: the observable model the history Route owns with `@State`
 //
 // ## Related Files
-// - `../Windows/RenewalDetailRoute.swift`: `RenewalHistoryRoute`, which renders this model
+// - `../Windows/RenewalHistoryRoute.swift`: passes state and intents to `RenewalHistoryScreen`
 // - `../Dependencies/RenewalsDependencies.swift`: the history read and the factory that builds it
 // - `../Navigation/RenewalsCallbacks.swift`: the callbacks the Route runs for effects
 //
@@ -970,7 +973,7 @@ nonisolated enum RenewalHistoryUiState: Equatable, Sendable {
     }
 }
 
-/// The history read and the two actions a failure may offer.
+/// Appearance, Retry after an empty read or retryable failure, and Report for eligible failures.
 nonisolated enum RenewalHistoryUiEvent: Equatable, Sendable {
     case appeared
     case retryClicked
@@ -986,16 +989,14 @@ nonisolated enum RenewalHistoryUiEffect: Equatable, Sendable {
 /// The read-only renewal history model.
 ///
 /// Purpose: Reads one loan's renewal count through the history read the feature's dependencies
-/// pass in and moves the window from progress to the count, the empty state or a failure. A failed
-/// read follows the SDK error contract the detail window follows, so the history window always
-/// offers a way back: sign-in after an authentication refusal, Retry for a retryable error and
-/// Report for one that is not retryable or whose code the table does not know.
+/// pass in. An empty read offers Retry. Authentication refusals raise sign-in. Other failures
+/// offer Retry when retryable and Report when non-retryable or unknown.
 ///
 /// UI State: `RenewalHistoryUiState`, starting at `.loading`; the Route reads `state` and never a
 /// second property for the same fact.
 ///
 /// Events Handled:
-/// - `appeared` and `retryClicked`: read once on appearance or a permitted retry
+/// - `appeared` and `retryClicked`: read on appearance, after an empty read or on retryable failure
 /// - `reportClicked`: hands a failure that offers Report to the shell's support route
 ///
 /// Effects Emitted:
@@ -1060,15 +1061,17 @@ final class RenewalHistoryViewModel {
         await effectQueue.collect(perform)
     }
 
-    /// Accepts appearance and only the actions offered by the current failure.
+    /// Accepts appearance and the recovery actions the current state offers.
     func onEvent(_ event: RenewalHistoryUiEvent) async {
         guard !Task.isCancelled else { return }
         switch event {
         case .appeared:
             await load()
         case .retryClicked:
-            guard case .failed(_, true, _) = state else { return }
-            await load()
+            switch state {
+            case .empty, .failed(_, true, _): await load()
+            case .loading, .loaded, .failed: return
+            }
         case .reportClicked:
             if state.offersReport { effectQueue.send(.report(nil)) }
         }
@@ -1124,6 +1127,7 @@ sign_in_output_example = """
 // authentication refusal anywhere in the app has a working way back.
 //
 // ## Provides
+// - `SignInUiState`: the complete form value the Route passes to the Screen
 // - `SignInStep`: the step the sign-in form shows
 // - `SignInNotice`: the inline hint or failure, with the failure's Report details
 // - `SignInUiEvent`: Send code, Verify, Send a new code and Report
@@ -1230,6 +1234,22 @@ nonisolated enum SignInNotice: Equatable, Sendable {
     }
 }
 
+/// The whole sign-in form, excluding the locally edited number and code.
+///
+/// Initial State: the phone step needs no initial read. Submission and notice changes
+/// replace the entire value, keeping the step and its challenge together.
+nonisolated struct SignInUiState: Equatable, Sendable {
+    let step: SignInStep
+    let isSubmitting: Bool
+    let notice: SignInNotice?
+
+    init(step: SignInStep = .phone, isSubmitting: Bool = false, notice: SignInNotice? = nil) {
+        self.step = step
+        self.isSubmitting = isSubmitting
+        self.notice = notice
+    }
+}
+
 /// Each form action carries only the input needed for that submission.
 nonisolated enum SignInUiEvent: Equatable, Sendable {
     case sendCode(String)
@@ -1250,8 +1270,8 @@ nonisolated enum SignInUiEffect: Equatable, Sendable {
 /// typed code, so the person signs in again from Settings instead of meeting an empty window. The
 /// SDK owns the session; the model only moves between the three steps.
 ///
-/// UI State: `step`, starting at `.phone`, plus `isSubmitting` and the inline `notice`, whose
-/// `message` the form shows and whose `offersReport` decides the Report action.
+/// UI State: `SignInUiState` starts on `.phone` without a read. Each transition replaces the
+/// step, submission flag and optional notice together. The notice decides the Report action.
 ///
 /// Events Handled: Send code and Verify submit the current input, Start over returns to the
 /// phone step and Report forwards the reference only for an eligible failure.
@@ -1289,12 +1309,7 @@ nonisolated enum SignInUiEffect: Equatable, Sendable {
 /// Related_tickets: N/A
 @Observable @MainActor
 final class SignInViewModel {
-    private(set) var step: SignInStep = .phone
-    private(set) var isSubmitting: Bool = false
-    private(set) var notice: SignInNotice?
-
-    /// The inline text under the step, an input hint or a failed call's text.
-    var message: UiText? { notice?.message }
+    private(set) var state: SignInUiState = .init()
 
     private let members: Members
     private let messages: ErrorMessageMapper
@@ -1329,96 +1344,96 @@ final class SignInViewModel {
 
     /// Handles each form intent through the same entry while the form is available.
     func onEvent(_ event: SignInUiEvent) async {
-        guard !Task.isCancelled, !isSubmitting else { return }
+        guard !Task.isCancelled, !state.isSubmitting else { return }
         switch event {
         case .sendCode(let phone): await sendCode(to: phone)
         case .verify(let code): await verify(code)
-        case .startOver: startOver()
+        case .startOver: state = .init()
         case .reportClicked: report()
         }
     }
 
     /// Requests a code for the typed number; a number that is not E.164 makes no call.
     private func sendCode(to phone: String) async {
-        guard step == .phone else { return }
+        guard state.step == .phone else { return }
         guard let number = try? PhoneNumber(e164: phone.filter { !$0.isWhitespace }) else {
-            notice = .hint(UiText("preferences_sign_in_phone_invalid", bundle: .module))
+            state = .init(
+                notice: .hint(UiText("preferences_sign_in_phone_invalid", bundle: .module)),
+            )
             return
         }
-        isSubmitting = true
-        defer { isSubmitting = false }
-        do {
-            let challenge = try await members.signIn(phone: number)
-            guard !Task.isCancelled else { return }
-            notice = nil
-            step = .code(challenge)
-        } catch {
-            fail(error)
+        await submit {
+            .code(try await members.signIn(phone: number))
         }
     }
 
-    /// Verifies the typed code against the current challenge; an invalid code makes no call, a
-    /// wrong or expired code stays on the code step, and any other refusal shows its own text.
+    /// Verifies the typed code against the challenge on the current step.
     private func verify(_ code: String) async {
-        guard case .code(let challenge) = step else { return }
+        guard case .code(let challenge) = state.step else { return }
         guard let otp = try? OtpCode(validating: code.filter { !$0.isWhitespace }) else {
-            notice = .hint(UiText("preferences_sign_in_code_invalid", bundle: .module))
+            state = .init(
+                step: state.step,
+                notice: .hint(UiText("preferences_sign_in_code_invalid", bundle: .module)),
+            )
             return
         }
-        isSubmitting = true
-        defer { isSubmitting = false }
-        do {
+        await submit {
             try await members.verifyOtp(challenge: challenge, code: otp)
-            guard !Task.isCancelled else { return }
-            notice = nil
-            step = .signedIn
-        } catch SdkError.codeRefused(let code) where Self.wrongCodeRefusals.contains(code) {
-            guard !Task.isCancelled else { return }
-            notice = .hint(UiText("preferences_sign_in_code_refused", bundle: .module))
-        } catch {
-            fail(error, reference: challenge.correlationId)
+            return .signedIn
         }
     }
 
-    /// Returns to the number step for a new code.
-    private func startOver() {
-        step = .phone
-        notice = nil
+    /// Only one submission can run. Cancellation restores the exact form, including its notice.
+    private func submit(_ operation: @MainActor () async throws -> SignInStep) async {
+        let previous = state
+        state = .init(step: previous.step, isSubmitting: true, notice: previous.notice)
+        do {
+            let next = try await operation()
+            try Task.checkCancellation()
+            state = .init(step: next)
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError) else {
+                state = previous
+                return
+            }
+            if case .code(let challenge) = previous.step {
+                if case SdkError.codeRefused(let code) = error,
+                    Self.wrongCodeRefusals.contains(code)
+                {
+                    state = .init(
+                        step: previous.step,
+                        notice: .hint(UiText("preferences_sign_in_code_refused", bundle: .module)),
+                    )
+                    return
+                }
+                fail(error, reference: challenge.correlationId)
+            } else {
+                fail(error)
+            }
+        }
     }
 
     /// Hands a failure that offers Report to the support route with its reference; a hint or a
     /// failure that offers only a new submit ignores the intent.
     private func report() {
-        guard let notice, notice.offersReport else { return }
+        guard let notice = state.notice, notice.offersReport else { return }
         effectQueue.send(.report(notice.reference))
     }
 
-    /// Logs a failed call once and shows its text with the Report details; a cancelled call
-    /// changes nothing. A Verify failure passes its challenge's correlation reference, which the
-    /// log line carries before the error code and the failure keeps for Report; Send code has no
-    /// challenge yet, so its reference is nil. The code is the SDK's, or `ErrorCodes.internal`
-    /// for an error that is not an `SdkError`, so every failure line carries one.
+    /// Logs one failure with its optional challenge reference and publishes the inline notice.
     private func fail(_ error: Error, reference: CorrelationId? = nil) {
-        guard !(error is CancellationError), !Task.isCancelled else { return }
+        let sdkError = error as? SdkError
         var fields: [AppLogField] = reference.map { [.correlationId($0)] } ?? []
-        guard let sdkError = error as? SdkError else {
-            fields.append(.errorCode(ErrorCodes.internal))
-            logger.log(.featureActionFailed, fields)
-            notice = .failed(
-                message: CoreUIStrings.genericError,
-                retryable: false,
-                reference: reference,
-                unknownCode: true,
-            )
-            return
-        }
-        fields.append(.errorCode(sdkError.code))
+        fields.append(.errorCode(sdkError?.code ?? ErrorCodes.internal))
         logger.log(.featureActionFailed, fields)
-        notice = .failed(
-            message: messages.map(sdkError),
-            retryable: sdkError.retryable,
-            reference: reference,
-            unknownCode: !messages.knows(sdkError.code),
+        state = .init(
+            step: state.step,
+            notice: .failed(
+                message: sdkError.map { messages.map($0) } ?? CoreUIStrings.genericError,
+                retryable: sdkError?.retryable ?? false,
+                reference: reference,
+                unknownCode: sdkError.map { !messages.knows($0.code) } ?? true,
+            ),
         )
     }
 }

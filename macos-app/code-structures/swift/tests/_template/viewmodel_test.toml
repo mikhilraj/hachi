@@ -942,9 +942,9 @@ Settings and device-control render checks use SwiftUI without hosting. All are l
 [imports.rules]
 same_target = "no import: the test target sees the module with @testable"
 other_target = "import the module under test with @testable; the SDK stays a public import"
-sdk = "import {Project}SdkTestingSurfaces through {Project}CoreTesting; never a hand-built surface fake, only the private forwarding doubles and answer-nothing stand-ins design-rules/testing/fakes.toml allows"
+sdk = "use {Project}Sdk for public types and reach {Project}SdkTestingSurfaces only through {Project}CoreTesting; never a hand-built surface fake, only the private forwarding doubles and answer-nothing stand-ins design-rules/testing/fakes.toml allows"
 foundation = "Foundation only where a fixture needs a Date or a URL"
-first_party = "{Project}CoreTesting for TestLifetime, fakes and fixtures"
+first_party = "{Project}CoreTesting for TestLifetime, fakes and fixtures. Additional public imports must match Package.swift and folder-structures/module_layout.toml [test_dependencies]"
 test_only = "import Testing; no XCTest"
 forbidden = "XCTest, a live store, a network, a sleep or UI outside the named integration checks"
 
@@ -1721,11 +1721,11 @@ history_tests_example = """
 // The read-only history window's states and its SDK error contract.
 //
 // ## Provides
-// - `RenewalHistoryViewModelTests`: a loaded count and the empty state; an `UNAUTHENTICATED` or
+// - `RenewalHistoryViewModelTests`: a loaded count and Retry after an empty read. An `UNAUTHENTICATED` or
 //   `TOKEN_EXPIRED` read raises sign-in and logs once; an unknown retryable code offers Retry and
 //   Report and logs once; a known retryable code offers Retry only; the injected table's override
 //   keeps its text; an ordinary error shows the generic text with Report; a cancelled or an
-//   already cancelled read changes nothing; the desk's failed snapshot reaches the model through
+//   already cancelled read queues no sign-in. The desk's failed snapshot reaches the model through
 //   the feature's dependencies; the feature's own error table words an expired renewal on both
 //   the detail and the history read
 //
@@ -1780,15 +1780,23 @@ struct RenewalHistoryViewModelTests {
         )
     }
 
-    @Test("a loaded read shows the count, and a desk without the loan shows the empty state")
+    @Test("given an empty history when retried then the count loads and further Retry is ignored")
     func loadedAndEmpty() async throws {
         let count = count
         let loaded = try model(read: { _ in count }, logger: RecordingLogger())
         await loaded.onEvent(.appeared)
         #expect(loaded.state == .loaded(count))
-        let empty = try model(read: { _ in nil }, logger: RecordingLogger())
+        var reads = 0
+        let empty = try model(read: { _ in
+            reads += 1
+            return reads == 1 ? nil : count
+        }, logger: RecordingLogger())
         await empty.onEvent(.appeared)
         #expect(empty.state == .empty)
+        await empty.onEvent(.retryClicked)
+        #expect(empty.state == .loaded(count))
+        await empty.onEvent(.retryClicked)
+        #expect(reads == 2)
     }
 
     @Test("an authentication refusal raises sign-in once and logs once", arguments: [
@@ -1895,8 +1903,11 @@ struct RenewalHistoryViewModelTests {
     @Test("a cancelled read and a read from an already cancelled task change nothing")
     func cancelledReadsChangeNothing() async throws {
         let logger = RecordingLogger()
+        var reads = 0
         let model = try model(
             read: { _ in
+                reads += 1
+                if reads > 1 { throw SdkError.codeRefused(code: ErrorCodes.storeLocked) }
                 withUnsafeCurrentTask { $0?.cancel() }
                 throw SdkError.codeRefused(code: ErrorCodes.unauthenticated)
             },
@@ -1909,6 +1920,13 @@ struct RenewalHistoryViewModelTests {
         }.value
         #expect(model.state == .loading)
         #expect(logger.entries.isEmpty)
+        #expect(reads == 1)
+
+        // A cancelled refusal must leave no sign-in ahead of the next eligible Report.
+        await model.onEvent(.appeared)
+        await model.onEvent(.reportClicked)
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .report(nil))
     }
 
     @Test("the desk's failed snapshot reaches the model through the feature's dependencies")
@@ -2475,15 +2493,15 @@ struct SignInViewModelTests {
     func signsIn() async {
         let members = FakeMembers()
         let model = model(members)
+        #expect(model.state == SignInUiState(step: .phone))
         await model.onEvent(.sendCode("+44 7700 900123"))
-        guard case .code = model.step else {
+        guard case .code = model.state.step else {
             Issue.record("Expected the code step")
             return
         }
         await model.onEvent(.verify("123456"))
 
-        #expect(model.step == .signedIn)
-        #expect(model.message == nil)
+        #expect(model.state == SignInUiState(step: .signedIn))
         #expect(await members.signInCalls.count == 1)
         #expect(await members.verifyOtpCalls.count == 1)
     }
@@ -2493,28 +2511,28 @@ struct SignInViewModelTests {
         let members = FakeMembers()
         let model = model(members)
         await model.onEvent(.sendCode("07700"))
-        #expect(model.step == .phone)
-        #expect(model.message != nil)
+        #expect(model.state.step == .phone)
+        #expect(model.state.notice?.message != nil)
         #expect(await members.signInCalls.isEmpty)
 
         await model.onEvent(.sendCode("+447700900123"))
         await model.onEvent(.verify("12"))
         #expect(await members.verifyOtpCalls.isEmpty)
-        let invalidCode = model.message
+        let invalidCode = model.state.notice?.message
         await members.failNextVerifyWithCodeRefused()
         await model.onEvent(.verify("123456"))
-        guard case .code = model.step else {
+        guard case .code = model.state.step else {
             Issue.record("A refused code must stay on the code step")
             return
         }
         let refusal = ErrorMessageMapper().map(.codeRefused(code: ErrorCodes.unauthenticated))
-        #expect(model.message != nil)
-        #expect(model.message != invalidCode)
-        #expect(model.message != refusal)
+        #expect(model.state.notice?.message != nil)
+        #expect(model.state.notice?.message != invalidCode)
+        #expect(model.state.notice?.message != refusal)
 
         await model.onEvent(.startOver)
-        #expect(model.step == .phone)
-        #expect(model.message == nil)
+        #expect(model.state.step == .phone)
+        #expect(model.state.notice?.message == nil)
     }
 
     @Test("Send code authentication refusals stay on the phone step", arguments: [
@@ -2527,10 +2545,10 @@ struct SignInViewModelTests {
         let refusal = SdkError.codeRefused(code: code)
         await members.failNext(with: refusal)
         await model.onEvent(.sendCode("+447700900123"))
-        #expect(model.step == .phone)
-        #expect(model.message == ErrorMessageMapper().map(refusal))
-        #expect(model.notice?.reference == nil)
-        #expect(!model.isSubmitting)
+        #expect(model.state.step == .phone)
+        #expect(model.state.notice?.message == ErrorMessageMapper().map(refusal))
+        #expect(model.state.notice?.reference == nil)
+        #expect(!model.state.isSubmitting)
         #expect(await members.signInCalls.count == 1)
         #expect(await members.verifyOtpCalls.isEmpty)
         #expect(logger.entries.map(\\.fields) == [[.errorCode(code)]])
@@ -2543,17 +2561,17 @@ struct SignInViewModelTests {
         await model.onEvent(.sendCode("+447700900123"))
         await members.failNextVerifyWithCodeRefused()
         await model.onEvent(.verify("123456"))
-        let wrongCode = model.message
+        let wrongCode = model.state.notice?.message
 
         let storeLocked = SdkError.codeRefused(code: ErrorCodes.storeLocked)
         await members.failNext(with: storeLocked)
         await model.onEvent(.verify("123456"))
-        guard case .code = model.step else {
+        guard case .code = model.state.step else {
             Issue.record("A refused verification must stay on the code step")
             return
         }
-        #expect(model.message == ErrorMessageMapper().map(storeLocked))
-        #expect(model.message != wrongCode)
+        #expect(model.state.notice?.message == ErrorMessageMapper().map(storeLocked))
+        #expect(model.state.notice?.message != wrongCode)
     }
 
     @Test(
@@ -2569,12 +2587,11 @@ struct SignInViewModelTests {
         while await !members.isHolding {
             await Task.yield()
         }
+        #expect(model.state == SignInUiState(step: .phone, isSubmitting: true))
         send.cancel()
         await members.release()
         await send.value
-        #expect(model.step == .phone)
-        #expect(model.message == nil)
-        #expect(!model.isSubmitting)
+        #expect(model.state == SignInUiState(step: .phone))
         #expect(logger.entries.isEmpty)
     }
 
@@ -2592,25 +2609,24 @@ struct SignInViewModelTests {
         }
         await members.release()
         await send.value
-        guard case .code = model.step else {
+        guard case .code = model.state.step else {
             Issue.record("Expected the code step")
             return
         }
 
         if let failure { await members.failNext(with: failure) }
+        await model.onEvent(.verify("12"))
+        let before = model.state
+        #expect(before.notice != nil)
         let verify = Task { await model.onEvent(.verify("123456")) }
         while await !members.isHolding {
             await Task.yield()
         }
+        #expect(model.state.isSubmitting)
         verify.cancel()
         await members.release()
         await verify.value
-        guard case .code = model.step else {
-            Issue.record("A cancelled verification must not sign the person in")
-            return
-        }
-        #expect(model.message == nil)
-        #expect(!model.isSubmitting)
+        #expect(model.state == before)
         #expect(logger.entries.isEmpty)
     }
 
@@ -2625,7 +2641,7 @@ struct SignInViewModelTests {
         var reference: CorrelationId?
         if verifying {
             await model.onEvent(.sendCode("+447700900123"))
-            guard case .code(let challenge) = model.step else {
+            guard case .code(let challenge) = model.state.step else {
                 Issue.record("Expected the code step")
                 return
             }
@@ -2639,13 +2655,13 @@ struct SignInViewModelTests {
         } else {
             await model.onEvent(.sendCode("+447700900123"))
         }
-        #expect(model.notice == .failed(
+        #expect(model.state.notice == .failed(
             message: CoreUIStrings.genericError,
             retryable: true,
             reference: reference,
             unknownCode: true,
         ))
-        #expect(model.notice?.offersReport == true)
+        #expect(model.state.notice?.offersReport == true)
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
         let fields: [AppLogField] = reference.map { [.correlationId($0), .errorCode(unknown)] }
             ?? [.errorCode(unknown)]
@@ -2656,15 +2672,15 @@ struct SignInViewModelTests {
 
         if verifying {
             await model.onEvent(.verify("123456"))
-            #expect(model.step == .signedIn)
+            #expect(model.state.step == .signedIn)
         } else {
             await model.onEvent(.sendCode("+447700900123"))
-            guard case .code = model.step else {
+            guard case .code = model.state.step else {
                 Issue.record("A new submit after a failure must reach the code step")
                 return
             }
         }
-        #expect(model.notice == nil)
+        #expect(model.state.notice == nil)
         #expect(logger.entries.count == 1)
     }
 
@@ -2674,24 +2690,24 @@ struct SignInViewModelTests {
         let logger = RecordingLogger()
         let model = model(members, logger: logger)
         await model.onEvent(.sendCode("07700"))
-        #expect(model.notice?.offersReport == false)
+        #expect(model.state.notice?.offersReport == false)
         await model.onEvent(.reportClicked)
 
         let unavailable = SdkError.unavailable(code: ErrorCodes.backendUnavailable)
         await members.failNext(with: unavailable)
         await model.onEvent(.sendCode("+447700900123"))
-        #expect(model.notice == .failed(
+        #expect(model.state.notice == .failed(
             message: ErrorMessageMapper().map(unavailable),
             retryable: true,
             unknownCode: false,
         ))
-        #expect(model.notice?.offersReport == false)
+        #expect(model.state.notice?.offersReport == false)
         await model.onEvent(.reportClicked)
 
         let storeLocked = SdkError.codeRefused(code: ErrorCodes.storeLocked)
         await members.failNext(with: storeLocked)
         await model.onEvent(.sendCode("+447700900123"))
-        #expect(model.notice == .failed(
+        #expect(model.state.notice == .failed(
             message: ErrorMessageMapper().map(storeLocked),
             retryable: false,
             unknownCode: false,
@@ -2701,7 +2717,7 @@ struct SignInViewModelTests {
         await model.onEvent(.sendCode("+447700900123"))
         await members.failNextVerifyWithCodeRefused()
         await model.onEvent(.verify("123456"))
-        #expect(model.notice?.offersReport == false)
+        #expect(model.state.notice?.offersReport == false)
         await model.onEvent(.reportClicked)
 
         var effects = model.effects().makeAsyncIterator()
@@ -2725,14 +2741,14 @@ struct SignInViewModelTests {
         await model.onEvent(.sendCode("+447700900123"))
         var reference: CorrelationId?
         if verifying {
-            guard case .code(let challenge) = model.step else {
+            guard case .code(let challenge) = model.state.step else {
                 Issue.record("Expected the code step")
                 return
             }
             reference = challenge.correlationId
             await model.onEvent(.verify("123456"))
         }
-        #expect(model.notice == .failed(
+        #expect(model.state.notice == .failed(
             message: CoreUIStrings.genericError,
             retryable: false,
             reference: reference,
@@ -2751,9 +2767,7 @@ struct SignInViewModelTests {
     func formRendersReportOnlyWhenOffered() {
         func height(_ notice: SignInNotice?) -> Int {
             let renderer = ImageRenderer(content: SignInScreen(
-                step: .signedIn,
-                isSubmitting: false,
-                notice: notice,
+                state: SignInUiState(notice: notice),
                 onEvent: { _ in },
             ))
             return renderer.cgImage?.height ?? 0
