@@ -32,6 +32,7 @@ one_result = "the result type is Outcome<T, SdkError>; an app-side Result or a n
 flags = "feature flags and registry codes come from the SDK (:sdk:kernel / :sdk:runtime); no second flag table"
 
 [state]
+approvals = "Use flatMapLatest on session.featureEpochs. Clear to Loading immediately on every epoch, including null. Cancel the old collector and subscribe to pendingApprovals only while signed in. Treat replay and later emissions only as signals for withFeatureGuard(epoch) { agent.listApprovals() }. Discard stale results before mapping. Only a fresh success in the live epoch can produce Empty or Content with that sessionEpoch."
 flow = "a surface Flow becomes StateFlow with stateIn(viewModelScope, WhileSubscribed(5_000), Initial)"
 refresh = "one-shot refreshes are surface calls the ViewModel makes; a poll, a timer or a manual cache refresh is banned"
 process = "after process death the ViewModel re-reads from the surface with the route id; it restores no model from saved state"
@@ -57,28 +58,48 @@ check = """
 code = '''
 // RenewalDetailViewModel collects directly from its injected Circulation surface.
 // The subscription and retry scope is defined in presentation/viewmodels.toml.
+@OptIn(ExperimentalCoroutinesApi::class)
 private suspend fun observe() {
-    contentState.value = RenewalDetailUiState.Loading
-    combine(agent.pendingApprovals, session.featureEpochs) { renewals, epoch ->
-        if (epoch == null) {
-            RenewalDetailUiState.Loading
-        } else {
-            mapper.toState(renewals, approvalId, epoch)
+    session.featureEpochs.onEach {
+        // Clear before flatMapLatest waits for the previous guard to release.
+        contentState.value = RenewalDetailUiState.Loading
+    }.flatMapLatest { epoch ->
+        if (epoch == null) return@flatMapLatest emptyFlow()
+
+        // Even the initial StateFlow replay is only a signal to read this session.
+        agent.pendingApprovals.map {
+            epoch to session.withFeatureGuard(epoch) { agent.listApprovals() }
+        }.catch { failure ->
+            if (failure is CancellationException) throw failure
+            emit(epoch to null)
         }
-    }.onEach { mapped ->
+    }.collect { (epoch, result) ->
+        // A result may already be buffered when the owner changes.
+        if (epoch != session.featureEpoch()) return@collect
+        val mapped = when (result) {
+            is Outcome.Ok ->
+                mapper.toState(Loadable.Loaded(result.value), approvalId, epoch)
+            is Outcome.Err -> {
+                val error = result.error
+                logger.warn(
+                    event = LogEvents.APPROVAL_STREAM_FAILED,
+                    WearLogField.ErrorCode(error.code),
+                )
+                RenewalDetailUiState.Failed(errorMessages.map(error), error.retryable)
+            }
+            null -> {
+                logger.warn(
+                    event = LogEvents.APPROVAL_STREAM_FAILED,
+                    WearLogField.ErrorCode(ErrorCodes.INTERNAL),
+                )
+                RenewalDetailUiState.Failed(
+                    message = errorMessages.map(ErrorCodes.INTERNAL),
+                    retryable = true,
+                )
+            }
+        }
         contentState.update { previous -> mapped.keepingReviewFrom(previous) }
-    }.catch { failure ->
-        if (failure is CancellationException) throw failure
-        logger.warn(
-            event = LogEvents.APPROVAL_STREAM_FAILED,
-            WearLogField.ErrorCode(ErrorCodes.INTERNAL),
-        )
-        contentState.value =
-            RenewalDetailUiState.Failed(
-                message = errorMessages.map(ErrorCodes.INTERNAL),
-                retryable = true,
-            )
-    }.collect()
+    }
 }
 '''
 

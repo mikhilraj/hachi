@@ -60,7 +60,7 @@ cancel = "the last subscriber leaving stops the SDK collector after five seconds
 
 [errors]
 mapping = "An unauthenticated decision resets its session inside the guard, a retryable refusal keeps reviewed content and emits ShowMessage, and a permanent refusal sets Failed. Stream failures use ErrorMessageMapper.map(ErrorCodes.INTERNAL)."
-review_ownership = "Combine pending approvals with session.featureEpochs. A null epoch yields Loading. Give Content the signed-in sessionEpoch. Preserve review only for the same epoch, id, title and lines, including unrelated emissions. A replacement requires fresh review even when sign-out was conflated. Reject ReviewCompleted if displayed.sessionEpoch differs from session.featureEpoch()."
+review_ownership = "Use flatMapLatest on session.featureEpochs. Clear to Loading immediately on every epoch, including null. Cancel the old collector and subscribe to pendingApprovals only while signed in. Treat replay and later emissions only as signals for withFeatureGuard(epoch) { agent.listApprovals() }. Discard stale results before mapping. Only a fresh success in the live epoch can produce Empty or Content with that sessionEpoch. Preserve review only for the same epoch, id, title and lines, including unrelated emissions. A replacement requires fresh review even when sign-out was conflated. Reject ReviewCompleted if displayed.sessionEpoch differs from session.featureEpoch()."
 decision = "Atomically compare the displayed session epoch, id, title and lines in ReviewCompleted with current Content before marking it reviewed. Reject events outside the live session. Use event.displayed from HoldConfirmed or DenyClicked. Require displayed.sessionEpoch to match session.featureEpoch(). Check the epoch, route id, title and lines against both uiState.value and contentState.value before claiming submitting and again inside withFeatureGuard immediately before SDK dispatch. Approval requires reviewed Content in the event and both flows. Denial needs no review. Ignore a stale event before submission or cancel only the stale decision after admission. Make no SDK call, emit no effect and log no failure. After withFeatureGuard returns, discard even a completed result if the session epoch changed. Check before handling null, navigating, logging, showing a message or setting Failed. Send the starting epoch with each decision effect. Release acquired guards in finally."
 unknown = "an unknown code uses the generic text; a correlation id is read only from a result model that carries one"
 no_throw = "an expected failure is returned, not thrown; a thrown exception is a defect the ViewModel logs and maps"
@@ -211,28 +211,48 @@ internal class RenewalDetailViewModel @Inject constructor(
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun observe() {
-        contentState.value = RenewalDetailUiState.Loading
-        combine(agent.pendingApprovals, session.featureEpochs) { renewals, epoch ->
-            if (epoch == null) {
-                RenewalDetailUiState.Loading
-            } else {
-                mapper.toState(renewals, approvalId, epoch)
+        session.featureEpochs.onEach {
+            // Clear before flatMapLatest waits for the previous guard to release.
+            contentState.value = RenewalDetailUiState.Loading
+        }.flatMapLatest { epoch ->
+            if (epoch == null) return@flatMapLatest emptyFlow()
+
+            // Even the initial StateFlow replay is only a signal to read this session.
+            agent.pendingApprovals.map {
+                epoch to session.withFeatureGuard(epoch) { agent.listApprovals() }
+            }.catch { failure ->
+                if (failure is CancellationException) throw failure
+                emit(epoch to null)
             }
-        }.onEach { mapped ->
+        }.collect { (epoch, result) ->
+            // A result may already be buffered when the owner changes.
+            if (epoch != session.featureEpoch()) return@collect
+            val mapped = when (result) {
+                is Outcome.Ok ->
+                    mapper.toState(Loadable.Loaded(result.value), approvalId, epoch)
+                is Outcome.Err -> {
+                    val error = result.error
+                    logger.warn(
+                        event = LogEvents.APPROVAL_STREAM_FAILED,
+                        WearLogField.ErrorCode(error.code),
+                    )
+                    RenewalDetailUiState.Failed(errorMessages.map(error), error.retryable)
+                }
+                null -> {
+                    logger.warn(
+                        event = LogEvents.APPROVAL_STREAM_FAILED,
+                        WearLogField.ErrorCode(ErrorCodes.INTERNAL),
+                    )
+                    RenewalDetailUiState.Failed(
+                        message = errorMessages.map(ErrorCodes.INTERNAL),
+                        retryable = true,
+                    )
+                }
+            }
             contentState.update { previous -> mapped.keepingReviewFrom(previous) }
-        }.catch { failure ->
-            if (failure is CancellationException) throw failure
-            logger.warn(
-                event = LogEvents.APPROVAL_STREAM_FAILED,
-                WearLogField.ErrorCode(ErrorCodes.INTERNAL),
-            )
-            contentState.value =
-                RenewalDetailUiState.Failed(
-                    message = errorMessages.map(ErrorCodes.INTERNAL),
-                    retryable = true,
-                )
-        }.collect()
+        }
     }
 }
 '''
