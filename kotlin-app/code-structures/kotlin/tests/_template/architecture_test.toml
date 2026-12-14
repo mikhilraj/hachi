@@ -10,7 +10,7 @@ The Konsist architecture suite that mechanically enforces §3.2, §4.6 and §5 o
 names), `PlacementTest` (a category's package and source set), `FirewallTest` (an owner module's
 library
 is imported only where the firewall allows) and `SdkAccessTest` (four production SDK roles,
-the isolated profile seed and feature surface types only in injected ViewModel constructors). The
+the isolated profile seed and feature surfaces confined to injected ViewModels). The
 suite
 runs in `:app`'s unit tests; a failure is a build failure, not a review note.
 """
@@ -405,6 +405,10 @@ internal class SdkAccessTest {
                     if (!appType(path, name, ref, owner)) return false
                 } else if (!injectedParameter(ref)) return false
             }
+            // A consumer can reach a leaked surface without importing its type.
+            if (path.startsWith("feature/") && name in setOf("approveStep", "denyStep") &&
+                ("Circulation" !in surfaces || !decisionReceiver(ref))
+            ) return false
             if (app && !appReference(path, ref, owner?.name)) return false
         }
         return true
@@ -414,11 +418,25 @@ internal class SdkAccessTest {
         val type = ref.parent as? org.jetbrains.kotlin.psi.KtUserType ?: return false
         val direct = type.parent as? org.jetbrains.kotlin.psi.KtTypeReference ?: return false
         val parameter = direct.parent as? org.jetbrains.kotlin.psi.KtParameter ?: return false
+        if (parameter.hasValOrVar() &&
+            !parameter.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.PRIVATE_KEYWORD)
+        ) return false
         val ctor = parameter.parent.parent as? org.jetbrains.kotlin.psi.KtPrimaryConstructor ?: return false
         val model = ctor.parent as? org.jetbrains.kotlin.psi.KtClass ?: return false
         return parameter.typeReference == direct && model.name?.endsWith("ViewModel") == true &&
             model.annotationEntries.any { it.shortName?.asString() == "HiltViewModel" } &&
             ctor.annotationEntries.any { it.shortName?.asString() in setOf("Inject", "AssistedInject") }
+    }
+
+    private fun decisionReceiver(ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression): Boolean {
+        val call = ref.parent as? org.jetbrains.kotlin.psi.KtCallExpression ?: return false
+        val access = call.parent as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression ?: return false
+        if (call.calleeExpression != ref || access.selectorExpression != call) return false
+        val model = ref.getParentOfType<org.jetbrains.kotlin.psi.KtClass>(true) ?: return false
+        // The surface type check above validates injection and visibility for this parameter.
+        return model.primaryConstructorParameters.any {
+            it.typeReference?.text == "Circulation" && it.name == access.receiverExpression.text
+        }
     }
 
     private fun sdkAccess(
@@ -506,9 +524,12 @@ internal class SdkAccessTest {
                 "agent" -> (member?.text == "events" && owner == "rememberAppState") ||
                     (member?.text == "status(runId)" && owner == "key")
                 "account" -> call?.calleeExpression?.text == "isEnabled" &&
-                    owner in setOf("rememberAppState", "key", "keyWhenSettled") &&
-                    call.valueArguments.singleOrNull()?.getArgumentExpression()?.text in
-                    setOf("FeatureFlags.APPROVAL_SIGN_OFF", "flag")
+                    when (call.valueArguments.singleOrNull()?.getArgumentExpression()?.text) {
+                        "FeatureFlags.APPROVAL_SIGN_OFF" -> owner in setOf("rememberAppState", "key")
+                        "FeatureFlags.FINES" -> owner == "rememberAppState"
+                        "flag" -> owner == "keyWhenSettled"
+                        else -> false
+                    }
                 else -> false
             }
             LOGGER -> name == "diagnostics" && owner == "forward" &&
@@ -546,6 +567,8 @@ internal class SdkAccessTest {
         assertFalse(allowed("$MAIN/Other.kt", "fun bad() = $SDK.account"))
         assertFalse(allowed(APPLICATION, "fun onCreate() = $SDK.agent"))
         assertFalse(allowed(STATE, "fun key() = agent.approveStep(id)"))
+        expectAllowed(allowed(STATE, "fun rememberAppState() = account.isEnabled(FeatureFlags.FINES)"))
+        assertFalse(allowed(STATE, "fun other() = account.isEnabled(FeatureFlags.FINES)"))
         assertFalse(allowed(STATE, "fun rememberAppState() { val other = entryPoint.agent() }"))
         assertFalse(allowed(STATE, "fun key() = with(agent) { approveStep(id) }"))
         val seed = "class ProfileSeedReceiver { fun onReceive() = account.signIn(phone) }"
@@ -558,10 +581,31 @@ internal class SdkAccessTest {
         expectAllowed(allowed(LOGGER, "fun forward() = diagnostics.log(entry)"))
         val file = "feature/renewals/src/main/kotlin/presentation/viewmodels/DetailViewModel.kt"
         val model = "import {project_package}.sdk.members.api.surface.Account" + Char(10) +
-            "@HiltViewModel class DetailViewModel @Inject constructor(val account: Account)"
+            "@HiltViewModel class DetailViewModel @Inject constructor(account: Account)"
         expectAllowed(allowed(file, model))
         assertFalse(allowed(file, "$model { fun leak(): Account = account }"))
         assertFalse(allowed(file, model.replace("@Inject", "")))
+        expectAllowed(allowed(file, model.replace("account:", "private val account:")))
+        assertFalse(allowed(file, model.replace("account:", "val account:")))
+    }
+
+    @Test
+    fun `given an injected surface when exposed or consumed outside its model then access fails`() {
+        val root = "feature/renewals/src/main/kotlin/presentation"
+        val file = "$root/viewmodels/RenewalDetailViewModel.kt"
+        val header = "import {project_package}.sdk.lending.api.surface.Circulation" + Char(10) +
+            "@HiltViewModel class RenewalDetailViewModel @AssistedInject constructor"
+        for (property in listOf("val", "var", "public val", "internal var", "protected val")) {
+            assertFalse(allowed(file, "$header($property agent: Circulation)"))
+        }
+        val model = "$header(private val agent: Circulation)"
+        for (method in listOf("approveStep", "denyStep")) {
+            expectAllowed(allowed(file, "$model { suspend fun decide() = agent.$method(id) }"))
+            val consumer = "suspend fun decide(model: RenewalDetailViewModel, id: ApprovalId) = " +
+                "model.agent.$method(id)"
+            assertFalse(allowed("$root/screens/Other.kt", consumer))
+            assertFalse(allowed(file, "$model" + Char(10) + consumer))
+        }
     }
 }
 """

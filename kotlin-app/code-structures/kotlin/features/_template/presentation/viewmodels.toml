@@ -151,7 +151,7 @@ description = "Refuses the call unless the review gate is open and the decision 
 name = "onDecisionFailed"
 visibility = "private"
 signature = "private suspend fun onDecisionFailed(error: SdkError, correlationId: CorrelationId)"
-description = "Maps a failed decision: a refused code stays inline, UNAUTHENTICATED/TOKEN_EXPIRED emit SignInRequired, Expired and AlreadyDecided are distinct, other failures gate decisions and show inline text or ShowMessage"
+description = "Maps a failed decision: a refused code stays inline, UNAUTHENTICATED/TOKEN_EXPIRED emit SignInRequired, Expired and AlreadyDecided are distinct, consent and quota failures offer navigation, other failures gate decisions and show inline text or ShowMessage"
 
 [[methods.common]]
 name = "onDecided"
@@ -175,7 +175,7 @@ forbidden = [
     "a use-case or repository wrapper around a surface (D4)",
 ]
 notes = """
-A surface is injected as its interface, never as its `Default*` class. The ViewModel never wraps a
+Inject each surface as a plain interface parameter or private property. Never expose it. The ViewModel never wraps a
 surface call in `withContext(Dispatchers.IO)`: the SDK's contract is main-safe. It never retries on
 its own either: `SdkError.retryable` drives the Retry affordance, and the surface owns backoff.
 """
@@ -225,6 +225,7 @@ first_party = [
     "{project_package}.sdk.shared.common.api.models.SdkResult",
 ]
 external = [
+    "kotlinx.collections.immutable.persistentListOf",
     "androidx.lifecycle.SavedStateHandle",
     "androidx.lifecycle.ViewModel",
     "androidx.lifecycle.viewModelScope",
@@ -327,6 +328,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -412,6 +414,8 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * becomes AlreadyDecided. Both close the gate. A refused code stays inline, an ended session
  * requests sign-in. Other failures replace both controls. A timed RATE_LIMITED shows the
  * mapped wait inline. Retry stays disabled until it elapses and absent unless retryable.
+ * Consent and plan limits offer only navigation. The fines flag gates the upgrade action.
+ * Returning leaves the decision blocked.
  * Untimed retryable failures and unmapped errors emit ShowMessage.
  * The decision API exposes no id on failure. Generate one app correlation id per attempt.
  * Unmapped codes include its first eight characters and offer Report with the full id.
@@ -448,6 +452,7 @@ internal class RenewalDetailViewModel
 
         /** The SDK flag is live even for an entry restored from the saved back stack. */
         private val signOff = account.isEnabled(FeatureFlags.APPROVAL_SIGN_OFF)
+        private val plans = account.isEnabled(FeatureFlags.FINES)
 
         /** A terminal decision takes precedence over later pending-list emissions. */
         private val terminal = MutableStateFlow<RenewalDetailUiState?>(null)
@@ -459,8 +464,16 @@ internal class RenewalDetailViewModel
 
         /** The last subscriber owns the upstream stream, with a rotation grace period. */
         val uiState: StateFlow<RenewalDetailUiState> =
-            observe()
-                .combine(decision) { state, status -> state.withDecision(status) }
+            combine(observe(), decision, plans) { state, status, enabled ->
+                val visible = if (!enabled && status is Decision.Failed &&
+                    ErrorMessageMapper.Recovery.UpgradePlan in status.actions
+                ) {
+                    status.copy(actions = persistentListOf())
+                } else {
+                    status
+                }
+                state.withDecision(visible)
+            }
                 .stateIn(
                     scope = viewModelScope,
                     started = SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
@@ -583,6 +596,15 @@ internal class RenewalDetailViewModel
                     error.code == ErrorCodes.TOKEN_EXPIRED -> {
                     decision.value = Decision.Failed(null, error.retryable)
                     _effects.send(RenewalDetailUiEffect.SignInRequired)
+                }
+                error.code == ErrorCodes.CONSENT_REQUIRED ||
+                    error.code == ErrorCodes.LOAN_LIMIT_REACHED -> {
+                    val purposes = (error as? SdkError.ConsentRequired)?.purposes.orEmpty()
+                    decision.value = Decision.Failed(
+                        inlineMessage = errorMessages.toUiText(error, correlationId),
+                        retryable = false,
+                        actions = errorMessages.recoveryActions(error.code, purposes),
+                    )
                 }
                 error.code == ErrorCodes.RENEWAL_TIME_BOX_ENDED ->
                     terminal.value = RenewalDetailUiState.Expired

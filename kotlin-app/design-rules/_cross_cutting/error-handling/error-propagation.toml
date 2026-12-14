@@ -33,7 +33,7 @@ SdkError.retryable says so; an authentication failure becomes the app's one sign
 surface = "Outcome<T, SdkError>; SdkError carries the kernel ErrorCode, a retryable flag and, where it applies, a typed detail (UpdateRequired(minAppVersion), PermissionRequired(kind))."
 viewmodel = "collect or launch, then when (outcome) { is Outcome.Ok -> ...; is Outcome.Err -> ... }: exhaustive, no else, no getOrNull with a silent default."
 mapper = "ErrorMessageMapper (in :core:ui) maps the SdkError and its ErrorCode to a UiText; the feature's {Feature}ErrorMessages overrides one code where its wording differs."
-ui_state = "Decision.Failed keeps retryability, any wait and optional inline UiText. Transient messages and Report use only the effect. Ordinary transient failures emit ShowMessage. A read or field failure becomes a UiState variant (Error(uiText, canRetry)) or an inline field error; never a Boolean + a String pair."
+ui_state = "Decision.Failed keeps retryability, any wait, optional inline UiText and immutable navigation actions. Transient messages and Report use only the effect. Ordinary transient failures emit ShowMessage. A read or field failure becomes a UiState variant (Error(uiText, canRetry)) or an inline field error; never a Boolean + a String pair."
 screen = "renders uiText.asString() or the resource; no screen formats an SdkError itself."
 never = ["an exception caught around a surface call", "a second result type or a wrapper (AppError, SdkCall)", "a raw message shown from SdkError or from the backend's message field", "a silent default (?: \"\" or ?: 0) on a failed call"]
 
@@ -49,7 +49,8 @@ retryable = "SdkError.retryable drives the Retry affordance: a retryable failure
 offline = "OFFLINE while loading gets a banner or inline text. A failed decision uses ShowMessage and Retry, and the retry follows the SDK's queueing (the call may already be queued)."
 rate_limited = "RATE_LIMITED reaches the current SDK as Unavailable(detailCode) without a wait (uniffi-contract.toml [errors]). Never invent a duration. Where a typed wait is supplied, bind rateLimitDelay to that detail, display rounded-up seconds and disable Retry for the full DurationMillis. A timer only enables Retry. Retry clears review and never resubmits. Non-retryable failures block both decisions for this entry."
 update_required = "APP_UPDATE_REQUIRED (the backend's 426), PROTOCOL_UNSUPPORTED (SdkError.ProtocolMismatch) and SDK_API_MISMATCH gate the shell with :core:ui's UpdateRequiredScreen through {Project}AppState, not a feature's error state (§9 versioning row)."
-consent = "CONSENT_REQUIRED names the missing purpose and links to its consent row; the screen does not silently retry."
+consent = "CONSENT_REQUIRED carries SdkError.ConsentRequired.purposes when supplied. Link each known purpose to its consent row with a localized label. Empty or unknown purposes link to the overview. Never infer a purpose."
+quota = "LOAN_LIMIT_REACHED offers a localized plan upgrade action while FeatureFlags.FINES is enabled. Keep the quota message and the block even while the action is hidden. Both recovery paths use onNavigateToRecovery and keep this entry blocked across Back and fresh emissions. Neither grants consent, purchases a plan nor submits a decision."
 renewal = "the app's expired-approval code and the app's already-decided-approval code have their own states on RenewalDetail (the product's error override under product/overrides/<target>/, see stack/STACK.md); they do not become a generic error."
 unknown = "An unmapped code: the generic message, a short correlation reference and the Report affordance; the full id is in the log and in the report."
 
@@ -82,7 +83,9 @@ decision_table = """
 | a field's validation fails                 | inline under the field, a UiText                 |
 | a retryable decision without a wait        | ShowMessage and a separate Retry control         |
 | a decision with a timed rate limit         | inline wait and disabled Retry until it ends     |
-| a mapped non-retryable decision            | inline text without Retry or decisions           |
+| CONSENT_REQUIRED                          | inline text and labeled consent row or overview links |
+| LOAN_LIMIT_REACHED                        | inline quota message and plan upgrade action    |
+| another mapped non-retryable decision            | inline text without Retry or decisions           |
 | another transient action error             | snackbar                                         |
 | an unmapped code                           | short reference + Report opens Support           |
 | UNAUTHENTICATED / TOKEN_EXPIRED            | the onSignInRequired callback, no local form     |
@@ -143,6 +146,15 @@ private suspend fun onDecisionFailed(error: SdkError, correlationId: Correlation
             decision.value = Decision.Failed(null, error.retryable)
             _effects.send(RenewalDetailUiEffect.SignInRequired)
         }
+        error.code == ErrorCodes.CONSENT_REQUIRED ||
+            error.code == ErrorCodes.LOAN_LIMIT_REACHED -> {
+            val purposes = (error as? SdkError.ConsentRequired)?.purposes.orEmpty()
+            decision.value = Decision.Failed(
+                inlineMessage = errorMessages.toUiText(error, correlationId),
+                retryable = false,
+                actions = errorMessages.recoveryActions(error.code, purposes),
+            )
+        }
         error.code == ErrorCodes.RENEWAL_TIME_BOX_ENDED ->
             terminal.value = RenewalDetailUiState.Expired
         error.code == ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
@@ -171,6 +183,40 @@ public class ErrorMessageMapper(
     private val overrides: Map<ErrorCode, Int> = emptyMap(),
     private val rateLimitDelay: (SdkError.Unavailable) -> DurationMillis? = { null },
 ) {
+    /** A localized navigation choice. Opening it never retries the failed operation. */
+    @Immutable
+    public sealed interface Recovery {
+        public val label: UiText.Resource
+
+        /** A null target opens the consent overview without selecting a row. */
+        @Immutable
+        public data class ReviewConsent(public val purpose: SharingPurpose?) : Recovery {
+            override val label: UiText.Resource = UiText.Resource(
+                when (purpose) {
+                    SharingPurpose.MEMBER_CARD_SCAN -> R.string.core_ui_review_card_scan
+                    SharingPurpose.LOAN_HISTORY -> R.string.core_ui_review_loan_history
+                    SharingPurpose.UNKNOWN, null -> R.string.core_ui_review_consent
+                },
+            )
+        }
+
+        public data object UpgradePlan : Recovery {
+            override val label: UiText.Resource = UiText.Resource(R.string.core_ui_upgrade_plan)
+        }
+    }
+
+    /** Keep every known purpose in declaration order. Code-only errors have no row to guess. */
+    public fun recoveryActions(code: ErrorCode, purposes: Set<SharingPurpose>): ImmutableList<Recovery> =
+        when (code) {
+            ErrorCodes.CONSENT_REQUIRED -> SharingPurpose.entries
+                .filter { it in purposes }
+                .map { Recovery.ReviewConsent(it.takeUnless { purpose -> purpose == SharingPurpose.UNKNOWN }) }
+                .ifEmpty { listOf(Recovery.ReviewConsent(null)) }
+                .toImmutableList()
+            ErrorCodes.LOAN_LIMIT_REACHED -> persistentListOf(Recovery.UpgradePlan)
+            else -> persistentListOf()
+        }
+
     /** The current SDK exposes only the code. Use a typed delay only when supplied. */
     public fun retryAfter(error: SdkError): DurationMillis? =
         if (error is SdkError.Unavailable && error.code == ErrorCodes.RATE_LIMITED) {
@@ -211,12 +257,12 @@ public class ErrorMessageMapper(
     @StringRes
     private fun resourceFor(code: ErrorCode): Int? =
         when (code) {
-            ErrorCodes.RENEWAL_TIME_BOX_ENDED -> R.string.error_renewal_expired
-            ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED -> R.string.error_renewal_already_decided
+            ErrorCodes.RENEWAL_TIME_BOX_ENDED -> R.string.error_renewal_time_box_ended
+            ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED -> R.string.error_renewal_request_already_decided
             ErrorCodes.UNAUTHENTICATED -> R.string.error_unauthenticated
             ErrorCodes.TOKEN_EXPIRED -> R.string.error_token_expired
             ErrorCodes.CONSENT_REQUIRED -> R.string.error_consent_required
-            ErrorCodes.LOAN_LIMIT_REACHED -> R.string.error_plan_limit_reached
+            ErrorCodes.LOAN_LIMIT_REACHED -> R.string.error_loan_limit_reached
             ErrorCodes.RATE_LIMITED -> R.string.error_rate_limited
             ErrorCodes.OFFLINE -> R.string.error_offline
             ErrorCodes.BACKEND_UNAVAILABLE -> R.string.error_backend_unavailable

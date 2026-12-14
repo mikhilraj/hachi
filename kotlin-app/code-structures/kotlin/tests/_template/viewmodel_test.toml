@@ -155,6 +155,8 @@ stdlib = [
 ]
 compose = []
 first_party = [
+    "{project_package}.sdk.kernel.models.types.primitives.ErrorCode",
+    "{project_package}.sdk.kernel.models.types.enums.SharingPurpose",
     "{project_package}.core.common.logging.AppLogField",
     "{project_package}.core.common.logging.LogEvents",
     "{project_package}.core.ui.uimodels.UiText",
@@ -271,6 +273,8 @@ import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.generated.FeatureFlags
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiState.Decision
+import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
+import {project_package}.sdk.kernel.models.types.primitives.ErrorCode
 import {project_package}.sdk.kernel.models.types.primitives.DurationMillis
 import {project_package}.sdk.kernel.models.types.results.map
 import {project_package}.sdk.lending.api.models.ApprovalOutcome
@@ -584,6 +588,107 @@ internal class RenewalDetailViewModelTest {
                 expectNoEvents()
             }
         }
+
+    @Test
+    fun `given an expired token when denied then sign-in is requested once and decisions stop`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            agent.failNextWithConflict(ErrorCodes.TOKEN_EXPIRED)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            runCurrent()
+
+            val state = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            val failure = assertIs<Decision.Failed>(state.decision)
+            assertEquals(null, failure.inlineMessage)
+            assertTrue(!failure.canRetry && failure.actions.isEmpty())
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            runCurrent()
+            assertTrue(agent.approveCalls.isEmpty())
+            assertEquals(listOf(approvalId), agent.denyCalls)
+            viewModel.effects.test {
+                assertEquals(RenewalDetailUiEffect.SignInRequired, awaitItem())
+                expectNoEvents()
+            }
+        }
+
+    @Test
+    fun `given missing purposes when mapped then each has a localized consent row`() {
+        val mapper = ErrorMessageMapper()
+        val actions = mapper.recoveryActions(
+            ErrorCodes.CONSENT_REQUIRED,
+            setOf(SharingPurpose.LOAN_HISTORY, SharingPurpose.MEMBER_CARD_SCAN),
+        )
+        assertEquals(
+            listOf(
+                ErrorMessageMapper.Recovery.ReviewConsent(SharingPurpose.MEMBER_CARD_SCAN),
+                ErrorMessageMapper.Recovery.ReviewConsent(SharingPurpose.LOAN_HISTORY),
+            ),
+            actions.toList(),
+        )
+        assertEquals({project_package}.core.ui.R.string.core_ui_review_card_scan, actions.first().label.id)
+        assertEquals({project_package}.core.ui.R.string.core_ui_review_loan_history, actions.last().label.id)
+        val unknown = mapper.recoveryActions(ErrorCodes.CONSENT_REQUIRED, setOf(SharingPurpose.UNKNOWN))
+        assertEquals(ErrorMessageMapper.Recovery.ReviewConsent(null), unknown.single())
+    }
+
+    @Test
+    fun `given code-only consent when approval fails then only consent settings are offered`() =
+        runTest {
+            assertRecovery(
+                ErrorCodes.CONSENT_REQUIRED,
+                {project_package}.core.ui.R.string.error_consent_required,
+                ErrorMessageMapper.Recovery.ReviewConsent(null),
+            )
+        }
+
+    @Test
+    fun `given a loan limit when approval fails then only plan upgrade is offered`() =
+        runTest {
+            assertRecovery(
+                ErrorCodes.LOAN_LIMIT_REACHED,
+                {project_package}.core.ui.R.string.error_loan_limit_reached,
+                ErrorMessageMapper.Recovery.UpgradePlan,
+            )
+        }
+
+    private suspend fun TestScope.assertRecovery(
+        code: ErrorCode,
+        messageId: Int,
+        action: ErrorMessageMapper.Recovery,
+    ) {
+        val viewModel = loadedViewModel()
+        // The public fake accepts a registry code. Typed consent inputs are tested at the mapper.
+        agent.failNextWithConflict(code)
+        viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+        viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+        runCurrent()
+        fun state() = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+        if (action == ErrorMessageMapper.Recovery.UpgradePlan) {
+            val blocked = assertIs<Decision.Failed>(state().decision)
+            assertTrue(blocked.actions.isEmpty() && !blocked.canRetry)
+            account.enableFeature(FeatureFlags.FINES)
+            runCurrent()
+        }
+        val failure = assertIs<Decision.Failed>(state().decision)
+        assertEquals(messageId, assertIs<UiText.Resource>(failure.inlineMessage).id)
+        assertEquals(action, failure.actions.single())
+        assertTrue(!failure.retryable && !failure.canRetry)
+
+        agent.emitApprovals(listOf(RenewalFixtures.pendingApproval(summary = "Updated")))
+        runCurrent()
+        viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
+        viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+        viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+        viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+        advanceUntilIdle()
+        assertEquals(failure, state().decision)
+        assertEquals(listOf(approvalId), agent.approveCalls)
+        assertTrue(agent.denyCalls.isEmpty())
+        assertEquals(1, logger.entries().size)
+        viewModel.effects.test { expectNoEvents() }
+    }
 
     @Test
     fun `given a blocked failure when Retry and review are forced then both calls stay blocked`() =

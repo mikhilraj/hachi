@@ -29,7 +29,7 @@ answered by the one path its origin decides.
 # ============================================================
 
 [call]
-injection = "a surface is a constructor parameter typed as its interface (Circulation, Tasks, Notices, Receipts, Diagnostics, Access, Account, Overlay, Desk, Fines, Holds, ReadingLog); never the {Project}Sdk object."
+injection = "a surface is a plain parameter or private property in the injected ViewModel constructor, typed as its interface (Circulation, Tasks, Notices, Receipts, Diagnostics, Access, Account, Overlay, Desk, Fines, Holds, ReadingLog); never the {Project}Sdk object."
 result = "Outcome<T, SdkError>; the ViewModel handles Ok and Err exhaustively and reduces the error to a UiText (error-propagation.toml)."
 main_safe = "a surface call is main-safe: no withContext(Dispatchers.IO) and no dispatcher parameter for it. An @Dispatcher is for the app's own CPU work."
 no_retry = "no retry loop, backoff or timeout around a surface call: the SDK owns them, and SdkError.retryable drives the Retry affordance."
@@ -63,6 +63,7 @@ no_pending = "with no pending QuestionAsked, LoanDetail uses the loan's latest a
 # ============================================================
 
 [feature_flags]
+plans = "Show the loan-limit upgrade link only while Account.isEnabled(FeatureFlags.FINES) is true. AppState checks again before pushing FinesKey. Keep the quota error and the decision block regardless of the flag."
 rule = "A feature flag is read from the SDK (Account.isEnabled, fed by HandshakeResponse.features); the app never spells a flag name as app configuration and never ships a flag default."
 entry_points = "a feature's entry points are hidden while its flag is absent: the Notices top-bar entries to Desk and Holds, the LoansList/FineDetail/DueDateReminders screens and actions, the approval sign-off action and fines' promoted titles."
 renewals = "FeatureFlags.APPROVAL_SIGN_OFF denotes the generated SDK constant for the product sign-off flag. Resolve it from product/features/feature-scope.toml [[features]] at generation. Without that capability omit the entry points. Notices, lending and history observe it before showing a renewal link. AppState checks it on routing and RenewalDetail observes it again, rendering Unavailable without controls and refusing both decisions while absent."
@@ -110,7 +111,7 @@ failure = "A failed decision blocks both calls across fresh pending emissions. R
 rule = "Set AlreadyDecided locally before OpenCheckout or NavigateBack. Even while the effect is queued or the pending list is unchanged, refuse re-review, approval and denial for that entry."
 
 [enforcement]
-konsist = "the SdkAccessTest rejects production references to SdkModule or its providers and restricts the {Project}Sdk object to Application and SdkModule, feature surfaces to ViewModel constructor parameters and :app surface calls to composition_root/_composition_root_rules.toml [composition_root_rules], including routing and the nonMinifiedRelease seed; the FirewallTest rejects every other :sdk:* project."
+konsist = "the SdkAccessTest rejects production references to SdkModule or its providers and restricts the {Project}Sdk object to Application and SdkModule, feature surfaces to plain parameters or private properties of injected ViewModel constructors, feature approveStep and denyStep calls to their injected Circulation receiver and :app surface calls to composition_root/_composition_root_rules.toml [composition_root_rules], including routing and the nonMinifiedRelease seed; the FirewallTest rejects every other :sdk:* project."
 scan = "grep -rn 'withContext(Dispatchers.IO)\\|retry(\\|timeout(' android/feature android/core --include=*.kt: a hit around a surface call is a violation."
 scan_flag = "grep -rniE 'feature[_ ]?flag|isEnabled\\(\"' android/feature android/core --include=*.kt: the only reader is Account.isEnabled, and no flag name is spelled."
 review = "a new surface call names its Outcome handling, its UiState state and, if it is a stream, its stateIn."
@@ -122,7 +123,7 @@ review = "a new surface call names its Outcome handling, its UiState state and, 
 [quick_check]
 question = "Is this the app's one way to call the SDK?"
 check = """
-✅ The surface is an injected constructor parameter typed as the interface, never {Project}Sdk
+✅ The injected surface is a plain interface parameter or private property, never exposed to a caller
 ✅ Outcome is handled exhaustively; the error becomes a UiText through ErrorMessageMapper
 ✅ No withContext(IO), no retry, no timeout and no cache around a surface call
 ✅ A stream is stateIn(WhileSubscribed(5_000)); a parameterised stream uses flatMapLatest
@@ -141,6 +142,7 @@ check = """
 code = '''
 // Subscription and sign-off excerpt from presentation/viewmodels.toml [example].
 private val signOff = account.isEnabled(FeatureFlags.APPROVAL_SIGN_OFF)
+private val plans = account.isEnabled(FeatureFlags.FINES)
 
 private val terminal = MutableStateFlow<RenewalDetailUiState?>(null)
 private val contentState =
@@ -148,8 +150,16 @@ private val contentState =
 private val decision = MutableStateFlow<Decision>(Decision.Idle)
 
 val uiState: StateFlow<RenewalDetailUiState> =
-    observe()
-        .combine(decision) { state, status -> state.withDecision(status) }
+    combine(observe(), decision, plans) { state, status, enabled ->
+        val visible = if (!enabled && status is Decision.Failed &&
+            ErrorMessageMapper.Recovery.UpgradePlan in status.actions
+        ) {
+            status.copy(actions = persistentListOf())
+        } else {
+            status
+        }
+        state.withDecision(visible)
+    }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),

@@ -46,12 +46,12 @@ rule = "The registry names are used verbatim; this list is illustrative of the a
 names = [
   "APP_UPDATE_REQUIRED and PROTOCOL_UNSUPPORTED: the shell's UpdateRequiredScreen (the backend's 426)",
   "SDK_API_MISMATCH: SdkState.Failed(SdkError.CoreIncompatible) at the shell, after initialize returned",
-  "RENEWAL_TIME_BOX_ENDED: the expired renewal state and error_renewal_expired",
-  "RENEWAL_REQUEST_ALREADY_DECIDED: the already-decided state and error_renewal_already_decided",
+  "RENEWAL_TIME_BOX_ENDED: the expired renewal state and error_renewal_time_box_ended",
+  "RENEWAL_REQUEST_ALREADY_DECIDED: the already-decided state and error_renewal_request_already_decided",
   "UNAUTHENTICATED and TOKEN_EXPIRED: the onSignInRequired callback (D39), not an inline message",
   "`SdkError.CodeRefused`: the OtpEntry inline error_wrong_otp text ('wrong code, try again'), never the sign-in callback",
-  "CONSENT_REQUIRED: the purpose's consent row",
-  "LOAN_LIMIT_REACHED: the plan's quota message and the upgrade affordance",
+  "CONSENT_REQUIRED: a localized action naming each missing purpose and opening its row, or the consent overview for empty or unknown detail",
+  "LOAN_LIMIT_REACHED: the plan's quota message and, while FeatureFlags.FINES is enabled, the upgrade affordance",
   "RATE_LIMITED: error_rate_limited_wait with the supplied wait in seconds, rounded up, or error_rate_limited for a code-only failure. The current binding has no wait (uniffi-contract.toml [errors]). Offer Retry only when retryable",
   "OFFLINE: a banner or inline when loading, ShowMessage and Retry for a retryable decision",
   "VALIDATION_FAILED: a field's inline error where the details name the field",
@@ -88,7 +88,9 @@ table = """
 | a field's validation fails                      | an inline message under the field              |
 | a retryable decision fails without a wait      | ShowMessage and a separate Retry control      |
 | a decision has a typed rate limit              | inline wait and disabled Retry until it ends  |
-| a mapped non-retryable decision fails          | inline text without Retry or decision controls |
+| CONSENT_REQUIRED                          | inline text and labeled consent row or overview links |
+| LOAN_LIMIT_REACHED                        | inline quota message and plan upgrade action    |
+| another mapped non-retryable decision fails          | inline text without Retry or decision controls |
 | another action fails (a send, a copy)          | a snackbar through UiEffect.ShowMessage       |
 | an auth failure                                 | the onSignInRequired callback, no local text   |
 | `SdkError.CodeRefused` (refused OTP)            | inline under the OtpEntry field, error_wrong_otp |
@@ -154,6 +156,40 @@ public class ErrorMessageMapper(
     private val overrides: Map<ErrorCode, Int> = emptyMap(),
     private val rateLimitDelay: (SdkError.Unavailable) -> DurationMillis? = { null },
 ) {
+    /** A localized navigation choice. Opening it never retries the failed operation. */
+    @Immutable
+    public sealed interface Recovery {
+        public val label: UiText.Resource
+
+        /** A null target opens the consent overview without selecting a row. */
+        @Immutable
+        public data class ReviewConsent(public val purpose: SharingPurpose?) : Recovery {
+            override val label: UiText.Resource = UiText.Resource(
+                when (purpose) {
+                    SharingPurpose.MEMBER_CARD_SCAN -> R.string.core_ui_review_card_scan
+                    SharingPurpose.LOAN_HISTORY -> R.string.core_ui_review_loan_history
+                    SharingPurpose.UNKNOWN, null -> R.string.core_ui_review_consent
+                },
+            )
+        }
+
+        public data object UpgradePlan : Recovery {
+            override val label: UiText.Resource = UiText.Resource(R.string.core_ui_upgrade_plan)
+        }
+    }
+
+    /** Keep every known purpose in declaration order. Code-only errors have no row to guess. */
+    public fun recoveryActions(code: ErrorCode, purposes: Set<SharingPurpose>): ImmutableList<Recovery> =
+        when (code) {
+            ErrorCodes.CONSENT_REQUIRED -> SharingPurpose.entries
+                .filter { it in purposes }
+                .map { Recovery.ReviewConsent(it.takeUnless { purpose -> purpose == SharingPurpose.UNKNOWN }) }
+                .ifEmpty { listOf(Recovery.ReviewConsent(null)) }
+                .toImmutableList()
+            ErrorCodes.LOAN_LIMIT_REACHED -> persistentListOf(Recovery.UpgradePlan)
+            else -> persistentListOf()
+        }
+
     /** The current SDK exposes only the code. Use a typed delay only when supplied. */
     public fun retryAfter(error: SdkError): DurationMillis? =
         if (error is SdkError.Unavailable && error.code == ErrorCodes.RATE_LIMITED) {
@@ -194,12 +230,12 @@ public class ErrorMessageMapper(
     @StringRes
     private fun resourceFor(code: ErrorCode): Int? =
         when (code) {
-            ErrorCodes.RENEWAL_TIME_BOX_ENDED -> R.string.error_renewal_expired
-            ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED -> R.string.error_renewal_already_decided
+            ErrorCodes.RENEWAL_TIME_BOX_ENDED -> R.string.error_renewal_time_box_ended
+            ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED -> R.string.error_renewal_request_already_decided
             ErrorCodes.UNAUTHENTICATED -> R.string.error_unauthenticated
             ErrorCodes.TOKEN_EXPIRED -> R.string.error_token_expired
             ErrorCodes.CONSENT_REQUIRED -> R.string.error_consent_required
-            ErrorCodes.LOAN_LIMIT_REACHED -> R.string.error_plan_limit_reached
+            ErrorCodes.LOAN_LIMIT_REACHED -> R.string.error_loan_limit_reached
             ErrorCodes.RATE_LIMITED -> R.string.error_rate_limited
             ErrorCodes.OFFLINE -> R.string.error_offline
             ErrorCodes.BACKEND_UNAVAILABLE -> R.string.error_backend_unavailable
@@ -212,8 +248,8 @@ public class ErrorMessageMapper(
 // A feature supplies only its two overrides.
 internal val renewalsErrorMessages = ErrorMessageMapper(
     overrides = mapOf(
-        ErrorCodes.RENEWAL_TIME_BOX_ENDED to R.string.renewals_error_renewal_expired,
-        ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED to R.string.renewals_error_renewal_already_decided,
+        ErrorCodes.RENEWAL_TIME_BOX_ENDED to R.string.renewals_error_renewal_time_box_ended,
+        ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED to R.string.renewals_error_renewal_request_already_decided,
     ),
 )
 
@@ -221,12 +257,12 @@ internal val renewalsErrorMessages = ErrorMessageMapper(
 // <string name="error_rate_limited">Too many requests. Try again later.</string>
 // <string name="error_rate_limited_wait">Too many requests. Try again in %1$d s.</string>
 // <string name="error_offline">You are offline. Retry when the connection is back.</string>
-// <string name="error_renewal_expired">This renewal has expired.</string>
+// <string name="error_renewal_time_box_ended">This renewal has expired.</string>
 // <string name="error_wrong_otp">Wrong code, try again.</string>
 // <string name="error_generic">Something went wrong. Reference %1$s. Contact Support.</string>
 // <string name="core_ui_report">Report</string>
-// <string name="renewals_error_renewal_expired">This renewal has expired. Ask the agent for a new one.</string>
-// <string name="renewals_error_renewal_already_decided">A decision has been recorded for this renewal.</string>
+// <string name="renewals_error_renewal_time_box_ended">This renewal has expired. Ask the agent for a new one.</string>
+// <string name="renewals_error_renewal_request_already_decided">A decision has been recorded for this renewal.</string>
 '''
 
 # ============================================================

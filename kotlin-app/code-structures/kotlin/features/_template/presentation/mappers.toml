@@ -77,13 +77,13 @@ input.
 # ============================================================
 [annotations]
 standard = []
-compose = []
+compose = ["@Immutable"]
 hilt = ["@Inject constructor"]
 serialization = []
 opt_in = []
 notes = """
 Annotate a feature mapper's constructor with `@Inject` when it takes dependencies such as
-`MoneyFormatter`. A standalone mapping function needs no annotation.
+`MoneyFormatter`. Use `@Immutable` for recovery values. A standalone mapping function needs no annotation.
 """
 
 # ============================================================
@@ -136,6 +136,12 @@ signature = "fun toUiText(status: LoanStatus): UiText"
 description = "Maps a kernel enum entry to its localized label, UNKNOWN included"
 
 [[methods.common]]
+name = "recoveryActions"
+visibility = "public"
+signature = "public fun recoveryActions(code: ErrorCode, purposes: Set<SharingPurpose>): ImmutableList<Recovery>"
+description = "Localized navigation actions for each missing consent purpose or the plan limit"
+
+[[methods.common]]
 name = "retryAfter"
 visibility = "public"
 signature = "public fun retryAfter(error: SdkError): DurationMillis?"
@@ -164,7 +170,7 @@ string, it is doing the Screen's job: return `UiText.Resource` instead.
 # ============================================================
 [imports]
 stdlib = []
-compose = []
+compose = ["androidx.compose.runtime.Immutable"]
 first_party = [
     "{project_package}.sdk.kernel.models.types.identifiers.CorrelationId",
     "{project_package}.sdk.kernel.models.types.primitives.DurationMillis",
@@ -174,10 +180,16 @@ first_party = [
     "{project_package}.core.ui.uimodels.UiText",
     "{project_package}.sdk.kernel.generated.ErrorCodes",
     "{project_package}.sdk.kernel.models.types.enums.LoanStatus",
+    "{project_package}.sdk.kernel.models.types.enums.SharingPurpose",
     "{project_package}.sdk.kernel.models.types.primitives.ErrorCode",
     "{project_package}.sdk.shared.common.api.errors.SdkError",
 ]
-external = ["javax.inject.Inject", "kotlinx.collections.immutable.persistentListOf"]
+external = [
+    "javax.inject.Inject",
+    "kotlinx.collections.immutable.ImmutableList",
+    "kotlinx.collections.immutable.persistentListOf",
+    "kotlinx.collections.immutable.toImmutableList",
+]
 forbidden = [
     "android.content.Context",
     "android.content.res.Resources",
@@ -424,6 +436,7 @@ string in `values/` and `values-cy/`. A feature narrows a code with its own over
 than editing this one.
 
 ## Provides
+- `recoveryActions(code, purposes)`: localized links to consent settings or plan options
 - `retryAfter(error)`: a supplied positive rate-limit wait, absent in the code-only binding
 - `toUiText(error, correlationId, retryAfter)`: shared text using that same optional wait
 - `toUiText(code, correlationId)`: the same mapping for a bare registry code
@@ -445,7 +458,11 @@ Related_tickets: N/A
 package {project_package}.core.ui.mappers
 
 import androidx.annotation.StringRes
+import androidx.compose.runtime.Immutable
+import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
+import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
 import {project_package}.core.ui.R
 import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
 import {project_package}.core.ui.uimodels.UiText
@@ -461,7 +478,7 @@ import {project_package}.sdk.shared.common.api.errors.SdkError
  * `SdkError` to a `UiText.Resource`, never to `SdkError`'s own text, because a code is stable and a
  * message is not. The mapping is total: each row names an `ErrorCodes` constant (never a string
  * literal, so a renamed constant fails to compile), the default key is
- * `error_{code_lower}` (for example `error_renewal_expired`), and an unknown or unmapped code
+ * `error_{code_lower}` (for example `error_renewal_time_box_ended`), and an unknown or unmapped code
  * takes the generic message with the short correlation reference and the "Report" affordance. The
  * groups follow the registry: validation, authentication and consent, renewals, loans, plan and
  * rate limits, availability, and the two update gates.
@@ -477,7 +494,7 @@ import {project_package}.sdk.shared.common.api.errors.SdkError
  *   actionable
  * - `UNAUTHENTICATED`, `TOKEN_EXPIRED`: the caller raises the sign-in callback (D39), checked
  *   after the `is SdkError.CodeRefused` subtype branch so a refused OTP keeps `error_wrong_otp`
- * - `CONSENT_REQUIRED`: the consent notice, with the purpose from the error's detail
+ * - `CONSENT_REQUIRED`: one labeled action per missing purpose, or the consent overview
  * - `LOAN_LIMIT_REACHED`: the plan's limit, with the upgrade entry
  * - `RATE_LIMITED`, `OFFLINE`, `BACKEND_UNAVAILABLE`, `DECISION_UNAVAILABLE`: retryable
  * - `APP_UPDATE_REQUIRED`: the shell gate, rendered by `UpdateRequiredScreen`
@@ -496,6 +513,40 @@ public class ErrorMessageMapper(
     private val overrides: Map<ErrorCode, Int> = emptyMap(),
     private val rateLimitDelay: (SdkError.Unavailable) -> DurationMillis? = { null },
 ) {
+    /** A localized navigation choice. Opening it never retries the failed operation. */
+    @Immutable
+    public sealed interface Recovery {
+        public val label: UiText.Resource
+
+        /** A null target opens the consent overview without selecting a row. */
+        @Immutable
+        public data class ReviewConsent(public val purpose: SharingPurpose?) : Recovery {
+            override val label: UiText.Resource = UiText.Resource(
+                when (purpose) {
+                    SharingPurpose.MEMBER_CARD_SCAN -> R.string.core_ui_review_card_scan
+                    SharingPurpose.LOAN_HISTORY -> R.string.core_ui_review_loan_history
+                    SharingPurpose.UNKNOWN, null -> R.string.core_ui_review_consent
+                },
+            )
+        }
+
+        public data object UpgradePlan : Recovery {
+            override val label: UiText.Resource = UiText.Resource(R.string.core_ui_upgrade_plan)
+        }
+    }
+
+    /** Keep every known purpose in declaration order. Code-only errors have no row to guess. */
+    public fun recoveryActions(code: ErrorCode, purposes: Set<SharingPurpose>): ImmutableList<Recovery> =
+        when (code) {
+            ErrorCodes.CONSENT_REQUIRED -> SharingPurpose.entries
+                .filter { it in purposes }
+                .map { Recovery.ReviewConsent(it.takeUnless { purpose -> purpose == SharingPurpose.UNKNOWN }) }
+                .ifEmpty { listOf(Recovery.ReviewConsent(null)) }
+                .toImmutableList()
+            ErrorCodes.LOAN_LIMIT_REACHED -> persistentListOf(Recovery.UpgradePlan)
+            else -> persistentListOf()
+        }
+
     /** The current SDK exposes only the code. Use a typed delay only when supplied. */
     public fun retryAfter(error: SdkError): DurationMillis? =
         if (error is SdkError.Unavailable && error.code == ErrorCodes.RATE_LIMITED) {
@@ -507,7 +558,7 @@ public class ErrorMessageMapper(
     /**
      * Maps one SDK error to the text the user reads.
      *
-     * Purpose: The one call a ViewModel makes when an `Outcome.Err` arrives. The lookup order is
+     * Purpose: Selects the inline or snackbar message for an `Outcome.Err`. The lookup order is
      * the refused-code subtype, a timed rate limit, the feature override, the table, then fallback.
      * A retryable error keeps its retry affordance because the caller reads `retryable` from the
      * error itself, not from this text.
@@ -560,12 +611,12 @@ public class ErrorMessageMapper(
     @StringRes
     private fun resourceFor(code: ErrorCode): Int? =
         when (code) {
-            ErrorCodes.RENEWAL_TIME_BOX_ENDED -> R.string.error_renewal_expired
-            ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED -> R.string.error_renewal_already_decided
+            ErrorCodes.RENEWAL_TIME_BOX_ENDED -> R.string.error_renewal_time_box_ended
+            ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED -> R.string.error_renewal_request_already_decided
             ErrorCodes.UNAUTHENTICATED -> R.string.error_unauthenticated
             ErrorCodes.TOKEN_EXPIRED -> R.string.error_token_expired
             ErrorCodes.CONSENT_REQUIRED -> R.string.error_consent_required
-            ErrorCodes.LOAN_LIMIT_REACHED -> R.string.error_plan_limit_reached
+            ErrorCodes.LOAN_LIMIT_REACHED -> R.string.error_loan_limit_reached
             ErrorCodes.RATE_LIMITED -> R.string.error_rate_limited
             ErrorCodes.OFFLINE -> R.string.error_offline
             ErrorCodes.BACKEND_UNAVAILABLE -> R.string.error_backend_unavailable
@@ -739,7 +790,7 @@ internal class LoanUiMapper
 """
 notes = """
 Both examples cite the registry through its constants: `ErrorCodes.RENEWAL_TIME_BOX_ENDED` is a generated
-constant, and `error_renewal_expired` is the one key `_cross_target` section 9.2.8 fixes. A feature
+constant, and `error_renewal_time_box_ended` is the one key `_cross_target` section 9.2.8 fixes. A feature
 override file (`RenewalsErrorMessages`) constructs `ErrorMessageMapper` with its own map and adds
 no second `when` over the registry.
 """

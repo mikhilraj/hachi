@@ -124,6 +124,7 @@ internal class RenewalDetailViewModel
         private val approvalId: ApprovalId = ApprovalId(approvalId)
 
         private val signOff = account.isEnabled(FeatureFlags.APPROVAL_SIGN_OFF)
+        private val plans = account.isEnabled(FeatureFlags.FINES)
 
         private val terminal = MutableStateFlow<RenewalDetailUiState?>(null)
         private val contentState =
@@ -131,8 +132,16 @@ internal class RenewalDetailViewModel
         private val decision = MutableStateFlow<Decision>(Decision.Idle)
 
         val uiState: StateFlow<RenewalDetailUiState> =
-            observe()
-                .combine(decision) { state, status -> state.withDecision(status) }
+            combine(observe(), decision, plans) { state, status, enabled ->
+                val visible = if (!enabled && status is Decision.Failed &&
+                    ErrorMessageMapper.Recovery.UpgradePlan in status.actions
+                ) {
+                    status.copy(actions = persistentListOf())
+                } else {
+                    status
+                }
+                state.withDecision(visible)
+            }
                 .stateIn(
                     scope = viewModelScope,
                     started = SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
@@ -221,6 +230,15 @@ internal class RenewalDetailViewModel
                     decision.value = Decision.Failed(null, error.retryable)
                     _effects.send(RenewalDetailUiEffect.SignInRequired)
                 }
+                error.code == ErrorCodes.CONSENT_REQUIRED ||
+                    error.code == ErrorCodes.LOAN_LIMIT_REACHED -> {
+                    val purposes = (error as? SdkError.ConsentRequired)?.purposes.orEmpty()
+                    decision.value = Decision.Failed(
+                        inlineMessage = errorMessages.toUiText(error, correlationId),
+                        retryable = false,
+                        actions = errorMessages.recoveryActions(error.code, purposes),
+                    )
+                }
                 error.code == ErrorCodes.RENEWAL_TIME_BOX_ENDED ->
                     terminal.value = RenewalDetailUiState.Expired
                 error.code == ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
@@ -251,6 +269,7 @@ internal fun RenewalDetailRoute(
     approvalId: ApprovalId,
     onNavigateBack: () -> Unit,
     onNavigateToLoan: (LoanId) -> Unit,
+    onNavigateToRecovery: (ErrorMessageMapper.Recovery) -> Unit,
     onSignInRequired: () -> Unit,
     onShowMessage: (UiText, CorrelationId?) -> Unit,
     viewModel: RenewalDetailViewModel = hiltViewModel<
@@ -283,6 +302,7 @@ internal fun RenewalDetailRoute(
             uiState = state,
             onEvent = viewModel::onEvent,
             onNavigateToLoan = onNavigateToLoan,
+            onNavigateToRecovery = onNavigateToRecovery,
         )
     }
 }
@@ -293,6 +313,7 @@ internal fun RenewalDetailScreen(
     uiState: RenewalDetailUiState,
     onEvent: (RenewalDetailUiEvent) -> Unit,
     onNavigateToLoan: (LoanId) -> Unit,
+    onNavigateToRecovery: (ErrorMessageMapper.Recovery) -> Unit,
     modifier: Modifier = Modifier,
 ) { /* ... */ }
 '''

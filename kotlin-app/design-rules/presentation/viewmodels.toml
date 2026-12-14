@@ -66,7 +66,8 @@ exactly one collector (D7).
 surfaces_via_constructor = """
 SDK surfaces, PreferencesRepository, formatters and @Dispatcher-qualified dispatchers arrive as
 constructor parameters. The ViewModel never looks a surface up (no service locator, no
-{Project}Sdk object), and a surface type appears only in the constructor parameter list.
+{Project}Sdk object), and a surface type appears only in the constructor parameter list. Keep a surface
+parameter plain or its property private. Never expose it to callers.
 """
 saved_state_route_args = """
 Navigation 3 does not automatically populate `SavedStateHandle` from `NavKey` constructor
@@ -99,6 +100,8 @@ Success sets AlreadyDecided before either effect, including when checkout retain
 Keep Decision.Failed across pending emissions and collector gaps. Honor SdkError.retryable and
 any typed RATE_LIMITED wait. RetryClicked only returns to unchecked review. A new decision still
 requires sign-off, explicit review and the ordinary confirmation gesture.
+For CONSENT_REQUIRED pass all typed purposes to the mapper. For LOAN_LIMIT_REACHED offer plan
+upgrade only while FeatureFlags.FINES is live. Keep both failures non-retryable even after returning from recovery.
 """
 state_in_while_subscribed = """
 A flow that is not a one-shot call is collected with stateIn(viewModelScope,
@@ -153,6 +156,7 @@ internal class RenewalDetailViewModel
         private val approvalId: ApprovalId = ApprovalId(approvalId)
 
         private val signOff = account.isEnabled(FeatureFlags.APPROVAL_SIGN_OFF)
+        private val plans = account.isEnabled(FeatureFlags.FINES)
 
         private val terminal = MutableStateFlow<RenewalDetailUiState?>(null)
         private val contentState =
@@ -160,8 +164,16 @@ internal class RenewalDetailViewModel
         private val decision = MutableStateFlow<Decision>(Decision.Idle)
 
         val uiState: StateFlow<RenewalDetailUiState> =
-            observe()
-                .combine(decision) { state, status -> state.withDecision(status) }
+            combine(observe(), decision, plans) { state, status, enabled ->
+                val visible = if (!enabled && status is Decision.Failed &&
+                    ErrorMessageMapper.Recovery.UpgradePlan in status.actions
+                ) {
+                    status.copy(actions = persistentListOf())
+                } else {
+                    status
+                }
+                state.withDecision(visible)
+            }
                 .stateIn(
                     scope = viewModelScope,
                     started = SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
@@ -249,6 +261,15 @@ internal class RenewalDetailViewModel
                     error.code == ErrorCodes.TOKEN_EXPIRED -> {
                     decision.value = Decision.Failed(null, error.retryable)
                     _effects.send(RenewalDetailUiEffect.SignInRequired)
+                }
+                error.code == ErrorCodes.CONSENT_REQUIRED ||
+                    error.code == ErrorCodes.LOAN_LIMIT_REACHED -> {
+                    val purposes = (error as? SdkError.ConsentRequired)?.purposes.orEmpty()
+                    decision.value = Decision.Failed(
+                        inlineMessage = errorMessages.toUiText(error, correlationId),
+                        retryable = false,
+                        actions = errorMessages.recoveryActions(error.code, purposes),
+                    )
                 }
                 error.code == ErrorCodes.RENEWAL_TIME_BOX_ENDED ->
                     terminal.value = RenewalDetailUiState.Expired
