@@ -906,6 +906,9 @@ public interface CaptureControlContract {
      */
     public suspend fun start(kind: RecordingKind): Outcome<CaptureRefusal?, PortError>
 
+    /** Live committed identity for this kind only. Null when no matching stop can claim it. */
+    public fun activeRecordingId(kind: RecordingKind): kotlinx.coroutines.flow.StateFlow<RecordingId?>
+
     /** A missing or different recording kind leaves both capture and core untouched. */
     public enum class StopRefusal { NO_MATCHING_RECORDING }
 
@@ -916,8 +919,8 @@ public interface CaptureControlContract {
     public fun commit(recordingId: RecordingId): CaptureRefusal.ConsentRequired?
 
     /**
-     * Release the newly prepared capture independent of kind. Only a successful core
-     * start without a commit requires a compensating core stop.
+     * Under captureLock, abandon this start even if commit won before caller cancellation.
+     * Compensate a successful core start once unless another teardown already claimed it.
      * Cancellation: Finish both steps under NonCancellable before returning.
      */
     public suspend fun rollback(coreAdmitted: Boolean)
@@ -1111,10 +1114,11 @@ public typealias AgentCoreContract = CirculationCoreContract
 /*
 # AgentEventSinkContract (technical contract)
 Declares AgentEventSinkContract, the port the core pushes its events into, in
-:sdk:shared:core:domain. Its one member, onEvent, receives every CoreEvent on the core's callback
+:sdk:shared:core:domain. onEvent receives every CoreEvent on the core's callback
 thread and must return at once; CoreEventRelayService implements it by queuing the event in its
 unlimited inbox, so the core's runtime worker never blocks on Kotlin, and the relay delivers the
-events in core order on the SDK scope. The contract names only kernel and domain types, so the
+events in core order on the SDK scope. The separate Kotlin command path invalidates capture
+before a successful withdrawal returns. The contract names only kernel and domain types, so the
 domain and application layers depend on it while the infrastructure adapter behind it stays
 replaceable by a fake.
 
@@ -1138,6 +1142,7 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts
 
+import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
 import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
 
 /**
@@ -1149,8 +1154,9 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  *
  * Methods:
  * - onEvent(event): receives one CoreEvent and returns at once
+ * - onWithdrawalCompleted: delivers a successful command directly to capture control
  *
- * Threading: Called on the core's callback thread; an implementation must not block it.
+ * Threading: Only onEvent runs on the callback thread. It must never block.
  *
  * Technical Requirements:
  * - onEvent never blocks the core's worker
@@ -1179,6 +1185,12 @@ public interface AgentEventSinkContract {
      * delivers it later in core order, never on the calling thread.
      */
     public fun onEvent(event: CoreEvent)
+
+    /**
+     * Kotlin command completion only. Bypass event delivery and invalidate before returning.
+     * Cancellation: The bridge shields this call together with the raw withdrawal reply.
+     */
+    public suspend fun onWithdrawalCompleted(purpose: SharingPurpose, closedGeneration: Long)
 }
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/interfaces/technicalcontracts/KioskControllerContract.kt

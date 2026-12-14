@@ -499,7 +499,12 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -581,6 +586,30 @@ public class CaptureService(
     /** Reserve before either probe so even a withdrawal during a stale read is observed. */
     private val current = MutableStateFlow<Session?>(null)
 
+    /** Read the commit itself, even without collectors or before delivery of the start result. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    public override fun activeRecordingId(kind: RecordingKind): StateFlow<RecordingId?> =
+        object : StateFlow<RecordingId?> {
+            override val value: RecordingId?
+                get() {
+                    val session = current.value ?: return null
+                    if (session.kind != kind) return null
+                    return (session.phase.value as? Phase.Open)?.recordingId
+                }
+
+            override val replayCache: List<RecordingId?> get() = listOf(value)
+
+            override suspend fun collect(
+                collector: kotlinx.coroutines.flow.FlowCollector<RecordingId?>,
+            ): Nothing {
+                current.flatMapLatest { it?.phase ?: flowOf(null) }
+                    .map { value }
+                    .distinctUntilChanged()
+                    .collect(collector)
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+
     /** Cancellation: Release any partial open before returning control to the handler. */
     public override suspend fun start(kind: RecordingKind): Outcome<CaptureRefusal?, PortError> {
         scope.ensureActive()
@@ -642,15 +671,14 @@ public class CaptureService(
         return (previous as Phase.Open).refusal()
     }
 
-    /** Cancellation: Only the start owner can release this uncommitted reservation. */
+    /** Cancellation: The start owner still holds captureLock, excluding any replacement. */
     public override suspend fun rollback(coreAdmitted: Boolean) {
         val session = current.value ?: return
-        val previous = session.phase.getAndUpdate {
-            if (it is Phase.Open && it.recordingId == null) Phase.Stopping else it
+        session.phase.getAndUpdate {
+            if (it !is Phase.Open) return // Withdrawal or the bound already owns teardown.
+            Phase.Stopping
         }
-        if (previous is Phase.Open && previous.recordingId == null) {
-            finish(session, stopCore = coreAdmitted)
-        }
+        finish(session, stopCore = coreAdmitted)
     }
 
     /** Cancellation: The handler shields this claim through completeStop under captureLock. */
@@ -1622,6 +1650,7 @@ import kotlinx.coroutines.withContext
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.interfaces.technicalcontracts.Clock
+import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.lending.application.constants.CirculationApplicationConstants
@@ -1661,7 +1690,7 @@ import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.Ca
  * Dependencies:
  * - scope: the SDK scope the drain and background reads run on
  * - clock: the Clock that stamps a requested approval
- * - captureControl: supplied once at subscription for direct withdrawal delivery
+ * - captureControl: bound at assembly for commands and verified at subscription for events
  *
  * Workflow Description: The drain waits for startDelivery. It records approval changes and
  * signals withdrawal before queuing events for a separate emitter. Only that child can
@@ -1758,6 +1787,9 @@ public class CoreEventRelayService(
 
     /** Completed by startDelivery once the mandatory subscriber is registered. */
     private val delivery: CompletableDeferred<CaptureControlContract> = CompletableDeferred()
+
+    /** Bound once during graph assembly, before any host command can run. */
+    private val captureOwner = MutableStateFlow<CaptureControlContract?>(null)
 
     /** The sole drain hands events to the sole emitter without waiting for collectors. */
     private val outbox: Channel<CoreEvent> = Channel(Channel.UNLIMITED)
@@ -1857,6 +1889,20 @@ public class CoreEventRelayService(
         }
     }
 
+    /** Install the command path independently of the subscription barrier. */
+    public fun bindCaptureControl(captureControl: CaptureControlContract) {
+        check(captureOwner.compareAndSet(null, captureControl))
+    }
+
+    /** Cancellation: The bridge shields invalidation even if the command caller leaves. */
+    public override suspend fun onWithdrawalCompleted(
+        purpose: SharingPurpose,
+        closedGeneration: Long,
+    ) {
+        val captureControl = checkNotNull(captureOwner.value)
+        captureControl.onConsentWithdrawn(purpose, closedGeneration)
+    }
+
     /**
      * Releases the drain once the mandatory subscriber is registered; idempotent.
      *
@@ -1871,14 +1917,14 @@ public class CoreEventRelayService(
      * Returns: Nothing; the drain begins taking the queued inputs when it next runs on the SDK
      * scope.
      *
-     * Exceptions: None: completing a CompletableDeferred twice is a no-op and never throws.
+     * Exceptions: A different capture owner indicates a graph assembly error.
      *
      * Workflow Orchestration: It completes the delivery deferred the drain awaits; the drain then
      * processes every queued input in order, events, markers and resolutions included, and
      * continues with new ones as they arrive.
      *
      * Domain Coordination: The drain passes withdrawn purposes directly to capture control.
-     * Only capture control checks the current grant and claims the affected session.
+     * Only capture control compares the bound generation and claims the affected session.
      *
      * Infrastructure Coordination:
      * - None: no port is called; the inbox already holds the queued inputs
@@ -1889,8 +1935,7 @@ public class CoreEventRelayService(
      * Input Validation: The graph supplies its single capture owner. Repeated calls keep
      * the original binding.
      *
-     * Error Handling: Nothing can fail: it is a single idempotent completion of a deferred the
-     * relay owns, and a repeated call changes nothing.
+     * Error Handling: Reject a different owner before releasing the drain.
      *
      * Side Effects: Releases the drain once for the life of the relay.
      *
@@ -1914,6 +1959,7 @@ public class CoreEventRelayService(
      * Related_tickets: N/A
      */
     public fun startDelivery(captureControl: CaptureControlContract) {
+        check(captureOwner.value === captureControl)
         delivery.complete(captureControl)
     }
 

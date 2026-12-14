@@ -1222,7 +1222,7 @@ services before native creation. The generated body wraps them and the log sink 
 UniFFI adapters. Only the controller adapter needs dispatchers.callback. Native create still
 receives the config and exactly three callbacks. Neither the factory nor the adapters keep the
 borrowed key. A failed create releases its callbacks before returning the mapped CoreError.
-Create one ConsentOrder before native creation. Share it between the event adapter and the
+Create one ConsentOrder(eventRelay) before native creation. Share it between the event adapter and the
 guarded core's consent operations and discard it together with the callbacks on close.
 """
 example = """
@@ -1253,7 +1253,11 @@ public object UniffiCoreFactory {
         eventRelay: AgentEventSinkContract,
         logSink: LogSinkContract,
         dispatchers: SdkDispatchers,
-    ): Outcome<CirculationCoreContract, CoreError> { ... }
+    ): Outcome<CirculationCoreContract, CoreError> {
+        // Share this instance between callback ingress and all consent operations.
+        val consentOrder = ConsentOrder(eventRelay)
+        ...
+    }
 }
 """
 
@@ -1271,6 +1275,12 @@ first withdrawal closes generation zero even if its callback first arrives after
 grant. A callback before the command reply advances the same counter position only once.
 Keep both counters per purpose for this core lifetime. Repeated grants without a withdrawal
 remain in the same generation. Never reset counters on a notice change or an account switch.
+
+After a successful reply, signal the closed generation through the relay's direct command
+method under the same mutex. This path bypasses both queues and never emits a public event.
+Only the native callback supplies that event. Capture compares both signals against the
+same phase, so either can arrive first without repeating teardown. Audio release and core
+stop must never acquire the consent mutex.
 
 Use ordered for grant and list. Freeze the map before listConsents and attach the generation
 (default zero) to each returned purpose. ConsentService filters that snapshot against the
@@ -1293,10 +1303,11 @@ import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
 import {project_package}.sdk.kernel.models.types.identifiers.UserId
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.shared.core.domain.errors.CoreError
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.AgentEventSinkContract
 import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
 
 // Private to the shared core bridge. No grant decisions or notice data are cached.
-private class ConsentOrder {
+private class ConsentOrder(private val eventRelay: AgentEventSinkContract) {
     /** The core's single ordered callback task owns replay keys until close. */
     private val delivered = mutableMapOf<Pair<SharingPurpose, CorrelationId>, Long>()
 
@@ -1341,7 +1352,11 @@ private class ConsentOrder {
     ): Outcome<Unit, CoreError> = ordered { before ->
         withContext(NonCancellable) {
             val result = call()
-            if (result is Outcome.Ok) completed[purpose] = (before[purpose] ?: 0L) + 1L
+            if (result is Outcome.Ok) {
+                val closedGeneration = before[purpose] ?: 0L
+                completed[purpose] = closedGeneration + 1L
+                eventRelay.onWithdrawalCompleted(purpose, closedGeneration)
+            }
             result
         }
     }
@@ -1454,6 +1469,8 @@ public object CirculationFactory {
         consentGate: ConsentGateContract,
         captureControl: CaptureControlContract,
     ): CirculationComponents {
+        // Bind before publishing Access, independently of event subscription and delivery.
+        relay.bindCaptureControl(captureControl)
         val startRun = StartRunHandler(core, permissionGate, consentGate)
         // Serialize both recording kinds through admission or rollback and through stop.
         val captureLock = captureControl.captureLock

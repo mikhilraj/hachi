@@ -84,7 +84,8 @@ constructor_properties = true
 mutable_state = []
 notes = """
 Constructor-injected collaborators only, all `private val`: the core contract it calls, the gate
-it asks and the mapper it uses. No `var`, no cache and no `Context`. A handler that needs a
+it asks and the mapper it uses. The two capture start handlers forward a read-only view of
+the service's active id for their fixed kind. No `var`, cache or `Context`. A handler that needs a
 dispatcher takes a `CoroutineDispatcher` parameter, never `Dispatchers.*`.
 """
 
@@ -378,8 +379,9 @@ operation's RecordingKind and DTO mapper. CirculationFactory passes the service'
 for all four handlers so a competing stop or replacement cannot interleave with rollback.
 CaptureService owns partial opens. Only Ok(null) transfers cleanup to the start handler.
 Core success transfers responsibility for a matching core stop to the start transaction.
-Commit transfers that responsibility to the SDK. Until then CaptureService.rollback owns
-compensation for an admitted start. Never compensate a refused or failed core call.
+Commit enables frames. Keep rollback armed through mapping and the last caller check.
+A later loss of the result leaves the id observable in the SDK. Never compensate a refused
+or failed core call. Each start handler exposes its kind's read-only activeRecordingId.
 Both start DTOs preserve the core RecordingId. Both stop commands require that exact id.
 """
 example = """
@@ -394,6 +396,8 @@ import kotlinx.coroutines.withContext
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.generated.ErrorCodes
+import {project_package}.sdk.kernel.models.types.enums.RecordingKind
+import {project_package}.sdk.kernel.models.types.identifiers.RecordingId
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kernel.models.types.results.map
 import {project_package}.sdk.kernel.models.types.results.mapErr
@@ -412,7 +416,16 @@ public class StartVoiceNoteHandler(
     private val core: CirculationCoreContract,
     private val captureControl: CaptureControlContract,
     private val captureLock: kotlinx.coroutines.sync.Mutex,
-) { ... }
+) {
+    /** The product's fixed kind for this operation. */
+    private val kind: RecordingKind = RecordingKind.{VoiceNoteKind}
+
+    /** Use the same kind as handle. No last-result cache. */
+    public val activeRecordingId: kotlinx.coroutines.flow.StateFlow<RecordingId?> =
+        captureControl.activeRecordingId(kind)
+
+    ...
+}
 
 // StopVoiceNoteHandler.kt
 /** Stop voice-note capture before calling stopRecording. */
@@ -432,7 +445,16 @@ public class StartRecordingHandler(
     private val core: CirculationCoreContract,
     private val captureControl: CaptureControlContract,
     private val captureLock: kotlinx.coroutines.sync.Mutex,
-) { ... }
+) {
+    /** The product's fixed kind for this operation. */
+    private val kind: RecordingKind = RecordingKind.{RecordingKind}
+
+    /** Use the same kind as handle. No last-result cache. */
+    public val activeRecordingId: kotlinx.coroutines.flow.StateFlow<RecordingId?> =
+        captureControl.activeRecordingId(kind)
+
+    ...
+}
 
 // StopRecordingHandler.kt
 /** Stop recording capture before calling stopRecording. */
@@ -462,10 +484,10 @@ return captureLock.withLock {
 
     val caller = currentCoroutineContext()
     var admitted = false
-    var committed = false
+    var handedOff = false
     val result = try {
         // Preserve the native answer even if cancellation races the dispatcher return.
-        withContext(NonCancellable) {
+        val mapped = withContext(NonCancellable) {
             caller.ensureActive()
             val started = core.startRecording(kind)
             admitted = started is Outcome.Ok
@@ -476,16 +498,19 @@ return captureLock.withLock {
                     val missing = GateReason.MissingConsent(withdrawn.purposes)
                     return@withContext Outcome.Err(ApplicationError.GateRefused(missing))
                 }
-                committed = true
             }
             started.mapErr(ApplicationError::from).map(mapper::toDto)
         }
+        // Cancellation during commit or mapping still belongs to this transaction.
+        caller.ensureActive()
+        handedOff = mapped is Outcome.Ok
+        mapped
     } finally {
-        if (!committed) withContext(NonCancellable) {
+        if (!handedOff) withContext(NonCancellable) {
             captureControl.rollback(coreAdmitted = admitted)
         }
     }
-    caller.ensureActive()
+    if (!handedOff) caller.ensureActive()
     result
 }
 """
