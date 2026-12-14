@@ -41,12 +41,12 @@ no_keyboard = "No phone-number field, no OTP field, no username or password fiel
 retry = "Map errors through ErrorMessageMapper. A failed initial or replacement start ends polling with its SDK retry flag. A terminal poll error on a valid code shows its own message with retry. A retryable poll error waits for the next interval. The SDK owns backoff."
 expiry = "Bound waits by the remaining lifetime and revalidate with the injected clock before dispatch and fallback. Independently hide the QR, show the validator message, enable retry and cancel polling at expiry. Ignore late UI results. Expiry cannot undo a credential operation already admitted by the SDK."
 ownership = "CompositeWearAuth holds a single process mutex across starts, companion adoption and the parameterless device poll. Admit only active callers and exact, valid poll instances. Once admitted, run credential calls in NonCancellable through SDK completion and WearSession.signedIn() on success, even after gate expiry or disposal. A queued start joins that session without another SDK call or token consumption. After failure it may supersede the old code. Never clear credentials on stale cleanup or publish from a gate callback."
-cancel = "Pending keeps the same instance. For a fresh QR, end the old instance, cancel its deadline and validate, time and poll the new instance even if equal by value. End the final attempt in finally. Only compareAndSet of that exact code can release it. Non-device states own nothing."
+cancel = "Pending keeps the same instance. On refusal, release the old code and call onReplacing before the replacement start can suspend. The gate cancels the old deadline and shows SignedOut progress without the QR, fallback or URL. Validate, time and poll the new instance even if equal by value. End the final attempt in finally. Only compareAndSet of that exact code can release it. Non-device states own nothing."
 
 [token]
 home = "the SDK's encrypted store; the watch never holds the device token, companion token, qrPayload or userCode in a SavedStateHandle, a preference, a log or the snapshot"
 log = "the token's presence may be logged as a boolean field; the token, qrPayload and userCode themselves never are, and CompanionToken.toString() / AuthState.DeviceCode.toString() redact them (S-54)"
-sign_out = "sign-out clears the SDK state, writes the empty snapshot and clears StartedHereStore; a later pair starts a new token"
+sign_out = "Before publishing SignedIn from adoption, device authorization or a restored session, SdkWearSession disables pairing and discards pending tokens. Ignore signed-in deliveries. Reopen empty before publishing SignedOut, preserving new arrivals on repeated reports. Sign-out also clears SDK state, the snapshot and StartedHereStore. Only a new delivery can pair again."
 no_echo = "the verification URL is displayed as text and opened only on an explicit tap; the watch never fetches it"
 
 [auth]
@@ -64,6 +64,7 @@ check = """
 ✅ Scannable QR code (qrPayload) + 8-char XXXX-XXXX userCode fallback displayed and approved on the phone; polled at pollIntervalSeconds through Account.pollDeviceAuthorization() returning Pending | Authorized
 ✅ Companion token adopted through Account.adoptCompanionToken, never a second initialize; CompanionToken and DeviceCode.qrPayload redacted in toString()
 ✅ Credential writes and session publication share the start lock, including after expiry
+✅ Sign-in closes pairing. Only a fresh delivery can be adopted after sign-out
 ✅ Only an empty transport continues an existing device poll. A refused token gets a fresh QR
 ✅ Token lives in the SDK's encrypted store; never logged, saved in SavedStateHandle or in the snapshot
 ✅ Device-code and pairing screens are in SecureScreen
@@ -136,7 +137,10 @@ internal class DeviceCodeAuth @Inject constructor(
         }
     }
 
-    override suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError> {
+    override suspend fun poll(
+        attempt: AuthState,
+        onReplacing: () -> Unit,
+    ): Outcome<AuthState, WearAuthError> {
         currentCoroutineContext().ensureActive()
         if (!isCurrent(attempt)) {
             return Outcome.Err(WearAuthError(ErrorCodes.DEVICE_UNAVAILABLE, false))
@@ -197,13 +201,19 @@ internal class CompositeWearAuth @Inject constructor(
     }
 
     /** Only the displayed instance can admit a credential operation. */
-    override suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError> =
+    override suspend fun poll(
+        attempt: AuthState,
+        onReplacing: () -> Unit,
+    ): Outcome<AuthState, WearAuthError> =
         requests.withLock {
-            pairOrAuthorize(attempt)
+            pairOrAuthorize(attempt, onReplacing)
         }
 
     /** No token continues a live code. A refused token always requests a new one. */
-    private suspend fun pairOrAuthorize(attempt: AuthState?): Outcome<AuthState, WearAuthError> {
+    private suspend fun pairOrAuthorize(
+        attempt: AuthState?,
+        onReplacing: () -> Unit = {},
+    ): Outcome<AuthState, WearAuthError> {
         val paired = commit(attempt) { companionPairing.begin() }
         return when (paired) {
             is Outcome.Ok -> when {
@@ -213,6 +223,7 @@ internal class CompositeWearAuth @Inject constructor(
             }
             is Outcome.Err ->
                 if (!paired.error.retryable && paired.error.code == ErrorCodes.UNAUTHENTICATED) {
+                    if (attempt != null) onReplacing()
                     deviceCode.begin()
                 } else {
                     paired

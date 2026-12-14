@@ -112,17 +112,25 @@ internal class DataLayerCompanionTransport @Inject constructor(
 ) : CompanionTransport {
     private val capabilities = Wearable.getCapabilityClient(context)
     private val messages = Wearable.getMessageClient(context)
-    private val pending = AtomicReference<CompanionToken?>()
+
+    @Volatile
+    private var pending: AtomicReference<CompanionToken?>? = AtomicReference()
 
     init {
         messages.addListener { event ->
+            val slot = pending
             if (event.path == CompanionProtocol.PATH) {
-                CompanionMessage.fromBytes(event.data)?.let(::onMessage)
+                CompanionMessage.fromBytes(event.data)?.let { onMessage(it, slot) }
             }
         }
     }
 
-    override fun takePairingToken(): CompanionToken? = pending.getAndSet(null)
+    /** Only the session writes this slot. Repeated signed-out reports preserve new arrivals. */
+    override fun setPairingEnabled(enabled: Boolean) {
+        pending = if (enabled) pending ?: AtomicReference() else null
+    }
+
+    override fun takePairingToken(): CompanionToken? = pending?.getAndSet(null)
 
     override suspend fun sendPairingToken(token: CompanionToken): Outcome<Unit, CompanionError> {
         if (token.protocolVersion != CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION) {
@@ -141,14 +149,23 @@ internal class DataLayerCompanionTransport @Inject constructor(
         return if (sent != null) Outcome.Ok(Unit) else Outcome.Err(CompanionError.UNAVAILABLE)
     }
 
-    override fun onMessage(message: CompanionMessage): CompanionMessage? {
+    override fun onMessage(message: CompanionMessage): CompanionMessage? =
+        onMessage(message, pending)
+
+    /** A delayed frame can write only to the slot captured before decoding. */
+    private fun onMessage(
+        message: CompanionMessage,
+        slot: AtomicReference<CompanionToken?>?,
+    ): CompanionMessage? {
         if (message.protocolVersion != CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION ||
             message.token.protocolVersion != message.protocolVersion
         ) {
             logger.warn(LogEvents.COMPANION_VERSION_MISMATCH)
             return null
         }
-        return message.takeIf { it.token.value.isNotBlank() }?.also { pending.set(it.token) }
+        if (slot == null || slot !== pending || message.token.value.isBlank()) return null
+        slot.set(message.token)
+        return message
     }
 }
 
@@ -219,7 +236,11 @@ public fun WearAuthGate(
                     reject(it)
                     return@LaunchedEffect
                 }
-                val polled = auth.poll(initial)
+                val polled = auth.poll(initial) {
+                    expiry?.cancel()
+                    current = AuthState.SignedOut
+                    state = current
+                }
                 if (polled is Outcome.Ok) {
                     val next = polled.value
                     if (next is AuthState.DeviceCode && next !== initial) {
@@ -360,7 +381,10 @@ internal class CompanionPairingAuth @Inject constructor(
         }
     }
 
-    override suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError> =
+    override suspend fun poll(
+        attempt: AuthState,
+        onReplacing: () -> Unit,
+    ): Outcome<AuthState, WearAuthError> =
         if (attempt === AuthState.SignedIn) Outcome.Ok(attempt) else begin()
 
     /** Holds no challenge to drop: the transport handed its one token over in begin() */
@@ -427,7 +451,10 @@ internal class DeviceCodeAuth @Inject constructor(
         }
     }
 
-    override suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError> {
+    override suspend fun poll(
+        attempt: AuthState,
+        onReplacing: () -> Unit,
+    ): Outcome<AuthState, WearAuthError> {
         currentCoroutineContext().ensureActive()
         if (!isCurrent(attempt)) {
             return Outcome.Err(WearAuthError(ErrorCodes.DEVICE_UNAVAILABLE, false))
@@ -488,13 +515,19 @@ internal class CompositeWearAuth @Inject constructor(
     }
 
     /** Only the displayed instance can admit a credential operation. */
-    override suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError> =
+    override suspend fun poll(
+        attempt: AuthState,
+        onReplacing: () -> Unit,
+    ): Outcome<AuthState, WearAuthError> =
         requests.withLock {
-            pairOrAuthorize(attempt)
+            pairOrAuthorize(attempt, onReplacing)
         }
 
     /** No token continues a live code. A refused token always requests a new one. */
-    private suspend fun pairOrAuthorize(attempt: AuthState?): Outcome<AuthState, WearAuthError> {
+    private suspend fun pairOrAuthorize(
+        attempt: AuthState?,
+        onReplacing: () -> Unit = {},
+    ): Outcome<AuthState, WearAuthError> {
         val paired = commit(attempt) { companionPairing.begin() }
         return when (paired) {
             is Outcome.Ok -> when {
@@ -504,6 +537,7 @@ internal class CompositeWearAuth @Inject constructor(
             }
             is Outcome.Err ->
                 if (!paired.error.retryable && paired.error.code == ErrorCodes.UNAUTHENTICATED) {
+                    if (attempt != null) onReplacing()
                     deviceCode.begin()
                 } else {
                     paired
@@ -546,6 +580,7 @@ internal class SdkWearSession @Inject constructor(
     private val circulation: Circulation,
     private val startedHere: StartedHereStore,
     private val snapshotWriter: WearSnapshotWriter,
+    private val transport: CompanionTransport,
 ) : WearSession {
 
     private val current = MutableStateFlow<AuthState?>(null)
@@ -564,22 +599,30 @@ internal class SdkWearSession @Inject constructor(
                 AuthState.SignedOut
             }
         }
-        // The check that settles signed-out resets like a sign-out, cold start included.
-        if (current.compareAndSet(null, answer) && answer == AuthState.SignedOut) resetSession()
+        publish(answer, fromCheck = true)
         return Outcome.Ok(current.value ?: answer)
     }
 
-    override fun signedIn() {
-        current.value = AuthState.SignedIn
-        // A sign-in emits no approvals value; one flush turns the tile's cache signed in now.
-        snapshotWriter.flushOnSignIn()
+    /** Publish a committed authorization even if the originating gate has gone away. */
+    override fun signedIn() = publish(AuthState.SignedIn)
+
+    /** Open pairing before the root can start the next attempt. */
+    override fun signedOut() = publish(AuthState.SignedOut)
+
+    /** Serialize the pairing boundary with publication. A late probe cannot reopen pairing. */
+    @Synchronized
+    private fun publish(next: AuthState, fromCheck: Boolean = false) {
+        if (fromCheck && current.value != null) return
+        transport.setPairingEnabled(next == AuthState.SignedOut)
+        current.value = next
+        if (next == AuthState.SignedOut) {
+            resetSession()
+        } else if (!fromCheck) {
+            snapshotWriter.flushOnSignIn()
+        }
     }
 
-    override fun signedOut() {
-        current.value = AuthState.SignedOut
-        resetSession()
-    }
-
+    /** Clear started-here records and reset the snapshot without touching new deliveries. */
     private fun resetSession() {
         startedHere.clear()
         snapshotWriter.signOut()
@@ -609,25 +652,26 @@ the display and further polling. It cannot revoke a credential the SDK commits. 
 joins that session on success or starts anew after failure. No gate callback writes the session.
 `Pairing` from the companion means no token, including a dropped frame. Begin requests a code and
 poll continues the original one. Only non-retryable `UNAUTHENTICATED` requests a fresh code on
-either path. The gate replaces the deadline on a fresh code, even when its
-fields compare equal. A failed start keeps its retry flag. Other adoption errors reach
-the gate unchanged. Pending retains the exact code. `SdkWearSession` keeps conclusive answers
-and clears started-here records and the snapshot when signed out. A sign-in also
-asks the writer for one immediate flush, so the tile never stays on a signed-out snapshot.
+either path. Before a replacement starts, the gate cancels the old deadline and shows progress
+in place of the QR, fallback and URL. It times the new code even when its fields compare equal.
+A failed start keeps its retry flag. Other adoption errors reach the gate unchanged. Pending
+retains the exact code. `SdkWearSession` closes the transport's pairing slot before publishing
+any sign-in, including restoration. Sign-out reopens pairing once, clears started-here records
+and resets the snapshot. A committed authorization requests one immediate snapshot flush.
 """
 
 # ============================================================
 # ANNOTATIONS
 # ============================================================
 [annotations]
-standard = []
+standard = ["@Volatile", "@Synchronized"]
 compose = ["@Composable"]
-hilt = ["@Inject", "@ApplicationContext"]
+hilt = ["@Inject", "@ApplicationContext", "@Singleton"]
 serialization = []
 opt_in = []
 notes = """
 `@Inject constructor` is on the release logger, the transport, `CompanionPairingAuth`,
-`DeviceCodeAuth`, and `CompositeWearAuth`, which need dependencies. The debug logger and the clock
+`DeviceCodeAuth`, `CompositeWearAuth` and `SdkWearSession`. The debug logger and the clock
 take none; they are constructed by `AppModule`. `WearAuthGate` is the one `@Composable` here. No
 `@Module`: the module provides the port.
 """
@@ -637,10 +681,11 @@ take none; they are constructed by `AppModule`. `WearAuthGate` is the one `@Comp
 # ============================================================
 [properties]
 visibility = "private"
-mutability = "val"
+mutability = "val except the volatile pairing slot, replaced only by session transitions"
 tag = "private const val TAG = \"{Project}Wear\" - the logcat tag, one for the app"
 diagnostics = "private val diagnostics: Diagnostics - the release logger's one dependency; the SDK owns redaction and export"
-data_client = "private val dataClient - the Data Layer client created from the injected application context"
+data_client = "capabilities and messages are Data Layer clients created from the application context"
+pending = "The transport starts with one open atomic token slot. Only SdkWearSession changes its availability. DeviceCodeAuth separately tracks the exact challenge."
 notes = """
 The adapters hold no cached request, no queue and no second Logger. The release logger does not
 redact: the SDK's `Diagnostics.log` owns redaction, and the adapter forwards only the closed field
@@ -651,7 +696,7 @@ set. The transport holds no message history.
 # METHODS
 # ============================================================
 [methods]
-constructor = "JvmClock and LogcatLogger: none; SdkForwardingLogger(diagnostics: Diagnostics); DataLayerCompanionTransport(@ApplicationContext context: Context, logger: Logger); CompanionPairingAuth(transport: CompanionTransport, account: Account); DeviceCodeAuth(account: Account, clock: Clock); CompositeWearAuth(companionPairing: CompanionPairingAuth, deviceCode: DeviceCodeAuth, session: WearSession)"
+constructor = "JvmClock and LogcatLogger: none; SdkForwardingLogger(diagnostics: Diagnostics); DataLayerCompanionTransport(@ApplicationContext context: Context, logger: Logger); CompanionPairingAuth(transport: CompanionTransport, account: Account); DeviceCodeAuth(account: Account, clock: Clock); CompositeWearAuth(companionPairing: CompanionPairingAuth, deviceCode: DeviceCodeAuth, session: WearSession); SdkWearSession(circulation: Circulation, startedHere: StartedHereStore, snapshotWriter: WearSnapshotWriter, transport: CompanionTransport)"
 
 [[methods.common]]
 name = "now"
@@ -666,6 +711,18 @@ signature = "override fun warn(event: String, vararg fields: WearLogField)"
 description = "LogcatLogger: one logcat line with the event and the field keys; SdkForwardingLogger: one Diagnostics.log call with the field map"
 
 [[methods.common]]
+name = "setPairingEnabled"
+visibility = "public"
+signature = "override fun setPairingEnabled(enabled: Boolean)"
+description = "Close and discard the slot on sign-in. Reopen with an empty slot on sign-out. Enabling an already open slot preserves deliveries, including on a cold signed-out check."
+
+[[methods.common]]
+name = "takePairingToken"
+visibility = "public"
+signature = "override fun takePairingToken(): CompanionToken?"
+description = "Atomically take the current pairing session's validated token once, returning null if closed or empty."
+
+[[methods.common]]
 name = "sendPairingToken"
 visibility = "public"
 signature = "override suspend fun sendPairingToken(token: CompanionToken): Outcome<Unit, CompanionError>"
@@ -675,13 +732,13 @@ description = "The transport: checks the protocol version, encodes CompanionMess
 name = "onMessage"
 visibility = "public"
 signature = "override fun onMessage(message: CompanionMessage): CompanionMessage?"
-description = "The transport: compares CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION, logs LogEvents.COMPANION_VERSION_MISMATCH and returns null on a mismatch, so the device-code path takes over; its own Data Layer listener calls it for every decoded frame on CompanionProtocol.PATH"
+description = "The transport: compares CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION, logs LogEvents.COMPANION_VERSION_MISMATCH and returns null on a mismatch, so the device-code path takes over; the listener captures the pairing slot before decoding each frame on CompanionProtocol.PATH. Only the same open slot can accept the token"
 
 [[methods.common]]
 name = "WearAuthGate"
 visibility = "public"
 signature = "@Composable fun WearAuthGate(auth: WearAuth, clock: Clock, modifier: Modifier = Modifier)"
-description = "WearAuthGate drives begin and poll inside a composition-scoped effect. Validate each original or replacement code before display, after bounded waits and on failure. SecureScreen protects the QR, fallback and URL. Replace the deadline on a new instance, end the old code and end the last attempt in finally. Expiry hides the code and offers retry. Map failures through ErrorMessageMapper, preserving the retry flag for failed starts. The root observes WearSession directly."
+description = "WearAuthGate drives begin and poll inside a composition-scoped effect. Validate each original or replacement code before display, after bounded waits and on failure. SecureScreen protects the QR, fallback and URL. On replacement cancel the old deadline and show progress before the new start suspends. Time the new instance and end the last attempt in finally. Expiry hides the code and offers retry. Map failures through ErrorMessageMapper, preserving the retry flag for failed starts. The root observes WearSession directly."
 
 [[methods.common]]
 name = "begin"
@@ -692,8 +749,8 @@ description = "Under the session lock, join an existing sign-in or try companion
 [[methods.common]]
 name = "poll"
 visibility = "public"
-signature = "override suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError>"
-description = "Only the live instance may dispatch. Serialize adoption and the parameterless device poll with starts through session publication. Pairing polls this code, Pending keeps its identity, non-retryable UNAUTHENTICATED from adoption starts a fresh code and other adoption errors reach the gate. Revalidate before fallback and reject stale UI results."
+signature = "override suspend fun poll(attempt: AuthState, onReplacing: () -> Unit): Outcome<AuthState, WearAuthError>"
+description = "Only the live instance may dispatch. Serialize adoption and the parameterless device poll with starts through session publication. Pairing polls this code, Pending keeps its identity, non-retryable UNAUTHENTICATED from adoption calls onReplacing before starting a fresh code and other adoption errors reach the gate. Revalidate before fallback and reject stale UI results."
 
 [[methods.common]]
 name = "WearAuthGateContent"
@@ -711,13 +768,13 @@ description = "SdkWearSession: asks the SDK through Circulation.listApprovals();
 name = "signedIn"
 visibility = "public"
 signature = "override fun signedIn()"
-description = "SdkWearSession: publishes SignedIn and asks WearSnapshotWriter for one immediate foreground flush, so a sign-in that lands on the default surface writes signedIn=true to the tile's cache without waiting for an approvals change or the next process start"
+description = "SdkWearSession: disables pairing and drops pending tokens before publishing SignedIn, then asks WearSnapshotWriter for one immediate foreground flush, so a sign-in that lands on the default surface writes signedIn=true to the tile's cache without waiting for an approvals change or the next process start"
 
 [[methods.common]]
 name = "signedOut"
 visibility = "public"
 signature = "override fun signedOut()"
-description = "SdkWearSession: publishes SignedOut and runs the whole-session reset: clears StartedHereStore and calls WearSnapshotWriter.signOut(), which cancels the queued flush, voids an in-flight write and writes the empty snapshot unless a newer session already wrote"
+description = "SdkWearSession: reopens pairing once before publishing SignedOut, then runs the whole-session reset: clears StartedHereStore and calls WearSnapshotWriter.signOut(), which cancels the queued flush, voids an in-flight write and writes the empty snapshot unless a newer session already wrote"
 
 [[methods.common]]
 name = "end"
@@ -751,7 +808,8 @@ notes = """
 The transport creates its Data Layer client from the application context. `AuthModule` binds the
 transport and the composite auth implementation (`CompositeWearAuth` delegating to
 `CompanionPairingAuth` and `DeviceCodeAuth`) to their ports. The composite publishes SDK commits to the
-same singleton `WearSession` the shell observes.
+same singleton `WearSession` the shell observes. The session and pairing adapter share the
+same `CompanionTransport` singleton.
 """
 
 # ============================================================
@@ -902,8 +960,8 @@ sections = [
 notes = """
 `Implements:` names the port and the one platform object, so a reviewer can see the adapter is a
 thin bridge. `Threading:` is mandatory: the clock is called from any thread, the logger from the
-caller's, the transport from its own dispatcher. `Trust Boundary:` and `Protocol Version:` belong to
-the companion transport and are the sections the seam review reads.
+caller's, the transport on the listener thread for receipt and the caller's coroutine for sends.
+`Trust Boundary:` and `Protocol Version:` describe the companion transport.
 """
 
 # ============================================================
@@ -1194,20 +1252,21 @@ import kotlin.coroutines.resume
  * - `CompanionTransport`: bound by `AuthModule` for companion pairing and settings
  *
  * State Held:
- * - `pending`: the latest validated pairing token, taken once by the pairing attempt
+ * - `pending`: the current pairing session's atomic token slot, null while signed in
  *
  * Lifecycle: A `@Singleton`, so Hilt creates one instance for the app process; it registers its
  * one message listener when it is created and keeps it for the process, so a frame that arrives
  * while the app runs always reaches the instance the pairing attempt reads its token from.
  *
  * Threading: Sends suspend on the caller's coroutine while the Play services task completes;
- * receipt runs on the listener thread, decodes one frame and only swaps an atomic reference.
+ * receipt captures the volatile slot before decoding. The session closes it on sign-in
+ * and reopens a distinct slot on sign-out. A delayed frame cannot reach that new slot.
  *
  * Implements: `CompanionTransport`, the pairing seam `CompanionPairingAuth` reads its token from.
  * It is the only class in the app that calls the Play services Data Layer clients.
  *
  * Trust Boundary: A received frame is untrusted bytes from a paired node; it is decoded by
- * `CompanionMessage.fromBytes`, checked again here and stored only until the SDK adopts it.
+ * `CompanionMessage.fromBytes` and kept only until taken or pairing closes.
  *
  * Protocol Version: `CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION` (1) on both send and
  * receipt; any other version is refused and the device-code screen is shown.
@@ -1239,20 +1298,27 @@ internal class DataLayerCompanionTransport
         /** The Data Layer message client: it sends the pairing frame and delivers phone frames. */
         private val messages = Wearable.getMessageClient(context)
 
-        /** The latest validated pairing token, held until the pairing attempt takes it once. */
-        private val pending = AtomicReference<CompanionToken?>()
+        /** Start open and keep at most one token until it is taken or the session closes. */
+        @Volatile
+        private var pending: AtomicReference<CompanionToken?>? = AtomicReference()
 
         // The one receiver: a frame on the pairing path is decoded, then validated by onMessage.
         init {
             messages.addListener { event ->
+                val slot = pending
                 if (event.path == CompanionProtocol.PATH) {
-                    CompanionMessage.fromBytes(event.data)?.let(::onMessage)
+                    CompanionMessage.fromBytes(event.data)?.let { onMessage(it, slot) }
                 }
             }
         }
 
+        /** Only the session writes this slot. Repeated signed-out reports preserve new arrivals. */
+        override fun setPairingEnabled(enabled: Boolean) {
+            pending = if (enabled) pending ?: AtomicReference() else null
+        }
+
         /** Hands the latest validated token to the pairing attempt once and forgets it. */
-        override fun takePairingToken(): CompanionToken? = pending.getAndSet(null)
+        override fun takePairingToken(): CompanionToken? = pending?.getAndSet(null)
 
         /** Sends the frame to a reachable phone; UNAVAILABLE when no peer or the send fails. */
         override suspend fun sendPairingToken(
@@ -1278,15 +1344,24 @@ internal class DataLayerCompanionTransport
             return if (sent != null) Outcome.Ok(Unit) else Outcome.Err(CompanionError.UNAVAILABLE)
         }
 
-        /** Keeps a well-formed message's token for pairing; null on a version or shape mismatch. */
-        override fun onMessage(message: CompanionMessage): CompanionMessage? {
+        /** Accept only a valid token for the current open pairing session. */
+        override fun onMessage(message: CompanionMessage): CompanionMessage? =
+            onMessage(message, pending)
+
+        /** A delayed frame can write only to the slot captured before decoding. */
+        private fun onMessage(
+            message: CompanionMessage,
+            slot: AtomicReference<CompanionToken?>?,
+        ): CompanionMessage? {
             if (message.protocolVersion != CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION ||
                 message.token.protocolVersion != message.protocolVersion
             ) {
                 logger.warn(LogEvents.COMPANION_VERSION_MISMATCH)
                 return null
             }
-            return message.takeIf { it.token.value.isNotBlank() }?.also { pending.set(it.token) }
+            if (slot == null || slot !== pending || message.token.value.isBlank()) return null
+            slot.set(message.token)
+            return message
         }
     }
 
@@ -1383,8 +1458,9 @@ private const val MIN_POLL_INTERVAL_SECONDS: Int = 1
  * The display-only auth gate the root renders while the session is signed out (S-54).
  *
  * Purpose: Drives sign-in from the watch without a keyboard. It calls
- * `WearAuth.begin()`, then `WearAuth.poll(initial)` at the device code's `pollIntervalSeconds` until the
- * flow reports `SignedIn`. A replacement code gets its own deadline. Every device code goes
+ * `WearAuth.begin()`, then `WearAuth.poll(initial, onReplacing)` at the code's interval until
+ * sign-in. Before a replacement starts, the gate cancels the old deadline and shows progress
+ * instead of the QR, fallback and URL. The new code gets its own deadline. Every code goes
  * through `DeviceCodeValidator` before display and after each expiry-bounded wait, so it shows the
  * validator's message with a retry instead. A failed start shows its own error code's text with its
  * retry flag; a poll that ends the attempt shows the validator's expired-code message when the code
@@ -1493,7 +1569,11 @@ public fun WearAuthGate(
                     reject(it)
                     return@LaunchedEffect
                 }
-                val polled = auth.poll(initial)
+                val polled = auth.poll(initial) {
+                    expiry?.cancel()
+                    current = AuthState.SignedOut
+                    state = current
+                }
                 if (polled is Outcome.Ok) {
                     val next = polled.value
                     if (next is AuthState.DeviceCode && next !== initial) {
@@ -1545,8 +1625,8 @@ public fun WearAuthGate(
  * Renders one state of the auth gate inside `SecureScreen`.
  *
  * Purpose: The stateless half of the gate, so previews and tests can render every state without a
- * port. It shows progress while an attempt starts, the scannable QR code with the `XXXX-XXXX`
- * fallback code and the verification address for a device code, a short wait line while pairing,
+ * port. It shows progress on initial and replacement starts, the QR with its `XXXX-XXXX`
+ * fallback and verification address for a device code, a short wait line while pairing,
  * and the failure text after a failed start or an expired code, with a retry when the failure is
  * retryable. Every value arrives as a parameter.
  *
@@ -1656,15 +1736,14 @@ private fun AuthState.refusal(now: Timestamp): UiText? =
 The process-wide `WearSession` the shell gates on. Its first answer comes from an SDK-backed session
 check that keeps only a conclusive answer, so a recreated activity or a token the SDK restored at
 start never sends the member back to the pairing gate, and an offline check stays unresolved with a
-retry. Later answers are the auth port's sign-in and a surface's sign-out. It holds no token, and both a
-sign-out and a check that finds the member signed out run the whole-session reset: the started-here
-records are cleared and the snapshot is reset, so no previous member's counts stay on the tile. A
-sign-in asks the writer for one immediate flush, because the gate's success emits no approvals value
-and the tile would otherwise stay signed out.
+retry. The session closes pairing before any sign-in and reopens it once before sign-out.
+Both sign-out and a signed-out check clear started-here records and reset the snapshot.
+A committed authorization asks the writer for one immediate flush because the gate's success
+emits no approvals value and the tile would otherwise stay signed out.
 
 ## Implements
-`WearSession` from `:wear:core:data`, over the SDK's `Circulation` surface, `StartedHereStore` and
-`WearSnapshotWriter`, probing the session with one approvals read.
+`WearSession` from `:wear:core:data`, over the SDK's `Circulation` surface, `StartedHereStore`,
+`WearSnapshotWriter` and `CompanionTransport`, probing the session with one approvals read.
 
 ## Threading
 The check suspends on the caller while the SDK answers; the transitions set a state flow, and a
@@ -1700,6 +1779,7 @@ import {project_package}.wear.app.snapshot.WearSnapshotWriter
 import {project_package}.wear.core.data.auth.AuthState
 import {project_package}.wear.core.data.auth.WearAuthError
 import {project_package}.wear.core.data.auth.WearSession
+import {project_package}.wear.core.data.companion.CompanionTransport
 import {project_package}.wear.core.data.snapshot.StartedHereStore
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -1721,6 +1801,7 @@ import javax.inject.Singleton
  * - `circulation`: the SDK surface whose authenticated read is the session check
  * - `startedHere`: the started-here records that sign-out resets for the whole session
  * - `snapshotWriter`: the snapshot writer whose sign-out reset empties the tile's cache
+ * - `transport`: the pairing port that discards pending tokens on every sign-in
  *
  * Provides:
  * - `WearSession`: bound as a singleton by `AuthModule` and read by the app state
@@ -1732,7 +1813,8 @@ import javax.inject.Singleton
  * death drops it, and the next start checks the SDK again and resets the snapshot when signed out.
  *
  * Threading: `check()` suspends on the caller while the SDK answers and is main-safe; the
- * transitions write an atomic state flow and never block.
+ * synchronized publication orders pairing availability and the state flow. Only the first
+ * conclusive check may publish. The SDK read runs outside the monitor.
  *
  * Implements: `WearSession`, the port `{Project}WearAppState` observes through its entry point. A
  * conclusive answer is cached for the process until a sign-in or sign-out replaces it.
@@ -1762,6 +1844,8 @@ internal class SdkWearSession
         /** The snapshot writer whose reset empties the tile's derived cache; the process
          * WearSnapshotWriter singleton; non-blocking on any thread; never null, one per process */
         private val snapshotWriter: WearSnapshotWriter,
+        /** The same pairing transport the auth port reads, scoped to one signed-out session. */
+        private val transport: CompanionTransport,
     ) : WearSession {
         /** The latest conclusive session answer for the process, null until a check settles it. */
         private val current = MutableStateFlow<AuthState?>(null)
@@ -1783,25 +1867,30 @@ internal class SdkWearSession
                         AuthState.SignedOut
                     }
                 }
-            // The check that settles signed-out resets like a sign-out, cold start included.
-            if (current.compareAndSet(null, answer) && answer == AuthState.SignedOut) resetSession()
+            publish(answer, fromCheck = true)
             return Outcome.Ok(current.value ?: answer)
         }
 
-        /** Records the SDK's committed sign-in and writes the tile's cache in one flush. */
-        override fun signedIn() {
-            current.value = AuthState.SignedIn
-            // An SDK sign-in emits no approvals value, so the tile is told to read now.
-            snapshotWriter.flushOnSignIn()
+        /** Publish a committed authorization even if the originating gate has gone away. */
+        override fun signedIn() = publish(AuthState.SignedIn)
+
+        /** Open pairing before the root can start the next attempt. */
+        override fun signedOut() = publish(AuthState.SignedOut)
+
+        /** Serialize the pairing boundary with publication. A late probe cannot reopen pairing. */
+        @Synchronized
+        private fun publish(next: AuthState, fromCheck: Boolean = false) {
+            if (fromCheck && current.value != null) return
+            transport.setPairingEnabled(next == AuthState.SignedOut)
+            current.value = next
+            if (next == AuthState.SignedOut) {
+                resetSession()
+            } else if (!fromCheck) {
+                snapshotWriter.flushOnSignIn()
+            }
         }
 
-        /** Records the sign-out and runs the whole-session reset. */
-        override fun signedOut() {
-            current.value = AuthState.SignedOut
-            resetSession()
-        }
-
-        /** Clears every started-here record and resets the tile snapshot, cancelling its flush. */
+        /** Clear started-here records and reset the snapshot without touching new deliveries. */
         private fun resetSession() {
             startedHere.clear()
             snapshotWriter.signOut()

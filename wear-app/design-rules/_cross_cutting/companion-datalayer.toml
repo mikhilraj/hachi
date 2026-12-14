@@ -25,7 +25,7 @@ lives in :wear:app while the port and the protocol constant live in :wear:core:d
 """
 
 [shape]
-port = ":wear:core:data/companion/CompanionTransport.kt (takePairingToken, sendPairingToken, onMessage)"
+port = ":wear:core:data/companion/CompanionTransport.kt (setPairingEnabled, takePairingToken, sendPairingToken, onMessage)"
 protocol = ":wear:core:data/companion/CompanionProtocol.kt: WEAR_COMPANION_PROTOCOL_VERSION: UInt = 1u and the /wear/companion path"
 implementation = ":wear:app/platform/DataLayerCompanionTransport.kt over play-services-wearable 20.0.1 and Horologist datalayer 0.7.x"
 messages = ["a pairing token (one-time, adopted through Account)", "a settings value the product defines (a preference the phone may set)", "a protocol version in every payload"]
@@ -37,7 +37,7 @@ size = "A message is small (a token or a setting), never a file and never a page
 [trust]
 untrusted = "Every message, and every value in it, is untrusted product-layer input: validate the version, the shape and the value before use"
 version_check = "The watch compares the payload's protocol_version with WEAR_COMPANION_PROTOCOL_VERSION before it accepts a token; a mismatch shows the device-code path (no SDK_API_MISMATCH, which is the core's seam)"
-token = "A pairing token is one-time; after adoption the transport carries no token and the SDK store is the only copy"
+token = "A pairing token is taken once. Capture the open slot before decoding. SdkWearSession closes and discards the slot before publishing any SignedIn, including restored or device authorization. Reject signed-in deliveries. Reopen empty before SignedOut. An initial or repeated SignedOut preserves an already open slot. An old callback can never write to the new slot."
 no_network = "The transport uses the Data Layer only; no socket, no HTTP and no second client"
 logging = "A message is logged as an event with no payload text; a token or a setting value is never logged"
 phone_side = "The phone side is product-layer code; when kotlin-app ships a companion, the constant moves to :sdk:kernel and the seam row is updated (W1)"
@@ -57,6 +57,7 @@ check = """
 ✅ Pairing token or a product-defined setting only; no business data
 ✅ One capability, one message shape, the protocol version in the payload
 ✅ The version is checked before a token is accepted
+✅ Only the current pairing session can supply a token. Sign-in drops unclaimed deliveries
 ✅ The transport lives in :wear:app; the port and constant in :wear:core:data
 ✅ No HTTP, no second client; the SDK sync remains the data path
 ✅ A message is logged as an event, never with its payload
@@ -91,17 +92,25 @@ internal class DataLayerCompanionTransport @Inject constructor(
 ) : CompanionTransport {
     private val capabilities = Wearable.getCapabilityClient(context)
     private val messages = Wearable.getMessageClient(context)
-    private val pending = AtomicReference<CompanionToken?>()
+
+    @Volatile
+    private var pending: AtomicReference<CompanionToken?>? = AtomicReference()
 
     init {
         messages.addListener { event ->
+            val slot = pending
             if (event.path == CompanionProtocol.PATH) {
-                CompanionMessage.fromBytes(event.data)?.let(::onMessage)
+                CompanionMessage.fromBytes(event.data)?.let { onMessage(it, slot) }
             }
         }
     }
 
-    override fun takePairingToken(): CompanionToken? = pending.getAndSet(null)
+    /** Only the session writes this slot. Repeated signed-out reports preserve new arrivals. */
+    override fun setPairingEnabled(enabled: Boolean) {
+        pending = if (enabled) pending ?: AtomicReference() else null
+    }
+
+    override fun takePairingToken(): CompanionToken? = pending?.getAndSet(null)
 
     override suspend fun sendPairingToken(token: CompanionToken): Outcome<Unit, CompanionError> {
         if (token.protocolVersion != CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION) {
@@ -120,14 +129,23 @@ internal class DataLayerCompanionTransport @Inject constructor(
         return if (sent != null) Outcome.Ok(Unit) else Outcome.Err(CompanionError.UNAVAILABLE)
     }
 
-    override fun onMessage(message: CompanionMessage): CompanionMessage? {
+    override fun onMessage(message: CompanionMessage): CompanionMessage? =
+        onMessage(message, pending)
+
+    /** A delayed frame can write only to the slot captured before decoding. */
+    private fun onMessage(
+        message: CompanionMessage,
+        slot: AtomicReference<CompanionToken?>?,
+    ): CompanionMessage? {
         if (message.protocolVersion != CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION ||
             message.token.protocolVersion != message.protocolVersion
         ) {
             logger.warn(LogEvents.COMPANION_VERSION_MISMATCH)
             return null
         }
-        return message.takeIf { it.token.value.isNotBlank() }?.also { pending.set(it.token) }
+        if (slot == null || slot !== pending || message.token.value.isBlank()) return null
+        slot.set(message.token)
+        return message
     }
 }
 

@@ -258,6 +258,9 @@ public enum class CompanionError {
 }
 
 public interface CompanionTransport {
+    /** Close and discard on sign-in. Reopen once on sign-out, preserving later deliveries. */
+    public fun setPairingEnabled(enabled: Boolean)
+
     /**
      * Consumes the latest validated token once at sign-in or while polling a live code
      *
@@ -286,7 +289,10 @@ public data class WearAuthError(
 public interface WearAuth {
     public suspend fun begin(): Outcome<AuthState, WearAuthError>
 
-    public suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError>
+    public suspend fun poll(
+        attempt: AuthState,
+        onReplacing: () -> Unit = {},
+    ): Outcome<AuthState, WearAuthError>
 
     public fun end(attempt: AuthState)
 }
@@ -418,6 +424,12 @@ signature = "fun CompanionMessage.toBytes(): ByteArray?"
 description = "Encodes the u32 version, the u16 byte count and the token bytes in the order fromBytes reads them; null when the token cannot be framed or breaks the decoder's own rule (blank, a control character such as NUL, or text that is not strict UTF-8, such as an unpaired surrogate), so the transport reports MALFORMED instead of sending a frame its peer rejects or changes"
 
 [[methods.common]]
+name = "setPairingEnabled"
+visibility = "public"
+signature = "fun CompanionTransport.setPairingEnabled(enabled: Boolean)"
+description = "Start open. Only the session changes availability. Closing drops the pending token and excludes late receipts. Reopening creates a fresh slot. Enabling an open slot preserves a new delivery."
+
+[[methods.common]]
 name = "check"
 visibility = "public"
 signature = "suspend fun WearSession.check(): Outcome<AuthState, WearAuthError>"
@@ -426,8 +438,8 @@ description = "The SDK-backed session check: a successful authenticated read ans
 [[methods.common]]
 name = "poll"
 visibility = "public"
-signature = "suspend fun WearAuth.poll(attempt: AuthState): Outcome<AuthState, WearAuthError>"
-description = "Poll the exact code from begin or a fresh authorization. Pending preserves identity. Only a non-retryable UNAUTHENTICATED companion refusal replaces the code. Expiry stops dispatch, while admitted SDK writes settle under the session lock."
+signature = "suspend fun WearAuth.poll(attempt: AuthState, onReplacing: () -> Unit = {}): Outcome<AuthState, WearAuthError>"
+description = "Poll the exact code from begin or a fresh authorization. Pending preserves identity. Only a non-retryable UNAUTHENTICATED companion refusal calls onReplacing and replaces the code. Expiry stops dispatch, while admitted SDK writes settle under the session lock."
 
 [[methods.common]]
 name = "end"
@@ -1941,13 +1953,13 @@ public enum class CompanionError {
 //   CompanionTransport.kt
 /*
 # Companion Transport
-The port of the optional Data Layer pairing seam: take the one validated pairing token once, send a
-token to a reachable phone and await the result, and validate a received message. The app's
+The optional Data Layer port scopes received tokens to one pairing session, hands each token
+over once and awaits the result when sending a token to a reachable phone. The app's
 DataLayerCompanionTransport implements it over Play services, so :wear:core:data stays free of the
 Play services import, and a test replaces the transport with a fake that never touches a device.
 
 ## Provides
-- `CompanionTransport`: take, send and validate the one-time pairing token
+- `CompanionTransport`: open or close pairing, take, send and validate a one-time token
 
 ## Architecture Layer: Data
 Data: kernel types, DataStore and device ports only; no screen, Compose or SDK runtime import.
@@ -1980,22 +1992,24 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  *
  * Purpose: Lets the auth gate pair the watch from a token the phone sends, without this module
  * importing Play services. The implementation in `:wear:app` owns the Data Layer clients; this port
- * exposes only the three operations the pairing path needs, each in terms of the versioned
- * `CompanionMessage` and `CompanionToken`, and every failure is one `CompanionError`, never an
- * exception, a string or a token in an error. A test replaces it with a fake.
+ * exposes pairing availability and the versioned `CompanionMessage` and `CompanionToken`.
+ * Send failures use `CompanionError` and never carry the token. A test can replace this port
+ * with an in-memory fake.
  *
  * Contract:
+ * - `setPairingEnabled(enabled)`: start open, close on sign-in and reopen empty on sign-out
  * - `takePairingToken()`: hands the latest validated token over once, then forgets it
  * - `sendPairingToken(token)`: frames and sends the token, awaiting the send result
  * - `onMessage(message)`: validates a received message and keeps its token for pairing
  *
- * Threading: The send suspends on the caller while the Data Layer answers; the other two members
- * only swap an atomic reference.
+ * Threading: The send suspends on the caller. The session serializes pairing transitions.
+ * Take and receipt use only the slot captured for their own pairing session.
  *
  * Trust Boundary: A received frame is untrusted until `CompanionMessage.fromBytes` and `onMessage`
- * accept it; a token is kept only until the SDK adopts it.
+ * accept it. Take consumes the token. Closing pairing discards any unclaimed delivery and
+ * prevents an old listener callback from depositing its token in a new session.
  *
- * Protocol Version: Every member compares `CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION`;
+ * Protocol Version: Send and receipt check `CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION`.
  * `onMessage` logs any other version and refuses it, so its token is never kept.
  *
  * Generics: None
@@ -2011,6 +2025,9 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  */
 
 public interface CompanionTransport {
+    /** Close and discard on sign-in. Reopen once on sign-out, preserving later deliveries. */
+    public fun setPairingEnabled(enabled: Boolean)
+
     /**
      * Consumes the latest validated token once at sign-in or while polling a live code.
      *
@@ -2082,17 +2099,17 @@ public interface CompanionTransport {
      * Validates one received message and keeps its token for pairing.
      *
      * Purpose: Accepts a decoded message only when its frame and token carry the supported protocol
-     * version and the token is not blank; the token is then kept for `takePairingToken`. Any other
-     * message is refused with null, so the device-code path takes over and nothing of the refused
-     * message is kept. The implementation's own Data Layer listener calls it once per frame that
-     * arrives on `CompanionProtocol.PATH` and that `CompanionMessage.fromBytes` decoded.
+     * version, the token is not blank and the original pairing session remains open. Any other
+     * message returns null and leaves the slot unchanged. A signed-out caller with no token
+     * uses the device-code path. The listener captures the slot before decoding each frame
+     * from `CompanionProtocol.PATH` with `CompanionMessage.fromBytes`.
      *
      * Parameters:
      * - `message`: one message `CompanionMessage.fromBytes` decoded from a received frame
      *
      * Returns: The accepted message, or null when it is refused.
      *
-     * State Changes: Keeps the accepted token, replacing any earlier unclaimed token.
+     * State Changes: Replaces an unclaimed token only within the same open pairing session.
      *
      * Threading: Non-blocking; runs on the Data Layer listener thread.
      *
@@ -2214,7 +2231,7 @@ public data class WearAuthError(
  *
  * Contract:
  * - `begin()`: starts companion pairing or the device-code flow and returns its first state
- * - `poll(attempt)`: advances only the exact code from begin or fresh authorization
+ * - `poll(attempt, onReplacing)`: advances the exact code and signals its replacement
  * - `end(attempt)`: drops the challenge one attempt displayed, once that attempt stops
  *
  * Threading: `begin` and `poll` suspend on the caller and are main-safe. `end` is synchronous.
@@ -2283,6 +2300,8 @@ public interface WearAuth {
      *
      * Parameters:
      * - `attempt`: the exact instance from `begin()` or fresh authorization, never a copy
+     * - `onReplacing`: called inline on the caller after release and before a replacement
+     *   starts, so the gate drops the old display and deadline. Never retained.
      *
      * Returns: The flow's current `AuthState`, or the mapped `WearAuthError`.
      *
@@ -2304,7 +2323,10 @@ public interface WearAuth {
      * Related_tickets: N/A
      */
 
-    public suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError>
+    public suspend fun poll(
+        attempt: AuthState,
+        onReplacing: () -> Unit = {},
+    ): Outcome<AuthState, WearAuthError>
 
     /**
      * Ends one sign-in attempt and drops the challenge it displayed.
@@ -2354,11 +2376,11 @@ public interface WearAuth {
  * Contract:
  * - `state`: null until a check settles the session, then `SignedIn` or `SignedOut`
  * - `check()`: asks the SDK and keeps only a conclusive answer for the rest of the process
- * - `signedIn()`: publishes the SDK commit under the auth lock
+ * - `signedIn()`: closes pairing and publishes the SDK commit under the auth lock
  * - `signedOut()`: records that the SDK reported the session ended and resets the session data
  *
  * Threading: Every member is main-safe; `check()` suspends on the caller while the SDK answers, and
- * the other members update a state flow without blocking.
+ * the other members serialize pairing availability with state publication.
  *
  * Trust Boundary: The port carries a state, never a token. Only an SDK session check or a
  * committed SDK authorization can move it to `SignedIn`.
@@ -2423,8 +2445,8 @@ public interface WearSession {
      *
      * Purpose: Publishes `SignedIn` even when the gate expired during an SDK write, so the
      * root swaps the gate for the nav host without asking the SDK again. The SDK already holds
-     * the new token by then; this call records only the state the shell renders, and it is the
-     * only sign-in transition the shell can make.
+     * the new token by then. Close pairing and discard pending companion deliveries before
+     * publishing the state, just as for a restored sign-in.
      *
      * Parameters:
      * - None: only the composite auth port publishes a commit under its lock
@@ -2466,7 +2488,8 @@ public interface WearSession {
      *
      * Returns: Unit; the new state is read from `state`.
      *
-     * State Changes: Sets `state` to `SignedOut`, clears every `StartedHereStore` record and
+     * State Changes: Reopens pairing before publishing `SignedOut`. Repeated reports preserve
+     * deliveries for this session. Clears every `StartedHereStore` record and
      * replaces the stored snapshot with `WearSnapshot.EMPTY`.
      *
      * Threading: Non-suspending; safe on the main thread.
