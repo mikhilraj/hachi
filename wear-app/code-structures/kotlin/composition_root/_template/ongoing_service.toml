@@ -57,6 +57,9 @@ public class WearOngoingService : Service() {
 
     @Inject lateinit var runStore: StartedHereStore
     @Inject internal lateinit var notification: WearOngoingNotification
+    /** Reports authentication loss only while this start still owns the session. */
+    @Inject internal lateinit var session: SdkWearSession
+
     @Inject internal lateinit var agent: Circulation
     @Inject internal lateinit var logger: Logger
 
@@ -65,7 +68,10 @@ public class WearOngoingService : Service() {
     internal lateinit var mainDispatcher: CoroutineDispatcher
 
     /** Each accepted start owns a distinct scope, even if the run id repeats. */
-    private class ActiveRun(val id: RunId, val owner: Long, val scope: CoroutineScope)
+    private class ActiveRun(val id: RunId, val owner: Long, val scope: CoroutineScope) {
+        /** Android matches PendingIntents by identifier, ignoring extras. */
+        val stopId: String = UUID.randomUUID().toString()
+    }
 
     /** Main-thread identity of the foreground work, cleared before cancelling its children. */
     private var activeRun: ActiveRun? = null
@@ -82,16 +88,24 @@ public class WearOngoingService : Service() {
             val run = activeRun
             if (run == null) {
                 stopSelf(startId)
-            } else if (run.id == runId && run.owner == owner && runStore.contains(run.id)) {
+            } else if (
+                intent.identifier == run.stopId && run.id == runId &&
+                owns(run) && runStore.contains(run.id)
+            ) {
                 run.scope.launch {
                     if (!owns(run)) return@launch
                     val result = agent.cancel(run.id)
                     if (!owns(run)) return@launch
                     when (result) {
-                        is Outcome.Err -> logger.warn(
-                            LogEvents.RUN_CANCEL_FAILED,
-                            WearLogField.ErrorCode(result.error.code),
-                        )
+                        is Outcome.Err -> {
+                            logger.warn(
+                                LogEvents.RUN_CANCEL_FAILED,
+                                WearLogField.ErrorCode(result.error.code),
+                            )
+                            if (result.error is SdkError.Unauthenticated) {
+                                session.expireRun(run.owner)
+                            }
+                        }
                         is Outcome.Ok -> finish(run, retire = true)
                     }
                 }
@@ -108,7 +122,7 @@ public class WearOngoingService : Service() {
         previous?.scope?.cancel()
         startForeground(
             NOTIFICATION_ID,
-            notification.build(runId).build(),
+            notification.build(runId, run.stopId).build(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
         )
         watch(run)
@@ -148,7 +162,11 @@ public class WearOngoingService : Service() {
                     is Outcome.Ok -> if (status.value.state in TERMINAL_RUN_STATES) true else null
                     is Outcome.Err -> when (val error = status.error) {
                         is SdkError.NotFound -> true
-                        is SdkError.Unauthenticated, is SdkError.PermissionRequired -> false
+                        is SdkError.Unauthenticated -> {
+                            session.expireRun(run.owner)
+                            return@launch
+                        }
+                        is SdkError.PermissionRequired -> false
                         else -> if (error.retryable) null else false
                     }
                 }
@@ -180,7 +198,7 @@ internal const val CHANNEL_ONGOING: String = "wear_ongoing"
 internal class WearOngoingNotification @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
-    internal fun build(runId: RunId): NotificationCompat.Builder {
+    internal fun build(runId: RunId, stopId: String): NotificationCompat.Builder {
         val intent =
             Intent(context, MainActivity::class.java)
                 .setIdentifier(runId.value)
@@ -195,7 +213,7 @@ internal class WearOngoingNotification @Inject constructor(
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .apply { replyAction(runId)?.let { addAction(it) } }
-                .addAction(stopAction(runId))
+                .addAction(stopAction(runId, stopId))
         OngoingActivity
             .Builder(context, NOTIFICATION_ID, builder)
             .setStaticIcon(R.drawable.ic_wear_ongoing)
@@ -228,10 +246,10 @@ internal class WearOngoingNotification @Inject constructor(
         return null
     }
 
-    private fun stopAction(runId: RunId): NotificationCompat.Action {
+    private fun stopAction(runId: RunId, stopId: String): NotificationCompat.Action {
         val intent = Intent(context, WearOngoingService::class.java)
             .setAction(ACTION_STOP)
-            .setIdentifier(runId.value)
+            .setIdentifier(stopId)
             .putExtra(NotificationExtras.EXTRA_RUN_ID, runId.value)
         val pending = PendingIntent.getService(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Action.Builder(
@@ -252,13 +270,15 @@ without posting a notification and calls `stopSelf(startId)` only while no run i
 newest start id would stop the service carrying an active run. After going foreground the service
 reads `Circulation.status(runId)` every `RUN_STATUS_POLL_SECONDS` until the run is `DONE`, `FAILED` or
 `CANCELLED` or the SDK answers `NotFound` for it, then removes the notification, retires the run's
-record and stops itself; a status read that fails for good without ending the run (`Unauthenticated`,
-`PermissionRequired` or another non-retryable error) stops the foreground work but keeps the record,
+record and stops itself. Unauthenticated from status or Stop expires the current session.
+PermissionRequired or another permanent status error stops foreground work but keeps the record,
 because a lost read cannot confirm completion. A confirmed Stop retires the record. At the
 target-37 time limit, `onTimeout(startId, fgsType)` stops the current start. Each start owns a scope.
 A sibling of the status watch observes `StartedHereStore.session` so sign-out cancels the scope,
 removes the notification and stops the service even during a suspended read. Dispatch and results
-check ownership. Only the exact active start may finish, and only its session can retire a record.
+check ownership on MAIN. Reject a Stop whose immutable Intent.identifier differs from the fresh
+UUID of this start, even on RunId reuse. SdkWearSession checks the generation again under its
+publication monitor before resetting. Only the exact active start can finish or retire a record.
 `CHANNEL_ONGOING` is defined once here and referenced by `{Project}WearApplication`. The builder
 is separate because the notification also carries the `OngoingActivity` and is unit-tested with
 Robolectric without starting the service.
@@ -285,16 +305,17 @@ No `@Composable` and no Compose types: this is a platform component.
 [properties]
 visibility = "private for the service's state; internal for the builder"
 mutability = "val"
+session = "lateinit var session: SdkWearSession - rechecks generation before signing out"
 run_store = "lateinit var runStore: StartedHereStore - the in-memory set of watch-started runs"
 notification = "lateinit var notification: WearOngoingNotification - the one builder"
 main_dispatcher = "lateinit var mainDispatcher: CoroutineDispatcher - the injected MAIN role"
 channel = "CHANNEL_ONGOING (defined once here as internal const val and shared with {Project}WearApplication); IMPORTANCE_LOW and no badge"
 notification_id = "NOTIFICATION_ID = 1001, one constant; a second id means a second notification"
-active_run = "private var activeRun: ActiveRun? - the run id, session generation and scope of this start"
+active_run = "private var activeRun: ActiveRun? - the run id, random Stop identifier, session generation and scope of this start"
 notes = """
 The latest start id guards platform shutdown. The active scope owns Stop calls, status reads
 and the reset observer. The notification builder uses application context and labels from app
-resources, and its tap and Stop intents carry only the run id.
+resources, and only the Stop intent adds an opaque per-start identifier to the run id.
 """
 
 # ============================================================
@@ -307,7 +328,7 @@ constructor = "platform-constructed service; the builder takes @ApplicationConte
 name = "onStartCommand"
 visibility = "public"
 signature = "override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int"
-description = "Reads the RunId, checks StartedHereStore, starts the foreground notification for a watch-started run, starts the status watch and returns START_NOT_STICKY; a stop action cancels the active run and finishes once the SDK confirms; an invalid or unrecorded command is ignored while a run is active and stops the service (stopSelf(startId)) only when it is idle"
+description = "Reads the RunId, checks StartedHereStore, starts the foreground notification for a watch-started run, starts the status watch and returns START_NOT_STICKY; a Stop matching the start identifier and RunId cancels the active run and finishes once the SDK confirms; an invalid or unrecorded command is ignored while a run is active and stops the service (stopSelf(startId)) only when it is idle"
 
 [[methods.common]]
 name = "onTimeout"
@@ -330,7 +351,7 @@ description = "Cancels the active scope without changing records. Only finish re
 [[methods.common]]
 name = "build"
 visibility = "internal"
-signature = "internal fun build(runId: RunId): NotificationCompat.Builder"
+signature = "internal fun build(runId: RunId, stopId: String): NotificationCompat.Builder"
 description = "Builds the one ongoing notification with its OngoingActivity and run tap, Reply and Stop actions"
 
 [[methods.common]]
@@ -342,8 +363,8 @@ description = "The Reply action: a RemoteInput whose result is posted to the run
 [[methods.common]]
 name = "stopAction"
 visibility = "private"
-signature = "private fun stopAction(runId: RunId): NotificationCompat.Action"
-description = "The Stop action: the service's stop intent carrying the run id only"
+signature = "private fun stopAction(runId: RunId, stopId: String): NotificationCompat.Action"
+description = "The Stop intent carries the run id extra and this start’s opaque identifier"
 
 # ============================================================
 # WEAR SCAFFOLD PARAMETERS (blueprint §8: [params])
@@ -367,7 +388,7 @@ the phone's notification and is bridged by the system; the watch never posts for
 style = "Hilt: @AndroidEntryPoint field injection; AppModule provides the MAIN dispatcher"
 provided_in = ":wear:core:data provides StartedHereStore; the builder is @Inject-constructed in :wear:app"
 notes = """
-The service injects the run store, builder, Circulation surface, logger and MAIN dispatcher.
+The service injects the store, builder, SdkWearSession, Circulation, logger and MAIN dispatcher.
 Each accepted start owns a scope until replacement, session reset, finish or destruction.
 The builder uses its application context to forward a matching SDK reply action through the SDK's
 original PendingIntent.
@@ -378,6 +399,7 @@ original PendingIntent.
 # ============================================================
 [imports]
 stdlib = [
+    "java.util.UUID",
     "kotlinx.coroutines.CoroutineDispatcher",
     "kotlinx.coroutines.CoroutineScope",
     "kotlinx.coroutines.SupervisorJob",
@@ -390,6 +412,7 @@ stdlib = [
 ]
 compose = []
 first_party = [
+    "{project_package}.wear.app.auth.SdkWearSession",
     "{project_package}.sdk.lending.api.models.RunState",
     "{project_package}.sdk.NotificationExtras",
     "{project_package}.sdk.kernel.models.types.identifiers.RunId",
@@ -435,7 +458,7 @@ writer.
 [imports.rules]
 one_service = "the app has exactly one foreground service and one notification"
 started_here = "the service reads StartedHereStore before startForeground; a run without a record stops it"
-ids_only = "the notification intents carry RunId; displayed labels are app resources"
+ids_only = "the only extra is RunId. Stop also has a random per-start identifier. Displayed labels are app resources"
 no_alarm = "no AlarmManager, JobScheduler or exact alarm; the run's end stops the service"
 bridge = "a phone-started run keeps the phone's notification; the watch never reposts it"
 
@@ -450,6 +473,7 @@ java_last = true
 # ============================================================
 [cross_cutting]
 must_read = [
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/auth.toml",
     ".code-generation-config/stack/wear-app/design-rules/data/snapshot.toml",
     ".code-generation-config/stack/wear-app/design-rules/composition_root/_composition_root_rules.toml",
     ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/background-work.toml",
@@ -492,7 +516,7 @@ output_example = """
 The app's one foreground service: it carries a run this watch started while it is in progress, posts
 the one ongoing notification, watches the run's status until it ends and then stops itself. A run
 the phone started has no started-here record, so the service stops without posting. Its only state
-is the latest start id and the active run with its session and scope. It holds no token.
+is the latest start id and active run with session, Stop identifier and scope. It holds no token.
 
 ## Lifecycle
 Started by a validated start command for a recorded run; it goes foreground with the dataSync type,
@@ -506,7 +530,8 @@ action ends it.
 ## Stop Conditions
 - The run reaches `DONE`, `FAILED` or `CANCELLED`, or the SDK answers that it does not know it
 - The member's stop action cancels the run and the SDK confirms the cancel
-- A status read fails for good, such as a lost session or a missing permission; the record stays
+- A status read fails for good, such as a missing permission; the record stays
+- Current status or Stop reports Unauthenticated to SdkWearSession for guarded sign-out
 - Sign-out changes the session generation and stops the active start even during a status wait
 - The platform's dataSync time limit calls `onTimeout`, and the service stops at once
 
@@ -553,12 +578,14 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.lending.api.models.RunState
 import {project_package}.sdk.lending.api.surface.Circulation
 import {project_package}.sdk.shared.common.api.errors.SdkError
+import {project_package}.wear.app.auth.SdkWearSession
 import {project_package}.wear.core.common.dispatchers.Dispatcher
 import {project_package}.wear.core.common.dispatchers.{Project}WearDispatchers
 import {project_package}.wear.core.common.logging.LogEvents
 import {project_package}.wear.core.common.logging.Logger
 import {project_package}.wear.core.common.logging.WearLogField
 import {project_package}.wear.core.data.snapshot.StartedHereStore
+import java.util.UUID
 import javax.inject.Inject
 import kotlin.time.Duration.Companion.seconds
 
@@ -586,7 +613,7 @@ private val TERMINAL_RUN_STATES: Set<RunState> =
  *
  * Service Contract: Started only by an explicit intent with a validated run id; a run without a
  * started-here record, a missing id or an invalid id stops only an idle service and posts nothing.
- * The stop action is accepted only for the active run. The service is never bound.
+ * Stop must match the run id and random start identifier. The service is never bound.
  *
  * Lifecycle: Each foreground start owns a scope. Sign-out, a terminal status, confirmed Stop or
  * timeout cancels that scope, removes the notification and stops this start. Only a confirmed end
@@ -624,6 +651,9 @@ public class WearOngoingService : Service() {
      * WearOngoingNotification from Hilt; used on the main thread; lateinit, set once by Hilt */
     @Inject internal lateinit var notification: WearOngoingNotification
 
+    /** Reports authentication loss only while this start still owns the session. */
+    @Inject internal lateinit var session: SdkWearSession
+
     /** The SDK surface whose status and cancel calls drive the run's foreground work; a Circulation
      * from SdkModule; called on the service scope; lateinit, set once by Hilt */
     @Inject internal lateinit var agent: Circulation
@@ -639,7 +669,10 @@ public class WearOngoingService : Service() {
     internal lateinit var mainDispatcher: CoroutineDispatcher
 
     /** Each accepted start owns a distinct scope, even if the run id repeats. */
-    private class ActiveRun(val id: RunId, val owner: Long, val scope: CoroutineScope)
+    private class ActiveRun(val id: RunId, val owner: Long, val scope: CoroutineScope) {
+        /** Android matches PendingIntents by identifier, ignoring extras. */
+        val stopId: String = UUID.randomUUID().toString()
+    }
 
     /** Main-thread identity of the foreground work, cleared before cancelling its children. */
     private var activeRun: ActiveRun? = null
@@ -668,7 +701,7 @@ public class WearOngoingService : Service() {
      *
      * Threading: Main thread, called by the platform; the SDK calls run on the service scope.
      *
-     * Errors: A refused cancel is logged by code and keeps the run's notification in place.
+     * Errors: Log a refused cancel by code. Only Unauthenticated resets the session.
      *
      * Generics: None
      *
@@ -695,16 +728,24 @@ public class WearOngoingService : Service() {
             val run = activeRun
             if (run == null) {
                 stopSelf(startId)
-            } else if (run.id == runId && run.owner == owner && runStore.contains(run.id)) {
+            } else if (
+                intent.identifier == run.stopId && run.id == runId &&
+                owns(run) && runStore.contains(run.id)
+            ) {
                 run.scope.launch {
                     if (!owns(run)) return@launch
                     val result = agent.cancel(run.id)
                     if (!owns(run)) return@launch
                     when (result) {
-                        is Outcome.Err -> logger.warn(
-                            LogEvents.RUN_CANCEL_FAILED,
-                            WearLogField.ErrorCode(result.error.code),
-                        )
+                        is Outcome.Err -> {
+                            logger.warn(
+                                LogEvents.RUN_CANCEL_FAILED,
+                                WearLogField.ErrorCode(result.error.code),
+                            )
+                            if (result.error is SdkError.Unauthenticated) {
+                                session.expireRun(run.owner)
+                            }
+                        }
                         is Outcome.Ok -> finish(run, retire = true)
                     }
                 }
@@ -721,7 +762,7 @@ public class WearOngoingService : Service() {
         previous?.scope?.cancel()
         startForeground(
             NOTIFICATION_ID,
-            notification.build(runId).build(),
+            notification.build(runId, run.stopId).build(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
         )
         watch(run)
@@ -858,7 +899,11 @@ public class WearOngoingService : Service() {
                     is Outcome.Ok -> if (status.value.state in TERMINAL_RUN_STATES) true else null
                     is Outcome.Err -> when (val error = status.error) {
                         is SdkError.NotFound -> true
-                        is SdkError.Unauthenticated, is SdkError.PermissionRequired -> false
+                        is SdkError.Unauthenticated -> {
+                            session.expireRun(run.owner)
+                            return@launch
+                        }
+                        is SdkError.PermissionRequired -> false
                         else -> if (error.retryable) null else false
                     }
                 }
@@ -897,11 +942,10 @@ notification never sounds.
 
 ## Actions
 - Reply: forwards free-form input through the SDK notification's own pending intent
-- Stop: the service's stop command for this run, carrying the run id only
+- Stop: the run id extra and this start’s random UUID as the immutable service intent identifier
 
 ## Ids Only
-The tap and Stop intents carry only the `RunId`; the reply reuses the SDK notification's own pending
-intent.
+The only extra is the `RunId`. Stop also identifies the exact start. Reply reuses the SDK intent.
 
 ## Architecture Layer: Composition root
 Composition root: wiring and platform adapters of the app module only.
@@ -952,14 +996,14 @@ internal const val CHANNEL_ONGOING: String = "wear_ongoing"
  * notification. The builder sets the app's own title, a tap intent that opens the run, a reply
  * action where the SDK's own notification for the same run offers free-form input, and the Stop
  * action, and it attaches the Wear Ongoing Activity to the same notification before the service
- * posts it. Every intent it builds carries the run id only, and it never copies SDK text into the
- * notification. It holds no state between builds.
+ * posts it. Only Stop also carries an opaque start identifier. The only extra is the run id.
+ * It never copies SDK text. It holds no state between builds.
  *
  * Wiring:
  * - Injected into `WearOngoingService` by Hilt, with the application context
  *
  * Provides:
- * - `build(runId)`: the notification builder with its Ongoing Activity attached
+ * - `build(runId, stopId)`: the notification builder with its Ongoing Activity attached
  *
  * State Held:
  * - `context`: the application context, for strings, icons and pending intents
@@ -1002,6 +1046,7 @@ internal class WearOngoingNotification
          *
          * Parameters:
          * - `runId`: the watch-started run the notification and its intents name
+         * - `stopId`: a fresh random UUID string for this start, used only for Stop
          *
          * Returns: The notification builder, ready for `startForeground` to post.
          *
@@ -1024,7 +1069,7 @@ internal class WearOngoingNotification
          * Related_tickets: N/A
          */
 
-        internal fun build(runId: RunId): NotificationCompat.Builder {
+        internal fun build(runId: RunId, stopId: String): NotificationCompat.Builder {
             val intent =
                 Intent(context, MainActivity::class.java)
                     .setIdentifier(runId.value)
@@ -1045,7 +1090,7 @@ internal class WearOngoingNotification
                     .setOngoing(true)
                     .setOnlyAlertOnce(true)
                     .apply { replyAction(runId)?.let { addAction(it) } }
-                    .addAction(stopAction(runId))
+                    .addAction(stopAction(runId, stopId))
             OngoingActivity
                 .Builder(context, NOTIFICATION_ID, builder)
                 .setStaticIcon(R.drawable.ic_wear_ongoing)
@@ -1085,12 +1130,12 @@ internal class WearOngoingNotification
             return null
         }
 
-        /** The Stop action: the service's stop intent carrying the run id only */
-        private fun stopAction(runId: RunId): NotificationCompat.Action {
+        /** The Stop intent carries the run id extra and this start’s opaque identifier */
+        private fun stopAction(runId: RunId, stopId: String): NotificationCompat.Action {
             val intent =
                 Intent(context, WearOngoingService::class.java)
                     .setAction(ACTION_STOP)
-                    .setIdentifier(runId.value)
+                    .setIdentifier(stopId)
                     .putExtra(NotificationExtras.EXTRA_RUN_ID, runId.value)
             val pending = PendingIntent.getService(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
             return NotificationCompat.Action

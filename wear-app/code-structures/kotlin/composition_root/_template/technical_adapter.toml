@@ -200,7 +200,7 @@ public fun WearAuthGate(
     modifier: Modifier = Modifier,
 ) {
     val errorMessages = remember { ErrorMessageMapper() }
-    var state by remember(auth) { mutableStateOf<AuthState>(AuthState.SignedOut) }
+    var state by remember(auth) { mutableStateOf<AuthState>(AuthState.SignedOut()) }
     var failure by remember(auth) { mutableStateOf<UiText?>(null) }
     var retryable by remember(auth) { mutableStateOf(true) }
     var attempt by remember(auth) { mutableIntStateOf(0) }
@@ -209,11 +209,11 @@ public fun WearAuthGate(
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             launch attemptLoop@{
                 failure = null
-                state = AuthState.SignedOut
-                var initial: AuthState = AuthState.SignedOut
+                state = AuthState.SignedOut()
+                var initial: AuthState = AuthState.SignedOut()
                 var expiry: Job? = null
                 fun reject(message: UiText, allowRetry: Boolean = true) {
-                    state = AuthState.SignedOut
+                    state = AuthState.SignedOut()
                     failure = message
                     retryable = allowRetry
                 }
@@ -254,7 +254,7 @@ public fun WearAuthGate(
                         }
                         val polled = auth.poll(initial) {
                             expiry?.cancel()
-                            current = AuthState.SignedOut
+                            current = AuthState.SignedOut()
                             state = current
                         }
                         if (polled is Outcome.Ok) {
@@ -299,7 +299,7 @@ public fun WearAuthGate(
                 awaitCancellation()
             } finally {
                 // Hide the challenge without waiting for an admitted SDK write to settle.
-                state = AuthState.SignedOut
+                state = AuthState.SignedOut()
                 failure = null
             }
         }
@@ -630,7 +630,7 @@ internal class SdkWearSession @Inject constructor(
                 if (error !is SdkError.Unauthenticated) {
                     return Outcome.Err(WearAuthError(error.code, error.retryable))
                 }
-                AuthState.SignedOut
+                AuthState.SignedOut()
             }
         }
         publish(answer, fromCheck = true)
@@ -638,34 +638,49 @@ internal class SdkWearSession @Inject constructor(
     }
 
     /** Publish a committed authorization even if the originating gate has gone away. */
-    override fun signedIn() = publish(AuthState.SignedIn)
-
-    /** Open pairing before the root can start the next attempt. */
-    override fun signedOut() = publish(AuthState.SignedOut)
-
-    /** Check and reset under the same monitor as sign-in, restoration and sign-out. */
-    @Synchronized
-    internal fun expireSnapshot(started: Long) {
-        if (snapshotWriter.isCurrentEpoch(started)) signedOut()
+    override fun signedIn() {
+        publish(AuthState.SignedIn)
     }
 
-    /** Serialize the pairing boundary with publication. A late probe cannot reopen pairing. */
+    /** Repeated reports keep the same pairing attempt and any fresh delivery. */
+    override fun signedOut() {
+        publish(AuthState.SignedOut())
+    }
+
+    /** The service checks exact start identity on MAIN immediately before this call. */
     @Synchronized
-    private fun publish(next: AuthState, fromCheck: Boolean = false) {
-        if (fromCheck && current.value != null) return
-        transport.setPairingEnabled(next == AuthState.SignedOut)
-        current.value = next
-        if (next == AuthState.SignedOut) {
-            resetSession()
-        } else {
-            snapshotWriter.flushOnSignIn()
+    internal fun expireRun(owner: Long) {
+        if (startedHere.session.value == owner && current.value == AuthState.SignedIn) {
+            signedOut()
         }
     }
 
-    /** Stop ongoing work and reset the snapshot without touching new deliveries. */
-    private fun resetSession() {
-        startedHere.clear()
-        snapshotWriter.signOut()
+    /** Give a worker its reset epoch without cancelling its own clear. */
+    @Synchronized
+    internal fun expireSnapshot(started: Long, deferred: Boolean): Long? {
+        if (!snapshotWriter.isCurrentEpoch(started)) return null
+        return publish(AuthState.SignedOut(), deferred = deferred)
+    }
+
+    /** Publish one distinct gate key per pairing session, even across conflated updates. */
+    @Synchronized
+    private fun publish(
+        next: AuthState,
+        fromCheck: Boolean = false,
+        deferred: Boolean = false,
+    ): Long? {
+        val previous = current.value
+        if (fromCheck && previous != null) return null
+        transport.setPairingEnabled(next is AuthState.SignedOut)
+        if (next is AuthState.SignedOut) {
+            startedHere.clear()
+            val reset = snapshotWriter.signOut(deferred)
+            current.value = previous as? AuthState.SignedOut ?: next
+            return reset
+        }
+        current.value = next
+        snapshotWriter.flushOnSignIn()
+        return null
     }
 }
 """
@@ -699,7 +714,9 @@ A failed start keeps its retry flag. Other adoption errors reach the gate unchan
 retains the exact code. `SdkWearSession` closes the transport's pairing slot before publishing
 any sign-in, including restoration. Sign-out reopens pairing once, clears started-here records
 and resets the snapshot. Every SignedIn transition requests one immediate snapshot flush.
-An unauthenticated flush signs out only under the publication lock for its own epoch.
+A flush checks its epoch and the active service checks its generation under the publication
+monitor before signing out. The root keys the gate by SignedOut identity. Repeated reports
+preserve that instance. Immediate expiry after sign-in publishes a new one.
 """
 
 # ============================================================
@@ -815,14 +832,20 @@ description = "SdkWearSession: disables pairing and drops pending tokens before 
 [[methods.common]]
 name = "expireSnapshot"
 visibility = "internal"
-signature = "internal fun expireSnapshot(started: Long)"
-description = "SdkWearSession compares the read epoch and calls signedOut() under the same monitor as publish. Obsolete foreground and worker failures have no session effects."
+signature = "internal fun expireSnapshot(started: Long, deferred: Boolean): Long?"
+description = "Check the read epoch and publish sign-out under one monitor. Return the reset epoch for a guarded clear or null for an obsolete read."
+
+[[methods.common]]
+name = "expireRun"
+visibility = "internal"
+signature = "internal fun expireRun(owner: Long)"
+description = "After the service verifies the exact start on MAIN, recheck its generation and signed-in state under the publication monitor before signing out."
 
 [[methods.common]]
 name = "signedOut"
 visibility = "public"
 signature = "override fun signedOut()"
-description = "SdkWearSession: reopens pairing once before publishing SignedOut, then runs the whole-session reset: clears StartedHereStore to stop ongoing work and remove its notification, then calls WearSnapshotWriter.signOut(), which cancels the queued flush, voids an in-flight write and writes the empty snapshot unless a newer session already wrote"
+description = "SdkWearSession: reopens pairing once and resets before publishing a new SignedOut instance: clears StartedHereStore to stop ongoing work and remove its notification, then calls WearSnapshotWriter.signOut(), which cancels the queued flush, voids an in-flight write and writes the empty snapshot unless a newer session already wrote"
 
 [[methods.common]]
 name = "end"
@@ -1602,7 +1625,7 @@ public fun WearAuthGate(
     modifier: Modifier = Modifier,
 ) {
     val errorMessages = remember { ErrorMessageMapper() }
-    var state by remember(auth) { mutableStateOf<AuthState>(AuthState.SignedOut) }
+    var state by remember(auth) { mutableStateOf<AuthState>(AuthState.SignedOut()) }
     var failure by remember(auth) { mutableStateOf<UiText?>(null) }
     var retryable by remember(auth) { mutableStateOf(true) }
     var attempt by remember(auth) { mutableIntStateOf(0) }
@@ -1611,11 +1634,11 @@ public fun WearAuthGate(
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             launch attemptLoop@{
                 failure = null
-                state = AuthState.SignedOut
-                var initial: AuthState = AuthState.SignedOut
+                state = AuthState.SignedOut()
+                var initial: AuthState = AuthState.SignedOut()
                 var expiry: Job? = null
                 fun reject(message: UiText, allowRetry: Boolean = true) {
-                    state = AuthState.SignedOut
+                    state = AuthState.SignedOut()
                     failure = message
                     retryable = allowRetry
                 }
@@ -1656,7 +1679,7 @@ public fun WearAuthGate(
                         }
                         val polled = auth.poll(initial) {
                             expiry?.cancel()
-                            current = AuthState.SignedOut
+                            current = AuthState.SignedOut()
                             state = current
                         }
                         if (polled is Outcome.Ok) {
@@ -1701,7 +1724,7 @@ public fun WearAuthGate(
                 awaitCancellation()
             } finally {
                 // Hide the challenge without waiting for an admitted SDK write to settle.
-                state = AuthState.SignedOut
+                state = AuthState.SignedOut()
                 failure = null
             }
         }
@@ -1839,7 +1862,8 @@ The process-wide `WearSession` retains conclusive SDK answers across activity re
 A cold worker can report expiry before the activity checks. A late probe cannot override that
 transition. An inconclusive first check leaves the shell awaiting retry. The session closes
 pairing before any sign-in and reopens it once before sign-out.
-Sign-out, a signed-out check and current-epoch snapshot expiry all reset the whole session.
+Sign-out, a signed-out check and expiry from a current snapshot or service reset the session.
+The root keys the gate by SignedOut identity so even a conflated sign-in restarts pairing.
 Every sign-in, including restoration, requests an immediate flush because the gate's success
 emits no approvals value and the tile would otherwise stay signed out.
 
@@ -1916,7 +1940,8 @@ import javax.inject.Singleton
  *
  * Threading: `check()` suspends on the caller while the SDK answers and is main-safe; the
  * synchronized publication orders pairing availability and the state flow. Snapshot expiry checks
- * its epoch and signs out under that same monitor. SDK reads run outside the monitor.
+ * its epoch and service expiry its generation under that monitor. The worker awaits the
+ * persistent reset outside the monitor. SDK reads run outside it too.
  *
  * Implements: `WearSession`, the port `{Project}WearAppState` observes through its entry point. A
  * conclusive answer is cached for the process until a sign-in or sign-out replaces it.
@@ -1966,7 +1991,7 @@ internal class SdkWearSession
                         if (error !is SdkError.Unauthenticated) {
                             return Outcome.Err(WearAuthError(error.code, error.retryable))
                         }
-                        AuthState.SignedOut
+                        AuthState.SignedOut()
                     }
                 }
             publish(answer, fromCheck = true)
@@ -1974,34 +1999,49 @@ internal class SdkWearSession
         }
 
         /** Publish a committed authorization even if the originating gate has gone away. */
-        override fun signedIn() = publish(AuthState.SignedIn)
-
-        /** Open pairing before the root can start the next attempt. */
-        override fun signedOut() = publish(AuthState.SignedOut)
-
-        /** Check and reset under the same monitor as sign-in, restoration and sign-out. */
-        @Synchronized
-        internal fun expireSnapshot(started: Long) {
-            if (snapshotWriter.isCurrentEpoch(started)) signedOut()
+        override fun signedIn() {
+            publish(AuthState.SignedIn)
         }
 
-        /** Serialize the pairing boundary with publication. A late probe cannot reopen pairing. */
+        /** Repeated reports keep the same pairing attempt and any fresh delivery. */
+        override fun signedOut() {
+            publish(AuthState.SignedOut())
+        }
+
+        /** The service checks exact start identity on MAIN immediately before this call. */
         @Synchronized
-        private fun publish(next: AuthState, fromCheck: Boolean = false) {
-            if (fromCheck && current.value != null) return
-            transport.setPairingEnabled(next == AuthState.SignedOut)
-            current.value = next
-            if (next == AuthState.SignedOut) {
-                resetSession()
-            } else {
-                snapshotWriter.flushOnSignIn()
+        internal fun expireRun(owner: Long) {
+            if (startedHere.session.value == owner && current.value == AuthState.SignedIn) {
+                signedOut()
             }
         }
 
-        /** Stop ongoing work and reset the snapshot without touching new deliveries. */
-        private fun resetSession() {
-            startedHere.clear()
-            snapshotWriter.signOut()
+        /** Give a worker its reset epoch without cancelling its own clear. */
+        @Synchronized
+        internal fun expireSnapshot(started: Long, deferred: Boolean): Long? {
+            if (!snapshotWriter.isCurrentEpoch(started)) return null
+            return publish(AuthState.SignedOut(), deferred = deferred)
+        }
+
+        /** Publish one distinct gate key per pairing session, even across conflated updates. */
+        @Synchronized
+        private fun publish(
+            next: AuthState,
+            fromCheck: Boolean = false,
+            deferred: Boolean = false,
+        ): Long? {
+            val previous = current.value
+            if (fromCheck && previous != null) return null
+            transport.setPairingEnabled(next is AuthState.SignedOut)
+            if (next is AuthState.SignedOut) {
+                startedHere.clear()
+                val reset = snapshotWriter.signOut(deferred)
+                current.value = previous as? AuthState.SignedOut ?: next
+                return reset
+            }
+            current.value = next
+            snapshotWriter.flushOnSignIn()
+            return null
         }
     }
 """

@@ -77,14 +77,46 @@ public interface WearSnapshotStore {
 
 internal class DataStoreWearSnapshotStore @Inject constructor(
     private val dataStore: DataStore<WearSnapshot>,
+    @ApplicationContext private val context: Context,
+    @Dispatcher({Project}WearDispatchers.IO) private val io: CoroutineDispatcher,
 ) : WearSnapshotStore {
+    /** An empty file survives process death without changing the snapshot format. */
+    private val pendingClear by lazy {
+        context.noBackupFilesDir.toPath().resolve("wear-snapshot.clear")
+    }
+
+    /** Hide the old value even on a cold bind during recovery. */
     override val snapshot: Flow<WearSnapshot> = dataStore.data
+        .map { if (Files.notExists(pendingClear)) it else WearSnapshot.EMPTY }
+        .catch { failure ->
+            if (failure !is IOException) throw failure
+            emit(WearSnapshot.EMPTY)
+        }
+        .flowOn(io)
 
-    override suspend fun current(): WearSnapshot = dataStore.data.first()
+    override suspend fun current(): WearSnapshot = snapshot.first()
 
-    override suspend fun write(snapshot: WearSnapshot) { dataStore.updateData { snapshot } }
+    /** The sole writer serializes both operations under its write lock. */
+    override suspend fun write(snapshot: WearSnapshot) {
+        withContext(io) {
+            if (!Files.notExists(pendingClear)) finishClear()
+            dataStore.updateData { snapshot }
+        }
+    }
 
-    override suspend fun clear() { dataStore.updateData { WearSnapshot.EMPTY } }
+    /** Mark invalid before replacing the previous authenticated value. */
+    override suspend fun clear() {
+        withContext(io) {
+            Files.write(pendingClear, byteArrayOf())
+            finishClear()
+        }
+    }
+
+    /** Only a durable EMPTY allows the next authenticated write. */
+    private suspend fun finishClear() {
+        dataStore.updateData { WearSnapshot.EMPTY }
+        Files.deleteIfExists(pendingClear)
+    }
 }
 
 public interface WearTileLaunchContract {
@@ -321,7 +353,7 @@ public interface WearSession {
 }
 
 public sealed interface AuthState {
-    public data object SignedOut : AuthState
+    public class SignedOut : AuthState
 
     public data class DeviceCode(
         public val userCode: String,
@@ -354,7 +386,7 @@ and a `suspend clear`; the two implementations are the DataStore one and the fak
 [annotations]
 standard = []
 compose = []
-hilt = ["@Singleton", "@Inject"]
+hilt = ["@Singleton", "@Inject", "@ApplicationContext", "@Dispatcher"]
 serialization = []
 opt_in = []
 notes = """
@@ -362,7 +394,8 @@ notes = """
 is never imported here: every field of `WearSnapshot` is a `val` primitive, enum or kernel value
 type that Compose's strong skipping infers as stable. `StartedHereStore` is annotated `@Singleton`
 so feature ViewModels and `WearOngoingService` share the one thread-safe set. `DataStoreWearSnapshotStore`
-is `internal` and takes `@Inject`; the serializer implements `Serializer<WearSnapshot>` with no
+uses injected IO and application context for a private pending-clear marker.
+The serializer implements `Serializer<WearSnapshot>` with no
 reflective annotation.
 """
 
@@ -386,7 +419,7 @@ as-of line for every signed-in snapshot.
 # METHODS
 # ============================================================
 [methods]
-constructor = "WearSnapshot(generatedAt, signedIn, needsYou, waiting, nextDueAt, topLoanId, topStatus)"
+constructor = "WearSnapshot(generatedAt, signedIn, needsYou, waiting, nextDueAt, topLoanId, topStatus), DataStoreWearSnapshotStore(dataStore, @ApplicationContext context, @Dispatcher(IO) io)"
 
 [[methods.common]]
 name = "snapshot"
@@ -398,19 +431,19 @@ description = "The store's read side; emits the stored value or EMPTY"
 name = "current"
 visibility = "public"
 signature = "suspend fun current(): WearSnapshot"
-description = "Suspends on DataStore's persisted snapshot (`dataStore.data.first()`) so a cold-bound WearTileService reads persisted data instead of an uninitialized in-memory cache; never blocks a thread"
+description = "Suspends on DataStore's persisted snapshot (`snapshot.first()`) so a cold-bound WearTileService reads persisted data instead of an uninitialized in-memory cache; never blocks a thread"
 
 [[methods.common]]
 name = "write"
 visibility = "public"
 signature = "suspend fun write(snapshot: WearSnapshot)"
-description = "Replaces the stored snapshot in one transaction; a failure is logged and leaves the previous value"
+description = "Finish any pending clear before replacing the stored snapshot in one transaction. A failed replacement leaves the previous valid value or EMPTY."
 
 [[methods.common]]
 name = "clear"
 visibility = "public"
 signature = "suspend fun clear()"
-description = "Writes EMPTY on sign-out. The session separately clears StartedHereStore and thereby stops the ongoing service"
+description = "Mark the snapshot invalid, commit EMPTY and only then remove the marker on sign-out. The session separately clears StartedHereStore and thereby stops the ongoing service"
 
 [[methods.common]]
 name = "readFrom"
@@ -480,6 +513,11 @@ names either.
 # ============================================================
 [imports]
 stdlib = [
+    "java.io.IOException",
+    "java.nio.file.Files",
+    "kotlinx.coroutines.CoroutineDispatcher",
+    "kotlinx.coroutines.flow.flowOn",
+    "kotlinx.coroutines.withContext",
     "java.io.InputStream",
     "java.io.OutputStream",
     "java.nio.ByteBuffer",
@@ -492,6 +530,8 @@ stdlib = [
 ]
 compose = []
 first_party = [
+    "{project_package}.wear.core.common.dispatchers.Dispatcher",
+    "{project_package}.wear.core.common.dispatchers.{Project}WearDispatchers",
     "{project_package}.sdk.kernel.models.types.enums.LoanStatus",
     "{project_package}.sdk.kernel.models.types.identifiers.LoanId",
     "{project_package}.sdk.kernel.models.types.identifiers.RunId",
@@ -503,6 +543,8 @@ first_party = [
     "{project_package}.wear.core.common.logging.Logger",
 ]
 external = [
+    "android.content.Context",
+    "dagger.hilt.android.qualifiers.ApplicationContext",
     "androidx.datastore.core.DataStore",
     "androidx.datastore.core.Serializer",
     "javax.inject.Inject",
@@ -567,6 +609,7 @@ as garbage. The serializer's round-trip and its unknown-version branch are the t
 # ============================================================
 [cross_cutting]
 must_read = [
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/security-and-privacy.toml",
     ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/auth.toml",
     ".code-generation-config/stack/wear-app/design-rules/data/snapshot.toml",
     ".code-generation-config/stack/wear-app/design-rules/data/_data_rules.toml",
@@ -654,7 +697,7 @@ import {project_package}.sdk.kernel.models.types.primitives.Timestamp
  * whole value at once.
  *
  * Fields:
- * - `generatedAt`: when the writer last wrote; the tile shows it as an as-of time
+ * - `generatedAt`: when the writer last wrote; the tile shows it as a date and time
  * - `signedIn`: whether the member is signed in, which selects the signed-out tile
  * - `needsYou`: the one glanceable count of items that need the member now
  * - `waiting`: the second count, of items waiting on someone else
@@ -683,7 +726,7 @@ import {project_package}.sdk.kernel.models.types.primitives.Timestamp
  */
 
 public data class WearSnapshot(
-    /** When the writer last wrote the cache, which the tile shows as an as-of time; a kernel
+    /** When the writer last wrote the cache, which the tile shows as a date and time; a kernel
      * Timestamp from the clock; read on any thread; never null, zero when EMPTY */
     public val generatedAt: Timestamp,
     /** Whether the member was signed in at the write, which picks the tile layout; a Boolean set by
@@ -797,7 +840,7 @@ import kotlinx.coroutines.flow.Flow
  * implementations honour it.
  *
  * Contract:
- * - `snapshot`: emits the stored value, or `EMPTY` when nothing was written
+ * - `snapshot`: emits the stored value or `EMPTY` when unset or pending a clear
  * - `current()`: reads the stored value once without blocking the caller
  * - `write(snapshot)`: replaces the whole stored value in one transaction
  * - `clear()`: writes `EMPTY` on sign-out, the whole-session reset
@@ -839,7 +882,7 @@ public interface WearSnapshotStore {
      * Parameters:
      * - None: the read uses only the store the implementation owns
      *
-     * Returns: The stored snapshot, or `EMPTY` when unset.
+     * Returns: The stored snapshot or `EMPTY` when unset or pending a clear.
      *
      * State Changes: None; a read never changes the stored value or its version.
      *
@@ -900,7 +943,8 @@ public interface WearSnapshotStore {
      * Purpose: Ends the session's cache: sign-out writes `EMPTY` here so the tile shows the
      * signed-out state at once and no count or loan of the ended session survives. The session
      * reset also clears `StartedHereStore` in the same path, so no other session data outlives the
-     * sign-out. The next tile refresh shows it.
+     * sign-out. A pending clear masks cold reads as EMPTY until the store persists EMPTY.
+     * The next guarded write completes any interrupted clear before installing its own value.
      *
      * Parameters:
      * - None: the call always writes the one signed-out value
@@ -2399,8 +2443,9 @@ public interface WearAuth {
  *
  * Purpose: Answers one question for the whole process. The SDK restores its own stored token at
  * start. The first conclusive answer settles the session, so a recreated activity observes the
- * latest state. The auth port signs in. A surface or a current-epoch snapshot read that answers
- * `Unauthenticated` signs out. Foreground and deferred reads use the same guarded transition.
+ * latest state. The auth port signs in. A surface, current service start or current-epoch
+ * snapshot read that answers `Unauthenticated` signs out under the session monitor.
+ * Each new pairing session owns a distinct SignedOut instance, even across conflated updates.
  * The credential itself never leaves the SDK. Only the session state reaches the shell.
  *
  * Contract:
@@ -2509,18 +2554,18 @@ public interface WearSession {
      * Purpose: Moves the session to `SignedOut` when a surface answers `Unauthenticated`, so the
      * root re-opens the auth gate, and resets the session-scoped watch data: the started-here
      * records are cleared and the generation change stops the ongoing service and notification,
-     * and the tile snapshot is reset: its queued flush is cancelled, a write still in flight is
-     * voided and the empty snapshot is written. It is the whole-session reset; a single finished
-     * run never calls it.
+     * and the tile snapshot is reset. Cancel queued work and invalidate old writes.
+     * A worker detecting expiry finishes its own guarded clear before returning.
+     * Finishing a single run never resets the session.
      *
      * Parameters:
-     * - None. The caller reports a surface sign-out or a verified snapshot expiry
+     * - None. The caller reports a surface sign-out or a verified service expiry
      *
      * Returns: Unit; the new state is read from `state`.
      *
      * State Changes: Reopens pairing before publishing `SignedOut`. Repeated reports preserve
-     * new deliveries. Invalidates ongoing work, clears every `StartedHereStore` record and
-     * replaces the stored snapshot with `WearSnapshot.EMPTY`.
+     * the pairing instance and new deliveries. Invalidates ongoing work, clears every
+     * `StartedHereStore` record and replaces the stored snapshot with `WearSnapshot.EMPTY`.
      *
      * Threading: Non-suspending; safe on the main thread.
      *
@@ -2551,14 +2596,14 @@ public interface WearSession {
  * exhaustive and must render it before the build passes again.
  *
  * Variants:
- * - `SignedOut`: no payload; the gate starts a sign-in flow
+ * - `SignedOut`: instance identity starts one gate per pairing session
  * - `DeviceCode`: the QR payload, user code, verification URL, expiry and poll interval
  * - `Pairing`: no payload; the gate waits for the phone's pairing token
  * - `SignedIn`: no payload; the root opens the nav host
  *
  * Transitions: A start yields a code, pairing wait or sign-in. A refused companion token
  * replaces the code. Expiry shows the validator message and retry in SignedOut. An admitted
- * SDK success publishes SignedIn before any retry proceeds. Sign-out returns to SignedOut.
+ * SDK success publishes SignedIn before retry. Sign-out publishes a fresh SignedOut instance.
  *
  * Stability: Sealed, with `data object` and `data class` variants, so every `when` over it is
  * exhaustive and comparable.
@@ -2576,9 +2621,9 @@ public interface WearSession {
  */
 
 public sealed interface AuthState {
-    /** No account is paired yet and no sign-in flow is running on the watch; no payload, the
-     * variant is the value; the gate begins a new sign-in attempt */
-    public data object SignedOut : AuthState
+    /** Instance identity distinguishes pairing sessions even when StateFlow skips SignedIn.
+     * Repeated reports in the same signed-out session retain the original key. */
+    public class SignedOut : AuthState
 
     /** The S-54 challenge to show, a QR payload and an XXXX-XXXX fallback code; carries the code,
      * payload, URL, expiry and interval; the gate shows it and polls at its interval */

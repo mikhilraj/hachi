@@ -101,7 +101,7 @@ notes = "the singleton WearAuth binding serializes starts, adoption and device p
 path = "auth/SdkWearSession.kt"
 role = "technical_adapter"
 sections = ["Implements", "Threading"]
-notes = "the process-wide WearSession over Circulation, StartedHereStore, WearSnapshotWriter and CompanionTransport: the SDK-backed session check keeps only a conclusive answer (a successful read is SignedIn, SdkError.Unauthenticated is SignedOut); any other SDK failure returns Err, keeps the session unresolved and lets the shell offer a retry; CompositeWearAuth publishes committed sign-ins under its lock and a surface or current-epoch snapshot read reports sign-out; close pairing and drop pending tokens before publishing any SignedIn, reopen once before SignedOut. The sign-in asks WearSnapshotWriter for one immediate flush (flushOnSignIn(), because a sign-in emits no approvals value), and the sign-out invalidates the ongoing service through StartedHereStore.clear() and resets the snapshot through WearSnapshotWriter.signOut(); it holds no token"
+notes = "the process-wide WearSession over Circulation, StartedHereStore, WearSnapshotWriter and CompanionTransport: the SDK-backed session check keeps only a conclusive answer (a successful read is SignedIn, SdkError.Unauthenticated is SignedOut); any other SDK failure returns Err, keeps the session unresolved and lets the shell offer a retry; CompositeWearAuth publishes committed sign-ins under its lock and a surface, current service start or current-epoch snapshot read reports sign-out under the session monitor; close pairing and drop pending tokens before publishing any SignedIn, reopen once before SignedOut. Key WearAuthGate by the new SignedOut instance even when sign-in and expiry fall between frames. Repeated reports preserve that instance. The sign-in asks WearSnapshotWriter for one immediate flush (flushOnSignIn(), because a sign-in emits no approvals value), and the sign-out invalidates the ongoing service through StartedHereStore.clear() and resets the snapshot through WearSnapshotWriter.signOut(); it holds no token"
 
 [[files.files]]
 path = "di/AppModule.kt"
@@ -113,7 +113,7 @@ notes = "@Provides dispatchers (Dispatchers.* are named here and in :wear:core:t
 path = "di/SdkModule.kt"
 role = "di_module"
 sections = ["Bindings Provided"]
-notes = "@Provides every entry-object surface the features inject (including Account, Circulation, Diagnostics) and the {Project}Sdk.state the shell gate reads, read off the object; a missing entry-object surface is an SDK follow-up"
+notes = "@Provides every entry-object surface the features inject (including Account, Circulation, Diagnostics) and the {Project}Sdk.state the shell gate reads, read off the object; also provides WearWorkerStartup delegating to the shared WearSdkStarter.awaitReady()"
 
 [[files.files]]
 path = "di/AuthModule.kt"
@@ -149,25 +149,25 @@ notes = "play-services-wearable; a @Singleton that registers its one MessageClie
 path = "ongoing/WearOngoingService.kt"
 role = "foreground_service"
 sections = ["Lifecycle", "Ongoing Activity", "Stop Conditions", "What It Never Does"]
-notes = "the one foreground service; starts only from an explicit feature action for a watch-started RunId; observes StartedHereStore.session independently of status. Sign-out cancels the active scope, removes the notification and stops the service. Only the current start and generation may act on status or Stop results. A confirmed end retires only its own record. Never starts the SDK"
+notes = "the one foreground service; starts only from an explicit feature action for a watch-started RunId; observes StartedHereStore.session independently of status. Sign-out cancels the active scope, removes the notification and stops the service. Only the current start and generation may act on status or Stop results. After verifying the exact active start on MAIN, report Unauthenticated from status or cancel to SdkWearSession.expireRun(owner). Recheck the generation under the publication monitor before whole-session sign-out. PermissionRequired stops status monitoring but retains the record, and a refused Stop for permission only logs the failure. A confirmed end retires only its own record. Never starts the SDK"
 
 [[files.files]]
 path = "ongoing/WearOngoingNotification.kt"
 role = "notification"
 sections = ["Channel", "Actions", "Ids Only"]
-notes = "the one ongoing notification; carries ids only, uses OngoingActivity on Wear 7 and RemoteInput where the SDK's notification does; never re-posts a bridged phone notification"
+notes = "the one ongoing notification. Give each accepted start a fresh random UUID as the immutable Stop PendingIntent identifier. Reject missing or mismatched identifiers and RunIds before cancel dispatch, including after id reuse. It carries ids only, uses OngoingActivity on Wear 7 and RemoteInput where the SDK's notification does; never re-posts a bridged phone notification"
 
 [[files.files]]
 path = "snapshot/WearSnapshotWriter.kt"
 role = "snapshot_writer"
 sections = ["Fields Written", "When It Writes", "What It Never Writes"]
-notes = "maps the SDK's public models to WearSnapshot and writes :wear:core:data on each flush, then calls :wear:tile's requestWearTileUpdate(context); followApprovals() flushes on every change of Circulation.pendingApprovals while MainActivity is started, and flushOnSignIn() advances the epoch and writes one signed-in snapshot when SdkWearSession publishes SignedIn, including restoration; requestFlush() enqueues the one unique flushNow (MainActivity.onStop calls it); signOut() is the snapshot half of the session reset: it cancels the unique flush and bumps a write epoch so an in-flight flush cannot write, then writes the empty snapshot under the write lock unless a write from that epoch or later committed; a signed-out session check also resets, while an Unauthenticated flush uses Provider<SdkWearSession> to report its starting epoch outside the write lock. Check the epoch and sign out the whole session under the publication monitor"
+notes = "maps the SDK's public models to WearSnapshot and writes :wear:core:data on each flush, then calls :wear:tile's requestWearTileUpdate(context); followApprovals() flushes on every change of Circulation.pendingApprovals while MainActivity is started, and flushOnSignIn() advances the epoch and writes one signed-in snapshot when SdkWearSession publishes SignedIn, including restoration; requestFlush() enqueues the one unique flushNow (MainActivity.onStop calls it); signOut() is the snapshot half of the session reset: it cancels queued work except the expiring worker and bumps a write epoch so an in-flight flush cannot write, then writes the empty snapshot under the write lock unless a write from that epoch or later committed; a signed-out session check also resets, while an Unauthenticated flush uses Provider<SdkWearSession> to report its starting epoch outside the write lock. Check the epoch and sign out the whole session under the publication monitor. Number reads before dispatch. Under writeLock reject earlier sequences after a later successful commit in the same epoch. Advance committedRead only after persistence. A discarded result never changes generatedAt or requests a refresh."
 
 [[files.files]]
 path = "snapshot/WearSnapshotFlushWorker.kt"
 role = "snapshot_worker"
 sections = ["When It Writes", "What It Never Writes"]
-notes = "the one WorkManager Worker: a one-time flushNow when charging and on an unmetered network; it reads WearSdkStarter and WearSnapshotWriter through a Hilt entry point, shares SDK startup through WearSdkStarter.awaitReady() (failure without a read on refusal or Failed), calls flush() only when Ready and maps the real outcome to the WorkManager result (written: success; retryable SDK failure or failed store write: retry; refused for good: failure); it never starts a feature or a second worker"
+notes = "the one WorkManager Worker: a one-time flushNow when charging and on an unmetered network; it reads WearWorkerStartup and WearSnapshotWriter through a Hilt entry point, shares SDK startup through WearSdkStarter.awaitReady() (failure without a read on refusal or Failed), calls flush(deferred = true) only when Ready and maps the real outcome to the WorkManager result (written: success; retryable SDK failure or failed write or clear: retry; refused for good: failure); it never starts a feature or a second worker. On deferred expiry the running worker must never cancel itself. Await the guarded clear and tile update outside the publication monitor in NonCancellable. Retry IO failures with backoff. WorkManager reschedules interrupted work for a fresh guarded read."
 
 [[files.files]]
 path = "build.gradle.kts"

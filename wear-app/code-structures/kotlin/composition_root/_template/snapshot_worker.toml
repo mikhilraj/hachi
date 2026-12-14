@@ -15,7 +15,8 @@ signed in (a sign-in emits no approvals change, so the tile would otherwise stay
 requests the one-time `flushNow` (charging, unmetered network, a unique-work name and a backoff
 policy) and, on a reset (sign-out, a signed-out check or current-epoch expiry), voids a write
 still in flight and writes the empty snapshot unless a newer session already wrote. The worker
-starts the SDK through `MainActivity.kt`'s one guarded `WearSdkStarter` (a WorkManager process is often cold), calls the writer's `flush()`
+uses WearWorkerStartup to share the guarded WearSdkStarter in production, calls the writer's
+`flush(deferred = true)`
 through a Hilt entry point and maps its real outcome to the WorkManager result; it never starts a
 feature or a second worker.
 """
@@ -43,7 +44,7 @@ comment_before_each_method = true
 # ============================================================
 [template]
 visibility = "internal"
-name_pattern = "WearSnapshotWriter, FlushResult, WearSnapshotFlushWorker, WearSnapshotWorkerEntryPoint"
+name_pattern = "WearSnapshotWriter, FlushResult, WearSnapshotFlushWorker, WearWorkerStartup, WearSnapshotWorkerEntryPoint"
 mutability = "immutable"
 body = """
 /** The unique name of the one deferred flush; its request and sign-out's cancel share it */
@@ -73,10 +74,18 @@ internal class WearSnapshotWriter @Inject constructor(
     private val epoch = AtomicLong(0L)
     private var writtenEpoch = 0L
 
-    suspend fun flush(): FlushResult = flush(epoch.get())
+    /** Allocate before each SDK read. Only committed reads advance the high water mark. */
+    private val readSequence = AtomicLong(0L)
 
-    /** Both writes and signed-out resets belong to the originating session. */
-    private suspend fun flush(started: Long): FlushResult {
+    /** Highest committed sequence, protected by writeLock. */
+    private var committedRead = 0L
+
+    suspend fun flush(deferred: Boolean = false): FlushResult =
+        flush(epoch.get(), deferred)
+
+    /** Only a newer successful commit can supersede a read in the same epoch. */
+    private suspend fun flush(started: Long, deferred: Boolean): FlushResult {
+        val sequence = readSequence.incrementAndGet()
         val approvals = when (val read = circulation.listApprovals()) {
             is Outcome.Ok -> read.value
             is Outcome.Err -> {
@@ -84,9 +93,13 @@ internal class WearSnapshotWriter @Inject constructor(
                     LogEvents.SNAPSHOT_WRITE_FAILED,
                     WearLogField.ErrorCode(read.error.code),
                 )
-                // Only the session that started this read can be reset.
                 if (read.error is SdkError.Unauthenticated) {
-                    session.get().expireSnapshot(started)
+                    val reset = session.get().expireSnapshot(started, deferred)
+                        ?: return FlushResult.DONE
+                    if (deferred && !withContext(NonCancellable) { clearBefore(reset) }) {
+                        return FlushResult.RETRY
+                    }
+                    return FlushResult.FAILED
                 }
                 return if (read.error.retryable) FlushResult.RETRY else FlushResult.FAILED
             }
@@ -102,20 +115,20 @@ internal class WearSnapshotWriter @Inject constructor(
         )
         return try {
             val written = writeLock.withLock {
-                val current = epoch.get() == started
-                if (current) {
+                if (epoch.get() != started || sequence <= committedRead) {
+                    return@withLock false
+                }
+                withContext(NonCancellable) {
                     store.write(snapshot)
                     writtenEpoch = started
+                    committedRead = sequence
                 }
-                current
+                true
             }
             if (written) requestWearTileUpdate(context)
             FlushResult.DONE
         } catch (failure: IOException) {
-            logger.warn(
-                LogEvents.SNAPSHOT_WRITE_FAILED,
-                WearLogField.ErrorCode(ErrorCodes.INTERNAL),
-            )
+            logStoreFailure()
             FlushResult.RETRY
         }
     }
@@ -127,7 +140,7 @@ internal class WearSnapshotWriter @Inject constructor(
     // A sign-in writes the cache at once: no approvals change marks the transition.
     fun flushOnSignIn() {
         val started = epoch.incrementAndGet()
-        ioScope.launch { flush(started) }
+        ioScope.launch { flush(started, deferred = false) }
     }
 
     fun requestFlush() {
@@ -148,33 +161,39 @@ internal class WearSnapshotWriter @Inject constructor(
             .enqueueUniqueWork(FLUSH_WORK_NAME, androidx.work.ExistingWorkPolicy.KEEP, request)
     }
 
-    fun signOut() {
+    fun signOut(deferred: Boolean = false): Long {
         val resetEpoch = epoch.incrementAndGet()
-        WorkManager.getInstance(context).cancelUniqueWork(FLUSH_WORK_NAME)
-        clearBefore(resetEpoch)
+        if (!deferred) {
+            WorkManager.getInstance(context).cancelUniqueWork(FLUSH_WORK_NAME)
+            ioScope.launch { clearBefore(resetEpoch) }
+        }
+        return resetEpoch
     }
 
     /** Only the session publisher can advance the epoch or act on this comparison. */
     internal fun isCurrentEpoch(started: Long): Boolean = epoch.get() == started
 
     /** A committed write from this session or a newer one wins over a delayed clear. */
-    private fun clearBefore(session: Long) {
-        ioScope.launch {
-            try {
-                // A snapshot written under this reset's epoch or a later one wins over the clear.
-                val cleared = writeLock.withLock {
-                    val stale = writtenEpoch < session
-                    if (stale) store.clear()
-                    stale
-                }
-                if (cleared) requestWearTileUpdate(context)
-            } catch (failure: IOException) {
-                logger.warn(
-                    LogEvents.SNAPSHOT_WRITE_FAILED,
-                    WearLogField.ErrorCode(ErrorCodes.INTERNAL),
-                )
+    private suspend fun clearBefore(reset: Long): Boolean =
+        try {
+            val cleared = writeLock.withLock {
+                if (writtenEpoch >= reset) return@withLock false
+                store.clear()
+                true
             }
+            if (cleared) requestWearTileUpdate(context)
+            true
+        } catch (failure: IOException) {
+            logStoreFailure()
+            false
         }
+
+    /** Keep file details out of diagnostics. */
+    private fun logStoreFailure() {
+        logger.warn(
+            LogEvents.SNAPSHOT_WRITE_FAILED,
+            WearLogField.ErrorCode(ErrorCodes.INTERNAL),
+        )
     }
 }
 
@@ -183,14 +202,14 @@ internal class WearSnapshotFlushWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
 
-    /** The SDK starter and the writer, read from the Hilt graph because WorkManager builds it */
+    /** Worker readiness and the writer, read from the Hilt graph because WorkManager builds it */
     private val graph: WearSnapshotWorkerEntryPoint =
         EntryPointAccessors.fromApplication(appContext, WearSnapshotWorkerEntryPoint::class.java)
 
     /** A cold WorkManager process starts the core first; the flush's outcome is the result */
     override suspend fun doWork(): Result {
-        if (!graph.sdkStarter.awaitReady()) return Result.failure()
-        return when (graph.snapshotWriter.flush()) {
+        if (!graph.workerStartup.awaitReady()) return Result.failure()
+        return when (graph.snapshotWriter.flush(deferred = true)) {
             FlushResult.DONE -> Result.success()
             FlushResult.RETRY -> Result.retry()
             FlushResult.FAILED -> Result.failure()
@@ -198,10 +217,15 @@ internal class WearSnapshotFlushWorker(
     }
 }
 
+/** Production shares the activity start. Tests read only the fake state. */
+internal fun interface WearWorkerStartup {
+    suspend fun awaitReady(): Boolean
+}
+
 @EntryPoint
 @InstallIn(SingletonComponent::class)
 internal interface WearSnapshotWorkerEntryPoint {
-    val sdkStarter: WearSdkStarter
+    val workerStartup: WearWorkerStartup
     val snapshotWriter: WearSnapshotWriter
 }
 """
@@ -215,13 +239,18 @@ After every committed write or clear the writer calls `requestWearTileUpdate(con
 `:wear:tile`'s wrapper of
 `TileService.getUpdater(context).requestUpdate(...)`, so the displayed tile refreshes
 (`design-rules/tile/tile.toml` refresh). WorkManager constructs the worker from the unique request,
-often in a cold process where no activity started the core, so it reads `WearSdkStarter` and the
+often in a cold process where no activity started the core, so it reads `WearWorkerStartup` and the
 writer through a Hilt entry point. A refused start or a failed SDK state ends the work without
-a read. Once `WearSdkStarter.awaitReady()` succeeds, the worker maps `DONE` to success, `RETRY`
+a read. SdkModule delegates to WearSdkStarter.awaitReady(). TestSdkModule supplies only
+test readiness and fake surfaces. Once ready, the worker maps `DONE` to success, `RETRY`
 to a retry with backoff and `FAILED` to failure.
 
 Sign-in and reset both advance the epoch. A read from an earlier epoch cannot commit a write.
-Sign-out cancels the unique flush and requests a clear, as does a signed-out session check.
+A read also yields to a later read already committed under the write lock, never to a failure.
+Ordinary resets cancel unique work and enqueue a clear. A worker discovering expiry awaits
+its guarded clear and tile update in NonCancellable. IO failure
+requests retry with backoff. WorkManager reschedules interrupted work for a fresh guarded read.
+Until recovery, a persistent pending-clear marker masks the previous snapshot on cold reads.
 For an `Unauthenticated` read, the writer reports its starting epoch outside the write lock.
 `SdkWearSession` checks it and signs out under the same monitor used for every transition.
 Under the write lock, a clear yields to any write committed in its epoch or later.
@@ -252,12 +281,13 @@ visibility = "private"
 mutability = "val"
 epoch = "private val epoch: AtomicLong - bumped by each sign-in and reset; a flush writes only under the epoch it read in"
 written_epoch = "private var writtenEpoch: Long - the epoch of the newest committed write, read and set only under writeLock; a reset's clear runs only while it is older than the reset's own epoch"
+read_sequence = "readSequence allocates a process-wide number before each read. Under writeLock, committedRead advances only after successful persistence."
 write_lock = "private val writeLock: kotlinx.coroutines.sync.Mutex - serialises each write and each clear"
 io_scope = "private val ioScope: CoroutineScope - the IO scope a reset's clear and a sign-in's flush run in, so signedOut() and signedIn() stay non-suspending"
-graph = "private val graph: WearSnapshotWorkerEntryPoint - the worker's dependencies, WearSdkStarter and the writer, read from the entry point"
+graph = "private val graph: WearSnapshotWorkerEntryPoint - the worker's dependencies, WearWorkerStartup and the writer, read from the entry point"
 notes = """
 The writer holds no snapshot of its own: the store is the cache and the SDK is the source of truth.
-Its only state is the epoch, the newest written epoch, the lock and the scope a reset runs in.
+Epochs guard session changes. Sequence numbers guard overlapping reads within one epoch.
 """
 
 # ============================================================
@@ -269,8 +299,8 @@ constructor = "WearSnapshotWriter(@ApplicationContext context, circulation: Circ
 [[methods.common]]
 name = "flush"
 visibility = "internal"
-signature = "suspend fun flush(): FlushResult"
-description = "Reads Circulation.listApprovals() once, maps the public models to WearSnapshot and writes the store under the write lock unless a sign-in or reset bumped the epoch since the read, then calls requestWearTileUpdate(context); an Unauthenticated read reports its starting epoch to SdkWearSession for guarded whole-session sign-out; DONE when written or voided, RETRY for a retryable SDK failure or a failed store write, FAILED for a non-retryable SDK failure"
+signature = "suspend fun flush(deferred: Boolean = false): FlushResult"
+description = "Reads Circulation.listApprovals() once, maps the public models to WearSnapshot and writes the store under the write lock unless the epoch changed or a later read already committed, then calls requestWearTileUpdate(context); an Unauthenticated read reports its starting epoch to SdkWearSession for guarded whole-session sign-out; DONE when written or voided, RETRY for a retryable SDK failure or a failed write or deferred clear, FAILED for a non-retryable SDK failure"
 
 [[methods.common]]
 name = "followApprovals"
@@ -293,8 +323,8 @@ description = "Enqueues the one unique one-time flush (charging, unmetered netwo
 [[methods.common]]
 name = "signOut"
 visibility = "internal"
-signature = "fun signOut()"
-description = "The snapshot half of the whole-session reset: bumps the epoch, cancels the unique flush so an in-flight flush cannot write, and writes the empty snapshot under the write lock unless a write from that epoch or a later one already committed, then calls requestWearTileUpdate(context); SdkWearSession calls it for every whole-session reset"
+signature = "fun signOut(deferred: Boolean = false): Long"
+description = "Advance and return the reset epoch. Cancel queued work and launch the guarded clear except on deferred expiry, where the running worker owns and awaits that clear and tile update."
 
 [[methods.common]]
 name = "isCurrentEpoch"
@@ -306,20 +336,20 @@ description = "Compare a failed read with the current epoch under the session pu
 name = "doWork"
 visibility = "public"
 signature = "override suspend fun doWork(): Result"
-description = "Calls WearSdkStarter.awaitReady(), returns Result.failure() on refusal or Failed, otherwise calls WearSnapshotWriter.flush(), and maps DONE to Result.success(), RETRY to Result.retry() and FAILED to Result.failure()"
+description = "Calls WearWorkerStartup.awaitReady(), returns Result.failure() on refusal or Failed, otherwise calls WearSnapshotWriter.flush(deferred = true), and maps DONE to Result.success(), RETRY to Result.retry() and FAILED to Result.failure()"
 
 # ============================================================
 # DEPENDENCY INJECTION
 # ============================================================
 [dependency_injection]
 style = "Hilt @Inject constructor for the writer; a Hilt @EntryPoint for the WorkManager-built worker"
-provided_in = "the writer is a @Singleton bound by its own constructor; SdkWearSession and MainActivity inject it, and the worker reads it and WearSdkStarter through WearSnapshotWorkerEntryPoint"
+provided_in = "the writer is a @Singleton bound by its own constructor; SdkWearSession and MainActivity inject it, and the worker reads it and WearWorkerStartup through WearSnapshotWorkerEntryPoint"
 notes = """
 A Provider defers the reverse dependency on the same singleton SdkWearSession until expiry.
 WorkManager's default factory builds the worker from its context and parameters, so the worker
 cannot take an injected constructor without a custom factory; the entry point reads the same
 process-wide writer the session and the activity use, so every flush and every reset meet the same
-epoch and lock, and the same `WearSdkStarter` the activity calls, so the core starts once.
+epoch and lock. Only the production WearWorkerStartup binding calls the shared WearSdkStarter.
 """
 
 # ============================================================
@@ -332,7 +362,9 @@ stdlib = [
     "java.util.concurrent.atomic.AtomicLong",
     "kotlinx.coroutines.CoroutineDispatcher",
     "kotlinx.coroutines.CoroutineScope",
+    "kotlinx.coroutines.NonCancellable",
     "kotlinx.coroutines.SupervisorJob",
+    "kotlinx.coroutines.withContext",
     "kotlinx.coroutines.launch",
     "kotlinx.coroutines.sync.withLock",
 ]
@@ -343,7 +375,6 @@ first_party = [
     "{project_package}.sdk.kernel.models.types.results.Outcome",
     "{project_package}.sdk.lending.api.surface.Circulation",
     "{project_package}.sdk.shared.common.api.errors.SdkError",
-    "{project_package}.wear.app.WearSdkStarter",
     "{project_package}.wear.app.auth.SdkWearSession",
     "{project_package}.wear.core.common.dispatchers.Dispatcher",
     "{project_package}.wear.core.common.dispatchers.{Project}WearDispatchers",
@@ -381,7 +412,7 @@ The writer imports the SDK's `Circulation` surface (one of the six sanctioned SD
 for the signed-out read, the store port, the kernel clock and `:wear:tile`'s `requestWearTileUpdate`, the
 one tile import `:wear:app` may make; WorkManager's `Constraints`, `BackoffPolicy` and
 `ExistingWorkPolicy` are named by their full package in the one request builder. The worker imports
-WorkManager's worker base, its parameters, Hilt's entry-point accessor and `WearSdkStarter`.
+WorkManager's worker base and parameters, Hilt's entry point and local WearWorkerStartup.
 """
 
 [imports.rules]
@@ -389,7 +420,7 @@ one_writer = "the snapshot is written only here; the tile reads the store and ne
 one_request = "requestFlush is the one enqueue site and signOut the one cancel site, both by FLUSH_WORK_NAME"
 outcome = "the worker returns the flush's real outcome; DONE includes a read superseded by a session transition"
 tile_refresh = "every committed write and clear is followed by requestWearTileUpdate(context); the tile never schedules a refresh itself"
-cold_start = "the worker calls WearSdkStarter.awaitReady() and flushes only on SdkState.Ready"
+cold_start = "the worker calls WearWorkerStartup.awaitReady() bound in production to WearSdkStarter.awaitReady() and flushes only on SdkState.Ready"
 
 [imports.ordering]
 groups = ["all"]
@@ -402,6 +433,8 @@ java_last = true
 # ============================================================
 [cross_cutting]
 must_read = [
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/security-and-privacy.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/patterns/dependency-injection.toml",
     ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/auth.toml",
     ".code-generation-config/stack/wear-app/design-rules/data/snapshot.toml",
     ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/background-work.toml",
@@ -441,7 +474,7 @@ The one writer of the tile's derived cache. It reads the SDK's public approvals 
 them to the seven-field WearSnapshot and writes WearSnapshotStore, so the tile can read counts
 without starting the core, and asks the tile to refresh after every write and clear. It follows the
 SDK while the app is in the foreground, requests the one deferred flush through WorkManager and
-owns the snapshot half of sign-out: the queued flush is cancelled, a write still in flight is voided
+owns snapshot reset. Cancel queued work except the expiring worker. Old reads are voided
 by the write epoch, and the empty snapshot is written under the same lock unless a newer session has
 already written. It never writes text or an id the SDK did not expose.
 
@@ -455,7 +488,8 @@ already written. It never writes text or an id the SDK did not expose.
 ## When It Writes
 On sign-in, on every foreground approvals change and during one-time work after SDK readiness.
 A sign-out, a signed-out session check or a current-epoch signed-out flush resets the session.
-Each committed write or clear asks the tile to refresh.
+Only a read newer than the last committed read may write. Each write or clear requests a refresh.
+The worker awaits its own reset and retries on a clear failure without cancelling itself.
 
 ## What It Never Writes
 It never writes member text, a name, an amount, a token or an SDK model, and it never writes a
@@ -489,9 +523,11 @@ import androidx.work.WorkManager
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.interfaces.technicalcontracts.Clock
 import {project_package}.sdk.kernel.models.types.results.Outcome
@@ -529,8 +565,8 @@ private const val FLUSH_BACKOFF_MINUTES: Long = 10L
  * again and again.
  *
  * Variants:
- * - `DONE`: no payload; the snapshot was written, or voided by a session transition
- * - `RETRY`: no payload; a retryable SDK failure or a failed store write, worth a retry later
+ * - `DONE`: the snapshot was written or superseded by a reset, sign-in or later commit
+ * - `RETRY`: a retryable SDK failure, failed write or failed deferred clear
  * - `FAILED`: no payload; a non-retryable SDK failure, such as a signed-out session
  *
  * Trust Boundary: The outcome carries no SDK error, code or text; the writer has already logged the
@@ -552,12 +588,12 @@ private const val FLUSH_BACKOFF_MINUTES: Long = 10L
  */
 
 internal enum class FlushResult {
-    /** The snapshot was written, or a session change voided the read; no payload, the
+    /** The snapshot was written or a session change or newer commit voided it. The
      * entry is the value; the worker reports success to WorkManager */
     DONE,
 
     /** The SDK failed in a retryable way or the store could not write the file; no payload, the
-     * entry is the value; the worker asks WorkManager to retry with backoff */
+     * entry is the value; the worker requests backoff, including on a failed clear */
     RETRY,
 
     /** The SDK refused the read for good, for example for a signed-out member; no payload, the
@@ -586,15 +622,16 @@ internal enum class FlushResult {
  * - `logger`: the app logger, which records a failed flush or clear by its registry code only
  *
  * Provides:
- * - `flush()`: one read and one guarded write, reported as a `FlushResult`
+ * - `flush()`: one read and one guarded write or reset, reported as a `FlushResult`
  * - `followApprovals()`: a flush on every change of the SDK's approvals, for the foreground
  * - `flushOnSignIn()`: the one flush a session's sign-in runs when no approvals value arrives
  * - `requestFlush()`: the one unique deferred flush, run when charging on an unmetered network
- * - `signOut()`: the snapshot half of the whole-session reset
+ * - `signOut(deferred)`: the reset epoch and scheduling of non-worker clears
  *
  * State Held:
  * - `epoch`: advanced on sign-in and reset, checked before a write or signed-out reset
  * - `writtenEpoch`: the epoch of the newest committed write, which a late clear yields to
+ * - `readSequence` and `committedRead`: order commits by read start within the epoch
  * - `writeLock`: the lock that orders each write and clear against the others
  * - `ioScope`: the IO scope in which the non-suspending reset and sign-in flush do their work
  *
@@ -603,7 +640,7 @@ internal enum class FlushResult {
  *
  * Threading: `flush()` and `followApprovals()` suspend on the caller's coroutine and the store
  * moves its file work off the main thread; `requestFlush()`, `signOut()` and `flushOnSignIn()`
- * never block, and a clear or a sign-in flush runs on the IO scope.
+ * never block. The worker awaits its own clear. Other resets and sign-in use the IO scope.
  *
  * Implements: N/A; it is the concrete writer the session, the activity and the worker share, and
  * no port stands in front of it.
@@ -643,7 +680,7 @@ internal class WearSnapshotWriter
         private val logger: Logger,
         @Dispatcher({Project}WearDispatchers.IO) ioDispatcher: CoroutineDispatcher,
     ) {
-        /** The IO scope in which the non-suspending reset empties the store. */
+        /** The IO scope for non-worker clears and the sign-in flush. */
         private val ioScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
         /** Orders each write and each clear against the others, never between their steps. */
@@ -655,21 +692,27 @@ internal class WearSnapshotWriter
         /** The epoch of the newest committed write, read and set only under writeLock. */
         private var writtenEpoch = 0L
 
+        /** Allocate before each SDK read. Only committed reads advance the high water mark. */
+        private val readSequence = AtomicLong(0L)
+
+        /** Highest committed sequence, protected by writeLock. */
+        private var committedRead = 0L
+
         /**
          * Reads the SDK's public approvals once and writes the derived snapshot.
          *
          * Purpose: The one write path of the cache. It notes the current epoch, reads the pending
          * approvals through the SDK, maps them to the seven fields and writes the store under the
-         * write lock, but only when the epoch is unchanged since the read began, then asks the
+         * write lock only for the current epoch and a sequence above committedRead, then asks the
          * tile to refresh. A signed-out read tells the session to sign out only if the starting
          * epoch still matches. Both foreground and deferred reads follow this path.
          *
          * Parameters:
-         * - None: the flush reads the SDK surface and the clock the writer injects
+         * - `deferred`: the running worker must await its own clear and tile update
          *
          * Returns: `DONE`, `RETRY` or `FAILED`, the outcome the worker reports.
          *
-         * State Changes: Writes unless the epoch changed after the read began, and resets
+         * State Changes: Writes unless the epoch changed or a newer read committed, and resets
          * after a signed-out read only if the epoch still matches.
          *
          * Threading: Suspends on the caller's coroutine; the store does its file work off the main
@@ -690,53 +733,55 @@ internal class WearSnapshotWriter
          * Related_tickets: N/A
          */
 
-        suspend fun flush(): FlushResult = flush(epoch.get())
+        suspend fun flush(deferred: Boolean = false): FlushResult =
+            flush(epoch.get(), deferred)
 
-        /** Both writes and signed-out resets belong to the originating session. */
-        private suspend fun flush(started: Long): FlushResult {
-            val approvals =
-                when (val read = circulation.listApprovals()) {
-                    is Outcome.Ok -> read.value
-                    is Outcome.Err -> {
-                        logger.warn(
-                            LogEvents.SNAPSHOT_WRITE_FAILED,
-                            WearLogField.ErrorCode(read.error.code),
-                        )
-                        // Only the session that started this read can be reset.
-                        if (read.error is SdkError.Unauthenticated) {
-                            session.get().expireSnapshot(started)
+        /** Only a newer successful commit can supersede a read in the same epoch. */
+        private suspend fun flush(started: Long, deferred: Boolean): FlushResult {
+            val sequence = readSequence.incrementAndGet()
+            val approvals = when (val read = circulation.listApprovals()) {
+                is Outcome.Ok -> read.value
+                is Outcome.Err -> {
+                    logger.warn(
+                        LogEvents.SNAPSHOT_WRITE_FAILED,
+                        WearLogField.ErrorCode(read.error.code),
+                    )
+                    if (read.error is SdkError.Unauthenticated) {
+                        val reset = session.get().expireSnapshot(started, deferred)
+                            ?: return FlushResult.DONE
+                        if (deferred && !withContext(NonCancellable) { clearBefore(reset) }) {
+                            return FlushResult.RETRY
                         }
-                        return if (read.error.retryable) FlushResult.RETRY else FlushResult.FAILED
+                        return FlushResult.FAILED
                     }
+                    return if (read.error.retryable) FlushResult.RETRY else FlushResult.FAILED
                 }
-            val snapshot =
-                WearSnapshot(
-                    generatedAt = clock.now(),
-                    signedIn = true,
-                    needsYou = approvals.size,
-                    waiting = 0,
-                    nextDueAt = null,
-                    topLoanId = null,
-                    topStatus = null,
-                )
+            }
+            val snapshot = WearSnapshot(
+                generatedAt = clock.now(),
+                signedIn = true,
+                needsYou = approvals.size,
+                waiting = 0,
+                nextDueAt = null,
+                topLoanId = null,
+                topStatus = null,
+            )
             return try {
-                val written =
-                    writeLock.withLock {
-                        // A reset since the read voids it: the empty snapshot is never overwritten.
-                        val current = epoch.get() == started
-                        if (current) {
-                            store.write(snapshot)
-                            writtenEpoch = started
-                        }
-                        current
+                val written = writeLock.withLock {
+                    if (epoch.get() != started || sequence <= committedRead) {
+                        return@withLock false
                     }
+                    withContext(NonCancellable) {
+                        store.write(snapshot)
+                        writtenEpoch = started
+                        committedRead = sequence
+                    }
+                    true
+                }
                 if (written) requestWearTileUpdate(context)
                 FlushResult.DONE
             } catch (failure: IOException) {
-                logger.warn(
-                    LogEvents.SNAPSHOT_WRITE_FAILED,
-                    WearLogField.ErrorCode(ErrorCodes.INTERNAL),
-                )
+                logStoreFailure()
                 FlushResult.RETRY
             }
         }
@@ -816,7 +861,7 @@ internal class WearSnapshotWriter
 
         fun flushOnSignIn() {
             val started = epoch.incrementAndGet()
-            ioScope.launch { flush(started) }
+            ioScope.launch { flush(started, deferred = false) }
         }
 
         /**
@@ -874,22 +919,21 @@ internal class WearSnapshotWriter
          * Resets the snapshot for a sign-out, leaving no queued flush, no stale write and no cache.
          *
          * Purpose: The snapshot half of the whole-session reset `SdkWearSession` runs for a
-         * sign-out, signed-out check or current-epoch unauthenticated read. It bumps the epoch
-         * before cancelling the unique flush, so a flush that already read the SDK
-         * can no longer write, and the empty snapshot is written under the write lock, so the tile
-         * stops showing the previous session's counts and no queued work writes them back.
+         * sign-out, signed-out check or current-epoch unauthenticated read. Invalidate old
+         * reads immediately. Cancel queued work unless the worker itself discovered expiry.
+         * That worker awaits clearBefore outside the session monitor.
          *
          * Parameters:
-         * - None: the reset reads nothing; it empties whatever the store holds
+         * - `deferred`: leave the guarded clear to the worker that reported expiry
          *
-         * Returns: Unit; the store emits `WearSnapshot.EMPTY` once the clear completes.
+         * Returns: The reset epoch that protects a newer committed snapshot.
          *
-         * State Changes: Bumps the epoch, cancels the queued flush and writes the empty snapshot.
+         * State Changes: Advances the epoch and schedules non-worker clears.
          *
-         * Threading: Non-suspending; safe on the main thread, and the clear runs on the IO scope.
+         * Threading: Non-suspending. Only non-worker clears run on the writer’s IO scope.
          *
          * Errors: A failed clear is logged by code; the bumped epoch still stops every stale write,
-         * and the next session check or signed-out flush clears again.
+         * and the worker retries a failed clear with backoff.
          *
          * Generics: None
          *
@@ -903,34 +947,39 @@ internal class WearSnapshotWriter
          * Related_tickets: N/A
          */
 
-        fun signOut() {
+        fun signOut(deferred: Boolean = false): Long {
             val resetEpoch = epoch.incrementAndGet()
-            WorkManager.getInstance(context).cancelUniqueWork(FLUSH_WORK_NAME)
-            clearBefore(resetEpoch)
+            if (!deferred) {
+                WorkManager.getInstance(context).cancelUniqueWork(FLUSH_WORK_NAME)
+                ioScope.launch { clearBefore(resetEpoch) }
+            }
+            return resetEpoch
         }
 
         /** Only the session publisher can advance the epoch or act on this comparison. */
         internal fun isCurrentEpoch(started: Long): Boolean = epoch.get() == started
 
         /** A committed write from this session or a newer one wins over a delayed clear. */
-        private fun clearBefore(session: Long) {
-            ioScope.launch {
-                try {
-                    val cleared =
-                        writeLock.withLock {
-                            // A snapshot written under this reset's epoch or a later one wins.
-                            val stale = writtenEpoch < session
-                            if (stale) store.clear()
-                            stale
-                        }
-                    if (cleared) requestWearTileUpdate(context)
-                } catch (failure: IOException) {
-                    logger.warn(
-                        LogEvents.SNAPSHOT_WRITE_FAILED,
-                        WearLogField.ErrorCode(ErrorCodes.INTERNAL),
-                    )
+        private suspend fun clearBefore(reset: Long): Boolean =
+            try {
+                val cleared = writeLock.withLock {
+                    if (writtenEpoch >= reset) return@withLock false
+                    store.clear()
+                    true
                 }
+                if (cleared) requestWearTileUpdate(context)
+                true
+            } catch (failure: IOException) {
+                logStoreFailure()
+                false
             }
+
+        /** Keep file details out of diagnostics. */
+        private fun logStoreFailure() {
+            logger.warn(
+                LogEvents.SNAPSHOT_WRITE_FAILED,
+                WearLogField.ErrorCode(ErrorCodes.INTERNAL),
+            )
         }
     }
 
@@ -980,7 +1029,6 @@ import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
-import {project_package}.wear.app.WearSdkStarter
 
 /**
  * The one deferrable snapshot flush.
@@ -1003,7 +1051,7 @@ import {project_package}.wear.app.WearSdkStarter
  * - `graph`: the entry point to the process's SDK starter and snapshot writer, read at construction
  *
  * Lifecycle: WorkManager builds one instance per run of the unique request and drops it when the
- * run ends; a cancel from the writer's sign-out cancels the run's coroutine.
+ * run ends. An external sign-out cancels it. Its own expiry awaits clear and tile update.
  *
  * Threading: `doWork()` runs on WorkManager's coroutine dispatcher and suspends while the flush
  * reads the SDK and writes the store.
@@ -1027,7 +1075,7 @@ internal class WearSnapshotFlushWorker(
     appContext: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
-    /** The SDK starter and the writer, read from the Hilt graph because WorkManager builds it. */
+    /** Worker readiness and the writer, read from the Hilt graph because WorkManager builds it. */
     private val graph: WearSnapshotWorkerEntryPoint =
         EntryPointAccessors.fromApplication(appContext, WearSnapshotWorkerEntryPoint::class.java)
 
@@ -1065,14 +1113,18 @@ internal class WearSnapshotFlushWorker(
      */
 
     override suspend fun doWork(): Result {
-        // A WorkManager-started process has no activity, so the flush starts the core itself.
-        if (!graph.sdkStarter.awaitReady()) return Result.failure()
-        return when (graph.snapshotWriter.flush()) {
+        if (!graph.workerStartup.awaitReady()) return Result.failure()
+        return when (graph.snapshotWriter.flush(deferred = true)) {
             FlushResult.DONE -> Result.success()
             FlushResult.RETRY -> Result.retry()
             FlushResult.FAILED -> Result.failure()
         }
     }
+}
+
+/** Production shares the activity start. Tests read only the fake state. */
+internal fun interface WearWorkerStartup {
+    suspend fun awaitReady(): Boolean
 }
 
 /**
@@ -1085,7 +1137,7 @@ internal class WearSnapshotFlushWorker(
  * starts and every flush meets the same write epoch.
  *
  * Contract:
- * - `sdkStarter`: the process's one guarded SDK start, the same instance the activity calls
+ * - `workerStartup`: delegates to the shared starter in production and test state in tests
  * - `snapshotWriter`: the process's one snapshot writer, the same instance for every caller
  *
  * Implementations:
@@ -1109,9 +1161,8 @@ internal class WearSnapshotFlushWorker(
 @EntryPoint
 @InstallIn(SingletonComponent::class)
 internal interface WearSnapshotWorkerEntryPoint {
-    /** The one guarded SDK start the activity and this worker both call; the WearSdkStarter process
-     * singleton; read once per worker run; never null, one per process */
-    val sdkStarter: WearSdkStarter
+    /** Readiness supplied by SdkModule or by TestSdkModule in tests. */
+    val workerStartup: WearWorkerStartup
 
     /** The one snapshot writer the session, activity and worker all share; the WearSnapshotWriter
      * process singleton; read once per worker run; never null, one per process */
