@@ -38,9 +38,9 @@ type aliases, including same-name aliases that change the element type.
 # ============================================================
 
 [state]
-down = "the ViewModel exposes uiState (or state) of type StateFlow<{Screen}UiState>. Only streams use stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Initial)."
+down = "the ViewModel exposes uiState (or state) of type StateFlow<{Screen}UiState>. Only streams use stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), initial)."
 render = "the Screen takes uiState: {Screen}UiState as a value; it never takes the ViewModel."
-initial = "the UiState has a named Initial (or Loading) default; a screen never starts from null."
+initial = "the UiState has a named variant or a default constructor; a screen never starts from null."
 immutable = "@Immutable on the UiState and its variants; collections ImmutableList/ImmutableMap."
 no_mutation = "a composable never writes to the UiState, a mutable holder the ViewModel reads, or a var it received."
 local_ui = "scroll position, an expanded flag and an animation are local UI state (remember/rememberSaveable), not the screen's UiState, when no ViewModel decision depends on them (state-hoisting.toml)."
@@ -99,7 +99,7 @@ scan = "grep -rn 'MutableStateFlow' android/feature/*/presentation/screens --inc
 question = "Is the flow one-way?"
 check = """
 ✅ The Screen takes uiState and onEvent; the Route owns hiltViewModel and the effect collector
-✅ The ViewModel exposes StateFlow<UiState> with a named Initial and stateIn(WhileSubscribed(5_000)) for streams
+✅ The ViewModel exposes StateFlow<UiState> with an explicit initial value and stateIn(WhileSubscribed(5_000)) for streams
 ✅ The UiState is @Immutable with ImmutableList collections; a composable never writes to it
 ✅ A one-off effect is a Channel(BUFFERED) + receiveAsFlow(), collected once under repeatOnLifecycle(STARTED)
 ✅ An effect is a transient message, immediate navigation or a hand-off, never something to survive process death
@@ -140,8 +140,23 @@ internal class RenewalDetailViewModel
             MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
         private val decision = MutableStateFlow<Decision>(Decision.Idle)
 
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val observed: Flow<RenewalDetailUiState> =
+            combine(signOff, terminal) { enabled, result ->
+                if (enabled) result else RenewalDetailUiState.Unavailable
+            }.flatMapLatest { fixed ->
+                if (fixed != null) {
+                    flowOf(fixed)
+                } else {
+                    agent.pendingApprovals.map { mapper.toDetailState(it, approvalId) }
+                }
+            }.flatMapLatest { fresh ->
+                contentState.value = fresh
+                contentState
+            }
+
         val uiState: StateFlow<RenewalDetailUiState> =
-            combine(observe(), decision, plans) { state, status, enabled ->
+            combine(observed, decision, plans) { state, status, enabled ->
                 val visible = if (!enabled && status is Decision.Failed &&
                     ErrorMessageMapper.Recovery.UpgradePlan in status.actions
                 ) {
@@ -159,21 +174,6 @@ internal class RenewalDetailViewModel
 
         private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
         val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
-
-        @OptIn(ExperimentalCoroutinesApi::class)
-        private fun observe(): Flow<RenewalDetailUiState> =
-            combine(signOff, terminal) { enabled, result ->
-                if (enabled) result else RenewalDetailUiState.Unavailable
-            }.flatMapLatest { fixed ->
-                if (fixed != null) {
-                    flowOf(fixed)
-                } else {
-                    agent.pendingApprovals.map { mapper.toDetailState(it, approvalId) }
-                }
-            }.flatMapLatest { fresh ->
-                contentState.value = fresh
-                contentState
-            }
 
         fun onEvent(event: RenewalDetailUiEvent) {
             when (event) {
@@ -297,6 +297,7 @@ internal fun RenewalDetailRoute(
         when (effect) {
             RenewalDetailUiEffect.NavigateBack -> onNavigateBack()
             // the shell's snackbar host shows it through the feature's callback
+            // Forward the UiTextArg values unchanged until the shell resolves the message.
             is RenewalDetailUiEffect.ShowMessage -> onShowMessage(effect.message, effect.reportId)
             is RenewalDetailUiEffect.OpenCheckout ->
                 checkoutLauncher.launch(effect.handoff)

@@ -48,7 +48,7 @@ and by no other means; the class is `internal` unless the module's tests need it
 """
 single_uistate_stateflow = """
 The ViewModel exposes one StateFlow<{Screen}UiState> named uiState (or state). Streams use
-stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Initial). One-shot work exposes
+stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), initial). One-shot work exposes
 a read-only view of its MutableStateFlow. Screen state is not spread
 over several StateFlows; a second flow is a second source of truth and a recomposition bug.
 """
@@ -70,17 +70,20 @@ SDK surfaces, PreferencesRepository, formatters and @Dispatcher-qualified dispat
 constructor parameters. The ViewModel never looks a surface up (no service locator, no
 {Project}Sdk object), and a surface type appears only in the constructor parameter list. Keep a surface
 parameter plain or its property private. Never expose a surface through an initializer, getter or
-method return, even with an inferred type. Keep inner classes private because they capture
-the ViewModel. At every accessible nesting level allow only data classes, data objects, sealed interfaces
-and enum classes. The exceptions are an @AssistedFactory interface declaring only create
+method return, even with an inferred type.
+Reject private nested classes, interfaces and objects at any depth, and all inner classes. Allow
+only pure data classes, sealed interfaces with data variants and enum classes.
+The exceptions are an @AssistedFactory interface declaring only create
 and constant-only companions. Check every companion before filtering by visibility, including
 private and named companions. Permit only const val declarations. Ban anonymous object
-literals anywhere inside a ViewModel. On accessible nested values, forbid body functions,
+literals anywhere inside a ViewModel. On nested values, forbid body functions,
 initialized or delegated properties, accessors, init blocks and secondary constructors,
 even private ones. Allow only sealed bases without arguments or delegation. Restrict defaults
 and enum arguments to literals without interpolation (including null), emptyList(),
 emptySet(), emptyMap() and verified enum entries or data objects. Reject bare property
 references, indexing and operators. Follow imports and aliases across files.
+Follow resolved defaults and enum arguments through data objects and enclosing enums with a
+visited set. Reject initialization code and delegation on every target.
 Reject Any, ViewModel, AndroidViewModel and every *ViewModel as constructor inputs.
 Never alias a model or pass one to a nested constructor, even through a widened local.
 Give fields explicit immutable types. Never call handlers or expose functions or surfaces
@@ -99,8 +102,11 @@ event through a named or default companion or inner helper. Never bind ::approve
 Expose only uiState (or state) as StateFlow<{Screen}UiState> and effects as Flow<{Screen}UiEffect>.
 Use direct imports from kotlinx.coroutines.flow or fully qualified names. Reject wrapper
 type aliases, including same-name aliases that change the element type.
-Reject mutable flows, Any, projections, type parameters and function payloads. Keep callable references out of
-exposed initializers and getters. All UiState, UiEvent and UiEffect types and their variants are immutable
+Reject mutable flows, Any, projections, type parameters and function payloads.
+Expose stored vals without getters, delegates or callable references. Use asStateFlow(),
+stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), initial) or receiveAsFlow(). Verify
+forwarded properties such as report.state against their stored declarations. Keep handler calls
+out of initializers. All UiState, UiEvent and UiEffect types and their variants are immutable
 data. Apply the same restrictions to every feature payload reachable through properties,
 constructor inputs, generic arguments and supertypes across files. Never pass a handler
 lambda or lazy initializer into such a payload. Use the positive allowlist in state.toml [state_rules].
@@ -143,7 +149,7 @@ upgrade only while FeatureFlags.FINES is live. Keep both failures non-retryable 
 """
 state_in_while_subscribed = """
 A flow that is not a one-shot call is collected with stateIn(viewModelScope,
-SharingStarted.WhileSubscribed(5_000), Initial); a parameter change uses flatMapLatest over the
+SharingStarted.WhileSubscribed(5_000), initial); a parameter change uses flatMapLatest over the
 parameter flow. A one-shot call runs in viewModelScope.launch and updates a MutableStateFlow. The
 SDK is main-safe, so there is no withContext(Dispatchers.IO) around a surface.
 Support launches one export per entry. Keep Ready or Unavailable across subscription gaps and
@@ -201,8 +207,23 @@ internal class RenewalDetailViewModel
             MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
         private val decision = MutableStateFlow<Decision>(Decision.Idle)
 
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val observed: Flow<RenewalDetailUiState> =
+            combine(signOff, terminal) { enabled, result ->
+                if (enabled) result else RenewalDetailUiState.Unavailable
+            }.flatMapLatest { fixed ->
+                if (fixed != null) {
+                    flowOf(fixed)
+                } else {
+                    agent.pendingApprovals.map { mapper.toDetailState(it, approvalId) }
+                }
+            }.flatMapLatest { fresh ->
+                contentState.value = fresh
+                contentState
+            }
+
         val uiState: StateFlow<RenewalDetailUiState> =
-            combine(observe(), decision, plans) { state, status, enabled ->
+            combine(observed, decision, plans) { state, status, enabled ->
                 val visible = if (!enabled && status is Decision.Failed &&
                     ErrorMessageMapper.Recovery.UpgradePlan in status.actions
                 ) {
@@ -220,21 +241,6 @@ internal class RenewalDetailViewModel
 
         private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
         val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
-
-        @OptIn(ExperimentalCoroutinesApi::class)
-        private fun observe(): Flow<RenewalDetailUiState> =
-            combine(signOff, terminal) { enabled, result ->
-                if (enabled) result else RenewalDetailUiState.Unavailable
-            }.flatMapLatest { fixed ->
-                if (fixed != null) {
-                    flowOf(fixed)
-                } else {
-                    agent.pendingApprovals.map { mapper.toDetailState(it, approvalId) }
-                }
-            }.flatMapLatest { fresh ->
-                contentState.value = fresh
-                contentState
-            }
 
         fun onEvent(event: RenewalDetailUiEvent) {
             when (event) {

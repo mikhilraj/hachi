@@ -61,9 +61,9 @@ internal class {Screen}ViewModel @AssistedInject constructor(
 
     private val {id}: {IdType} = {IdType}({id})
 
+    private val source = {surface}.{stream}({id})
     val uiState: StateFlow<{Screen}UiState> =
-        {surface}.{stream}({id})
-            .map { value -> {mapper}.toState(value, {id}) }
+        source.map { value -> {mapper}.toState(value, {id}) }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), {Screen}UiState.Loading)
 
     private val _effects = Channel<{Screen}UiEffect>(Channel.BUFFERED)
@@ -107,12 +107,15 @@ effects_flow = "val effects: Flow<{Screen}UiEffect> - the receive side of a priv
 route_argument = "private val {id}: {IdType} - wraps the String supplied by the Hilt assisted factory from the Route's saveable NavKey"
 observation = "The surface stream is upstream of uiState.stateIn. The pending stream has only Loading and Loaded. Success closes the gate before either effect."
 dependencies = "private val, one per injected dependency; a dependency the class does not use is deleted"
-visibility = "Expose only uiState (or state) as StateFlow<{Screen}UiState> and effects as Flow<{Screen}UiEffect> from kotlinx.coroutines.flow. Use concrete screen types and direct imports or fully qualified names. Reject mutable flows and all wrapper aliases. Keep callable references out of exposed initializers and getters."
+visibility = "Expose only uiState (or state) as StateFlow<{Screen}UiState> and effects as Flow<{Screen}UiEffect> from kotlinx.coroutines.flow. Use concrete screen types and direct imports or fully qualified names. Reject mutable flows and all wrapper aliases. Expose stored vals without getters, delegates or callable references. Use asStateFlow(), stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), initial) or receiveAsFlow(). Verify forwarded properties such as report.state against their stored declarations. Keep handler calls out of initializers."
 notes = """
 Keep UiState, UiEvent, UiEffect, their variants and all feature payloads immutable. Follow
 aliases, properties, inputs, type arguments and bases across files. No function inputs, callback
 properties, invoke operators or forwarding methods belong in them. Use immutable collections.
 Apply the screen value allowlist recursively. Reject unknown interfaces, BiConsumer and Map.Entry.
+Ban feature implementations of List, Set, Map, Collection, Iterable and the Immutable and
+Persistent list, set and map interfaces, including aliases and delegation. UiText.Resource accepts
+only ImmutableList<UiTextArg> with LiteralText(String), WholeNumber(Long) and Decimal(Double).
 Never supply a handler or lazy initializer when constructing a payload. Consumers must
 never invoke a collected value, destructured parameter or local, or force a deferred read.
 Use `stateIn(viewModelScope,
@@ -133,12 +136,6 @@ name = "onEvent"
 visibility = "internal"
 signature = "fun onEvent(event: {Screen}UiEvent)"
 description = "The single entry point for every user intent; an exhaustive when over the sealed UiEvent"
-
-[[methods.common]]
-name = "observe"
-visibility = "private"
-signature = "private fun observe(): Flow<RenewalDetailUiState>"
-description = "Observes sign-off and the pending renewal while subscribed. Disabled or terminal states cancel the pending stream."
 
 [[methods.common]]
 name = "retryReview"
@@ -183,17 +180,20 @@ forbidden = [
 ]
 notes = """
 Inject each surface as a plain interface parameter or private property. Never expose it through a
-property initializer, getter or method return, even when Kotlin infers the type. Keep inner
-classes private. At every accessible nesting level allow only data classes, data objects, sealed interfaces
-and enum classes. The exceptions are an @AssistedFactory interface declaring only create
+property initializer, getter or method return, even when Kotlin infers the type.
+Reject private nested classes, interfaces and objects at any depth, and all inner classes. Allow
+only pure data classes, sealed interfaces with data variants and enum classes.
+The exceptions are an @AssistedFactory interface declaring only create
 and constant-only companions. Check every companion before filtering by visibility, including
 private and named companions. Permit only const val declarations. Ban anonymous object
-literals anywhere inside a ViewModel. On accessible nested values, forbid body functions,
+literals anywhere inside a ViewModel. On nested values, forbid body functions,
 initialized or delegated properties, accessors, init blocks and secondary constructors,
 even private ones. Allow only sealed bases without arguments or delegation. Restrict defaults
 and enum arguments to literals without interpolation (including null), emptyList(),
 emptySet(), emptyMap() and verified enum entries or data objects. Reject bare property
 references, indexing and operators. Follow imports and aliases across files.
+Follow resolved defaults and enum arguments through data objects and enclosing enums with a
+visited set. Reject initialization code and delegation on every target.
 Reject Any, ViewModel, AndroidViewModel and every *ViewModel as constructor inputs.
 Never alias a model or pass one to a nested constructor, even through a widened local.
 Nested APIs cannot take the model, call its methods, bind callbacks or return functions
@@ -496,9 +496,25 @@ internal class RenewalDetailViewModel
         /** A new pending emission must never release a failed or in-flight decision. */
         private val decision = MutableStateFlow<Decision>(Decision.Idle)
 
+        /** Replace the review on each fresh SDK emission, including after re-subscription. */
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val observed: Flow<RenewalDetailUiState> =
+            combine(signOff, terminal) { enabled, result ->
+                if (enabled) result else RenewalDetailUiState.Unavailable
+            }.flatMapLatest { fixed ->
+                if (fixed != null) {
+                    flowOf(fixed)
+                } else {
+                    agent.pendingApprovals.map { mapper.toDetailState(it, approvalId) }
+                }
+            }.flatMapLatest { fresh ->
+                contentState.value = fresh
+                contentState
+            }
+
         /** The last subscriber owns the upstream stream, with a rotation grace period. */
         val uiState: StateFlow<RenewalDetailUiState> =
-            combine(observe(), decision, plans) { state, status, enabled ->
+            combine(observed, decision, plans) { state, status, enabled ->
                 val visible = if (!enabled && status is Decision.Failed &&
                     ErrorMessageMapper.Recovery.UpgradePlan in status.actions
                 ) {
@@ -517,22 +533,6 @@ internal class RenewalDetailViewModel
         /** One-off effects - delivered once, never replayed after process death (D7) */
         private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
         val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
-
-        /** Replace the review on each fresh SDK emission, including after re-subscription. */
-        @OptIn(ExperimentalCoroutinesApi::class)
-        private fun observe(): Flow<RenewalDetailUiState> =
-            combine(signOff, terminal) { enabled, result ->
-                if (enabled) result else RenewalDetailUiState.Unavailable
-            }.flatMapLatest { fixed ->
-                if (fixed != null) {
-                    flowOf(fixed)
-                } else {
-                    agent.pendingApprovals.map { mapper.toDetailState(it, approvalId) }
-                }
-            }.flatMapLatest { fresh ->
-                contentState.value = fresh
-                contentState
-            }
 
         /**
          * Applies one user intent to the screen.
