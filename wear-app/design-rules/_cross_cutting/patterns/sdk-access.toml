@@ -55,32 +55,26 @@ check = """
 
 [example]
 code = '''
-@HiltViewModel
-internal class RenewalDetailViewModel @Inject constructor(
-    private val agent: Circulation,           // the SDK surface, injected directly
-    private val mapper: RenewalUiMapper,
-    savedStateHandle: SavedStateHandle,
-) : ViewModel() {
-
-    private val approvalId: ApprovalId = ApprovalId(checkNotNull(savedStateHandle[ARG_RENEWAL_ID]))
-
-    val uiState: StateFlow<RenewalDetailUiState> =
-        agent.pendingApprovals                  // the SDK owns the data and its store
-            .map { renewals -> mapper.toState(renewals, approvalId) }
-            .stateIn(
-                viewModelScope,
-                SharingStarted.WhileSubscribed(5_000),
-                RenewalDetailUiState.Loading,
+// RenewalDetailViewModel collects directly from its injected Circulation surface.
+// The subscription and retry scope is defined in presentation/viewmodels.toml.
+private suspend fun observe() {
+    contentState.value = RenewalDetailUiState.Loading
+    agent.pendingApprovals
+        .onEach { renewals ->
+            val mapped = mapper.toState(renewals, approvalId)
+            contentState.update { previous -> mapped.keepingReviewFrom(previous) }
+        }.catch { failure ->
+            if (failure is CancellationException) throw failure
+            logger.warn(
+                event = LogEvents.APPROVAL_STREAM_FAILED,
+                WearLogField.ErrorCode(ErrorCodes.INTERNAL),
             )
-
-    fun onEvent(event: RenewalDetailUiEvent) {
-        when (event) {
-            RenewalDetailUiEvent.RetryClicked -> Unit // re-emits; no poll, no retry wrapper
-            RenewalDetailUiEvent.ReviewCompleted,
-            RenewalDetailUiEvent.HoldConfirmed,
-            RenewalDetailUiEvent.DenyClicked -> Unit // the detail screen decides; no SDK wrapper
-        }
-    }
+            contentState.value =
+                RenewalDetailUiState.Failed(
+                    message = errorMessages.map(ErrorCodes.INTERNAL),
+                    retryable = true,
+                )
+        }.collect()
 }
 '''
 

@@ -31,6 +31,7 @@ implementation = ":wear:app/platform/DataLayerCompanionTransport.kt over play-se
 messages = ["a pairing token (one-time, adopted through Account)", "a settings value the product defines (a preference the phone may set)", "a protocol version in every payload"]
 no_bulk = "No loan, renewal, desk item, receipt, transcript, count or amount crosses the seam; the snapshot is written by the watch's own SDK, not received from the phone"
 one_capability = "One capability and one message shape; a second message type is a new protocol version, not an ad-hoc payload"
+delivery = "Encode the versioned frame, discover a reachable peer by capability and await sendMessage. Only a successful send returns Ok. Return VERSION_MISMATCH, MALFORMED or UNAVAILABLE on failure."
 size = "A message is small (a token or a setting), never a file and never a paged history"
 
 [trust]
@@ -65,38 +66,77 @@ check = """
 [example]
 code = '''
 import android.content.Context
+import com.google.android.gms.tasks.Task
+import com.google.android.gms.wearable.CapabilityClient
 import com.google.android.gms.wearable.Wearable
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.wear.core.common.logging.LogEvents
+import {project_package}.wear.core.common.logging.Logger
+import {project_package}.wear.core.data.companion.CompanionError
+import {project_package}.wear.core.data.companion.CompanionMessage
+import {project_package}.wear.core.data.companion.CompanionProtocol
+import {project_package}.wear.core.data.companion.CompanionToken
+import {project_package}.wear.core.data.companion.CompanionTransport
 import java.util.concurrent.atomic.AtomicReference
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.coroutines.resume
 
-// The protocol version is the seam's one number; it travels in every payload.
-object CompanionProtocol {
-    const val WEAR_COMPANION_PROTOCOL_VERSION: UInt = 1u
-    const val PATH: String = "/wear/companion"
-}
-
-// The transport validates the version before it adopts a token.
+@Singleton
 internal class DataLayerCompanionTransport @Inject constructor(
     @ApplicationContext context: Context,
+    private val logger: Logger,
 ) : CompanionTransport {
-    private val dataClient = Wearable.getDataClient(context)
+    private val capabilities = Wearable.getCapabilityClient(context)
+    private val messages = Wearable.getMessageClient(context)
     private val pending = AtomicReference<CompanionToken?>()
+
+    init {
+        messages.addListener { event ->
+            if (event.path == CompanionProtocol.PATH) {
+                CompanionMessage.fromBytes(event.data)?.let(::onMessage)
+            }
+        }
+    }
 
     override fun takePairingToken(): CompanionToken? = pending.getAndSet(null)
 
-    override suspend fun sendPairingToken(token: CompanionToken): Outcome<Unit, CompanionError> =
-        if (token.protocolVersion == CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION) {
-            Outcome.Ok(Unit)
-        } else {
-            Outcome.Err(CompanionError.VERSION_MISMATCH)
+    override suspend fun sendPairingToken(token: CompanionToken): Outcome<Unit, CompanionError> {
+        if (token.protocolVersion != CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION) {
+            return Outcome.Err(CompanionError.VERSION_MISMATCH)
         }
+        val payload = CompanionMessage(token.protocolVersion, token).toBytes()
+            ?: return Outcome.Err(CompanionError.MALFORMED)
+        val nodes = capabilities
+            .getCapability(CompanionProtocol.CAPABILITY, CapabilityClient.FILTER_REACHABLE)
+            .awaitOrNull()
+            ?.nodes
+            .orEmpty()
+        val peer = nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull()
+            ?: return Outcome.Err(CompanionError.UNAVAILABLE)
+        val sent = messages.sendMessage(peer.id, CompanionProtocol.PATH, payload).awaitOrNull()
+        return if (sent != null) Outcome.Ok(Unit) else Outcome.Err(CompanionError.UNAVAILABLE)
+    }
 
-    override fun onMessage(message: CompanionMessage): CompanionMessage? =
-        message.takeIf {
-            it.protocolVersion == CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION &&
-                it.token.protocolVersion == it.protocolVersion && it.token.value.isNotBlank()
-        }?.also { pending.set(it.token) }
+    override fun onMessage(message: CompanionMessage): CompanionMessage? {
+        if (message.protocolVersion != CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION ||
+            message.token.protocolVersion != message.protocolVersion
+        ) {
+            logger.warn(LogEvents.COMPANION_VERSION_MISMATCH)
+            return null
+        }
+        return message.takeIf { it.token.value.isNotBlank() }?.also { pending.set(it.token) }
+    }
 }
+
+private suspend fun <T> Task<T>.awaitOrNull(): T? =
+    suspendCancellableCoroutine { continuation ->
+        addOnCompleteListener { task ->
+            continuation.resume(if (task.isSuccessful) task.result else null)
+        }
+    }
 '''
 
 [cross_cutting]

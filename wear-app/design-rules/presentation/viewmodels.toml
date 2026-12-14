@@ -55,10 +55,11 @@ never = ["the {Project}Sdk object", "a ViewModel created by another ViewModel", 
 scope = "the ViewModel's work runs in viewModelScope; a surface Flow becomes a StateFlow with WhileSubscribed(5_000)"
 process_death = "SavedStateHandle restores an id or a flag; the ViewModel re-reads the model from the surface and never restores a model"
 one_shot = "an effect is a Channel(BUFFERED); a message is not replayed after rotation"
-cancel = "leaving the screen cancels the scope; a CancellationException is rethrown, never turned into a UiText"
+cancel = "the last subscriber leaving stops the SDK collector after five seconds and resets replay to Loading; clearing the ViewModel cancels the scope; a CancellationException is rethrown, never turned into a UiText"
 
 [errors]
-mapping = "an Err becomes {Screen}UiState.Failed(UiText, retryable) or a message effect; the mapper is ErrorMessageMapper"
+mapping = "An unauthenticated decision emits SignInRequired, a retryable refusal keeps reviewed content and emits ShowMessage, and a permanent refusal sets Failed. Stream failures use ErrorMessageMapper.map(ErrorCodes.INTERNAL)."
+decision = "Require matching Content and a completed review for approval. Approve and deny share one atomic guard released in finally."
 unknown = "an unknown code uses the generic text; a correlation id is read only from a result model that carries one"
 no_throw = "an expected failure is returned, not thrown; a thrown exception is a defect the ViewModel logs and maps"
 
@@ -86,6 +87,8 @@ check = """
 
 [example]
 code = '''
+private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
+
 @HiltViewModel
 internal class RenewalDetailViewModel @Inject constructor(
     private val agent: Circulation,
@@ -95,66 +98,104 @@ internal class RenewalDetailViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
 ) : ViewModel() {
 
-    private val approvalId: ApprovalId = ApprovalId(checkNotNull(savedStateHandle[ARG_RENEWAL_ID]))
-    private val _contentState = MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
-    val uiState: StateFlow<RenewalDetailUiState> = _contentState.asStateFlow()
+    private val approvalId: ApprovalId = ApprovalId(
+        checkNotNull(savedStateHandle[ARG_RENEWAL_ID]),
+    )
+
+    private val contentState =
+        MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
+
+    private val submitting = MutableStateFlow(false)
+
+    private val retries = MutableStateFlow(0)
+
+    val uiState: StateFlow<RenewalDetailUiState> =
+        channelFlow {
+            launch { retries.collectLatest { observe() } }
+            combine(contentState, submitting) { state, busy ->
+                state.withSubmitting(busy)
+            }.collect { send(it) }
+        }.onCompletion {
+            contentState.value = RenewalDetailUiState.Loading
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(
+                stopTimeoutMillis = STOP_TIMEOUT_MILLIS,
+                replayExpirationMillis = 0,
+            ),
+            initialValue = RenewalDetailUiState.Loading,
+        )
+
     private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
     val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
-    private var observeJob: Job? = null
-
-    init { observe() }
 
     fun onEvent(event: RenewalDetailUiEvent) {
         when (event) {
-            RenewalDetailUiEvent.ReviewCompleted -> _contentState.update { it.withReviewed() }
-            RenewalDetailUiEvent.HoldConfirmed -> confirm()
-            RenewalDetailUiEvent.DenyClicked -> deny()
-            RenewalDetailUiEvent.RetryClicked -> observe()
+            RenewalDetailUiEvent.ReviewCompleted -> markReviewed()
+            RenewalDetailUiEvent.HoldConfirmed -> submit(approve = true)
+            RenewalDetailUiEvent.DenyClicked -> submit(approve = false)
+            RenewalDetailUiEvent.RetryClicked -> retries.update { it + 1 }
         }
     }
 
-    private fun observe() {
-        observeJob?.cancel()
-        _contentState.value = RenewalDetailUiState.Loading
-        observeJob = viewModelScope.launch {
-            agent.pendingApprovals.collect { renewals ->
-                _contentState.value = mapper.toState(renewals, approvalId)
+    private fun markReviewed() {
+        contentState.update { state -> state.withReviewed() }
+    }
+
+    private fun submit(approve: Boolean) {
+        val current = contentState.value
+        if (current !is RenewalDetailUiState.Content || current.approvalId != approvalId) {
+            return
+        }
+        if (approve && !current.reviewed) return
+        if (!submitting.compareAndSet(expect = false, update = true)) return
+        viewModelScope.launch {
+            try {
+                val result =
+                    if (approve) agent.approveStep(approvalId) else agent.denyStep(approvalId)
+                when (result) {
+                    is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
+                    is Outcome.Err -> onDecisionFailed(result.error)
+                }
+            } finally {
+                submitting.value = false
             }
         }
     }
 
-    private fun confirm() = viewModelScope.launch {
-        when (val outcome = agent.approveStep(approvalId)) {
-            is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
-            is Outcome.Err -> {
+    private suspend fun onDecisionFailed(error: SdkError) {
+        logger.warn(
+            event = LogEvents.APPROVAL_DECISION_FAILED,
+            WearLogField.ErrorCode(error.code),
+        )
+        val message = RenewalErrorMessages.map(error) ?: errorMessages.map(error)
+        when {
+            error is SdkError.Unauthenticated -> _effects.send(RenewalDetailUiEffect.SignInRequired)
+            error.retryable -> _effects.send(RenewalDetailUiEffect.ShowMessage(message))
+            else ->
+                contentState.value =
+                    RenewalDetailUiState.Failed(message = message, retryable = false)
+        }
+    }
+
+    private suspend fun observe() {
+        contentState.value = RenewalDetailUiState.Loading
+        agent.pendingApprovals
+            .onEach { renewals ->
+                val mapped = mapper.toState(renewals, approvalId)
+                contentState.update { previous -> mapped.keepingReviewFrom(previous) }
+            }.catch { failure ->
+                if (failure is CancellationException) throw failure
                 logger.warn(
-                    event = LogEvents.APPROVAL_DECISION_FAILED,
-                    WearLogField.ErrorCode(outcome.error.code),
+                    event = LogEvents.APPROVAL_STREAM_FAILED,
+                    WearLogField.ErrorCode(ErrorCodes.INTERNAL),
                 )
-                _contentState.value = RenewalDetailUiState.Failed(
-                    message = RenewalErrorMessages.map(outcome.error)
-                        ?: errorMessages.map(outcome.error),
-                    retryable = outcome.error.retryable,
-                )
-            }
-        }
-    }
-
-    private fun deny() = viewModelScope.launch {
-        when (val outcome = agent.denyStep(approvalId)) {
-            is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
-            is Outcome.Err -> {
-                logger.warn(
-                    event = LogEvents.APPROVAL_DECISION_FAILED,
-                    WearLogField.ErrorCode(outcome.error.code),
-                )
-                _contentState.value = RenewalDetailUiState.Failed(
-                    message = RenewalErrorMessages.map(outcome.error)
-                        ?: errorMessages.map(outcome.error),
-                    retryable = outcome.error.retryable,
-                )
-            }
-        }
+                contentState.value =
+                    RenewalDetailUiState.Failed(
+                        message = errorMessages.map(ErrorCodes.INTERNAL),
+                        retryable = true,
+                    )
+            }.collect()
     }
 }
 '''

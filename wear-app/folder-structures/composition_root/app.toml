@@ -47,7 +47,7 @@ notes = "@HiltAndroidApp; creates the one notification channel; does NOT initial
 path = "MainActivity.kt"
 role = "activity"
 sections = ["Window & Locale Set-up", "SDK Start", "Auth Gate"]
-notes = "@AndroidEntryPoint AppCompatActivity for the per-app-language delegate (L-58 mechanism, D14); enableEdgeToEdge(); setContent { {Project}WearApp(appState) }; asks once for POST_NOTIFICATIONS on API 33 and later through ActivityResultContracts.RequestPermission; runs WearSnapshotWriter.followApprovals() under repeatOnLifecycle(STARTED); the same file's internal @Singleton WearSdkStarter holds the app's one initialize call behind an AtomicBoolean, called by onCreate and by WearSnapshotFlushWorker; starts {Project}Sdk once, signed-out, with SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag()).getOrElse { LanguageTag.parse(\"en-GB\").getOrElse { error(\"Invalid default language tag\") } }, isWear = true); the SDK restores its own stored token, so the watch passes no deviceToken (S-52); onCreate and onNewIntent route the intent through IntentRouting.route into a WearLaunchRequest that the shell consumes once, after the auth gate and the nav host are ready, and the consumed routing extras are then removed"
+notes = "@AndroidEntryPoint AppCompatActivity for the per-app-language delegate (L-58 mechanism, D14); enableEdgeToEdge(); setContent { {Project}WearApp(appState) }; asks once for POST_NOTIFICATIONS on API 33 and later through ActivityResultContracts.RequestPermission; runs WearSnapshotWriter.followApprovals() under repeatOnLifecycle(STARTED); the same file's internal @Singleton WearSdkStarter holds the app's one initialize call in a synchronized lazy initializer, called by onCreate and by WearSnapshotFlushWorker; starts {Project}Sdk once, signed-out, with SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag()).getOrElse { LanguageTag.parse(\"en-GB\").getOrElse { error(\"Invalid default language tag\") } }, isWear = true); the SDK restores its own stored token, so the watch passes no deviceToken (S-52); onCreate and onNewIntent route the intent through IntentRouting.route into a WearLaunchRequest that the shell consumes once, after the auth gate and the nav host are ready, and the consumed routing extras are then removed"
 
 [[files.files]]
 path = "ui/{Project}WearApp.kt"
@@ -77,7 +77,7 @@ notes = "tile, notification and deep-link intents into a sealed destination; ids
 path = "auth/WearAuthGate.kt"
 role = "technical_adapter"
 sections = ["Implements", "Threading"]
-notes = "the display-only gate between the shell and a signed-out SDK: observes WearAuth and renders AuthState.DeviceCode (scannable QR from qrPayload + 8-char XXXX-XXXX userCode fallback, S-54) or AuthState.Pairing; never starts the SDK and never accepts a typed OTP or pairing code"
+notes = "the display-only gate between the shell and a signed-out SDK: observes WearAuth and renders AuthState.DeviceCode (scannable QR from qrPayload + 8-char XXXX-XXXX userCode fallback, S-54) or AuthState.Pairing; bounds waits by expiry, revalidates before polling and ends the original attempt in finally; never starts the SDK and never accepts a typed OTP or pairing code"
 
 [[files.files]]
 path = "auth/CompanionPairingAuth.kt"
@@ -95,7 +95,7 @@ notes = "the S-54 QR-bound WearAuth implementation over Account.beginDeviceAutho
 path = "auth/CompositeWearAuth.kt"
 role = "technical_adapter"
 sections = ["Implements", "Trust Boundary"]
-notes = "the WearAuth binding that attempts CompanionPairingAuth first and falls back to S-54 DeviceCodeAuth on Data Layer unavailability or protocol version mismatch"
+notes = "the WearAuth binding that attempts CompanionPairingAuth first and falls back to S-54 DeviceCodeAuth on Data Layer unavailability, protocol version mismatch or a refused non-retryable UNAUTHENTICATED token"
 
 [[files.files]]
 path = "auth/SdkWearSession.kt"
@@ -161,13 +161,13 @@ notes = "the one ongoing notification; carries ids only, uses OngoingActivity on
 path = "snapshot/WearSnapshotWriter.kt"
 role = "snapshot_writer"
 sections = ["Fields Written", "When It Writes", "What It Never Writes"]
-notes = "maps the SDK's public models to WearSnapshot and writes :wear:core:data on each flush, then calls :wear:tile's requestWearTileUpdate(context); followApprovals() flushes on every change of Circulation.pendingApprovals while MainActivity is started, and flushOnSignIn() writes one signed-in snapshot when SdkWearSession.signedIn() publishes the transition; requestFlush() enqueues the one unique flushNow (MainActivity.onStop calls it); signOut() is the snapshot half of the session reset: it cancels the unique flush and bumps a write epoch so an in-flight flush cannot write, then writes the empty snapshot under the write lock unless a write from that epoch or later committed; a flush whose read is Unauthenticated and a session check that settles signed-out reset the same way"
+notes = "maps the SDK's public models to WearSnapshot and writes :wear:core:data on each flush, then calls :wear:tile's requestWearTileUpdate(context); followApprovals() flushes on every change of Circulation.pendingApprovals while MainActivity is started, and flushOnSignIn() advances the epoch and writes one signed-in snapshot when SdkWearSession.signedIn() publishes the transition; requestFlush() enqueues the one unique flushNow (MainActivity.onStop calls it); signOut() is the snapshot half of the session reset: it cancels the unique flush and bumps a write epoch so an in-flight flush cannot write, then writes the empty snapshot under the write lock unless a write from that epoch or later committed; a signed-out session check also resets, while an Unauthenticated flush resets only if it atomically advances its own starting epoch"
 
 [[files.files]]
 path = "snapshot/WearSnapshotFlushWorker.kt"
 role = "snapshot_worker"
 sections = ["When It Writes", "What It Never Writes"]
-notes = "the one WorkManager Worker: a one-time flushNow when charging and on unmetered Wi-Fi; it reads WearSdkStarter and WearSnapshotWriter through a Hilt entry point, starts the SDK through WearSdkStarter.start() (a WorkManager process is often cold, and a no-op when the activity already started it), calls flush() and maps the real outcome to the WorkManager result (written: success; retryable SDK failure or failed store write: retry; refused for good: failure); it never starts a feature or a second worker"
+notes = "the one WorkManager Worker: a one-time flushNow when charging and on unmetered Wi-Fi; it reads WearSdkStarter and WearSnapshotWriter through a Hilt entry point, shares SDK startup through WearSdkStarter.awaitReady() (failure without a read on refusal or Failed), calls flush() only when Ready and maps the real outcome to the WorkManager result (written: success; retryable SDK failure or failed store write: retry; refused for good: failure); it never starts a feature or a second worker"
 
 [[files.files]]
 path = "build.gradle.kts"
@@ -194,7 +194,8 @@ role = "the res/ allow-list of :wear:app"
 strings = "res/values/strings.xml and res/values-{lang}/strings.xml: app_name (= {display_name}), shell labels, auth-gate strings; key prefix wear_ (the one resource whose value expands {display_name} is app_name)"
 themes = "res/values/themes.xml: Theme.{Project}Wear, a minimal black-only AppCompat theme (Theme.AppCompat.NoActionBar, no DayNight or light mode) for the per-app-language delegate; no phone widgets and the ONLY style XML in the watch"
 mipmap = "res/mipmap-anydpi/: the adaptive launcher icon only"
-no_other_res = "No dimens, colours, styles or layouts beyond the one theme and the icon; layouts are Compose (no XML layouts, section 5.3)."
+drawable = "res/drawable/ic_wear_ongoing.xml: the monochrome ongoing notification vector"
+no_other_res = "No dimens, colours, styles or layouts beyond the one theme and the two icons; layouts are Compose (no XML layouts, section 5.3)."
 
 [tests]
 root = "android/wear/app/src/test/kotlin/{project_package_path}/wear/app"
@@ -214,7 +215,7 @@ test_sdk_module = "@TestInstallIn(components = [SingletonComponent::class], repl
 [sdk_uses]
 rule = "The six sanctioned SDK uses of :wear:app; no other SDK call in :wear:app"
 uses = [
-  "MainActivity.kt's WearSdkStarter.start(), called by MainActivity.onCreate and by WearSnapshotFlushWorker in a cold process: {Project}Sdk.initialize(context, SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag()).getOrElse { LanguageTag.parse(\"en-GB\").getOrElse { error(\"Invalid default language tag\") } }, isWear = true)) once per process, signed-out; no deviceToken: the SDK restores its own stored token, so the watch never sees or passes one, and a later token is adopted through Account.adoptCompanionToken (S-52)",
+  "MainActivity.kt's WearSdkStarter.start(), called by MainActivity.onCreate and through awaitReady() by WearSnapshotFlushWorker: {Project}Sdk.initialize(context, SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag()).getOrElse { LanguageTag.parse(\"en-GB\").getOrElse { error(\"Invalid default language tag\") } }, isWear = true)) once per process, signed-out; no deviceToken: the SDK restores its own stored token, so the watch never sees or passes one, and a later token is adopted through Account.adoptCompanionToken (S-52)",
   "di/SdkModule reads every entry-object surface and {Project}Sdk.state off the object and provides them",
   "ui/{Project}WearAppState collects the injected StateFlow<SdkState> and the SDK's event flow for the gates",
   "platform/SdkForwardingLogger forwards each log field through Diagnostics.log",

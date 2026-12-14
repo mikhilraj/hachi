@@ -41,7 +41,7 @@ dispatchers = "MainDispatcherRule installs the TestDispatcher; the ViewModel's i
 turbine = "A Flow assertion uses Turbine's test { } so an emission is awaited, not slept for"
 state = "Assert the whole UiState value where it is small, or its distinguishing fields; never assert a Kotlin object's toString"
 effects = "Assert each UiEffect once and in order; a Channel's buffered effect is collected before the assertion"
-errors = "Cover an Outcome.Err for a retryable and a non-retryable SdkError and assert the rendered UiText plus the Retry flag"
+errors = "Collect uiState and await content before review and confirmation. A retryable refusal keeps reviewed content and emits one ShowMessage. A permanent refusal sets Failed without retry. Use the fake helpers, never an internal SDK opt-in."
 saved_state = "A SavedStateHandle test restores an id and asserts the ViewModel re-reads the model from the fake surface, not that it restored the old copy"
 
 [ui_rules]
@@ -67,38 +67,119 @@ check = """
 
 [example]
 code = '''
-import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+@OptIn(ExperimentalCoroutinesApi::class)
+internal class RenewalDetailViewModelTest {
 
-@Test
-fun `sign off emits NavigateBack when the SDK accepts`() = runTest {
-    val agent = FakeCirculation()
-    agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-    val viewModel = RenewalDetailViewModel(agent, mapper, errorMessages, logger, savedStateHandle)
+    @get:Rule
+    val mainDispatcherRule = MainDispatcherRule()
 
-    viewModel.effects.test {
-        viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
-        assertEquals(RenewalDetailUiEffect.NavigateBack, awaitItem())
-    }
-    assertEquals(1, agent.approveCalls.size)
-}
+    private val agent = FakeCirculation()
+    private val mapper = RenewalUiMapper(RelativeTimeFormatter(FakeClock(WearFixtures.NOW)))
+    private val errorMessages = ErrorMessageMapper()
+    private val logger = RecordingLogger()
+    private val savedState =
+        SavedStateHandle(mapOf(ARG_RENEWAL_ID to WearFixtures.APPROVAL_ID.value))
 
-@OptIn({Project}InternalApi::class)
-@Test
-fun `sign off shows a retryable error when the SDK is unavailable`() = runTest {
-    val agent = FakeCirculation()
-    agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-    agent.failNextWith(SdkError.Unavailable(ErrorCodes.OFFLINE))
-    val viewModel = RenewalDetailViewModel(agent, mapper, errorMessages, logger, savedStateHandle)
+    private fun viewModel() = RenewalDetailViewModel(
+        agent = agent,
+        mapper = mapper,
+        errorMessages = errorMessages,
+        logger = logger,
+        savedStateHandle = savedState,
+    )
 
-    viewModel.uiState.test {
-        var state = awaitItem()
-        while (state is RenewalDetailUiState.Loading) state = awaitItem()
+    private suspend fun awaitContent(
+        next: suspend () -> RenewalDetailUiState,
+    ): RenewalDetailUiState.Content {
+        var state = next()
+        while (state is RenewalDetailUiState.Loading) state = next()
         assertTrue(state is RenewalDetailUiState.Content)
-        viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
-        var failed = awaitItem()
-        while (failed is RenewalDetailUiState.Content) failed = awaitItem()
-        assertTrue((failed as RenewalDetailUiState.Failed).retryable)
-        cancelAndIgnoreRemainingEvents()
+        return state as RenewalDetailUiState.Content
+    }
+
+    @Test
+    fun `given a new screen when approvals load then content follows loading`() = runTest {
+        val viewModel = viewModel()
+        viewModel.uiState.test {
+            assertEquals(RenewalDetailUiState.Loading, awaitItem())
+            agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+            assertFalse(awaitContent { awaitItem() }.reviewed)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `given reviewed content when confirmed then approve once and navigate back`() = runTest {
+        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+        val viewModel = viewModel()
+        viewModel.uiState.test {
+            awaitContent { awaitItem() }
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            assertTrue(awaitContent { awaitItem() }.reviewed)
+            viewModel.effects.test {
+                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+                assertEquals(RenewalDetailUiEffect.NavigateBack, awaitItem())
+                expectNoEvents()
+            }
+            cancelAndIgnoreRemainingEvents()
+        }
+        assertEquals(listOf(WearFixtures.APPROVAL_ID), agent.approveCalls)
+    }
+
+    @Test
+    fun `given unreviewed content when confirmed then make no SDK call`() = runTest {
+        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+        val viewModel = viewModel()
+        viewModel.uiState.test {
+            assertFalse(awaitContent { awaitItem() }.reviewed)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            runCurrent()
+            assertTrue(agent.approveCalls.isEmpty())
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `given a review when offline then keep content and show one message`() = runTest {
+        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+        agent.failNextWithUnavailable(ErrorCodes.OFFLINE)
+        val viewModel = viewModel()
+        viewModel.uiState.test {
+            awaitContent { awaitItem() }
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            val reviewed = awaitContent { awaitItem() }
+            assertTrue(reviewed.reviewed)
+            viewModel.effects.test {
+                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+                assertEquals(
+                    RenewalDetailUiEffect.ShowMessage(errorMessages.map(ErrorCodes.OFFLINE)),
+                    awaitItem(),
+                )
+                runCurrent()
+                expectNoEvents()
+            }
+            assertEquals(reviewed, viewModel.uiState.value)
+            cancelAndIgnoreRemainingEvents()
+        }
+        assertEquals(listOf(WearFixtures.APPROVAL_ID), agent.approveCalls)
+        assertEquals(1, logger.lines.count { it.event == LogEvents.APPROVAL_DECISION_FAILED })
+    }
+
+    @Test
+    fun `given a review when refused permanently then fail without retry`() = runTest {
+        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+        agent.failNextWithNotFound(ErrorCodes.RENEWAL_REQUEST_NOT_FOUND)
+        val viewModel = viewModel()
+        viewModel.uiState.test {
+            awaitContent { awaitItem() }
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            assertTrue(awaitContent { awaitItem() }.reviewed)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            var state = awaitItem()
+            while (state is RenewalDetailUiState.Content) state = awaitItem()
+            assertFalse((state as RenewalDetailUiState.Failed).retryable)
+            cancelAndIgnoreRemainingEvents()
+        }
     }
 }
 '''

@@ -62,7 +62,9 @@ public class MainActivity : AppCompatActivity() {
         sdkStarter.start()
         if (savedInstanceState == null) requestNotificationPermission()
         lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) { snapshotWriter.followApprovals() }
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                if (sdkStarter.awaitReady()) snapshotWriter.followApprovals()
+            }
         }
         // A recreation restores the pending request it saved, never re-routing the current intent.
         launchRequest = if (savedInstanceState == null) {
@@ -116,12 +118,19 @@ internal class WearSdkStarter @Inject constructor(
     private val sdk: {Project}Sdk,
     private val logger: Logger,
 ) {
-    private val attempted = AtomicBoolean(false)
+    private val started: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        sdk.isInitialized || initializeSdk()
+    }
 
-    // The one SDK start: signed-out, once per process, whichever entry point reaches it first.
-    fun start() {
-        if (sdk.isInitialized || !attempted.compareAndSet(false, true)) return
-        when (
+    fun start(): Boolean = started
+
+    /** Waits for Ready or Failed after a successful start, outside the start lock. */
+    suspend fun awaitReady(): Boolean =
+        start() && sdk.state.first { it != SdkState.Starting } == SdkState.Ready
+
+    /** Starts signed-out with the device language and logs a synchronous failure once. */
+    private fun initializeSdk(): Boolean {
+        return when (
             val result = sdk.initialize(
                 context,
                 SdkConfig(
@@ -136,11 +145,14 @@ internal class WearSdkStarter @Inject constructor(
                 ),
             )
         ) {
-            is Outcome.Ok -> Unit
-            is Outcome.Err -> logger.error(
-                LogEvents.SDK_INIT_FAILED,
-                WearLogField.ErrorCode(result.error.code),
-            )
+            is Outcome.Ok -> true
+            is Outcome.Err -> {
+                logger.error(
+                    LogEvents.SDK_INIT_FAILED,
+                    WearLogField.ErrorCode(result.error.code),
+                )
+                false
+            }
         }
     }
 }
@@ -218,9 +230,9 @@ internal object IntentRouting {
 """
 notes = """
 `MainActivity.kt` is the one place the core starts: its `WearSdkStarter` holds the app's only
-`initialize` call behind an atomic once-per-process flag, and both `MainActivity.onCreate` and the
-snapshot flush worker in a cold WorkManager process call `start()`, so whichever runs first starts
-the core and the other returns at once. `onCreate` starts the core, asks once for
+`initialize` call in a synchronized lazy initializer. The activity and the worker share its
+result. Both wait for `SdkState.Ready` through `awaitReady()` before accessing approvals.
+`onCreate` starts the core, asks once for
 `POST_NOTIFICATIONS` on API 33 and later through `ActivityResultContracts.RequestPermission` (the
 ongoing run's notification needs it; a refusal only hides that notification), keeps
 `WearSnapshotWriter.followApprovals()` running with `repeatOnLifecycle(STARTED)` so the tile's
@@ -266,7 +278,7 @@ because the activity is platform-constructed. `IntentRouting` takes none: it is 
 [properties]
 visibility = "private for the activity's state; internal for the routing keys"
 mutability = "lateinit var for the three injected fields; one private Compose state var for the retained launch request"
-sdk_starter = "internal lateinit var sdkStarter: WearSdkStarter - the process's one guarded SDK start, called first in onCreate; WearSdkStarter (same file) holds the only initialize call, its {Project}Sdk and Logger, and an AtomicBoolean so the activity and a cold-process flush worker never both start the core"
+sdk_starter = "internal lateinit var sdkStarter: WearSdkStarter - the process's one guarded SDK start, called first in onCreate; WearSdkStarter (same file) holds the only initialize call, its {Project}Sdk and Logger, and a synchronized lazy start result shared by the activity and worker"
 notification_permission = "private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {} - the one POST_NOTIFICATIONS request on API 33 and later, launched on a fresh launch when the permission is not granted"
 extras = "the tile and notification extras keys come from :sdk:runtime constants; no key is spelled inline"
 launch_request = "private var launchRequest by mutableStateOf<WearLaunchRequest?>(null) - the validated tap the shell has not consumed; set by onCreate (from the launch intent, or on recreation from the request onSaveInstanceState saved under KEY_PENDING_LAUNCH) and onNewIntent through IntentRouting, cleared by onLaunchRequestHandled"
@@ -312,8 +324,14 @@ description = "Sets the new intent and routes it through the same IntentRouting.
 [[methods.common]]
 name = "start"
 visibility = "internal"
-signature = "fun WearSdkStarter.start()"
-description = "The app's one initialize call: returns at once when the SDK is initialised or another caller holds the AtomicBoolean start flag, otherwise starts the SDK signed-out with SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag, isWear = true) and logs a synchronous Err by code; MainActivity.onCreate and WearSnapshotFlushWorker.doWork call it"
+signature = "fun WearSdkStarter.start(): Boolean"
+description = "Shares one synchronous initialize result per process, starting signed-out unless already initialized and logging a synchronous Err once by code"
+
+[[methods.common]]
+name = "awaitReady"
+visibility = "internal"
+signature = "suspend fun WearSdkStarter.awaitReady(): Boolean"
+description = "Shares start() and suspends until Ready or Failed. A synchronous refusal or Failed returns false without reading a surface."
 
 [[methods.common]]
 name = "route"
@@ -347,7 +365,7 @@ window = "enableEdgeToEdge(); the theme draws the black background and the scaff
 locale = "AppCompatDelegate.setApplicationLocales is offered through the shell's language control; the activity is AppCompatActivity so the delegate exists below API 33 (L-58)"
 sdk_start = "WearSdkStarter.start(): sdk.initialize(context, SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag()).getOrElse { LanguageTag.parse(\"en-GB\").getOrElse { error(\"Invalid default language tag\") } }, isWear = true)) exactly once per process, signed-out, from onCreate or from the flush worker in a cold process; no deviceToken, because the SDK restores its own stored token (S-52)"
 notification_permission = "registerForActivityResult(ActivityResultContracts.RequestPermission()) launched for Manifest.permission.POST_NOTIFICATIONS on a fresh launch when Build.VERSION.SDK_INT >= TIRAMISU and checkSelfPermission is not granted; the request lives here and never in a screen (screens.toml [dependency_injection])"
-snapshot_follow = "lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { snapshotWriter.followApprovals() } }: the foreground snapshot write design-rules/data/snapshot.toml [snapshot_rules] writer requires"
+snapshot_follow = "lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { if (sdkStarter.awaitReady()) snapshotWriter.followApprovals() } }: the foreground snapshot write design-rules/data/snapshot.toml [snapshot_rules] writer requires"
 root = "setContent { {Project}WearApp(appState = rememberWearAppState()) }"
 auth_gate = "the root composable renders the gate from {Project}WearAppState; the activity never branches on auth state"
 notes = """
@@ -401,6 +419,7 @@ compose = [
     "androidx.lifecycle.Lifecycle",
     "androidx.lifecycle.lifecycleScope",
     "androidx.lifecycle.repeatOnLifecycle",
+    "kotlinx.coroutines.flow.first",
     "kotlinx.coroutines.launch",
 ]
 first_party = [
@@ -410,6 +429,7 @@ first_party = [
     "{project_package}.sdk.kernel.models.types.primitives.LanguageTag",
     "{project_package}.sdk.kernel.models.types.results.Outcome",
     "{project_package}.sdk.kernel.models.types.results.getOrElse",
+    "{project_package}.sdk.shared.common.api.models.SdkState",
     "{project_package}.sdk.shared.common.api.params.SdkConfig",
     "{project_package}.sdk.{Project}Sdk",
     "{project_package}.wear.BuildConfig",
@@ -434,7 +454,6 @@ external = [
     "dagger.hilt.android.AndroidEntryPoint",
     "dagger.hilt.android.qualifiers.ApplicationContext",
     "java.util.Locale",
-    "java.util.concurrent.atomic.AtomicBoolean",
     "javax.inject.Inject",
     "javax.inject.Singleton",
 ]
@@ -519,8 +538,8 @@ AppCompat delegate lets the shell change the UI locale, and AGP generates the lo
 
 ## SDK Start
 WearSdkStarter holds the one `sdk.initialize` call, signed-out, with the build's version name. The
-activity's `onCreate` and the snapshot flush worker in a cold process both call `start()`; an
-atomic flag lets the first caller in, so the SDK never starts twice in one process.
+activity and the snapshot flush worker share one synchronous start result and await Ready before
+collecting or flushing approvals.
 
 ## Auth Gate
 The activity leaves it to `{Project}WearApp`, which gates on the SDK-backed session check and shows
@@ -564,11 +583,13 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import dagger.hilt.android.AndroidEntryPoint
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import {project_package}.sdk.{Project}Sdk
 import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kernel.models.types.results.getOrElse
+import {project_package}.sdk.shared.common.api.models.SdkState
 import {project_package}.sdk.shared.common.api.params.SdkConfig
 import {project_package}.wear.BuildConfig
 import {project_package}.wear.app.navigation.IntentRouting
@@ -580,7 +601,6 @@ import {project_package}.wear.core.common.logging.LogEvents
 import {project_package}.wear.core.common.logging.Logger
 import {project_package}.wear.core.common.logging.WearLogField
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -686,7 +706,9 @@ public class MainActivity : AppCompatActivity() {
         if (savedInstanceState == null) requestNotificationPermission()
         // While started, every change of the SDK's approvals rewrites the tile's snapshot.
         lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) { snapshotWriter.followApprovals() }
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                if (sdkStarter.awaitReady()) snapshotWriter.followApprovals()
+            }
         }
 
         // A recreation restores the pending request it saved, never re-routing the current intent.
@@ -839,9 +861,9 @@ private const val KEY_PENDING_LAUNCH: String = "wear_pending_launch"
  *
  * Purpose: The core starts once per process, signed-out, with the build's version name and the
  * device language, from whichever entry point reaches it first: the activity when the member opens
- * the app, or the snapshot flush worker when WorkManager starts a cold process to run it. An atomic
- * flag lets exactly one caller in and a started SDK is left alone, so neither a recreated activity
- * nor a concurrent flush calls `initialize` again and gets `Conflict`. The start carries
+ * the app, or the snapshot flush worker when WorkManager starts a cold process. A synchronized
+ * lazy initializer shares the result, including a refusal. The worker and the foreground
+ * approvals collector wait for Ready before reading the SDK. The start carries
  * `SdkConfig.isWear = true` (S-52); the SDK restores its own stored token, so no `deviceToken` is
  * passed.
  *
@@ -851,16 +873,16 @@ private const val KEY_PENDING_LAUNCH: String = "wear_pending_launch"
  * - `logger`: the app logger, which records a synchronous start failure by its code
  *
  * Provides:
- * - `start()`: the one guarded start, safe from any entry point and any thread
+ * - `start()`: the shared start result, safe from any entry point and any thread
+ * - `awaitReady()`: starts if necessary and suspends until startup resolves
  *
  * State Held:
- * - `attempted`: set by the first caller, so the SDK is asked to start at most once
+ * - `started`: the shared acceptance or refusal of the synchronous start
  *
  * Lifecycle: A Hilt `@Singleton` for the app process, built on its first injection; process death
  * drops it with the SDK.
  *
- * Threading: Safe from any thread: the flag is atomic, and `initialize` does only fast local work
- * before it moves the core's start-up off the calling thread.
+ * Threading: Only fast local work is synchronized. The SDK finishes startup asynchronously.
  *
  * Implements: N/A; the activity and the flush worker share it, and no port stands in front of it.
  *
@@ -884,34 +906,34 @@ internal class WearSdkStarter
          * @ApplicationContext; read on the caller's thread; never null, the process's own */
         @ApplicationContext private val context: Context,
         /** The SDK entry object whose initialize runs here and nowhere else; the {Project}Sdk
-         * object from SdkModule; called under the start flag; never null, one per process */
+         * object from SdkModule; called under the start lock; never null, one per process */
         private val sdk: {Project}Sdk,
         /** The app logger that records a refused start by its registry code; a Logger bound by
          * AppModule; called on the caller's thread; never null, one per process */
         private val logger: Logger,
     ) {
-        /** Set by the first caller of start(), so initialize runs at most once per process. */
-        private val attempted = AtomicBoolean(false)
+        /** The synchronous start result shared by the activity and worker. */
+        private val started: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            sdk.isInitialized || initializeSdk()
+        }
 
         /**
-         * Starts the SDK once for this process; every later call returns at once.
+         * Shares the synchronous SDK start result across all callers.
          *
-         * Purpose: The app's only `initialize` call. It returns at once when the SDK is already
-         * started or another caller is starting it, so the activity and a cold-process flush worker
-         * can both call it first. Otherwise it starts the SDK signed-out with the build's version
-         * name, the device language (en-GB when the device tag is not one) and `isWear = true`, and
-         * logs a synchronous refusal by its code; the asynchronous outcome is the SDK's state.
+         * Purpose: The activity and the flush worker may race to start a cold process. Both
+         * receive the same result once the SDK accepts or refuses initialization. A caller that
+         * needs a surface must also wait for asynchronous startup through `awaitReady()`.
          *
          * Parameters:
          * - None: the context, the entry object and the logger are the starter's own
          *
-         * Returns: Unit; a surface call made afterwards waits for the SDK to be ready.
+         * Returns: True if already initialized or accepted, false on a synchronous refusal.
          *
-         * State Changes: Sets `attempted` and starts the SDK on the first call in a process.
+         * State Changes: Caches the first result for the process.
          *
-         * Threading: Any thread; the flag decides the one caller, and the start never blocks.
+         * Threading: Only the fast local initialize call runs under the lazy initializer lock.
          *
-         * Errors: A synchronous start `Err` is logged by code; the gates show the failure state.
+         * Errors: Logs a synchronous refusal once by code.
          *
          * Generics: None
          *
@@ -925,9 +947,15 @@ internal class WearSdkStarter
          * Related_tickets: N/A
          */
 
-        fun start() {
-            if (sdk.isInitialized || !attempted.compareAndSet(false, true)) return
-            when (
+        fun start(): Boolean = started
+
+        /** Waits for Ready or Failed after a successful start, outside the start lock. */
+        suspend fun awaitReady(): Boolean =
+            start() && sdk.state.first { it != SdkState.Starting } == SdkState.Ready
+
+        /** Starts signed-out with the device language and logs a synchronous failure once. */
+        private fun initializeSdk(): Boolean {
+            return when (
                 val result =
                     sdk.initialize(
                         context,
@@ -945,12 +973,14 @@ internal class WearSdkStarter
                         ),
                     )
             ) {
-                is Outcome.Ok -> Unit
-                is Outcome.Err ->
+                is Outcome.Ok -> true
+                is Outcome.Err -> {
                     logger.error(
                         LogEvents.SDK_INIT_FAILED,
                         WearLogField.ErrorCode(result.error.code),
                     )
+                    false
+                }
             }
         }
     }

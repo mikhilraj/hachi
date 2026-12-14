@@ -54,35 +54,37 @@ check = """
 
 [example]
 code = '''
-@HiltViewModel
-internal class RenewalDetailViewModel @Inject constructor(
-    private val agent: Circulation,
-    private val mapper: RenewalUiMapper,
-    savedStateHandle: SavedStateHandle,
-) : ViewModel() {
-    private val approvalId: ApprovalId = ApprovalId(checkNotNull(savedStateHandle[ARG_RENEWAL_ID]))
-    private val _contentState = MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
-    val uiState: StateFlow<RenewalDetailUiState> =
-        _contentState.stateIn(
-            viewModelScope, SharingStarted.WhileSubscribed(5_000),
-            RenewalDetailUiState.Loading,
-        )
+// RenewalDetailViewModel event handlers. See presentation/viewmodels.toml for state and errors.
+fun onEvent(event: RenewalDetailUiEvent) {
+    when (event) {
+        RenewalDetailUiEvent.ReviewCompleted -> markReviewed()
+        RenewalDetailUiEvent.HoldConfirmed -> submit(approve = true)
+        RenewalDetailUiEvent.DenyClicked -> submit(approve = false)
+        RenewalDetailUiEvent.RetryClicked -> retries.update { it + 1 }
+    }
+}
 
-    private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
-    val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
+private fun markReviewed() {
+    contentState.update { state -> state.withReviewed() }
+}
 
-    fun onEvent(event: RenewalDetailUiEvent) {
-        when (event) {
-            RenewalDetailUiEvent.ReviewCompleted -> _contentState.update { it.withReviewed() }
-            RenewalDetailUiEvent.HoldConfirmed -> viewModelScope.launch {
-                if (agent.approveStep(approvalId) is Outcome.Ok) {
-                    _effects.send(RenewalDetailUiEffect.NavigateBack)
-                }
+private fun submit(approve: Boolean) {
+    val current = contentState.value
+    if (current !is RenewalDetailUiState.Content || current.approvalId != approvalId) {
+        return
+    }
+    if (approve && !current.reviewed) return
+    if (!submitting.compareAndSet(expect = false, update = true)) return
+    viewModelScope.launch {
+        try {
+            val result =
+                if (approve) agent.approveStep(approvalId) else agent.denyStep(approvalId)
+            when (result) {
+                is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
+                is Outcome.Err -> onDecisionFailed(result.error)
             }
-            RenewalDetailUiEvent.DenyClicked -> viewModelScope.launch { agent.denyStep(approvalId) }
-            RenewalDetailUiEvent.RetryClicked -> viewModelScope.launch {
-                _contentState.value = mapper.toState(agent.pendingApprovals.first(), approvalId)
-            }
+        } finally {
+            submitting.value = false
         }
     }
 }
