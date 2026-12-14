@@ -2,6 +2,7 @@ use std::env;
 use std::fs::File;
 use std::io;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Maximum bytes captured per subprocess output stream (stdout and stderr independently).
@@ -21,6 +22,9 @@ pub const ENV_GIT_TIMEOUT_SECS: &str = "HACHI_GIT_TIMEOUT_SECS";
 
 /// Grace window to collect drained pipe buffers after killing a timed-out process group.
 const TIMEOUT_DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+/// How often a cancellable wait rechecks its flag while a child produces no output.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Git repository-context environment variables a caller's git hook or worktree can export.
 ///
@@ -62,6 +66,9 @@ pub struct BoundedOutput {
     pub stdout_pipe_timed_out: bool,
     pub stderr_pipe_timed_out: bool,
     pub timed_out: bool,
+    /// The caller set the cancellation flag. The child (and, on Unix, its process group) was
+    /// killed and this returns without waiting for the timeout. Never combined with `timed_out`.
+    pub cancelled: bool,
 }
 
 /// Resolve a positive timeout duration in seconds from `env_var`, clamped to `MAX_TIMEOUT_SECS`.
@@ -96,10 +103,32 @@ pub fn run_command_bounded(
     timeout: Duration,
     max_bytes: usize,
 ) -> io::Result<BoundedOutput> {
+    pipe_command(cmd);
+    imp::run(cmd, deadline_after(timeout), max_bytes, None)
+}
+
+/// Like [`run_command_bounded`], but `cancel` is polled alongside the timeout.
+///
+/// When `cancel` becomes set, the child is killed the same way as at the deadline (on Unix the
+/// whole process group, so descendants die with it) and the result has `cancelled` set.
+pub(crate) fn run_command_bounded_cancellable(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+) -> io::Result<BoundedOutput> {
+    pipe_command(cmd);
+    imp::run(cmd, deadline_after(timeout), max_bytes, Some(cancel))
+}
+
+fn pipe_command(cmd: &mut Command) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    imp::run(cmd, deadline_after(timeout), max_bytes)
+}
+
+fn cancel_requested(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
 }
 
 /// Like [`run_command_bounded`], but the child reads its standard input from `input` and writes
@@ -116,7 +145,7 @@ pub fn run_command_with_files(
     cmd.stdin(Stdio::from(input))
         .stdout(Stdio::from(output))
         .stderr(Stdio::piped());
-    imp::run(cmd, deadline_after(timeout), max_stderr_bytes)
+    imp::run(cmd, deadline_after(timeout), max_stderr_bytes, None)
 }
 
 /// Make `SIGHUP`, `SIGINT` and `SIGTERM` kill and reap every child process group this process
@@ -184,15 +213,27 @@ mod imp {
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     use std::process::{Command, ExitStatus};
+    use std::sync::atomic::AtomicBool;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{BoundedOutput, Capture, TIMEOUT_DRAIN_GRACE};
+    use super::{BoundedOutput, CANCEL_POLL, Capture, TIMEOUT_DRAIN_GRACE, cancel_requested};
+
+    /// Why supervision of a child stopped before it had been reaped.
+    enum RunEnd {
+        /// Both pipes closed and the direct child has exited.
+        Exited,
+        /// The deadline passed while the child or a pipe was still open.
+        Deadline,
+        /// The cancellation flag was set while the child or a pipe was still open.
+        Cancelled,
+    }
 
     pub(super) fn run(
         cmd: &mut Command,
         deadline: Instant,
         max_bytes: usize,
+        cancel: Option<&AtomicBool>,
     ) -> io::Result<BoundedOutput> {
         cmd.process_group(0);
         // Until the registration is released (just before the child is reaped), a termination
@@ -212,24 +253,28 @@ mod imp {
         // group leader keeps its PID, and therefore the group ID, reserved, so the group can
         // still be signalled safely at the deadline when the leader exited early and left
         // descendants holding the streams.
-        let supervised =
-            drain_pipes(&mut pipes, &mut captures, max_bytes, deadline).and_then(|()| {
-                if pipes.iter().all(Option::is_none) {
-                    wait_for_exit(pid, deadline)
-                } else {
-                    Ok(false)
+        let supervised = drain_pipes(&mut pipes, &mut captures, max_bytes, deadline, cancel)
+            .and_then(|stop| match stop {
+                RunEnd::Cancelled | RunEnd::Deadline => Ok(stop),
+                RunEnd::Exited => {
+                    if pipes.iter().all(Option::is_none) {
+                        wait_for_exit(pid, deadline, cancel)
+                    } else {
+                        Ok(RunEnd::Deadline)
+                    }
                 }
             });
 
-        let supervision_error = match supervised {
-            Ok(true) => {
+        let (supervision_error, cancelled) = match supervised {
+            Ok(RunEnd::Exited) => {
                 // The child has exited but is not reaped, so its group ID is still reserved. It is
                 // reaped by the registration's one cleanup owner (see `Registration::finish`).
                 let status = registration.finish(|| child.wait())?;
-                return Ok(build_output(status, captures, false));
+                return Ok(build_output(status, captures, false, false));
             }
-            Ok(false) => None,
-            Err(err) => Some(err),
+            Ok(RunEnd::Cancelled) => (None, true),
+            Ok(RunEnd::Deadline) => (None, false),
+            Err(err) => (Some(err), false),
         };
 
         // `ECHILD` from `waitid` (during supervision, or asked once more now) means the child is
@@ -266,11 +311,17 @@ mod imp {
             &mut captures,
             max_bytes,
             Instant::now() + TIMEOUT_DRAIN_GRACE,
+            None,
         );
-        Ok(build_output(status, captures, true))
+        Ok(build_output(status, captures, !cancelled, cancelled))
     }
 
-    fn build_output(status: ExitStatus, captures: [Capture; 2], timed_out: bool) -> BoundedOutput {
+    fn build_output(
+        status: ExitStatus,
+        captures: [Capture; 2],
+        timed_out: bool,
+        cancelled: bool,
+    ) -> BoundedOutput {
         let [stdout, stderr] = captures;
         BoundedOutput {
             status,
@@ -281,17 +332,21 @@ mod imp {
             stdout_pipe_timed_out: !stdout.eof,
             stderr_pipe_timed_out: !stderr.eof,
             timed_out,
+            cancelled,
         }
     }
 
-    /// Read both streams on the calling thread until each reaches end-of-file or `deadline`
-    /// passes. A stream that reached end-of-file is closed and its slot set to `None`.
+    /// Read both streams on the calling thread until each reaches end-of-file, `deadline`
+    /// passes, or `cancel` is set. A stream that reached end-of-file is closed and its slot set
+    /// to `None`. [`RunEnd::Exited`] here means the pipes are closed, not that the child has
+    /// been reaped; the caller then waits for the exit.
     fn drain_pipes(
         pipes: &mut [Option<File>; 2],
         captures: &mut [Capture; 2],
         max_bytes: usize,
         deadline: Instant,
-    ) -> io::Result<()> {
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<RunEnd> {
         let mut buf = [0u8; 8192];
         loop {
             let mut fds = [libc::pollfd {
@@ -310,14 +365,20 @@ mod imp {
                 }
             }
             if open == 0 {
-                return Ok(());
+                return Ok(RunEnd::Exited);
+            }
+            if cancel_requested(cancel) {
+                return Ok(RunEnd::Cancelled);
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Ok(());
+                return Ok(RunEnd::Deadline);
             }
-            let timeout_ms = remaining.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+            let mut timeout_ms = remaining.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+            if cancel.is_some() {
+                timeout_ms = timeout_ms.min(i32::try_from(CANCEL_POLL.as_millis()).unwrap_or(50));
+            }
             // SAFETY: `fds[..open]` holds initialized `pollfd` entries whose descriptors are
             // owned by `pipes` and stay open for the duration of the call.
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), open as libc::nfds_t, timeout_ms) };
@@ -349,19 +410,32 @@ mod imp {
         }
     }
 
-    /// Poll until the direct child `pid` has exited, without reaping it, or until `deadline`;
-    /// `false` means it is still running.
-    fn wait_for_exit(pid: u32, deadline: Instant) -> io::Result<bool> {
+    /// Poll until the direct child `pid` has exited, without reaping it, or until `deadline` or
+    /// `cancel`. [`RunEnd::Exited`] means it has exited.
+    fn wait_for_exit(
+        pid: u32,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<RunEnd> {
         let mut poll_ms = 1u64;
         loop {
+            if cancel_requested(cancel) {
+                return Ok(RunEnd::Cancelled);
+            }
             if has_exited(pid)? {
-                return Ok(true);
+                return Ok(RunEnd::Exited);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Ok(false);
+                return Ok(RunEnd::Deadline);
             }
-            thread::sleep(remaining.min(Duration::from_millis(poll_ms)));
+            let slice = remaining.min(Duration::from_millis(poll_ms));
+            let slice = if cancel.is_some() {
+                slice.min(CANCEL_POLL)
+            } else {
+                slice
+            };
+            thread::sleep(slice);
             poll_ms = (poll_ms * 2).min(25);
         }
     }
@@ -940,11 +1014,12 @@ use portable as imp;
 mod portable {
     use std::io::{self, Read};
     use std::process::{Child, Command, ExitStatus};
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{BoundedOutput, Capture, TIMEOUT_DRAIN_GRACE};
+    use super::{BoundedOutput, Capture, TIMEOUT_DRAIN_GRACE, cancel_requested};
 
     /// One read from output stream `.0`: a chunk, or `None` at end-of-file.
     type Chunk = (usize, Option<Vec<u8>>);
@@ -957,6 +1032,7 @@ mod portable {
         cmd: &mut Command,
         deadline: Instant,
         max_bytes: usize,
+        cancel: Option<&AtomicBool>,
     ) -> io::Result<BoundedOutput> {
         let mut child = cmd.spawn()?;
         let mut captures = [Capture::default(), Capture::default()];
@@ -975,7 +1051,10 @@ mod portable {
 
         let mut status = None;
         let mut poll = Duration::from_millis(1);
-        let timed_out = loop {
+        let (timed_out, cancelled) = loop {
+            if cancel_requested(cancel) {
+                break (false, true);
+            }
             if status.is_none() {
                 status = match child.try_wait() {
                     Ok(status) => status,
@@ -986,11 +1065,11 @@ mod portable {
                 };
             }
             if status.is_some() && captures.iter().all(|c| c.eof) {
-                break false;
+                break (false, false);
             }
             let now = Instant::now();
             if now >= deadline {
-                break true;
+                break (true, false);
             }
             let wait = (deadline - now).min(poll);
             if captures.iter().all(|c| c.eof) {
@@ -1004,10 +1083,10 @@ mod portable {
         };
 
         let status = match status {
-            Some(status) => status,
-            None => kill_and_wait(&mut child)?,
+            Some(status) if !cancelled => status,
+            _ => kill_and_wait(&mut child)?,
         };
-        if timed_out {
+        if timed_out || cancelled {
             // Collect what the readers still deliver from the killed child.
             let grace_end = Instant::now() + TIMEOUT_DRAIN_GRACE;
             while !captures.iter().all(|c| c.eof) {
@@ -1028,6 +1107,7 @@ mod portable {
             stdout_pipe_timed_out: !stdout.eof,
             stderr_pipe_timed_out: !stderr.eof,
             timed_out,
+            cancelled,
         })
     }
 
@@ -1303,6 +1383,75 @@ mod tests {
         assert_eq!(out.stderr, b"err");
         assert!(!out.stdout_truncated && !out.stderr_truncated);
         assert!(!out.stdout_pipe_timed_out && !out.stderr_pipe_timed_out);
+        assert!(!out.cancelled);
+    }
+
+    #[test]
+    fn a_cancel_flag_kills_the_child_and_its_process_group() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hachi-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let script = dir.join("sleep.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\necho $$ > \"$1/child\"\nsleep 30 &\necho $! > \"$1/grand\"\nsleep 30\n",
+        )
+        .expect("write script");
+        let flag = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let (flag, dir) = (Arc::clone(&flag), dir.clone());
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    if dir.join("child").is_file() && dir.join("grand").is_file() {
+                        flag.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let started = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.arg(&script).arg(&dir);
+        let out =
+            super::run_command_bounded_cancellable(&mut cmd, Duration::from_secs(60), 1024, &flag)
+                .expect("run");
+        watcher.join().expect("watcher");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancel took {:?}",
+            started.elapsed()
+        );
+        assert!(out.cancelled, "the run was not reported cancelled");
+        assert!(!out.timed_out, "a cancel was reported as a timeout");
+        let pid_of = |name: &str| {
+            fs::read_to_string(dir.join(name))
+                .unwrap_or_default()
+                .trim()
+                .parse::<i32>()
+                .expect(name)
+        };
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && (alive(pid_of("child")) || alive(pid_of("grand"))) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(pid_of("child")), "the child survived cancellation");
+        assert!(
+            !alive(pid_of("grand")),
+            "a grandchild survived cancellation"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1537,8 +1686,13 @@ mod tests {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
         let start = Instant::now();
-        let out = portable::run(&mut cmd, Instant::now() + Duration::from_millis(300), 1024)
-            .expect("run");
+        let out = portable::run(
+            &mut cmd,
+            Instant::now() + Duration::from_millis(300),
+            1024,
+            None,
+        )
+        .expect("run");
         let elapsed = start.elapsed();
 
         assert!(
@@ -1564,8 +1718,13 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let out =
-            portable::run(&mut cmd, Instant::now() + Duration::from_secs(10), 1024).expect("run");
+        let out = portable::run(
+            &mut cmd,
+            Instant::now() + Duration::from_secs(10),
+            1024,
+            None,
+        )
+        .expect("run");
         assert!(!out.timed_out);
         assert_eq!(out.status.code(), Some(4));
         assert_eq!(out.stdout, b"out");
@@ -1597,8 +1756,13 @@ mod tests {
             .stderr(Stdio::piped());
         let cpu_before = thread_cpu_time();
         let start = Instant::now();
-        let out =
-            portable::run(&mut cmd, Instant::now() + Duration::from_secs(10), 1024).expect("run");
+        let out = portable::run(
+            &mut cmd,
+            Instant::now() + Duration::from_secs(10),
+            1024,
+            None,
+        )
+        .expect("run");
         let (elapsed, cpu) = (start.elapsed(), thread_cpu_time() - cpu_before);
         assert!(!out.timed_out);
         assert_eq!(out.status.code(), Some(3));
@@ -1617,8 +1781,13 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let start = Instant::now();
-        let out = portable::run(&mut cmd, Instant::now() + Duration::from_millis(300), 4096)
-            .expect("run");
+        let out = portable::run(
+            &mut cmd,
+            Instant::now() + Duration::from_millis(300),
+            4096,
+            None,
+        )
+        .expect("run");
         let elapsed = start.elapsed();
         assert!(out.timed_out);
         assert!(out.stdout_truncated);

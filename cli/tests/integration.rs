@@ -2876,7 +2876,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         serde_json::from_str(ctx_legacy["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(l1_json["resolution_mode"], "legacy-subtree");
 
-    // Failing gate returns `isError: false` with structured `passed: false` and `exit_code: 1`.
+    // Failing gate returns `isError: true` with structured `passed: false` and `exit_code: 1`.
     let fail_gate = call(
         &mut stdin,
         &mut reader,
@@ -2884,7 +2884,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         "hachi_run_gates",
         json!({ "repo_path": legacy_app.display().to_string(), "gate": "boundaries" }),
     );
-    assert_eq!(fail_gate["result"]["isError"], false);
+    assert_eq!(fail_gate["result"]["isError"], true);
     let g1_json: Value =
         serde_json::from_str(fail_gate["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(g1_json["passed"], false);
@@ -2968,7 +2968,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         "hachi_run_gates",
         json!({ "repo_path": legacy_app.display().to_string(), "gate": "rename-check" }),
     );
-    assert_eq!(timeout_gate["result"]["isError"], false);
+    assert_eq!(timeout_gate["result"]["isError"], true);
     let g3_json: Value = serde_json::from_str(
         timeout_gate["result"]["content"][0]["text"]
             .as_str()
@@ -3358,7 +3358,7 @@ fn timeout_kills_grandchild_process_group_without_hanging_on_pipes() {
         "grandchild pipe hang! timed-out gate took {elapsed:?} (expected < 3s)"
     );
     let resp: Value = serde_json::from_str(&line).expect("decode resp");
-    assert_eq!(resp["result"]["isError"], false);
+    assert_eq!(resp["result"]["isError"], true);
     let gate_json: Value =
         serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(gate_json["passed"], false);
@@ -8250,19 +8250,32 @@ fn every_response_line_stays_within_the_wire_limit_after_escaping() {
         );
     }
 
-    let single: Value = serde_json::from_slice(lines[1]).expect("JSON");
-    assert_eq!(single["id"], 1);
+    // Initialize is answered before any tool runs. The two tool frames run concurrently, so
+    // their response lines are matched by shape rather than by arrival order.
+    let init: Value = serde_json::from_slice(lines[0]).expect("JSON");
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    let frames: Vec<Value> = lines[1..]
+        .iter()
+        .map(|line| serde_json::from_slice(line).expect("JSON"))
+        .collect();
+    let single = frames
+        .iter()
+        .find(|frame| frame.get("id") == Some(&json!(1)))
+        .expect("the single tool response");
     assert_eq!(
         single["result"]["isError"], true,
         "an oversized frame was sent"
     );
     assert!(
-        tool_text(&single).contains("byte limit"),
+        tool_text(single).contains("byte limit"),
         "{}",
-        tool_text(&single)
+        tool_text(single)
     );
 
-    let batch: Value = serde_json::from_slice(lines[2]).expect("JSON");
+    let batch = frames
+        .iter()
+        .find(|frame| frame.is_array())
+        .expect("the batch response");
     let members = batch.as_array().expect("batch array");
     assert_eq!(members.len(), 3, "every request in the batch is answered");
     for (member, id) in members.iter().zip(&batch_ids) {
@@ -10546,4 +10559,383 @@ fn mcp_help_states_the_command_reads_no_repository_and_commands_keep_repo_dir() 
             String::from_utf8_lossy(&out.stdout)
         );
     }
+}
+
+#[cfg(unix)]
+fn terminate_mcp(child: &mut std::process::Child) {
+    let pid = i32::try_from(child.id()).unwrap_or(-1);
+    if pid > 0 {
+        // SAFETY: `pid` is this test's own child. SIGTERM runs hachi's handler, which reaps the
+        // gate process group before hachi itself exits.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+struct McpChild {
+    child: Option<std::process::Child>,
+}
+
+#[cfg(unix)]
+impl McpChild {
+    fn spawn(
+        configure: impl FnOnce(&mut Command),
+    ) -> (
+        Self,
+        std::process::ChildStdin,
+        BufReader<std::process::ChildStdout>,
+    ) {
+        let mut cmd = Command::new(hachi_bin());
+        cmd.env_remove("HACHI_LOCAL_PATH")
+            .env_remove("HACHI_OFFLINE")
+            .env_remove("HACHI_PYTHON");
+        configure(&mut cmd);
+        let mut child = cmd
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn hachi mcp");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        (Self { child: Some(child) }, stdin, stdout)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for McpChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            terminate_mcp(child);
+        }
+    }
+}
+
+/// Wait until `reader` can deliver a line, or return `None` when `limit` passes with none.
+#[cfg(unix)]
+fn read_mcp_line(
+    reader: &mut BufReader<std::process::ChildStdout>,
+    limit: std::time::Duration,
+) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    let mut pollfd = libc::pollfd {
+        fd: reader.get_ref().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: one pollfd for a descriptor this test owns, for the duration of the call.
+    let ready = loop {
+        let ready = unsafe { libc::poll(&mut pollfd, 1, millis) };
+        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        break ready;
+    };
+    if ready <= 0 {
+        return None;
+    }
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read response");
+    if line.is_empty() { None } else { Some(line) }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks whether `pid` can be signalled. A zombie still counts as
+    // alive until it is reaped; `ESRCH` means it is gone.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[cfg(unix)]
+fn wait_until_dead(pid: i32) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if !process_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    !process_alive(pid)
+}
+
+#[cfg(unix)]
+#[test]
+fn ping_returns_while_a_slow_gate_is_still_running() {
+    let tmp = TempDir::new("mcp-ping-during-gate");
+    let app = tmp.path().join("app");
+    let signals = tmp.path().join("signals");
+    fs::create_dir_all(&signals).expect("mkdir signals");
+    write_legacy_app(
+        &app,
+        &[(
+            "check_boundaries.sh",
+            "#!/usr/bin/env bash\ntouch \"$HACHI_TEST_GATE_SIGNAL_DIR/started\"\nwhile [ ! -e \"$HACHI_TEST_GATE_SIGNAL_DIR/release\" ]; do sleep 0.05; done\necho done\n",
+        )],
+    );
+    run_git(&app, &["init", "--quiet"]);
+
+    let (mut session, mut stdin, mut reader) = McpChild::spawn(|cmd| {
+        cmd.env("HACHI_TEST_GATE_SIGNAL_DIR", &signals)
+            .env("HACHI_GATE_TIMEOUT_SECS", "30");
+    });
+    mcp_handshake(&mut stdin, &mut reader);
+
+    let gate = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "hachi_run_gates",
+            "arguments": { "repo_path": app.display().to_string(), "gate": "boundaries" }
+        }
+    });
+    writeln!(stdin, "{gate}").expect("write gate");
+    stdin.flush().expect("flush gate");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !signals.join("started").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the slow gate never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let ping = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" });
+    let sent = std::time::Instant::now();
+    writeln!(stdin, "{ping}").expect("write ping");
+    stdin.flush().expect("flush ping");
+    let line = read_mcp_line(&mut reader, std::time::Duration::from_millis(500))
+        .expect("ping produced no response within 500ms");
+    let elapsed = sent.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "ping took {elapsed:?} while a gate was running"
+    );
+    assert!(
+        !signals.join("release").exists(),
+        "ping was only answered after the gate was released"
+    );
+    let pong: Value = serde_json::from_str(&line).expect("decode ping");
+    assert_eq!(pong["id"], 2, "expected the ping response, got {pong}");
+    assert!(pong.get("result").is_some(), "{pong}");
+
+    fs::write(signals.join("release"), "").expect("release the gate");
+    let gate_line = read_mcp_line(&mut reader, std::time::Duration::from_secs(10))
+        .expect("the gate response never arrived");
+    let gate_resp: Value = serde_json::from_str(&gate_line).expect("decode gate");
+    assert_eq!(gate_resp["id"], 1, "{gate_resp}");
+    assert_eq!(gate_resp["result"]["isError"], false, "{gate_resp}");
+    let report: Value = serde_json::from_str(tool_text(&gate_resp)).expect("gate json");
+    assert_eq!(report["passed"], true, "{report}");
+    assert_eq!(report["gate"], "boundaries");
+
+    drop(stdin);
+    let mut child = session.child.take().expect("child");
+    assert!(child.wait().expect("wait mcp").success());
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_gate_kills_its_process_group_and_skips_the_response() {
+    let tmp = TempDir::new("mcp-cancel-gate");
+    let app = tmp.path().join("app");
+    let signals = tmp.path().join("signals");
+    fs::create_dir_all(&signals).expect("mkdir signals");
+    write_legacy_app(
+        &app,
+        &[(
+            "check_boundaries.sh",
+            "#!/usr/bin/env bash\nset +m\necho $$ > \"$HACHI_TEST_GATE_SIGNAL_DIR/child\"\nsleep 120 &\necho $! > \"$HACHI_TEST_GATE_SIGNAL_DIR/grand\"\ntouch \"$HACHI_TEST_GATE_SIGNAL_DIR/started\"\nwait\n",
+        )],
+    );
+    run_git(&app, &["init", "--quiet"]);
+
+    let (mut session, mut stdin, mut reader) = McpChild::spawn(|cmd| {
+        cmd.env("HACHI_TEST_GATE_SIGNAL_DIR", &signals)
+            .env("HACHI_GATE_TIMEOUT_SECS", "60");
+    });
+    mcp_handshake(&mut stdin, &mut reader);
+
+    let gate = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "hachi_run_gates",
+            "arguments": { "repo_path": app.display().to_string(), "gate": "boundaries" }
+        }
+    });
+    writeln!(stdin, "{gate}").expect("write gate");
+    stdin.flush().expect("flush gate");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !signals.join("started").is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the gate never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let pid_of = |name: &str| {
+        fs::read_to_string(signals.join(name))
+            .unwrap_or_default()
+            .trim()
+            .parse::<i32>()
+            .unwrap_or_else(|_| panic!("missing {name} pid"))
+    };
+    let (child_pid, grand_pid) = (pid_of("child"), pid_of("grand"));
+
+    let cancel = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 7, "reason": "stop" }
+    });
+    writeln!(stdin, "{cancel}").expect("write cancel");
+    stdin.flush().expect("flush cancel");
+    assert!(
+        wait_until_dead(child_pid),
+        "gate child {child_pid} survived cancel"
+    );
+    assert!(
+        wait_until_dead(grand_pid),
+        "gate grandchild {grand_pid} survived cancel"
+    );
+
+    let ping = json!({ "jsonrpc": "2.0", "id": 8, "method": "ping" });
+    writeln!(stdin, "{ping}").expect("write ping");
+    stdin.flush().expect("flush ping");
+    let line = read_mcp_line(&mut reader, std::time::Duration::from_secs(2))
+        .expect("the session did not answer ping after cancellation");
+    let pong: Value = serde_json::from_str(&line).expect("decode ping");
+    assert_eq!(
+        pong["id"], 8,
+        "cancelled gate still produced a response: {pong}"
+    );
+    assert!(pong.get("result").is_some(), "{pong}");
+    assert!(
+        read_mcp_line(&mut reader, std::time::Duration::from_millis(400)).is_none(),
+        "a response arrived for the cancelled gate"
+    );
+
+    let again = json!({ "jsonrpc": "2.0", "id": 9, "method": "ping" });
+    writeln!(stdin, "{again}").expect("write second ping");
+    stdin.flush().expect("flush second ping");
+    let again_line = read_mcp_line(&mut reader, std::time::Duration::from_secs(2))
+        .expect("second ping got no response");
+    let again_resp: Value = serde_json::from_str(&again_line).expect("decode second ping");
+    assert_eq!(again_resp["id"], 9, "{again_resp}");
+
+    drop(stdin);
+    let mut child = session.child.take().expect("child");
+    assert!(child.wait().expect("wait mcp").success());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_and_timed_out_gates_set_is_error_and_keep_the_report() {
+    let tmp = TempDir::new("mcp-gate-is-error");
+    let app = tmp.path().join("app");
+    write_legacy_app(
+        &app,
+        &[
+            (
+                "check_boundaries.sh",
+                "#!/usr/bin/env bash\necho boundary violation found >&2\nexit 1\n",
+            ),
+            (
+                "check_module_files.sh",
+                "#!/usr/bin/env bash\necho module-files ok\nexit 0\n",
+            ),
+            ("rename.sh", "#!/usr/bin/env bash\nsleep 30\n"),
+        ],
+    );
+    run_git(&app, &["init", "--quiet"]);
+    let repo = app.display().to_string();
+
+    let (mut session, mut stdin, mut reader) = McpChild::spawn(|cmd| {
+        cmd.env("HACHI_GATE_TIMEOUT_SECS", "1");
+    });
+    mcp_handshake(&mut stdin, &mut reader);
+
+    let call = |stdin: &mut std::process::ChildStdin,
+                reader: &mut BufReader<std::process::ChildStdout>,
+                id: i64,
+                gate: &str|
+     -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "hachi_run_gates",
+                "arguments": { "repo_path": repo, "gate": gate }
+            }
+        });
+        writeln!(stdin, "{req}").expect("write gate");
+        stdin.flush().expect("flush gate");
+        let line = read_mcp_line(reader, std::time::Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("{gate} produced no response"));
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("decode {gate}: {line}"))
+    };
+
+    let failed = call(&mut stdin, &mut reader, 1, "boundaries");
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    let failed_report: Value = serde_json::from_str(tool_text(&failed)).expect("fail json");
+    assert_eq!(failed_report["gate"], "boundaries");
+    assert_eq!(failed_report["passed"], false);
+    assert_eq!(failed_report["exit_code"], 1);
+    assert_ne!(failed_report["timed_out"], true);
+    assert!(
+        failed_report["stderr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("boundary violation found"),
+        "{failed_report}"
+    );
+    assert!(failed_report.get("stdout").is_some(), "{failed_report}");
+
+    let passed = call(&mut stdin, &mut reader, 2, "module-files");
+    assert_eq!(passed["result"]["isError"], false, "{passed}");
+    let passed_report: Value = serde_json::from_str(tool_text(&passed)).expect("pass json");
+    assert_eq!(passed_report["gate"], "module-files");
+    assert_eq!(passed_report["passed"], true);
+    assert_eq!(passed_report["exit_code"], 0);
+    assert_ne!(passed_report["timed_out"], true);
+    assert!(passed_report.get("stdout").is_some());
+    assert!(passed_report.get("stderr").is_some());
+
+    let timed_out = call(&mut stdin, &mut reader, 3, "rename-check");
+    assert_eq!(timed_out["result"]["isError"], true, "{timed_out}");
+    let timed_report: Value = serde_json::from_str(tool_text(&timed_out)).expect("timeout json");
+    assert_eq!(timed_report["gate"], "rename-check");
+    assert_eq!(timed_report["passed"], false);
+    assert_eq!(timed_report["timed_out"], true);
+    assert_eq!(timed_report["exit_code"], 124);
+    assert!(timed_report.get("stdout").is_some(), "{timed_report}");
+    assert!(
+        timed_report["stderr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "{timed_report}"
+    );
+
+    drop(stdin);
+    let mut child = session.child.take().expect("child");
+    assert!(child.wait().expect("wait mcp").success());
 }

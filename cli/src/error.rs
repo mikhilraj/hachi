@@ -86,6 +86,10 @@ pub enum HachiError {
     /// A gate would inspect files outside the project it was asked to check.
     #[error("gate scope error: {0}")]
     GateScope(String),
+
+    /// The caller cancelled the gate while its subprocess was still running.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, HachiError>;
