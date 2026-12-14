@@ -50,7 +50,6 @@ public class WearTileService : SuspendingTileService() {
 
     @Inject lateinit var store: WearSnapshotStore
     @Inject lateinit var launchContract: WearTileLaunchContract
-    @Inject lateinit var clock: Clock
 
     override suspend fun tileRequest(requestParams: RequestBuilders.TileRequest): Tile {
         val currentSnapshot = store.current()
@@ -60,7 +59,6 @@ public class WearTileService : SuspendingTileService() {
             snapshot = currentSnapshot,
             state = state,
             launchContract = launchContract,
-            clock = clock,
             device = requestParams.deviceConfiguration,
         )
     }
@@ -91,7 +89,6 @@ public fun WearSnapshot.toWearTileState(): WearTileState = when {
 
 internal object WearTileLayouts {
     internal const val RESOURCES_VERSION: String = "1"
-    private const val STALE_THRESHOLD_MILLIS: Long = 30L * 60L * 1_000L
     private const val TAP_ID: String = "wear_tile_open"
     private const val DEFAULT_SURFACE: String = "loans"
     private const val ROUND_HORIZONTAL_INSET_DP: Float = 16f
@@ -102,7 +99,6 @@ internal object WearTileLayouts {
         snapshot: WearSnapshot,
         state: WearTileState,
         launchContract: WearTileLaunchContract,
-        clock: Clock,
         device: DeviceParameters,
     ): Tile {
         val headline = when (state) {
@@ -163,10 +159,7 @@ internal object WearTileLayouts {
                     .build(),
             )
             .addContent(LayoutElementBuilders.Text.Builder().setText(headline).build())
-        val isStale = snapshot.signedIn &&
-            snapshot.generatedAt.unixMillis > 0L &&
-            (clock.now().unixMillis - snapshot.generatedAt.unixMillis) >= STALE_THRESHOLD_MILLIS
-        if (isStale) {
+        if (snapshot.signedIn) {
             val asOf = DateTimeFormatter.ofPattern("HH:mm", Locale.forLanguageTag("en-GB"))
                 .withZone(ZoneId.of("Europe/London"))
                 .format(Instant.ofEpochMilli(snapshot.generatedAt.unixMillis))
@@ -187,7 +180,7 @@ notes = """
 `tileRequest` reads the cached snapshot, maps it to one state and returns one `Tile`; it never
 starts a coroutine that outlives the request. The layout object is an `object` of pure builders, so
 a layout test can call it with a fixed snapshot and a device configuration. The service is the only
-class the system instantiates. Hilt injects the store, launch contract and clock at service creation.
+class the system instantiates. Hilt injects the store and launch contract at service creation.
 `requestWearTileUpdate(context)` is the module's one entry point for `:wear:app`: the snapshot writer
 calls it after every committed write and clear, so the app never imports `androidx.wear.tiles` and
 never needs the service's supertypes on its classpath; the tile itself schedules nothing.
@@ -218,11 +211,10 @@ visibility = "public for the service; internal for the builders"
 mutability = "val"
 store = "lateinit var store: WearSnapshotStore - reads the persisted WearSnapshot on cold start via suspend current()"
 launch_contract = "lateinit var launchContract: WearTileLaunchContract - supplies launcher activity and NotificationExtras keys from :wear:app without importing :sdk:runtime"
-clock = "lateinit var clock: Clock - kernel clock used to decide whether generatedAt is stale and needs an as-of line"
 state = "WearTileState - the four variants and no fifth; the mapper produces exactly one per request"
 preview = "res/drawable/tile_preview.xml - the tile picker's vector asset, showing the needs-you state"
 notes = """
-The service injects `WearSnapshotStore`, `WearTileLaunchContract` and `Clock`. The layout builders
+The service injects `WearSnapshotStore` and `WearTileLaunchContract`. The layout builders
 hold no property: every value they need is a parameter, which keeps them testable without a
 service. The tile has no ViewModel, no flow collection and no cached state of its own: it awaits
 `store.current()` (`dataStore.data.first()`) inside `SuspendingTileService.tileRequest`, so a
@@ -262,8 +254,8 @@ description = "Extension on the snapshot: maps it to exactly one of the four sta
 [[methods.common]]
 name = "build"
 visibility = "internal"
-signature = "internal fun build(context: Context, snapshot: WearSnapshot, state: WearTileState, launchContract: WearTileLaunchContract, clock: Clock, device: DeviceParameters): Tile"
-description = "Builds the one localized layout for the state with a clickable tap target, staleness as-of line when stale, and setResourcesVersion(RESOURCES_VERSION)"
+signature = "internal fun build(context: Context, snapshot: WearSnapshot, state: WearTileState, launchContract: WearTileLaunchContract, device: DeviceParameters): Tile"
+description = "Builds the one localized layout for the state with a clickable tap target, an as-of line exactly when signed in, and setResourcesVersion(RESOURCES_VERSION)"
 
 # ============================================================
 # SERVICE CONTRACT (blueprint §8: [service_contract])
@@ -287,7 +279,7 @@ library = "androidx.wear.protolayout:protolayout 1.4.2 and androidx.wear.tiles:t
 root = "one primary layout per state: a title row, a count or message and one clickable target"
 title = "the state's short label from the tile's strings.xml; no long sentence and no scrolling text"
 count = "a needs-you count from the snapshot, or the empty/clear sentence; never a stale count shown as live"
-freshness = "the layout shows generatedAt as an as-of line when the value is stale; a stale count is not presented as live"
+freshness = "the layout shows generatedAt as an as-of line for every signed-in snapshot; a stale count is not presented as live"
 tap_target = "the whole tile is the target; topLoanId when one exists, otherwise the destination the product names"
 signed_out = "a prompt to sign in with no stale counts; the tile does not start the auth flow"
 accessibility = "the state and count are readable by TalkBack; the tile meets the 48 dp target"
@@ -299,11 +291,11 @@ resources = "the tile's string keys use the tile_ prefix and the same key discip
 # ============================================================
 [dependency_injection]
 style = "Hilt: @AndroidEntryPoint on the service; the store port is provided by :wear:core:data's module"
-provided_in = ":wear:core:data/di provides WearSnapshotStore; :wear:tile applies {project}.wear.hilt; its androidTest module provides the fake store, launch contract and clock"
+provided_in = ":wear:core:data/di provides WearSnapshotStore; :wear:tile applies {project}.wear.hilt; its androidTest module provides the fake store and launch contract"
 notes = """
-The service depends on the store and launch-contract interfaces from `:wear:core:data` and the
-kernel `Clock`. Hilt obtains the store from the data module and the contract and clock from the app.
-The layout object receives the snapshot, state, launch contract, clock, and device parameters, so a
+The service depends on the store and launch-contract interfaces from `:wear:core:data`.
+Hilt obtains the store from the data module and the contract from the app.
+The layout object receives the snapshot, state, launch contract and device parameters, so a
 layout test does not build a graph; only the service's instrumented test does.
 """
 
@@ -312,7 +304,8 @@ layout test does not build a graph; only the service's instrumented test does.
 # ============================================================
 [instrumented_test]
 runner = "WearTileHiltTestRunner: an AndroidJUnitRunner (androidx.test:runner) that makes dagger.hilt.android.testing.HiltTestApplication the application; the {project}.wear.library plugin sets it as :wear:tile's testInstrumentationRunner"
-module = "TestTileModule: @TestInstallIn(components = [SingletonComponent::class], replaces = [WearSnapshotModule::class]) provides a FakeWearSnapshotStore, a test WearTileLaunchContract and a fixed Clock, so the injected @AndroidEntryPoint service has a test component; WearSnapshotModule is public in :wear:core:data so the test can name it, while the store it binds stays internal"
+module = "TestTileModule: @TestInstallIn(components = [SingletonComponent::class], replaces = [WearSnapshotModule::class]) provides a FakeWearSnapshotStore and a test WearTileLaunchContract, so the injected @AndroidEntryPoint service has a test component; WearSnapshotModule is public in :wear:core:data so the test can name it, while the store it binds stays internal"
+tile_freshness = "Build one signed-in count timeline at age 29 minutes. Inspect the same cached timeline at 30 and 31 minutes without another request, write or refresh. Assert the same localized generation time at all three ages and no count or as-of line when signed out."
 test = "WearTileServiceTest: a @HiltAndroidTest run by @RunWith(AndroidJUnit4::class) with HiltAndroidRule; it feeds a WearSnapshot through the fake store, binds the service and asserts the one state, the as-of line and the tap intent's id"
 dependencies = ":wear:tile's own build file declares, as :wear:app's does, androidTestImplementation(libs.androidx.test.runner) for the runner's AndroidJUnitRunner, androidTestImplementation(libs.androidx.test.ext.junit) for AndroidJUnit4, androidTestImplementation(libs.hilt.android.testing) and androidTestImplementation(project(\":wear:core:testing\")), and the {project}.wear.library plugin names only the runner, never these four; hilt-android-testing brings androidx.test:core and monitor but not the runner, so a lane without androidx.test:runner fails to compile WearTileHiltTestRunner; {project}.wear.hilt already puts the Hilt compiler on kspAndroidTest"
 
@@ -323,7 +316,6 @@ dependencies = ":wear:tile's own build file declares, as :wear:app's does, andro
 stdlib = []
 compose = []
 first_party = [
-    "{project_package}.sdk.kernel.interfaces.technicalcontracts.Clock",
     "{project_package}.wear.core.common.logging.LogEvents",
     "{project_package}.wear.core.common.logging.Logger",
     "{project_package}.wear.core.data.snapshot.WearSnapshot",
@@ -369,7 +361,7 @@ Konsist `WearSurfacesTest` is the second.
 """
 
 [imports.rules]
-no_core = "the tile imports the snapshot, store and launch contract from :wear:core:data and Clock from :sdk:kernel"
+no_core = "the tile imports the snapshot, store and launch contract from :wear:core:data"
 no_feature = "the tile imports no feature and no :wear:app; the app requests its update through requestWearTileUpdate(context), the tile never calls the app"
 no_network = "no HTTP, socket, Play services or WorkManager import"
 no_coroutine = "no coroutine outlives the request; the one read is bounded by the request"
@@ -407,7 +399,7 @@ sections = [
     "Time Budget (minimum 15 words: what the request may do and what it must not wait on)",
     "State Source (minimum 15 words: the snapshot and nothing else)",
     "Tile State (minimum 15 words: the four variants)",
-    "Freshness (minimum 15 words: the as-of line and the stale rule)",
+    "Freshness (minimum 15 words: the signed-in as-of line and cached rendering)",
     "Tap Target (minimum 15 words: what a tap opens and the ids it carries)",
     "What It Never Does (minimum 30 words)",
 ]
@@ -632,9 +624,9 @@ public fun WearSnapshot.toWearTileState(): WearTileState =
 /*
 # Wear Tile Layouts
 The ProtoLayout builders for the tile's four states. One layout per state: a localized label or
-plural count, an optional as-of line when the snapshot is stale, and one clickable tap target built
+plural count, an as-of line whenever signed in, and one clickable tap target built
 from WearTileLaunchContract, with no scrolling list and no second row. The builders are pure
-functions of the snapshot, the state, the clock and the device parameters, so a tiles-testing test
+functions of the snapshot, the state and the device parameters, so a tiles-testing test
 renders every state without a running service.
 
 ## Provides
@@ -673,7 +665,6 @@ import androidx.wear.protolayout.LayoutElementBuilders
 import androidx.wear.protolayout.ModifiersBuilders
 import androidx.wear.protolayout.TimelineBuilders.Timeline
 import androidx.wear.tiles.TileBuilders.Tile
-import {project_package}.sdk.kernel.interfaces.technicalcontracts.Clock
 import {project_package}.wear.core.data.snapshot.WearSnapshot
 import {project_package}.wear.core.data.snapshot.WearTileLaunchContract
 import {project_package}.wear.tile.R
@@ -687,9 +678,9 @@ import java.util.Locale
  * Builds the tile's one layout.
  *
  * Purpose: A tile is a glance, so each state maps to one column: a localized title or plural count,
- * an as-of line when `generatedAt` is stale, and a clickable tap target carrying `topLoanId`
- * through `WearTileLaunchContract`. The builders are pure functions of the snapshot, the state, the
- * clock and the device parameters, so a `tiles-testing` test renders each state without a service.
+ * an as-of line on every signed-in tile, and a clickable tap target carrying `topLoanId`
+ * through `WearTileLaunchContract`. The builders are pure functions of the snapshot, the state and
+ * the device parameters, so a `tiles-testing` test renders each state without a service.
  * The horizontal inset follows the screen shape, wider on a round screen than on a square one, so
  * the text never meets the curved edge. The object holds constants only and no state.
  *
@@ -705,7 +696,7 @@ import java.util.Locale
  * well within a tile request.
  *
  * State Source: The `WearSnapshot` and the `WearTileState` the service read from
- * `WearSnapshotStore`, plus the kernel `Clock` for staleness and the device shape for the inset.
+ * `WearSnapshotStore`, plus the device shape for the inset.
  *
  * What It Never Does: It never scrolls, never shows an image beyond the preview, never adds a
  * second component, never imports `:sdk:runtime` and never fetches, so a tile request cannot wait
@@ -714,8 +705,8 @@ import java.util.Locale
  * Tile State: One branch per state with no default branch, so a fifth state fails the build until
  * the layout handles it.
  *
- * Freshness: Shows the localized `tile_as_of` line whenever a signed-in snapshot is older than
- * `STALE_THRESHOLD_MILLIS`, thirty minutes, with the London time it was generated.
+ * Freshness: Shows the localized `tile_as_of` line with the London generation time on every
+ * signed-in layout, so a cached timeline remains labelled without another request.
  *
  * Tap Target: The whole column carries one `Clickable` `LaunchAction` from
  * `WearTileLaunchContract`, with `topLoanId` when signed in, else the loans surface.
@@ -737,9 +728,6 @@ internal object WearTileLayouts {
      * Used by: WearTileLayouts.build, which sets it on the Tile */
     internal const val RESOURCES_VERSION: String = "1"
 
-    /** Thirty minutes; a signed-in snapshot older than this shows the as-of line. */
-    private const val STALE_THRESHOLD_MILLIS: Long = 30L * 60L * 1_000L
-
     /** The id of the one clickable, so a tiles test can find the tap target. */
     private const val TAP_ID: String = "wear_tile_open"
 
@@ -756,7 +744,7 @@ internal object WearTileLayouts {
      * One Tile for the state; the whole surface is the tap target.
      *
      * Purpose: Builds the single column the tile shows for one request, the localized headline for
-     * the state, the as-of line when the signed-in snapshot is stale and one tap target over the
+     * the state, the as-of line when signed in and one tap target over the
      * whole column, and wraps it in a Tile with the resources version the service answers with. It
      * reads only its arguments, so a test passes fixed values.
      *
@@ -765,7 +753,6 @@ internal object WearTileLayouts {
      * - `snapshot`: the cached snapshot, for the top loan and its age
      * - `state`: the one state `toWearTileState` chose for this request
      * - `launchContract`: the launch target and extras keys from the app
-     * - `clock`: the kernel clock that decides whether the snapshot is stale
      * - `device`: the device parameters whose screen shape picks the inset
      *
      * Returns: One `Tile` with a single-entry timeline and `RESOURCES_VERSION`.
@@ -791,7 +778,6 @@ internal object WearTileLayouts {
         snapshot: WearSnapshot,
         state: WearTileState,
         launchContract: WearTileLaunchContract,
-        clock: Clock,
         device: DeviceParameters,
     ): Tile {
         val headline =
@@ -868,11 +854,7 @@ internal object WearTileLayouts {
                         .setText(headline)
                         .build(),
                 )
-        val isStale =
-            snapshot.signedIn &&
-                snapshot.generatedAt.unixMillis > 0L &&
-                (clock.now().unixMillis - snapshot.generatedAt.unixMillis) >= STALE_THRESHOLD_MILLIS
-        if (isStale) {
+        if (snapshot.signedIn) {
             val asOf =
                 DateTimeFormatter
                     .ofPattern("HH:mm", Locale.forLanguageTag("en-GB"))

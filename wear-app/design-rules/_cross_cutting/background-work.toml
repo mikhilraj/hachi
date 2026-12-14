@@ -20,14 +20,15 @@ description = """
 A run the user starts on the watch may use one foreground service and one ongoing notification and
 may keep the SDK alive while it runs. A run started on the phone keeps the phone's notification and
 is bridged by the system; the watch never posts a second one and never starts a service for it. The
-only other background work is a one-time WorkManager flushNow when charging and on Wi-Fi; there is
-no periodic work, no alarm and no second service.
+only other background work is a one-time WorkManager flushNow when charging on an unmetered network.
+There is no periodic work, alarm or second service.
 """
 
 [started_here]
-record = ":wear:core:data's StartedHereStore holds the RunId set the watch started; it is in memory and clears on process death; the service retires one ended run with remove(runId), and clear() is reserved for sign-out, the whole-session reset"
+record = ":wear:core:data's StartedHereStore holds the RunId set the watch started; it is in memory and clears on process death; the service retires one ended run with remove(runId, owner) only under its captured generation, and clear() is reserved for sign-out, the whole-session reset"
 decision = "A run that arrives from the SDK's event flow without a record is phone-started; it gets no ongoing notification and no foreground service"
 lifecycle = "The service starts only from an explicit user action in a feature for a watch-started run; it observes that run through Circulation.status until a terminal RunState (DONE, FAILED or CANCELLED) or a non-retryable error, then removes the notification and stops; a confirmed stop action ends it the same way, and on target 37 onTimeout(startId, fgsType) stops the dataSync service at once, inside the platform's grace period"
+session_reset = "StartedHereStore.clear() changes its session StateFlow. Observe it in a sibling of status so sign-out cancels status and Stop work, removes the notification and stops the service even during a wait. Check the generation and exact active start before SDK dispatch and on return. Only that start may finish. Retire a record under the same generation lock as clear."
 no_retro = "An in-flight run from before process death is not adopted as watch-started; the record is gone and the run is treated as phone-started"
 
 [foreground_service]
@@ -46,7 +47,8 @@ ongoing_activity = "OngoingActivity (wear-ongoing 1.1.0) on Wear 7; the activity
 bridged = "A bridged phone notification is left to the system; the watch never re-posts or duplicates it"
 
 [work_manager]
-use = "one-time flushNow when the watch is charging and on Wi-Fi, with a unique-work name and a backoff policy"
+network = "NetworkType.UNMETERED checks metering status regardless of transport."
+use = "one-time flushNow when the watch is charging and on an unmetered network, with a unique-work name and a backoff policy"
 worker = "WearSnapshotFlushWorker.kt; WorkManager often starts it in a cold process, so it calls MainActivity.kt's WearSdkStarter.awaitReady(), flushing only on Ready and returning failure without a read on refusal or Failed"
 file = "android/wear/app/.../snapshot/WearSnapshotWriter.kt and its worker, WearSnapshotFlushWorker.kt"
 never = ["a periodic request", "an exact alarm", "a second worker", "a wake lock", "a job that starts a feature"]
@@ -61,18 +63,19 @@ network = "no background network: the watch has no client (single client path, L
 [background]
 owner = "the watch owns only the work it starts (D34 amended by S-21)"
 started_here = "StartedHereStore records the RunIds the watch started; a run without a record is phone-started"
-service = "one foreground service, dataSync, started by a feature action and stopped with the run"
-notification = "one ongoing notification, ids only, cancelled with the run; a bridged phone notification is left to the system"
-deferrable = "one-time flushNow when charging and on Wi-Fi, with a unique-work name and a backoff policy"
+service = "one foreground service, dataSync, started by a feature action and stopped with the run or session"
+notification = "one ongoing notification, ids only, cancelled with the run or session; a bridged phone notification is left to the system"
+deferrable = "one-time flushNow when charging and on an unmetered network, with a unique-work name and a backoff policy"
 never = ["a periodic request", "an exact alarm", "a second foreground service", "a wake lock", "a BroadcastReceiver as a scheduler"]
 
 [quick_check]
 question = "Is this work the watch's to start?"
 check = """
 ✅ The service starts only for a RunId StartedHereStore records
+✅ Sign-out stops the active service and removes the notification even during a blocked read
 ✅ One foreground service, one ongoing notification, ids only, cancelled with the run
 ✅ A phone-started run gets no second notification and no service
-✅ The only WorkManager request is a one-time flushNow when charging on Wi-Fi
+✅ The only WorkManager request is a one-time flushNow when charging on an unmetered network
 ✅ No alarm, no periodic work, no wake lock, no second service
 ✅ The service never starts the SDK and never starts a feature
 ❌ Never: a notification for a bridged run, an exact alarm, a periodic worker, a second foreground service
@@ -84,17 +87,23 @@ code = '''
 // It lives in WearOngoingService.onStartCommand; StartedHereStore is the only input.
 // Callers check StartedHereStore before startForegroundService() so phone-started runs
 // never trigger ForegroundServiceDidNotStartInTimeException on API 31+.
-if (runStore.contains(runId)) {
-    startForeground(
-        NOTIFICATION_ID,
-        notification.build(runId).build(),
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-    )
-} else {
-    stopSelf(startId)             // phone-started: the system bridges it
+val owner = runStore.session.value
+if (runId == null || !runStore.contains(runId) || owner != runStore.session.value) {
+    if (activeRun == null) stopSelf(startId)
+    return START_NOT_STICKY
 }
+val run = ActiveRun(runId, owner, CoroutineScope(SupervisorJob() + mainDispatcher))
+val previous = activeRun
+activeRun = run
+previous?.scope?.cancel()
+startForeground(
+    NOTIFICATION_ID,
+    notification.build(runId).build(),
+    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+)
+watch(run)
 
-// The only deferrable work: a one-time flush when charging and on Wi-Fi.
+// The only deferrable work: a one-time flush when charging and on an unmetered network.
 val flush = OneTimeWorkRequestBuilder<WearSnapshotFlushWorker>()
     .setConstraints(
         Constraints.Builder()

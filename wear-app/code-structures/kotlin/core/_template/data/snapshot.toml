@@ -198,13 +198,26 @@ public class WearSnapshotSerializer @Inject constructor(
 public class StartedHereStore @Inject constructor() {
     private val runIds: MutableSet<RunId> = ConcurrentHashMap.newKeySet()
 
+    /** Sign-out advances the generation even when the same id is recorded again immediately. */
+    private val generation = MutableStateFlow(0L)
+
+    /** The service observes this independently of status reads and rechecks it on dispatch. */
+    public val session: StateFlow<Long> = generation.asStateFlow()
+
     public fun record(runId: RunId) { runIds.add(runId) }
 
     public fun contains(runId: RunId): Boolean = runIds.contains(runId)
 
-    public fun remove(runId: RunId) { runIds.remove(runId) }
+    @Synchronized
+    public fun remove(runId: RunId, owner: Long) {
+        if (owner == generation.value) runIds.remove(runId)
+    }
 
-    public fun clear() { runIds.clear() }
+    @Synchronized
+    public fun clear() {
+        runIds.clear()
+        generation.value += 1L
+    }
 }
 
 public data class CompanionToken(
@@ -361,12 +374,12 @@ visibility = "public for the model and ports; internal for the implementation"
 mutability = "val"
 fields = "generatedAt, signedIn, needsYou, waiting, nextDueAt, topLoanId, topStatus - exactly these, no text and no amount"
 version = "SNAPSHOT_VERSION is an Int the serializer writes first and checks on read; a change is append-only"
-started_here = "StartedHereStore is an in-memory Set<RunId>, cleared on process death; a run without a record is phone-started; remove(runId) retires one finished run and clear() is reserved for sign-out, the whole-session reset"
+started_here = "StartedHereStore is an in-memory Set<RunId>, cleared on process death; a run without a record is phone-started; remove(runId, owner) retires a finished run only in its session. Sign-out calls clear() to empty the set and advance the session StateFlow observed by the ongoing service"
 protocol = "CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION is the u32 the data-layer message carries; a mismatch shows the device-code path"
 notes = """
 The snapshot never stores a `String` of user text. `topLoanId` and `topStatus` are nullable because a
 signed-out or empty watch has neither. `generatedAt` is the tile's honesty: the tile shows it as an
-as-of line when the value is stale.
+as-of line for every signed-in snapshot.
 """
 
 # ============================================================
@@ -397,7 +410,7 @@ description = "Replaces the stored snapshot in one transaction; a failure is log
 name = "clear"
 visibility = "public"
 signature = "suspend fun clear()"
-description = "Writes EMPTY on sign-out and clears StartedHereStore"
+description = "Writes EMPTY on sign-out. The session separately clears StartedHereStore and thereby stops the ongoing service"
 
 [[methods.common]]
 name = "readFrom"
@@ -414,8 +427,8 @@ description = "Writes the version, then the seven fields in declaration order; n
 [[methods.common]]
 name = "remove"
 visibility = "public"
-signature = "fun StartedHereStore.remove(runId: RunId)"
-description = "Retires one finished run's record; the ongoing service calls it for the run that reached a terminal state, never for another run"
+signature = "fun StartedHereStore.remove(runId: RunId, owner: Long)"
+description = "Retires one finished run only when its captured generation still matches under the same lock as clear"
 
 [[methods.common]]
 name = "toBytes"
@@ -472,6 +485,9 @@ stdlib = [
     "java.nio.ByteBuffer",
     "java.util.concurrent.ConcurrentHashMap",
     "kotlinx.coroutines.flow.Flow",
+    "kotlinx.coroutines.flow.MutableStateFlow",
+    "kotlinx.coroutines.flow.StateFlow",
+    "kotlinx.coroutines.flow.asStateFlow",
     "kotlinx.coroutines.flow.first",
 ]
 compose = []
@@ -1246,7 +1262,7 @@ public class WearSnapshotSerializer
 The thread-safe, process-wide set of run ids this watch started. A run with a record gets the
 watch's one ongoing notification; a run without one was started on the phone and keeps the phone's
 notification. The ongoing service retires one finished run with `remove`, and sign-out, the
-whole-session reset, empties the set with `clear`, so one run's end never erases another's record.
+whole-session reset, empties the set and advances `session` to stop the service during a read.
 
 ## Provides
 - `StartedHereStore`: the in-memory record of the runs this watch itself started
@@ -1274,6 +1290,9 @@ Related_tickets: N/A
 
 package {project_package}.wear.core.data.snapshot
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import {project_package}.sdk.kernel.models.types.identifiers.RunId
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -1290,11 +1309,12 @@ import javax.inject.Singleton
  *
  * Fields:
  * - `runIds`: the concurrent set of run ids this watch started and has not retired
+ * - `session`: the read-only view of the generation that changes on every whole-session reset
  *
  * Serialization: None; the record lives in memory only, so a restarted process treats every run as
  * phone-started until the watch starts one again.
  *
- * Threading: Every member is non-blocking and safe from any thread, because the set is concurrent.
+ * Threading: The set is concurrent. Retirement and reset share a monitor for the session check.
  *
  * Invariants: An id is present only between the watch starting the run and that run finishing, or
  * until sign-out clears every record at once.
@@ -1317,6 +1337,12 @@ public class StartedHereStore
     constructor() {
         /** The concurrent set of run ids this watch started and has not yet retired. */
         private val runIds: MutableSet<RunId> = ConcurrentHashMap.newKeySet()
+
+        /** Sign-out advances the generation even when the same id is recorded again immediately. */
+        private val generation = MutableStateFlow(0L)
+
+        /** The service observes this independently of status reads and rechecks it on dispatch. */
+        public val session: StateFlow<Long> = generation.asStateFlow()
 
         /**
          * Records a run this watch started.
@@ -1396,10 +1422,11 @@ public class StartedHereStore
          *
          * Parameters:
          * - `runId`: the id of the run that completed, failed or was cancelled
+         * - `owner`: the session generation captured when the service accepted that run
          *
-         * Returns: Unit; a later `contains` for the id answers false.
+         * Returns: Unit. A callback from an older session leaves the new record intact.
          *
-         * State Changes: Removes the one id from the set; other ids are untouched.
+         * State Changes: Removes the id only for its owning session. Other ids are untouched.
          *
          * Threading: Non-blocking and safe from any thread.
          *
@@ -1417,24 +1444,25 @@ public class StartedHereStore
          * Related_tickets: N/A
          */
 
-        public fun remove(runId: RunId) {
-            runIds.remove(runId)
+        @Synchronized
+        public fun remove(runId: RunId, owner: Long) {
+            if (owner == generation.value) runIds.remove(runId)
         }
 
         /**
          * Clears every record; sign-out is the one caller.
          *
          * Purpose: Ends every watch-started run's ownership at once when the session ends. Sign-out
-         * clears the SDK state and the snapshot, and this call makes sure no run of the ended
-         * session keeps an ongoing notification. A single finished run never calls it: the service
-         * retires that one run with `remove`, which leaves the other records intact.
+         * resets the snapshot and changes the session generation here. The service observes that
+         * change and stops even during a status wait. For a single finished run the service calls
+         * `remove` with the original generation, which leaves every other record intact.
          *
          * Parameters:
          * - None: the call empties the whole set of records
          *
          * Returns: Unit; every later `contains` answers false.
          *
-         * State Changes: Removes every id from the set in one call.
+         * State Changes: Empties the set and advances session to invalidate ongoing work.
          *
          * Threading: Non-blocking and safe from any thread.
          *
@@ -1452,8 +1480,10 @@ public class StartedHereStore
          * Related_tickets: N/A
          */
 
+        @Synchronized
         public fun clear() {
             runIds.clear()
+            generation.value += 1L
         }
     }
 
@@ -2367,14 +2397,14 @@ public interface WearAuth {
 /**
  * The SDK-backed session the shell gates on.
  *
- * Purpose: Answers one question for the whole process: is this watch signed in? The first answer
- * comes from a session check against the SDK, which restores its own stored token at start, so a
- * recreated activity or a restored session never falls back to the pairing gate. Later answers
- * come from the transitions the shell reports: the auth port signs in, and a surface that answers
- * `Unauthenticated` signs out. The credential itself never leaves the SDK; only the state does.
+ * Purpose: Answers one question for the whole process. The SDK restores its own stored token at
+ * start. The first conclusive answer settles the session, so a recreated activity observes the
+ * latest state. The auth port signs in. A surface or a current-epoch snapshot read that answers
+ * `Unauthenticated` signs out. Foreground and deferred reads use the same guarded transition.
+ * The credential itself never leaves the SDK. Only the session state reaches the shell.
  *
  * Contract:
- * - `state`: null until a check settles the session, then `SignedIn` or `SignedOut`
+ * - `state`: null until a conclusive SDK answer, then `SignedIn` or `SignedOut`
  * - `check()`: asks the SDK and keeps only a conclusive answer for the rest of the process
  * - `signedIn()`: closes pairing and publishes the SDK commit under the auth lock
  * - `signedOut()`: records that the SDK reported the session ended and resets the session data
@@ -2478,18 +2508,18 @@ public interface WearSession {
      *
      * Purpose: Moves the session to `SignedOut` when a surface answers `Unauthenticated`, so the
      * root re-opens the auth gate, and resets the session-scoped watch data: the started-here
-     * records are cleared, because no run of the ended session may keep an ongoing notification,
+     * records are cleared and the generation change stops the ongoing service and notification,
      * and the tile snapshot is reset: its queued flush is cancelled, a write still in flight is
      * voided and the empty snapshot is written. It is the whole-session reset; a single finished
      * run never calls it.
      *
      * Parameters:
-     * - None: the shell calls it from the nav host's `onSignInRequired` callback
+     * - None. The caller reports a surface sign-out or a verified snapshot expiry
      *
      * Returns: Unit; the new state is read from `state`.
      *
      * State Changes: Reopens pairing before publishing `SignedOut`. Repeated reports preserve
-     * deliveries for this session. Clears every `StartedHereStore` record and
+     * new deliveries. Invalidates ongoing work, clears every `StartedHereStore` record and
      * replaces the stored snapshot with `WearSnapshot.EMPTY`.
      *
      * Threading: Non-suspending; safe on the main thread.
