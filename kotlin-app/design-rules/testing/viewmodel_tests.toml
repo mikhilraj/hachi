@@ -57,6 +57,13 @@ effects_asserted = """
 Every UiEffect a path can emit is asserted, not only the state change: OpenCheckout for a payment
 renewal, OpenSystemSettings for a permanent denial, NavigateBack for a completed decision,
 ShowMessage for a transient error. With unchanged pending data, try both decisions again before consuming the success effect and verify only one SDK call. Assert that only an unmapped error includes the full logged id for Report. An effect with no assertion is untested behaviour.
+Test both NavigateBack and OpenCheckout. The SDK fake always returns a null handoff. For
+checkout, decorate just its success value in the test, preserving its pending stream and log.
+Test RATE_LIMITED with and without a typed wait, the exact virtual-time boundary, no automatic
+call, fresh review and confirmation after Retry, and both decisions blocked when non-retryable.
+For Support, collect again after more than five seconds. Both Ready and Unavailable persist.
+The SDK fake always succeeds, so exercise the same entry-owned SupportReport with a failing
+export function and assert exactly one call and one logged failure.
 """
 robolectric_for_the_application_context = """
 A ViewModel that injects @ApplicationContext Context (D41, to call Access.settingsIntent) is tested
@@ -94,21 +101,28 @@ internal class RenewalDetailViewModelTest {
 
     private val approvalId: ApprovalId = RenewalFixtures.pendingApproval().approvalId
 
-    private fun viewModel(): RenewalDetailViewModel =
+    private fun viewModel(
+        surface: Circulation = agent,
+        messages: ErrorMessageMapper = ErrorMessageMapper(),
+    ): RenewalDetailViewModel =
         RenewalDetailViewModel(
             approvalId = approvalId.value,
-            agent = agent,
+            agent = surface,
             account = account,
             mapper = RenewalUiMapper(MoneyFormatter(), RelativeTimeFormatter()),
-            errorMessages = ErrorMessageMapper(),
+            errorMessages = messages,
             logger = logger,
         )
 
     // The approval is pending and the state is collected, as the Route collects it.
-    private fun TestScope.loadedViewModel(enabled: Boolean = true): RenewalDetailViewModel {
+    private fun TestScope.loadedViewModel(
+        enabled: Boolean = true,
+        surface: Circulation = agent,
+        messages: ErrorMessageMapper = ErrorMessageMapper(),
+    ): RenewalDetailViewModel {
         if (enabled) account.enableFeature(FeatureFlags.APPROVAL_SIGN_OFF)
         agent.emitApprovals(listOf(RenewalFixtures.pendingApproval()))
-        val viewModel = viewModel()
+        val viewModel = viewModel(surface, messages)
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
             viewModel.uiState.collect()
         }
@@ -125,6 +139,34 @@ internal class RenewalDetailViewModelTest {
                 assertEquals(RenewalDetailUiState.Loading, awaitItem())
                 cancelAndIgnoreRemainingEvents()
             }
+        }
+
+    @Test
+    fun `given an unreviewed approval when a decision is raised then no call is made`() =
+        runTest {
+            val viewModel = loadedViewModel()
+
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            advanceUntilIdle()
+
+            assertTrue(agent.approveCalls.isEmpty())
+            assertTrue(agent.denyCalls.isEmpty())
+            val state = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            assertEquals(false, state.reviewed)
+        }
+
+    @Test
+    fun `given a cleared review when the hold is confirmed then no call is made`() =
+        runTest {
+            val viewModel = loadedViewModel()
+
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCleared)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            advanceUntilIdle()
+
+            assertTrue(agent.approveCalls.isEmpty())
         }
 
     @Test
@@ -168,6 +210,41 @@ internal class RenewalDetailViewModelTest {
         }
 
     @Test
+    fun `given checkout when the entry stays open then only one handoff is delivered`() =
+        runTest {
+            val origin = "https://checkout.example.invalid"
+            val handoff = CheckoutHandoff(
+                target = CheckoutTarget.Url(uri = "$origin/pay", expectedOrigin = origin),
+                loanId = LoanFixtures.summary().id,
+            )
+            // Keep the SDK fake's stream and call log. Its success always has a null handoff.
+            val checkout = object : Circulation by agent {
+                override suspend fun approveStep(
+                    approvalId: ApprovalId,
+                ): SdkResult<ApprovalOutcome> =
+                    agent.approveStep(approvalId).map { it.copy(handoff = handoff) }
+            }
+            val viewModel = loadedViewModel(surface = checkout)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            runCurrent()
+
+            assertEquals(RenewalDetailUiState.AlreadyDecided, viewModel.uiState.value)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            runCurrent()
+            viewModel.effects.test {
+                assertEquals(RenewalDetailUiEffect.OpenCheckout(handoff), awaitItem())
+                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+                runCurrent()
+                expectNoEvents()
+            }
+            assertEquals(listOf(approvalId), agent.approveCalls)
+            assertTrue(agent.denyCalls.isEmpty())
+        }
+
+    @Test
     fun `given an unmapped failure when denied then Support gets the logged id`() =
         runTest {
             val viewModel = loadedViewModel()
@@ -188,6 +265,208 @@ internal class RenewalDetailViewModelTest {
                 assertEquals({project_package}.core.ui.R.string.error_generic, text.id)
                 assertEquals(id.value.take(8), text.args.single())
                 expectNoEvents()
+            }
+        }
+
+    @Test
+    fun `given an ended renewal when confirmed then it expires and refuses a second decision`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            agent.failNextWithConflict(ErrorCodes.RENEWAL_TIME_BOX_ENDED)
+
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            advanceUntilIdle()
+            assertEquals(RenewalDetailUiState.Expired, viewModel.uiState.value)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            advanceUntilIdle()
+
+            assertEquals(1, agent.approveCalls.size)
+        }
+
+    @Test
+    fun `given an offline decision when confirmed then the snackbar preserves review`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            agent.failNextWithUnavailable(ErrorCodes.OFFLINE)
+
+            viewModel.effects.test {
+                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+                val message = assertIs<RenewalDetailUiEffect.ShowMessage>(awaitItem())
+                assertEquals(null, message.reportId)
+                expectNoEvents()
+            }
+            advanceUntilIdle()
+            val state = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            assertTrue(state.reviewed && assertIs<Decision.Failed>(state.decision).canRetry)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            runCurrent()
+            val reset = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            assertEquals(false, reset.reviewed)
+            assertEquals(listOf(approvalId), agent.approveCalls)
+            assertTrue(agent.denyCalls.isEmpty())
+        }
+
+    @Test
+    fun `given a rate limit without a delay when denied then Retry has no invented wait`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            agent.failNextWithUnavailable(ErrorCodes.RATE_LIMITED)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            runCurrent()
+
+            val state = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            val failure = assertIs<Decision.Failed>(state.decision)
+            assertTrue(failure.canRetry)
+            assertEquals(null, failure.retryAfter)
+            viewModel.effects.test {
+                val effect = assertIs<RenewalDetailUiEffect.ShowMessage>(awaitItem())
+                assertEquals(null, failure.inlineMessage)
+                val text = assertIs<UiText.Resource>(effect.message)
+                assertEquals({project_package}.core.ui.R.string.error_rate_limited, text.id)
+                assertTrue(text.args.isEmpty())
+                assertEquals(null, effect.reportId)
+            }
+            assertEquals(listOf(approvalId), agent.denyCalls)
+        }
+
+    @Test
+    fun `given a timed rate limit when Retry opens then review and confirmation are required`() =
+        runTest {
+            val wait = DurationMillis(1_501)
+            val messages = ErrorMessageMapper(rateLimitDelay = { wait })
+            val viewModel = loadedViewModel(messages = messages)
+            agent.failNextWithUnavailable(ErrorCodes.RATE_LIMITED)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            runCurrent()
+
+            fun state() = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            val failure = assertIs<Decision.Failed>(state().decision)
+            assertEquals(wait, failure.retryAfter)
+            assertTrue(failure.retryable && !failure.canRetry)
+            val text = assertIs<UiText.Resource>(failure.inlineMessage)
+            assertEquals({project_package}.core.ui.R.string.error_rate_limited_wait, text.id)
+            assertEquals(2L, text.args.single())
+
+            agent.emitApprovals(listOf(RenewalFixtures.pendingApproval(summary = "Updated")))
+            advanceTimeBy(wait.value - 1)
+            viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            runCurrent()
+            assertEquals(failure, state().decision)
+            advanceTimeBy(1)
+            runCurrent()
+            val eligible = assertIs<Decision.Failed>(state().decision)
+            assertTrue(eligible.canRetry)
+            assertEquals(null, eligible.inlineMessage)
+
+            viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            runCurrent()
+            assertEquals(Decision.Idle, state().decision)
+            assertEquals(false, state().reviewed)
+            assertEquals(listOf(approvalId), agent.approveCalls)
+            assertTrue(agent.denyCalls.isEmpty())
+            assertEquals(1, logger.entries().size)
+
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            runCurrent()
+            assertEquals(1, agent.approveCalls.size)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            runCurrent()
+            assertEquals(listOf(approvalId, approvalId), agent.approveCalls)
+            viewModel.effects.test {
+                assertEquals(RenewalDetailUiEffect.NavigateBack, awaitItem())
+                expectNoEvents()
+            }
+        }
+
+    @Test
+    fun `given a blocked failure when Retry and review are forced then both calls stay blocked`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            agent.failNextWithNotFound(ErrorCodes.RUN_NOT_FOUND)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            runCurrent()
+            agent.emitApprovals(listOf(RenewalFixtures.pendingApproval(summary = "Updated")))
+            runCurrent()
+
+            viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            advanceUntilIdle()
+            val state = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            val failure = assertIs<Decision.Failed>(state.decision)
+            assertTrue(!failure.retryable && !failure.canRetry)
+            assertTrue(agent.approveCalls.isEmpty())
+            assertEquals(listOf(approvalId), agent.denyCalls)
+            viewModel.effects.test {
+                val effect = assertIs<RenewalDetailUiEffect.ShowMessage>(awaitItem())
+                assertEquals(null, failure.inlineMessage)
+                assertTrue(effect.reportId != null)
+                expectNoEvents()
+            }
+        }
+
+    @Test
+    fun `given a prior decision when denied then AlreadyDecided blocks further calls`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            agent.failNextWithConflict(ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            advanceUntilIdle()
+            agent.emitApprovals(emptyList())
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            advanceUntilIdle()
+
+            assertEquals(RenewalDetailUiState.AlreadyDecided, viewModel.uiState.value)
+            assertTrue(agent.approveCalls.isEmpty())
+        }
+
+    @Test
+    fun `given disabled sign-off when a restored entry decides then neither call runs`() =
+        runTest {
+            val viewModel = loadedViewModel(enabled = false)
+            assertEquals(RenewalDetailUiState.Unavailable, viewModel.uiState.value)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            advanceUntilIdle()
+            assertTrue(agent.approveCalls.isEmpty() && agent.denyCalls.isEmpty())
+            account.enableFeature(FeatureFlags.APPROVAL_SIGN_OFF)
+            advanceUntilIdle()
+            assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+        }
+
+    @Test
+    fun `given no subscriber for five seconds when reopened then review starts closed`() =
+        runTest {
+            account.enableFeature(FeatureFlags.APPROVAL_SIGN_OFF)
+            agent.emitApprovals(listOf(RenewalFixtures.pendingApproval()))
+            val viewModel = viewModel()
+            val collection = backgroundScope.launch { viewModel.uiState.collect() }
+            runCurrent()
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            runCurrent()
+            collection.cancel()
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertEquals(RenewalDetailUiState.Loading, viewModel.uiState.value)
+            viewModel.uiState.test {
+                assertEquals(RenewalDetailUiState.Loading, awaitItem())
+                assertEquals(false, assertIs<RenewalDetailUiState.Renew>(awaitItem()).reviewed)
             }
         }
 }

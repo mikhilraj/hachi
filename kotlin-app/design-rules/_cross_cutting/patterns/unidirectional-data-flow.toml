@@ -29,7 +29,7 @@ narrow on purpose: an effect carries nothing the user must still see after proce
 # ============================================================
 
 [state]
-down = "the ViewModel exposes uiState: StateFlow<{Screen}UiState>, built with stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Initial)."
+down = "the ViewModel exposes uiState: StateFlow<{Screen}UiState>. Only streams use stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Initial)."
 render = "the Screen takes uiState: {Screen}UiState as a value; it never takes the ViewModel."
 initial = "the UiState has a named Initial (or Loading) default; a screen never starts from null."
 immutable = "@Immutable on the UiState and its variants; collections ImmutableList/ImmutableMap."
@@ -90,7 +90,7 @@ scan = "grep -rn 'MutableStateFlow' android/feature/*/presentation/screens --inc
 question = "Is the flow one-way?"
 check = """
 ✅ The Screen takes uiState and onEvent; the Route owns hiltViewModel and the effect collector
-✅ The ViewModel exposes StateFlow<UiState> with stateIn(WhileSubscribed(5_000)) and a named Initial
+✅ The ViewModel exposes StateFlow<UiState> with a named Initial and stateIn(WhileSubscribed(5_000)) for streams
 ✅ The UiState is @Immutable with ImmutableList collections; a composable never writes to it
 ✅ A one-off effect is a Channel(BUFFERED) + receiveAsFlow(), collected once under repeatOnLifecycle(STARTED)
 ✅ An effect is a transient message, immediate navigation or a hand-off, never something to survive process death
@@ -128,11 +128,11 @@ internal class RenewalDetailViewModel
         private val terminal = MutableStateFlow<RenewalDetailUiState?>(null)
         private val contentState =
             MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
-        private val submitting = MutableStateFlow(false)
+        private val decision = MutableStateFlow<Decision>(Decision.Idle)
 
         val uiState: StateFlow<RenewalDetailUiState> =
             observe()
-                .combine(submitting) { state, busy -> state.withSubmitting(busy) }
+                .combine(decision) { state, status -> state.withDecision(status) }
                 .stateIn(
                     scope = viewModelScope,
                     started = SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
@@ -161,19 +161,27 @@ internal class RenewalDetailViewModel
             when (event) {
                 RenewalDetailUiEvent.ReviewCompleted -> setReviewed(true)
                 RenewalDetailUiEvent.ReviewCleared -> setReviewed(false)
+                RenewalDetailUiEvent.RetryClicked -> retryReview()
                 RenewalDetailUiEvent.HoldConfirmed -> decide { agent.approveStep(approvalId) }
                 RenewalDetailUiEvent.DenyClicked -> decide { agent.denyStep(approvalId) }
             }
         }
 
         private fun setReviewed(reviewed: Boolean) {
-            if (!signOff.value || terminal.value != null || submitting.value) return
+            if (!signOff.value || terminal.value != null || decision.value != Decision.Idle) return
             contentState.update { state -> state.withReviewed(reviewed) }
+        }
+
+        private fun retryReview() {
+            val failure = decision.value as? Decision.Failed ?: return
+            if (!signOff.value || terminal.value != null || !failure.canRetry) return
+            contentState.update { it.withReviewed(false) }
+            decision.value = Decision.Idle
         }
 
         private fun decide(call: suspend () -> SdkResult<ApprovalOutcome>) {
             if (!signOff.value || terminal.value != null || !contentState.value.isReviewed) return
-            if (!submitting.compareAndSet(expect = false, update = true)) return
+            if (!decision.compareAndSet(Decision.Idle, Decision.Submitting)) return
             viewModelScope.launch {
                 try {
                     val correlationId = CorrelationId(java.util.UUID.randomUUID().toString())
@@ -182,7 +190,7 @@ internal class RenewalDetailViewModel
                         is Outcome.Err -> onDecisionFailed(result.error, correlationId)
                     }
                 } finally {
-                    submitting.value = false
+                    decision.compareAndSet(Decision.Submitting, Decision.Idle)
                 }
             }
         }
@@ -204,19 +212,34 @@ internal class RenewalDetailViewModel
                 AppLogField.ErrorCodeField(error.code),
             )
             when {
-                error is SdkError.CodeRefused ->
-                    contentState.update { it.withError(errorMessages.toUiText(error, correlationId)) }
+                error is SdkError.CodeRefused -> {
+                    val message = errorMessages.toUiText(error, correlationId)
+                    decision.value = Decision.Failed(message, error.retryable)
+                }
                 error.code == ErrorCodes.UNAUTHENTICATED ||
-                    error.code == ErrorCodes.TOKEN_EXPIRED ->
+                    error.code == ErrorCodes.TOKEN_EXPIRED -> {
+                    decision.value = Decision.Failed(null, error.retryable)
                     _effects.send(RenewalDetailUiEffect.SignInRequired)
+                }
                 error.code == ErrorCodes.RENEWAL_TIME_BOX_ENDED ->
                     terminal.value = RenewalDetailUiState.Expired
                 error.code == ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
                     terminal.value = RenewalDetailUiState.AlreadyDecided
                 else -> {
-                    val message = errorMessages.toUiText(error, correlationId)
-                    val reportId = if (errorMessages.isFallback(message)) correlationId else null
-                    _effects.send(RenewalDetailUiEffect.ShowMessage(message, reportId))
+                    val wait = errorMessages.retryAfter(error)
+                    val message = errorMessages.toUiText(error, correlationId, wait)
+                    val reportId = correlationId.takeIf { errorMessages.isFallback(message) }
+                    if (reportId != null || (error.retryable && wait == null)) {
+                        decision.value = Decision.Failed(null, error.retryable)
+                        _effects.send(RenewalDetailUiEffect.ShowMessage(message, reportId))
+                    } else {
+                        val failure = Decision.Failed(message, error.retryable, wait)
+                        decision.value = failure
+                        if (wait != null && error.retryable) {
+                            delay(wait.value)
+                            decision.value = failure.copy(inlineMessage = null, retryAfter = null)
+                        }
+                    }
                 }
             }
         }

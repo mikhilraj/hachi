@@ -49,6 +49,22 @@ internal sealed interface {Screen}UiState {
     /** Nothing loaded yet - the first frame and every reload */
     data object Loading : {Screen}UiState
     data object Unavailable : {Screen}UiState
+
+    /** The decision gate belongs to the entry and survives fresh pending data. */
+    @Immutable
+    sealed interface Decision {
+        data object Idle : Decision
+        data object Submitting : Decision
+
+        @Immutable
+        data class Failed(
+            val inlineMessage: UiText?,
+            val retryable: Boolean,
+            val retryAfter: DurationMillis? = null,
+        ) : Decision {
+            val canRetry: Boolean get() = retryable && retryAfter == null
+        }
+    }
     data object Expired : {Screen}UiState
     data object AlreadyDecided : {Screen}UiState
 
@@ -59,8 +75,8 @@ internal sealed interface {Screen}UiState {
         val summary: UiText,
         val amount: UiText?,
         val reviewed: Boolean = false,
-        val submitting: Boolean = false,
-        val error: UiText? = null,
+        /** Only Idle accepts review or a decision. */
+        val decision: Decision = Decision.Idle,
     ) : {Screen}UiState
 
     /** An unfamiliar approval kind retains the SDK fields and supports a decision */
@@ -71,14 +87,15 @@ internal sealed interface {Screen}UiState {
         val kind: UiText,
         val amount: UiText?,
         val reviewed: Boolean = false,
-        val submitting: Boolean = false,
-        val error: UiText? = null,
+        /** Only Idle accepts review or a decision. */
+        val decision: Decision = Decision.Idle,
     ) : {Screen}UiState
 }
 
 internal sealed interface {Screen}UiEvent {
     data object ReviewCompleted : {Screen}UiEvent
     data object ReviewCleared : {Screen}UiEvent
+    data object RetryClicked : {Screen}UiEvent
     data object HoldConfirmed : {Screen}UiEvent
     data object DenyClicked : {Screen}UiEvent
 }
@@ -152,22 +169,10 @@ signature = "internal val {Screen}UiState.isReviewed: Boolean"
 description = "Whether a kind variant's review gate is open; the ViewModel refuses a decision while it is false"
 
 [[methods.common]]
-name = "withSubmitting"
+name = "withDecision"
 visibility = "internal"
-signature = "internal fun {Screen}UiState.withSubmitting(submitting: Boolean): {Screen}UiState"
-description = "Sets or clears the busy flag on the kind variant that carries it"
-
-[[methods.common]]
-name = "withError"
-visibility = "internal"
-signature = "internal fun {Screen}UiState.withError(message: UiText): {Screen}UiState"
-description = "Attaches a mapped error to the current kind variant without discarding its data"
-
-[[methods.common]]
-name = "isSubmitting"
-visibility = "internal"
-signature = "internal fun {Screen}UiState.isSubmitting(): Boolean"
-description = "True only while a decision call is in flight; a second intent is ignored"
+signature = "internal fun {Screen}UiState.withDecision(decision: {Screen}UiState.Decision): {Screen}UiState"
+description = "Projects the entry's decision status onto each reviewable kind."
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -192,6 +197,7 @@ first_party = [
     "{project_package}.sdk.kernel.models.types.identifiers.CorrelationId",
     "{project_package}.core.ui.uimodels.UiText",
     "{project_package}.sdk.kernel.models.types.identifiers.ApprovalId",
+    "{project_package}.sdk.kernel.models.types.primitives.DurationMillis",
     "{project_package}.sdk.kernel.models.types.identifiers.LoanId",
     "{project_package}.sdk.shared.common.api.models.CheckoutHandoff",
 ]
@@ -236,7 +242,7 @@ sections = [
 ]
 notes = """
 `Delivery:` is required on a UiEffect file and absent on UiState and UiEvent. `Invariants:` names
-what a test can assert, for example "submitting is true only while exactly one decision call is in
+what a test can assert, for example "Submitting applies only while exactly one decision call is in
 flight". One-line KDoc above each property and each variant; no section list on a variant.
 """
 
@@ -256,7 +262,7 @@ formatted the amount and the expiry, and the screen reads no SDK model to render
 ## Provides
 - `RenewalDetailUiState`: the sealed rendering state, its kind variants, Generic, Loading,
   Unavailable, Expired and AlreadyDecided
-- `RenewalDetailUiState.withReviewed`, `.withSubmitting`, `.withError`: the pure transitions
+- `RenewalDetailUiState.withReviewed`, `.withDecision`: the pure transitions
 - `RenewalDetailUiState.isReviewed`: the review gate the ViewModel checks before a decision
 
 ## Architecture Layer: Presentation
@@ -278,6 +284,7 @@ import androidx.compose.runtime.Immutable
 import {project_package}.core.ui.uimodels.UiText
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.kernel.models.types.identifiers.LoanId
+import {project_package}.sdk.kernel.models.types.primitives.DurationMillis
 
 /**
  * The renewal detail screen's rendering state.
@@ -298,10 +305,10 @@ import {project_package}.sdk.kernel.models.types.identifiers.LoanId
  * - `Generic`: a kind this build does not know; the SDK's summary, kind and amount render and the
  *   approve and deny controls stay available, while sign-off is enabled
  *
- * Invariants: exactly one kind variant is shown at a time; `submitting` is true only while one
- * decision call is in flight; `reviewed` is true only between ReviewCompleted and ReviewCleared or
- * the next emission. A refused code stays inline. Expired and AlreadyDecided are distinct
- * terminal outcomes. Other action errors use ShowMessage and preserve the review.
+ * Invariants: exactly one kind variant is shown at a time; `Submitting` lasts only while one
+ * decision call is in flight; `reviewed` resets on ReviewCleared, RetryClicked or the next
+ * emission. A refused code stays inline. Expired and AlreadyDecided are distinct
+ * terminal outcomes. A failed decision replaces both controls. Only Retry can reopen review.
  *
  * Stability: `@Immutable`, every property a `val` of a stable type (`UiText`, kernel ids,
  * primitives).
@@ -331,6 +338,22 @@ internal sealed interface RenewalDetailUiState {
     /** The SDK sign-off flag is absent, including on a restored link. */
     data object Unavailable : RenewalDetailUiState
 
+    /** The decision gate belongs to the entry and survives fresh pending data. */
+    @Immutable
+    sealed interface Decision {
+        data object Idle : Decision
+        data object Submitting : Decision
+
+        @Immutable
+        data class Failed(
+            val inlineMessage: UiText?,
+            val retryable: Boolean,
+            val retryAfter: DurationMillis? = null,
+        ) : Decision {
+            val canRetry: Boolean get() = retryable && retryAfter == null
+        }
+    }
+
     /** A renewal: the loan is extended if the user approves */
     @Immutable
     data class Renew(
@@ -346,10 +369,8 @@ internal sealed interface RenewalDetailUiState {
         val dueAt: UiText?,
         /** The review gate: false until the user has reviewed every mandatory field */
         val reviewed: Boolean = false,
-        /** A decision call is in flight; the approve and deny controls are disabled */
-        val submitting: Boolean = false,
-        /** A mapped error shown inline without discarding the amount */
-        val error: UiText? = null,
+        /** Only Idle accepts review or a decision. */
+        val decision: Decision = Decision.Idle,
     ) : RenewalDetailUiState
 
     /** A fine waiver: the fine is cancelled if the user approves */
@@ -365,10 +386,8 @@ internal sealed interface RenewalDetailUiState {
         val loanId: LoanId?,
         /** The review gate */
         val reviewed: Boolean = false,
-        /** A decision call is in flight */
-        val submitting: Boolean = false,
-        /** A mapped error shown inline */
-        val error: UiText? = null,
+        /** Only Idle accepts review or a decision. */
+        val decision: Decision = Decision.Idle,
     ) : RenewalDetailUiState
 
     /** An unfamiliar approval kind retains the SDK fields and supports a decision */
@@ -386,10 +405,8 @@ internal sealed interface RenewalDetailUiState {
         val loanId: LoanId? = null,
         /** The review gate: false until the user has reviewed every mandatory field */
         val reviewed: Boolean = false,
-        /** A decision call is in flight; the approve and deny controls are disabled */
-        val submitting: Boolean = false,
-        /** A mapped error shown inline without discarding the amount */
-        val error: UiText? = null,
+        /** Only Idle accepts review or a decision. */
+        val decision: Decision = Decision.Idle,
     ) : RenewalDetailUiState
 }
 
@@ -442,25 +459,14 @@ internal val RenewalDetailUiState.isReviewed: Boolean
             -> false
         }
 
-/** Updates the in-flight submission flag on the active kind variant without discarding content. */
-internal fun RenewalDetailUiState.withSubmitting(submitting: Boolean): RenewalDetailUiState =
+/** Fresh content cannot release a pending, timed or blocked decision. */
+internal fun RenewalDetailUiState.withDecision(
+    decision: RenewalDetailUiState.Decision,
+): RenewalDetailUiState =
     when (this) {
-        is RenewalDetailUiState.Renew -> copy(submitting = submitting)
-        is RenewalDetailUiState.WaiveFine -> copy(submitting = submitting)
-        is RenewalDetailUiState.Generic -> copy(submitting = submitting)
-        RenewalDetailUiState.Loading,
-        RenewalDetailUiState.Expired,
-        RenewalDetailUiState.AlreadyDecided,
-        RenewalDetailUiState.Unavailable,
-        -> this
-    }
-
-/** Attaches a mapped inline error to the active kind variant without discarding its facts. */
-internal fun RenewalDetailUiState.withError(message: UiText): RenewalDetailUiState =
-    when (this) {
-        is RenewalDetailUiState.Renew -> copy(error = message)
-        is RenewalDetailUiState.WaiveFine -> copy(error = message)
-        is RenewalDetailUiState.Generic -> copy(error = message)
+        is RenewalDetailUiState.Renew -> copy(decision = decision)
+        is RenewalDetailUiState.WaiveFine -> copy(decision = decision)
+        is RenewalDetailUiState.Generic -> copy(decision = decision)
         RenewalDetailUiState.Loading,
         RenewalDetailUiState.Expired,
         RenewalDetailUiState.AlreadyDecided,
@@ -477,7 +483,7 @@ the user supplied one. The Screen raises it, the Route forwards it to `onEvent`,
 exhaustive `when` handles every variant.
 
 ## Provides
-- `RenewalDetailUiEvent`: the four intents the screen can raise
+- `RenewalDetailUiEvent`: the five intents the screen can raise
 
 ## Architecture Layer: Presentation
 ## Bounded Context: renewals
@@ -500,7 +506,7 @@ package {project_package}.feature.renewals.presentation.state
  * Purpose: The event set is closed so the ViewModel's `when` is exhaustive and a new intent is a
  * compile error until it is handled. The events carry no Android type and no surface: the two-step
  * approve is a review event followed by a hold event, unchecking the review raises its own clear
- * event, and a denial is its own event because it is as deliberate as a renewal.
+ * event, and RetryClicked only returns to review. A denial is its own deliberate event.
  *
  * States: not applicable: this is an event set, not a state.
  *
@@ -519,6 +525,9 @@ internal sealed interface RenewalDetailUiEvent {
 
     /** The user unchecked the review acknowledgement; both decision controls disable again */
     data object ReviewCleared : RenewalDetailUiEvent
+
+    /** Return to an unchecked review without submitting a decision. */
+    data object RetryClicked : RenewalDetailUiEvent
 
     /** The user completed the hold or the accessible two-tap confirmation on a reviewed approval */
     data object HoldConfirmed : RenewalDetailUiEvent

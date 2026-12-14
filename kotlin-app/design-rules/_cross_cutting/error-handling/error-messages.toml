@@ -32,7 +32,7 @@ and the Report affordance.
 [table]
 home = ":core:ui/mappers/ErrorMessageMapper.kt (the named pattern exception of file-naming.toml: it maps no SDK model)."
 key = "each entry maps a kernel ErrorCode to UiText.Resource(R.string.error_{code_lower})."
-shape = "public class ErrorMessageMapper { public fun toUiText(error: SdkError, correlationId: CorrelationId): UiText.Resource } with an exhaustive when over the codes it knows and one else for the unknown."
+shape = "public class ErrorMessageMapper { public fun toUiText(error: SdkError, correlationId: CorrelationId, retryAfter: DurationMillis? = retryAfter(error)): UiText.Resource } with an exhaustive when over the codes it knows and one else for the unknown."
 source = "the registry is contracts/crates/shared/api/domain/src/constants/error_code_constants.rs and its generated ErrorCodes object in :sdk:kernel; the app imports the constants, never a string."
 no_code_in_ui = "No composable, no UiState and no ViewModel holds a code as a String or compares a numeric HTTP status; the code type is the kernel ErrorCode."
 feature_override = "presentation/mappers/{Feature}ErrorMessages.kt under {feature}_error_{code_lower}; it is consulted before the core table, for the codes the feature owns."
@@ -52,8 +52,8 @@ names = [
   "`SdkError.CodeRefused`: the OtpEntry inline error_wrong_otp text ('wrong code, try again'), never the sign-in callback",
   "CONSENT_REQUIRED: the purpose's consent row",
   "LOAN_LIMIT_REACHED: the plan's quota message and the upgrade affordance",
-  "RATE_LIMITED: the wait the error carries, with a retry",
-  "OFFLINE: a banner or an inline offline state",
+  "RATE_LIMITED: error_rate_limited_wait with the supplied wait in seconds, rounded up, or error_rate_limited for a code-only failure. The current binding has no wait (uniffi-contract.toml [errors]). Offer Retry only when retryable",
+  "OFFLINE: a banner or inline when loading, ShowMessage and Retry for a retryable decision",
   "VALIDATION_FAILED: a field's inline error where the details name the field",
   "PAYLOAD_TOO_LARGE, BACKEND_UNAVAILABLE, DECISION_UNAVAILABLE, INTERNAL: the generic text with Retry when retryable",
   "POLICY_BLOCKED, BUDGET_EXHAUSTED, DEVICE_UNAVAILABLE: the agent could not act; the next step, not a crash",
@@ -71,7 +71,7 @@ correlation = "The short correlation reference is the only variable text shown w
 rule = "An unmapped code shows the generic message, the short correlation reference and a Report affordance."
 generic = "UiText.Resource(R.string.error_generic, persistentListOf(correlationId.value.take(8)))"
 reference = "the correlation id's short form (the first 8 characters of the hyphenated id), labelled by a resource"
-report = "the Report affordance opens :feature:preferences' Support, which shows the full correlation id and prepares a local bundle with Diagnostics.exportRedactedLogs(). On failure keep the original reference visible and log the separate export failure once. Never send automatically."
+report = "the Report affordance opens :feature:preferences' Support, which shows the full correlation id and launches Diagnostics.exportRedactedLogs() once per entry. Retain Ready or Unavailable across collector gaps, including gaps over five seconds. On failure keep the original reference visible and log the separate export failure once. Never send automatically."
 never = "an empty message, a raw code, 'Error 500', or a silent fallback to a blank screen"
 
 # ============================================================
@@ -86,12 +86,15 @@ table = """
 | OFFLINE while a screen loads                    | a banner with Retry; cached content stays     |
 | a list's call fails                             | the list's Error variant, Retry if retryable  |
 | a field's validation fails                      | an inline message under the field              |
-| an action fails (a decision, a send, a copy)    | a snackbar through UiEffect.ShowMessage        |
+| a retryable decision fails without a wait      | ShowMessage and a separate Retry control      |
+| a decision has a typed rate limit              | inline wait and disabled Retry until it ends  |
+| a mapped non-retryable decision fails          | inline text without Retry or decision controls |
+| another action fails (a send, a copy)          | a snackbar through UiEffect.ShowMessage       |
 | an auth failure                                 | the onSignInRequired callback, no local text   |
 | `SdkError.CodeRefused` (refused OTP)            | inline under the OtpEntry field, error_wrong_otp |
 | an update requirement                           | UpdateRequiredScreen at the shell              |
 | a renewal expired or already decided          | its own state on RenewalDetail                |
-| an unknown code                                 | the generic state + reference + Report        |
+| an unknown code                                 | ShowMessage with short reference and Report        |
 """
 
 [banner]
@@ -149,10 +152,28 @@ code = '''
 // :core:ui/mappers/ErrorMessageMapper.kt: the one table, keyed by the kernel code.
 public class ErrorMessageMapper(
     private val overrides: Map<ErrorCode, Int> = emptyMap(),
+    private val rateLimitDelay: (SdkError.Unavailable) -> DurationMillis? = { null },
 ) {
-    public fun toUiText(error: SdkError, correlationId: CorrelationId): UiText.Resource =
-        when (error) {
-            is SdkError.CodeRefused -> UiText.Resource(R.string.error_wrong_otp)
+    /** The current SDK exposes only the code. Use a typed delay only when supplied. */
+    public fun retryAfter(error: SdkError): DurationMillis? =
+        if (error is SdkError.Unavailable && error.code == ErrorCodes.RATE_LIMITED) {
+            rateLimitDelay(error)?.takeIf { it.value > 0 }
+        } else {
+            null
+        }
+
+    public fun toUiText(
+        error: SdkError,
+        correlationId: CorrelationId,
+        retryAfter: DurationMillis? = retryAfter(error),
+    ): UiText.Resource =
+        when {
+            error is SdkError.CodeRefused -> UiText.Resource(R.string.error_wrong_otp)
+            error.code == ErrorCodes.RATE_LIMITED && retryAfter != null && retryAfter.value > 0 -> {
+                // Round up for display without shortening the actual wait.
+                val seconds = 1 + (retryAfter.value - 1) / 1_000
+                UiText.Resource(R.string.error_rate_limited_wait, persistentListOf(seconds))
+            }
             else -> toUiText(error.code, correlationId)
         }
 
@@ -197,12 +218,15 @@ internal val renewalsErrorMessages = ErrorMessageMapper(
 )
 
 // res/values/strings.xml (excerpt); every key has a values-cy/ counterpart.
+// <string name="error_rate_limited">Too many requests. Try again later.</string>
+// <string name="error_rate_limited_wait">Too many requests. Try again in %1$d s.</string>
 // <string name="error_offline">You are offline. Retry when the connection is back.</string>
 // <string name="error_renewal_expired">This renewal has expired.</string>
 // <string name="error_wrong_otp">Wrong code, try again.</string>
 // <string name="error_generic">Something went wrong. Reference %1$s. Contact Support.</string>
 // <string name="core_ui_report">Report</string>
-// <string name="renewals_error_renewal_expired">It expired before it was decided.</string>
+// <string name="renewals_error_renewal_expired">This renewal has expired. Ask the agent for a new one.</string>
+// <string name="renewals_error_renewal_already_decided">A decision has been recorded for this renewal.</string>
 '''
 
 # ============================================================
@@ -213,5 +237,6 @@ internal val renewalsErrorMessages = ErrorMessageMapper(
 must_read = [
   ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
   ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
   ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
 ]

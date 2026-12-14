@@ -278,15 +278,27 @@ private const val SDK = "{Project}Sdk"
 private const val MAIN = "app/src/main/kotlin/{project_package_path}/app"
 private const val PROFILE = "app/src/nonMinifiedRelease/kotlin/{project_package_path}/app/profile"
 private const val APPLICATION = "$MAIN/{Project}Application.kt"
+private const val SDK_MODULE = "{project_package}.app.di.SdkModule"
 private const val MODULE = "$MAIN/di/SdkModule.kt"
 private const val STATE = "$MAIN/ui/{Project}AppState.kt"
 private const val LOGGER = "$MAIN/platform/SdkForwardingLogger.kt"
 private const val SEED = "$PROFILE/ProfileSeedReceiver.kt"
 private const val ENTRY = "$PROFILE/ProfileSeedEntryPoint.kt"
 
-private val providers = setOf(
-    "agent", "tasks", "notices", "receipts", "desk", "fines", "holds",
-    "readingLog", "access", "account", "overlay", "diagnostics", "state",
+private val providers = mapOf(
+    "providesAgent" to "agent",
+    "providesTasks" to "tasks",
+    "providesNotices" to "notices",
+    "providesReceipts" to "receipts",
+    "providesDesk" to "desk",
+    "providesFines" to "fines",
+    "providesHolds" to "holds",
+    "providesReadingLog" to "readingLog",
+    "providesAccess" to "access",
+    "providesAccount" to "account",
+    "providesOverlay" to "overlay",
+    "providesDiagnostics" to "diagnostics",
+    "providesSdkState" to "state",
 )
 
 internal class SdkAccessTest {
@@ -316,6 +328,7 @@ internal class SdkAccessTest {
                     setOf("app", "feature", "core", "build-logic")
             }
         expectAllowed(files.any { it.path.endsWith(APPLICATION) })
+        expectAllowed(files.any { it.path.endsWith(MODULE) })
         expectAllowed(files.any { it.path.endsWith(SEED) })
         expectAllowed(files.any { it.path.endsWith(ENTRY) })
         files.assertTrue { file ->
@@ -352,6 +365,8 @@ internal class SdkAccessTest {
         val surfaces = mutableSetOf<String>()
         for (directive in tree.importDirectives) {
             val name = directive.importedFqName?.asString() ?: continue
+            // Match the original import before any alias, including imports of members.
+            if (!test && (name == SDK_MODULE || name.startsWith("$SDK_MODULE."))) return false
             if (!name.startsWith("{project_package}.sdk.") && name != "{project_package}.sdk") continue
             if (directive.isAllUnder || name.startsWith("{project_package}.sdk.$SDK.")) return false
             if (name == "{project_package}.sdk.$SDK" &&
@@ -381,6 +396,8 @@ internal class SdkAccessTest {
             val owner = ref.getParentOfType<org.jetbrains.kotlin.psi.KtNamedFunction>(true)
             if (name == SDK && !sdkAccess(path, ref, owner)) return false
             if (test) continue
+            // Declarations are not references. Only generated Hilt code invokes the providers.
+            if (name == "SdkModule" || (app && name in providers)) return false
             // Require explicit imports for surface types. A qualified use cannot evade the check.
             if (name == "surface" && ref.parent.text.contains(".api.surface")) return false
             if (name in surfaces) {
@@ -415,7 +432,9 @@ internal class SdkAccessTest {
         return when (path) {
             APPLICATION -> owner.name == "onCreate" && selector is org.jetbrains.kotlin.psi.KtCallExpression &&
                 selector.calleeExpression?.text == "initialize"
-            MODULE -> selector?.text in providers && owner.bodyExpression == access &&
+            MODULE -> owner.name in providers && providers[owner.name] == selector?.text &&
+                owner.getParentOfType<org.jetbrains.kotlin.psi.KtObjectDeclaration>(true)
+                    ?.name == "SdkModule" && owner.bodyExpression == access &&
                 owner.annotationEntries.any { it.shortName?.asString() == "Provides" }
             else -> false
         }
@@ -498,6 +517,28 @@ internal class SdkAccessTest {
                 call?.calleeExpression?.text in setOf("signIn", "verifyOtp")
             else -> false
         }
+    }
+
+    @Test
+    fun `given production code when it reaches a provider directly then access fails`() {
+        val file = "$MAIN/Other.kt"
+        val call = "providesAgent().approveStep(id)"
+        assertFalse(allowed(file, "suspend fun bad() = $call"))
+        assertFalse(allowed(file, "suspend fun bad() = SdkModule.$call"))
+        assertFalse(allowed(file, "suspend fun bad() = $SDK_MODULE.$call"))
+        assertFalse(allowed(file, "import $SDK_MODULE as Graph" + Char(10) + "fun bad() = Graph"))
+        assertFalse(allowed(file, "import $SDK_MODULE.providesAgent" + Char(10) +
+            "suspend fun bad() = $call"))
+        assertFalse(allowed(file, "import $SDK_MODULE.providesAgent as get" + Char(10) +
+            "fun bad() = get()"))
+        assertFalse(allowed(file, "val leak = SdkModule::providesAccount"))
+        assertFalse(allowed(MODULE, "object SdkModule { fun leak() = providesAgent() }"))
+        assertFalse(allowed(MODULE,
+            "object SdkModule { @Provides fun providesAgent() = $SDK.account }"))
+        expectAllowed(allowed(MODULE,
+            "object SdkModule { @Provides fun providesAgent() = $SDK.agent }"))
+        expectAllowed(allowed("app/src/test/TestSdkModule.kt",
+            "import $SDK_MODULE" + Char(10) + "val replaced = SdkModule::class", test = true))
     }
 
     @Test

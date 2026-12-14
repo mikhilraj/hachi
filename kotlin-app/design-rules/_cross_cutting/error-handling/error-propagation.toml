@@ -30,10 +30,10 @@ SdkError.retryable says so; an authentication failure becomes the app's one sign
 # ============================================================
 
 [path]
-surface = "Outcome<T, SdkError>; SdkError carries the kernel ErrorCode, a retryable flag and, where it applies, a typed detail (UpdateRequired(minAppVersion), PermissionRequired(kind), retryAfter)."
+surface = "Outcome<T, SdkError>; SdkError carries the kernel ErrorCode, a retryable flag and, where it applies, a typed detail (UpdateRequired(minAppVersion), PermissionRequired(kind))."
 viewmodel = "collect or launch, then when (outcome) { is Outcome.Ok -> ...; is Outcome.Err -> ... }: exhaustive, no else, no getOrNull with a silent default."
 mapper = "ErrorMessageMapper (in :core:ui) maps the SdkError and its ErrorCode to a UiText; the feature's {Feature}ErrorMessages overrides one code where its wording differs."
-ui_state = "an ordinary action failure emits ShowMessage. A read or field failure becomes a UiState variant (Error(uiText, canRetry)) or an inline field error; never a Boolean + a String pair."
+ui_state = "Decision.Failed keeps retryability, any wait and optional inline UiText. Transient messages and Report use only the effect. Ordinary transient failures emit ShowMessage. A read or field failure becomes a UiState variant (Error(uiText, canRetry)) or an inline field error; never a Boolean + a String pair."
 screen = "renders uiText.asString() or the resource; no screen formats an SdkError itself."
 never = ["an exception caught around a surface call", "a second result type or a wrapper (AppError, SdkCall)", "a raw message shown from SdkError or from the backend's message field", "a silent default (?: \"\" or ?: 0) on a failed call"]
 
@@ -46,8 +46,8 @@ cancellation = "A CancellationException is rethrown: it is coroutine control flo
 authentication = "UNAUTHENTICATED and TOKEN_EXPIRED call the app's one onSignInRequired callback (D39); the screen does not show a sign-in form of its own and the callback is wired in :app. `SdkError.CodeRefused` is not an authentication failure: it stays on the OTP entry, shows the wrong-code text and never calls onSignInRequired."
 code_refused = "`SdkError.CodeRefused` means the OTP was refused, not that the session expired. The OtpEntry ViewModel keeps the code field editable, shows \"wrong code, try again\" through ErrorMessageMapper (error_wrong_otp) and offers resend after the SDK's delay; it never calls onSignInRequired, because the person is already on the sign-in screen and a callback would restart it."
 retryable = "SdkError.retryable drives the Retry affordance: a retryable failure shows Retry with the core_ui_retry text; a non-retryable one shows the message and, where useful, the next step."
-offline = "OFFLINE is its own case: a banner or an inline state with the offline text, and the retry follows the SDK's queueing (the call may already be queued)."
-rate_limited = "RATE_LIMITED carries its delay; the retry affordance shows the wait and does not auto-retry."
+offline = "OFFLINE while loading gets a banner or inline text. A failed decision uses ShowMessage and Retry, and the retry follows the SDK's queueing (the call may already be queued)."
+rate_limited = "RATE_LIMITED reaches the current SDK as Unavailable(detailCode) without a wait (uniffi-contract.toml [errors]). Never invent a duration. Where a typed wait is supplied, bind rateLimitDelay to that detail, display rounded-up seconds and disable Retry for the full DurationMillis. A timer only enables Retry. Retry clears review and never resubmits. Non-retryable failures block both decisions for this entry."
 update_required = "APP_UPDATE_REQUIRED (the backend's 426), PROTOCOL_UNSUPPORTED (SdkError.ProtocolMismatch) and SDK_API_MISMATCH gate the shell with :core:ui's UpdateRequiredScreen through {Project}AppState, not a feature's error state (§9 versioning row)."
 consent = "CONSENT_REQUIRED names the missing purpose and links to its consent row; the screen does not silently retry."
 renewal = "the app's expired-approval code and the app's already-decided-approval code have their own states on RenewalDetail (the product's error override under product/overrides/<target>/, see stack/STACK.md); they do not become a generic error."
@@ -72,7 +72,7 @@ debug = "A debug-only LogcatLogger writes the same fields; a printStackTrace is 
 [presentation]
 banner = "A connectivity or update condition that affects the whole screen: an inline banner above the content."
 inline = "A failure of one field or one control: an inline message under it, with the field's own error state."
-snackbar = "A one-off failure of an action (a decision that failed, a copy that failed): a snackbar through the feature's UiEffect.ShowMessage(UiText, CorrelationId?)."
+snackbar = "A transient action failure (an untimed retryable decision, a failed copy) or a Report action: a snackbar through the feature's UiEffect.ShowMessage(UiText, CorrelationId?)."
 full_screen = "A failure that leaves nothing to show: the Error variant with Retry when retryable."
 decision_table = """
 | Failure                                   | Where it shows                                  |
@@ -80,7 +80,10 @@ decision_table = """
 | OFFLINE while a screen loads               | banner + Retry (the screen keeps cached content) |
 | a surface call for one list fails          | the list's Error variant, Retry if retryable     |
 | a field's validation fails                 | inline under the field, a UiText                 |
-| a mapped action error                      | snackbar, retaining the review                   |
+| a retryable decision without a wait        | ShowMessage and a separate Retry control         |
+| a decision with a timed rate limit         | inline wait and disabled Retry until it ends     |
+| a mapped non-retryable decision            | inline text without Retry or decisions           |
+| another transient action error             | snackbar                                         |
 | an unmapped code                           | short reference + Report opens Support           |
 | UNAUTHENTICATED / TOKEN_EXPIRED            | the onSignInRequired callback, no local form     |
 | `SdkError.CodeRefused` (wrong OTP)         | inline under the OTP field, "wrong code, try again" |
@@ -108,7 +111,7 @@ check = """
 ✅ The surface returns Outcome; the ViewModel handles Ok and Err exhaustively
 ✅ The failure becomes a UiText through ErrorMessageMapper (with a {Feature}ErrorMessages override)
 ✅ The Screen renders the UiText; it does not format an SdkError or show a backend message
-✅ Retry appears only when SdkError.retryable; OFFLINE has its own banner; RATE_LIMITED shows the wait
+✅ Retry appears only when SdkError.retryable; OFFLINE has its own banner; RATE_LIMITED shows any supplied wait
 ✅ UNAUTHENTICATED/TOKEN_EXPIRED call onSignInRequired (D39), not a local sign-in form
 ✅ `SdkError.CodeRefused` shows the wrong-code text on OtpEntry and never calls onSignInRequired
 ✅ APP_UPDATE_REQUIRED/PROTOCOL_UNSUPPORTED/SDK_API_MISMATCH gate the shell with UpdateRequiredScreen
@@ -131,19 +134,34 @@ private suspend fun onDecisionFailed(error: SdkError, correlationId: Correlation
         AppLogField.ErrorCodeField(error.code),
     )
     when {
-        error is SdkError.CodeRefused ->
-            contentState.update { it.withError(errorMessages.toUiText(error, correlationId)) }
+        error is SdkError.CodeRefused -> {
+            val message = errorMessages.toUiText(error, correlationId)
+            decision.value = Decision.Failed(message, error.retryable)
+        }
         error.code == ErrorCodes.UNAUTHENTICATED ||
-            error.code == ErrorCodes.TOKEN_EXPIRED ->
+            error.code == ErrorCodes.TOKEN_EXPIRED -> {
+            decision.value = Decision.Failed(null, error.retryable)
             _effects.send(RenewalDetailUiEffect.SignInRequired)
+        }
         error.code == ErrorCodes.RENEWAL_TIME_BOX_ENDED ->
             terminal.value = RenewalDetailUiState.Expired
         error.code == ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
             terminal.value = RenewalDetailUiState.AlreadyDecided
         else -> {
-            val message = errorMessages.toUiText(error, correlationId)
-            val reportId = if (errorMessages.isFallback(message)) correlationId else null
-            _effects.send(RenewalDetailUiEffect.ShowMessage(message, reportId))
+            val wait = errorMessages.retryAfter(error)
+            val message = errorMessages.toUiText(error, correlationId, wait)
+            val reportId = correlationId.takeIf { errorMessages.isFallback(message) }
+            if (reportId != null || (error.retryable && wait == null)) {
+                decision.value = Decision.Failed(null, error.retryable)
+                _effects.send(RenewalDetailUiEffect.ShowMessage(message, reportId))
+            } else {
+                val failure = Decision.Failed(message, error.retryable, wait)
+                decision.value = failure
+                if (wait != null && error.retryable) {
+                    delay(wait.value)
+                    decision.value = failure.copy(inlineMessage = null, retryAfter = null)
+                }
+            }
         }
     }
 }
@@ -151,10 +169,28 @@ private suspend fun onDecisionFailed(error: SdkError, correlationId: Correlation
 // :core:ui, with feature overrides supplied at construction.
 public class ErrorMessageMapper(
     private val overrides: Map<ErrorCode, Int> = emptyMap(),
+    private val rateLimitDelay: (SdkError.Unavailable) -> DurationMillis? = { null },
 ) {
-    public fun toUiText(error: SdkError, correlationId: CorrelationId): UiText.Resource =
-        when (error) {
-            is SdkError.CodeRefused -> UiText.Resource(R.string.error_wrong_otp)
+    /** The current SDK exposes only the code. Use a typed delay only when supplied. */
+    public fun retryAfter(error: SdkError): DurationMillis? =
+        if (error is SdkError.Unavailable && error.code == ErrorCodes.RATE_LIMITED) {
+            rateLimitDelay(error)?.takeIf { it.value > 0 }
+        } else {
+            null
+        }
+
+    public fun toUiText(
+        error: SdkError,
+        correlationId: CorrelationId,
+        retryAfter: DurationMillis? = retryAfter(error),
+    ): UiText.Resource =
+        when {
+            error is SdkError.CodeRefused -> UiText.Resource(R.string.error_wrong_otp)
+            error.code == ErrorCodes.RATE_LIMITED && retryAfter != null && retryAfter.value > 0 -> {
+                // Round up for display without shortening the actual wait.
+                val seconds = 1 + (retryAfter.value - 1) / 1_000
+                UiText.Resource(R.string.error_rate_limited_wait, persistentListOf(seconds))
+            }
             else -> toUiText(error.code, correlationId)
         }
 
@@ -198,6 +234,7 @@ public class ErrorMessageMapper(
 [cross_cutting]
 must_read = [
   ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
   ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
   ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
 ]

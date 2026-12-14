@@ -52,12 +52,15 @@ internal class {Screen}ViewModelTest {
     private val account: FakeAccount = FakeAccount()
     private val logger: RecordingLogger = RecordingLogger()
 
-    private fun viewModel() = {Screen}ViewModel(
+    private fun viewModel(
+        surface: Circulation = agent,
+        messages: ErrorMessageMapper = ErrorMessageMapper(),
+    ) = {Screen}ViewModel(
         {id} = FIXED_ID,
-        agent = agent,
+        agent = surface,
         account = account,
         mapper = {Name}UiMapper(MoneyFormatter(), RelativeTimeFormatter()),
-        errorMessages = ErrorMessageMapper(),
+        errorMessages = messages,
         logger = logger,
     )
 
@@ -129,7 +132,7 @@ description = "One behaviour: arrange the fakes, raise the event, assert the sta
 [[methods.common]]
 name = "viewModel"
 visibility = "private"
-signature = "private fun viewModel(): {Screen}ViewModel"
+signature = "private fun viewModel(surface: Circulation = agent, messages: ErrorMessageMapper = ErrorMessageMapper()): {Screen}ViewModel"
 description = "Builds the subject with the fakes and the route argument; the one place its constructor changes"
 
 # ============================================================
@@ -157,6 +160,7 @@ first_party = [
     "{project_package}.core.ui.uimodels.UiText",
     "{project_package}.core.testing.fakes.FakeClock",
     "{project_package}.core.testing.fakes.RecordingLogger",
+    "{project_package}.core.testing.fixtures.LoanFixtures",
     "{project_package}.core.testing.fixtures.RenewalFixtures",
     "{project_package}.core.testing.rules.MainDispatcherRule",
     "{project_package}.core.ui.formatting.MoneyFormatter",
@@ -166,6 +170,13 @@ first_party = [
     "{project_package}.feature.{feature}.presentation.state.{Screen}UiState",
     "{project_package}.feature.{feature}.presentation.viewmodels.{Screen}ViewModel",
     "{project_package}.sdk.kernel.generated.FeatureFlags",
+    "{project_package}.sdk.kernel.models.types.primitives.DurationMillis",
+    "{project_package}.sdk.kernel.models.types.results.map",
+    "{project_package}.sdk.lending.api.models.ApprovalOutcome",
+    "{project_package}.sdk.lending.api.surface.Circulation",
+    "{project_package}.sdk.shared.common.api.models.CheckoutHandoff",
+    "{project_package}.sdk.shared.common.api.models.CheckoutTarget",
+    "{project_package}.sdk.shared.common.api.models.SdkResult",
     "{project_package}.sdk.testing.surfaces.FakeAccount",
     "{project_package}.sdk.testing.surfaces.FakeCirculation",
 ]
@@ -245,6 +256,7 @@ import kotlinx.coroutines.test.runTest
 import {project_package}.core.common.logging.AppLogField
 import {project_package}.core.common.logging.LogEvents
 import {project_package}.core.testing.fakes.RecordingLogger
+import {project_package}.core.testing.fixtures.LoanFixtures
 import {project_package}.core.testing.fixtures.RenewalFixtures
 import {project_package}.core.testing.rules.MainDispatcherRule
 import {project_package}.core.ui.formatting.MoneyFormatter
@@ -258,6 +270,14 @@ import {project_package}.feature.renewals.presentation.state.RenewalDetailUiStat
 import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.generated.FeatureFlags
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
+import {project_package}.feature.renewals.presentation.state.RenewalDetailUiState.Decision
+import {project_package}.sdk.kernel.models.types.primitives.DurationMillis
+import {project_package}.sdk.kernel.models.types.results.map
+import {project_package}.sdk.lending.api.models.ApprovalOutcome
+import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.sdk.shared.common.api.models.CheckoutHandoff
+import {project_package}.sdk.shared.common.api.models.CheckoutTarget
+import {project_package}.sdk.shared.common.api.models.SdkResult
 import {project_package}.sdk.testing.surfaces.FakeAccount
 import {project_package}.sdk.testing.surfaces.FakeCirculation
 import org.junit.Rule
@@ -277,21 +297,28 @@ internal class RenewalDetailViewModelTest {
 
     private val approvalId: ApprovalId = RenewalFixtures.pendingApproval().approvalId
 
-    private fun viewModel(): RenewalDetailViewModel =
+    private fun viewModel(
+        surface: Circulation = agent,
+        messages: ErrorMessageMapper = ErrorMessageMapper(),
+    ): RenewalDetailViewModel =
         RenewalDetailViewModel(
             approvalId = approvalId.value,
-            agent = agent,
+            agent = surface,
             account = account,
             mapper = RenewalUiMapper(MoneyFormatter(), RelativeTimeFormatter()),
-            errorMessages = ErrorMessageMapper(),
+            errorMessages = messages,
             logger = logger,
         )
 
     // The approval is pending and the state is collected, as the Route collects it.
-    private fun TestScope.loadedViewModel(enabled: Boolean = true): RenewalDetailViewModel {
+    private fun TestScope.loadedViewModel(
+        enabled: Boolean = true,
+        surface: Circulation = agent,
+        messages: ErrorMessageMapper = ErrorMessageMapper(),
+    ): RenewalDetailViewModel {
         if (enabled) account.enableFeature(FeatureFlags.APPROVAL_SIGN_OFF)
         agent.emitApprovals(listOf(RenewalFixtures.pendingApproval()))
-        val viewModel = viewModel()
+        val viewModel = viewModel(surface, messages)
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
             viewModel.uiState.collect()
         }
@@ -379,6 +406,41 @@ internal class RenewalDetailViewModelTest {
         }
 
     @Test
+    fun `given checkout when the entry stays open then only one handoff is delivered`() =
+        runTest {
+            val origin = "https://checkout.example.invalid"
+            val handoff = CheckoutHandoff(
+                target = CheckoutTarget.Url(uri = "$origin/pay", expectedOrigin = origin),
+                loanId = LoanFixtures.summary().id,
+            )
+            // Keep the SDK fake's stream and call log. Its success always has a null handoff.
+            val checkout = object : Circulation by agent {
+                override suspend fun approveStep(
+                    approvalId: ApprovalId,
+                ): SdkResult<ApprovalOutcome> =
+                    agent.approveStep(approvalId).map { it.copy(handoff = handoff) }
+            }
+            val viewModel = loadedViewModel(surface = checkout)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            runCurrent()
+
+            assertEquals(RenewalDetailUiState.AlreadyDecided, viewModel.uiState.value)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            runCurrent()
+            viewModel.effects.test {
+                assertEquals(RenewalDetailUiEffect.OpenCheckout(handoff), awaitItem())
+                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+                runCurrent()
+                expectNoEvents()
+            }
+            assertEquals(listOf(approvalId), agent.approveCalls)
+            assertTrue(agent.denyCalls.isEmpty())
+        }
+
+    @Test
     fun `given an unmapped failure when denied then Support gets the logged id`() =
         runTest {
             val viewModel = loadedViewModel()
@@ -433,7 +495,123 @@ internal class RenewalDetailViewModelTest {
             }
             advanceUntilIdle()
             val state = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
-            assertTrue(state.reviewed && !state.submitting)
+            assertTrue(state.reviewed && assertIs<Decision.Failed>(state.decision).canRetry)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            runCurrent()
+            val reset = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            assertEquals(false, reset.reviewed)
+            assertEquals(listOf(approvalId), agent.approveCalls)
+            assertTrue(agent.denyCalls.isEmpty())
+        }
+
+    @Test
+    fun `given a rate limit without a delay when denied then Retry has no invented wait`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            agent.failNextWithUnavailable(ErrorCodes.RATE_LIMITED)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            runCurrent()
+
+            val state = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            val failure = assertIs<Decision.Failed>(state.decision)
+            assertTrue(failure.canRetry)
+            assertEquals(null, failure.retryAfter)
+            viewModel.effects.test {
+                val effect = assertIs<RenewalDetailUiEffect.ShowMessage>(awaitItem())
+                assertEquals(null, failure.inlineMessage)
+                val text = assertIs<UiText.Resource>(effect.message)
+                assertEquals({project_package}.core.ui.R.string.error_rate_limited, text.id)
+                assertTrue(text.args.isEmpty())
+                assertEquals(null, effect.reportId)
+            }
+            assertEquals(listOf(approvalId), agent.denyCalls)
+        }
+
+    @Test
+    fun `given a timed rate limit when Retry opens then review and confirmation are required`() =
+        runTest {
+            val wait = DurationMillis(1_501)
+            val messages = ErrorMessageMapper(rateLimitDelay = { wait })
+            val viewModel = loadedViewModel(messages = messages)
+            agent.failNextWithUnavailable(ErrorCodes.RATE_LIMITED)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            runCurrent()
+
+            fun state() = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            val failure = assertIs<Decision.Failed>(state().decision)
+            assertEquals(wait, failure.retryAfter)
+            assertTrue(failure.retryable && !failure.canRetry)
+            val text = assertIs<UiText.Resource>(failure.inlineMessage)
+            assertEquals({project_package}.core.ui.R.string.error_rate_limited_wait, text.id)
+            assertEquals(2L, text.args.single())
+
+            agent.emitApprovals(listOf(RenewalFixtures.pendingApproval(summary = "Updated")))
+            advanceTimeBy(wait.value - 1)
+            viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            runCurrent()
+            assertEquals(failure, state().decision)
+            advanceTimeBy(1)
+            runCurrent()
+            val eligible = assertIs<Decision.Failed>(state().decision)
+            assertTrue(eligible.canRetry)
+            assertEquals(null, eligible.inlineMessage)
+
+            viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            runCurrent()
+            assertEquals(Decision.Idle, state().decision)
+            assertEquals(false, state().reviewed)
+            assertEquals(listOf(approvalId), agent.approveCalls)
+            assertTrue(agent.denyCalls.isEmpty())
+            assertEquals(1, logger.entries().size)
+
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            runCurrent()
+            assertEquals(1, agent.approveCalls.size)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            runCurrent()
+            assertEquals(listOf(approvalId, approvalId), agent.approveCalls)
+            viewModel.effects.test {
+                assertEquals(RenewalDetailUiEffect.NavigateBack, awaitItem())
+                expectNoEvents()
+            }
+        }
+
+    @Test
+    fun `given a blocked failure when Retry and review are forced then both calls stay blocked`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            agent.failNextWithNotFound(ErrorCodes.RUN_NOT_FOUND)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            runCurrent()
+            agent.emitApprovals(listOf(RenewalFixtures.pendingApproval(summary = "Updated")))
+            runCurrent()
+
+            viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            advanceUntilIdle()
+            val state = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            val failure = assertIs<Decision.Failed>(state.decision)
+            assertTrue(!failure.retryable && !failure.canRetry)
+            assertTrue(agent.approveCalls.isEmpty())
+            assertEquals(listOf(approvalId), agent.denyCalls)
+            viewModel.effects.test {
+                val effect = assertIs<RenewalDetailUiEffect.ShowMessage>(awaitItem())
+                assertEquals(null, failure.inlineMessage)
+                assertTrue(effect.reportId != null)
+                expectNoEvents()
+            }
         }
 
     @Test
@@ -498,15 +676,22 @@ support_test_example = """
 package {project_package}.feature.preferences.presentation.viewmodels
 
 import app.cash.turbine.test
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import {project_package}.core.common.logging.LogEvents
 import {project_package}.core.testing.fakes.RecordingLogger
 import {project_package}.core.testing.rules.MainDispatcherRule
 import {project_package}.feature.preferences.presentation.state.SupportUiState
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.shared.common.api.errors.SdkError
 import {project_package}.sdk.testing.surfaces.FakeDiagnostics
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
 
+@OptIn(ExperimentalCoroutinesApi::class)
 internal class SupportViewModelTest {
     @get:Rule
     val mainDispatcherRule = MainDispatcherRule()
@@ -519,6 +704,35 @@ internal class SupportViewModelTest {
                 assertEquals(SupportUiState.Loading, awaitItem())
                 assertEquals(SupportUiState.Ready, awaitItem())
             }
+            advanceTimeBy(5_001)
+            viewModel.uiState.test {
+                assertEquals(SupportUiState.Ready, awaitItem())
+                runCurrent()
+                expectNoEvents()
+            }
+        }
+
+    @Test
+    fun `given a failed export when collected again after five seconds then it stays failed`() =
+        runTest {
+            val logger = RecordingLogger()
+            var exports = 0
+            val report = SupportViewModel.SupportReport(this, logger) {
+                exports++
+                Outcome.Err(SdkError.ShutDown)
+            }
+            report.state.test {
+                assertEquals(SupportUiState.Loading, awaitItem())
+                assertEquals(SupportUiState.Unavailable, awaitItem())
+            }
+            advanceTimeBy(5_001)
+            report.state.test {
+                assertEquals(SupportUiState.Unavailable, awaitItem())
+                runCurrent()
+                expectNoEvents()
+            }
+            assertEquals(1, exports)
+            assertEquals(LogEvents.DIAGNOSTICS_EXPORT_FAILED, logger.entries().single().event)
         }
 }
 """

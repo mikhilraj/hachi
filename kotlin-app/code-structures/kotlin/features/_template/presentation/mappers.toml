@@ -136,9 +136,15 @@ signature = "fun toUiText(status: LoanStatus): UiText"
 description = "Maps a kernel enum entry to its localized label, UNKNOWN included"
 
 [[methods.common]]
+name = "retryAfter"
+visibility = "public"
+signature = "public fun retryAfter(error: SdkError): DurationMillis?"
+description = "Returns only a supplied positive rate-limit wait for both text and retry eligibility"
+
+[[methods.common]]
 name = "toUiText"
-visibility = "internal"
-signature = "fun ErrorMessageMapper.toUiText(error: SdkError, correlationId: CorrelationId): UiText.Resource"
+visibility = "public"
+signature = "public fun toUiText(error: SdkError, correlationId: CorrelationId, retryAfter: DurationMillis? = retryAfter(error)): UiText.Resource"
 description = "The shared code-to-text path a feature's ErrorMessages extends with its own keys"
 
 # ============================================================
@@ -161,6 +167,7 @@ stdlib = []
 compose = []
 first_party = [
     "{project_package}.sdk.kernel.models.types.identifiers.CorrelationId",
+    "{project_package}.sdk.kernel.models.types.primitives.DurationMillis",
     "{project_package}.core.ui.formatting.MoneyFormatter",
     "{project_package}.core.ui.formatting.RelativeTimeFormatter",
     "{project_package}.core.ui.mappers.ErrorMessageMapper",
@@ -410,14 +417,15 @@ core_output_example = """
 // android/core/ui/src/main/kotlin/{project_package_path}/core/ui/mappers/ErrorMessageMapper.kt
 /*
 # Error Message Mapper
-The app's one error-code table: every registry code becomes the string resource `error_{code_lower}`
-and nothing else. It is the only place a code turns into user-facing words, so no screen shows
+The app's one error-code table maps codes to `error_{code_lower}`, with `error_wrong_otp` for a
+refused code and `error_rate_limited_wait` for a positive wait. No screen shows
 backend text, a stack trace or a raw code, and adding a code is one row in this table plus its
 string in `values/` and `values-cy/`. A feature narrows a code with its own override table rather
 than editing this one.
 
 ## Provides
-- `toUiText(error, correlationId)`: the shared mapping from an SdkError to the text the user sees
+- `retryAfter(error)`: a supplied positive rate-limit wait, absent in the code-only binding
+- `toUiText(error, correlationId, retryAfter)`: shared text using that same optional wait
 - `toUiText(code, correlationId)`: the same mapping for a bare registry code
 - `isFallback`: identifies the generic message that needs a Report action
 
@@ -442,6 +450,7 @@ import {project_package}.core.ui.R
 import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
 import {project_package}.core.ui.uimodels.UiText
 import {project_package}.sdk.kernel.generated.ErrorCodes
+import {project_package}.sdk.kernel.models.types.primitives.DurationMillis
 import {project_package}.sdk.kernel.models.types.primitives.ErrorCode
 import {project_package}.sdk.shared.common.api.errors.SdkError
 
@@ -451,7 +460,7 @@ import {project_package}.sdk.shared.common.api.errors.SdkError
  * Purpose: Every SDK failure reaches the user as a translated sentence. The class maps an
  * `SdkError` to a `UiText.Resource`, never to `SdkError`'s own text, because a code is stable and a
  * message is not. The mapping is total: each row names an `ErrorCodes` constant (never a string
- * literal, so a renamed constant fails to compile), the resource key is exactly
+ * literal, so a renamed constant fails to compile), the default key is
  * `error_{code_lower}` (for example `error_renewal_expired`), and an unknown or unmapped code
  * takes the generic message with the short correlation reference and the "Report" affordance. The
  * groups follow the registry: validation, authentication and consent, renewals, loans, plan and
@@ -459,6 +468,7 @@ import {project_package}.sdk.shared.common.api.errors.SdkError
  *
  * Parameters:
  * - `overrides: Map<ErrorCode, Int>`: registry codes mapped to feature string resource IDs
+ * - `rateLimitDelay`: reads an optional typed SDK wait. The code-only binding has none.
  *
  * Return Value: a `UiText.Resource`; never null and never a raw code string.
  *
@@ -484,18 +494,28 @@ import {project_package}.sdk.shared.common.api.errors.SdkError
  */
 public class ErrorMessageMapper(
     private val overrides: Map<ErrorCode, Int> = emptyMap(),
+    private val rateLimitDelay: (SdkError.Unavailable) -> DurationMillis? = { null },
 ) {
+    /** The current SDK exposes only the code. Use a typed delay only when supplied. */
+    public fun retryAfter(error: SdkError): DurationMillis? =
+        if (error is SdkError.Unavailable && error.code == ErrorCodes.RATE_LIMITED) {
+            rateLimitDelay(error)?.takeIf { it.value > 0 }
+        } else {
+            null
+        }
+
     /**
      * Maps one SDK error to the text the user reads.
      *
      * Purpose: The one call a ViewModel makes when an `Outcome.Err` arrives. The lookup order is
-     * the refused-code subtype, the feature's override, the shared code table, then the fallback. A
-     * retryable error keeps its retry affordance because the caller reads `retryable` from the
+     * the refused-code subtype, a timed rate limit, the feature override, the table, then fallback.
+     * A retryable error keeps its retry affordance because the caller reads `retryable` from the
      * error itself, not from this text.
      *
      * Parameters:
      * - `error: SdkError`: the typed failure the surface returned
      * - `correlationId: CorrelationId`: the same operation reference the caller logged
+     * - `retryAfter`: the positive wait from retryAfter(error), also used for the Retry gate
      *
      * Return Value: the mapped `UiText.Resource`.
      *
@@ -508,9 +528,18 @@ public class ErrorMessageMapper(
      * Domain_expert: Product Owner
      * Related_tickets: N/A
      */
-    public fun toUiText(error: SdkError, correlationId: CorrelationId): UiText.Resource =
-        when (error) {
-            is SdkError.CodeRefused -> UiText.Resource(R.string.error_wrong_otp)
+    public fun toUiText(
+        error: SdkError,
+        correlationId: CorrelationId,
+        retryAfter: DurationMillis? = retryAfter(error),
+    ): UiText.Resource =
+        when {
+            error is SdkError.CodeRefused -> UiText.Resource(R.string.error_wrong_otp)
+            error.code == ErrorCodes.RATE_LIMITED && retryAfter != null && retryAfter.value > 0 -> {
+                // Round up for display without shortening the actual wait.
+                val seconds = 1 + (retryAfter.value - 1) / 1_000
+                UiText.Resource(R.string.error_rate_limited_wait, persistentListOf(seconds))
+            }
             else -> toUiText(error.code, correlationId)
         }
 
