@@ -335,18 +335,18 @@ def sample_blocks(lines):
     An unterminated block, or a second begin before the end, is ignored rather than guessed
     at: the markers are a pair, and the template owns their form."""
     blocks = []
-    first = None
-    target = None
+    depth = 0
     for number, line in enumerate(lines, 1):
         begin = SAMPLE_BEGIN.match(line)
         if begin is not None:
-            if first is None:
-                first, target = number, begin.group(1).strip()
-            continue
-        if SAMPLE_END.match(line) is not None and first is not None:
-            blocks.append((target, first, number))
-            first = None
-            target = None
+            depth += 1
+            if depth == 1:
+                first = number
+            target = begin.group(1) if depth == 1 else None
+        elif depth and SAMPLE_END.match(line):
+            depth -= 1
+            if depth == 0 and target is not None:
+                blocks.append((target, first, number))
     return blocks
 
 
@@ -1070,6 +1070,16 @@ def realpath_inside(path, root):
     return is_inside(os.path.realpath(str(path)), os.path.realpath(str(root)))
 
 
+def contained_file(path, root):
+    """Apply the walk's file-link exclusion and check parents before a direct read."""
+    return realpath_inside(path, root) and not path.is_symlink() and path.is_file()
+
+
+def example_file(path, example):
+    """Direct example reads must also reject linked examples and a linked examples/."""
+    return not example.parent.is_symlink() and not example.is_symlink() and contained_file(path, example)
+
+
 def in_example_app_layer(path, stack_root, app_root=None):
     """True for stack/examples/<name>/{config,product}/...: an example's app layer, not stack text.
 
@@ -1545,7 +1555,7 @@ def compliance_prompt_files(ctx, target):
         if ctx.rel(p).startswith(target + "/" + COMPLIANCE_DIR + "/") and p.suffix == ".md"
     ]
     product = ctx.path(PRODUCT_COMPLIANCE_DIR + "/" + target + ".md")
-    if product.is_file() and not os.path.islink(str(product)):
+    if contained_file(product, ctx.app_root):
         prompts.append(product)
     return prompts
 
@@ -1563,7 +1573,7 @@ def product_compliance_row_ids(ctx, target):
     """Every rule-id cell in product/compliance/<target>.md only (check 15's requirement)."""
     ids = set()
     prompt = ctx.path(PRODUCT_COMPLIANCE_DIR + "/" + target + ".md")
-    if prompt.is_file() and not os.path.islink(str(prompt)):
+    if contained_file(prompt, ctx.app_root):
         for _, cells in rule_tables(read_text(prompt) or ""):
             ids.add(normalise_row_id(cells[0]))
     return ids
@@ -1796,7 +1806,8 @@ def fill_marked_line(ctx, relative, needle):
 
     A required list whose declaration line is still a fill placeholder is unfilled, not empty on
     purpose: check 17 and --todo report the line, and check 6 must not turn it into a failure."""
-    text = read_text(ctx.path(relative))
+    path = ctx.path(relative)
+    text = read_text(path) if contained_file(path, ctx.app_root) else None
     if text is None:
         return False
     for line in text.splitlines():
@@ -2396,9 +2407,8 @@ def known_citations(ctx):
     """The ledger rows, the decisions and the sections a reason may cite."""
     rows = {}
     for relative in DECISIONS_FILES:
-        ledger = read_text(ctx.path(relative)) or ""
-        for match in LEDGER_ROW.finditer(ledger):
-            rows[match.group(1)] = match.group(0)
+        for rid, entries in (ledger_rows(ctx, relative) or {}).items():
+            rows[rid] = entries[-1][1]
     arbiter = read_text(ctx.path(ARBITER_BLUEPRINT)) or ""
     decisions = set(re.findall(r"^\| D(\d+) \|", arbiter, re.M))
     sections = set(re.findall(r"^#{2,6}\s+(\d+(?:\.\d+)*)\.?\s", arbiter, re.M))
@@ -2885,15 +2895,16 @@ def app_registry_codes(data):
 
 def example_registry_codes(ctx):
     """The code -> example name map of every stack/examples/*/product/contracts/error-codes.toml."""
-    root = os.path.join(ctx.stack_root_str, EXAMPLES_DIR)
+    root = ctx.path(EXAMPLES_DIR)
     found = {}
-    if not os.path.isdir(root):
+    if root.is_symlink() or not root.is_dir():
         return found
     for name in sorted(os.listdir(root)):
         if name.startswith("."):
             continue
-        path = os.path.join(root, name, EXAMPLE_ERROR_CODES)
-        if not os.path.isfile(path) or os.path.islink(path):
+        example = root / name
+        path = example / EXAMPLE_ERROR_CODES
+        if not example_file(path, example):
             continue
         try:
             with open(path, "rb") as handle:
@@ -3129,7 +3140,7 @@ def phrase_word_pattern(word):
     The last word of a phrase takes `s`, `es` and `'s` (also the typographic `’s`); a word that
     ends in `y` also takes `ies` on its stem. The alternatives are escaped literals, so a phrase
     stays a short finite alternation and the scan stays linear. The whole-word lookarounds around
-    the phrase are still applied by `combined_phrase_matcher`, not here."""
+    the phrase are still applied by `phrase_matchers`, not here."""
     base = re.escape(word)
     variants = [base, base + r"(?:s|es|'s|’s)"]
     if len(word) > 1 and word[-1].lower() == "y":
@@ -3137,70 +3148,44 @@ def phrase_word_pattern(word):
     return "(?:%s)" % "|".join(variants)
 
 
-def phrase_pattern(phrase):
-    """The inner regex for one [phrases] entry, or None when it is blank or invalid.
-
-    A phrase without a regex metacharacter is split on spaces, tabs, "-", "_", "." and "/" and
-    rejoined with an optional `PHRASE_SEPARATOR` run, so the same name matches "money feed",
-    "money  feed", "money-feed", "money_feed", "money.feed", "money/feed", "money`feed",
-    "MoneyFeed" and "MONEY_FEED"; its last word also takes a plural or possessive ending. A
-    phrase that carries a regex metacharacter (\\d, (?:...), [...]) is used as written, still
-    case-insensitively. A phrase with trailing punctuation and no other word ("upi://") stays
-    literal rather than losing the punctuation. The caller wraps the result in the whole-word
-    lookarounds once; `INR` never matches inside an identifier and `upi` never matches
-    `occupied`."""
-    text = phrase.strip()
-    if not text:
-        return None
-    if re.search(r"[\\\[\](){}|+*?^$]", text):
-        pattern = text
-    else:
-        parts = [part for part in re.split(r"[\s._/-]+", text) if part]
-        if not parts:
-            return None
-        if len(parts) == 1:
-            pattern = (
-                phrase_word_pattern(parts[0]) if parts[0] == text else re.escape(text)
-            )
-        else:
-            joiner = "(?:%s)?" % PHRASE_SEPARATOR
-            pattern = joiner.join(
-                [re.escape(part) for part in parts[:-1]]
-                + [phrase_word_pattern(parts[-1])]
-            )
-    try:
-        re.compile(pattern, re.I)
-    except re.error:
-        return None
-    return pattern
+def whole_word_regex(pattern, flags=0):
+    """Keep leading global flags at the start and leave capture numbering untouched."""
+    prefix = re.match(r"(?:\(\?[aiLmsux]+\))*", pattern).group()
+    body = pattern[len(prefix):]
+    if "x" in prefix:
+        body += "\n"  # End a trailing verbose-mode comment before the closing group.
+    return re.compile(prefix + r"(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_])" % body, flags)
 
 
-def combined_phrase_matcher(phrases):
-    """One alternation for a phrase list, or (None, {}) when it is empty.
-
-    A hundred separate phrase regexes run a hundred scans of every line; one alternation runs one.
-    The alternatives are short literals (not the backtracking [patterns] shapes). The whole-word
-    lookbehind and lookahead are applied once around the alternation, not once per alternative,
-    which is what keeps the scan linear on long comment lines. The first alternative that matches
-    wins; a guard only needs to know that a hard phrase fired."""
-    if not phrases:
-        return None, {}
-    parts, labels = [], {}
-    for index, phrase in enumerate(phrases):
-        pattern = phrase_pattern(phrase)
-        if pattern is None:
+def phrase_matchers(phrases, result):
+    """Batch literal phrases, but give each supplied regex its own capture namespace."""
+    matchers, parts, labels = [], [], {}
+    for phrase in phrases:
+        text = phrase.strip()
+        if re.search(r"[\\\[\](){}|+*?^$]", text):
+            try:
+                matchers.append((whole_word_regex(text, re.I), phrase))
+            except (re.error, ValueError, OverflowError) as exc:
+                result.failures.append(
+                    "%s: [phrases] %r is not a valid phrase: %s" % (VOCABULARY_FILE, phrase, exc)
+                )
             continue
-        name = "p%d" % index
+        words = [word for word in re.split(r"[\s._/-]+", text) if word]
+        if not words:
+            result.failures.append("%s: [phrases] %r is not a valid phrase" % (VOCABULARY_FILE, phrase))
+            continue
+        if len(words) == 1 and words[0] != text:
+            pattern = re.escape(text)  # Keep punctuation on a single word.
+        else:
+            pattern = ("(?:%s)?" % PHRASE_SEPARATOR).join(
+                [re.escape(word) for word in words[:-1]] + [phrase_word_pattern(words[-1])]
+            )
+        name = "p%d" % len(parts)
         labels[name] = phrase
-        parts.append("(?P<%s>(?:%s))" % (name, pattern))
-    if not parts:
-        return None, {}
-    return (
-        re.compile(
-            r"(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_])" % "|".join(parts), re.I
-        ),
-        labels,
-    )
+        parts.append("(?P<%s>%s)" % (name, pattern))
+    if parts:
+        matchers.append((whole_word_regex("|".join(parts), re.I), labels))
+    return matchers
 
 
 def product_word_regex(ctx, result):
@@ -3282,16 +3267,14 @@ def product_word_regex(ctx, result):
         matchers.append((re.compile("|".join(word_parts)), word_labels))
     for pattern in values["patterns"]:
         try:
-            compiled = re.compile(
-                r"(?P<g>(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_]))" % pattern
-            )
-        except re.error as exc:
+            compiled = whole_word_regex(pattern)
+        except (re.error, ValueError, OverflowError) as exc:
             result.failures.append(
                 "%s: [patterns] %r is not a valid regular expression: %s"
                 % (VOCABULARY_FILE, pattern, exc)
             )
             continue
-        matchers.append((compiled, {"g": pattern}))
+        matchers.append((compiled, pattern))
     # A manifest module name matches only in a module-name position, never as free text: that is
     # how a generic name (account, task, device, call, store, audio) stays out of [words].
     names = manifest_module_names(ctx)
@@ -3309,23 +3292,13 @@ def product_word_regex(ctx, result):
             r'^[ \t]*\{?module\}?[ \t]*=[ \t]*["\'](?:%s)["\']' % alternation,
         ):
             try:
-                matchers.append(
-                    (re.compile("(?P<g>%s)" % expression), {"g": "module-name"})
-                )
+                matchers.append((re.compile(expression), "module-name"))
             except re.error as exc:
                 result.failures.append(
                     "%s: a module-name expression does not compile: %s" % (VOCABULARY_FILE, exc)
                 )
-    hard_phrases, weak_phrases = [], []
-    for level, target in (("hard", hard_phrases), ("weak", weak_phrases)):
-        for phrase in phrase_values[level]:
-            if phrase_pattern(phrase) is None:
-                result.failures.append(
-                    "%s: [%s] %r is not a valid phrase"
-                    % (VOCABULARY_FILE, VOCABULARY_PHRASES, phrase)
-                )
-                continue
-            target.append(phrase)
+    hard_phrases = phrase_matchers(phrase_values["hard"], result)
+    weak_phrases = phrase_matchers(phrase_values["weak"], result)
     if not hard_phrases:
         # An app may have no hard phrases yet; the phrase scan still runs for weak phrases and
         # the [words]/[patterns] matchers, so say that this half of the scan is empty instead of
@@ -3356,17 +3329,17 @@ def clean_targets(ctx, result):
     return enforce & set(ctx.targets)
 
 
-def phrase_hits(text, phrase_re, phrase_labels):
-    """Every (phrase, found text, start, end) match of one combined phrase alternation."""
-    if phrase_re is None:
-        return []
-    hits = []
-    for match in phrase_re.finditer(text):
-        for name, phrase in phrase_labels.items():
-            if match.group(name) is not None:
-                hits.append((phrase, match.group(0), match.start(), match.end()))
-                break
-    return hits
+def vocabulary_hits(text, matchers):
+    """Only generated literal alternations need a group to identify the term."""
+    for matcher, labels in matchers:
+        for match in matcher.finditer(text):
+            term = labels[match.lastgroup] if isinstance(labels, dict) else labels
+            yield term, match.group(), match.start(), match.end()
+
+
+def split_camel_case(text, separator):
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", separator, text)
+    return re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", separator, text)
 
 
 def path_phrase_text(segment):
@@ -3376,25 +3349,24 @@ def path_phrase_text(segment):
     "Swiggy Notes" and `food_orders` becomes "food orders", so the same matcher and the same
     whole-word boundaries see a file name the way they see a line of text. The unsplit segment is
     scanned too, so a context pattern that names punctuation (`hi.lproj`) still fires."""
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", segment)
-    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", spaced)
+    spaced = split_camel_case(segment, " ")
     return re.sub(r"[^A-Za-z0-9]+", " ", spaced)
 
 
-def path_phrase_hits(relative, phrase_re, phrase_labels):
+def path_phrase_hits(relative, matchers):
     """The first hit of each phrase anywhere in one file's relative path.
 
     Every path segment is scanned both as written and with camelCase and punctuation split; the
     term is counted once per file so the same name in a folder and a file is not reported twice.
     """
-    if phrase_re is None:
+    if not matchers:
         return []
     hits, seen = [], set()
     for segment in relative.split("/"):
         if not segment:
             continue
         for text in (segment, path_phrase_text(segment)):
-            for phrase, found, _, _ in phrase_hits(text, phrase_re, phrase_labels):
+            for phrase, found, _, _ in vocabulary_hits(text, matchers):
                 key = phrase.lower()
                 if key in seen:
                     continue
@@ -3461,8 +3433,7 @@ def check_product_words(ctx):
     group_enforced = {group: is_enforced for group, _, is_enforced in groups}
     target_hits = {group: 0 for group, _, _ in groups}
     target_files = {group: 0 for group, _, _ in groups}
-    hard_phrase_re, hard_phrase_labels = combined_phrase_matcher(hard_phrases)
-    weak_phrase_re, weak_phrase_labels = combined_phrase_matcher(weak_phrases)
+    matchers.extend(hard_phrases)
     word_hits = {}
     weak_hits = {}
     weak_files = set()
@@ -3479,21 +3450,16 @@ def check_product_words(ctx):
             file_hits = 0
             # The file name is published text too: every path segment is scanned with the same
             # phrase matcher, as written and with camelCase join and punctuation split.
-            for term, found in path_phrase_hits(
-                relative, hard_phrase_re, hard_phrase_labels
-            ):
+            for term, found in path_phrase_hits(relative, hard_phrases):
                 word_hits[term] = word_hits.get(term, 0) + 1
                 file_hits += 1
                 if is_enforced:
                     result.failures.append(
                         '%s: file name: "%s" (%s)' % (relative, found, term)
                     )
-            if weak_phrase_re is not None:
-                for phrase, _ in path_phrase_hits(
-                    relative, weak_phrase_re, weak_phrase_labels
-                ):
-                    weak_hits[phrase] = weak_hits.get(phrase, 0) + 1
-                    weak_files.add(relative)
+            for phrase, _ in path_phrase_hits(relative, weak_phrases):
+                weak_hits[phrase] = weak_hits.get(phrase, 0) + 1
+                weak_files.add(relative)
             try:
                 data = path.read_bytes()
             except OSError:
@@ -3513,25 +3479,8 @@ def check_product_words(ctx):
                         replaced_files += 1
                     scanned += 1
                     for number, line in enumerate(text.splitlines(), 1):
-                        hits = []
-                        for matcher, matcher_labels in matchers:
-                            for match in matcher.finditer(line):
-                                for name, label in matcher_labels.items():
-                                    if match.group(name) is not None:
-                                        hits.append(
-                                            (
-                                                label,
-                                                match.group(0),
-                                                match.start(),
-                                                match.end(),
-                                            )
-                                        )
-                                        break
-                        hits.extend(
-                            phrase_hits(line, hard_phrase_re, hard_phrase_labels)
-                        )
                         kept = []
-                        for term, found, start, end in hits:
+                        for term, found, start, end in vocabulary_hits(line, matchers):
                             row = product_word_exempt(
                                 relative, term, start, end, line
                             )
@@ -3541,9 +3490,7 @@ def check_product_words(ctx):
                                 continue
                             kept.append((term, found))
                             word_hits[term] = word_hits.get(term, 0) + 1
-                        for phrase, _, _, _ in phrase_hits(
-                            line, weak_phrase_re, weak_phrase_labels
-                        ):
+                        for phrase, _, _, _ in vocabulary_hits(line, weak_phrases):
                             weak_hits[phrase] = weak_hits.get(phrase, 0) + 1
                             weak_files.add(relative)
                         file_hits += len(kept)
@@ -4100,7 +4047,11 @@ def check_manifest(ctx):
 
 def ledger_rows(ctx, relative):
     """One ledger's table rows (id -> [(line number, line)]), or None when it is unreadable."""
-    text = read_text(ctx.path(relative))
+    path = ctx.path(relative)
+    root = ctx.app_root if relative.startswith(PRODUCT_DIR + "/") else ctx.stack_root
+    if not contained_file(path, root):
+        return None
+    text = read_text(path)
     if text is None:
         return None
     found = {}
@@ -4325,6 +4276,61 @@ def registry_codes(parsed):
     }
 
 
+def check_contract_inventories(ctx, active, result):
+    """Check the shared kernel roster and the public surfaces injected by app modules."""
+    def contract(file, key):
+        return dig(ctx.toml.get(ctx.path("product/contracts/" + file + ".toml")), key)
+
+    def roster(file, key, expected):
+        values = str_list(contract(file, key))
+        if values is None or sorted(values) != sorted(expected):
+            result.failures.append(
+                "product/contracts/%s.toml: %s must match contract-inventory.toml "
+                "holds.kernel_ids (expected %s, found %s)" % (file, key, expected, values)
+            )
+
+    ids = str_list(contract("contract-inventory", "holds.kernel_ids"))
+    if ids is None:
+        result.failures.append(
+            "product/contracts/contract-inventory.toml: holds.kernel_ids must be a list of names"
+        )
+    else:
+        files = [split_camel_case(name, "_").lower() + ".rs" for name in ids]
+        roster("vocabularies", "vocabulary.value_objects.files", files)
+        if "kotlin-sdk" in active:
+            roster("kotlin-sdk-kernel", "kernel.identifiers", ids)
+            values = contract("kotlin-sdk-kernel", "kernel.value_names")
+            names = set(re.findall(r"\w+", values)) if isinstance(values, str) else set()
+            missing = sorted(set(ids) - names)
+            if missing:
+                result.failures.append(
+                    "product/contracts/kotlin-sdk-kernel.toml: kernel.value_names lacks kernel ids %s"
+                    % ", ".join(missing)
+                )
+
+    if not {"kotlin-app", "kotlin-sdk"} <= active:
+        return
+    published = str_list(contract("kotlin-sdk-surfaces", "surfaces.list"))
+    modules = contract("kotlin-app-modules", "feature_modules")
+    if published is None:
+        result.failures.append("product/contracts/kotlin-sdk-surfaces.toml: expected a surfaces.list array")
+    if not isinstance(modules, list):
+        result.failures.append("product/contracts/kotlin-app-modules.toml: expected [[feature_modules]]")
+        return
+    for index, module in enumerate(modules):
+        requested = str_list(row_field(module, "surfaces"))
+        where = "product/contracts/kotlin-app-modules.toml: feature_modules[%d].surfaces" % index
+        if requested is None:
+            result.failures.append("%s must be a list of names" % where)
+        elif published is not None:
+            unknown = sorted(set(requested) - set(published))
+            if unknown:
+                result.failures.append(
+                    "%s requests %s, absent from kotlin-sdk-surfaces.toml surfaces.list"
+                    % (where, ", ".join(unknown))
+                )
+
+
 def check_data_refs(ctx):
     result = Result("data-refs")
     references = keys = files = 0
@@ -4396,6 +4402,8 @@ def check_data_refs(ctx):
                             '%s: [data] %s = "%s" lacks the required key "%s"'
                             % (relative, entry, value, key)
                         )
+    if active is not None:
+        check_contract_inventories(ctx, active, result)
     # The {locales} token expands to one path per tag, and the stack rules read the equal list as
     # data: config/project.toml [project] locales and product/contracts/market.toml [market]
     # locales stay equal (SF-7, X-14).
@@ -4982,7 +4990,7 @@ def check_examples(ctx):
                 % (EXAMPLES_DIR, entry.name, EXAMPLES_DIR)
             )
             continue
-        if not (entry / CONFIG_DIR / "project.toml").is_file():
+        if not contained_file(entry / CONFIG_DIR / "project.toml", entry):
             result.failures.append(
                 "%s/%s: has no config/project.toml, so it is not an app root"
                 % (EXAMPLES_DIR, entry.name)
@@ -5119,7 +5127,7 @@ DECLARATIONS_PRIMITIVES = {
     "python": frozenset(
         "Any AnyStr Awaitable Callable ClassVar Coroutine Dict Final FrozenSet Generic "
         "Iterable Iterator List Literal Mapping MutableMapping MutableSequence NamedTuple "
-        "NoReturn Optional Protocol Sequence Set Tuple Type TypeVar TypedDict Union bool "
+        "None NoReturn Optional Protocol Sequence Set Tuple Type TypeVar TypedDict Union bool "
         "bytearray bytes complex dict float frozenset int list object set str tuple type".split()
     ),
 }
@@ -7895,7 +7903,7 @@ def _decl_stack_data(ctx, relative):
     data = ctx.toml.get(path)
     if isinstance(data, dict):
         return data
-    if not path.is_file():
+    if not example_file(path, ctx.path(DECLARATIONS_STACK_DATA_ROOT)):
         return None
     try:
         return tomllib.loads(path.read_text(encoding="utf-8"))
@@ -8159,6 +8167,64 @@ def _decl_generic_types(cleaned, lang):
     return params, uses
 
 
+def _decl_annotation_types(text, lang):
+    """Walk compound annotations in masked snippets, including incomplete signatures.
+
+    Start only at type introducers. A pipe in an initializer is a value operator,
+    and a comma outside the type's own delimiters starts another parameter.
+    """
+    ts = lang == "typescript"
+    starts = r"\btype\s+\w+(?:\s*<[^;=]*>)?\s*="
+    if ts:
+        starts += r"|(?<!:):(?!:)|\b(?:as|satisfies|is)\s+"
+    else:
+        # A colon followed by a newline introduces a suite, not an annotation.
+        starts += r"|->|:\s*TypeAlias\s*=|(?<!:):(?!:|[ \t]*\n)"
+        starts += r"|\b(?:list|tuple|dict|set|[A-Z]\w*)\s*(?=\[)"
+    token = re.compile(r"\s*(=>|\.\.\.|\w+(?:\s*\.\s*\w+)*|\S)")
+    label = re.compile(r"\s*\??\s*:")
+    for head in re.finditer(starts, text):
+        pos = head.end()
+        context = "return" if head.group() == "->" else "type"
+        if ts and head.group().strip() in ("as", "satisfies", "is"):
+            context = "cast"
+        closers = []
+        operand = True
+        previous = None
+        while match := token.match(text, pos):
+            word = match.group(1)
+            pos = match.end()
+            if word == "<" and ts and not operand:
+                # Angle-bracket arguments and bounds have their own scope-aware scan.
+                pos = _decl_group_end(text, pos - 1, 1)
+                if pos is None:
+                    break
+            elif word == "{" and ts and operand:
+                pos = _decl_brace_body(text, pos - 1)[2]
+                operand = False  # Each field's colon starts its own annotation.
+            elif word == "[" or (word == "(" and operand):
+                closers.append("]" if word == "[" else ")")
+                operand = True
+            elif closers and word == closers[-1]:
+                closers.pop()
+                operand = False
+            elif word == "|" or (ts and word == "&") or (closers and word == ","):
+                operand = True
+            elif ts and word == "=>" and previous == ")":
+                operand = True
+            elif operand and (word == "..." or (ts and word in ("readonly", "keyof", "typeof"))):
+                continue
+            elif operand and word[0].isalpha():
+                if ts and closers and (suffix := label.match(text, pos)):
+                    pos = suffix.end()  # A tuple label or a function type's parameter name.
+                    continue
+                yield word.partition(".")[0].strip(), match.start(1), context
+                operand = False
+            else:
+                break
+            previous = word
+
+
 def _decl_type_uses(code, lang):
     """(name, line offset, context) for every type-position token in one snippet."""
     cleaned = _decl_clean(code, lang)
@@ -8318,14 +8384,10 @@ def _decl_type_uses(code, lang):
         for match in re.finditer(r"\btype\s+\w+\s*=\s*([A-Z]\w*)", cleaned):
             add(match.group(1), match.start(1), "type")
     elif lang == "typescript":
-        for match in re.finditer(r"(?<!:):(?!:)[ \t]*(?:readonly[ \t]+)?([A-Z]\w*)", cleaned):
-            add(match.group(1), match.start(1), "type")
         for match in re.finditer(r"\bnew\s+([A-Z]\w*)", cleaned):
             add(match.group(1), match.start(1), "ctor")
         for match in re.finditer(r"\b(?:extends|implements)\s+([A-Z]\w*)", cleaned):
             add(match.group(1), match.start(1), "heritage")
-        for match in re.finditer(r"\b(?:as|satisfies|is)\s+([A-Z]\w*)", cleaned):
-            add(match.group(1), match.start(1), "cast")
         for match in re.finditer(r"=\s*([A-Z]\w*)\s*(?:;|$)", cleaned):
             add(match.group(1), match.start(1), "alias")
         for match in re.finditer(r"(?<!\w)<([A-Z]\w*)[\s/>]", cleaned):
@@ -8360,13 +8422,6 @@ def _decl_type_uses(code, lang):
             if not skip_call(match.start(1)):
                 add(match.group(1), match.start(1), "call")
     elif lang == "python":
-        for match in re.finditer(r"->[ \t]*([A-Z]\w*)", cleaned):
-            add(match.group(1), match.start(1), "return")
-        for match in re.finditer(
-            r"(?<!:):(?!:)[ \t]*(?:Optional|Union|list|dict|set|tuple|Sequence|Mapping|Iterable)?\[?[ \t]*([A-Z]\w*)",
-            cleaned
-        ):
-            add(match.group(1), match.start(1), "type")
         for match in re.finditer(r"\bclass\s+\w+\s*\(([^)]*)\)", cleaned):
             for token in re.finditer(r"\b([A-Z]\w*)", match.group(1)):
                 add(token.group(1), match.start(1) + token.start(1), "base")
@@ -8382,14 +8437,16 @@ def _decl_type_uses(code, lang):
             group_start = match.start(1) if match.group(1) is not None else match.start(2)
             for token in re.finditer(r"\b([A-Z]\w*)", group):
                 add(token.group(1), group_start + token.start(1), "import")
-        for match in re.finditer(r"\[([A-Z]\w*)", cleaned):
-            add(match.group(1), match.start(1), "generic")
         # A static call on a type (`Validator.validate(`) is a use of the receiver; `add` drops a
         # name an `import` binds, because `import X` and `import a.b as X` bind a module.
         for match in re.finditer(
             r"(?<![.\w])([A-Z]\w*)\s*\.\s*[a-z_]\w*\s*(?:<[^<>\n]*>)?\s*\(", cleaned
         ):
             add(match.group(1), match.start(1), "receiver")
+    if lang in ("python", "typescript"):
+        for name, position, context in _decl_annotation_types(cleaned, lang):
+            if position not in used_positions:
+                add(name, position, context)
     for name, position in generic_uses:
         if position not in used_positions:
             add(name, position, "generic")
@@ -8758,7 +8815,7 @@ def _decl_scan(ctx):
     # Parse actual declarations, scope them to their owner and check the code's
     # own references just like a template. Never read these from the app root.
     inventory = DECLARATIONS_STACK_DATA_ROOT + "/product/contracts/contract-inventory.toml"
-    if ctx.path(inventory).is_file():
+    if example_file(ctx.path(inventory), ctx.path(DECLARATIONS_STACK_DATA_ROOT)):
         for sample in _decl_snippets(ctx.path(inventory), inventory, "", ["rust"]):
             if sample.table != "examples.rust" or sample.wrong or sample.lang != "rust":
                 continue
@@ -9636,7 +9693,7 @@ def todo_report(ctx):
                 if relative.endswith(".gitkeep") or relative in TEMPLATE_SCAFFOLDS:
                     continue
                 path = ctx.path(relative)
-                if not path.is_file():
+                if not contained_file(path, ctx.app_root):
                     continue
                 remaining.append(
                     "delete: %s (its targets %s are not listed)"

@@ -181,7 +181,7 @@ check_rust() {
                     gsub(/^[ \t]+/, "", l)
                     continue
                 }
-                if (l ~ /^(pub(\([^)]*\))?[ \t]+)?use([ \t]|::)/) {
+                if (l ~ /^(pub(\([^)]*\))?[ \t]+)?use([ \t{]|::)/) {
                     semi = index(l, ";")
                     if (semi == 0) {
                         inuse = 1
@@ -499,7 +499,7 @@ check_kotlin() {
                 three = substr(line, i, 3)
                 if (!inblock && (sp == 0 || st_mode[sp] == "expr") && c == "`" &&
                     match(substr(line, i), /^`[^`]*`/)) {
-                    if (sp == 0) { out = out "_" }
+                    if (sp == 0) { out = out " _ " }
                     i += RLENGTH
                 } else if (inblock > 0) {
                     if (two == "/*") { inblock++; i += 2 }

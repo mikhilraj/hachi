@@ -103,6 +103,20 @@ def statement_regex_cases(regex_statement):
 
 
 class DeclarationLexerTests(unittest.TestCase):
+    def test_compound_annotations_stop_before_values(self):
+        for lang, code in (
+            ("typescript", "type Alias = (string | FirstType) &\n [number, SecondType];\n"
+             "const value: number = mask | RuntimeValue; // | CommentType"),
+            ("typescript", "let f: (arg: FirstType) => string |\n SecondType;"),
+            ("python", "def f(x: FirstType) -> Callable[...,\n SecondType]: ..."),
+            ("python", "def f(x: dict[str, tuple[int, FirstType]]) -> (\n str | SecondType):\n"
+             "    return mask | RuntimeValue  # | CommentType"),
+        ):
+            with self.subTest(lang=lang):
+                uses = check_config._decl_type_uses(code, lang)
+                self.assertCountEqual([(name, line) for name, line, _ in uses],
+                                      [("FirstType", 0), ("SecondType", 1)])
+
     def test_generic_arguments_include_later_and_nested_types(self):
         cases = (
             ("kotlin", "val value: Map<String, Pair<FirstType?,\n `SecondType`>>"),
@@ -631,6 +645,16 @@ extension Other { var item: Element? { nil } }"""
 
 
 class DeclarationVisibilityTests(unittest.TestCase):
+    def test_missing_type_in_compound_annotations_fails_k1(self):
+        for lang, code in (
+            ("typescript", "function read(value: string | MissingType): void {}"),
+            ("python", "def read(value: str | MissingType):\n    pass"),
+            ("python", "def read() -> dict[str, MissingType]:\n    pass"),
+        ):
+            with self.subTest(code=code):
+                findings, _ = self.scan_targets(lang, "source", (), (code,), "")
+                self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "MissingType")])
+
     def scan_targets(self, lang, sdk, apps, sdk_examples, app_example, allow="", inventory=""):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1761,7 +1785,7 @@ class RepositoryScriptTests(unittest.TestCase):
 
     def test_module_files_with_crlf(self):
         files = {
-            "src/mod.rs": "pub mod a;\npub use a::Foo;",
+            "src/mod.rs": "pub mod a;\npub use a::Foo;\npub use{std::fmt, std::io};",
             "src/lib.rs": "pub mod a;\nuniffi::setup_scaffolding!();",
             "pkg/__init__.py": '"""Doc."""\nfrom .a import b\n__all__ = ["b"]',
             "subpkg/__init__.py": "from .a import b, \\\n    c",
@@ -1781,7 +1805,8 @@ class RepositoryScriptTests(unittest.TestCase):
         self.assertCountEqual(self.check_script("check_module_files.sh", 1), expected)
 
     def test_kotlin_backticked_names_mask_structural_characters(self):
-        expected = []
+        (self.root / "Compact.kt").write_text("class A\nclass`B`\n", encoding="utf-8")
+        expected = ["Compact.kt:2: more than one top-level non-private type declaration"]
         for i, symbol in enumerate(("{", "}", ";", "//", "/*")):
             name = f"Names{i}.kt"
             (self.root / name).write_text(f"fun `a {symbol} b`() {{}}\nclass A {{}}\nclass B {{}}\n", encoding="utf-8")
@@ -2456,6 +2481,78 @@ class RepositoryScriptTests(unittest.TestCase):
                          ["rename-check: 2 occurrence(s) outside the derived-identifier positions"])
 
 class ManifestCoverageTests(unittest.TestCase):
+    def test_external_ledger_never_reaches_any_reader(self):
+        for linked_parent in (True, False):
+            with self.subTest(linked_parent=linked_parent), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                app, stack, outside = root / "app", root / "stack", root / "external"
+                for folder in (app, stack, outside):
+                    folder.mkdir()
+                ledger = outside / "DECISIONS.md"
+                # Only the temporary stack should contain a live marker and citation.
+                row_id, marker = "S-" + "909", "confirm"
+                ledger.write_text(f"| {row_id} | x | x | x | confirm-later |\n", encoding="utf-8")
+                if linked_parent:
+                    (app / "product").symlink_to(outside, target_is_directory=True)
+                else:
+                    (app / "product").mkdir()
+                    (app / "product/DECISIONS.md").symlink_to(ledger)
+                (stack / "sample.md").write_text(f"[{marker}] {row_id}\n", encoding="utf-8")
+                ctx = check_config.Context(app, stack_root=stack)
+                with mock.patch.object(check_config, "read_text", wraps=check_config.read_text) as read:
+                    self.assertNotIn(row_id, check_config.known_citations(ctx)[0])
+                    failures = check_config.check_ledger(ctx).failures
+                    self.assertTrue(any("product/DECISIONS.md: missing" in line for line in failures))
+                    failures = check_config.check_confirm_markers(ctx).failures
+                    self.assertTrue(any(f"{row_id}, which is not a row" in line for line in failures), failures)
+                    self.assertNotIn(ledger, [call.args[0].resolve() for call in read.call_args_list])
+
+    def test_vocabulary_captures_are_private_to_each_expression(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, stack = root / "app", root / "stack"
+            (app / "product").mkdir(parents=True)
+            stack.mkdir()
+            (stack / "ZebraZebra.md").write_text(
+                "Zebra Zebra\nZebra ZebraX\nLion Lion\nTiger Tiger\n", encoding="utf-8")
+            ctx = check_config.Context(app, stack_root=stack)
+            for prefix in ([], ["Haystack"], [r"(?P<p0>Other) (?P=p0)"]):
+                with self.subTest(prefix=prefix):
+                    ctx.toml[ctx.path(check_config.VOCABULARY_FILE)] = {
+                        "words": {"list": []}, "patterns": {"list": [r"(Lion) \1"]},
+                        "phrases": {"hard": prefix + [r"(Zebra) \1"], "weak": [r"(?i)(Tiger) \1"]},
+                    }
+                    result = check_config.check_product_words(ctx)
+                    self.assertEqual(len(result.failures), 3, result.failures)
+                    self.assertIn('file name: "Zebra Zebra"', result.failures[0])
+                    self.assertIn(':1: "Zebra Zebra"', result.failures[1])
+                    self.assertIn(':3: "Lion Lion"', result.failures[2])
+                    self.assertTrue(any("weak phrases: 1 hit" in note for note in result.notes))
+
+    def test_examples_reject_contract_inventory_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stack = Path(tmp) / "stack"
+            app = stack / "examples/sample"
+            shutil.copytree(scripts_dir.parent / "examples/library", app)
+            ctx = check_config.Context(Path(tmp), stack_root=stack, app_root=Path(tmp) / "external")
+            with mock.patch.object(check_config, "CHECKS", (check_config.check_data_refs,)):
+                self.assertEqual(check_config.check_examples(ctx).failures, [])
+                for file, before, after, key in (
+                    ("kotlin-app-modules", "LoanSurface", "LoanApi", "LoanApi"),
+                    ("kotlin-sdk-kernel", '"FineId", ', "", "kernel.identifiers"),
+                    ("kotlin-sdk-kernel", "value_names = \"LoanId, ", "value_names = \"", "kernel.value_names"),
+                    ("vocabularies", '"desk_item_id.rs", ', "", "vocabulary.value_objects.files"),
+                ):
+                    with self.subTest(key=key):
+                        path = app / "product/contracts" / (file + ".toml")
+                        original = path.read_text(encoding="utf-8")
+                        path.write_text(original.replace(before, after), encoding="utf-8")
+                        failures = check_config.check_examples(ctx).failures
+                        path.write_text(original, encoding="utf-8")
+                        self.assertEqual(len(failures), 1, failures)
+                        self.assertIn("sample: data-refs:", failures[0])
+                        self.assertIn(key, failures[0])
+
     def copied_library(self, tmp):
         stack = Path(check_config.__file__).resolve().parent.parent
         app = Path(tmp) / "app"
@@ -2581,6 +2678,11 @@ class ManifestCoverageTests(unittest.TestCase):
 
 
 class TodoReportTests(unittest.TestCase):
+    def test_nested_samples_never_suggest_deleting_the_outer_block(self):
+        lines = ["# [sample target=unused]", "# [sample target=active]", "[[modules]]",
+                 "# [end sample]", "# [end sample]", "# [sample target=ok]", "# [end sample]"]
+        self.assertEqual(check_config.sample_blocks(lines), [("ok", 6, 7)])
+
     def test_todo_reports_invalid_ipv6_url_and_still_checks_the_other_host(self):
         source = Path(check_config.__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as tmp:

@@ -947,6 +947,11 @@ EOF
   self_test_seal
   self_test_run "[dependencies] # comment cross-workspace path fails" 1 "cross-workspace path"
 
+  self_test_one_file backend/crates/orders/domain/Cargo.toml "a BOM preserves a forbidden first dependency section" 1 \
+    "forbidden S-65/S-66 layer edge" < <(printf '\357\273\277[dependencies]\norders-infrastructure = { path = "../infrastructure" }\n')
+  self_test_one_file backend/crates/orders/application/Cargo.toml "a BOM preserves an allowed first dependency section" 0 \
+    "check-boundaries: OK" < <(printf '\357\273\277[dependencies]\norders-domain = { path = "../domain" }\n')
+
   self_test_new_case cargo-patch-cross-workspace-fails
   self_test_add_file backend/Cargo.toml <<'EOF'
 [package]
@@ -2958,6 +2963,21 @@ EOF
   self_test_run "S-68 api -> shared:core:domain fails (zero exceptions)" 1 \
     "forbidden SDK DDD layer edge api -> domain"
 
+  self_test_one_file android/sdk/lending/api/build.gradle.kts "project and its open parenthesis on separate lines" 1 \
+    "forbidden SDK DDD layer edge api -> domain" <<'EOF'
+dependencies {
+    implementation(project
+        (":sdk:lending:domain"))
+}
+EOF
+  self_test_one_file android/sdk/lending/api/build.gradle.kts "a split project call can reach application" 0 \
+    "check-boundaries: OK" <<'EOF'
+dependencies {
+    implementation(project // local dependency
+        (":sdk:lending:application"))
+}
+EOF
+
   self_test_new_case gradle-s68-api-to-infra-fails
   self_test_add_file android/settings.gradle.kts <<'EOF'
 include(":sdk:lending:infrastructure")
@@ -3715,6 +3735,29 @@ EOF
   self_test_seal
   self_test_run "a package -> app workspace: dependency fails" 1 \
     "reaches web/apps/ from a package"
+
+  self_test_new_case web-workspace-alias
+  self_test_add_file web/apps/staff-console/package.json <<'EOF'
+{ "name": "@fixture/staff-console" }
+EOF
+  self_test_add_file web/packages/core/package.json <<'EOF'
+{ "name": "core" }
+EOF
+  self_test_add_file web/packages/ui/package.json <<'EOF'
+{ "name": "@fixture/ui", "dependencies": { "core": "workspace:@fixture/staff-console@*" } }
+EOF
+  self_test_seal
+  self_test_run "a workspace alias cannot hide a package -> app edge" 1 "reaches web/apps/ from a package"
+  self_test_add_file web/packages/ui/package.json <<'EOF'
+{ "name": "@fixture/ui", "dependencies": { "@fixture/staff-console": "workspace:core@^" } }
+EOF
+  self_test_seal
+  self_test_run "a workspace alias can reach a shared package" 0 "check-boundaries: OK"
+  self_test_add_file web/packages/ui/package.json <<'EOF'
+{ "name": "@fixture/ui", "dependencies": { "core": "workspace:../../apps/staff-console" } }
+EOF
+  self_test_seal
+  self_test_run "a relative workspace alias respects the destination directory" 1 "reaches web/apps/ from a package"
 
   self_test_new_case web-extension-app-workspace
   self_test_add_file web/apps/staff-console/package.json <<'EOF'
@@ -5773,7 +5816,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
   # A row names its manifest by number in $TMP/cargo_manifests, because a tracked path
   # can hold a tab. A ./ prefix keeps awk from reading a path such as a=b/Cargo.toml
   # as a variable assignment.
-  awk -v manifests_file="$TMP/cargo_manifests" '
+  LC_ALL=C awk -v manifests_file="$TMP/cargo_manifests" '
     function trim(s) {
       sub(/^[[:space:]]+/, "", s)
       sub(/[[:space:]]+$/, "", s)
@@ -6321,6 +6364,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
     }
 
     FNR == 1 {
+      sub(/^\357\273\277/, "", $0)
       if (cur_file != "") {
         if (in_ml != "") {
           emit_parse_err(ml_line, "unclosed TOML multiline string")
@@ -8371,6 +8415,11 @@ gradle_project_decls() {
     {
       stripped = strip_comment($0)
       if (trim(stripped) == "") next
+      # Kotlin permits a newline between the call name and its argument list.
+      if (stripped ~ /^[[:space:]]*\(/ && source[line_count] ~ /(^|[^[:alnum:]_])project[[:space:]]*$/) {
+        source[line_count] = source[line_count] " " stripped
+        next
+      }
       source[++line_count] = stripped
       source_number[line_count] = FNR
     }
@@ -9573,17 +9622,14 @@ web_json_values() {
 }
 
 if [ -d web ]; then
-  : > "$TMP/web_pkg_names"
   : > "$TMP/web_pkg_dirs"
   matching_files '^web/.*package\.json$'
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     name="$(web_json_values name "$file")"
     [ -n "$name" ] || continue
-    printf '%s\n' "$name" >> "$TMP/web_pkg_names"
     printf '%s\t%s\n' "$name" "$(dirname "$file")" >> "$TMP/web_pkg_dirs"
   done < "$TMP/matches"
-  sort -u -o "$TMP/web_pkg_names" "$TMP/web_pkg_names"
   sort -u -o "$TMP/web_pkg_dirs" "$TMP/web_pkg_dirs"
 
   while IFS= read -r file; do
@@ -9595,16 +9641,25 @@ if [ -d web ]; then
       printf -v spec '%b' "$spec"
       case "$spec" in
         workspace:*)
-          if ! grep -Fxq -- "$name" "$TMP/web_pkg_names"; then
+          # A pnpm alias names the destination before the range, e.g. @scope/pkg@*.
+          workspace_spec="${spec#workspace:}"
+          if [[ "$workspace_spec" == ./* || "$workspace_spec" == ../* ]]; then
+            dep_dir="$(normalize_path "$ROOT_ABS/$file_dir/$workspace_spec")"
+            dep_dir="${dep_dir#"$ROOT_ABS"/}"
+            if ! cut -f2- "$TMP/web_pkg_dirs" | grep -Fx -- "$dep_dir" >/dev/null; then
+              dep_dir=""
+            fi
+          else
+            if [[ "$workspace_spec" =~ ^((@[^/]+/)?[^@/]+)@ ]]; then
+              name="${BASH_REMATCH[1]}"
+            fi
+            dep_dir="$(web_pkg_dir "$name")"
+          fi
+          if [ -z "$dep_dir" ]; then
             violation "$file:$lineno: workspace dependency '$name' is not a package" \
               "of the web workspace ([forbidden_edges] web_source_edges)"
           else
-            # Map the package name to its directory and run the same web_to_web edge
-            # checks the relative forms get (SF-1).
-            dep_dir="$(web_pkg_dir "$name")"
-            if [ -n "$dep_dir" ]; then
-              web_internal_edge "$file" "$lineno" "$dep_dir" "manifest dependency"
-            fi
+            web_internal_edge "$file" "$lineno" "$dep_dir" "manifest dependency"
           fi
           ;;
         file:*|link:*)
