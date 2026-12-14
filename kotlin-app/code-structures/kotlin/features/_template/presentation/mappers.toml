@@ -138,7 +138,7 @@ description = "Maps a kernel enum entry to its localized label, UNKNOWN included
 [[methods.common]]
 name = "toUiText"
 visibility = "internal"
-signature = "fun ErrorMessageMapper.toUiText(error: SdkError): UiText"
+signature = "fun ErrorMessageMapper.toUiText(error: SdkError, correlationId: CorrelationId): UiText.Resource"
 description = "The shared code-to-text path a feature's ErrorMessages extends with its own keys"
 
 # ============================================================
@@ -160,6 +160,7 @@ string, it is doing the Screen's job: return `UiText.Resource` instead.
 stdlib = []
 compose = []
 first_party = [
+    "{project_package}.sdk.kernel.models.types.identifiers.CorrelationId",
     "{project_package}.core.ui.formatting.MoneyFormatter",
     "{project_package}.core.ui.formatting.RelativeTimeFormatter",
     "{project_package}.core.ui.mappers.ErrorMessageMapper",
@@ -169,7 +170,7 @@ first_party = [
     "{project_package}.sdk.kernel.models.types.primitives.ErrorCode",
     "{project_package}.sdk.shared.common.api.errors.SdkError",
 ]
-external = ["javax.inject.Inject"]
+external = ["javax.inject.Inject", "kotlinx.collections.immutable.persistentListOf"]
 forbidden = [
     "android.content.Context",
     "android.content.res.Resources",
@@ -331,8 +332,8 @@ internal class RenewalUiMapper
          *
          * Purpose: The only place a `PendingApproval` becomes an `RenewalDetailUiState`, so the
          * screen's exhaustive `when` and the mapper's exhaustive `when` are reviewed together. The
-         * kind comes from the SDK and is never inferred from which fields are present; a payment
-         * with a missing amount is a malformed SDK model, not a different kind.
+         * kind comes from the SDK and is never inferred from which fields are present. An absent
+         * amount remains null in every kind so the row renders only the supplied facts.
          *
          * Parameters:
          * - `renewal: PendingApproval`: the SDK read model, already validated by the SDK
@@ -355,9 +356,7 @@ internal class RenewalUiMapper
                     RenewalDetailUiState.Renew(
                         approvalId = renewal.approvalId,
                         item = UiText.Plain(renewal.summary),
-                        amount =
-                            renewal.amount?.let { UiText.Plain(moneyFormatter.format(it)) }
-                                ?: UiText.Plain(""),
+                        amount = renewal.amount?.let { UiText.Plain(moneyFormatter.format(it)) },
                         loanId = null,
                         dueAt = null,
                     )
@@ -366,9 +365,7 @@ internal class RenewalUiMapper
                     RenewalDetailUiState.WaiveFine(
                         approvalId = renewal.approvalId,
                         fine = UiText.Plain(renewal.summary),
-                        amount =
-                            renewal.amount?.let { UiText.Plain(moneyFormatter.format(it)) }
-                                ?: UiText.Plain(""),
+                        amount = renewal.amount?.let { UiText.Plain(moneyFormatter.format(it)) },
                         loanId = null,
                     )
 
@@ -377,9 +374,7 @@ internal class RenewalUiMapper
                         approvalId = renewal.approvalId,
                         summary = UiText.Plain(renewal.summary),
                         kind = renewal.kind.toUiText(),
-                        amount =
-                            renewal.amount?.let { UiText.Plain(moneyFormatter.format(it)) }
-                                ?: UiText.Plain(""),
+                        amount = renewal.amount?.let { UiText.Plain(moneyFormatter.format(it)) },
                         loanId = null,
                     )
             }
@@ -397,10 +392,8 @@ internal class RenewalUiMapper
             when (this) {
                 ApprovalDecision.APPROVED -> UiText.Resource(R.string.renewals_decision_approved)
                 ApprovalDecision.DENIED -> UiText.Resource(R.string.renewals_decision_denied)
-                ApprovalDecision.UNKNOWN, null ->
-                    UiText.Resource(
-                        R.string.renewals_decision_expired,
-                    )
+                ApprovalDecision.UNKNOWN -> UiText.Resource(R.string.renewals_decision_undecided)
+                null -> UiText.Resource(R.string.renewals_decision_expired)
             }
 
         /** Maps the decision to the row's closed appearance. */
@@ -408,7 +401,8 @@ internal class RenewalUiMapper
             when (this) {
                 ApprovalDecision.APPROVED -> RenewalTone.APPROVED
                 ApprovalDecision.DENIED -> RenewalTone.DENIED
-                ApprovalDecision.UNKNOWN, null -> RenewalTone.EXPIRED
+                ApprovalDecision.UNKNOWN -> RenewalTone.UNDECIDED
+                null -> RenewalTone.EXPIRED
             }
     }
 """
@@ -423,9 +417,9 @@ string in `values/` and `values-cy/`. A feature narrows a code with its own over
 than editing this one.
 
 ## Provides
-- `toUiText(error)`: the shared mapping from an SdkError to the text the user sees
-- `toUiText(code)`: the same mapping for a bare registry code
-- `fallback`: the generic message plus the short correlation reference when no row matches
+- `toUiText(error, correlationId)`: the shared mapping from an SdkError to the text the user sees
+- `toUiText(code, correlationId)`: the same mapping for a bare registry code
+- `isFallback`: identifies the generic message that needs a Report action
 
 ## Architecture Layer: Presentation (shared UI)
 ## Bounded Context: common
@@ -443,7 +437,9 @@ Related_tickets: N/A
 package {project_package}.core.ui.mappers
 
 import androidx.annotation.StringRes
+import kotlinx.collections.immutable.persistentListOf
 import {project_package}.core.ui.R
+import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
 import {project_package}.core.ui.uimodels.UiText
 import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.models.types.primitives.ErrorCode
@@ -499,6 +495,7 @@ public class ErrorMessageMapper(
      *
      * Parameters:
      * - `error: SdkError`: the typed failure the surface returned
+     * - `correlationId: CorrelationId`: the same operation reference the caller logged
      *
      * Return Value: the mapped `UiText.Resource`.
      *
@@ -511,17 +508,24 @@ public class ErrorMessageMapper(
      * Domain_expert: Product Owner
      * Related_tickets: N/A
      */
-    public fun toUiText(error: SdkError): UiText =
+    public fun toUiText(error: SdkError, correlationId: CorrelationId): UiText.Resource =
         when (error) {
             is SdkError.CodeRefused -> UiText.Resource(R.string.error_wrong_otp)
-            else -> toUiText(error.code)
+            else -> toUiText(error.code, correlationId)
         }
 
-    /** Maps a bare registry code; the exhaustive table lives in `resourceFor`. */
-    public fun toUiText(code: ErrorCode): UiText {
-        overrides[code]?.let { return UiText.Resource(it) }
-        return UiText.Resource(resourceFor(code) ?: R.string.error_generic)
+    /** Only an unmapped code needs a short reference and a Report action. */
+    public fun toUiText(code: ErrorCode, correlationId: CorrelationId): UiText.Resource {
+        val resource = overrides[code] ?: resourceFor(code)
+        return if (resource != null) {
+            UiText.Resource(resource)
+        } else {
+            UiText.Resource(R.string.error_generic, persistentListOf(correlationId.value.take(8)))
+        }
     }
+
+    /** The caller retains the full id for Support only for this message. */
+    public fun isFallback(message: UiText.Resource): Boolean = message.id == R.string.error_generic
 
     /** The shared table: one row per code group, `null` for an unmapped code. */
     @StringRes

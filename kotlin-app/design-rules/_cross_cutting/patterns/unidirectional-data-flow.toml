@@ -46,7 +46,7 @@ no_viewmodel_call = "a component never receives the ViewModel: it takes data and
 mechanism = "Channel<{Screen}UiEffect>(Channel.BUFFERED) + receiveAsFlow() in the ViewModel; the Route collects it."
 deviation = "D7 records this as the one documented deviation from 'events as state': a buffered channel gives exactly-once delivery to the current collector, which a StateFlow does not."
 collector = "exactly one collector, in the Route, inside repeatOnLifecycle(Lifecycle.State.STARTED) (or a LaunchedEffect that follows it); a second collector would split the effects."
-contents = "transient messages (ShowMessage(UiText)), immediate navigation (NavigateBack), a hand-off (OpenCheckout(handoff)), a link (OpenLink(url)) and the SDK's settings Intent (OpenSystemSettings(intent))."
+contents = "transient messages (ShowMessage(UiText, CorrelationId?)), immediate navigation (NavigateBack), a hand-off (OpenCheckout(handoff)), a link (OpenLink(url)) and the SDK's settings Intent (OpenSystemSettings(intent))."
 never = ["a value the user must see after process death (that is state)", "a decision the ViewModel must retry (that is state + a call)", "a UiState field duplicated as an effect", "an effect collected from the Screen or a component", "a SharedFlow with replay for a message"]
 
 # ============================================================
@@ -126,7 +126,6 @@ internal class RenewalDetailViewModel
         private val signOff = account.isEnabled(FeatureFlags.APPROVAL_SIGN_OFF)
 
         private val terminal = MutableStateFlow<RenewalDetailUiState?>(null)
-        private val reload = MutableStateFlow(0)
         private val contentState =
             MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
         private val submitting = MutableStateFlow(false)
@@ -145,7 +144,7 @@ internal class RenewalDetailViewModel
 
         @OptIn(ExperimentalCoroutinesApi::class)
         private fun observe(): Flow<RenewalDetailUiState> =
-            combine(signOff, terminal, reload) { enabled, result, _ ->
+            combine(signOff, terminal) { enabled, result ->
                 if (enabled) result else RenewalDetailUiState.Unavailable
             }.flatMapLatest { fixed ->
                 if (fixed != null) {
@@ -164,10 +163,6 @@ internal class RenewalDetailViewModel
                 RenewalDetailUiEvent.ReviewCleared -> setReviewed(false)
                 RenewalDetailUiEvent.HoldConfirmed -> decide { agent.approveStep(approvalId) }
                 RenewalDetailUiEvent.DenyClicked -> decide { agent.denyStep(approvalId) }
-                RenewalDetailUiEvent.RetryClicked -> {
-                    val failure = contentState.value as? RenewalDetailUiState.Failed
-                    if (failure?.retryable == true) reload.update { it + 1 }
-                }
             }
         }
 
@@ -181,9 +176,10 @@ internal class RenewalDetailViewModel
             if (!submitting.compareAndSet(expect = false, update = true)) return
             viewModelScope.launch {
                 try {
+                    val correlationId = CorrelationId(java.util.UUID.randomUUID().toString())
                     when (val result = call()) {
                         is Outcome.Ok -> onDecided(result.value)
-                        is Outcome.Err -> onDecisionFailed(result.error)
+                        is Outcome.Err -> onDecisionFailed(result.error, correlationId)
                     }
                 } finally {
                     submitting.value = false
@@ -192,6 +188,7 @@ internal class RenewalDetailViewModel
         }
 
         private suspend fun onDecided(outcome: ApprovalOutcome) {
+            terminal.value = RenewalDetailUiState.AlreadyDecided
             val handoff = outcome.handoff
             if (handoff != null) {
                 _effects.send(RenewalDetailUiEffect.OpenCheckout(handoff))
@@ -200,14 +197,15 @@ internal class RenewalDetailViewModel
             }
         }
 
-        private suspend fun onDecisionFailed(error: SdkError) {
+        private suspend fun onDecisionFailed(error: SdkError, correlationId: CorrelationId) {
             logger.warn(
                 LogEvents.APPROVAL_DECISION_FAILED,
+                AppLogField.CorrelationIdField(correlationId),
                 AppLogField.ErrorCodeField(error.code),
             )
             when {
                 error is SdkError.CodeRefused ->
-                    contentState.update { it.withError(errorMessages.toUiText(error)) }
+                    contentState.update { it.withError(errorMessages.toUiText(error, correlationId)) }
                 error.code == ErrorCodes.UNAUTHENTICATED ||
                     error.code == ErrorCodes.TOKEN_EXPIRED ->
                     _effects.send(RenewalDetailUiEffect.SignInRequired)
@@ -215,7 +213,11 @@ internal class RenewalDetailViewModel
                     terminal.value = RenewalDetailUiState.Expired
                 error.code == ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
                     terminal.value = RenewalDetailUiState.AlreadyDecided
-                else -> _effects.send(RenewalDetailUiEffect.ShowMessage(errorMessages.toUiText(error)))
+                else -> {
+                    val message = errorMessages.toUiText(error, correlationId)
+                    val reportId = if (errorMessages.isFallback(message)) correlationId else null
+                    _effects.send(RenewalDetailUiEffect.ShowMessage(message, reportId))
+                }
             }
         }
     }
@@ -227,7 +229,7 @@ internal fun RenewalDetailRoute(
     onNavigateBack: () -> Unit,
     onNavigateToLoan: (LoanId) -> Unit,
     onSignInRequired: () -> Unit,
-    onShowMessage: (UiText) -> Unit,
+    onShowMessage: (UiText, CorrelationId?) -> Unit,
     viewModel: RenewalDetailViewModel = hiltViewModel<
         RenewalDetailViewModel,
         RenewalDetailViewModel.Factory,
@@ -244,7 +246,7 @@ internal fun RenewalDetailRoute(
         when (effect) {
             RenewalDetailUiEffect.NavigateBack -> onNavigateBack()
             // the shell's snackbar host shows it through the feature's callback
-            is RenewalDetailUiEffect.ShowMessage -> onShowMessage(effect.message)
+            is RenewalDetailUiEffect.ShowMessage -> onShowMessage(effect.message, effect.reportId)
             is RenewalDetailUiEffect.OpenCheckout ->
                 checkoutLauncher.launch(effect.handoff)
             is RenewalDetailUiEffect.OpenLink -> linkLauncher.launch(effect.url)

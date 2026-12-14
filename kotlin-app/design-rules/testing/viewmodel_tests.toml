@@ -56,7 +56,7 @@ not a test finding.
 effects_asserted = """
 Every UiEffect a path can emit is asserted, not only the state change: OpenCheckout for a payment
 renewal, OpenSystemSettings for a permanent denial, NavigateBack for a completed decision,
-ShowMessage for a transient error. An effect with no assertion is untested behaviour.
+ShowMessage for a transient error. With unchanged pending data, try both decisions again before consuming the success effect and verify only one SDK call. Assert that only an unmapped error includes the full logged id for Report. An effect with no assertion is untested behaviour.
 """
 robolectric_for_the_application_context = """
 A ViewModel that injects @ApplicationContext Context (D41, to call Access.settingsIntent) is tested
@@ -90,6 +90,7 @@ internal class RenewalDetailViewModelTest {
 
     private val agent: FakeCirculation = FakeCirculation()
     private val account: FakeAccount = FakeAccount()
+    private val logger = RecordingLogger()
 
     private val approvalId: ApprovalId = RenewalFixtures.pendingApproval().approvalId
 
@@ -100,7 +101,7 @@ internal class RenewalDetailViewModelTest {
             account = account,
             mapper = RenewalUiMapper(MoneyFormatter(), RelativeTimeFormatter()),
             errorMessages = ErrorMessageMapper(),
-            logger = RecordingLogger(),
+            logger = logger,
         )
 
     // The approval is pending and the state is collected, as the Route collects it.
@@ -135,7 +136,59 @@ internal class RenewalDetailViewModelTest {
             viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
             advanceUntilIdle()
 
+            // Leave the success effect queued and the SDK pending list unchanged.
+            assertEquals(RenewalDetailUiState.AlreadyDecided, viewModel.uiState.value)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            advanceUntilIdle()
             assertEquals(listOf(approvalId), agent.approveCalls)
+            assertTrue(agent.denyCalls.isEmpty())
+            viewModel.effects.test {
+                assertEquals(RenewalDetailUiEffect.NavigateBack, awaitItem())
+                expectNoEvents()
+            }
+        }
+
+    @Test
+    fun `given a reviewed approval when denied once then one deny call is recorded`() =
+        runTest {
+            val viewModel = loadedViewModel()
+
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            advanceUntilIdle()
+
+            assertEquals(listOf(approvalId), agent.denyCalls)
+            assertEquals(RenewalDetailUiState.AlreadyDecided, viewModel.uiState.value)
+            viewModel.effects.test {
+                assertEquals(RenewalDetailUiEffect.NavigateBack, awaitItem())
+                expectNoEvents()
+            }
+        }
+
+    @Test
+    fun `given an unmapped failure when denied then Support gets the logged id`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            agent.failNextWithNotFound(ErrorCodes.RUN_NOT_FOUND)
+            viewModel.effects.test {
+                viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+                val effect = assertIs<RenewalDetailUiEffect.ShowMessage>(awaitItem())
+                val entry = logger.entries().single()
+                assertEquals(LogEvents.APPROVAL_DECISION_FAILED, entry.event)
+                val id = assertIs<AppLogField.CorrelationIdField>(entry.fields.first()).value
+                assertEquals(id, effect.reportId)
+                assertEquals(
+                    AppLogField.ErrorCodeField(ErrorCodes.RUN_NOT_FOUND),
+                    entry.fields.single { it is AppLogField.ErrorCodeField },
+                )
+                val text = assertIs<UiText.Resource>(effect.message)
+                assertEquals({project_package}.core.ui.R.string.error_generic, text.id)
+                assertEquals(id.value.take(8), text.args.single())
+                expectNoEvents()
+            }
         }
 }
 '''

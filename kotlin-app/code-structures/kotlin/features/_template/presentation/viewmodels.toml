@@ -105,7 +105,7 @@ state types it exposes are annotated at their own declaration (`state.toml`).
 state_flow = "val uiState: StateFlow<{Screen}UiState> - read-only, shared with stateIn over the actual surface flow"
 effects_flow = "val effects: Flow<{Screen}UiEffect> - the receive side of a private Channel(BUFFERED)"
 route_argument = "private val {id}: {IdType} - wraps the String supplied by the Hilt assisted factory from the Route's saveable NavKey"
-observation = "The surface stream is upstream of uiState.stateIn. Retry changes a parameter only for a retryable read failure."
+observation = "The surface stream is upstream of uiState.stateIn. The pending stream has only Loading and Loaded. Success closes the gate before either effect."
 dependencies = "private val, one per injected dependency; a dependency the class does not use is deleted"
 visibility = "private for every mutable property; internal/public only for the two read-only flows"
 notes = """
@@ -144,14 +144,14 @@ description = "Refuses the call unless the review gate is open and no decision i
 [[methods.common]]
 name = "onDecisionFailed"
 visibility = "private"
-signature = "private suspend fun onDecisionFailed(error: SdkError)"
+signature = "private suspend fun onDecisionFailed(error: SdkError, correlationId: CorrelationId)"
 description = "Maps a failed decision: a refused code stays inline, UNAUTHENTICATED/TOKEN_EXPIRED emit SignInRequired, Expired and AlreadyDecided are distinct, other action failures emit ShowMessage"
 
 [[methods.common]]
-name = "toUiText"
+name = "onDecided"
 visibility = "private"
-signature = "private fun SdkError.toUiText(): UiText"
-description = "Delegates to ErrorMessageMapper; keeps the short correlation reference for the Retry-and-report line"
+signature = "private suspend fun onDecided(outcome: ApprovalOutcome)"
+description = "Set AlreadyDecided before emitting the checkout or back effect, independently of list updates."
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -196,6 +196,7 @@ stdlib = [
     "kotlinx.coroutines.launch",
 ]
 first_party = [
+    "{project_package}.sdk.kernel.models.types.identifiers.CorrelationId",
     "{project_package}.core.common.dispatchers.Dispatcher",
     "{project_package}.core.common.dispatchers.{Project}Dispatchers",
     "{project_package}.core.common.logging.AppLogField",
@@ -204,6 +205,8 @@ first_party = [
     "{project_package}.core.ui.mappers.ErrorMessageMapper",
     "{project_package}.core.ui.uimodels.UiText",
     "{project_package}.sdk.lending.api.surface.Circulation",
+    "{project_package}.sdk.lending.api.surface.Diagnostics",
+    "{project_package}.sdk.kernel.models.valueobjects.RedactedLogBundle",
     "{project_package}.sdk.lending.api.models.ApprovalOutcome",
     "{project_package}.sdk.kernel.generated.ErrorCodes",
     "{project_package}.sdk.kernel.generated.FeatureFlags",
@@ -339,6 +342,7 @@ import {project_package}.feature.renewals.presentation.state.withSubmitting
 import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.generated.FeatureFlags
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
+import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.lending.api.models.ApprovalOutcome
 import {project_package}.sdk.lending.api.surface.Circulation
@@ -352,7 +356,7 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * Purpose: Orchestrates the renewal detail screen over the injected `Circulation` surface. While
  * subscribed it observes the pending approval through `Circulation.pendingApprovals` filtered by
  * the route's id and turns every emission into a `Renew`, `WaiveFine`, `Generic` or `Expired`
- * state through `RenewalUiMapper`; it never re-derives an amount, a payee or an expiry the SDK
+ * state through `RenewalUiMapper`; it never re-derives an amount, a summary or an expiry the SDK
  * sent. `ReviewCompleted` opens the review gate and `ReviewCleared` closes it again. A decision is
  * refused unless the gate is open: `HoldConfirmed` calls `Circulation.approveStep(approvalId)`
  * and `DenyClicked` calls `Circulation.denyStep(approvalId)`, each once, behind the submitting
@@ -369,9 +373,8 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * - `ReviewCompleted`: opens the review gate; the approve and deny controls become enabled
  * - `ReviewCleared`: closes the review gate again; a later decision is refused until re-review
  * - `HoldConfirmed`: calls `Circulation.approveStep(approvalId)` once, only behind an open gate;
- *   a second call is ignored while busy
+ *   a second call is ignored while busy or after success
  * - `DenyClicked`: calls `Circulation.denyStep(approvalId)` once, behind the same review gate
- * - `RetryClicked`: re-subscribes to the renewal stream after a retryable failure
  *
  * Effects Emitted:
  * - ShowMessage: the shell snackbar after an ordinary decision failure
@@ -385,7 +388,7 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  *   from the gate's idle `Loading`, and the approve and deny calls
  * - `mapper: RenewalUiMapper`: pure projection of a `PendingApproval` into the kind's UiState
  * - `errorMessages: ErrorMessageMapper`: registry code to `UiText`, shared with every feature
- * - `logger: Logger`: one line per failed decision, with the error code field only
+ * - `logger: Logger`: one line per failed decision, with typed error code and correlation id
  *
  * Flows & Lifecycle: the renewal stream is collected in `viewModelScope`, never in a composable;
  * `uiState` is a `StateFlow` and the Route collects it with `collectAsStateWithLifecycle`, and the
@@ -397,6 +400,8 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * Error Handling: RENEWAL_TIME_BOX_ENDED becomes Expired and RENEWAL_REQUEST_ALREADY_DECIDED
  * becomes AlreadyDecided. Both close the gate. A refused code stays inline, an ended session
  * requests sign-in, and other failures emit ShowMessage while the review stays on screen.
+ * The decision API exposes no id on failure. Generate one app correlation id per attempt.
+ * Unmapped codes include its first eight characters and offer Report with the full id.
  *
  * Created_on: 23rd-Oct-2026
  * Created_by: Rusty
@@ -433,7 +438,6 @@ internal class RenewalDetailViewModel
 
         /** A terminal decision takes precedence over later pending-list emissions. */
         private val terminal = MutableStateFlow<RenewalDetailUiState?>(null)
-        private val reload = MutableStateFlow(0)
         private val contentState =
             MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
         private val submitting = MutableStateFlow(false)
@@ -455,7 +459,7 @@ internal class RenewalDetailViewModel
         /** Replace the review on each fresh SDK emission, including after re-subscription. */
         @OptIn(ExperimentalCoroutinesApi::class)
         private fun observe(): Flow<RenewalDetailUiState> =
-            combine(signOff, terminal, reload) { enabled, result, _ ->
+            combine(signOff, terminal) { enabled, result ->
                 if (enabled) result else RenewalDetailUiState.Unavailable
             }.flatMapLatest { fixed ->
                 if (fixed != null) {
@@ -474,7 +478,7 @@ internal class RenewalDetailViewModel
          * Purpose: The single entry point the stateless screen calls. An exhaustive `when` over the
          * sealed `RenewalDetailUiEvent` sends each intent to its handler: the review gate opens
          * and closes locally, approve and deny run one surface call each only behind an open
-         * gate, and Retry re-subscribes after a retryable failure. The method never launches an
+         * gate. The method never launches an
          * unbounded number of calls: a second HoldConfirmed or DenyClicked while a decision is in
          * flight is ignored, so a double tap cannot decide twice.
          *
@@ -502,10 +506,6 @@ internal class RenewalDetailViewModel
                 RenewalDetailUiEvent.ReviewCleared -> setReviewed(false)
                 RenewalDetailUiEvent.HoldConfirmed -> decide { agent.approveStep(approvalId) }
                 RenewalDetailUiEvent.DenyClicked -> decide { agent.denyStep(approvalId) }
-                RenewalDetailUiEvent.RetryClicked -> {
-                    val failure = contentState.value as? RenewalDetailUiState.Failed
-                    if (failure?.retryable == true) reload.update { it + 1 }
-                }
             }
         }
 
@@ -521,9 +521,10 @@ internal class RenewalDetailViewModel
             if (!submitting.compareAndSet(expect = false, update = true)) return
             viewModelScope.launch {
                 try {
+                    val correlationId = CorrelationId(java.util.UUID.randomUUID().toString())
                     when (val result = call()) {
                         is Outcome.Ok -> onDecided(result.value)
-                        is Outcome.Err -> onDecisionFailed(result.error)
+                        is Outcome.Err -> onDecisionFailed(result.error, correlationId)
                     }
                 } finally {
                     submitting.value = false
@@ -533,6 +534,7 @@ internal class RenewalDetailViewModel
 
         /** Opens the SDK's checkout hand-off, or leaves the screen when the decision needs none */
         private suspend fun onDecided(outcome: ApprovalOutcome) {
+            terminal.value = RenewalDetailUiState.AlreadyDecided
             val handoff = outcome.handoff
             if (handoff != null) {
                 _effects.send(RenewalDetailUiEffect.OpenCheckout(handoff))
@@ -542,14 +544,15 @@ internal class RenewalDetailViewModel
         }
 
         /** Terminal conflicts replace the review. Other action failures keep its content. */
-        private suspend fun onDecisionFailed(error: SdkError) {
+        private suspend fun onDecisionFailed(error: SdkError, correlationId: CorrelationId) {
             logger.warn(
                 LogEvents.APPROVAL_DECISION_FAILED,
+                AppLogField.CorrelationIdField(correlationId),
                 AppLogField.ErrorCodeField(error.code),
             )
             when {
                 error is SdkError.CodeRefused ->
-                    contentState.update { it.withError(errorMessages.toUiText(error)) }
+                    contentState.update { it.withError(errorMessages.toUiText(error, correlationId)) }
                 error.code == ErrorCodes.UNAUTHENTICATED ||
                     error.code == ErrorCodes.TOKEN_EXPIRED ->
                     _effects.send(RenewalDetailUiEffect.SignInRequired)
@@ -557,8 +560,70 @@ internal class RenewalDetailViewModel
                     terminal.value = RenewalDetailUiState.Expired
                 error.code == ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
                     terminal.value = RenewalDetailUiState.AlreadyDecided
-                else -> _effects.send(RenewalDetailUiEffect.ShowMessage(errorMessages.toUiText(error)))
+                else -> {
+                    val message = errorMessages.toUiText(error, correlationId)
+                    val reportId = if (errorMessages.isFallback(message)) correlationId else null
+                    _effects.send(RenewalDetailUiEffect.ShowMessage(message, reportId))
+                }
             }
         }
     }
+"""
+
+support_viewmodel_example = """
+// android/feature/preferences/src/main/kotlin/{project_package_path}/feature/preferences/presentation/viewmodels/SupportViewModel.kt
+/*
+# Support report preparation
+Prepare one local redacted bundle per Report entry. Nothing is uploaded or saved to the back stack.
+*/
+package {project_package}.feature.preferences.presentation.viewmodels
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.stateIn
+import {project_package}.core.common.logging.AppLogField
+import {project_package}.core.common.logging.LogEvents
+import {project_package}.core.common.logging.Logger
+import {project_package}.feature.preferences.presentation.state.SupportUiState
+import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.valueobjects.RedactedLogBundle
+import {project_package}.sdk.lending.api.surface.Diagnostics
+import javax.inject.Inject
+
+/** Prepare diagnostics once. An export failure leaves the original reference available. */
+@HiltViewModel
+internal class SupportViewModel @Inject constructor(
+    diagnostics: Diagnostics,
+    logger: Logger,
+) : ViewModel() {
+    private var attachment: RedactedLogBundle? = null
+
+    val uiState: StateFlow<SupportUiState> =
+        flow<SupportUiState> {
+            if (attachment != null) {
+                emit(SupportUiState.Ready)
+                return@flow
+            }
+            val exportId = CorrelationId(java.util.UUID.randomUUID().toString())
+            when (val result = diagnostics.exportRedactedLogs()) {
+                is Outcome.Ok -> {
+                    attachment = result.value
+                    emit(SupportUiState.Ready)
+                }
+                is Outcome.Err -> {
+                    logger.warn(
+                        LogEvents.DIAGNOSTICS_EXPORT_FAILED,
+                        AppLogField.CorrelationIdField(exportId),
+                        AppLogField.ErrorCodeField(result.error.code),
+                    )
+                    emit(SupportUiState.Unavailable)
+                }
+            }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SupportUiState.Loading)
+}
 """

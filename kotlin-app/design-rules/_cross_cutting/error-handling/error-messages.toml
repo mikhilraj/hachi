@@ -32,7 +32,7 @@ and the Report affordance.
 [table]
 home = ":core:ui/mappers/ErrorMessageMapper.kt (the named pattern exception of file-naming.toml: it maps no SDK model)."
 key = "each entry maps a kernel ErrorCode to UiText.Resource(R.string.error_{code_lower})."
-shape = "public class ErrorMessageMapper { public fun toUiText(error: SdkError): UiText } with an exhaustive when over the codes it knows and one else for the unknown."
+shape = "public class ErrorMessageMapper { public fun toUiText(error: SdkError, correlationId: CorrelationId): UiText.Resource } with an exhaustive when over the codes it knows and one else for the unknown."
 source = "the registry is contracts/crates/shared/api/domain/src/constants/error_code_constants.rs and its generated ErrorCodes object in :sdk:kernel; the app imports the constants, never a string."
 no_code_in_ui = "No composable, no UiState and no ViewModel holds a code as a String or compares a numeric HTTP status; the code type is the kernel ErrorCode."
 feature_override = "presentation/mappers/{Feature}ErrorMessages.kt under {feature}_error_{code_lower}; it is consulted before the core table, for the codes the feature owns."
@@ -69,9 +69,9 @@ correlation = "The short correlation reference is the only variable text shown w
 
 [unknown_code]
 rule = "An unmapped code shows the generic message, the short correlation reference and a Report affordance."
-generic = "UiText.Resource(R.string.error_generic)"
+generic = "UiText.Resource(R.string.error_generic, persistentListOf(correlationId.value.take(8)))"
 reference = "the correlation id's short form (the first 8 characters of the hyphenated id), labelled by a resource"
-report = "the Report affordance opens :feature:preferences' Support, which exports the redacted logs (Diagnostics.exportRedactedLogs()) and shows the full correlation id"
+report = "the Report affordance opens :feature:preferences' Support, which shows the full correlation id and prepares a local bundle with Diagnostics.exportRedactedLogs(). On failure keep the original reference visible and log the separate export failure once. Never send automatically."
 never = "an empty message, a raw code, 'Error 500', or a silent fallback to a blank screen"
 
 # ============================================================
@@ -99,7 +99,7 @@ rule = "A banner states the condition and the retry; it does not stack: one conn
 [dialog]
 rule = "A dialog is reserved for a decision the user must take now (a destructive action's confirmation); an error is never a modal dialog."
 [snackbar]
-rule = "A snackbar is one-off and carries a UiText; it does not carry a correlation id the user must copy (the Report flow shows it)."
+rule = "ShowMessage carries UiText and an optional reportId. The snackbar displays only the short reference. Report opens Support with the full id. Dismissing it never navigates."
 
 # ============================================================
 # STRINGS
@@ -147,43 +147,61 @@ check = """
 [example]
 code = '''
 // :core:ui/mappers/ErrorMessageMapper.kt: the one table, keyed by the kernel code.
-public class ErrorMessageMapper {
-    public fun toUiText(error: SdkError): UiText = when {
-        // A refused OTP shares UNAUTHENTICATED's code but is not an expired session.
-        error is SdkError.CodeRefused -> UiText.Resource(R.string.error_wrong_otp)
-        else -> toUiText(error.code)
+public class ErrorMessageMapper(
+    private val overrides: Map<ErrorCode, Int> = emptyMap(),
+) {
+    public fun toUiText(error: SdkError, correlationId: CorrelationId): UiText.Resource =
+        when (error) {
+            is SdkError.CodeRefused -> UiText.Resource(R.string.error_wrong_otp)
+            else -> toUiText(error.code, correlationId)
+        }
+
+    /** Only an unmapped code needs a short reference and a Report action. */
+    public fun toUiText(code: ErrorCode, correlationId: CorrelationId): UiText.Resource {
+        val resource = overrides[code] ?: resourceFor(code)
+        return if (resource != null) {
+            UiText.Resource(resource)
+        } else {
+            UiText.Resource(R.string.error_generic, persistentListOf(correlationId.value.take(8)))
+        }
     }
 
-    private fun toUiText(code: ErrorCode): UiText = when (code) {
-        ErrorCodes.OFFLINE -> UiText.Resource(R.string.error_offline)
-        ErrorCodes.RATE_LIMITED -> UiText.Resource(R.string.error_rate_limited)
-        ErrorCodes.CONSENT_REQUIRED -> UiText.Resource(R.string.error_consent_required)
-        ErrorCodes.LOAN_LIMIT_REACHED -> UiText.Resource(R.string.error_plan_limit_reached)
-        ErrorCodes.RENEWAL_TIME_BOX_ENDED -> UiText.Resource(R.string.error_renewal_expired)
-        ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
-            UiText.Resource(R.string.error_renewal_already_decided)
-        ErrorCodes.UNAUTHENTICATED -> UiText.Resource(R.string.error_unauthenticated)
-        ErrorCodes.TOKEN_EXPIRED -> UiText.Resource(R.string.error_token_expired)
-        else -> UiText.Resource(R.string.error_generic)
-    }
+    /** The caller retains the full id for Support only for this message. */
+    public fun isFallback(message: UiText.Resource): Boolean = message.id == R.string.error_generic
+
+    /** The shared table: one row per code group, `null` for an unmapped code. */
+    @StringRes
+    private fun resourceFor(code: ErrorCode): Int? =
+        when (code) {
+            ErrorCodes.RENEWAL_TIME_BOX_ENDED -> R.string.error_renewal_expired
+            ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED -> R.string.error_renewal_already_decided
+            ErrorCodes.UNAUTHENTICATED -> R.string.error_unauthenticated
+            ErrorCodes.TOKEN_EXPIRED -> R.string.error_token_expired
+            ErrorCodes.CONSENT_REQUIRED -> R.string.error_consent_required
+            ErrorCodes.LOAN_LIMIT_REACHED -> R.string.error_plan_limit_reached
+            ErrorCodes.RATE_LIMITED -> R.string.error_rate_limited
+            ErrorCodes.OFFLINE -> R.string.error_offline
+            ErrorCodes.BACKEND_UNAVAILABLE -> R.string.error_backend_unavailable
+            ErrorCodes.DECISION_UNAVAILABLE -> R.string.error_decision_unavailable
+            ErrorCodes.APP_UPDATE_REQUIRED -> R.string.error_app_update_required
+            else -> null
+        }
 }
 
-// A feature's override wins for the codes it owns; it is a narrower table, not a copy.
-internal class RenewalsErrorMessages(private val core: ErrorMessageMapper) {
-    fun toUiText(error: SdkError): UiText = when (error.code) {
-        ErrorCodes.RENEWAL_TIME_BOX_ENDED ->
-            UiText.Resource(R.string.renewals_error_renewal_expired)
-        ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
-            UiText.Resource(R.string.renewals_error_renewal_already_decided)
-        else -> core.toUiText(error)
-    }
-}
+// A feature supplies only its two overrides.
+internal val renewalsErrorMessages = ErrorMessageMapper(
+    overrides = mapOf(
+        ErrorCodes.RENEWAL_TIME_BOX_ENDED to R.string.renewals_error_renewal_expired,
+        ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED to R.string.renewals_error_renewal_already_decided,
+    ),
+)
 
 // res/values/strings.xml (excerpt); every key has a values-cy/ counterpart.
 // <string name="error_offline">You are offline. Retry when the connection is back.</string>
 // <string name="error_renewal_expired">This renewal has expired.</string>
 // <string name="error_wrong_otp">Wrong code, try again.</string>
-// <string name="error_generic">Something went wrong. Report it with the reference.</string>
+// <string name="error_generic">Something went wrong. Reference %1$s. Contact Support.</string>
+// <string name="core_ui_report">Report</string>
 // <string name="renewals_error_renewal_expired">It expired before it was decided.</string>
 '''
 

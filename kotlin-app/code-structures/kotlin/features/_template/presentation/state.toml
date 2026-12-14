@@ -7,7 +7,7 @@ layer = "presentation"
 description = """
 The three state types of one screen, in one category because they change together. `{Screen}UiState`
 is everything the Screen renders: an `@Immutable` data class or a sealed interface whose variants
-are exclusive screen states (loading, one per domain kind, failed). `{Screen}UiEvent` is the sealed
+are exclusive screen states (loading, one per domain kind, terminal or unavailable). `{Screen}UiEvent` is the sealed
 set of user intents the Screen raises; it carries values the user typed, never a surface and never a
 `Context`. `{Screen}UiEffect` is the sealed set of one-off effects (navigation, a checkout hand-off,
 a link, an SDK-supplied settings `Intent`, a transient message); it is delivered once through a
@@ -56,8 +56,8 @@ internal sealed interface {Screen}UiState {
     @Immutable
     data class {Kind}(
         val approvalId: ApprovalId,
-        val payee: UiText,
-        val amount: UiText,
+        val summary: UiText,
+        val amount: UiText?,
         val reviewed: Boolean = false,
         val submitting: Boolean = false,
         val error: UiText? = null,
@@ -69,17 +69,10 @@ internal sealed interface {Screen}UiState {
         val approvalId: ApprovalId,
         val summary: UiText,
         val kind: UiText,
-        val amount: UiText,
+        val amount: UiText?,
         val reviewed: Boolean = false,
         val submitting: Boolean = false,
         val error: UiText? = null,
-    ) : {Screen}UiState
-
-    /** A failure with a Retry affordance whose presence is driven by SdkError.retryable */
-    @Immutable
-    data class Failed(
-        val message: UiText,
-        val retryable: Boolean,
     ) : {Screen}UiState
 }
 
@@ -88,7 +81,6 @@ internal sealed interface {Screen}UiEvent {
     data object ReviewCleared : {Screen}UiEvent
     data object HoldConfirmed : {Screen}UiEvent
     data object DenyClicked : {Screen}UiEvent
-    data object RetryClicked : {Screen}UiEvent
 }
 
 internal sealed interface {Screen}UiEffect {
@@ -96,7 +88,7 @@ internal sealed interface {Screen}UiEffect {
     data class OpenCheckout(val handoff: CheckoutHandoff) : {Screen}UiEffect
     data class OpenLink(val url: String) : {Screen}UiEffect
     data class OpenSystemSettings(val intent: Intent) : {Screen}UiEffect
-    data class ShowMessage(val message: UiText) : {Screen}UiEffect
+    data class ShowMessage(val message: UiText, val reportId: CorrelationId? = null) : {Screen}UiEffect
     data object SignInRequired : {Screen}UiEffect
 }
 """
@@ -151,7 +143,7 @@ constructor = "none"
 name = "withReviewed"
 visibility = "internal"
 signature = "internal fun {Screen}UiState.withReviewed(reviewed: Boolean): {Screen}UiState"
-description = "Returns the same kind variant with the review gate opened or closed; a no-op on Loading, Unavailable, Expired, AlreadyDecided and Failed"
+description = "Returns the same kind variant with the review gate opened or closed; a no-op on Loading, Unavailable, Expired and AlreadyDecided"
 
 [[methods.common]]
 name = "isReviewed"
@@ -197,6 +189,7 @@ are not a second type).
 stdlib = []
 compose = ["androidx.compose.runtime.Immutable"]
 first_party = [
+    "{project_package}.sdk.kernel.models.types.identifiers.CorrelationId",
     "{project_package}.core.ui.uimodels.UiText",
     "{project_package}.sdk.kernel.models.types.identifiers.ApprovalId",
     "{project_package}.sdk.kernel.models.types.identifiers.LoanId",
@@ -256,13 +249,13 @@ output_example = """
 /*
 # Renewal Detail UiState
 Everything the renewal detail screen renders. One exclusive variant per ApprovalKind, because the
-screen's body differs by kind and two kinds can never be shown at once; Loading, Unavailable, Expired, AlreadyDecided and Failed
+screen's body differs by kind and two kinds can never be shown at once; Loading, Unavailable, Expired and AlreadyDecided
 are the non-kind states. The state carries display-ready values only: the mapper has already
 formatted the amount and the expiry, and the screen reads no SDK model to render a row.
 
 ## Provides
 - `RenewalDetailUiState`: the sealed rendering state, its kind variants, Generic, Loading,
-  Unavailable, Expired, AlreadyDecided and Failed
+  Unavailable, Expired and AlreadyDecided
 - `RenewalDetailUiState.withReviewed`, `.withSubmitting`, `.withError`: the pure transitions
 - `RenewalDetailUiState.isReviewed`: the review gate the ViewModel checks before a decision
 
@@ -290,23 +283,20 @@ import {project_package}.sdk.kernel.models.types.identifiers.LoanId
  * The renewal detail screen's rendering state.
  *
  * Purpose: Describes every pixel the screen can draw, so the stateless Screen is a total function
- * of this value. The variants are exclusive: a renewal cannot also be a fine waiver, and a failed
- * read cannot also render a stale amount. `Renew` and `WaiveFine` are shown; a renewal of either
- * kind carries the fields its kind renders (the item and due date for a renewal, the fine and
- * amount for a waiver). Every field is display-ready, so no composable formats money or a date.
+ * of this value. The variants are exclusive. Renew carries the item and optional due date,
+ * WaiveFine the fine and Generic the kind and summary. Each carries an optional display amount.
+ * Every field is display-ready, so no composable formats money or a date.
  *
  * States:
- * - `Loading`: `Circulation.pendingApprovals` is `Loadable.Loading`; the first frame and every
- *   retry
+ * - `Loading`: `Circulation.pendingApprovals` is `Loadable.Loading`; the first frame
  * - `Expired`: a `Loadable.Loaded` pending-renewal emission arrived without this renewal; the
  *   gate's idle `Loadable.Loading` never produces this
- * - AlreadyDecided: the SDK reports that a decision was already recorded
+ * - AlreadyDecided: success or a previously recorded decision closes the gate
  * - Unavailable: sign-off is disabled and the screen exposes no approval data or controls
  * - `Renew`: a renewal: item, amount, loan reference, due date and the gate flags
  * - `WaiveFine`: a fine waiver: the fine, amount, loan reference and the gate flags
  * - `Generic`: a kind this build does not know; the SDK's summary, kind and amount render and the
  *   approve and deny controls stay available, while sign-off is enabled
- * - `Failed`: a failed read with a Retry affordance when `retryable` is true
  *
  * Invariants: exactly one kind variant is shown at a time; `submitting` is true only while one
  * decision call is in flight; `reviewed` is true only between ReviewCompleted and ReviewCleared or
@@ -335,7 +325,7 @@ internal sealed interface RenewalDetailUiState {
     /** A Loadable.Loaded pending-renewal emission arrived without this renewal */
     data object Expired : RenewalDetailUiState
 
-    /** The SDK reports a prior decision. No further decision is possible. */
+    /** The decision succeeded or was already recorded. No further decision is possible. */
     data object AlreadyDecided : RenewalDetailUiState
 
     /** The SDK sign-off flag is absent, including on a restored link. */
@@ -348,8 +338,8 @@ internal sealed interface RenewalDetailUiState {
         val approvalId: ApprovalId,
         /** The item's display name, already resolved */
         val item: UiText,
-        /** The formatted amount, including the pound sign and the pence */
-        val amount: UiText,
+        /** The formatted amount, or null when the approval has no amount */
+        val amount: UiText?,
         /** The loan the renewal belongs to, opened by the loan reference row */
         val loanId: LoanId?,
         /** The new due date as display text, or null when the renewal does not set one */
@@ -369,8 +359,8 @@ internal sealed interface RenewalDetailUiState {
         val approvalId: ApprovalId,
         /** The fine as the SDK supplied it */
         val fine: UiText,
-        /** The formatted amount, including the pound sign and the pence */
-        val amount: UiText,
+        /** The formatted amount, or null when the approval has no amount */
+        val amount: UiText?,
         /** The loan the fine belongs to */
         val loanId: LoanId?,
         /** The review gate */
@@ -390,8 +380,8 @@ internal sealed interface RenewalDetailUiState {
         val summary: UiText,
         /** The kind's generic localized label */
         val kind: UiText,
-        /** The formatted amount, including the pound sign and the pence */
-        val amount: UiText,
+        /** The formatted amount, or null when the approval has no amount */
+        val amount: UiText?,
         /** The loan the approval belongs to, when the SDK supplies one */
         val loanId: LoanId? = null,
         /** The review gate: false until the user has reviewed every mandatory field */
@@ -401,22 +391,13 @@ internal sealed interface RenewalDetailUiState {
         /** A mapped error shown inline without discarding the amount */
         val error: UiText? = null,
     ) : RenewalDetailUiState
-
-    /** A failed read with no kind data to show */
-    @Immutable
-    data class Failed(
-        /** The user-facing message, mapped from the SdkError code */
-        val message: UiText,
-        /** Whether the Retry affordance is shown, from SdkError.retryable */
-        val retryable: Boolean,
-    ) : RenewalDetailUiState
 }
 
 /**
  * Returns the same kind variant with the review gate opened or closed.
  *
  * Purpose: A pure transition the ViewModel calls on ReviewCompleted (true) and ReviewCleared
- * (false). It never opens the gate on Loading, Expired or Failed, and it never changes the data
+ * (false). It never opens the gate on Loading, Unavailable, Expired or AlreadyDecided, and it never changes the data
  * the screen already shows, so a recomposition after the checkbox keeps the amount in place.
  *
  * Parameters:
@@ -444,7 +425,6 @@ internal fun RenewalDetailUiState.withReviewed(reviewed: Boolean): RenewalDetail
         RenewalDetailUiState.Expired,
         RenewalDetailUiState.AlreadyDecided,
         RenewalDetailUiState.Unavailable,
-        is RenewalDetailUiState.Failed,
         -> this
     }
 
@@ -459,7 +439,6 @@ internal val RenewalDetailUiState.isReviewed: Boolean
             RenewalDetailUiState.Expired,
             RenewalDetailUiState.AlreadyDecided,
             RenewalDetailUiState.Unavailable,
-            is RenewalDetailUiState.Failed,
             -> false
         }
 
@@ -473,7 +452,6 @@ internal fun RenewalDetailUiState.withSubmitting(submitting: Boolean): RenewalDe
         RenewalDetailUiState.Expired,
         RenewalDetailUiState.AlreadyDecided,
         RenewalDetailUiState.Unavailable,
-        is RenewalDetailUiState.Failed,
         -> this
     }
 
@@ -487,7 +465,6 @@ internal fun RenewalDetailUiState.withError(message: UiText): RenewalDetailUiSta
         RenewalDetailUiState.Expired,
         RenewalDetailUiState.AlreadyDecided,
         RenewalDetailUiState.Unavailable,
-        is RenewalDetailUiState.Failed,
         -> this
     }
 
@@ -500,7 +477,7 @@ the user supplied one. The Screen raises it, the Route forwards it to `onEvent`,
 exhaustive `when` handles every variant.
 
 ## Provides
-- `RenewalDetailUiEvent`: the five intents the screen can raise
+- `RenewalDetailUiEvent`: the four intents the screen can raise
 
 ## Architecture Layer: Presentation
 ## Bounded Context: renewals
@@ -548,9 +525,6 @@ internal sealed interface RenewalDetailUiEvent {
 
     /** The user denied the renewal explicitly */
     data object DenyClicked : RenewalDetailUiEvent
-
-    /** The user asked to retry a retryable failure */
-    data object RetryClicked : RenewalDetailUiEvent
 }
 
 // android/feature/renewals/src/main/kotlin/{project_package_path}/feature/renewals/presentation/state/RenewalDetailUiEffect.kt
@@ -581,6 +555,7 @@ Related_tickets: N/A
 package {project_package}.feature.renewals.presentation.state
 
 import android.content.Intent
+import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
 import {project_package}.core.ui.uimodels.UiText
 import {project_package}.sdk.shared.common.api.models.CheckoutHandoff
 
@@ -592,7 +567,7 @@ import {project_package}.sdk.shared.common.api.models.CheckoutHandoff
  * is never proof of payment), `OpenLink` opens a backend-supplied https link in a Custom Tab,
  * `OpenSystemSettings` carries the `Intent` the SDK's `Access.settingsIntent` returned (D41: the
  * Intent is the one Android type an effect may carry), `ShowMessage` shows a transient message
- * the user need not see again, and `SignInRequired` asks the builder's sign-in callback (D39) to
+ * with an optional full reference for Report, and `SignInRequired` asks the builder's sign-in callback (D39) to
  * open sign-in after an `UNAUTHENTICATED` or `TOKEN_EXPIRED` decision.
  *
  * Delivery: each effect is sent on a `Channel(BUFFERED)` and collected exactly
@@ -630,6 +605,8 @@ internal sealed interface RenewalDetailUiEffect {
     /** Show a transient confirmation or a non-blocking error */
     data class ShowMessage(
         val message: UiText,
+        /** Full logged reference for the Report action on an unmapped failure. */
+        val reportId: CorrelationId? = null,
     ) : RenewalDetailUiEffect
 
     /** The session ended during a decision; the Route calls onSignInRequired (D39) */
@@ -745,5 +722,24 @@ internal sealed interface PrivacyAndDataUiEvent {
 
     /** Request erasure of the device data */
     data object ErasureRequested : PrivacyAndDataUiEvent
+}
+"""
+
+support_state_example = """
+// android/feature/preferences/src/main/kotlin/{project_package_path}/feature/preferences/presentation/state/SupportUiState.kt
+/*
+# Support report state
+The redacted bundle stays with the entry's ViewModel. Only the preparation status reaches the UI.
+*/
+package {project_package}.feature.preferences.presentation.state
+
+import androidx.compose.runtime.Immutable
+
+/** Local preparation never implies that the user sent a report. */
+@Immutable
+internal sealed interface SupportUiState {
+    data object Loading : SupportUiState
+    data object Ready : SupportUiState
+    data object Unavailable : SupportUiState
 }
 """

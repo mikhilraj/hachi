@@ -92,6 +92,9 @@ SDK_API_MISMATCH gate the shell; UNAUTHENTICATED and TOKEN_EXPIRED call onSignIn
 SdkError.CodeRefused shows the OtpEntry wrong-code text and never calls onSignInRequired;
 the app's expired-approval code and the app's already-decided-approval code become their own UiText; retryable decides the Retry
 affordance. CancellationException is rethrown, never mapped.
+For approveStep and denyStep, create one app attempt id before calling the SDK. An unmapped
+failure shows its first eight characters and a Report action that opens Support with the full id.
+Success sets AlreadyDecided before either effect, including when checkout retains the entry.
 """
 state_in_while_subscribed = """
 A flow that is not a one-shot call is collected with stateIn(viewModelScope,
@@ -146,7 +149,6 @@ internal class RenewalDetailViewModel
         private val signOff = account.isEnabled(FeatureFlags.APPROVAL_SIGN_OFF)
 
         private val terminal = MutableStateFlow<RenewalDetailUiState?>(null)
-        private val reload = MutableStateFlow(0)
         private val contentState =
             MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
         private val submitting = MutableStateFlow(false)
@@ -165,7 +167,7 @@ internal class RenewalDetailViewModel
 
         @OptIn(ExperimentalCoroutinesApi::class)
         private fun observe(): Flow<RenewalDetailUiState> =
-            combine(signOff, terminal, reload) { enabled, result, _ ->
+            combine(signOff, terminal) { enabled, result ->
                 if (enabled) result else RenewalDetailUiState.Unavailable
             }.flatMapLatest { fixed ->
                 if (fixed != null) {
@@ -184,10 +186,6 @@ internal class RenewalDetailViewModel
                 RenewalDetailUiEvent.ReviewCleared -> setReviewed(false)
                 RenewalDetailUiEvent.HoldConfirmed -> decide { agent.approveStep(approvalId) }
                 RenewalDetailUiEvent.DenyClicked -> decide { agent.denyStep(approvalId) }
-                RenewalDetailUiEvent.RetryClicked -> {
-                    val failure = contentState.value as? RenewalDetailUiState.Failed
-                    if (failure?.retryable == true) reload.update { it + 1 }
-                }
             }
         }
 
@@ -201,9 +199,10 @@ internal class RenewalDetailViewModel
             if (!submitting.compareAndSet(expect = false, update = true)) return
             viewModelScope.launch {
                 try {
+                    val correlationId = CorrelationId(java.util.UUID.randomUUID().toString())
                     when (val result = call()) {
                         is Outcome.Ok -> onDecided(result.value)
-                        is Outcome.Err -> onDecisionFailed(result.error)
+                        is Outcome.Err -> onDecisionFailed(result.error, correlationId)
                     }
                 } finally {
                     submitting.value = false
@@ -212,6 +211,7 @@ internal class RenewalDetailViewModel
         }
 
         private suspend fun onDecided(outcome: ApprovalOutcome) {
+            terminal.value = RenewalDetailUiState.AlreadyDecided
             val handoff = outcome.handoff
             if (handoff != null) {
                 _effects.send(RenewalDetailUiEffect.OpenCheckout(handoff))
@@ -220,14 +220,15 @@ internal class RenewalDetailViewModel
             }
         }
 
-        private suspend fun onDecisionFailed(error: SdkError) {
+        private suspend fun onDecisionFailed(error: SdkError, correlationId: CorrelationId) {
             logger.warn(
                 LogEvents.APPROVAL_DECISION_FAILED,
+                AppLogField.CorrelationIdField(correlationId),
                 AppLogField.ErrorCodeField(error.code),
             )
             when {
                 error is SdkError.CodeRefused ->
-                    contentState.update { it.withError(errorMessages.toUiText(error)) }
+                    contentState.update { it.withError(errorMessages.toUiText(error, correlationId)) }
                 error.code == ErrorCodes.UNAUTHENTICATED ||
                     error.code == ErrorCodes.TOKEN_EXPIRED ->
                     _effects.send(RenewalDetailUiEffect.SignInRequired)
@@ -235,7 +236,11 @@ internal class RenewalDetailViewModel
                     terminal.value = RenewalDetailUiState.Expired
                 error.code == ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
                     terminal.value = RenewalDetailUiState.AlreadyDecided
-                else -> _effects.send(RenewalDetailUiEffect.ShowMessage(errorMessages.toUiText(error)))
+                else -> {
+                    val message = errorMessages.toUiText(error, correlationId)
+                    val reportId = if (errorMessages.isFallback(message)) correlationId else null
+                    _effects.send(RenewalDetailUiEffect.ShowMessage(message, reportId))
+                }
             }
         }
     }

@@ -9,8 +9,8 @@ The Konsist architecture suite that mechanically enforces §3.2, §4.6 and §5 o
 `LayerDependenciesTest` (which package imports which module), `NamingTest` (file, type and function
 names), `PlacementTest` (a category's package and source set), `FirewallTest` (an owner module's
 library
-is imported only where the firewall allows) and `SdkAccessTest` (only `:app` names `{Project}Sdk`, a
-surface only appears as a ViewModel constructor type, and a feature never imports a feature). The
+is imported only where the firewall allows) and `SdkAccessTest` (four production SDK roles,
+the isolated profile seed and feature surface types only in injected ViewModel constructors). The
 suite
 runs in `:app`'s unit tests; a failure is a build failure, not a review note.
 """
@@ -124,7 +124,7 @@ description = "The shared assertion: no file in the scope imports a package unde
 [dependency_injection]
 style = "none"
 notes = """
-The suite imports Konsist, JUnit and the kernel constants it compares; it injects nothing and needs
+The suite imports Konsist, the test-only Kotlin PSI parser, JUnit and the kernel constants it compares; it injects nothing and needs
 no
 Android runtime. It runs as a normal `:app` unit test and is aggregated by `konsistCheck`.
 """
@@ -143,6 +143,9 @@ external = [
     "com.lemonappdev.konsist.api.ext.list.withPackage",
     "com.lemonappdev.konsist.api.container.KoScope",
     "com.lemonappdev.konsist.api.verify.assertTrue",
+    "org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType",
+    "org.jetbrains.kotlin.psi.psiUtil.getParentOfType",
+    "org.junit.After",
     "org.junit.Test",
 ]
 forbidden = [
@@ -257,96 +260,267 @@ internal class LayerDependenciesTest {
 
 // android/app/src/test/kotlin/{project_package_path}/app/architecture/SdkAccessTest.kt
 /*
-# Sdk Access Test
-Enforces how the app touches the SDK: the {Project}Sdk object only in :app; a surface only as a
-ViewModel
-constructor type; no feature declares :sdk:testing-android. The object check reads the file's code
-only, so a comment or a string that names the object is not a use. A violation fails the build.
+# SDK Access Test
 */
 package {project_package}.app.architecture
 
 import com.lemonappdev.konsist.api.Konsist
-import com.lemonappdev.konsist.api.ext.list.withPackage
 import com.lemonappdev.konsist.api.verify.assertTrue
+import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
+import org.jetbrains.kotlin.psi.psiUtil.getParentOfType
+import org.junit.After
 import org.junit.Test
+import java.io.File
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue as expectAllowed
+
+private const val SDK = "{Project}Sdk"
+private const val MAIN = "app/src/main/kotlin/{project_package_path}/app"
+private const val PROFILE = "app/src/nonMinifiedRelease/kotlin/{project_package_path}/app/profile"
+private const val APPLICATION = "$MAIN/{Project}Application.kt"
+private const val MODULE = "$MAIN/di/SdkModule.kt"
+private const val STATE = "$MAIN/ui/{Project}AppState.kt"
+private const val LOGGER = "$MAIN/platform/SdkForwardingLogger.kt"
+private const val SEED = "$PROFILE/ProfileSeedReceiver.kt"
+private const val ENTRY = "$PROFILE/ProfileSeedEntryPoint.kt"
+
+private val providers = setOf(
+    "agent", "tasks", "notices", "receipts", "desk", "fines", "holds",
+    "readingLog", "access", "account", "overlay", "diagnostics", "state",
+)
 
 internal class SdkAccessTest {
+    private val lifetime = org.jetbrains.kotlin.com.intellij.openapi.util.Disposer.newDisposable()
+    private val parser by lazy {
+        val environment = org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment.createForProduction(
+            lifetime,
+            org.jetbrains.kotlin.config.CompilerConfiguration().apply {
+                put(
+                    org.jetbrains.kotlin.config.CommonConfigurationKeys.MESSAGE_COLLECTOR_KEY,
+                    org.jetbrains.kotlin.cli.common.messages.MessageCollector.NONE,
+                )
+            },
+            org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles.JVM_CONFIG_FILES,
+        )
+        org.jetbrains.kotlin.psi.KtPsiFactory(environment.project, markGenerated = false)
+    }
+
+    @After
+    fun dispose() = org.jetbrains.kotlin.com.intellij.openapi.util.Disposer.dispose(lifetime)
+
     @Test
-    fun `given a non-app file when it names the sdk object then the use fails`() {
-        Konsist
-            .scopeFromProject()
-            .files
+    fun `given app core and feature sources when SDK references are parsed then each has a role`() {
+        val files = Konsist.scopeFromProject().files
             .filter { file ->
-                val pkg = file.packagee?.name ?: return@filter false
-                pkg.startsWith("{project_package}.feature.") ||
-                    pkg.startsWith("{project_package}.core.")
-            }.assertTrue { file ->
-                SDK_OBJECT !in codeIdentifiers(file.text)
+                file.path.substringAfterLast("/android/").substringBefore('/') in
+                    setOf("app", "feature", "core", "build-logic")
             }
-    }
-
-    @Test
-    fun `given a presentation file when it imports a surface then only a viewmodel may`() {
-        Konsist
-            .scopeFromProject()
-            .files
-            .withPackage("{project_package}.feature..presentation..")
-            .assertTrue { file ->
-                val surfaceImports =
-                    file.imports.filter { import ->
-                        import.name.contains(".sdk.") && import.name.contains(".surface.")
-                    }
-                surfaceImports.isEmpty() || file.path.contains("/viewmodels/")
-            }
-    }
-
-    private companion object {
-        // The SDK entry object's simple name; an import, a qualified name or a use all spell it.
-        const val SDK_OBJECT: String = "{Project}Sdk"
-    }
-}
-
-// The identifiers a file's code names: comments, string and character literals are skipped.
-private fun codeIdentifiers(source: String): Set<String> {
-    val code = StringBuilder()
-    var index = 0
-    while (index < source.length) {
-        val skipTo =
-            when {
-                source.startsWith("//", index) -> source.indexOf(NEWLINE, index)
-                source.startsWith("/*", index) -> source.indexOf("*/", index + 2).plusIfFound(2)
-                source.startsWith(RAW_QUOTES, index) ->
-                    source.indexOf(RAW_QUOTES, index + RAW_QUOTES.length).plusIfFound(3)
-                source[index] == QUOTE || source[index] == APOSTROPHE -> source.closingQuote(index)
-                else -> null
-            }
-        if (skipTo == null) {
-            code.append(source[index])
-            index++
-        } else {
-            code.append(' ')
-            index = if (skipTo < 0) source.length else skipTo
+        expectAllowed(files.any { it.path.endsWith(APPLICATION) })
+        expectAllowed(files.any { it.path.endsWith(SEED) })
+        expectAllowed(files.any { it.path.endsWith(ENTRY) })
+        files.assertTrue { file ->
+            val path = file.path.substringAfterLast("/android/")
+            val test = file.sourceSetName in setOf("test", "androidTest", "screenshotTest")
+            allowed(path, file.text, test)
         }
     }
-    return code.split(NON_IDENTIFIER).toSet()
-}
 
-// The index after a closing delimiter, or -1 when the delimiter is missing.
-private fun Int.plusIfFound(delimiter: Int): Int = if (this < 0) this else this + delimiter
-
-// The index after the quoted literal opened at start; a backslash escapes the next character.
-private fun String.closingQuote(start: Int): Int {
-    var index = start + 1
-    while (index < length && this[index] != this[start]) {
-        index += if (this[index] == BACKSLASH) 2 else 1
+    @Test
+    fun `given manifest overlays when the seed is registered then only the profile has it`() {
+        val factory = javax.xml.parsers.DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+        }
+        val android = "http://schemas.android.com/apk/res/android"
+        val source = File("src")
+        var registrations = 0
+        for (file in source.walkTopDown().filter { it.name == "AndroidManifest.xml" }) {
+            val nodes = factory.newDocumentBuilder().parse(file).getElementsByTagName("receiver")
+            for (index in 0 until nodes.length) {
+                val node = nodes.item(index) as org.w3c.dom.Element
+                if (!node.getAttributeNS(android, "name").endsWith(".ProfileSeedReceiver")) continue
+                expectAllowed(file == File(source, "nonMinifiedRelease/AndroidManifest.xml"))
+                expectAllowed(node.getAttributeNS(android, "permission") == "android.permission.DUMP")
+                registrations++
+            }
+        }
+        expectAllowed(registrations == 1)
     }
-    return index + 1
-}
 
-private val NEWLINE: Char = Char(10)
-private val QUOTE: Char = Char(34)
-private val APOSTROPHE: Char = Char(39)
-private val BACKSLASH: Char = Char(92)
-private val RAW_QUOTES: String = QUOTE.toString().repeat(3)
-private val NON_IDENTIFIER: Regex = Regex("[^A-Za-z0-9_]+")
+    private fun allowed(path: String, source: String, test: Boolean = false): Boolean {
+        val tree = parser.createFile(path.substringAfterLast('/'), source)
+        val surfaces = mutableSetOf<String>()
+        for (directive in tree.importDirectives) {
+            val name = directive.importedFqName?.asString() ?: continue
+            if (!name.startsWith("{project_package}.sdk.") && name != "{project_package}.sdk") continue
+            if (directive.isAllUnder || name.startsWith("{project_package}.sdk.$SDK.")) return false
+            if (name == "{project_package}.sdk.$SDK" &&
+                (directive.aliasName != null || path !in setOf(APPLICATION, MODULE))
+            ) return false
+            if (".api.surface." in name) {
+                surfaces += directive.aliasName ?: name.substringAfterLast('.')
+                if (!test && directive.aliasName != null) return false
+            }
+        }
+        val app = path.startsWith("app/src/")
+        if (surfaces.isNotEmpty() && !app && !test &&
+            (!path.startsWith("feature/") || "/presentation/viewmodels/" !in path)
+        ) return false
+        if (app && !test) {
+            val declarations = tree.declarations.filterIsInstance<org.jetbrains.kotlin.psi.KtClass>()
+                .map { it.name }
+            if ("ProfileSeedReceiver" in declarations && path != SEED) return false
+            if ("ProfileSeedEntryPoint" in declarations && path != ENTRY) return false
+            if (path == SEED && "ProfileSeedReceiver" !in declarations) return false
+            if (path == ENTRY && "ProfileSeedEntryPoint" !in declarations) return false
+        }
+        val refs = tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression>()
+        for (ref in refs) {
+            if (ref.getParentOfType<org.jetbrains.kotlin.psi.KtImportDirective>(true) != null) continue
+            val name = ref.getReferencedName()
+            val owner = ref.getParentOfType<org.jetbrains.kotlin.psi.KtNamedFunction>(true)
+            if (name == SDK && !sdkAccess(path, ref, owner)) return false
+            if (test) continue
+            // Require explicit imports for surface types. A qualified use cannot evade the check.
+            if (name == "surface" && ref.parent.text.contains(".api.surface")) return false
+            if (name in surfaces) {
+                if (app) {
+                    if (!appType(path, name, ref, owner)) return false
+                } else if (!injectedParameter(ref)) return false
+            }
+            if (app && !appReference(path, ref, owner?.name)) return false
+        }
+        return true
+    }
+
+    private fun injectedParameter(ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression): Boolean {
+        val type = ref.parent as? org.jetbrains.kotlin.psi.KtUserType ?: return false
+        val direct = type.parent as? org.jetbrains.kotlin.psi.KtTypeReference ?: return false
+        val parameter = direct.parent as? org.jetbrains.kotlin.psi.KtParameter ?: return false
+        val ctor = parameter.parent.parent as? org.jetbrains.kotlin.psi.KtPrimaryConstructor ?: return false
+        val model = ctor.parent as? org.jetbrains.kotlin.psi.KtClass ?: return false
+        return parameter.typeReference == direct && model.name?.endsWith("ViewModel") == true &&
+            model.annotationEntries.any { it.shortName?.asString() == "HiltViewModel" } &&
+            ctor.annotationEntries.any { it.shortName?.asString() in setOf("Inject", "AssistedInject") }
+    }
+
+    private fun sdkAccess(
+        path: String,
+        ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+        owner: org.jetbrains.kotlin.psi.KtNamedFunction?,
+    ): Boolean {
+        val access = ref.parent as? org.jetbrains.kotlin.psi.KtQualifiedExpression ?: return false
+        if (access.receiverExpression != ref || owner == null) return false
+        val selector = access.selectorExpression
+        return when (path) {
+            APPLICATION -> owner.name == "onCreate" && selector is org.jetbrains.kotlin.psi.KtCallExpression &&
+                selector.calleeExpression?.text == "initialize"
+            MODULE -> selector?.text in providers && owner.bodyExpression == access &&
+                owner.annotationEntries.any { it.shortName?.asString() == "Provides" }
+            else -> false
+        }
+    }
+
+    // The two Hilt bridges declare types only. Neither may call a surface.
+    private fun appType(
+        path: String,
+        name: String,
+        ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+        owner: org.jetbrains.kotlin.psi.KtNamedFunction?,
+    ): Boolean {
+        val type = ref.parent.parent as? org.jetbrains.kotlin.psi.KtTypeReference ?: return false
+        val parameter = type.parent as? org.jetbrains.kotlin.psi.KtParameter
+        val binding = mapOf("Circulation" to "agent", "Account" to "account")
+        return when (path) {
+            MODULE -> owner != null && owner.typeReference == type
+            STATE -> name in binding && parameter?.name == binding[name]
+            "$MAIN/ui/AppStateEntryPoint.kt" ->
+                name in binding && owner?.name == binding[name] && owner?.typeReference == type
+            LOGGER, "$MAIN/di/AppModule.kt" -> name == "Diagnostics" && parameter?.name == "diagnostics"
+            ENTRY -> name == "Account" && owner?.name == "account" && owner.typeReference == type
+            else -> false
+        }
+    }
+
+    private fun appReference(
+        path: String,
+        ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+        owner: String?,
+    ): Boolean {
+        val name = ref.getReferencedName()
+        if (name == "ProfileSeedEntryPoint" && path != SEED) return false
+        if (name == "ProfileSeedReceiver" && path != SEED) return false
+        if (name == "AppStateEntryPoint" && path != STATE) return false
+        val expression = ref.parent as? org.jetbrains.kotlin.psi.KtCallExpression
+        val access = (expression ?: ref).parent as? org.jetbrains.kotlin.psi.KtQualifiedExpression
+        val receiver = access?.receiverExpression?.text
+        if (name == "signIn" || name == "verifyOtp") {
+            return path == SEED && owner == "onReceive" && receiver == "account"
+        }
+        if (name in setOf("agent", "account", "sdkState") && expression != null &&
+            expression.calleeExpression == ref
+        ) {
+            val binding = ref.getParentOfType<org.jetbrains.kotlin.psi.KtProperty>(true)
+            if (binding?.name != name || access?.parent is org.jetbrains.kotlin.psi.KtQualifiedExpression) {
+                return false
+            }
+            return (path == STATE && receiver == "entryPoint" && owner == "rememberAppState") ||
+                (path == SEED && receiver == "graph" && name == "account" && owner == "onReceive")
+        }
+        if (receiver == SDK || name !in setOf("agent", "account", "diagnostics")) return true
+        // Surface values can only be forwarded to the named wiring and routing helpers.
+        if (ref.parent is org.jetbrains.kotlin.psi.KtValueArgument) {
+            val call = ref.getParentOfType<org.jetbrains.kotlin.psi.KtCallExpression>(true)
+            val target = call?.calleeExpression?.text
+            return when (path) {
+                STATE -> target in setOf("remember", "LaunchedEffect", "key", "keyWhenSettled")
+                "$MAIN/di/AppModule.kt" -> target == "SdkForwardingLogger" && name == "diagnostics"
+                else -> false
+            }
+        }
+        val qualified = ref.parent as? org.jetbrains.kotlin.psi.KtQualifiedExpression ?: return false
+        if (qualified.receiverExpression != ref) return false
+        val member = qualified.selectorExpression
+        val call = member as? org.jetbrains.kotlin.psi.KtCallExpression
+        return when (path) {
+            STATE -> when (name) {
+                "agent" -> (member?.text == "events" && owner == "rememberAppState") ||
+                    (member?.text == "status(runId)" && owner == "key")
+                "account" -> call?.calleeExpression?.text == "isEnabled" &&
+                    owner in setOf("rememberAppState", "key", "keyWhenSettled") &&
+                    call.valueArguments.singleOrNull()?.getArgumentExpression()?.text in
+                    setOf("FeatureFlags.APPROVAL_SIGN_OFF", "flag")
+                else -> false
+            }
+            LOGGER -> name == "diagnostics" && owner == "forward" &&
+                call?.calleeExpression?.text == "log"
+            SEED -> name == "account" && owner == "onReceive" &&
+                call?.calleeExpression?.text in setOf("signIn", "verifyOtp")
+            else -> false
+        }
+    }
+
+    @Test
+    fun `given forbidden calls and type placements when checked then each fails`() {
+        assertFalse(allowed("$MAIN/Other.kt", "fun bad() = $SDK.account"))
+        assertFalse(allowed(APPLICATION, "fun onCreate() = $SDK.agent"))
+        assertFalse(allowed(STATE, "fun key() = agent.approveStep(id)"))
+        assertFalse(allowed(STATE, "fun rememberAppState() { val other = entryPoint.agent() }"))
+        assertFalse(allowed(STATE, "fun key() = with(agent) { approveStep(id) }"))
+        val seed = "class ProfileSeedReceiver { fun onReceive() = account.signIn(phone) }"
+        expectAllowed(allowed(SEED, seed))
+        assertFalse(allowed(SEED.replace("nonMinifiedRelease", "main"), seed))
+        assertFalse(allowed(APPLICATION, "fun onCreate() = other.verifyOtp(challenge, code)"))
+        assertFalse(allowed("$MAIN/ui/AppStateEntryPoint.kt", "fun bad() = agent.events"))
+        assertFalse(allowed(LOGGER, "fun forward() = diagnostics.exportRedactedLogs()"))
+        expectAllowed(allowed(STATE, "fun key() = agent.status(runId)"))
+        expectAllowed(allowed(LOGGER, "fun forward() = diagnostics.log(entry)"))
+        val file = "feature/renewals/src/main/kotlin/presentation/viewmodels/DetailViewModel.kt"
+        val model = "import {project_package}.sdk.members.api.surface.Account" + Char(10) +
+            "@HiltViewModel class DetailViewModel @Inject constructor(val account: Account)"
+        expectAllowed(allowed(file, model))
+        assertFalse(allowed(file, "$model { fun leak(): Account = account }"))
+        assertFalse(allowed(file, model.replace("@Inject", "")))
+    }
+}
 """

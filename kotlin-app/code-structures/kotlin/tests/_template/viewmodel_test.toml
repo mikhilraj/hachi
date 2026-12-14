@@ -152,6 +152,9 @@ stdlib = [
 ]
 compose = []
 first_party = [
+    "{project_package}.core.common.logging.AppLogField",
+    "{project_package}.core.common.logging.LogEvents",
+    "{project_package}.core.ui.uimodels.UiText",
     "{project_package}.core.testing.fakes.FakeClock",
     "{project_package}.core.testing.fakes.RecordingLogger",
     "{project_package}.core.testing.fixtures.RenewalFixtures",
@@ -239,12 +242,15 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import {project_package}.core.common.logging.AppLogField
+import {project_package}.core.common.logging.LogEvents
 import {project_package}.core.testing.fakes.RecordingLogger
 import {project_package}.core.testing.fixtures.RenewalFixtures
 import {project_package}.core.testing.rules.MainDispatcherRule
 import {project_package}.core.ui.formatting.MoneyFormatter
 import {project_package}.core.ui.formatting.RelativeTimeFormatter
 import {project_package}.core.ui.mappers.ErrorMessageMapper
+import {project_package}.core.ui.uimodels.UiText
 import {project_package}.feature.renewals.presentation.mappers.RenewalUiMapper
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiEffect
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiEvent
@@ -267,6 +273,7 @@ internal class RenewalDetailViewModelTest {
 
     private val agent: FakeCirculation = FakeCirculation()
     private val account: FakeAccount = FakeAccount()
+    private val logger = RecordingLogger()
 
     private val approvalId: ApprovalId = RenewalFixtures.pendingApproval().approvalId
 
@@ -277,7 +284,7 @@ internal class RenewalDetailViewModelTest {
             account = account,
             mapper = RenewalUiMapper(MoneyFormatter(), RelativeTimeFormatter()),
             errorMessages = ErrorMessageMapper(),
-            logger = RecordingLogger(),
+            logger = logger,
         )
 
     // The approval is pending and the state is collected, as the Route collects it.
@@ -340,7 +347,18 @@ internal class RenewalDetailViewModelTest {
             viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
             advanceUntilIdle()
 
+            // Leave the success effect queued and the SDK pending list unchanged.
+            assertEquals(RenewalDetailUiState.AlreadyDecided, viewModel.uiState.value)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            advanceUntilIdle()
             assertEquals(listOf(approvalId), agent.approveCalls)
+            assertTrue(agent.denyCalls.isEmpty())
+            viewModel.effects.test {
+                assertEquals(RenewalDetailUiEffect.NavigateBack, awaitItem())
+                expectNoEvents()
+            }
         }
 
     @Test
@@ -353,6 +371,35 @@ internal class RenewalDetailViewModelTest {
             advanceUntilIdle()
 
             assertEquals(listOf(approvalId), agent.denyCalls)
+            assertEquals(RenewalDetailUiState.AlreadyDecided, viewModel.uiState.value)
+            viewModel.effects.test {
+                assertEquals(RenewalDetailUiEffect.NavigateBack, awaitItem())
+                expectNoEvents()
+            }
+        }
+
+    @Test
+    fun `given an unmapped failure when denied then Support gets the logged id`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            agent.failNextWithNotFound(ErrorCodes.RUN_NOT_FOUND)
+            viewModel.effects.test {
+                viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+                val effect = assertIs<RenewalDetailUiEffect.ShowMessage>(awaitItem())
+                val entry = logger.entries().single()
+                assertEquals(LogEvents.APPROVAL_DECISION_FAILED, entry.event)
+                val id = assertIs<AppLogField.CorrelationIdField>(entry.fields.first()).value
+                assertEquals(id, effect.reportId)
+                assertEquals(
+                    AppLogField.ErrorCodeField(ErrorCodes.RUN_NOT_FOUND),
+                    entry.fields.single { it is AppLogField.ErrorCodeField },
+                )
+                val text = assertIs<UiText.Resource>(effect.message)
+                assertEquals({project_package}.core.ui.R.string.error_generic, text.id)
+                assertEquals(id.value.take(8), text.args.single())
+                expectNoEvents()
+            }
         }
 
     @Test
@@ -380,7 +427,8 @@ internal class RenewalDetailViewModelTest {
 
             viewModel.effects.test {
                 viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
-                assertIs<RenewalDetailUiEffect.ShowMessage>(awaitItem())
+                val message = assertIs<RenewalDetailUiEffect.ShowMessage>(awaitItem())
+                assertEquals(null, message.reportId)
                 expectNoEvents()
             }
             advanceUntilIdle()
@@ -397,7 +445,6 @@ internal class RenewalDetailViewModelTest {
             viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
             advanceUntilIdle()
             agent.emitApprovals(emptyList())
-            viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
             viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
             viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
             advanceUntilIdle()
@@ -438,6 +485,39 @@ internal class RenewalDetailViewModelTest {
             viewModel.uiState.test {
                 assertEquals(RenewalDetailUiState.Loading, awaitItem())
                 assertEquals(false, assertIs<RenewalDetailUiState.Renew>(awaitItem()).reviewed)
+            }
+        }
+}
+"""
+
+support_test_example = """
+// android/feature/preferences/src/test/kotlin/{project_package_path}/feature/preferences/presentation/viewmodels/SupportViewModelTest.kt
+/*
+# Support report preparation test
+*/
+package {project_package}.feature.preferences.presentation.viewmodels
+
+import app.cash.turbine.test
+import kotlinx.coroutines.test.runTest
+import {project_package}.core.testing.fakes.RecordingLogger
+import {project_package}.core.testing.rules.MainDispatcherRule
+import {project_package}.feature.preferences.presentation.state.SupportUiState
+import {project_package}.sdk.testing.surfaces.FakeDiagnostics
+import org.junit.Rule
+import org.junit.Test
+import kotlin.test.assertEquals
+
+internal class SupportViewModelTest {
+    @get:Rule
+    val mainDispatcherRule = MainDispatcherRule()
+
+    @Test
+    fun `given a support entry when local export succeeds then the report is ready`() =
+        runTest {
+            val viewModel = SupportViewModel(FakeDiagnostics(), RecordingLogger())
+            viewModel.uiState.test {
+                assertEquals(SupportUiState.Loading, awaitItem())
+                assertEquals(SupportUiState.Ready, awaitItem())
             }
         }
 }
