@@ -650,9 +650,19 @@ class DeclarationVisibilityTests(unittest.TestCase):
             ("typescript", "function read(value: string | MissingType): void {}"),
             ("typescript", "function read(x: 0 | MissingType): void {}"),
             ("typescript", "function read(x: [number?, MissingType?]): void {}"),
+            ("typescript", "function read(x?: string | MissingType): void {}"),
+            ("typescript", "type Read = { x? /* optional */ : string | MissingType };"),
+            ("typescript", 'function read(x: import("mod").Value | MissingType): void {}'),
+            ("typescript", 'type Read = import("mod").Nested.Value<string> & MissingType;'),
+            ("typescript", "type Box<T = string> = { value: MissingType };"),
+            ("typescript", "type Box<T = string> = { value: T | MissingType };"),
+            ("typescript", "type Box<T = Array<Array<string>>> = { value: T | MissingType };"),
+            ("typescript", "type Box<T> = T extends string ? number : MissingType;"),
+            ("typescript", "type Box<T> = T extends string ? MissingType : number;"),
             ("typescript", "type Options = { bits: number | MissingType };"),
             ("typescript", "function read(x: [{ bits: -1.5 | MissingType }]): void {}"),
             ("python", "def read(value: str | MissingType):\n    pass"),
+            ("python", "class _Local:\n    pass\n\ndef read(x: _Local | MissingType):\n    pass"),
             ("python", "def read() -> dict[str, MissingType]:\n    pass"),
             ("python", "def read(x:\n    str | MissingType):\n    pass"),
             ("python", "def read() -> tuple[Literal[0], MissingType]:\n    pass"),
@@ -665,6 +675,14 @@ class DeclarationVisibilityTests(unittest.TestCase):
         for lang, code in (
             ("typescript", "function read(mask: number, ExtraBits: number) {\n"
              "  const value = { bits: mask | ExtraBits }; return { nested: value };\n}"),
+            ("typescript", "type Box<T = string> = { value: T | string };"),
+            ("typescript", "function read(mask: number, ExtraBits: number) {\n"
+             "  return mask ? 0 : mask | ExtraBits;\n}"),
+            ("typescript", "function read<T extends number>(mask: T, ExtraBits: number) {\n"
+             "  return mask ? 'ok' : mask | ExtraBits;\n}"),
+            ("typescript", "function read(mask: number, ExtraBits: number) {\n"
+             "  return mask ? { bits: mask | ExtraBits } : {};\n}"),
+            ("python", "def read(mask, ExtraBits):\n    return mask[0:1 | ExtraBits]"),
             ("python", "def read(mask, ExtraBits):\n    return {'bits': mask | ExtraBits}"),
             ("python", "def read(mask, ExtraBits):\n    mask | ExtraBits"),
         ):
@@ -1535,6 +1553,44 @@ class RepositoryScriptTests(unittest.TestCase):
                     source.chmod(0o644)
                 self.assertNotIn("check-boundaries: OK", lines)
                 self.assertIn(name, self.stderr)
+
+    def test_gates_refuse_linked_files_and_replaced_parents(self):
+        self.write_files({
+            ".code-generation-config/config/project.toml":
+                'name = "orbit"\ndisplay_name = "Orbit"\nenv_prefix = "ORBIT"\nc_prefix = "orbit"\n',
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp)
+            for script, relative, args in (
+                ("check_boundaries.sh", "web/apps/demo/package.json", ()),
+                ("check_module_files.sh", "sdk/src/mod.rs", ()),
+                ("rename.sh", "docs/notes.md", ("--check",)),
+            ):
+                path = self.root / relative
+                target = outside / path.name
+                target.write_text('{"dependencies":{"orbit-secret":"file:../other"}}', encoding="utf-8")
+                path.parent.mkdir(parents=True)
+                for parent in (False, True):
+                    with self.subTest(script=script, parent=parent):
+                        if parent:
+                            path.touch()
+                        else:
+                            path.symlink_to(target)
+                        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+                        if parent:
+                            path.unlink()
+                            path.parent.rmdir()
+                            path.parent.symlink_to(outside, target_is_directory=True)
+                        try:
+                            self.assertEqual(self.check_script(script, 2, *args, stage=False), [])
+                            self.assertIn("refusing symbolic link in " + relative, self.stderr)
+                            self.assertNotIn("orbit-secret", self.stderr)
+                        finally:
+                            (path.parent if parent else path).unlink()
+
+    def test_rust_reexport_can_start_its_tree_on_the_next_line(self):
+        self.write_files({"sdk/src/mod.rs": "pub use\n    {std::fmt, std::io};\n"})
+        self.check_script("check_module_files.sh", 0)
 
     def test_rename_scans_only_hosts_in_indented_multiline_urls(self):
         self.write_files({
@@ -2498,15 +2554,39 @@ class RepositoryScriptTests(unittest.TestCase):
                          ["rename-check: 2 occurrence(s) outside the derived-identifier positions"])
 
 class ManifestCoverageTests(unittest.TestCase):
+    def fill_marker_fixture(self, root):
+        app, stack = root / "app", root / "stack"
+        shutil.copytree(scripts_dir.parent / "templates", stack / "templates")
+        registry = stack / check_config.REGISTRY_FILE
+        registry.parent.mkdir(parents=True)
+        shutil.copyfile(scripts_dir.parent / check_config.REGISTRY_FILE, registry)
+        shutil.copytree(scripts_dir.parent / "examples/library", app)
+        return app, stack
+
+    def test_fill_markers_scan_internal_file_links_and_refuse_unwalked_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, stack = self.fill_marker_fixture(root)
+            drafts = app / "drafts"
+            drafts.mkdir()
+            (drafts / "extra.md").write_text("[fill] unanswered", encoding="utf-8")
+            (root / "outside.md").write_text("[fill] external content", encoding="utf-8")
+            (drafts / "external.md").symlink_to("../../outside.md")
+            (app / "product/additional").symlink_to("../drafts", target_is_directory=True)
+            (app / "product/compliance/extra.md").symlink_to("../../drafts/extra.md")
+            (app / "config/loop").symlink_to("loop")
+            ctx = check_config.Context(app, stack_root=stack)
+            failures = check_config.check_fill_markers(ctx).failures
+            self.assertEqual([line.split(":")[0] for line in failures],
+                             ["config/loop", "product/additional", "product/compliance/extra.md"])
+            self.assertIn(":1: [fill] left: [fill] unanswered", failures[-1])
+            self.assertNotIn("external content", "\n".join(failures))
+
     def test_fill_markers_reports_unlisted_escaping_links_without_reading_them(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            app, stack, outside = root / "app", root / "stack", root / "outside"
-            shutil.copytree(scripts_dir.parent / "templates", stack / "templates")
-            registry = stack / check_config.REGISTRY_FILE
-            registry.parent.mkdir(parents=True)
-            shutil.copyfile(scripts_dir.parent / check_config.REGISTRY_FILE, registry)
-            shutil.copytree(scripts_dir.parent / "examples/library", app)
+            app, stack = self.fill_marker_fixture(root)
+            outside = root / "outside"
             outside.mkdir()
             secret = outside / "secret.md"
             secret.write_text("[fill] external content", encoding="utf-8")
@@ -2571,7 +2651,8 @@ class ManifestCoverageTests(unittest.TestCase):
                     self.assertTrue(any("weak phrases: 1 hit" in note for note in result.notes))
 
     def test_verbose_global_flags_preserve_word_boundaries_and_captures(self):
-        for pattern in (r"(?x) (?i) (Zebra) \s \1", "(?x) # comment\n (?i) (Zebra) \\s \\1 # end"):
+        for pattern in (r"(?x) (?i) (Zebra) \s \1", "(?x) # comment\n (?i) (Zebra) \\s \\1 # end",
+                        r"(?#about)(?i)(Zebra) \s*\1", r"(?#escaped\) comment)(?i)(Zebra) \1"):
             with self.subTest(pattern=pattern):
                 regex = check_config.whole_word_regex(pattern)
                 self.assertEqual(regex.fullmatch("Zebra zebra").groups(), ("Zebra",))

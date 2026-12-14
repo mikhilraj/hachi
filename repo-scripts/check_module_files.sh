@@ -26,6 +26,21 @@ set -euo pipefail
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
+# Check each component from the repository root before probing its children.
+require_unlinked_path() {
+    local rest="$1" path=""
+    while :; do
+        path="${path}${rest%%/*}"
+        if [[ -L "$path" ]]; then
+            printf '%s: refusing symbolic link in %s\n' "${0##*/}" "${1//$'\n'/\\n}" >&2
+            exit 2
+        fi
+        [[ "$rest" == */* ]] || break
+        path="$path/"
+        rest="${rest#*/}"
+    done
+}
+
 violations=0
 
 report() {
@@ -181,7 +196,7 @@ check_rust() {
                     gsub(/^[ \t]+/, "", l)
                     continue
                 }
-                if (l ~ /^(pub(\([^)]*\))?[ \t]+)?use([ \t{]|::)/) {
+                if (l ~ /^(pub(\([^)]*\))?[ \t]+)?use([ \t{]|::|$)/) {
                     semi = index(l, ";")
                     if (semi == 0) {
                         inuse = 1
@@ -707,6 +722,7 @@ if ! git ls-files -z > "$tracked"; then
 fi
 
 while IFS= read -r -d '' file; do
+    require_unlinked_path "$file"
     # A tracked file deleted from the working tree has no content to check. The readers
     # take ./$file, so a name such as a=b.kt or -x.kt stays a file operand.
     [[ -f "$file" ]] || continue

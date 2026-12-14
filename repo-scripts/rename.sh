@@ -63,11 +63,31 @@ if [ -n "${HACHI_STACK_ROOT:-}" ]; then
 fi
 cd "$ROOT"
 
+# Check each component from the repository root before probing its children.
+require_unlinked_path() {
+  local rest="$1" path=""
+  while :; do
+    path="${path}${rest%%/*}"
+    if [[ -L "$path" ]]; then
+      printf '%s: refusing symbolic link in %s\n' "${0##*/}" "${1//$'\n'/\\n}" >&2
+      exit 2
+    fi
+    [[ "$rest" == */* ]] || break
+    path="$path/"
+    rest="${rest#*/}"
+  done
+}
+
 CFG=".code-generation-config"
 STACK="${STACK:-$CFG/stack}"
 PROJECT_TOML="$CFG/config/project.toml"
 IDENTITY_TOML="$STACK/_cross_target/design-rules/naming/project-identity.toml"
 for file in "$PROJECT_TOML" "$IDENTITY_TOML"; do
+  if [[ "$file" != /* ]]; then
+    require_unlinked_path "$file"
+  elif [[ "$file" == "$ROOT/"* ]]; then
+    require_unlinked_path "${file#"$ROOT"/}"
+  fi
   if [ ! -f "$file" ]; then
     printf 'rename.sh: missing config file: %s\n' "$file" >&2
     exit 2
@@ -401,6 +421,7 @@ if ! git ls-files -z > "$TMP/tracked.z"; then
 fi
 : > "$TMP/files.z"
 while IFS= read -r -d '' file; do
+  require_unlinked_path "$file"
   case "$file" in
     "$CFG"/config/*|"$CFG"/hachi.toml|"$CFG"/_blueprints/*|"$CFG"/stack/_blueprints/*|"$CFG"/stack/scripts/*|"$CFG"/stack/cli/*|"$CFG"/stack/skills/*|"$CFG"/product/DECISIONS.md|CLAUDE.md|REASONIX.md|README.md)
       continue

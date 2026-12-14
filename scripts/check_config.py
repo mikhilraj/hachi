@@ -3159,7 +3159,7 @@ def phrase_word_pattern(word):
 def whole_word_regex(pattern, flags=0):
     """Keep leading global flags at the start and leave capture numbering untouched."""
     verbose = re.compile(pattern, flags).flags & re.X
-    leading = r"\(\?[aiLmsux]+\)"
+    leading = r"\(\?[aiLmsux]+\)|\(\?#(?:[^\\)]|\\[\s\S])*\)"
     if verbose:
         leading += r"|[ \t\n\r\f\v]|#[^\n]*\n"
     prefix = re.match(r"(?:%s)*" % leading, pattern).group()
@@ -4900,22 +4900,30 @@ def check_fill_markers(ctx):
                 "%s: %s is listed but does not exist under %s/"
                 % (ONBOARDING_FILE, relative, TEMPLATES_DIR)
             )
-    app_paths = listed | {
+    links = {
         ctx.rel(link) for link in ctx.app_links
         if ctx.rel(link).split("/", 1)[0] in (CONFIG_DIR, PRODUCT_DIR)
     }
-    for relative in sorted(app_paths):
+    linked_files = []
+    for relative in sorted(listed | links):
         app_path = ctx.path(relative)
         if not realpath_inside(app_path, ctx.app_root_str):
             problems.append(
                 "%s: its real path leaves the app root, so check 17 never reads it" % relative
             )
+        elif relative in links:
+            # The walk omits links. Scan a contained file under its app name, but
+            # refuse directories, cycles and broken links whose contents it missed.
+            if app_path.is_file():
+                linked_files.append(app_path)
+            else:
+                problems.append("%s: check 17 cannot scan a link to a non-regular file" % relative)
     result.failures.extend(problems)
 
     markers = 0
     marker_files = 0
     scanned = 0
-    for path in ctx.files:
+    for path in ctx.files + linked_files:
         relative = ctx.rel(path)
         if not (
             relative.startswith(CONFIG_DIR + "/") or relative.startswith(PRODUCT_DIR + "/")
@@ -8184,16 +8192,17 @@ def _decl_generic_types(cleaned, lang):
     return params, uses
 
 
-def _decl_annotation_types(text, lang):
+def _decl_annotation_types(text, lang, source):
     """Walk compound annotations in masked snippets, including incomplete signatures.
 
     Start only at type introducers. A pipe in an initializer is a value operator,
     and a comma outside the type's own delimiters starts another parameter.
     """
     ts = lang == "typescript"
-    starts = r"\btype\s+\w+(?:\s*<[^;=]*>)?\s*="
+    starts = r"\btype\s+\w+\s*(?:=|(?P<generic><))"
     if ts:
         starts += r"|(?<!:):(?!:)|\b(?:as|satisfies|is)\s+"
+        starts += r"|(?<!\?)\?(?!\s*[,\]])"
     else:
         starts += r"|->|:\s*TypeAlias\s*=|(?<!:):(?!:)"
         starts += r"|\b(?:list|tuple|dict|set|[A-Z]\w*)\s*(?=\[)"
@@ -8201,25 +8210,56 @@ def _decl_annotation_types(text, lang):
         r"\s*(=>|\.\.\.|(?P<number>-?(?:" + _DECL_TS_NUMBER.pattern + r"))|\w+(?:\s*\.\s*\w+)*|\S)"
     )
     label = re.compile(r"\s*\??\s*:")
+    import_members = re.compile(r"(?:\s*\.\s*[\w$]+)*")
     scopes = []
+    ternaries = []
     type_objects = set()
     for head in re.finditer(starts + r"|[(){}\[\]]", text):
         pos = head.end()
+        if head.group("generic"):
+            after = _decl_group_end(text, pos - 1, 1)
+            if after is None:
+                continue
+            equals = _DECL_SPACE.match(text, after).end()
+            if not text.startswith("=", equals):
+                continue
+            pos = equals + 1
         if head.group() in "([{":
             scope = head.group()
             if scope == "{" and head.start() not in type_objects:
                 # Dictionary and object properties introduce values. A TypeScript
                 # object reached by the type walk below instead declares fields.
-                if not ts or re.search(r"(?:\breturn|\byield|\bdefault|[=(\[,:])\s*$", text[:head.start()]):
+                if not ts or re.search(r"(?:\breturn|\byield|\bdefault|[=(\[,:?])\s*$", text[:head.start()]):
                     scope = "object"
-            scopes.append(scope)
+            scopes.append((scope, pos))
             continue
         if head.group() in ")]}":
+            while ternaries and ternaries[-1] == len(scopes):
+                ternaries.pop()
             if scopes:
                 scopes.pop()
             continue
+        if head.group() == "?":
+            if _DECL_TS_QUESTION_OPERATOR.match(text, head.start()):
+                continue
+            # In masked text both an optional field and a quoted true branch
+            # look like "? :". Only the latter has a value before the colon.
+            following = _DECL_SPACE.match(text, pos).end()
+            if text.startswith(":", following) and not _decl_strip_comments(source[pos:following], lang).strip():
+                continue
+            # A value conditional owns its colon at the same delimiter depth.
+            # Both branches of a conditional type remain type positions.
+            start = scopes[-1][1] if scopes else 0
+            if not re.search(r"\bextends\b[^;?]*$", text[start:head.start()]):
+                ternaries.append(len(scopes))
+                continue
         if head.group() == ":":
-            parent = scopes[-1] if scopes else None
+            if ternaries and ternaries[-1] == len(scopes):
+                ternaries.pop()
+                continue
+            parent = scopes[-1][0] if scopes else None
+            if not ts and parent == "[":
+                continue  # A slice bound is a value.
             if parent == "object" and not (ts and text[:head.start()].rstrip().endswith(")")):
                 continue
             # A Python parameter may continue on the next line inside its signature.
@@ -8259,7 +8299,18 @@ def _decl_annotation_types(text, lang):
                 operand = True
             elif operand and (word == "..." or (ts and word in ("readonly", "keyof", "typeof"))):
                 continue
-            elif operand and word[0].isalpha():
+            elif ts and operand and word == "import":
+                # An import type names an external module member. Resume after
+                # its qualified name so subsequent union operands are checked.
+                opening = _DECL_SPACE.match(text, pos).end()
+                if not text.startswith("(", opening):
+                    break
+                after = _decl_group_end(text, opening, 1)
+                if after is None:
+                    break
+                pos = import_members.match(text, after).end()
+                operand = False
+            elif operand and (word[0].isalpha() or word[0] == "_"):
                 if ts and closers and (suffix := label.match(text, pos)):
                     pos = suffix.end()  # A tuple label or a function type's parameter name.
                     continue
@@ -8489,7 +8540,7 @@ def _decl_type_uses(code, lang):
         ):
             add(match.group(1), match.start(1), "receiver")
     if lang in ("python", "typescript"):
-        for name, position, context in _decl_annotation_types(cleaned, lang):
+        for name, position, context in _decl_annotation_types(cleaned, lang, code):
             if position not in used_positions:
                 add(name, position, context)
     for name, position in generic_uses:

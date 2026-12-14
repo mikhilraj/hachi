@@ -95,11 +95,29 @@ fi
 cd "$ROOT"
 ROOT_ABS="$(pwd -P)"
 
+# Check each component from the repository root before probing its children.
+require_unlinked_path() {
+  local rest="$1" path=""
+  while :; do
+    path="${path}${rest%%/*}"
+    if [[ -L "$path" ]]; then
+      printf '%s: refusing symbolic link in %s\n' "${0##*/}" "${1//$'\n'/\\n}" >&2
+      exit 2
+    fi
+    [[ "$rest" == */* ]] || break
+    path="$path/"
+    rest="${rest#*/}"
+  done
+}
+
 CFG=".code-generation-config"
 STACK="${STACK:-$ROOT_ABS/$CFG/stack}"
 REPO_TOML="$STACK/_cross_target/folder-structures/repo.toml"
 LAYOUT_TOML="$STACK/_cross_target/design-rules/organization/monorepo-layout.toml"
 for file in "$REPO_TOML" "$LAYOUT_TOML"; do
+  if [[ "$file" == "$ROOT_ABS/"* ]]; then
+    require_unlinked_path "${file#"$ROOT_ABS"/}"
+  fi
   if [ ! -f "$file" ]; then
     printf 'check-boundaries: missing config file: %s\n' "$file" >&2
     exit 2
@@ -214,6 +232,9 @@ normalize_path() {
 # Without -z, git quotes a path that holds a non-ASCII byte, a quote, a backslash
 # or a control character ("caf\303\251.ts"), and no rule matches the quoted form.
 git ls-files -z > "$TMP/files.z"
+while IFS= read -r -d '' file; do
+  require_unlinked_path "$file"
+done < "$TMP/files.z"
 if [ "$(LC_ALL=C tr -dc '\n' < "$TMP/files.z" | wc -c)" -ne 0 ]; then
   printf 'check-boundaries: a tracked path contains a newline; the scans read one path per line\n' >&2
   exit 2
@@ -489,6 +510,7 @@ self_test() {
   # MF-3: the fixtures must not carry the product name; `just rename-check` scans this
   # file, so a literal here breaks a CI gate. Derive the name from the config and assert
   # that the script is free of it.
+  require_unlinked_path "$CFG/config/project.toml"
   product_name="$(awk '
     /^[[:space:]]*name[[:space:]]*=/ {
       line = $0
@@ -1040,6 +1062,17 @@ model = { workspace = true, package = "orders-infrastructure", path = "../infras
 EOF
   self_test_seal
   self_test_run "an inherited domain edge remains allowed with a hexadecimal header" 0 "check-boundaries: OK"
+  for section in build_dependencies 'target."cfg(unix)".build_dependencies'; do
+    self_test_add_file backend/crates/orders/application/Cargo.toml <<EOF
+[package]
+name = "orders-application"
+edition = "2021"
+[$section]
+helper.workspace = true
+EOF
+    self_test_seal
+    self_test_run "legacy [$section] preserves inherited layer edges" 1 "forbidden S-65/S-66 layer edge"
+  done
 
   self_test_new_case ddd-crates-root-manifest-fails
   self_test_add_file backend/crates/Cargo.toml <<'EOF'
@@ -3741,6 +3774,45 @@ EOF
   self_test_seal
   self_test_run "an app -> app workspace: dependency fails" 1 "web/apps/staff-console to"
 
+  self_test_new_case web-numeric-package-names
+  self_test_add_file web/apps/a/package.json <<'EOF'
+{ "name": "1", "metadata": { "name": "other" } }
+EOF
+  self_test_add_file web/apps/b/package.json <<'EOF'
+{ "name": "001" }
+EOF
+  self_test_seal
+  self_test_run "numeric package names with different spellings are distinct" 0 "check-boundaries: OK"
+  self_test_add_file web/apps/a/package.json <<'EOF'
+{ "name": "1", "dependencies": { "001": "workspace:*" } }
+EOF
+  self_test_seal
+  self_test_run "numeric package names resolve to the exact app" 1 "web/apps/a to web/apps/b"
+  self_test_add_file web/apps/a/package.json <<'EOF'
+{ "name": "001", "dependencies": { "1": "workspace:*" } }
+EOF
+  self_test_add_file web/apps/b/package.json <<'EOF'
+{ "name": "1" }
+EOF
+  self_test_seal
+  self_test_run "numeric package lookup is independent of index order" 1 "web/apps/a to web/apps/b"
+
+  self_test_new_case web-duplicate-name-property
+  self_test_add_file web/apps/web/package.json <<'EOF'
+{ "name": "@fixture/old", "version": "1.0.0", "n\u0061me": "@fixture/web" }
+EOF
+  self_test_add_file web/fixtures/package.json <<'EOF'
+{ "name": "@fixture/web" }
+EOF
+  self_test_add_file web/packages/ui/package.json <<'EOF'
+{ "name": "@fixture/ui", "dependencies": { "@fixture/web": "workspace:*" } }
+EOF
+  self_test_seal
+  self_test_run "duplicate top-level name properties cannot hide an app" 1 "duplicate top-level name property"
+  self_test_one_file web/apps/web/package.json "a non-string name still counts as a duplicate" 1 "duplicate top-level name property" <<'EOF'
+{ "name": null, "name": "@fixture/web" }
+EOF
+
   self_test_new_case web-package-app-workspace
   self_test_add_file web/apps/staff-console/package.json <<'EOF'
 {
@@ -6125,8 +6197,8 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
 
     function dep_kind_for(seg) {
       if (seg == "dependencies") return "deps"
-      if (seg == "build-dependencies") return "build"
-      if (seg == "dev-dependencies") return "dev"
+      if (seg == "build-dependencies" || seg == "build_dependencies") return "build"
+      if (seg == "dev-dependencies" || seg == "dev_dependencies") return "dev"
       return ""
     }
 
@@ -9542,7 +9614,8 @@ web_check_relative() {
 
 # The manifest directory of a named web package, or empty when no manifest names it.
 web_pkg_dir() {
-  WEB_PKG_NAME="$1" awk -F '\t' '$1 == ENVIRON["WEB_PKG_NAME"] { print $2; exit }' "$TMP/web_pkg_dirs"
+  # Prefix both identifiers so awk never compares numeric names such as 1 and 001 as numbers.
+  WEB_PKG_NAME="$1" LC_ALL=C awk -F '\t' '(":" $1) == (":" ENVIRON["WEB_PKG_NAME"]) { print $2; exit }' "$TMP/web_pkg_dirs"
 }
 
 # Both web lexers produce tab-separated rows. Decode each complete literal once,
@@ -9635,7 +9708,7 @@ web_json_values() {
           }
           value = web_literal(substr($0, start, i - start))
           if (previous == ":") {
-            if (mode == "name" && depth == 1 && key == "name") { print value; exit }
+            if (mode == "name" && depth == 1 && key == "name") print value
             if (mode == "baseUrl" && depth == 2 && container[2] == "compilerOptions" && key == mode)
               print FNR "\t" value
             if (mode == "deps" && value ~ /^(workspace|file|link):/ &&
@@ -9650,6 +9723,8 @@ web_json_values() {
           previous = "string"
           continue
         }
+        # Count keys at the colon, including a name with a non-string value.
+        if (mode == "name" && depth == 1 && c == ":" && key == "name" && ++names > 1) exit 3
         if (c == "{" || c == "[") {
           container[++depth] = (previous == ":" ? key : "")
           opening[depth] = c
@@ -9665,11 +9740,15 @@ if [ -d web ]; then
   matching_files '^web/(.*/)?package\.json$'
   while IFS= read -r file; do
     [ -n "$file" ] || continue
-    name="$(web_json_values name "$file")"
+    name="$(web_json_values name "$file")" || {
+      [ "$?" -eq 3 ] || exit 2
+      violation "$file: duplicate top-level name property ([forbidden_edges] web_source_edges)"
+      continue
+    }
     [ -n "$name" ] || continue
     printf '%s\t%s\n' "$name" "$(dirname "$file")" >> "$TMP/web_pkg_dirs"
   done < "$TMP/matches"
-  awk -F '\t' '++seen[$1] == 2 { print $1 }' "$TMP/web_pkg_dirs" > "$TMP/web_duplicates"
+  LC_ALL=C awk -F '\t' '++seen[":" $1] == 2 { print $1 }' "$TMP/web_pkg_dirs" > "$TMP/web_duplicates"
   while IFS= read -r name; do
     violation "duplicate web package name '$name' ([forbidden_edges] web_source_edges)"
   done < "$TMP/web_duplicates"
