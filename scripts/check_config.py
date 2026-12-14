@@ -837,10 +837,11 @@ class Context:
         self.split_app_root = (self.app_root_str != self.root_str) or self.split_stack_root
         self.examples_root = os.path.abspath(os.path.join(self.stack_root_str, EXAMPLES_DIR))
         self.app_is_example = is_inside(self.app_root_str, self.examples_root)
+        self.app_links = []
         if self.split_stack_root:
             stack_files = walk_files(self._stack_root, exclude=self.app_root_str)
             legacy_stack = os.path.join(self.app_root_str, STACK_DIR)
-            app_files = walk_files(self.app_root, exclude=legacy_stack)
+            app_files = walk_files(self.app_root, exclude=legacy_stack, links=self.app_links)
             self.files = stack_files + app_files
         elif self.split_app_root:
             # The config root still holds the default app layer (its own config/ and product/).
@@ -854,9 +855,9 @@ class Context:
                 for path in walk_files(config_root, exclude=self.app_root_str)
                 if not any(is_inside(os.path.abspath(str(path)), root) for root in default_app)
             ]
-            self.files = stack_files + walk_files(self.app_root)
+            self.files = stack_files + walk_files(self.app_root, links=self.app_links)
         else:
-            self.files = walk_files(config_root)
+            self.files = walk_files(config_root, links=self.app_links)
         if self.app_is_example:
             # Check 18 runs one example at a time. Every other example's config/ and product/
             # layer is another product's answers, not stack text: drop it so two examples never
@@ -1099,13 +1100,20 @@ def in_example_app_layer(path, stack_root, app_root=None):
     return len(parts) >= 2 and parts[1] in (CONFIG_DIR, PRODUCT_DIR)
 
 
-def walk_files(top, exclude=None):
+def walk_files(top, exclude=None, links=None):
     """Every regular file under top, sorted, without following symbolic links.
 
     exclude is an absolute directory to leave out of the walk: --app-root can sit inside the
     config root (stack/examples/<name>), and its config/ and product/ must not also appear as
-    stack files under examples/.
+    stack files under examples/. Collect excluded links separately for containment checks.
     """
+    def is_link(path):
+        if not os.path.islink(path):
+            return False
+        if links is not None:
+            links.append(Path(path))
+        return True
+
     found = []
     if not top.is_dir():
         return found
@@ -1121,9 +1129,9 @@ def walk_files(top, exclude=None):
         dirnames[:] = sorted(
             d
             for d in dirnames
-            if d not in IGNORED_DIR_NAMES
+            if not is_link(os.path.join(dirpath, d))
+            and d not in IGNORED_DIR_NAMES
             and not (d == "target" and os.path.abspath(dirpath) in cli_dirs)
-            and not os.path.islink(os.path.join(dirpath, d))
             and (
                 skipped is None
                 or os.path.abspath(os.path.join(dirpath, d)) != skipped
@@ -1131,7 +1139,7 @@ def walk_files(top, exclude=None):
         )
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
-            if name in IGNORED_FILE_NAMES or os.path.islink(full):
+            if is_link(full) or name in IGNORED_FILE_NAMES:
                 continue
             found.append(Path(full))
     return found
@@ -3150,9 +3158,13 @@ def phrase_word_pattern(word):
 
 def whole_word_regex(pattern, flags=0):
     """Keep leading global flags at the start and leave capture numbering untouched."""
-    prefix = re.match(r"(?:\(\?[aiLmsux]+\))*", pattern).group()
+    verbose = re.compile(pattern, flags).flags & re.X
+    leading = r"\(\?[aiLmsux]+\)"
+    if verbose:
+        leading += r"|[ \t\n\r\f\v]|#[^\n]*\n"
+    prefix = re.match(r"(?:%s)*" % leading, pattern).group()
     body = pattern[len(prefix):]
-    if "x" in prefix:
+    if verbose:
         body += "\n"  # End a trailing verbose-mode comment before the closing group.
     return re.compile(prefix + r"(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_])" % body, flags)
 
@@ -4888,6 +4900,11 @@ def check_fill_markers(ctx):
                 "%s: %s is listed but does not exist under %s/"
                 % (ONBOARDING_FILE, relative, TEMPLATES_DIR)
             )
+    app_paths = listed | {
+        ctx.rel(link) for link in ctx.app_links
+        if ctx.rel(link).split("/", 1)[0] in (CONFIG_DIR, PRODUCT_DIR)
+    }
+    for relative in sorted(app_paths):
         app_path = ctx.path(relative)
         if not realpath_inside(app_path, ctx.app_root_str):
             problems.append(
@@ -8178,13 +8195,36 @@ def _decl_annotation_types(text, lang):
     if ts:
         starts += r"|(?<!:):(?!:)|\b(?:as|satisfies|is)\s+"
     else:
-        # A colon followed by a newline introduces a suite, not an annotation.
-        starts += r"|->|:\s*TypeAlias\s*=|(?<!:):(?!:|[ \t]*\n)"
+        starts += r"|->|:\s*TypeAlias\s*=|(?<!:):(?!:)"
         starts += r"|\b(?:list|tuple|dict|set|[A-Z]\w*)\s*(?=\[)"
-    token = re.compile(r"\s*(=>|\.\.\.|\w+(?:\s*\.\s*\w+)*|\S)")
+    token = re.compile(
+        r"\s*(=>|\.\.\.|(?P<number>-?(?:" + _DECL_TS_NUMBER.pattern + r"))|\w+(?:\s*\.\s*\w+)*|\S)"
+    )
     label = re.compile(r"\s*\??\s*:")
-    for head in re.finditer(starts, text):
+    scopes = []
+    type_objects = set()
+    for head in re.finditer(starts + r"|[(){}\[\]]", text):
         pos = head.end()
+        if head.group() in "([{":
+            scope = head.group()
+            if scope == "{" and head.start() not in type_objects:
+                # Dictionary and object properties introduce values. A TypeScript
+                # object reached by the type walk below instead declares fields.
+                if not ts or re.search(r"(?:\breturn|\byield|\bdefault|[=(\[,:])\s*$", text[:head.start()]):
+                    scope = "object"
+            scopes.append(scope)
+            continue
+        if head.group() in ")]}":
+            if scopes:
+                scopes.pop()
+            continue
+        if head.group() == ":":
+            parent = scopes[-1] if scopes else None
+            if parent == "object" and not (ts and text[:head.start()].rstrip().endswith(")")):
+                continue
+            # A Python parameter may continue on the next line inside its signature.
+            if not ts and parent != "(" and re.match(r"[ \t]*\n", text[pos:]):
+                continue
         context = "return" if head.group() == "->" else "type"
         if ts and head.group().strip() in ("as", "satisfies", "is"):
             context = "cast"
@@ -8200,6 +8240,7 @@ def _decl_annotation_types(text, lang):
                 if pos is None:
                     break
             elif word == "{" and ts and operand:
+                type_objects.add(pos - 1)
                 pos = _decl_brace_body(text, pos - 1)[2]
                 operand = False  # Each field's colon starts its own annotation.
             elif word == "[" or (word == "(" and operand):
@@ -8207,6 +8248,10 @@ def _decl_annotation_types(text, lang):
                 operand = True
             elif closers and word == closers[-1]:
                 closers.pop()
+                operand = False
+            elif ts and word == "?" and not operand and closers and closers[-1] == "]":
+                continue  # Optional tuple element.
+            elif operand and match.group("number"):
                 operand = False
             elif word == "|" or (ts and word == "&") or (closers and word == ","):
                 operand = True

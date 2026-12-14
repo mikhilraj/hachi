@@ -1016,6 +1016,31 @@ EOF
   self_test_seal
   self_test_run "workspace alias my_dom.workspace = true resolving to orders-domain fails (S-65)" 1 "forbidden S-65/S-66 layer edge"
 
+  self_test_new_case ddd-workspace-inheritance
+  self_test_add_file backend/Cargo.toml <<'EOF'
+[workspace.dependencies]
+helper = { package = "orders-infrastructure", path = "crates/orders/infrastructure" }
+model = { package = "orders-domain", path = "crates/orders/domain" }
+EOF
+  self_test_add_file backend/crates/orders/application/Cargo.toml <<'EOF'
+[dependencies]
+helper = { workspace = true, package = "orders-domain", path = "../domain" }
+EOF
+  self_test_seal
+  self_test_run "member fields cannot redirect an inherited layer edge" 1 "forbidden S-65/S-66 layer edge"
+  self_test_add_file backend/crates/orders/application/Cargo.toml <<'EOF'
+["depe\x6edencies"]
+helper.workspace = true
+EOF
+  self_test_seal
+  self_test_run "a hexadecimal escape in a dependency header preserves the layer edge" 1 "forbidden S-65/S-66 layer edge"
+  self_test_add_file backend/crates/orders/application/Cargo.toml <<'EOF'
+["depe\x6Edencies"]
+model = { workspace = true, package = "orders-infrastructure", path = "../infrastructure" }
+EOF
+  self_test_seal
+  self_test_run "an inherited domain edge remains allowed with a hexadecimal header" 0 "check-boundaries: OK"
+
   self_test_new_case ddd-crates-root-manifest-fails
   self_test_add_file backend/crates/Cargo.toml <<'EOF'
 [package]
@@ -3735,8 +3760,16 @@ EOF
   self_test_seal
   self_test_run "a package -> app workspace: dependency fails" 1 \
     "reaches web/apps/ from a package"
+  self_test_add_file web/00-package.json <<'EOF'
+{ "name": "@fixture/staff-console" }
+EOF
+  self_test_seal
+  self_test_run "a non-manifest cannot shadow a direct workspace dependency" 1 "reaches web/apps/ from a package"
 
   self_test_new_case web-workspace-alias
+  self_test_add_file web/00-package.json <<'EOF'
+{ "name": "@fixture/staff-console", "dependencies": { "ignored": "file:../sdk" } }
+EOF
   self_test_add_file web/apps/staff-console/package.json <<'EOF'
 { "name": "@fixture/staff-console" }
 EOF
@@ -3758,6 +3791,11 @@ EOF
 EOF
   self_test_seal
   self_test_run "a relative workspace alias respects the destination directory" 1 "reaches web/apps/ from a package"
+  self_test_add_file web/package.json <<'EOF'
+{ "name": "core" }
+EOF
+  self_test_seal
+  self_test_run "web package names must be unambiguous" 1 "duplicate web package name 'core'"
 
   self_test_new_case web-extension-app-workspace
   self_test_add_file web/apps/staff-console/package.json <<'EOF'
@@ -5855,8 +5893,8 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
       if (nxt == "n") { res["ch"] = "\n"; return }
       if (nxt == "r") { res["ch"] = "\r"; return }
       if (nxt == "t") { res["ch"] = "\t"; return }
-      if (nxt == "u" || nxt == "U") {
-        hlen = (nxt == "u" ? 4 : 8)
+      if (nxt == "x" || nxt == "u" || nxt == "U") {
+        hlen = (nxt == "x" ? 2 : (nxt == "u" ? 4 : 8))
         hstr = substr(s, pos + 2, hlen)
         cp = (length(hstr) == hlen ? hex_val(hstr) : -1)
         if (cp >= 1 && cp <= 127) {
@@ -5865,7 +5903,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
           return
         }
         res["step"] = (length(hstr) == hlen ? 2 + hlen : 2)
-        res["err"] = "unsupported or non-ASCII TOML Unicode escape \\" nxt hstr
+        res["err"] = "unsupported or non-ASCII TOML escape \\" nxt hstr
         return
       }
       res["ch"] = nxt
@@ -6684,20 +6722,21 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
         mdir = dirname_of(m)
         src_target = target_for_path(m)
 
-        direct_rel = (pv != "" ? rel_from(mdir, pv) : "")
-        ws_pkg = ""; ws_rel = ""
+        eff_pkg = (pkg != "" ? pkg : key)
+        direct_rel = eff_rel = (pv != "" ? rel_from(mdir, pv) : "")
         if (kind != "ws" && ws_flag) {
           lookup = ""
           if ((w SUBSEP key) in ws_dep_pkg) lookup = key
           else if (pkg != "" && (w SUBSEP pkg) in ws_dep_pkg) lookup = pkg
           if (lookup != "") {
-            ws_pkg = ws_dep_pkg[w SUBSEP lookup]
-            ws_rel = ws_dep_rel[w SUBSEP lookup]
+            # Cargo takes the entire destination from the workspace, even when
+            # the member also spells a package or path. Check the path at its owner.
+            eff_pkg = ws_dep_pkg[w SUBSEP lookup]
+            eff_rel = ws_dep_rel[w SUBSEP lookup]
+            pkg = pv = ""
           }
         }
-        eff_pkg = (pkg != "" ? pkg : (ws_pkg != "" ? ws_pkg : key))
         eff_pkg_norm = norm_crate(eff_pkg)
-        eff_rel = (direct_rel != "" ? direct_rel : ws_rel)
         label = (eff_pkg != "" ? eff_pkg : key)
 
         # ---- 1. Strict 4-layer crate edges + composition-root/xtask ban ----
@@ -9623,14 +9662,17 @@ web_json_values() {
 
 if [ -d web ]; then
   : > "$TMP/web_pkg_dirs"
-  matching_files '^web/.*package\.json$'
+  matching_files '^web/(.*/)?package\.json$'
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     name="$(web_json_values name "$file")"
     [ -n "$name" ] || continue
     printf '%s\t%s\n' "$name" "$(dirname "$file")" >> "$TMP/web_pkg_dirs"
   done < "$TMP/matches"
-  sort -u -o "$TMP/web_pkg_dirs" "$TMP/web_pkg_dirs"
+  awk -F '\t' '++seen[$1] == 2 { print $1 }' "$TMP/web_pkg_dirs" > "$TMP/web_duplicates"
+  while IFS= read -r name; do
+    violation "duplicate web package name '$name' ([forbidden_edges] web_source_edges)"
+  done < "$TMP/web_duplicates"
 
   while IFS= read -r file; do
     [ -n "$file" ] || continue

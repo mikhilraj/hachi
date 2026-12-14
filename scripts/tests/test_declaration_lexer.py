@@ -648,12 +648,29 @@ class DeclarationVisibilityTests(unittest.TestCase):
     def test_missing_type_in_compound_annotations_fails_k1(self):
         for lang, code in (
             ("typescript", "function read(value: string | MissingType): void {}"),
+            ("typescript", "function read(x: 0 | MissingType): void {}"),
+            ("typescript", "function read(x: [number?, MissingType?]): void {}"),
+            ("typescript", "type Options = { bits: number | MissingType };"),
+            ("typescript", "function read(x: [{ bits: -1.5 | MissingType }]): void {}"),
             ("python", "def read(value: str | MissingType):\n    pass"),
             ("python", "def read() -> dict[str, MissingType]:\n    pass"),
+            ("python", "def read(x:\n    str | MissingType):\n    pass"),
+            ("python", "def read() -> tuple[Literal[0], MissingType]:\n    pass"),
         ):
             with self.subTest(code=code):
                 findings, _ = self.scan_targets(lang, "source", (), (code,), "")
                 self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "MissingType")])
+
+    def test_object_values_and_suite_bodies_are_not_annotations(self):
+        for lang, code in (
+            ("typescript", "function read(mask: number, ExtraBits: number) {\n"
+             "  const value = { bits: mask | ExtraBits }; return { nested: value };\n}"),
+            ("python", "def read(mask, ExtraBits):\n    return {'bits': mask | ExtraBits}"),
+            ("python", "def read(mask, ExtraBits):\n    mask | ExtraBits"),
+        ):
+            with self.subTest(code=code):
+                findings, _ = self.scan_targets(lang, "source", (), (code,), "")
+                self.assertEqual(findings, [])
 
     def scan_targets(self, lang, sdk, apps, sdk_examples, app_example, allow="", inventory=""):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2481,6 +2498,30 @@ class RepositoryScriptTests(unittest.TestCase):
                          ["rename-check: 2 occurrence(s) outside the derived-identifier positions"])
 
 class ManifestCoverageTests(unittest.TestCase):
+    def test_fill_markers_reports_unlisted_escaping_links_without_reading_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, stack, outside = root / "app", root / "stack", root / "outside"
+            shutil.copytree(scripts_dir.parent / "templates", stack / "templates")
+            registry = stack / check_config.REGISTRY_FILE
+            registry.parent.mkdir(parents=True)
+            shutil.copyfile(scripts_dir.parent / check_config.REGISTRY_FILE, registry)
+            shutil.copytree(scripts_dir.parent / "examples/library", app)
+            outside.mkdir()
+            secret = outside / "secret.md"
+            secret.write_text("[fill] external content", encoding="utf-8")
+            (app / "product/compliance/extra.md").symlink_to(secret)
+            (app / "product/additional").symlink_to(outside, target_is_directory=True)
+            (app / "config/extra.md").symlink_to(secret)
+            (app / "config/internal.toml").symlink_to("project.toml")
+            ctx = check_config.Context(app, stack_root=stack)
+            with mock.patch.object(check_config, "read_text", wraps=check_config.read_text) as read:
+                failures = check_config.check_fill_markers(ctx).failures
+            self.assertNotIn(secret, [call.args[0].resolve() for call in read.call_args_list])
+            self.assertEqual([line.split(":")[0] for line in failures],
+                             ["config/extra.md", "product/additional", "product/compliance/extra.md"])
+            self.assertTrue(all("leaves the app root" in line for line in failures))
+
     def test_external_ledger_never_reaches_any_reader(self):
         for linked_parent in (True, False):
             with self.subTest(linked_parent=linked_parent), tempfile.TemporaryDirectory() as tmp:
@@ -2528,6 +2569,13 @@ class ManifestCoverageTests(unittest.TestCase):
                     self.assertIn(':1: "Zebra Zebra"', result.failures[1])
                     self.assertIn(':3: "Lion Lion"', result.failures[2])
                     self.assertTrue(any("weak phrases: 1 hit" in note for note in result.notes))
+
+    def test_verbose_global_flags_preserve_word_boundaries_and_captures(self):
+        for pattern in (r"(?x) (?i) (Zebra) \s \1", "(?x) # comment\n (?i) (Zebra) \\s \\1 # end"):
+            with self.subTest(pattern=pattern):
+                regex = check_config.whole_word_regex(pattern)
+                self.assertEqual(regex.fullmatch("Zebra zebra").groups(), ("Zebra",))
+                self.assertIsNone(regex.search("Zebra ZebraX"))
 
     def test_examples_reject_contract_inventory_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
