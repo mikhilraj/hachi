@@ -74,9 +74,9 @@ mapping: `InvalidConfig` -> `SdkError.InvalidInput` with `INVALID_CONFIG`, `Alre
 with the registry's `INTERNAL` (the registry has no keystore-specific code), `CoreIncompatible` ->
 `SdkError.CoreIncompatible` with `SDK_API_MISMATCH`, and `CoreStartFailed` ->
 `SdkError.Internal(code)`. `start` passes `context.applicationContext` and the config's channels to
-`CorePhase`. The graph passes the channels to the lending factory and the context and wear flag
-to DeviceFactory, which ORs the flag with FEATURE_WATCH. Before `Ready` the graph is `null` and no
-surface reads it; after `shutdown` `graph` is `null` and `state` is
+`CorePhase`. Before native creation DeviceFactory.createController combines the host flag with
+FEATURE_WATCH. The graph passes this controller to kiosk and the channels to lending. No
+surface reads the graph before `Ready`. After `shutdown` `graph` is `null` and `state` is
 `SdkState.Failed(SdkError.ShutDown)`.
 """
 
@@ -120,9 +120,11 @@ resuming from a gate then receives CoreError.ShutDown even if it retained its su
 Hold each admission through actual native completion or safe abandonment, including cancellation.
 CorePhase owns the new core until it returns a graph. It closes the unbound handle on its
 worker if construction fails or is cancelled. Bind a single CoreEventRelayService
-with the SDK scope and injected kernel clock before create. The bridge factory adapts that relay,
-the component controller and the log sink to the three Rust callbacks. Pass that same relay to
-SdkGraph.build after create succeeds so surfaces and runtime services observe native events.
+with the SDK scope and injected kernel clock before create. Build the controller without a core
+through DeviceFactory.createController. The bridge factory adapts the controller, relay and log
+sink to the three Rust callbacks. Pass the same controller and relay to SdkGraph.build.
+ComponentsPhase installs a provider before initialize returns. It reads the published graph's
+screening relay only while Ready, without waiting for startup or caching a core.
 CorePhase passes the scope components and bootstrap config to SdkGraph.build. The graph supplies
 config.overlay and the injected dispatchers to the kiosk factory through DeviceWiring. Nothing
 else in the SDK writes these fields.
@@ -191,13 +193,16 @@ android = [
     "android.os.Looper",
 ]
 first_party = [
-    "{project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig",
-    "{project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig",
-    "{project_package}.sdk.bootstrap.{Name}Phase",
     "{project_package}.sdk.bootstrap.CoreCalls",
+    "{project_package}.sdk.bootstrap.{Name}Phase",
     "{project_package}.sdk.kernel.generated.ErrorCodes",
     "{project_package}.sdk.kernel.models.types.primitives.ErrorCode",
     "{project_package}.sdk.kernel.models.types.results.Outcome",
+    "{project_package}.sdk.kiosk.application.orchestration.services.CallScreeningRelayService",
+    "{project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig",
+    "{project_package}.sdk.kiosk.infrastructure.services.factories.DeviceFactory",
+    "{project_package}.sdk.lending.application.orchestration.services.CoreEventRelayService",
+    "{project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig",
     "{project_package}.sdk.shared.common.api.errors.SdkError",
     "{project_package}.sdk.shared.common.api.models.SdkResult",
     "{project_package}.sdk.shared.common.api.models.SdkState",
@@ -205,6 +210,8 @@ first_party = [
     "{project_package}.sdk.shared.core.domain.errors.CoreError",
     "{project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract",
     "{project_package}.sdk.shared.core.domain.models.valueobjects.CoreConfig",
+    "{project_package}.sdk.shared.core.infrastructure.services.factories.UniffiCoreFactory",
+    "{project_package}.sdk.shared.observability.domain.LogSinkContract",
     "{project_package}.sdk.wiring.SdkGraph",
 ]
 
@@ -383,8 +390,8 @@ import {project_package}.sdk.wiring.SdkGraph
  * resources of a failed start are released exactly once: a phase's `Err`, and an unexpected
  * exception from a phase or from publishing the graph, which becomes `CoreStartFailed(INTERNAL)`.
  * Cancellation is rethrown untouched, and a `shutdown` that already moved `state` off `Starting`
- * wins: a later failure or core changes nothing but its own release. The start-up coroutine's
- * `finally` zeroes the database key on every path, a `shutdown` during the key read included.
+ * wins. A late candidate only releases its resources. CorePhase clears the key as create exits.
+ * The start-up coroutine clears it if handover never happens, including a cancelled read.
  *
  * Usage Context:
  * - `{Project}Sdk.initialize` and `shutdown`, the only callers of `start` and `shutdown`
@@ -562,10 +569,12 @@ internal object Bootstrap {
             is Outcome.Ok -> result.value
             is Outcome.Err -> return fail(result.error)
         }
-        when (val result = ComponentsPhase.run(appContext, bootstrapConfig.channels)) {
-            is Outcome.Ok -> Unit
-            is Outcome.Err -> return fail(result.error)
+        val installed = ComponentsPhase.run(
+            appContext, bootstrapConfig.channels, components.scope,
+        ) {
+            if (stateFlow.value == SdkState.Ready) graph?.kiosk?.screening else null
         }
+        if (installed is Outcome.Err) return fail(installed.error)
         components.scope.launch {
             runAsync(components, appContext, config, bootstrapConfig)
         }
@@ -762,8 +771,9 @@ internal object Bootstrap {
     ) {
         // Security rule: the one plaintext key buffer lives in this holder from the moment the
         // provider returns it. KeystorePhase parks it here on io before its block returns, because
-        // withContext drops that value when shutdown() cancels the start-up, so the finally below
-        // zeroes it on every path (secrets-and-keystore.toml [database_key].handover).
+        // withContext can discard the result on shutdown. CorePhase takes ownership only at
+        // create. Until then the outer finally protects every exit, including a cancelled read
+        // (secrets-and-keystore.toml [database_key].handover).
         val keyHolder = AtomicReference<ByteArray?>(null)
         var ownedCore: CirculationCoreContract? = null
         try {
@@ -779,20 +789,16 @@ internal object Bootstrap {
             }
             val built = try {
                 // The Keystore unwrap and blob read block, so run them on io (threading.toml).
-                val databaseKey: ByteArray = when (
-                    val result = KeystorePhase.run(config, components.dispatchers.io, keyHolder)
-                ) {
-                    is Outcome.Ok -> result.value
-                    is Outcome.Err -> return failAsync(result.error)
-                }
+                val read = KeystorePhase.run(config, components.dispatchers.io, keyHolder)
+                if (read is Outcome.Err) return failAsync(read.error)
                 when (val result = NativeLibraryPhase.run()) {
                     is Outcome.Ok -> Unit
                     is Outcome.Err -> return failAsync(result.error)
                 }
-                CorePhase.run(components, bootstrapConfig, coreConfig, databaseKey, context, calls)
+                CorePhase.run(components, bootstrapConfig, coreConfig, keyHolder, context, calls)
             } finally {
-                // Clear every reference to the borrowed key before handing the graph to main.
-                keyHolder.get()?.fill(0)
+                // Only a failure before handover can leave a key here.
+                keyHolder.getAndSet(null)?.fill(0)
             }
             when (built) {
                 is Outcome.Ok -> {
@@ -1495,8 +1501,8 @@ internal object ScopePhase : BootstrapPhase {
 Declares ComponentsPhase, the fourth and last synchronous start-up phase, which registers each
 module's component service before initialize returns, so an accessibility service, notification
 listener or call-screening service the system binds at boot finds a filled registry instead of an
-empty one. It receives the application context and the NotificationChannelConfig, registers through
-the module factories such as DeviceFactory.installComponents, and never touches the core. Its second
+empty one. It receives the application context, channels, SDK scope and live relay provider.
+DeviceFactory.installComponents stores the service without resolving the provider. Its second
 entry point, detachAll, clears every registry on shutdown and on a failed start, after the scope was
 cancelled and before the core closes, so a component bound later finds the empty slot.
 
@@ -1527,9 +1533,13 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.bootstrap
 
+import kotlinx.coroutines.CoroutineScope
+
 import android.content.Context
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kiosk.application.orchestration.services.CallScreeningRelayService
 import {project_package}.sdk.kiosk.infrastructure.services.factories.DeviceFactory
 import {project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig
 
@@ -1538,8 +1548,8 @@ import {project_package}.sdk.lending.infrastructure.models.config.NotificationCh
  *
  * Purpose: Registers each module's component service before `initialize` returns, so an
  * accessibility service, notification listener or call-screening service the system binds at boot
- * finds a filled registry instead of an empty one. It receives the application context and the
- * NotificationChannelConfig, registers through the module factories, and never touches the core;
+ * finds a filled registry. The factory takes a provider that yields no relay outside Ready.
+ * Registration needs neither a core nor a consent reader and performs no native work.
  * `detachAll` clears every registry on shutdown and on a failed start.
  *
  * Responsibilities:
@@ -1579,7 +1589,13 @@ internal object ComponentsPhase : BootstrapPhase {
     public fun run(
         context: Context,
         channels: NotificationChannelConfig,
-    ): BootstrapOutcome<Unit> { ... }
+        scope: CoroutineScope,
+        readyRelay: () -> CallScreeningRelayService?,
+    ): BootstrapOutcome<Unit> {
+        DeviceFactory.installComponents(readyRelay, scope, context)
+        // Register the generated lending components with channels and the same SDK scope.
+        return Outcome.Ok(Unit)
+    }
 
     /**
      * Clears every module's component registry; idempotent and safe before `run`.
@@ -1641,14 +1657,13 @@ Declares KeystorePhase, the first asynchronous start-up phase, which Bootstrap l
 scope once the synchronous phases passed. It obtains the database key through the keystore
 capability's KeyProvider on the injected io dispatcher, which unwraps the Keystore-wrapped key off
 the main thread, parks the plaintext bytes in Bootstrap's key holder before its io block returns
-and returns them in BootstrapOutcome<ByteArray>. withContext drops the block's value when
-shutdown() cancels the start-up, so the holder, not the return value, carries the ownership:
-Bootstrap owns that one buffer, CorePhase borrows it for create, and Bootstrap's finally zeroes it
-on every path. An unusable Keystore becomes KeystoreUnavailable, which ends the start-up in Failed;
-the phase writes the one INFO line through SdkLog and never logs a byte of the key.
+and returns only a status. CorePhase takes and zeroes the buffer around native creation.
+Bootstrap clears any key left in the holder if startup fails or cancellation discards the result.
+An unusable Keystore becomes KeystoreUnavailable, which ends startup in Failed. The phase
+writes the one INFO line through SdkLog and never logs a byte of the key.
 
 ## Provides
-- The database key bytes for CorePhase, parked in Bootstrap's holder, which Bootstrap zeroes
+- The database key bytes for CorePhase, parked in Bootstrap's holder until handover
 - KeystoreUnavailable when the Keystore cannot supply the key
 
 ## Phases
@@ -1688,10 +1703,9 @@ import {project_package}.sdk.shared.common.api.params.SdkConfig
  *
  * Purpose: Obtains the database key through the keystore capability's KeyProvider on the injected
  * io dispatcher, which unwraps the Keystore-wrapped key off the main thread, parks the plaintext
- * bytes in Bootstrap's key holder before the io block returns and returns them too. withContext
- * drops the block's value when shutdown() cancels the start-up, so the holder carries the
- * ownership: Bootstrap owns that one buffer, CorePhase borrows it for create, and Bootstrap's
- * finally zeroes it on every path, a cancelled read included. An unusable Keystore becomes
+ * bytes in Bootstrap's holder and returns only a status. CorePhase takes the buffer for create
+ * and zeroes it immediately afterwards. If shutdown cancels the read before handover, Bootstrap
+ * clears the holder. An unusable Keystore becomes
  * KeystoreUnavailable, which ends the start-up in Failed; the phase never logs a byte of the key.
  *
  * Responsibilities:
@@ -1727,18 +1741,23 @@ internal object KeystorePhase : BootstrapPhase {
     /** "keystore", the phase's diagnostic name. */
     public override val phaseName: String = "keystore"
 
-    /** Reads the database key on `io` into Bootstrap's `keyHolder`, which Bootstrap zeroes. */
+    /** Reads the database key on `io` into Bootstrap's `keyHolder` for CorePhase. */
     public suspend fun run(
         config: SdkConfig,
         io: CoroutineDispatcher,
         keyHolder: AtomicReference<ByteArray?>,
-    ): BootstrapOutcome<ByteArray> = withContext(io) {
+    ): BootstrapOutcome<Unit> = withContext(io) {
         // The KeyProvider read: an Err is KeystoreUnavailable, and no byte of the key is logged.
         val read: BootstrapOutcome<ByteArray> = ...
         // Security rule: parked in the caller's holder before this block returns, because
         // withContext drops the block's value when shutdown() cancels the start-up.
-        if (read is Outcome.Ok) keyHolder.set(read.value)
-        read
+        when (read) {
+            is Outcome.Err -> read
+            is Outcome.Ok -> {
+                keyHolder.set(read.value)
+                Outcome.Ok(Unit)
+            }
+        }
     }
 }
 
@@ -1826,10 +1845,9 @@ internal object NativeLibraryPhase : BootstrapPhase {
 /*
 # CorePhase
 Declares CorePhase, the last asynchronous start-up phase, which runs on the SDK scope once the key
-and the native library are ready. It builds the CoreEventRelayService the generated callback binds
-to, borrows the database key into the keyed CoreConfig, creates the core through UniffiCoreFactory
-and, only once the core exists, builds the immutable SdkGraph with SdkGraph.build. A refused create
-becomes CoreStartFailed with the core's registry code; if building the graph throws, the phase
+and the native library are ready. It builds the controller and event relay before native creation,
+clears the borrowed key as create exits, then builds the graph with both callbacks and the guarded
+core. It maps a refused create to BootstrapError. If building the graph throws, the phase
 closes the core it owns before rethrowing, so no core outlives a failed start. Bootstrap then
 publishes the graph and sets Ready.
 
@@ -1860,26 +1878,31 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.bootstrap
 
+import java.util.concurrent.atomic.AtomicReference
+
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
 import android.content.Context
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kiosk.infrastructure.services.factories.DeviceFactory
 import {project_package}.sdk.lending.application.orchestration.services.CoreEventRelayService
+import {project_package}.sdk.shared.core.domain.errors.CoreError
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreConfig
+import {project_package}.sdk.shared.core.infrastructure.services.factories.UniffiCoreFactory
+import {project_package}.sdk.shared.observability.domain.LogSinkContract
 import {project_package}.sdk.wiring.SdkGraph
 
 /**
  * The last start-up phase: creates the core and builds the SdkGraph.
  *
- * Purpose: Builds the CoreEventRelayService the generated callback binds to, borrows the database
- * key into the keyed CoreConfig, creates the core through UniffiCoreFactory and, only once the core
- * exists, builds the immutable SdkGraph. A refused create becomes CoreStartFailed with the core's
- * registry code; if building the graph throws, the phase closes the core it owns before rethrowing,
- * so no core outlives a failed start.
+ * Purpose: Prepare both callback services before native creation and reuse them in the graph.
+ * Take the borrowed key only for create and wipe it before mapping a failure, building the graph
+ * or closing an unbound handle. The graph receives only the guarded core.
  *
  * Responsibilities:
  * - Create the core with the keyed config
@@ -1893,8 +1916,8 @@ import {project_package}.sdk.wiring.SdkGraph
  * Lifecycle: A process-lifetime object: `run` executes once per process inside the start-up
  * sequence, and nothing it built is kept here except what the phase documents.
  *
- * Error Handling: A refused create is CoreStartFailed; a failed graph build closes the core and
- * rethrows.
+ * Error Handling: Map a refused create to BootstrapError. Close the core and rethrow on a
+ * failed graph build.
  *
  * Usage Context:
  * - `Bootstrap.runAsync`, last, before `publish`
@@ -1918,20 +1941,45 @@ internal object CorePhase : BootstrapPhase {
         components: ScopeComponents,
         config: BootstrapConfig,
         coreConfig: CoreConfig,
-        databaseKey: ByteArray,
+        keyHolder: AtomicReference<ByteArray?>,
         context: Context,
         calls: CoreCalls,
     ): BootstrapOutcome<SdkGraph> {
-        // The generated native factory setup binds this relay to the callback before create.
-        val eventRelay: CoreEventRelayService = ...
-        // The keyed config borrows databaseKey for create; Bootstrap zeroises that one buffer.
-        val keyedConfig: CoreConfig = coreConfig.withDatabaseKey(databaseKey)
-        // Return the mapped BootstrapError on creation failure; a successful core is now owned
-        // here.
-        val core: CirculationCoreContract = ...
+        val controller = DeviceFactory.createController(
+            context, config.isWear, components.dispatchers,
+        )
+        val eventRelay: CoreEventRelayService = ... // SDK scope and injected kernel clock
+        val logSink: LogSinkContract = ... // Installed by ObservabilityPhase
+        val databaseKey = checkNotNull(keyHolder.getAndSet(null))
+        val created = try {
+            UniffiCoreFactory.create(
+                coreConfig.withDatabaseKey(databaseKey), controller, eventRelay, logSink,
+                components.dispatchers,
+            )
+        } finally {
+            databaseKey.fill(0)
+        }
+        val core: CirculationCoreContract = when (created) {
+            is Outcome.Ok -> created.value
+            is Outcome.Err -> {
+                val error = created.error
+                val failure = when (error) {
+                    is CoreError.InvalidConfig -> BootstrapError.InvalidConfig(error.field)
+                    is CoreError.Conflict -> if (error.code == ErrorCodes.CORE_ALREADY_CREATED) {
+                        BootstrapError.AlreadyInitialised
+                    } else {
+                        BootstrapError.CoreStartFailed(error.code)
+                    }
+                    is CoreError.Incompatible -> BootstrapError.CoreIncompatible
+                    else -> BootstrapError.CoreStartFailed(error.code)
+                }
+                return Outcome.Err(failure)
+            }
+        }
         try {
             val guarded = calls.guard(core)
-            return Outcome.Ok(SdkGraph.build(components, guarded, context, config, eventRelay))
+            val graph = SdkGraph.build(components, guarded, context, config, eventRelay, controller)
+            return Outcome.Ok(graph)
         } catch (failure: Throwable) {
             calls.stop()
             withContext(NonCancellable) {

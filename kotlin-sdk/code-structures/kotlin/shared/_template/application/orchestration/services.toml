@@ -52,7 +52,7 @@ no dispatcher and no scope of its own: work that must hop uses an injected `Coro
 or the caller's coroutine. A service exposes mutable state only through read-only flows.
 CoreEventRelayService also owns the private coordination state listed in [properties].
 Use-case methods return `Outcome` and name their `PortError` or `ApplicationError` in the KDoc.
-Relay callbacks and delivery triggers return Unit.
+Event callbacks and delivery triggers return Unit. Screening returns a CallVerdict.
 """
 
 # ============================================================
@@ -62,7 +62,7 @@ Relay callbacks and delivery triggers return Unit.
 standard = []
 opt_in = ["@{Project}InternalApi when the service implements a contract across a project boundary"]
 notes = """
-None on the class by default. A service that the runtime constructs directly (a component service)
+None on the class by default. A service that the runtime or infrastructure project uses
 is `public` with `@{Project}InternalApi`, because the root calls it and the application project has
 no ABI dump. An `@RequiresApi` belongs on the adapter that touches the platform, never here.
 """
@@ -308,7 +308,7 @@ public class KioskControllerService(
     /** The TextEntryAllowedSpec every text entry must pass. */
     private val textEntryAllowed: TextEntryAllowedSpec,
     /** The one watch flag DeviceFactory computed. */
-    private val isWear: Boolean = false,
+    public val isWear: Boolean = false,
 ) : KioskControllerContract {
     /**
      * Reads the current screen as a flat, capped tree.
@@ -431,7 +431,7 @@ public class KioskControllerService(
 note = """
 The services the surface and component templates call: the account `SessionService` with the one
 member per account operation (`DefaultAccount` calls every member by name), the kiosk's
-`DeviceComponentService` with the one method its components call through the registry, and the
+`DeviceComponentService` with a live readiness check and consent-aware screening relay, and the
 three module services the graph holds. Their bodies are the generated part (blueprint §4.2
 `orchestration/services`).
 """
@@ -816,11 +816,9 @@ public class SessionService(
 /*
 # DeviceComponentService
 The kiosk component service in :sdk:kiosk:application: the one application service the system-bound
-components reach through DeviceComponentRegistry. Its only member today, screenCall, pushes an
-incoming call to the core through CirculationCoreContract and turns any core failure into
-CallVerdict.ALLOW, so a screened call is never blocked because the core failed. The class holds no
-state, names no platform type and is built by the kiosk module factory, which installs it in the
-registry during initialize so every component finds the same instance.
+components reach through DeviceComponentRegistry. DeviceFactory installs it synchronously with a
+provider for the published graph's call-screening relay. Until Ready and after shutdown the
+provider returns null, so an early or retained service can only answer ALLOW.
 
 ## Provides
 - DeviceComponentService in :sdk:kiosk:application
@@ -842,43 +840,35 @@ Related_tickets: N/A
 package {project_package}.sdk.kiosk.application.orchestration.services
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
-import {project_package}.sdk.kernel.models.types.results.getOrElse
-import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 import {project_package}.sdk.shared.core.domain.models.types.enums.CallVerdict
 import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
 
 /**
  * The application service the system-bound kiosk components reach through the registry.
  *
- * Purpose: Its one member, screenCall, pushes an incoming call to the core and turns any core
- * failure into CallVerdict.ALLOW, so a screened call is never blocked because the core failed. The
- * kiosk module factory builds it and installs it in DeviceComponentRegistry, so every component
- * finds the same instance.
+ * Purpose: Give the component a synchronous registration point before native creation.
  *
- * Dependencies:
- * - `core`: the CirculationCoreContract that screens the call
+ * Implements: No interface. The registry holds this service directly.
  *
- * Threading: Main-safe suspend member; the class holds no state.
+ * Dependencies: readyRelay reads the published graph on demand. Never retain its result.
  *
- * Use Case Responsibilities:
- * - Screen an incoming call through the core
- * - Answer the safe default when it cannot
+ * Threading: The readiness check is synchronous. Screening runs on the SDK scope.
  *
- * Domain Coordination: The core decides the CallVerdict; the service carries the IncomingCall and
- * maps the answer, applying no rule of its own.
+ * Use Case Responsibilities: Answer ALLOW outside Ready and delegate only to the live relay.
  *
- * Workflow Description: `screenCall` asks the core for a verdict and returns it, or ALLOW on a
- * failure.
+ * Domain Coordination: The relay requires current consent before asking for a core verdict.
  *
- * Error Handling: A core failure becomes the safe default, ALLOW, so a call is never lost.
+ * Workflow Description: Check readiness at callback entry and again when the worker runs.
  *
- * Ordering And Consistency: Each call is screened on its own; nothing is shared between calls.
+ * Error Handling: A missing relay or an expected failure means ALLOW.
  *
- * Redaction: The service logs nothing about the caller; the number never reaches a log line.
+ * Ordering And Consistency: Shutdown closes admission on the relay's guarded core first.
  *
- * Cancellation: Cooperative: it suspends only inside the core call.
+ * Redaction: Never log caller data.
  *
- * Testing Support: A JVM test drives it over a fake core and asserts the verdict and the default.
+ * Cancellation: Propagates to the component's exactly-once response handler.
+ *
+ * Testing Support: Exercise the same registered instance before, during and after Ready.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -892,15 +882,62 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class DeviceComponentService(
-    /** The CirculationCoreContract that screens the call. */
-    private val core: CirculationCoreContract,
+    /** Supplied at registration, resolves only while the SDK is Ready. */
+    private val readyRelay: () -> CallScreeningRelayService?,
 ) {
-    /**
-     * Asks the core for the verdict on `call` and answers CallVerdict.ALLOW whenever the core
-     * fails, so a call is never blocked by a core failure.
-     */
+    /** Check before copying caller data or scheduling work. */
+    public val isReady: Boolean
+        get() = readyRelay() != null
+
+    /** Resolve again after dispatch so a queued call cannot use a withdrawn graph. */
     public suspend fun screenCall(call: IncomingCall): CallVerdict =
-        core.screenCall(call).getOrElse { CallVerdict.ALLOW }
+        readyRelay()?.screenCall(call) ?: CallVerdict.ALLOW
+}
+
+// android/sdk/kiosk/application/src/main/kotlin/{project_package_path}/sdk/kiosk/application/orchestration/services/CallScreeningRelayService.kt
+package {project_package}.sdk.kiosk.application.orchestration.services
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
+import {project_package}.sdk.kernel.models.types.results.getOrElse
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
+import {project_package}.sdk.shared.core.domain.models.types.enums.CallVerdict
+import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
+
+/**
+ * Purpose: Forward caller data only with a fresh grant for the mapped screening purpose.
+ *
+ * Implements: No interface. DeviceComponentService is its only caller.
+ *
+ * Dependencies: The guarded core, the entry consent gate and the product's purpose mapping.
+ *
+ * Threading: Consent and screening run on the SDK scope within the component's deadline.
+ *
+ * Error Handling: Return ALLOW when either lookup fails. Cancellation propagates.
+ *
+ * Ordering And Consistency: Never cache a grant or retry a screening.
+ *
+ * Testing Support: Assert zero screening calls for an absent mapping or failed consent check.
+ */
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public class CallScreeningRelayService(
+    /** The same guarded contract used by every graph consumer. */
+    private val core: CirculationCoreContract,
+    /** The entry module's current consent reader. */
+    private val consentGate: ConsentGateContract,
+    /** Generated from product/contracts/kotlin-sdk-permissions.toml [gates].purpose_map. */
+    private val purpose: SharingPurpose?,
+) {
+    /** Unmapped, unknown, absent, withdrawn, stale or unreadable consent means ALLOW. */
+    internal suspend fun screenCall(call: IncomingCall): CallVerdict {
+        val mapped = purpose ?: return CallVerdict.ALLOW
+        if (mapped == SharingPurpose.UNKNOWN || !consentGate.isGranted(mapped)) {
+            return CallVerdict.ALLOW
+        }
+        return core.screenCall(call).getOrElse { CallVerdict.ALLOW }
+    }
 }
 
 // android/sdk/lending/application/src/main/kotlin/{project_package_path}/sdk/lending/application/orchestration/services/CirculationEventsContract.kt

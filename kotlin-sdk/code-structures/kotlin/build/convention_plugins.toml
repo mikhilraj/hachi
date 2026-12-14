@@ -1573,7 +1573,8 @@ import org.gradle.api.provider.Provider
  * never hide the same edge's `releaseApi` exposure, including in tests. Only library edges
  * already checked in production are elided from tests. Derived configurations also contribute
  * inherited project edges. A consumable java-api variant exposes every inherited project
- * edge regardless of its name. API tests cannot import the domain-bearing JVM fakes.
+ * edge regardless of its name. No consumable variant may export a fake project, even with a
+ * test prefix or runtime usage. API tests cannot import the domain-bearing JVM fakes.
  * AGP's variant-prefixed test classpaths carry test status only as
  * resolution-only consumers, never as additional places to declare fakes.
  * `checkDependencyOwners` parses `android/sdk/dependency-owners.toml` as typed TOML (a comment or
@@ -1705,7 +1706,8 @@ private val PLATFORM_STD: Set<String> = setOf(
 private val ANDROID_ONLY: Set<String> = setOf("org.jetbrains.kotlinx:kotlinx-coroutines-android")
 
 /**
- * Project inputs record configuration, kind, path, test status and compile exposure.
+ * Project inputs record configuration, kind, path, test status, compile exposure and
+ * outgoing consumability.
  * Library and local inputs use
  * `configuration|module|g:a` or `configuration|files|local`. Only libraries skip duplicate checks.
  */
@@ -1716,12 +1718,13 @@ private fun declaredDependencies(project: Project, android: Boolean): List<Strin
         .flatMap { configuration ->
             val name = configuration.name
             val usage = configuration.attributes.getAttribute(Usage.USAGE_ATTRIBUTE)?.name
-            val compileVariant = configuration.isCanBeConsumed &&
+            val outgoing = configuration.isCanBeConsumed
+            val compileVariant = outgoing &&
                 (usage == Usage.JAVA_API || name.endsWith("apiElements", ignoreCase = true))
             val exposed = compileVariant || name.endsWith("api", ignoreCase = true)
             val test = isTest(name) || (
                 android && !configuration.isCanBeDeclared && configuration.isCanBeResolved &&
-                    !configuration.isCanBeConsumed && ANDROID_TEST_CLASSPATH.matches(name)
+                    !outgoing && ANDROID_TEST_CLASSPATH.matches(name)
             )
             // Check every declaration, including processors and custom buckets. At a derived
             // classpath or outgoing variant, recheck inherited project edges in the consumer.
@@ -1732,7 +1735,8 @@ private fun declaredDependencies(project: Project, android: Boolean): List<Strin
             }
             dependencies.mapNotNull { dependency ->
                 when (dependency) {
-                    is ProjectDependency -> name to "project|${dependency.path}|$test|$exposed"
+                    is ProjectDependency ->
+                        name to "project|${dependency.path}|$test|$exposed|$outgoing"
                     is ExternalModuleDependency ->
                         name to "module|${dependency.group}:${dependency.name}"
                     // Edge case: a local jar has no coordinate; it is kept so the owner check
@@ -2182,10 +2186,16 @@ private fun edgeFailures(
     sharedPathFailure(projectPath)?.let(failures::add)
     declared.map { it.split('|') }
         .filter { (_, kind, _) -> kind == "project" }
-        .forEach { (configuration, _, to, test, exposed) ->
+        .forEach { edge ->
+            val (configuration, _, to) = edge
+            val (test, exposed, outgoing) = edge.drop(3)
             sharedPathFailure(to)?.let(failures::add)
             val reason = layerEdgeFailure(
-                projectPath, to, exposed.toBoolean(), android, test.toBoolean(),
+                projectPath, to,
+                exposed = exposed.toBoolean(),
+                outgoing = outgoing.toBoolean(),
+                android = android,
+                test = test.toBoolean(),
             )
             if (reason != null) failures += "$configuration $projectPath -> $to: $reason"
         }
@@ -2217,6 +2227,7 @@ private fun layerEdgeFailure(
     from: String,
     to: String,
     exposed: Boolean,
+    outgoing: Boolean,
     android: Boolean,
     test: Boolean,
 ): String? {
@@ -2225,7 +2236,7 @@ private fun layerEdgeFailure(
     return when {
         !to.startsWith(":sdk:") -> "only first-party SDK projects are allowed"
         from == to -> "a project cannot depend on itself"
-        exposed && to in TEST_PROJECTS -> "test fakes cannot be exported"
+        (outgoing || exposed) && to in TEST_PROJECTS -> "test fakes cannot be exported"
         exposed && from !in TEST_PROJECTS && (!isPublicProject(from) || !isPublicProject(to)) ->
             "an api dependency is allowed only between public SDK projects"
         // JVM fakes export domain contracts onto the consumer's compile classpath.

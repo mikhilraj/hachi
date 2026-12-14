@@ -134,6 +134,7 @@ android = [
 first_party = [
     "{project_package}.sdk.{module}.application.orchestration.services.{Module}ComponentService",
     "{project_package}.sdk.{module}.infrastructure.components.{Module}ComponentRegistry",
+    "{project_package}.sdk.shared.observability.application.LogEvent",
     "{project_package}.sdk.shared.observability.application.SdkLog",
 ]
 
@@ -195,7 +196,7 @@ It never parses a call log, stores a number or logs a caller detail; the decisio
 ## Provides
 - The onScreenCall bridge from the platform's Call to the core's screening push
 - The always-answer rule: ALLOW when the SDK is not ready, the core is late or consent is missing
-- No number parsing and no call log: the adapter maps the Call, the core decides
+- No call log access or storage of caller details
 
 ## Related Files
 - The registry the component reads: DeviceComponentRegistry.kt in this package
@@ -247,9 +248,8 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  * Purpose: Android binds this service for incoming calls the user's contacts do not cover while
  * the host holds `ROLE_CALL_SCREENING`, and expects the service to answer every call within the
  * platform's short deadline. The component does one thing: hand the `Call` to
- * `DeviceComponentService` through `DeviceComponentRegistry`, which pushes it to the core's
- * `CallScreeningApi.screenCall`, receives the `CallVerdict` and answers through
- * `CallScreeningContract`. When the registry is empty the SDK is not ready, so the component
+ * `DeviceComponentService` through `DeviceComponentRegistry`. Only a ready relay with a current
+ * consent grant may forward it to the guarded core. Without a ready service the component
  * answers `ALLOW` and returns: a call is never blocked or silenced because the SDK is starting, a
  * consent is missing, or the core did not answer before the deadline (§10 D31). It reads no call
  * log, stores no number and logs no caller detail.
@@ -276,9 +276,8 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  * - None of its own: the only state is the answered flag local to one onScreenCall, so two calls
  *   never share a response
  *
- * Threading: The system calls `onScreenCall` on a binder thread; the component hands the call to
- * the registry, which posts to the SDK scope and answers before the deadline. The component itself
- * holds no lock.
+ * Threading: The system calls `onScreenCall` on main. Consent and screening run on the SDK
+ * scope. The deadline and completion paths compete only on the main looper.
  *
  * Api Level: `CallScreeningService` and `ROLE_CALL_SCREENING` are API 29+, below the minSdk floor
  * of `min-sdk-and-api-levels.toml`, so no branch is needed.
@@ -305,13 +304,13 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  * Performance Characteristics: One coroutine launch and one main-loop post per call; the core's
  * screening call dominates and the deadline caps the wait at SCREEN_CALL_DEADLINE_MS.
  *
- * Testing Support: Robolectric drives onScreenCall with a fake DeviceComponentService: an empty
- * slot, a verdict in time and a core that never answers, asserting one respondToCall each time.
+ * Testing Support: Robolectric drives onScreenCall with fake gates and core. Assert one
+ * response for an empty slot, missing grant, late answer, timely verdict and shutdown.
  *
  * Usage Context:
  * - Declared in the kiosk manifest fragment and bound by the system for the call-screening role the
  *   host requested
- * - DeviceComponentService.screenCall is the only SDK code it calls
+ * - DeviceComponentService checks readiness and delegates to CallScreeningRelayService
  *
  * Related Types:
  * - IncomingCall, CallVerdict and CallerVerification in :sdk:shared:core:domain
@@ -332,9 +331,8 @@ internal class {Project}CallScreeningService : CallScreeningService() {
      * Screens one incoming call.
      *
      * Purpose: The system's one callback for a call outside the user's contacts. It resolves the
-     * registry slot and hands the call over with a deadline guard; when the slot is empty, the
-     * core times out or the scope cancels, `finally` still calls `respondToCall` with `ALLOW` so
-     * the phone keeps ringing, which is the safe default.
+     * registry slot and bounds consent and screening with one deadline. An empty slot,
+     * unavailable graph, timeout or cancellation still yields one ALLOW response.
      *
      * Parameters:
      * - `call`: the platform call, alive only for this callback
@@ -356,6 +354,10 @@ internal class {Project}CallScreeningService : CallScreeningService() {
         val scope: CoroutineScope? = DeviceComponentRegistry.scope
         if (service == null || scope == null) {
             SdkLog.warn(LogEvent.COMPONENT_NOT_INITIALISED)
+            respondToCall(call, CallResponse.Builder().build())
+            return
+        }
+        if (!service.isReady) {
             respondToCall(call, CallResponse.Builder().build())
             return
         }
@@ -383,7 +385,7 @@ internal class {Project}CallScreeningService : CallScreeningService() {
             } finally {
                 main.post {
                     main.removeCallbacks(deadline)
-                    answerOnce(response)
+                    answerOnce(if (service.isReady) response else allow)
                 }
             }
         }.invokeOnCompletion { failure ->

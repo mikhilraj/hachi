@@ -188,17 +188,17 @@ output_example = """
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/wiring/DeviceWiring.kt
 /*
 # DeviceWiring
-Declares DeviceWiring, the runtime's one door into the kiosk module, in :sdk:runtime. During
+Declares DeviceWiring, the kiosk module's graph wiring in :sdk:runtime. During
 CorePhase, SdkGraph.build calls its build once the core exists: the wiring calls
-DeviceFactory.create, which builds every kiosk adapter, the KioskControllerService the core's
-callback calls and the OverlayService, and then DeviceSurfaceFactory.create, which builds the public
+DeviceFactory.create, which reuses the pre-created controller and adds the screening relay and
+OverlayService, and then DeviceSurfaceFactory.create, which builds the public
 Overlay around that service. The runtime therefore names no adapter and no Default class, both
 internal to their projects. The wiring owns no business rule, stores no Activity and holds only the
 application context.
 
 ## Provides
 - The DeviceComponents the infrastructure factory built behind its project boundary
-- The KioskControllerService the callback registers and OverlayService for EventsWiring
+- The native callback controller, the screening relay and OverlayService for EventsWiring
 - The Overlay surface the api factory built, ready for the root to expose
 
 ## Architecture Layer: composition root
@@ -225,6 +225,7 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
 import {project_package}.sdk.kiosk.api.surface.DeviceSurfaceFactory
 import {project_package}.sdk.kiosk.api.surface.Overlay
+import {project_package}.sdk.kiosk.application.orchestration.services.CallScreeningRelayService
 import {project_package}.sdk.kiosk.application.orchestration.services.KioskControllerService
 import {project_package}.sdk.kiosk.application.orchestration.services.OverlayService
 import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
@@ -236,11 +237,9 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
 /**
  * Wires the kiosk module by calling its factories.
  *
- * Purpose: The one place the runtime reaches the kiosk module. It calls `DeviceFactory.create`, the
- * `public @{Project}InternalApi` factory that `:sdk:kiosk:infrastructure` exposes, which constructs
- * the node-tree, screenshot, gesture, text-input, notification and overlay adapters, defers the
- * text-input strategy to each entry and the overlay strategy to each render, and builds
- * `KioskControllerService` and `OverlayService`. It then calls `DeviceSurfaceFactory.create`, the
+ * Purpose: Calls `DeviceFactory.create` with the same controller that CorePhase supplied to
+ * native creation. The factory adds the consent-aware screening relay and overlay service,
+ * deferring the overlay strategy to each render. It then calls `DeviceSurfaceFactory.create`, the
  * factory `:sdk:kiosk:api` exposes, which constructs the internal `DefaultOverlay` around that
  * service. The runtime therefore names no adapter and no `Default{Noun}`: both are internal to
  * their Gradle projects. The system-bound components are registered earlier, by `ComponentsPhase`
@@ -248,13 +247,14 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
  * Activity, only the application context the factory takes.
  *
  * Responsibilities:
- * - Call `DeviceFactory.create` once with the scope, core, context, accessibility provider, watch
- *   flag, overlay config, dispatchers and both entry gates
+ * - Call `DeviceFactory.create` once with the scope, core, context, accessibility provider,
+ *   controller, overlay config, dispatchers and both entry gates
  * - Call `DeviceSurfaceFactory.create` once around the overlay service
- * - Expose the controller, the overlay service and the overlay surface
+ * - Expose the controller, the screening relay, the overlay service and the overlay surface
  *
  * Properties:
  * - `controller`: the `KioskControllerService` the core's callback calls
+ * - `screening`: the relay available to the component service only through the Ready graph
  * - `overlayService`: the `OverlayService` `EventsWiring` forwards events to
  * - `overlay`: the public `Overlay` surface built by the api project's factory
  *
@@ -263,9 +263,8 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
  * - `core`: the `CirculationCoreContract` the capture service pushes into
  * - `context`: the application context the platform adapters need
  * - `accessibility`: the `DeviceFactory.accessibilityService` provider; Android creates the
- *   component after `initialize`, so the wiring passes a provider and the factory's text-input
- *   delegate reads it on each entry, using a service that attached after wiring
- * - `isWear`: the host flag, OR-ed with `FEATURE_WATCH` in `DeviceFactory` for the W2 gate
+ *   component after `initialize`, so the overlay delegate reads it on each render
+ * - `controller`: the native callback target carrying the effective watch flag
  * - `dispatchers`: main, screenReader and io from the injected SdkDispatchers
  *
  * Threading: Built on the SDK scope's default dispatcher inside `CorePhase`; its properties are
@@ -301,8 +300,8 @@ internal class DeviceWiring(
     private val core: CirculationCoreContract,
     /** The application context the platform adapters need. */
     private val context: Context,
-    /** The host flag, OR-ed with FEATURE_WATCH in DeviceFactory. */
-    private val isWear: Boolean,
+    /** The instance already passed to native creation. */
+    controller: KioskControllerService,
     overlayConfig: OverlayConfig,
     dispatchers: SdkDispatchers,
     permissionGate: PermissionGateContract,
@@ -314,7 +313,7 @@ internal class DeviceWiring(
         core = core,
         context = context,
         accessibility = DeviceFactory::accessibilityService,
-        isWear = isWear,
+        controller = controller,
         overlayConfig = overlayConfig,
         dispatchers = dispatchers,
         permissionGate = permissionGate,
@@ -323,6 +322,9 @@ internal class DeviceWiring(
 
     /** The controller the core's callback calls. */
     public val controller: KioskControllerService = components.controller
+
+    /** Read through the component service's provider only while Ready. */
+    public val screening: CallScreeningRelayService = components.screening
 
     /** The overlay service `EventsWiring` forwards events to. */
     public val overlayService: OverlayService = components.overlayService
@@ -340,7 +342,7 @@ internal class DeviceWiring(
      * DeviceSurfaceFactory once the core exists, so the graph names one entry point per module.
      *
      * Construction Rules:
-     * - Takes both entry gates, scope, core, context, watch flag, overlay config and dispatchers
+     * - Takes both entry gates, scope, core, context, controller, overlay config and dispatchers
      * - Builds nothing before the core exists
      *
      * Visibility: Internal to `:sdk:runtime`; only `SdkGraph.build` calls it.
@@ -358,7 +360,7 @@ internal class DeviceWiring(
             scope: CoroutineScope,
             core: CirculationCoreContract,
             context: Context,
-            isWear: Boolean,
+            controller: KioskControllerService,
             overlayConfig: OverlayConfig,
             dispatchers: SdkDispatchers,
             permissionGate: PermissionGateContract,
@@ -367,7 +369,7 @@ internal class DeviceWiring(
             scope = scope,
             core = core,
             context = context,
-            isWear = isWear,
+            controller = controller,
             overlayConfig = overlayConfig,
             dispatchers = dispatchers,
             permissionGate = permissionGate,

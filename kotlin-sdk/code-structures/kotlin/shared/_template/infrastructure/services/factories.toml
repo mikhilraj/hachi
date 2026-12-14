@@ -52,9 +52,9 @@ notes = """
 The factory is an `object`: it has no state, so the wiring does not construct it. Every builder
 takes the config it needs as a parameter, never a global. The function returns the platform object
 or a small `Outcome` when a `POST_NOTIFICATIONS` denial can fail it; it never starts an Activity
-and never stores the `Context` it was given. `{Module}Factory.create` is the one
-function `:sdk:runtime` calls; it returns `{Module}Components`, whose properties are typed as the
-application services and domain contracts the api factory needs, never as an adapter.
+and never stores the `Context` it was given. `{Module}Factory.create` returns
+`{Module}Components` with application services and domain contracts, never adapters. DeviceFactory
+also installs the early component service and builds the core-independent controller before create.
 """
 
 # ============================================================
@@ -92,7 +92,8 @@ a stored builder would carry one notification's content into the next.
 notes = """
 One `create` per object family, plus a `private` helper when a builder sets many fields. No
 `suspend` (a builder allocates and posts, it does not wait) and no `close`. A create function that
-can fail returns `Outcome<T, PortError>`; a notification post that the platform refuses is
+can fail returns `Outcome<T, PortError>` for platform work or `Outcome<T, CoreError>` for the
+shared core bridge. For example, a notification post that the platform refuses is
 `PortError.Denied` when the `POST_NOTIFICATIONS` permission is missing.
 """
 
@@ -489,7 +490,7 @@ module_factory_example = """
 // infrastructure/services/factories/DeviceComponents.kt
 /*
 # DeviceComponents.kt (module factory result)
-The bundle DeviceFactory.create returns to :sdk:runtime: the kiosk module's KioskControllerService
+DeviceFactory.create returns the existing KioskControllerService with the CallScreeningRelayService
 and OverlayService, typed as application services so the runtime and the api surface factory never
 see an adapter. It lives in :sdk:kiosk:infrastructure because only this project may construct the
 adapters behind those services; the class itself is a plain holder with an internal-API constructor,
@@ -497,8 +498,7 @@ so only the factory creates one and a host can never assemble a graph by hand. T
 the bundle until it invokes the main-thread overlay teardown at release.
 
 ## Provides
-- DeviceComponents: the controller and overlay services that DeviceFactory.create builds for the
-  runtime wiring
+- DeviceComponents: the native callback controller, screening relay and overlay service
 
 ## Related Files
 - The factory that builds it: services/factories/DeviceFactory.kt
@@ -526,14 +526,15 @@ Related_tickets: N/A
 package {project_package}.sdk.kiosk.infrastructure.services.factories
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kiosk.application.orchestration.services.CallScreeningRelayService
 import {project_package}.sdk.kiosk.application.orchestration.services.KioskControllerService
 import {project_package}.sdk.kiosk.application.orchestration.services.OverlayService
 
 /**
- * The bundle the runtime holds; two services and the overlay teardown, never adapters.
+ * The bundle the runtime holds; three services and the overlay teardown, never adapters.
  *
- * Purpose: The result of DeviceFactory.create: the two application services the kiosk module wiring
- * hands to the api surface factory. Both are typed as application services, so :sdk:runtime and
+ * Purpose: The result of DeviceFactory.create. Only the overlay service goes to the surface
+ * factory. All three services hide their adapters, so :sdk:runtime and
  * :sdk:kiosk:api never name an adapter, a platform object or the registry, and the constructor is
  * @{Project}InternalApi, so only the factory inside :sdk:kiosk:infrastructure can create one. The
  * closeOverlay callback releases the exact hosts those services use.
@@ -542,16 +543,17 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
  * - No interface: a final holder class
  *
  * Responsibilities:
- * - Carry the controller and the overlay service from the factory to the runtime wiring, typed as
+ * - Carry the controller, relay and overlay from the factory to the runtime wiring, typed as
  *   application services
  *
  * Constructor Dependencies:
- * - controller: KioskControllerService, the device-control service the factory built
+ * - controller: the same KioskControllerService passed to native creation
+ * - screening: the consent-aware relay over the guarded core
  * - overlayService: OverlayService, the overlay service over the chosen overlay host
  * - closeOverlay: main-thread teardown for both strategies, a no-op on watches
  *
  * Properties:
- * - controller, overlayService and closeOverlay: immutable references
+ * - controller, screening, overlayService and closeOverlay: immutable references
  *
  * Threading: Immutable after construction, so any thread may read it; the services it holds
  * document their own threading.
@@ -562,21 +564,21 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
  * - None: construction only stores references and cannot fail
  *
  * Invariants:
- * - Both services come from the same DeviceFactory.create call and share its watch flag
+ * - The overlay uses the existing controller's effective watch flag
  *
  * Lifecycle: Created once per initialize by DeviceFactory.create and released with the graph on
  * shutdown.
  *
- * Performance Characteristics: Three references; no allocation beyond the holder itself.
+ * Performance Characteristics: Four references; no allocation beyond the holder itself.
  *
  * Testing Support: A test reads the controller and overlay service from a factory call, as the
  * Robolectric kiosk tests do.
  *
  * Usage Context:
- * - DeviceFactory.create returns it; the kiosk module wiring in :sdk:runtime reads both properties
+ * - DeviceFactory.create returns it; the kiosk module wiring in :sdk:runtime reads the bundle
  *
  * Related Types:
- * - KioskControllerService and OverlayService
+ * - KioskControllerService, CallScreeningRelayService and OverlayService
  * - DeviceFactory
  *
  * Created_on: 22nd-Oct-2026
@@ -593,6 +595,8 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
 public class DeviceComponents @{Project}InternalApi constructor(
     /** KioskControllerService, the device-control service the core drives. */
     public val controller: KioskControllerService,
+    /** Only available to the early component service through the Ready graph. */
+    public val screening: CallScreeningRelayService,
     /** OverlayService, the overlay service over the chosen overlay host. */
     public val overlayService: OverlayService,
     /** Synchronously releases both window strategies on main, even after scope cancellation. */
@@ -604,9 +608,9 @@ public class DeviceComponents @{Project}InternalApi constructor(
 /*
 # DeviceFactory.kt (module factory)
 The kiosk module's one cross-project factory and the only door from :sdk:runtime into
-:sdk:kiosk:infrastructure. create builds every internal adapter and the two application services
-behind the project boundary, decides once whether the device is a watch, and wires the per-render
-overlay and per-entry text-input delegates that read the live accessibility service.
+:sdk:kiosk:infrastructure. createController builds the native callback target and computes the
+watch flag before native creation. create reuses both when building the core-dependent services.
+The per-render overlay and per-entry text-input delegates read the live accessibility service.
 installComponents and detachComponents fill and clear DeviceComponentRegistry for ComponentsPhase.
 The file names no business rule: every decision belongs to the core or to the domain services the
 factory constructs.
@@ -662,6 +666,7 @@ import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.models.types.identifiers.RunId
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
+import {project_package}.sdk.kiosk.application.orchestration.services.CallScreeningRelayService
 import {project_package}.sdk.kiosk.application.orchestration.services.DeviceComponentService
 import {project_package}.sdk.kiosk.application.orchestration.services.KioskControllerService
 import {project_package}.sdk.kiosk.application.orchestration.services.OverlayService
@@ -689,9 +694,9 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
 /**
  * The kiosk module's one cross-project factory.
  *
- * Purpose: The only door from `:sdk:runtime` into `:sdk:kiosk:infrastructure`. `create` builds
- * every internal adapter and the two application services behind the project boundary, so the
- * runtime names no adapter. It decides once whether the device is a watch (`isWear` or the
+ * Purpose: The only door from `:sdk:runtime` into `:sdk:kiosk:infrastructure`. `createController`
+ * builds the core-independent callback target. `create` adds the relay and overlay once the
+ * core exists. The factory decides once whether the device is a watch (`isWear` or the
  * platform's `FEATURE_WATCH`) and hands that one flag to the controller and to the overlay
  * wiring, so a watch answers `Unsupported` and never draws an overlay window. The phone overlay
  * and the text input are chosen per call from the live accessibility service, because Android
@@ -703,22 +708,22 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
  *   infrastructure declaration the runtime names
  *
  * Responsibilities:
- * - Build the screen reader, screenshot, gesture, text-input and reply adapters and the two
- *   application services in one create call
+ * - Build the screen reader, screenshot, gesture, text-input and reply adapters before
+ *   native creation, then use the guarded core for screening and overlay stop
  * - Choose the overlay on every render and the text input on every entry
  * - Forward install and reset to DeviceComponentRegistry for ComponentsPhase
  *
  * Constructor Dependencies:
- * - None: a Kotlin object; create takes the scope, core, context, accessibility provider, watch
- *   flag, overlay config and injected dispatchers as parameters
+ * - None: a Kotlin object; create takes the scope, guarded core, context, accessibility provider,
+ *   controller, overlay config, injected dispatchers and both entry gates
  *
  * Properties:
  * - None: the factory keeps no state; the delegates it builds hold the accessibility provider for
  *   their own lifetime
  *
- * Threading: create, installComponents and detachComponents run on the caller's thread during
- * initialize and shutdown; the delegates it builds switch to the injected main dispatcher for every
- * platform call.
+ * Threading: createController and create run on the SDK worker. Registration and detachment
+ * run synchronously on the caller's thread. The delegates use the injected main dispatcher
+ * for platform calls.
  *
  * Api Level: The overlay delegate reaches the API 34+ surface path or the API 30-33 dialog through
  * AccessibilityOverlayAdapter; the factory itself branches only on API 33 for the package-info
@@ -742,12 +747,11 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
  * text-input delegates with and without a connected service.
  *
  * Usage Context:
- * - The kiosk module wiring and ComponentsPhase in :sdk:runtime, the only callers outside this
- *   project
+ * - CorePhase, the kiosk module wiring and ComponentsPhase in :sdk:runtime
  *
  * Related Types:
  * - DeviceComponents, DeviceComponentRegistry and OverlayHostContract
- * - KioskControllerService and OverlayService
+ * - KioskControllerService, CallScreeningRelayService and OverlayService
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -810,8 +814,10 @@ public object DeviceFactory {
      * - create, which receives it as the accessibility provider
      *
      * Examples:
+     * val controller = DeviceFactory.createController(context, isWear, dispatchers)
+     * // Supply controller at native creation and wrap the returned core before wiring.
      * val graph = DeviceFactory.create(
-     *     scope, core, context, DeviceFactory::accessibilityService, isWear, config,
+     *     scope, core, context, DeviceFactory::accessibilityService, controller, config,
      *     dispatchers, entry.permissionGate, entry.consentGate,
      * )
      *
@@ -836,7 +842,7 @@ public object DeviceFactory {
      * that is still unbinding asks again from its disconnect.
      *
      * Parameters:
-     * - service: the DeviceComponentService the components call
+     * - readyRelay: a live lookup of the published graph's relay, null outside Ready
      * - scope: the SDK scope the components post work on
      * - context: the application context that names the listener component
      *
@@ -879,7 +885,7 @@ public object DeviceFactory {
      * - ComponentsPhase
      *
      * Examples:
-     * DeviceFactory.installComponents(componentService, sdkScope, context)
+     * DeviceFactory.installComponents(readyRelay, sdkScope, context)
      * check(DeviceComponentRegistry.service != null)
      *
      * Created_on: 22nd-Oct-2026
@@ -892,11 +898,11 @@ public object DeviceFactory {
      * Related_tickets: N/A
      */
     public fun installComponents(
-        service: DeviceComponentService,
+        readyRelay: () -> CallScreeningRelayService?,
         scope: CoroutineScope,
         context: Context,
     ) {
-        DeviceComponentRegistry.install(service, scope, context)
+        DeviceComponentRegistry.install(DeviceComponentService(readyRelay), scope, context)
     }
 
     /**
@@ -965,17 +971,43 @@ public object DeviceFactory {
         DeviceComponentRegistry.reset()
     }
 
-    /**
-     * Builds every internal kiosk adapter, the KioskControllerService the core drives and the
-     * OverlayService, deciding once whether the device is a watch; the runtime's DeviceWiring is
-     * its only caller, with the injected SdkDispatchers.
-     */
+    /** Build the callback target once on the CorePhase worker, before a core exists. */
+    public fun createController(
+        context: Context,
+        isWear: Boolean,
+        dispatchers: SdkDispatchers,
+    ): KioskControllerService {
+        val accessibility = DeviceFactory::accessibilityService
+        // Business rule: one watch flag, computed once, for the controller and the overlay (W2).
+        val watch: Boolean = isWear ||
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_WATCH)
+        val screenReader = NodeTreeReaderAdapter(
+            dispatchers = dispatchers,
+            rootProvider = { accessibility()?.rootInActiveWindow },
+        )
+        val screenshot = ScreenshotAdapter(accessibility, dispatchers)
+        return KioskControllerService(
+            screenReader = screenReader,
+            screenshot = screenshot,
+            gestures = GestureAdapter(screenReader, dispatchers.main),
+            textInput = textInput(accessibility, screenReader, dispatchers.main),
+            reply = NotificationReplyAdapter(
+                context = context,
+                timeoutMs = DeviceInfrastructureConstants.GESTURE_TIMEOUT_MS,
+                io = dispatchers.io,
+            ),
+            textEntryAllowed = TextEntryAllowedSpec(),
+            isWear = watch,
+        )
+    }
+
+    /** Build the remaining services on the SDK worker over the graph's guarded core. */
     public fun create(
         scope: CoroutineScope,
         core: CirculationCoreContract,
         context: Context,
         accessibility: () -> AccessibilityService?,
-        isWear: Boolean,
+        controller: KioskControllerService,
         overlayConfig: OverlayConfig,
         dispatchers: SdkDispatchers,
         permissionGate: PermissionGateContract,
@@ -983,16 +1015,8 @@ public object DeviceFactory {
     ): DeviceComponents {
         // Inject permissionGate and consentGate into each generated capture service and
         // consentGate into each passive relay. Keep these checks off the core callback stack.
-        val screenReader = NodeTreeReaderAdapter(
-            dispatchers = dispatchers,
-            rootProvider = { accessibility()?.rootInActiveWindow },
-        )
-        val screenshot = ScreenshotAdapter(accessibility, dispatchers)
         val stopRun: (RunId) -> Unit = { runId -> scope.launch { core.cancelRun(runId) } }
-        // Business rule: one watch flag, computed once, for the controller and the overlay (W2).
-        val watch: Boolean = isWear ||
-            context.packageManager.hasSystemFeature(PackageManager.FEATURE_WATCH)
-        val phoneHost = if (watch) {
+        val phoneHost = if (controller.isWear) {
             null
         } else {
             DeferredOverlayHost(
@@ -1012,21 +1036,12 @@ public object DeviceFactory {
                 alertWindowAllowed = { alertWindowAllowed(context) },
             )
         }
-        val controller = KioskControllerService(
-            screenReader = screenReader,
-            screenshot = screenshot,
-            gestures = GestureAdapter(screenReader, dispatchers.main),
-            textInput = textInput(accessibility, screenReader, dispatchers.main),
-            reply = NotificationReplyAdapter(
-                context = context,
-                timeoutMs = DeviceInfrastructureConstants.GESTURE_TIMEOUT_MS,
-                io = dispatchers.io,
-            ),
-            textEntryAllowed = TextEntryAllowedSpec(),
-            isWear = watch,
-        )
         return DeviceComponents(
             controller = controller,
+            // Generate the call-screening purpose from the access map in
+            // product/contracts/kotlin-sdk-permissions.toml [gates].purpose_map.
+            // The library has no such mapping. Never substitute a run purpose.
+            screening = CallScreeningRelayService(core, consentGate, purpose = null),
             overlayService = OverlayService(phoneHost ?: WatchOverlay, scope),
             closeOverlay = { phoneHost?.close() },
         )
@@ -1186,6 +1201,46 @@ public object DeviceFactory {
 }
 """
 
+[core_factory]
+note = """
+The shared core bridge accepts domain contracts only. CorePhase supplies both live callback
+services before native creation. The generated body wraps them and the log sink in the three
+UniFFI adapters. Only the controller adapter needs dispatchers.callback. Native create still
+receives the config and exactly three callbacks. Neither the factory nor the adapters keep the
+borrowed key. A failed create releases its callbacks before returning the mapped CoreError.
+"""
+example = """
+// android/sdk/shared/core/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/core/infrastructure/services/factories/UniffiCoreFactory.kt
+package {project_package}.sdk.shared.core.infrastructure.services.factories
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
+import {project_package}.sdk.shared.core.domain.errors.CoreError
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.AgentEventSinkContract
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.KioskControllerContract
+import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreConfig
+import {project_package}.sdk.shared.observability.domain.LogSinkContract
+
+/** The sole native construction site. Threading: both calls run on the startup worker. */
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public object UniffiCoreFactory {
+    /** Delegate loading and version checks to NativeCore and map a mismatch to Incompatible. */
+    public fun load(): Outcome<Unit, CoreError> { ... }
+
+    /** Borrow the config only for this synchronous call. Keep callbacks alive until close. */
+    public fun create(
+        config: CoreConfig,
+        controller: KioskControllerContract,
+        eventRelay: AgentEventSinkContract,
+        logSink: LogSinkContract,
+        dispatchers: SdkDispatchers,
+    ): Outcome<CirculationCoreContract, CoreError> { ... }
+}
+"""
+
 [gate_factories]
 note = """
 Signatures and handoff for the generated module factories. {AccessHandlers} stands for the
@@ -1295,8 +1350,8 @@ window's node tree into the kernel ScreenTree within MAX_NODES and MAX_DEPTH and
 platform nodes, tap clicks a node of the last copy, and matchesInputTarget proves a focused editor
 is still the node the application service approved. It lives in :sdk:kiosk:infrastructure, keeps
 only a text-free shape of the last tree, and returns Unavailable without a connected service; it
-chooses no action itself. DeviceFactory.create builds it once per graph and shares it with the
-gesture adapter and the text-input delegate.
+chooses no action itself. DeviceFactory.createController shares one reader with the gesture
+adapter and the text-input delegate.
 
 ## Provides
 - NodeTreeReaderAdapter: ScreenReaderContract over the accessibility root, plus tap and the
@@ -1382,7 +1437,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  * - No text or description of the last tree is retained
  * - A tap targets only a node the core saw
  *
- * Lifecycle: Built once per graph by DeviceFactory.create and dropped with the graph at shutdown.
+ * Lifecycle: Built by DeviceFactory.createController and held for the controller's lifetime.
  *
  * Performance Characteristics: One bounded traversal per read; a tap walks the live tree once to
  * find its node.
@@ -1391,7 +1446,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  * copy and tap.
  *
  * Usage Context:
- * - DeviceFactory.create, the gesture adapter and the text-input delegate
+ * - DeviceFactory.createController, the gesture adapter and the text-input delegate
  *
  * Related Types:
  * - ScreenReaderContract, ScreenTree and TreeCopier
@@ -1500,8 +1555,8 @@ Implements ScreenshotContract for :sdk:kiosk:infrastructure: capture takes a scr
 platform, downscales it so its long edge is at most the requested Pixels and hands it across as raw
 pixels in a kernel ScreenCapture. The body is generated per product, so the template fixes only the
 contract, the constructor and the cap the caller passes. It stores no image, logs no pixel data and
-returns a PortError instead of throwing when the platform refuses the capture. DeviceFactory.create
-builds it once per graph.
+returns a PortError instead of throwing when the platform refuses the capture.
+DeviceFactory.createController builds it once before native creation.
 
 ## Provides
 - ScreenshotAdapter: ScreenshotContract over the platform screenshot API, capped by maxLongEdge
@@ -1577,7 +1632,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCaptur
  * - No pixel data reaches a log line
  * - The long edge never exceeds the requested cap
  *
- * Lifecycle: Built once per graph by DeviceFactory.create and dropped with the graph at shutdown.
+ * Lifecycle: Built by DeviceFactory.createController and held for the controller's lifetime.
  *
  * Performance Characteristics: One capture and one downscale per call; nothing is cached.
  *
@@ -1745,8 +1800,8 @@ Implements GestureContract for :sdk:kiosk:infrastructure: tap switches to the in
 dispatcher and asks NodeTreeReaderAdapter to click the node of its last copied tree, so a tap always
 targets a node the core saw. A SecurityException from the platform becomes PortError.Denied and a
 vanished node becomes NotFound. The adapter holds no node and no tree of its own; the screen
-reader owns both and releases every platform node it reads. DeviceFactory.create builds it once per
-graph over the shared screen reader instance.
+reader owns both and releases every platform node it reads. DeviceFactory.createController
+builds it once over the shared screen reader instance.
 
 ## Provides
 - GestureAdapter: GestureContract that taps through the screen reader's last tree on main
@@ -1818,7 +1873,7 @@ import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.GestureC
  * - A tap targets only a node of the last copied tree
  * - No platform node is held
  *
- * Lifecycle: Built once per graph by DeviceFactory.create and dropped with the graph at shutdown.
+ * Lifecycle: Built by DeviceFactory.createController and held for the controller's lifetime.
  *
  * Performance Characteristics: One main-thread hop and one click per tap.
  *
