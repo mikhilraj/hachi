@@ -111,7 +111,9 @@ application error.
 [imports]
 kotlin = []
 kotlinx = [
+    "kotlinx.coroutines.currentCoroutineContext",
     "kotlinx.coroutines.delay",
+    "kotlinx.coroutines.ensureActive",
     "kotlinx.coroutines.flow.MutableStateFlow",
     "kotlinx.coroutines.flow.StateFlow",
     "kotlinx.coroutines.flow.asStateFlow",
@@ -122,7 +124,10 @@ first_party = [
     "{project_package}.sdk.{module}.domain.interfaces.technicalcontracts.{PortContract}",
     "{project_package}.sdk.{module}.domain.interfaces.technicalcontracts.{Contract}",
     "{project_package}.sdk.kernel.errors.PortError",
+    "{project_package}.sdk.kernel.models.types.enums.LogField",
     "{project_package}.sdk.kernel.models.types.results.Outcome",
+    "{project_package}.sdk.shared.observability.application.LogEvent",
+    "{project_package}.sdk.shared.observability.application.SdkLog",
 ]
 
 [imports.rules]
@@ -425,6 +430,57 @@ public class KioskControllerService(
         is Action.Unknown -> Outcome.Err(PortError.Unsupported)
     }
 }
+"""
+
+[capture_and_foreground]
+note = """
+Constructor excerpts for DeviceFactory.create and CirculationFactory.installComponents.
+Capture starts only on a handler request. Foreground registration precedes native creation.
+"""
+example = """
+// kiosk/application/orchestration/services/CaptureService.kt
+package {project_package}.sdk.kiosk.application.orchestration.services
+
+import kotlinx.coroutines.CoroutineScope
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.errors.PortError
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.AudioCaptureContract
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract
+import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract
+
+/** Own one capture for the SDK scope. Release the audio port on stop or cancellation. */
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public class CaptureService(
+    private val scope: CoroutineScope,
+    private val core: CirculationCoreContract,
+    private val permissionGate: PermissionGateContract,
+    private val consentGate: ConsentGateContract,
+    private val audio: AudioCaptureContract,
+) : CaptureControlContract {
+    /** Check both gates before collecting audio frames and pushing them to the guarded core. */
+    public override suspend fun start(): Outcome<Unit, PortError> { ... }
+
+    /** End frame delivery and release the capture even when its scope has been cancelled. */
+    public override suspend fun stop(): Outcome<Unit, PortError> { ... }
+}
+
+// lending/application/orchestration/services/AgentComponentService.kt
+package {project_package}.sdk.lending.application.orchestration.services
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.lending.domain.interfaces.technicalcontracts.ForegroundKeepAliveContract
+
+/** Foreground component delegate. Registration alone never starts a run. */
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public class AgentComponentService(
+    private val keepAlive: ForegroundKeepAliveContract,
+) { ... }
 """
 
 [session_and_component_services]
@@ -842,6 +898,7 @@ package {project_package}.sdk.kiosk.application.orchestration.services
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.shared.core.domain.models.types.enums.CallVerdict
 import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
+import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreeningDeadline
 
 /**
  * The application service the system-bound kiosk components reach through the registry.
@@ -890,20 +947,29 @@ public class DeviceComponentService(
         get() = readyRelay() != null
 
     /** Resolve again after dispatch so a queued call cannot use a withdrawn graph. */
-    public suspend fun screenCall(call: IncomingCall): CallVerdict =
-        readyRelay()?.screenCall(call) ?: CallVerdict.ALLOW
+    public suspend fun screenCall(call: IncomingCall, deadline: ScreeningDeadline): CallVerdict {
+        if (deadline.hasPassedNow()) return CallVerdict.ALLOW
+        return readyRelay()?.screenCall(call, deadline) ?: CallVerdict.ALLOW
+    }
 }
 
 // android/sdk/kiosk/application/src/main/kotlin/{project_package_path}/sdk/kiosk/application/orchestration/services/CallScreeningRelayService.kt
 package {project_package}.sdk.kiosk.application.orchestration.services
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.models.types.enums.LogField
 import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
 import {project_package}.sdk.kernel.models.types.results.getOrElse
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 import {project_package}.sdk.shared.core.domain.models.types.enums.CallVerdict
 import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
+import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreeningDeadline
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
+import {project_package}.sdk.shared.observability.application.LogEvent
+import {project_package}.sdk.shared.observability.application.SdkLog
 
 /**
  * Purpose: Forward caller data only with a fresh grant for the mapped screening purpose.
@@ -931,12 +997,17 @@ public class CallScreeningRelayService(
     private val purpose: SharingPurpose?,
 ) {
     /** Unmapped, unknown, absent, withdrawn, stale or unreadable consent means ALLOW. */
-    internal suspend fun screenCall(call: IncomingCall): CallVerdict {
+    internal suspend fun screenCall(call: IncomingCall, deadline: ScreeningDeadline): CallVerdict {
         val mapped = purpose ?: return CallVerdict.ALLOW
-        if (mapped == SharingPurpose.UNKNOWN || !consentGate.isGranted(mapped)) {
+        currentCoroutineContext().ensureActive()
+        if (mapped == SharingPurpose.UNKNOWN || deadline.hasPassedNow()) return CallVerdict.ALLOW
+        if (!consentGate.isGranted(mapped)) {
+            SdkLog.info(LogEvent.PURPOSE_NOT_GRANTED, mapOf(LogField.STATUS to mapped.wireValue))
             return CallVerdict.ALLOW
         }
-        return core.screenCall(call).getOrElse { CallVerdict.ALLOW }
+        currentCoroutineContext().ensureActive()
+        if (deadline.hasPassedNow()) return CallVerdict.ALLOW
+        return core.screenCall(call, deadline).getOrElse { CallVerdict.ALLOW }
     }
 }
 

@@ -105,7 +105,7 @@ that names it, or the constructed value. It never throws for an expected failure
 # IMPORTS
 # ============================================================
 [imports]
-kotlin = []
+kotlin = ["kotlin.time.Duration", "kotlin.time.Duration.Companion.nanoseconds"]
 kotlinx = []
 android = []
 first_party = [
@@ -1438,6 +1438,35 @@ public data class NotificationSnapshot(
     public override fun toString(): String = "NotificationSnapshot(<redacted>)"
 }
 
+// android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/
+// domain/models/valueobjects/ScreeningDeadline.kt
+package {project_package}.sdk.shared.core.domain.models.valueobjects
+
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.nanoseconds
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+
+/**
+ * One monotonic cutoff per incoming callback. The component supplies the monotonic nanosecond
+ * reader so dispatcher delays count against the same budget. Tests can advance it independently
+ * of the main looper. Never serialize it or use caller timestamps for elapsed time.
+ */
+@{Project}InternalApi
+public class ScreeningDeadline(
+    budget: Duration,
+    private val nanoTime: () -> Long,
+) {
+    /** Only differences between readings of this same clock have meaning. */
+    private val cutoffNanos: Long = nanoTime() + budget.inWholeNanoseconds
+
+    /** A non-positive remainder forbids new work. */
+    public fun remaining(): Duration = (cutoffNanos - nanoTime()).nanoseconds
+
+    /** Check at every dispatch boundary and after consent. */
+    public fun hasPassedNow(): Boolean = !remaining().isPositive()
+}
+
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/IncomingCall.kt
 /*
 # IncomingCall (call value object)
@@ -1501,9 +1530,9 @@ import {project_package}.sdk.shared.core.domain.models.types.enums.CallerVerific
  * - No caller detail is ever logged
  * - A withheld number is screened like any other call
  *
- * Construction: The public constructor, called by the call-screening component after it parsed the
- * handle; there is no factory because PhoneNumber already validated the number. A test builds one
- * directly with a parsed PhoneNumber.
+ * Construction: Check DIRECTION_INCOMING before reading any caller field or constructing
+ * this record. PhoneNumber.parse validates the optional number. Never construct this record
+ * for outgoing or unknown directions.
  *
  * Properties: callerNumber, callerDisplayName, verification and receivedAt, all immutable and
  * copied from the platform call. None of them is ever written to a log line in clear text.
@@ -2313,14 +2342,14 @@ public sealed interface CoreEnvironment {
 Declares CoreConfig, the configuration the core is opened with, in :sdk:shared:core:domain. It
 carries the environment, the data directory, the database key, the language tag, the host app
 version and the optional device token. equals and hashCode compare the key by content, toString
-redacts the key and the token, and withDatabaseKey returns a copy with a new key, so CorePhase can
-add the key KeystorePhase unwrapped without mutating the original configuration. It is a value of
+redacts the key and the token, and withCredentials attaches both only for synchronous native
+creation. The original configuration has neither credential. It is a value of
 the domain layer: it imports no Android, application or api type, and every layer above passes it
 by value without copying it into a second representation.
 
 ## Provides
 - CoreConfig(environment, dataDir, databaseKey, languageTag, hostAppVersion, deviceToken) with
-  withDatabaseKey and a redacting toString
+  withCredentials and a redacting toString
 - No import of an Android, application or api type, so the domain and every layer above it can carry
   the value unchanged
 
@@ -2345,15 +2374,15 @@ import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
 /**
  * The core's start-up configuration, field for field the generated `CoreConfigRecord`.
  *
- * Purpose: `ConfigPhase` builds it without the key and `CorePhase` attaches the key with
- * `withDatabaseKey` right before `create`. The key is a hand-over, not a value: the constructor
+ * Purpose: `ConfigPhase` builds it without credentials and `CorePhase` attaches both with
+ * `withCredentials` right before `create`. The key is a hand-over, not a value: the constructor
  * keeps the caller's buffer without copying it and `databaseKey` returns that same buffer, so
  * the one `fill(0)` CorePhase runs in `finally` as `create` exits clears the only Kotlin
  * plaintext (secrets-and-keystore.toml [database_key].handover). It is the one value object
  * that never copies a byte array, because a copy of a secret is a copy nobody wipes.
  *
  * Immutability: Every property is a val, but databaseKey is a ByteArray, so the class compares and
- * hashes it by content and withDatabaseKey returns a new instance instead of writing into the old
+ * hashes it by content and withCredentials returns a new instance instead of writing into the old
  * one.
  *
  * Equality: Hand-written: equals compares the key with contentEquals and hashCode uses
@@ -2368,25 +2397,25 @@ import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
  *
  * Business Rules:
  * - The database key and the device token never appear in a log line
- * - The key is added once, by CorePhase through withDatabaseKey right before create
+ * - CorePhase consumes the token holder once and passes the resulting config only to create
  *
  * Construction: The public constructor, called by ConfigPhase.coreConfig on the io dispatcher with
- * an empty key placeholder; CorePhase then calls withDatabaseKey with the key KeystorePhase
- * unwrapped, right before the core opens. A test builds one directly with a fake key.
+ * an empty key placeholder and no token. CorePhase attaches both for create alone.
+ * A test builds one directly with a fake key.
  *
  * Properties: environment, dataDir, databaseKey, languageTag, hostAppVersion and the optional
  * deviceToken the core is opened with. The key array is never copied out to a log, a field or a
  * string.
  *
  * Methods:
- * - withDatabaseKey(key): a copy with a new database key
+ * - withCredentials(key, deviceToken): a temporary copy for native creation
  * - equals, hashCode and toString: content equality and a redacting toString
  *
  * Implements:
  * - Nothing: a plain class with hand-written equality
  *
- * Threading: Never mutated by the SDK, so any thread may read and share it without a lock or a
- * copy. The bootstrap phases pass it between threads.
+ * Threading: Only the credential-free instance may cross phases. The bridge must finish reading
+ * the borrowed buffer before create returns and retain no config or token.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -2412,24 +2441,20 @@ public class CoreConfig(
     public val deviceToken: String? = null,
 ) {
     /**
-     * This config carrying `key`, borrowed the same way; `CorePhase` calls it before create.
+     * The temporary config for synchronous create.
      *
-     * Purpose: Returns a copy of the configuration with the database key the keystore phase
-     * unwrapped, so the key is added once, after the config phase built the rest, and the original
-     * instance is never written into. Every other property is carried over unchanged, the device
-     * token included.
+     * Purpose: Attach the borrowed key and optional partner token to the create argument only.
      *
      * Parameters:
-     * - key: the unwrapped database key bytes, held by the new instance as given
-     * - The array is not copied, so the caller must not write into it afterwards
+     * - key: the unwrapped database key bytes, borrowed without copying
+     * - deviceToken: the optional token taken from the one-use holder
      *
      * Returns:
-     * - A new CoreConfig equal to the receiver except for databaseKey
+     * - A new CoreConfig equal to the receiver except for databaseKey and deviceToken
      * - The receiver is never returned, even for an equal key
      *
-     * Behaviour: Copies environment, dataDir, languageTag, hostAppVersion and deviceToken, sets
-     * databaseKey to key and returns the new instance. The receiver keeps its own key reference, so
-     * both instances stay valid after the call.
+     * Behaviour: Copies environment, dataDir, languageTag and hostAppVersion. Borrows key
+     * until create returns, then the caller wipes it and drops the temporary config.
      *
      * Business Rules:
      * - The key enters the configuration only through this method
@@ -2466,7 +2491,7 @@ public class CoreConfig(
      * Domain_expert: Product Owner
      * Related_tickets: N/A
      */
-    public fun withDatabaseKey(key: ByteArray): CoreConfig = CoreConfig(
+    public fun withCredentials(key: ByteArray, deviceToken: String?): CoreConfig = CoreConfig(
         environment = environment,
         dataDir = dataDir,
         databaseKey = key,

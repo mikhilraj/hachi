@@ -55,6 +55,7 @@ or a small `Outcome` when a `POST_NOTIFICATIONS` denial can fail it; it never st
 and never stores the `Context` it was given. `{Module}Factory.create` returns
 `{Module}Components` with application services and domain contracts, never adapters. DeviceFactory
 also installs the early component service and builds the core-independent controller before create.
+CirculationFactory installs the foreground binding. Each factory resets only its own registry.
 """
 
 # ============================================================
@@ -491,14 +492,14 @@ module_factory_example = """
 /*
 # DeviceComponents.kt (module factory result)
 DeviceFactory.create returns the existing KioskControllerService with the CallScreeningRelayService
-and OverlayService, typed as application services so the runtime and the api surface factory never
+and OverlayService plus the one CaptureService as CaptureControlContract. The runtime and api never
 see an adapter. It lives in :sdk:kiosk:infrastructure because only this project may construct the
 adapters behind those services; the class itself is a plain holder with an internal-API constructor,
 so only the factory creates one and a host can never assemble a graph by hand. The graph keeps
 the bundle until it invokes the main-thread overlay teardown at release.
 
 ## Provides
-- DeviceComponents: the native callback controller, screening relay and overlay service
+- DeviceComponents: the callback controller, capture contract, screening relay and overlay service
 
 ## Related Files
 - The factory that builds it: services/factories/DeviceFactory.kt
@@ -510,7 +511,7 @@ application services, domain contracts and config models and the kernel; never t
 composition root or another module.
 ## Bounded Context: kiosk, package
 {project_package}.sdk.kiosk.infrastructure.services.factories; the bundle carries only kiosk
-services.
+services and their shared contracts.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
@@ -529,12 +530,13 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kiosk.application.orchestration.services.CallScreeningRelayService
 import {project_package}.sdk.kiosk.application.orchestration.services.KioskControllerService
 import {project_package}.sdk.kiosk.application.orchestration.services.OverlayService
+import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract
 
 /**
- * The bundle the runtime holds; three services and the overlay teardown, never adapters.
+ * The runtime bundle holds services, capture control and overlay teardown.
  *
  * Purpose: The result of DeviceFactory.create. Only the overlay service goes to the surface
- * factory. All three services hide their adapters, so :sdk:runtime and
+ * factory. All services hide their adapters, so :sdk:runtime and
  * :sdk:kiosk:api never name an adapter, a platform object or the registry, and the constructor is
  * @{Project}InternalApi, so only the factory inside :sdk:kiosk:infrastructure can create one. The
  * closeOverlay callback releases the exact hosts those services use.
@@ -543,17 +545,17 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
  * - No interface: a final holder class
  *
  * Responsibilities:
- * - Carry the controller, relay and overlay from the factory to the runtime wiring, typed as
- *   application services
+ * - Expose the controller, relay and overlay as services and capture via the shared contract
  *
  * Constructor Dependencies:
  * - controller: the same KioskControllerService passed to native creation
+ * - captureControl: the SDK scope's one CaptureService behind CaptureControlContract
  * - screening: the consent-aware relay over the guarded core
  * - overlayService: OverlayService, the overlay service over the chosen overlay host
  * - closeOverlay: main-thread teardown for both strategies, a no-op on watches
  *
  * Properties:
- * - controller, screening, overlayService and closeOverlay: immutable references
+ * - controller, captureControl, screening, overlayService and closeOverlay: immutable references
  *
  * Threading: Immutable after construction, so any thread may read it; the services it holds
  * document their own threading.
@@ -578,7 +580,7 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
  * - DeviceFactory.create returns it; the kiosk module wiring in :sdk:runtime reads the bundle
  *
  * Related Types:
- * - KioskControllerService, CallScreeningRelayService and OverlayService
+ * - KioskControllerService, CaptureService, CallScreeningRelayService and OverlayService
  * - DeviceFactory
  *
  * Created_on: 22nd-Oct-2026
@@ -595,6 +597,8 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
 public class DeviceComponents @{Project}InternalApi constructor(
     /** KioskControllerService, the device-control service the core drives. */
     public val controller: KioskControllerService,
+    /** The one capture implementation shared with lending through the graph. */
+    public val captureControl: CaptureControlContract,
     /** Only available to the early component service through the Ready graph. */
     public val screening: CallScreeningRelayService,
     /** OverlayService, the overlay service over the chosen overlay host. */
@@ -667,6 +671,7 @@ import {project_package}.sdk.kernel.models.types.identifiers.RunId
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
 import {project_package}.sdk.kiosk.application.orchestration.services.CallScreeningRelayService
+import {project_package}.sdk.kiosk.application.orchestration.services.CaptureService
 import {project_package}.sdk.kiosk.application.orchestration.services.DeviceComponentService
 import {project_package}.sdk.kiosk.application.orchestration.services.KioskControllerService
 import {project_package}.sdk.kiosk.application.orchestration.services.OverlayService
@@ -678,6 +683,7 @@ import {project_package}.sdk.kiosk.domain.specifications.TextEntryAllowedSpec
 import {project_package}.sdk.kiosk.infrastructure.adapters.AccessibilityInputMethodAdapter
 import {project_package}.sdk.kiosk.infrastructure.adapters.AccessibilityOverlayAdapter
 import {project_package}.sdk.kiosk.infrastructure.adapters.AlertWindowOverlayAdapter
+import {project_package}.sdk.kiosk.infrastructure.adapters.AudioRecordAdapter
 import {project_package}.sdk.kiosk.infrastructure.adapters.GestureAdapter
 import {project_package}.sdk.kiosk.infrastructure.adapters.NodeTreeReaderAdapter
 import {project_package}.sdk.kiosk.infrastructure.adapters.NotificationReplyAdapter
@@ -695,7 +701,7 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
  * The kiosk module's one cross-project factory.
  *
  * Purpose: The only door from `:sdk:runtime` into `:sdk:kiosk:infrastructure`. `createController`
- * builds the core-independent callback target. `create` adds the relay and overlay once the
+ * builds the callback target. `create` adds capture, screening and overlay once the
  * core exists. The factory decides once whether the device is a watch (`isWear` or the
  * platform's `FEATURE_WATCH`) and hands that one flag to the controller and to the overlay
  * wiring, so a watch answers `Unsupported` and never draws an overlay window. The phone overlay
@@ -709,7 +715,7 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
  *
  * Responsibilities:
  * - Build the screen reader, screenshot, gesture, text-input and reply adapters before
- *   native creation, then use the guarded core for screening and overlay stop
+ *   native creation, then use the guarded core for capture, screening and overlay stop
  * - Choose the overlay on every render and the text input on every entry
  * - Forward install and reset to DeviceComponentRegistry for ComponentsPhase
  *
@@ -751,7 +757,7 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
  *
  * Related Types:
  * - DeviceComponents, DeviceComponentRegistry and OverlayHostContract
- * - KioskControllerService, CallScreeningRelayService and OverlayService
+ * - KioskControllerService, CaptureService, CallScreeningRelayService and OverlayService
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -1013,8 +1019,15 @@ public object DeviceFactory {
         permissionGate: PermissionGateContract,
         consentGate: ConsentGateContract,
     ): DeviceComponents {
-        // Inject permissionGate and consentGate into each generated capture service and
-        // consentGate into each passive relay. Keep these checks off the core callback stack.
+        // Build the audio port without opening the microphone. CaptureService gates each start.
+        // Keep all passive relays on the same consent gate, off the core callback stack.
+        val captureControl = CaptureService(
+            scope = scope,
+            core = core,
+            permissionGate = permissionGate,
+            consentGate = consentGate,
+            audio = AudioRecordAdapter(io = dispatchers.io),
+        )
         val stopRun: (RunId) -> Unit = { runId -> scope.launch { core.cancelRun(runId) } }
         val phoneHost = if (controller.isWear) {
             null
@@ -1038,6 +1051,7 @@ public object DeviceFactory {
         }
         return DeviceComponents(
             controller = controller,
+            captureControl = captureControl,
             // Generate the call-screening purpose from the access map in
             // product/contracts/kotlin-sdk-permissions.toml [gates].purpose_map.
             // The library has no such mapping. Never substitute a run purpose.
@@ -1297,17 +1311,42 @@ import kotlinx.coroutines.CoroutineScope
 import android.content.Context
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.lending.application.orchestration.handlers.StartRecordingHandler
 import {project_package}.sdk.lending.application.orchestration.handlers.StartRunHandler
+import {project_package}.sdk.lending.application.orchestration.handlers.StartVoiceNoteHandler
+import {project_package}.sdk.lending.application.orchestration.handlers.StopRecordingHandler
+import {project_package}.sdk.lending.application.orchestration.handlers.StopVoiceNoteHandler
+import {project_package}.sdk.lending.application.orchestration.services.AgentComponentService
 import {project_package}.sdk.lending.application.orchestration.services.CoreEventRelayService
+import {project_package}.sdk.lending.infrastructure.adapters.ForegroundKeepAliveAdapter
+import {project_package}.sdk.lending.infrastructure.components.AgentComponentRegistry
 import {project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract
+import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract
 
-/** Build lending handlers over the guarded core and the gates owned by entry. */
+/** Build lending handlers over the guarded core and the three shared gate contracts. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public object CirculationFactory {
+    /** Register before native creation. Build the platform port here without starting a run. */
+    public fun installComponents(
+        context: Context,
+        channels: NotificationChannelConfig,
+        scope: CoroutineScope,
+    ) {
+        val service = AgentComponentService(
+            keepAlive = ForegroundKeepAliveAdapter(context, channels),
+        )
+        AgentComponentRegistry.install(service, scope)
+    }
+
+    /** Safe before install, after a partial install and after an earlier reset. */
+    public fun detachComponents() {
+        AgentComponentRegistry.reset()
+    }
+
     /** Return the start handler with the other lending services and the original relay. */
     public fun create(
         scope: CoroutineScope,
@@ -1317,9 +1356,18 @@ public object CirculationFactory {
         relay: CoreEventRelayService,
         permissionGate: PermissionGateContract,
         consentGate: ConsentGateContract,
+        captureControl: CaptureControlContract,
     ): CirculationComponents {
         val startRun = StartRunHandler(core, permissionGate, consentGate)
-        return CirculationComponents(startRun, relay, ...)
+        return CirculationComponents(
+            startRun = startRun,
+            relay = relay,
+            startVoiceNote = StartVoiceNoteHandler(core, captureControl),
+            stopVoiceNote = StopVoiceNoteHandler(core, captureControl),
+            startRecording = StartRecordingHandler(core, captureControl),
+            stopRecording = StopRecordingHandler(core, captureControl),
+            ...
+        )
     }
 }
 
@@ -1330,6 +1378,10 @@ public object CirculationFactory {
 public class CirculationComponents(
     public val startRun: StartRunHandler,
     public val relay: CoreEventRelayService,
+    public val startVoiceNote: StartVoiceNoteHandler,
+    public val stopVoiceNote: StopVoiceNoteHandler,
+    public val startRecording: StartRecordingHandler,
+    public val stopRecording: StopRecordingHandler,
     ...
 )
 """

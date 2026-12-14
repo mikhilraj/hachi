@@ -58,8 +58,11 @@ The callback does three things at most: read the platform argument, hand it to t
 `{Module}ComponentService` through the registry, and return. A long operation is posted to the SDK
 scope, never run on the system callback's thread. When the registry slot is empty the component
 never throws: it logs through `SdkLog`, surfaces `ServiceState.NotInitialised` and calls
-`disableSelf()`, `requestUnbind()` or `stopSelf()`; the call-screening service answers `ALLOW`,
-because a call is never blocked because the SDK is not ready (§10 D31).
+`disableSelf()`, `requestUnbind()` or `stopSelf()`. Incoming calls get `ALLOW` (§10 D31).
+Ignore all other directions before registry access, payload extraction or response.
+For foreground callbacks read AgentComponentRegistry.binding once for both service and scope.
+Never cache either between callbacks. On a refused attach or empty binding, log, report
+ServiceState.NotInitialised and stopSelf().
 """
 
 # ============================================================
@@ -121,12 +124,19 @@ description = "Detaches from `{Module}ComponentRegistry` and calls `super.onDest
 # IMPORTS
 # ============================================================
 [imports]
-kotlin = []
-kotlinx = []
+kotlin = ["kotlin.time.Duration.Companion.milliseconds"]
+kotlinx = [
+    "kotlinx.coroutines.CoroutineScope",
+    "kotlinx.coroutines.CoroutineStart",
+    "kotlinx.coroutines.launch",
+    "kotlinx.coroutines.withTimeoutOrNull",
+]
 android = [
     "android.accessibilityservice.AccessibilityService",
     "android.app.Notification",
     "android.os.Build",
+    "android.os.Handler",
+    "android.os.Looper",
     "android.service.notification.NotificationListenerService",
     "android.telecom.Call",
     "android.telecom.CallScreeningService",
@@ -186,16 +196,15 @@ output_example = """
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/components/{Project}CallScreeningService.kt
 /*
 # {Project}CallScreeningService.kt (Android component)
-The system-bound call-screening component of :sdk:kiosk:infrastructure. Android binds it for
-incoming calls while the host holds ROLE_CALL_SCREENING and expects an answer within a short
-deadline. The file maps the platform Call to the kernel IncomingCall, hands it to
-DeviceComponentService through DeviceComponentRegistry and answers with the core's CallVerdict. It
-owns the always-answer rule: ALLOW when the SDK is not ready, the core is late or the scope stops.
+The system-bound call-screening component of :sdk:kiosk:infrastructure. Android may deliver both
+incoming and outgoing calls while the host holds ROLE_CALL_SCREENING. Only incoming calls need a
+response. Ignore all other directions before reading details. Map incoming details to IncomingCall
+and ask DeviceComponentService for a verdict within one budget measured from callback entry.
 It never parses a call log, stores a number or logs a caller detail; the decision is the core's.
 
 ## Provides
 - The onScreenCall bridge from the platform's Call to the core's screening push
-- The always-answer rule: ALLOW when the SDK is not ready, the core is late or consent is missing
+- For incoming calls, ALLOW when the SDK is not ready, the core is late or consent is missing
 - No call log access or storage of caller details
 
 ## Related Files
@@ -223,7 +232,10 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.kiosk.infrastructure.components
 
+import kotlin.time.Duration.Companion.milliseconds
+
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -241,13 +253,13 @@ import {project_package}.sdk.kiosk.infrastructure.constants.DeviceInfrastructure
 import {project_package}.sdk.shared.core.domain.models.types.enums.CallVerdict
 import {project_package}.sdk.shared.core.domain.models.types.enums.CallerVerification
 import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
+import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreeningDeadline
 import {project_package}.sdk.shared.observability.application.LogEvent
 import {project_package}.sdk.shared.observability.application.SdkLog
 
 /**
- * Purpose: Android binds this service for incoming calls the user's contacts do not cover while
- * the host holds `ROLE_CALL_SCREENING`, and expects the service to answer every call within the
- * platform's short deadline. The component does one thing: hand the `Call` to
+ * Purpose: Only DIRECTION_INCOMING requires a response. Ignore outgoing and unknown directions
+ * without reading caller fields. Hand incoming calls to
  * `DeviceComponentService` through `DeviceComponentRegistry`. Only a ready relay with a current
  * consent grant may forward it to the guarded core. Without a ready service the component
  * answers `ALLOW` and returns: a call is never blocked or silenced because the SDK is starting, a
@@ -255,7 +267,7 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  * log, stores no number and logs no caller detail.
  *
  * Implements:
- * - android.telecom.CallScreeningService: onScreenCall answers every screened call exactly once
+ * - android.telecom.CallScreeningService: onScreenCall answers each incoming call exactly once
  *   through respondToCall
  * - onDestroy detaches the component from DeviceComponentRegistry before the base class tears the
  *   service down
@@ -273,7 +285,7 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  *   call time
  *
  * Properties:
- * - None of its own: the only state is the answered flag local to one onScreenCall, so two calls
+ * - None of its own: all state is local to one onScreenCall, so two calls
  *   never share a response
  *
  * Threading: The system calls `onScreenCall` on main. Consent and screening run on the SDK
@@ -293,7 +305,7 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  *   completion handler; nothing is rethrown to the binder
  *
  * Invariants:
- * - respondToCall is called exactly once for every onScreenCall
+ * - respondToCall runs once per incoming call and never for other directions
  * - The answer is ALLOW when the SDK cannot decide, never a silent hang
  * - No caller number reaches a log line
  *
@@ -301,11 +313,12 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  * it unbinds; it keeps no state between calls and onDestroy detaches it from the registry so no
  * work reaches a dead instance.
  *
- * Performance Characteristics: One coroutine launch and one main-loop post per call; the core's
- * screening call dominates and the deadline caps the wait at SCREEN_CALL_DEADLINE_MS.
+ * Performance Characteristics: Dispatch, consent, admission and delivery share one monotonic
+ * deadline. The main fallback cancels the worker without waiting for native work to drain.
  *
- * Testing Support: Robolectric drives onScreenCall with fake gates and core. Assert one
- * response for an empty slot, missing grant, late answer, timely verdict and shutdown.
+ * Testing Support: Drive incoming, outgoing and unknown directions separately. Delay dispatch,
+ * consent, native completion and main delivery independently. Expired work cannot enter native
+ * screening and only a timely verdict while Ready can replace ALLOW for an incoming call.
  *
  * Usage Context:
  * - Declared in the kiosk manifest fragment and bound by the system for the call-screening role the
@@ -335,10 +348,10 @@ internal class {Project}CallScreeningService : CallScreeningService() {
      * unavailable graph, timeout or cancellation still yields one ALLOW response.
      *
      * Parameters:
-     * - `call`: the platform call, alive only for this callback
+     * - `call`: Android details retained only until the incoming response is sent
      *
      * Returns:
-     * Nothing; the answer is delivered through `respondToCall`.
+     * Only incoming calls receive a response through `respondToCall`.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -350,18 +363,25 @@ internal class {Project}CallScreeningService : CallScreeningService() {
      * Related_tickets: N/A
      */
     public override fun onScreenCall(call: Call.Details) {
-        val service: DeviceComponentService? = DeviceComponentRegistry.service
-        val scope: CoroutineScope? = DeviceComponentRegistry.scope
+        val deadline = ScreeningDeadline(
+            DeviceInfrastructureConstants.SCREEN_CALL_DEADLINE_MS.milliseconds,
+            System::nanoTime,
+        )
+        if (call.callDirection != Call.Details.DIRECTION_INCOMING) return
+
+        val allow = CallResponse.Builder().build()
+        val service = DeviceComponentRegistry.service
+        val scope = DeviceComponentRegistry.scope
         if (service == null || scope == null) {
             SdkLog.warn(LogEvent.COMPONENT_NOT_INITIALISED)
-            respondToCall(call, CallResponse.Builder().build())
+            respondToCall(call, allow)
             return
         }
-        if (!service.isReady) {
-            respondToCall(call, CallResponse.Builder().build())
+        if (!service.isReady || deadline.hasPassedNow()) {
+            respondToCall(call, allow)
             return
         }
-        // A main-loop deadline remains effective even if the native lookup ignores cancellation.
+
         val main = Handler(Looper.getMainLooper())
         var answered = false
         fun answerOnce(response: CallResponse) {
@@ -369,31 +389,34 @@ internal class {Project}CallScreeningService : CallScreeningService() {
             answered = true
             respondToCall(call, response)
         }
-        val allow = CallResponse.Builder().build()
-        val deadline = Runnable { answerOnce(allow) }
-        main.postDelayed(deadline, DeviceInfrastructureConstants.SCREEN_CALL_DEADLINE_MS)
-        val incoming: IncomingCall = call.toIncomingCall()
-        scope.launch {
-            var response: CallResponse = CallResponse.Builder().build()
-            try {
-                val verdict: CallVerdict = withTimeoutOrNull(
-                    DeviceInfrastructureConstants.SCREEN_CALL_DEADLINE_MS,
-                ) {
-                    service.screenCall(incoming)
+
+        val incoming = call.toIncomingCall()
+        var verdict = CallVerdict.ALLOW
+        val worker = scope.launch(start = CoroutineStart.LAZY) {
+            val remaining = deadline.remaining()
+            if (remaining.isPositive()) {
+                verdict = withTimeoutOrNull(remaining) {
+                    service.screenCall(incoming, deadline)
                 } ?: CallVerdict.ALLOW
-                response = verdict.toCallResponse()
-            } finally {
-                main.post {
-                    main.removeCallbacks(deadline)
-                    answerOnce(if (service.isReady) response else allow)
-                }
-            }
-        }.invokeOnCompletion { failure ->
-            if (failure != null) main.post {
-                main.removeCallbacks(deadline)
-                answerOnce(allow)
             }
         }
+        // Arm the fallback before dispatch. Cancellation never releases a native admission.
+        val fallback = Runnable {
+            worker.cancel()
+            answerOnce(allow)
+        }
+        main.postDelayed(fallback, deadline.remaining().inWholeMilliseconds.coerceAtLeast(0L))
+        worker.invokeOnCompletion { failure ->
+            main.post {
+                main.removeCallbacks(fallback)
+                if (failure == null && service.isReady && !deadline.hasPassedNow()) {
+                    answerOnce(verdict.toCallResponse())
+                } else {
+                    answerOnce(allow)
+                }
+            }
+        }
+        worker.start()
     }
 
     /**
@@ -419,7 +442,7 @@ internal class {Project}CallScreeningService : CallScreeningService() {
 
     // The typed phone boundary: a withheld, non-telephone or non-E.164 handle is no number, and
     // the platform's caller verification travels with the call.
-    /** The kernel IncomingCall of the platform call details. */
+    /** Map incoming details only after checking callDirection. */
     private fun Call.Details.toIncomingCall(): IncomingCall = IncomingCall(
         callerNumber = handle
             ?.takeIf { it.scheme.equals("tel", ignoreCase = true) }
@@ -1367,6 +1390,66 @@ internal class {Project}NotificationListenerService :
         // first report and ignores the second, so a destroy is handled even without that call.
         DeviceComponentRegistry.disconnectListener(posted)
         super.onDestroy()
+    }
+}
+
+// android/sdk/lending/infrastructure/src/main/kotlin/{project_package_path}/sdk/lending/
+// infrastructure/components/AgentComponentRegistry.kt
+package {project_package}.sdk.lending.infrastructure.components
+
+import kotlinx.coroutines.CoroutineScope
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.lending.application.orchestration.services.AgentComponentService
+
+/**
+ * Lending's foreground binding. CirculationFactory installs it before initialize returns.
+ * Read the binding afresh on each callback. A missing binding takes the stopSelf path.
+ * One monitor orders attachment, destruction and reset, including failed initialization.
+ */
+@OptIn({Project}InternalApi::class)
+internal object AgentComponentRegistry {
+    /** Published together so the service and scope always belong to the same installation. */
+    internal class Binding(
+        /** The foreground component's delegate. */
+        internal val service: AgentComponentService,
+        /** The same scope that owns the run. */
+        internal val scope: CoroutineScope,
+    )
+
+    /** No binding before install or after reset. */
+    @Volatile
+    internal var binding: Binding? = null
+        private set
+
+    /** Only the current attached instance, cleared on detach or reset. */
+    private var foreground: {Project}ForegroundService? = null
+
+    /** Register the service without starting the foreground component. */
+    @Synchronized
+    internal fun install(service: AgentComponentService, scope: CoroutineScope) {
+        binding = Binding(service, scope)
+    }
+
+    /** A late bind cannot revive a cleared installation. */
+    @Synchronized
+    internal fun attach(component: {Project}ForegroundService): Boolean {
+        if (binding == null) return false
+        foreground = component
+        return true
+    }
+
+    /** An old instance's destruction cannot detach its replacement. */
+    @Synchronized
+    internal fun detach(component: {Project}ForegroundService) {
+        if (foreground === component) foreground = null
+    }
+
+    /** Drop both references even if initialization stopped before attach. */
+    @Synchronized
+    internal fun reset() {
+        binding = null
+        foreground = null
     }
 }
 """

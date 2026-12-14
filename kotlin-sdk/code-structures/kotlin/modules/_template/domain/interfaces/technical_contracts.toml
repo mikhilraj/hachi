@@ -7,9 +7,9 @@ layer = "domain"
 description = """
 A technical contract is the port a module's application layer uses to reach the platform, the
 core or another capability: `interface {Name}Contract` (or `{Name}` when it reads as a capability,
-as `Clock` and `KeyProvider` do), implemented by exactly one adapter in the module's
-infrastructure layer. It speaks domain values and returns `Outcome<T, PortError>`; no Android
-type, generated binding or coroutine dispatcher appears in it.
+as `Clock` and `KeyProvider` do). Platform ports use infrastructure adapters and PortError.
+The shared core bridge uses CoreError. Kiosk's application CaptureService implements the shared
+capture-control contract. No Android type, generated binding or coroutine dispatcher appears in it.
 """
 kotlin_type = "interface"
 file_pattern = "{Name}Contract.kt"
@@ -50,8 +50,8 @@ notes = """
 A pull operation is `suspend fun` returning `Outcome<T, PortError>`; a host-driven stream is a
 `Flow<T>` property, never a `suspend fun` that blocks. The adapter owns the dispatcher and the
 timeout; the contract documents the thread in its `Threading:` section but names no dispatcher.
-The implementation is the module's one adapter per capability, and the repository/port naming
-rule calls it `{Name}Adapter`.
+Platform adapters follow the `{Name}Adapter` naming rule. The screening component supplies
+the original monotonic deadline. The bridge checks it again before entering native code.
 """
 
 # ============================================================
@@ -333,8 +333,8 @@ Declares CirculationCoreContract, the one port from Kotlin to the Rust core, in
 handshake facts, screen an incoming call, report the core's version and close the native handle. The
 UniFFI-backed adapter implements it in :sdk:shared:core:infrastructure and maps every generated
 exception to CoreError, so no layer above names a generated binding, and FakeCirculationCore
-replaces it in tests. The contract names only kernel and domain types, so the domain and application
-layers depend on it while the infrastructure adapter behind it stays replaceable by a fake.
+replaces it in tests. The screening deadline is a Kotlin ScreeningDeadline. The adapter can check it after
+dispatch while keeping Android and generated types outside the contract.
 
 ## Provides
 - CirculationCoreContract with startRun, language, handshake, cancelRun, screenCall, coreVersion and
@@ -357,6 +357,7 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts
 
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
 import {project_package}.sdk.kernel.models.types.identifiers.RunId
 import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
@@ -366,6 +367,7 @@ import {project_package}.sdk.shared.core.domain.models.types.enums.CallVerdict
 import {project_package}.sdk.shared.core.domain.models.valueobjects.Handshake
 import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
 import {project_package}.sdk.shared.core.domain.models.valueobjects.RunStatus
+import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreeningDeadline
 
 /**
  * The one port from Kotlin to the Rust core.
@@ -407,6 +409,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.RunStatus
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
+@OptIn({Project}InternalApi::class)
 public interface CirculationCoreContract {
     /**
      * Starts one device run for the validated goal text.
@@ -671,15 +674,17 @@ public interface CirculationCoreContract {
      * call across.
      *
      * Parameters:
-     * - call: the IncomingCall the screening component built from the platform call
+     * - call: the IncomingCall built only for the incoming direction
+     * - deadline: the original monotonic cutoff, local to Kotlin and never sent over UniFFI
      *
      * Returns:
      * - Outcome.Ok(CallVerdict) with ALLOW, SILENCE or REJECT
      * - Outcome.Err(CoreError) when the core cannot decide
      * - Never a thrown exception: failures are typed values
      *
-     * Behaviour: Call the core's screening entry with the call Map the verdict, or a generated
-     * exception to CoreError Return the typed answer to the caller without retrying
+     * Behaviour: Check cancellation and expiry after any dispatcher hop, immediately before
+     * native entry. Expiry returns ALLOW without forwarding details. After native entry keep
+     * admission until completion or safe abandonment, even when the response already timed out.
      *
      * Business Rules:
      * - The core decides; the SDK answers ALLOW on any failure
@@ -691,7 +696,8 @@ public interface CirculationCoreContract {
      *
      * Exceptions:
      * - None across the contract: a failure is a CoreError the caller turns into ALLOW
-     * - A CancellationException propagates unwrapped, as every coroutine expects
+     *
+     * Cancellation: Propagate CancellationException after safely releasing any native work.
      *
      * Side Effects:
      * - None on the device: the core may record the screening in its store
@@ -708,7 +714,7 @@ public interface CirculationCoreContract {
      * infrastructure adapter both see it.
      *
      * Usage Context:
-     * - CallScreeningRelayService.screenCall, only after a current purpose grant
+     * - CallScreeningRelayService.screenCall, only within budget after a current purpose grant
      * - Tests through FakeCirculationCore
      * - A fake implementation in tests, which needs no native library
      *
@@ -721,7 +727,10 @@ public interface CirculationCoreContract {
      * Domain_expert: Product Owner
      * Related_tickets: N/A
      */
-    public suspend fun screenCall(call: IncomingCall): Outcome<CallVerdict, CoreError>
+    public suspend fun screenCall(
+        call: IncomingCall,
+        deadline: ScreeningDeadline,
+    ): Outcome<CallVerdict, CoreError>
 
     /**
      * The version string the Rust core reports.
@@ -826,7 +835,8 @@ public interface CirculationCoreContract {
      * On return the native handle is closed and every later operation is refused.
      *
      * Threading: Off main only. The start-up coroutine closes a built graph's core on io after
-     * detachment. CorePhase closes an unbound handle on its worker if graph construction fails.
+     * detachment. On a failed graph build CorePhase also waits for detachment and draining
+     * before closing the unbound handle on its worker.
      * The native flush and thread shutdown may block.
      *
      * Visibility: Public on the shared domain interface, so the application layer and the
@@ -850,6 +860,56 @@ public interface CirculationCoreContract {
 }
 """
 
+
+[capture_and_foreground]
+note = """
+Constructor dependencies for the two component owners. The shared gate crosses modules.
+The audio and foreground ports stay private to their respective modules. Generate their
+platform operations with the corresponding adapters.
+"""
+example = """
+// shared/gate/domain/interfaces/technicalcontracts/CaptureControlContract.kt
+package {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.errors.PortError
+import {project_package}.sdk.kernel.models.types.results.Outcome
+
+/** One scope-bound capture controlled by lending and implemented by kiosk. */
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public interface CaptureControlContract {
+    /**
+     * Check permission and current consent before opening audio.
+     * Cancellation: Release any partially opened audio resources and propagate cancellation.
+     */
+    public suspend fun start(): Outcome<Unit, PortError>
+
+    /**
+     * Stop the active capture and release its audio resources.
+     * Cancellation: Finish releasing the audio port before propagating cancellation.
+     */
+    public suspend fun stop(): Outcome<Unit, PortError>
+}
+
+// kiosk/domain/interfaces/technicalcontracts/AudioCaptureContract.kt
+package {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+
+/** The device port for the bounded frame stream. */
+@{Project}InternalApi
+public interface AudioCaptureContract { ... }
+
+// lending/domain/interfaces/technicalcontracts/ForegroundKeepAliveContract.kt
+package {project_package}.sdk.lending.domain.interfaces.technicalcontracts
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+
+/** The foreground lifetime of an admitted run. */
+@{Project}InternalApi
+public interface ForegroundKeepAliveContract { ... }
+"""
 
 [bridge_and_device_contracts]
 note = """
@@ -950,9 +1010,8 @@ Declares AgentCoreContract, a typealias of CirculationCoreContract, in :sdk:shar
 handlers and the testing-strategy rule name the core port by this name, so the alias lets both
 spellings refer to one interface without a second contract and without an adapter implementing two
 types. FakeAgentCore implements it for application tests; a typealias adds no runtime type, so the
-ABI and the fakes see only CirculationCoreContract. The contract names only kernel and domain types,
-so the domain and application layers depend on it while the infrastructure adapter behind it stays
-replaceable by a fake.
+ABI and the fakes see only CirculationCoreContract. Both names carry the same screening
+deadline and expose no Android or generated types.
 
 ## Provides
 - AgentCoreContract, the typealias of CirculationCoreContract that handlers and their tests name

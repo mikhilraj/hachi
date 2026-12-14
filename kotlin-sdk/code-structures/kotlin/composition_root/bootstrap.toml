@@ -107,10 +107,12 @@ mutable_state = [
     "`closeRequested: CompletableDeferred<Unit>`, completed after component detachment",
 ]
 notes = """
-Start, shutdown and asynchronous publication synchronize on the same monitor. Start reserves its
-one attempt before creating a scope. The graph, version and initialization flag have volatile
-backing fields. Publication records the version and starts events before Ready. If shutdown wins,
-publication closes the candidate overlay and leaves core close to the start-up coroutine.
+Start, shutdown and asynchronous publication synchronize on the same monitor. The JVM monitor is
+reentrant. Check Starting after both language emissions. If a collector shuts down, abort
+startup before creating resources or leave the installed candidate to shutdown alone.
+The graph, version and initialization flag have volatile backing fields. Publication records
+the version and starts events before Ready. If shutdown wins before installation, publication
+closes the unused overlay and leaves core close to the start-up coroutine.
 If the version read or event start throws, publication releases the candidate once and fails
 Starting with CoreStartFailed(INTERNAL). Unexpected asynchronous phase exceptions follow
 the same failure path. Cancellation propagates and a shutdown that already won keeps its state.
@@ -118,16 +120,17 @@ CorePhase wraps the native contract before wiring any consumer. The same CoreCal
 guards host and SDK calls. Shutdown stops admission before withdrawing the graph. A host
 resuming from a gate then receives CoreError.ShutDown even if it retained its surface.
 Hold each admission through actual native completion or safe abandonment, including cancellation.
-CorePhase owns the new core until it returns a graph. It closes the unbound handle on its
-worker if construction fails or is cancelled. Bind a single CoreEventRelayService
+CorePhase owns the new core until it returns a graph. On a failed or cancelled build it
+calls Bootstrap.failAsync to finish detachment before draining and closing on its worker. Bind a single CoreEventRelayService
 with the SDK scope and injected kernel clock before create. Build the controller without a core
 through DeviceFactory.createController. The bridge factory adapts the controller, relay and log
 sink to the three Rust callbacks. Pass the same controller and relay to SdkGraph.build.
 ComponentsPhase installs a provider before initialize returns. It reads the published graph's
 screening relay only while Ready, without waiting for startup or caching a core.
-CorePhase passes the scope components and bootstrap config to SdkGraph.build. The graph supplies
-config.overlay and the injected dispatchers to the kiosk factory through DeviceWiring. Nothing
-else in the SDK writes these fields.
+Only the synchronous create argument contains the token. Neither the launch closure nor any sink
+retains SdkConfig. CorePhase passes the scope components and token-free bootstrap config to
+SdkGraph.build. The graph supplies config.overlay and the injected dispatchers to the kiosk
+factory through DeviceWiring. Nothing else in the SDK writes these fields.
 """
 
 # ============================================================
@@ -151,7 +154,7 @@ signature = "public fun start(context: Context, config: SdkConfig): SdkResult<Un
 returns = "SdkResult<Unit>"
 description = """
 Runs the synchronous phases, launches the asynchronous ones, returns `Ok(Unit)`; `Err` only for
-a synchronous failure (`InvalidConfig`, `Conflict`). The asynchronous outcome is `state`.
+`InvalidInput`, `Conflict` or reentrant `ShutDown`. The asynchronous outcome is `state`.
 """
 
 [[methods.common]]
@@ -182,6 +185,8 @@ kotlinx = [
     "kotlinx.coroutines.CoroutineScope",
     "kotlinx.coroutines.NonCancellable",
     "kotlinx.coroutines.SupervisorJob",
+    "kotlinx.coroutines.currentCoroutineContext",
+    "kotlinx.coroutines.ensureActive",
     "kotlinx.coroutines.flow.MutableStateFlow",
     "kotlinx.coroutines.flow.StateFlow",
     "kotlinx.coroutines.flow.asStateFlow",
@@ -203,6 +208,7 @@ first_party = [
     "{project_package}.sdk.kiosk.infrastructure.services.factories.DeviceFactory",
     "{project_package}.sdk.lending.application.orchestration.services.CoreEventRelayService",
     "{project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig",
+    "{project_package}.sdk.lending.infrastructure.services.factories.CirculationFactory",
     "{project_package}.sdk.shared.common.api.errors.SdkError",
     "{project_package}.sdk.shared.common.api.models.SdkResult",
     "{project_package}.sdk.shared.common.api.models.SdkState",
@@ -379,7 +385,7 @@ import {project_package}.sdk.wiring.SdkGraph
  * the launched phases run on the SDK scope's default dispatcher, and the data-directory step and
  * the keystore read on io. Publication and overlay teardown run on main. The start-up
  * coroutine closes the core on io outside the monitor. State changes take this object's monitor,
- * so `start`, `shutdown`, a failure and the publication never interleave.
+ * which serializes threads but permits synchronous observer reentry. Recheck after emissions.
  *
  * Lifecycle: A process-lifetime object: `start` runs once per process, and a second call answers
  * `AlreadyInitialised` even after a failed start. `shutdown` is terminal and idempotent; after it
@@ -461,7 +467,7 @@ internal object Bootstrap {
      */
     public val language: StateFlow<LanguageTag> = languageState.asStateFlow()
 
-    /** The composed graph; `null` before `Ready` and after `shutdown`. */
+    /** Installed during publication for cleanup ownership. Gates require Ready. */
     @Volatile
     public var graph: SdkGraph? = null
         private set
@@ -504,7 +510,8 @@ internal object Bootstrap {
      *
      * Returns: `Ok(Unit)` once the synchronous phases passed and the asynchronous ones were
      * launched; `Err` with the mapped `SdkError` when a synchronous phase refused or when `start`
-     * already ran. An unusable data directory is an asynchronous `Failed(InvalidInput)`.
+     * already ran. If a language observer calls shutdown during start, initialize returns
+     * `Err(ShutDown)`. An unusable directory fails asynchronously with `InvalidInput`.
      *
      * Exceptions: None for an expected failure, which is always an `Err`; a programmer error inside
      * a synchronous phase, such as a failed `check`, propagates unchanged.
@@ -516,7 +523,7 @@ internal object Bootstrap {
      * and its data directory through `ConfigPhase.coreConfig` on the io dispatcher, then runs
      * `KeystorePhase`, `NativeLibraryPhase` and `CorePhase` and publishes the graph.
      *
-     * Error Handling: A synchronous `Err` goes through `fail`, which sets `Failed` with the mapped
+     * Error Handling: A phase refusal goes through `fail`, which sets `Failed` with the mapped
      * error, restores the configured language and releases the scope and the component registries
      * before `start` returns it. An asynchronous failure ends in `Failed` through `failAsync`,
      * never through this return value.
@@ -561,6 +568,7 @@ internal object Bootstrap {
         }
         configuredLanguageValue = bootstrapConfig.languageTag
         languageState.value = configuredLanguageValue
+        if (stateFlow.value != SdkState.Starting) return Outcome.Err(SdkError.ShutDown)
         when (val result = ObservabilityPhase.run(config)) {
             is Outcome.Ok -> Unit
             is Outcome.Err -> return fail(result.error)
@@ -569,16 +577,28 @@ internal object Bootstrap {
             is Outcome.Ok -> result.value
             is Outcome.Err -> return fail(result.error)
         }
-        val installed = ComponentsPhase.run(
-            appContext, bootstrapConfig.channels, components.scope,
-        ) {
-            if (stateFlow.value == SdkState.Ready) graph?.kiosk?.screening else null
+        val installed = try {
+            ComponentsPhase.run(appContext, bootstrapConfig.channels, components.scope) {
+                if (stateFlow.value == SdkState.Ready) graph?.kiosk?.screening else null
+            }
+        } catch (failure: Throwable) {
+            // A factory may have populated only some slots. Roll back before propagating.
+            if (stateFlow.value == SdkState.Starting) {
+                fail(BootstrapError.CoreStartFailed(ErrorCodes.INTERNAL))
+            }
+            throw failure
+        }
+        if (stateFlow.value != SdkState.Starting) {
+            ComponentsPhase.detachAll()
+            return Outcome.Err(SdkError.ShutDown)
         }
         if (installed is Outcome.Err) return fail(installed.error)
-        components.scope.launch {
-            runAsync(components, appContext, config, bootstrapConfig)
-        }
+        // Only the holder crosses dispatch. The core owner must never capture SdkConfig.
+        val tokenHolder = AtomicReference(config.deviceToken)
         initialized = true
+        components.scope.launch {
+            runAsync(components, appContext, bootstrapConfig, tokenHolder)
+        }.invokeOnCompletion { tokenHolder.set(null) } // Includes cancellation before dispatch.
         return Outcome.Ok(Unit)
     }
 
@@ -728,7 +748,7 @@ internal object Bootstrap {
 
     /** Fails the start-up once, under the monitor, while still Starting. */
     @Synchronized
-    private fun failAsync(error: BootstrapError) {
+    internal fun failAsync(error: BootstrapError) {
         if (stateFlow.value == SdkState.Starting) fail(error)
     }
 
@@ -740,21 +760,19 @@ internal object Bootstrap {
             candidate.kiosk.closeOverlay()
             return
         }
-        var published = false
+        // Transfer cleanup ownership before any callback can reenter shutdown.
+        graph = candidate
         try {
-            if (version == null) return // The finally block releases the failed candidate.
+            if (version == null) return
             coreVersionValue = version
             candidate.events.start()
-            graph = candidate
-            // Business rule: the real account's language replaces the configured tag before
-            // Ready is visible, so a reader that sees Ready never reads the start-up tag.
+            if (stateFlow.value != SdkState.Starting) return
             languageState.value = candidate.members.account.language.value
+            if (stateFlow.value != SdkState.Starting) return
             stateFlow.value = SdkState.Ready
-            published = true
-        } catch (_: Exception) {
-            // Handled below: the start-up fails once and the candidate is released once.
         } finally {
-            if (!published) {
+            // A reentrant shutdown has already removed and released this graph.
+            if (stateFlow.value == SdkState.Starting) {
                 coreVersionValue = ""
                 graph = null
                 fail(BootstrapError.CoreStartFailed(ErrorCodes.INTERNAL), candidate)
@@ -766,8 +784,8 @@ internal object Bootstrap {
     private suspend fun runAsync(
         components: ScopeComponents,
         context: Context,
-        config: SdkConfig,
         bootstrapConfig: BootstrapConfig,
+        tokenHolder: AtomicReference<String?>,
     ) {
         // Security rule: the one plaintext key buffer lives in this holder from the moment the
         // provider returns it. KeystorePhase parks it here on io before its block returns, because
@@ -789,13 +807,15 @@ internal object Bootstrap {
             }
             val built = try {
                 // The Keystore unwrap and blob read block, so run them on io (threading.toml).
-                val read = KeystorePhase.run(config, components.dispatchers.io, keyHolder)
+                val read = KeystorePhase.run(components.dispatchers.io, keyHolder)
                 if (read is Outcome.Err) return failAsync(read.error)
                 when (val result = NativeLibraryPhase.run()) {
                     is Outcome.Ok -> Unit
                     is Outcome.Err -> return failAsync(result.error)
                 }
-                CorePhase.run(components, bootstrapConfig, coreConfig, keyHolder, context, calls)
+                CorePhase.run(
+                    components, bootstrapConfig, coreConfig, keyHolder, tokenHolder, context, calls,
+                )
             } finally {
                 // Only a failure before handover can leave a key here.
                 keyHolder.getAndSet(null)?.fill(0)
@@ -824,6 +844,7 @@ internal object Bootstrap {
             // An unexpected phase exception still ends Starting, once, under the monitor.
             failAsync(BootstrapError.CoreStartFailed(ErrorCodes.INTERNAL))
         } finally {
+            tokenHolder.set(null) // Failure before handover, including data directory creation.
             ownedCore?.let { core ->
                 // Stay a child of the SDK job. Its cancellation cannot skip or race detachment.
                 withContext(NonCancellable + components.dispatchers.io) {
@@ -840,6 +861,8 @@ internal object Bootstrap {
 package {project_package}.sdk.bootstrap
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.generated.ErrorCodes
@@ -853,6 +876,7 @@ import {project_package}.sdk.shared.core.domain.models.types.enums.CallVerdict
 import {project_package}.sdk.shared.core.domain.models.valueobjects.Handshake
 import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
 import {project_package}.sdk.shared.core.domain.models.valueobjects.RunStatus
+import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreeningDeadline
 
 /**
  * Counts calls across suspension, independent of the caller's job. The monitor protects only
@@ -915,8 +939,19 @@ internal class CoreCalls {
             override suspend fun cancelRun(runId: RunId): Outcome<Unit, CoreError> =
                 call { core.cancelRun(runId) }
 
-            override suspend fun screenCall(call: IncomingCall): Outcome<CallVerdict, CoreError> =
-                this@CoreCalls.call { core.screenCall(call) }
+            override suspend fun screenCall(
+                call: IncomingCall,
+                deadline: ScreeningDeadline,
+            ): Outcome<CallVerdict, CoreError> {
+                currentCoroutineContext().ensureActive()
+                if (deadline.hasPassedNow()) return Outcome.Ok(CallVerdict.ALLOW)
+                return this@CoreCalls.call {
+                    // The admission lock or the adapter's dispatcher may have consumed the budget.
+                    currentCoroutineContext().ensureActive()
+                    if (deadline.hasPassedNow()) Outcome.Ok(CallVerdict.ALLOW)
+                    else core.screenCall(call, deadline)
+                }
+            }
 
             // Generate every other operation with the same call block. No delegation by default.
             // Only the owner reads the version before publication and closes after draining.
@@ -930,12 +965,11 @@ internal class CoreCalls {
 # BootstrapConfig
 Declares BootstrapConfig, the validated start-up bundle ConfigPhase builds from the host's SdkConfig
 on the caller's thread without touching the disk. It carries the core environment, the language,
-the host app version and the optional device token the CoreConfig is built from, the
-NotificationChannelConfig the component services and the lending wiring use, the OverlayConfig
-DeviceFactory receives and the host's isWear flag. Bootstrap passes the channels to ComponentsPhase
+the host app version, the NotificationChannelConfig for components and lending, the OverlayConfig
+for DeviceFactory and the host's isWear flag. Bootstrap passes the channels to ComponentsPhase
 and the whole bundle to the asynchronous steps, so no later phase reads the host's raw config. It
 is internal to :sdk:runtime, built once per start, never persisted, and never holds the data
-directory or the database key, which the SDK scope supplies.
+directory, database key or device token.
 
 ## Provides
 - The validated core values, NotificationChannelConfig, OverlayConfig and isWear for the
@@ -979,7 +1013,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEnvironm
  * `OverlayConfig` `DeviceFactory` receives and the host's `isWear` flag. It is built once per
  * `initialize` without any disk I/O, never persisted, and never holds the data directory or the
  * database key: the SDK scope creates the directory on its io dispatcher and `KeystorePhase`
- * supplies the key. Its seven fields are read-only, so every phase sees the same validated values
+ * supplies the key. Its six fields are read-only, so every phase sees the same validated values
  * for the whole start-up.
  *
  * Responsibilities:
@@ -988,7 +1022,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEnvironm
  * - Keep the host's raw `SdkConfig` out of `CorePhase` and the module wirings
  *
  * Properties:
- * - `environment`, `languageTag`, `hostAppVersion` and `deviceToken`: the validated values the
+ * - `environment`, `languageTag` and `hostAppVersion`: the validated values the
  *   `CoreConfig` is built from once the data directory exists
  * - `channels`: the `NotificationChannelConfig` for the component services and the lending wiring
  * - `overlay`: the `OverlayConfig` `DeviceFactory` receives
@@ -1002,7 +1036,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEnvironm
  *
  * Error Handling: It cannot fail: `ConfigPhase` validates every field before it builds one, and an
  * invalid config returns `InvalidConfig` instead of a partial bundle. Its `toString` redacts the
- * entire bundle, including the optional device token.
+ * entire bundle. The token travels separately in a one-use holder.
  *
  * Usage Context:
  * - `Bootstrap.start`, which passes `channels` to `ComponentsPhase` and the bundle to `runAsync`
@@ -1026,8 +1060,6 @@ internal data class BootstrapConfig(
     val languageTag: LanguageTag,
     /** The validated SemVer version of the host app. */
     val hostAppVersion: String,
-    /** The optional device token, a secret that passes through once. */
-    val deviceToken: String?,
     /** The NotificationChannelConfig for the component services and lending. */
     val channels: NotificationChannelConfig,
     /** The OverlayConfig DeviceFactory receives. */
@@ -1035,7 +1067,7 @@ internal data class BootstrapConfig(
     /** The host's watch flag. */
     val isWear: Boolean,
 ) {
-    /** Never expose the device token or nested configuration. */
+    /** Never expose nested configuration. */
     override fun toString(): String = "BootstrapConfig(<redacted>)"
 }
 
@@ -1404,7 +1436,10 @@ internal object ObservabilityPhase : BootstrapPhase {
     public override val phaseName: String = "observability"
 
     /** Installs the SdkLog sinks and the uncaught-exception hook. */
-    public fun run(config: SdkConfig): BootstrapOutcome<Unit> { ... }
+    public fun run(config: SdkConfig): BootstrapOutcome<Unit> {
+        // Read logcat now. Installed sinks and callbacks never capture config.
+        ...
+    }
 }
 
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/ScopePhase.kt
@@ -1502,9 +1537,9 @@ Declares ComponentsPhase, the fourth and last synchronous start-up phase, which 
 module's component service before initialize returns, so an accessibility service, notification
 listener or call-screening service the system binds at boot finds a filled registry instead of an
 empty one. It receives the application context, channels, SDK scope and live relay provider.
-DeviceFactory.installComponents stores the service without resolving the provider. Its second
-entry point, detachAll, clears every registry on shutdown and on a failed start, after the scope was
-cancelled and before the core closes, so a component bound later finds the empty slot.
+DeviceFactory installs the provider-backed kiosk service. CirculationFactory installs the
+foreground binding with the channels and same scope. On shutdown or a failed start, detachAll
+clears both registries after scope cancellation and before core close. Later binds see empty slots.
 
 ## Provides
 - Each module's component service, registered before initialize returns
@@ -1542,6 +1577,7 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kiosk.application.orchestration.services.CallScreeningRelayService
 import {project_package}.sdk.kiosk.infrastructure.services.factories.DeviceFactory
 import {project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig
+import {project_package}.sdk.lending.infrastructure.services.factories.CirculationFactory
 
 /**
  * The fourth start-up phase: registers each module's component service.
@@ -1565,7 +1601,7 @@ import {project_package}.sdk.lending.infrastructure.models.config.NotificationCh
  * Lifecycle: A process-lifetime object: `run` executes once per process inside the start-up
  * sequence, and nothing it built is kept here except what the phase documents.
  *
- * Error Handling: A refusal is a BootstrapError; clearing a registry cannot fail.
+ * Error Handling: Bootstrap rolls back partial installation on refusal or exception.
  *
  * Usage Context:
  * - `Bootstrap.start`, fourth of the seven phases
@@ -1593,7 +1629,7 @@ internal object ComponentsPhase : BootstrapPhase {
         readyRelay: () -> CallScreeningRelayService?,
     ): BootstrapOutcome<Unit> {
         DeviceFactory.installComponents(readyRelay, scope, context)
-        // Register the generated lending components with channels and the same SDK scope.
+        CirculationFactory.installComponents(context, channels, scope)
         return Outcome.Ok(Unit)
     }
 
@@ -1611,17 +1647,13 @@ internal object ComponentsPhase : BootstrapPhase {
      * Returns: Nothing: after it returns, every component registry is empty and every component
      * sees the empty slot.
      *
-     * Exceptions: None expected: clearing a registry does not throw, and the call is safe to
-     * repeat.
+     * Exceptions: Unexpected cleanup failures propagate after both resets have been attempted.
      *
-     * Workflow Orchestration: Delegates to `DeviceFactory.detachComponents`, the factory of the one
-     * module with system-bound components, which resets `DeviceComponentRegistry`: the
-     * accessibility, notification-listener and call-screening components lose their service, scope
-     * and observers in one call, and the listener state returns to `Disabled`.
+     * Workflow Orchestration: Clear lending's foreground binding first, then kiosk's service,
+     * scope, live components and observers. Both factories tolerate partial or absent installs.
      *
-     * Error Handling: There is no failure path to handle: detaching an empty or already cleared
-     * registry is a no-op. Even if detachment throws, the last finally in `Bootstrap.release`
-     * signals the start-up coroutine to close the core on io.
+     * Error Handling: The inner finally always resets kiosk. Bootstrap.release signals the core
+     * owner in its outer finally even when either reset fails.
      *
      * Threading: Runs synchronously under `Bootstrap`'s monitor on the thread that calls `shutdown`
      * or fails the start; the registry's volatile fields make the cleared slots visible to every
@@ -1630,8 +1662,7 @@ internal object ComponentsPhase : BootstrapPhase {
      * Cancellation: Not suspending, so cancellation cannot interrupt it; the SDK scope is already
      * cancelled when it runs.
      *
-     * Visibility: A public member of an internal phase object; only `Bootstrap`'s private `release`
-     * calls it.
+     * Visibility: Bootstrap calls it during release and to roll back a superseded install.
      *
      * Lifecycle: Runs once per release, on `shutdown` and on a failed start, after
      * `ScopePhase.shutdown` and before the core closes; repeating it is harmless.
@@ -1646,7 +1677,11 @@ internal object ComponentsPhase : BootstrapPhase {
      * Related_tickets: N/A
      */
     public fun detachAll() {
-        DeviceFactory.detachComponents()
+        try {
+            CirculationFactory.detachComponents()
+        } finally {
+            DeviceFactory.detachComponents()
+        }
     }
 }
 
@@ -1696,7 +1731,6 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 
 import {project_package}.sdk.kernel.models.types.results.Outcome
-import {project_package}.sdk.shared.common.api.params.SdkConfig
 
 /**
  * The fifth start-up phase: obtains the database key.
@@ -1743,7 +1777,6 @@ internal object KeystorePhase : BootstrapPhase {
 
     /** Reads the database key on `io` into Bootstrap's `keyHolder` for CorePhase. */
     public suspend fun run(
-        config: SdkConfig,
         io: CoroutineDispatcher,
         keyHolder: AtomicReference<ByteArray?>,
     ): BootstrapOutcome<Unit> = withContext(io) {
@@ -1847,9 +1880,9 @@ internal object NativeLibraryPhase : BootstrapPhase {
 Declares CorePhase, the last asynchronous start-up phase, which runs on the SDK scope once the key
 and the native library are ready. It builds the controller and event relay before native creation,
 clears the borrowed key as create exits, then builds the graph with both callbacks and the guarded
-core. It maps a refused create to BootstrapError. If building the graph throws, the phase
-closes the core it owns before rethrowing, so no core outlives a failed start. Bootstrap then
-publishes the graph and sets Ready.
+core. It maps a refused create to BootstrapError. If building the graph throws, Bootstrap
+detaches both registries before the phase drains and closes the unbound core. Only a
+successful build proceeds to publication.
 
 ## Provides
 - SdkGraph: the core, the module wirings and the event relay, published by Bootstrap
@@ -1901,7 +1934,8 @@ import {project_package}.sdk.wiring.SdkGraph
  * The last start-up phase: creates the core and builds the SdkGraph.
  *
  * Purpose: Prepare both callback services before native creation and reuse them in the graph.
- * Take the borrowed key only for create and wipe it before mapping a failure, building the graph
+ * Consume the token and borrow the key only for synchronous create. Drop the temporary config
+ * and wipe the key before mapping a failure, building the graph
  * or closing an unbound handle. The graph receives only the guarded core.
  *
  * Responsibilities:
@@ -1942,6 +1976,7 @@ internal object CorePhase : BootstrapPhase {
         config: BootstrapConfig,
         coreConfig: CoreConfig,
         keyHolder: AtomicReference<ByteArray?>,
+        tokenHolder: AtomicReference<String?>,
         context: Context,
         calls: CoreCalls,
     ): BootstrapOutcome<SdkGraph> {
@@ -1953,7 +1988,8 @@ internal object CorePhase : BootstrapPhase {
         val databaseKey = checkNotNull(keyHolder.getAndSet(null))
         val created = try {
             UniffiCoreFactory.create(
-                coreConfig.withDatabaseKey(databaseKey), controller, eventRelay, logSink,
+                coreConfig.withCredentials(databaseKey, tokenHolder.getAndSet(null)),
+                controller, eventRelay, logSink,
                 components.dispatchers,
             )
         } finally {
@@ -1981,10 +2017,14 @@ internal object CorePhase : BootstrapPhase {
             val graph = SdkGraph.build(components, guarded, context, config, eventRelay, controller)
             return Outcome.Ok(graph)
         } catch (failure: Throwable) {
-            calls.stop()
-            withContext(NonCancellable) {
-                calls.awaitDrained()
-                core.close()
+            try {
+                // A concurrent shutdown also finishes detachment under the bootstrap monitor.
+                Bootstrap.failAsync(BootstrapError.CoreStartFailed(ErrorCodes.INTERNAL))
+            } finally {
+                withContext(NonCancellable) {
+                    calls.awaitDrained()
+                    core.close()
+                }
             }
             throw failure
         }
