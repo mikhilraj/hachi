@@ -176,52 +176,61 @@ public fun WearAuthGate(
     var retryable by remember(auth) { mutableStateOf(true) }
     var attempt by remember(auth) { mutableIntStateOf(0) }
     val currentOnPaired by rememberUpdatedState(onPaired)
-    // Hide the code at expiry even if an earlier poll is still suspended in the SDK.
-    LaunchedEffect(auth, attempt, state) {
-        val code = state as? AuthState.DeviceCode ?: return@LaunchedEffect
-        delay((code.expiresAt.unixMillis - clock.now().unixMillis).milliseconds)
-        if (state === code && code.refusal(clock.now()) != null) state = AuthState.SignedOut
-    }
     LaunchedEffect(auth, attempt) {
         failure = null
         state = AuthState.SignedOut
         var initial: AuthState = AuthState.SignedOut
+        var expiry: Job? = null
+        fun reject(message: UiText, allowRetry: Boolean = true) {
+            state = AuthState.SignedOut
+            failure = message
+            retryable = allowRetry
+        }
         try {
-            initial = when (val started = auth.begin()) {
-                is Outcome.Ok -> started.value
+            when (val started = auth.begin()) {
+                is Outcome.Ok -> initial = started.value
                 is Outcome.Err -> {
-                    failure = errorMessages.map(started.error.code)
-                    retryable = started.error.retryable
+                    ensureActive()
+                    reject(errorMessages.map(started.error.code), started.error.retryable)
                     return@LaunchedEffect
+                }
+            }
+            ensureActive()
+            val code = initial as? AuthState.DeviceCode
+            if (code != null) {
+                val polling = coroutineContext.job
+                expiry = launch {
+                    val remaining = code.expiresAt.unixMillis - clock.now().unixMillis
+                    delay(remaining.milliseconds)
+                    val expired = code.refusal(clock.now()) ?: return@launch
+                    reject(expired)
+                    polling.cancel()
                 }
             }
             var current = initial
             while (current != AuthState.SignedIn) {
                 val now = clock.now()
-                val refused = current.refusal(now)
-                if (refused != null) {
-                    state = AuthState.SignedOut
-                    failure = refused
-                    retryable = true
+                current.refusal(now)?.let {
+                    reject(it)
                     return@LaunchedEffect
                 }
                 state = current
                 delay(current.pollInterval(now))
-                val expired = current.refusal(clock.now())
-                if (expired != null) {
-                    state = AuthState.SignedOut
-                    failure = expired
-                    retryable = true
+                current.refusal(clock.now())?.let {
+                    reject(it)
                     return@LaunchedEffect
                 }
-                current = when (val polled = auth.poll()) {
+                val polled = auth.poll(initial)
+                ensureActive()
+                current.refusal(clock.now())?.let {
+                    reject(it)
+                    return@LaunchedEffect
+                }
+                current = when (polled) {
                     is Outcome.Ok -> polled.value
                     is Outcome.Err -> {
                         if (!polled.error.retryable) {
-                            state = AuthState.SignedOut
-                            failure = current.refusal(clock.now())
-                                ?: errorMessages.map(polled.error.code)
-                            retryable = true
+                            reject(errorMessages.map(polled.error.code))
                             return@LaunchedEffect
                         }
                         current
@@ -230,6 +239,7 @@ public fun WearAuthGate(
             }
             state = current
         } finally {
+            expiry?.cancel()
             auth.end(initial)
         }
         currentOnPaired()
@@ -321,10 +331,7 @@ internal class CompanionPairingAuth @Inject constructor(
     private val account: Account,
 ) : WearAuth {
 
-    private var signedIn = false
-
     override suspend fun begin(): Outcome<AuthState, WearAuthError> {
-        signedIn = false
         val token = transport.takePairingToken()
             ?: return Outcome.Err(WearAuthError(ErrorCodes.DEVICE_UNAVAILABLE, true))
         val sdkToken = {project_package}.sdk.members.api.models.CompanionToken(
@@ -332,17 +339,14 @@ internal class CompanionPairingAuth @Inject constructor(
             token.protocolVersion,
         )
         return when (val adopted = account.adoptCompanionToken(sdkToken)) {
-            is Outcome.Ok -> {
-                signedIn = true
-                Outcome.Ok(AuthState.SignedIn)
-            }
+            is Outcome.Ok -> Outcome.Ok(AuthState.SignedIn)
             is Outcome.Err ->
                 Outcome.Err(WearAuthError(adopted.error.code, adopted.error.retryable))
         }
     }
 
-    override suspend fun poll(): Outcome<AuthState, WearAuthError> =
-        if (signedIn) Outcome.Ok(AuthState.SignedIn) else begin()
+    override suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError> =
+        if (attempt === AuthState.SignedIn) Outcome.Ok(attempt) else begin()
 
     /** Holds no challenge to drop: the transport handed its one token over in begin() */
     override fun end(attempt: AuthState) = Unit
@@ -369,9 +373,25 @@ internal class CompanionPairingAuth @Inject constructor(
  */
 internal class DeviceCodeAuth @Inject constructor(
     private val account: Account,
+    private val clock: Clock,
 ) : WearAuth {
 
     private val pending = AtomicReference<AuthState.DeviceCode?>()
+
+    /** A new sign-in supersedes the previous challenge even if it pairs without a code. */
+    internal fun supersede() {
+        pending.set(null)
+    }
+
+    /** Only the original instance returned to the gate owns this live challenge. */
+    internal fun isCurrent(attempt: AuthState): Boolean =
+        attempt is AuthState.DeviceCode &&
+            pending.get() === attempt &&
+            DeviceCodeValidator.validate(
+                attempt.userCode,
+                attempt.expiresAt,
+                clock.now(),
+            ) is ValidationResult.Valid
 
     override suspend fun begin(): Outcome<AuthState, WearAuthError> =
         when (val result = account.beginDeviceAuthorization()) {
@@ -388,19 +408,26 @@ internal class DeviceCodeAuth @Inject constructor(
                 Outcome.Err(WearAuthError(result.error.code, result.error.retryable))
         }
 
-    override suspend fun poll(): Outcome<AuthState, WearAuthError> {
-        // This poll's own challenge: a newer attempt's code is never returned or dropped here.
-        val polled = pending.get()
-        return when (val result = account.pollDeviceAuthorization()) {
+    override suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError> {
+        currentCoroutineContext().ensureActive()
+        if (!isCurrent(attempt)) {
+            return Outcome.Err(WearAuthError(ErrorCodes.DEVICE_UNAVAILABLE, false))
+        }
+        val result = account.pollDeviceAuthorization()
+        currentCoroutineContext().ensureActive()
+        if (!isCurrent(attempt)) {
+            return Outcome.Err(WearAuthError(ErrorCodes.DEVICE_UNAVAILABLE, false))
+        }
+        return when (result) {
             is Outcome.Ok -> when (result.value) {
-                DeviceAuthorizationState.Pending -> Outcome.Ok(polled ?: AuthState.SignedOut)
+                DeviceAuthorizationState.Pending -> Outcome.Ok(attempt)
                 DeviceAuthorizationState.Authorized -> {
-                    pending.compareAndSet(polled, null)
+                    end(attempt)
                     Outcome.Ok(AuthState.SignedIn)
                 }
             }
             is Outcome.Err -> {
-                if (!result.error.retryable) pending.compareAndSet(polled, null)
+                if (!result.error.retryable) end(attempt)
                 Outcome.Err(WearAuthError(result.error.code, result.error.retryable))
             }
         }
@@ -420,8 +447,9 @@ internal class DeviceCodeAuth @Inject constructor(
  * backend refused the one that did (a wrong, spent or expired token answers 401 `UNAUTHENTICATED`
  * and the member starts a fresh QR pairing instead of being locked out). Any other companion
  * failure, such as an adoption the SDK refused for another reason, is the attempt's own error.
- * While the QR code shows, every poll first takes a token the phone sent late, so it still
- * signs in.
+ * A late token can sign in only while the displayed challenge is current and valid.
+ * A new attempt can start while adoption suspends. Check the original challenge again under
+ * the lock that serializes starts with the SDK's parameterless device poll.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -437,38 +465,41 @@ internal class CompositeWearAuth @Inject constructor(
     private val deviceCode: DeviceCodeAuth,
 ) : WearAuth {
 
-    private val active = AtomicReference<WearAuth>(companionPairing)
+    // Account polls its last device authorization without an id. Never replace it mid-call.
+    private val requests = kotlinx.coroutines.sync.Mutex()
 
-    override suspend fun begin(): Outcome<AuthState, WearAuthError> =
+    override suspend fun begin(): Outcome<AuthState, WearAuthError> = requests.withLock {
+        deviceCode.supersede()
         when (val paired = companionPairing.begin()) {
-            is Outcome.Ok -> {
-                active.set(companionPairing)
-                paired
-            }
-            // No token, or a token the backend refused (401 UNAUTHENTICATED), starts the QR path:
-            // a fresh code is a new attempt, never a silent retry of the refused one.
+            is Outcome.Ok -> paired
             is Outcome.Err ->
                 if (paired.error.code == ErrorCodes.DEVICE_UNAVAILABLE ||
                     (!paired.error.retryable && paired.error.code == ErrorCodes.UNAUTHENTICATED)
                 ) {
-                    active.set(deviceCode)
+                    currentCoroutineContext().ensureActive()
                     deviceCode.begin()
                 } else {
                     paired
                 }
         }
+    }
 
-    override suspend fun poll(): Outcome<AuthState, WearAuthError> {
-        // A token the phone sends after the QR fallback began still signs the watch in.
-        if (active.get() === deviceCode) {
-            val paired = companionPairing.poll()
-            if (paired is Outcome.Ok) {
-                active.set(companionPairing)
-                // The gate ends its original DeviceCode in finally, even on companion success.
-                return paired
+    override suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError> {
+        if (!deviceCode.isCurrent(attempt)) {
+            return Outcome.Err(WearAuthError(ErrorCodes.DEVICE_UNAVAILABLE, false))
+        }
+        // Adoption can suspend while the gate expires or another gate starts a new attempt.
+        val paired = companionPairing.poll(attempt)
+        currentCoroutineContext().ensureActive()
+        return requests.withLock {
+            if (!deviceCode.isCurrent(attempt)) {
+                Outcome.Err(WearAuthError(ErrorCodes.DEVICE_UNAVAILABLE, false))
+            } else if (paired is Outcome.Ok) {
+                paired
+            } else {
+                deviceCode.poll(attempt)
             }
         }
-        return active.get().poll()
     }
 
     /** Ends the attempt on both paths, so whichever one displayed it forgets its challenge */
@@ -524,7 +555,7 @@ internal class SdkWearSession @Inject constructor(
 }
 """
 notes = """
-Four adapters and four auth files. `JvmClock` is one line and exists so the kernel `Clock` is
+Four platform adapters and five auth files. `JvmClock` is one line and exists so the kernel `Clock` is
 injectable; the debug logger formats an event and its field keys, never a value's text; the release
 logger drops `debug` and `info` (no-ops in release) and forwards `warn` and `error` under their
 kernel keys; the transport is the only file that imports Play services and it checks
@@ -540,14 +571,14 @@ companion success. Only that exact DeviceCode can clear its challenge. A failed 
 each wait and on poll refusal, it runs the code through `:wear:core:ui`'s public
 `DeviceCodeValidator` with the injected `Clock`: a malformed or expired code shows the validator's
 message with a retry, and a poll that ends a still-valid code shows that error's own text, never a
-blanket expired message. A display effect hides the code even during a suspended poll.
-The validator lives in shared UI, so the shell compiles for a
-product whose feature rows do not include an enrolment screen. `DeviceCodeAuth.poll()` reads its
-own challenge before it polls and clears only that one (`compareAndSet`), so an older poll never
-drops a newer attempt's code; when a late companion token signs in, `CompositeWearAuth` switches
-paths and the gate releases its challenge in `finally`. `CompositeWearAuth` falls back to the
-QR path on `DEVICE_UNAVAILABLE` (no token, which covers a phone that sent a version-mismatched
-frame) and on a refused non-retryable `UNAUTHENTICATED` token, because a fresh QR code is a new
+blanket expired message. An independent deadline clears the code, shows the validator message,
+enables retry and cancels polling even during a suspended call. The validator lives in shared UI,
+so the shell compiles without an enrolment feature. `CompositeWearAuth` checks the original
+challenge before and after companion adoption and serializes starts with the parameterless SDK
+device poll. `DeviceCodeAuth.poll(attempt)` validates identity and expiry at the SDK boundary.
+Pending returns the same instance. The gate releases it in `finally` even on companion sign-in.
+`CompositeWearAuth` falls back to the QR path on `DEVICE_UNAVAILABLE` (no token or a frame
+with a mismatched version) and on a refused non-retryable `UNAUTHENTICATED` token, because a fresh QR code is a new
 attempt rather than a lockout; any other companion error is the attempt's own error. While the QR
 code shows, it takes a late companion token on each poll. `SdkWearSession` keeps only a conclusive
 session answer and runs the same whole-session reset (started-here records, then
@@ -590,7 +621,7 @@ set. The transport holds no message history.
 # METHODS
 # ============================================================
 [methods]
-constructor = "JvmClock and LogcatLogger: none; SdkForwardingLogger(diagnostics: Diagnostics); DataLayerCompanionTransport(@ApplicationContext context: Context, logger: Logger); CompanionPairingAuth(transport: CompanionTransport, account: Account); DeviceCodeAuth(account: Account); CompositeWearAuth(companionPairing: CompanionPairingAuth, deviceCode: DeviceCodeAuth)"
+constructor = "JvmClock and LogcatLogger: none; SdkForwardingLogger(diagnostics: Diagnostics); DataLayerCompanionTransport(@ApplicationContext context: Context, logger: Logger); CompanionPairingAuth(transport: CompanionTransport, account: Account); DeviceCodeAuth(account: Account, clock: Clock); CompositeWearAuth(companionPairing: CompanionPairingAuth, deviceCode: DeviceCodeAuth)"
 
 [[methods.common]]
 name = "now"
@@ -620,7 +651,7 @@ description = "The transport: compares CompanionProtocol.WEAR_COMPANION_PROTOCOL
 name = "WearAuthGate"
 visibility = "public"
 signature = "@Composable fun WearAuthGate(auth: WearAuth, clock: Clock, onPaired: () -> Unit, modifier: Modifier = Modifier)"
-description = "The shell's display-only gate: calls WearAuth.begin(), polls WearAuth.poll() at DeviceCode.pollIntervalSeconds (a named default while Pairing), runs every DeviceCode through DeviceCodeValidator.validate(userCode, expiresAt, clock.now()) before display and again after waiting at most until expiry, before each poll; it renders WearAuthGateContent inside SecureScreen (the scannable QR code for DeviceCode.qrPayload, the XXXX-XXXX userCode fallback and the verificationUrl, or Pairing), cancels the poll when it leaves composition, ends every attempt with WearAuth.end(initial) in a finally block so the displayed QR payload and user code are dropped, and calls onPaired only on SignedIn; a code the validator refuses shows its message with a retry, a failed begin() shows its own error code's text through ErrorMessageMapper with its retry flag, and a poll that ends the attempt shows the validator's expired-code message when the code has expired and its own error code's text otherwise, each with a retry that begins again"
+description = "The shell's display-only gate: calls WearAuth.begin(), polls WearAuth.poll(initial) at DeviceCode.pollIntervalSeconds (a named default while Pairing), runs every DeviceCode through DeviceCodeValidator.validate(userCode, expiresAt, clock.now()) before display and again after waiting at most until expiry, before each poll; it renders WearAuthGateContent inside SecureScreen (the scannable QR code for DeviceCode.qrPayload, the XXXX-XXXX userCode fallback and the verificationUrl, or Pairing), cancels the poll when it leaves composition, ends every attempt with WearAuth.end(initial) in a finally block so the displayed QR payload and user code are dropped, and calls onPaired only on SignedIn; a code the validator refuses shows its message with a retry, a failed begin() shows its own error code's text through ErrorMessageMapper with its retry flag, and a poll that ends the attempt shows the validator's expired-code message when the code has expired and its own error code's text otherwise, each with a retry that begins again"
 
 [[methods.common]]
 name = "begin"
@@ -631,8 +662,8 @@ description = "CompositeWearAuth tries CompanionPairingAuth and falls back to S-
 [[methods.common]]
 name = "poll"
 visibility = "public"
-signature = "override suspend fun poll(): Outcome<AuthState, WearAuthError>"
-description = "Polls the active auth path: companion token adoption through Account.adoptCompanionToken or S-54 Account.pollDeviceAuthorization() returning Pending/Authorized with no token returned to host; while DeviceCodeAuth is active, CompositeWearAuth first polls CompanionPairingAuth so a token that arrives after the QR fallback signs in, and on that sign-in it switches paths and the gate ends its original device-code attempt; DeviceCodeAuth reads its own pending challenge first and clears only that one (compareAndSet), so an older poll never drops a newer attempt's code"
+signature = "override suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError>"
+description = "Pass the original begin() state through companion adoption and device polling. Check identity and expiry before and after suspension. Serialize starts with Account.pollDeviceAuthorization(), validate immediately before calling it and return only the originating code on Pending. Reject stale results."
 
 [[methods.common]]
 name = "WearAuthGateContent"
@@ -674,7 +705,7 @@ transport = "DataLayerCompanionTransport is the only Play services import; it ca
 protocol = "CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION is checked on every message; a mismatch returns null and the device-code path runs"
 notes = """
 The four platform adapters are the whole platform surface of the shell: time, logging, the Data
-Layer and the SDK bridge; the four auth files implement the gate, pairing, device authorization and fallback.
+Layer and the SDK bridge; the five auth files implement the gate, pairing, device authorization, fallback and session.
 A fifth
 platform file is a design decision, because each adapter is a port the graph binds and the design
 rules name.
@@ -703,11 +734,17 @@ stdlib = [
     "kotlin.time.Duration",
     "kotlin.time.Duration.Companion.milliseconds",
     "kotlin.time.Duration.Companion.seconds",
+    "kotlinx.coroutines.Job",
+    "kotlinx.coroutines.currentCoroutineContext",
     "kotlinx.coroutines.delay",
+    "kotlinx.coroutines.ensureActive",
     "kotlinx.coroutines.flow.MutableStateFlow",
     "kotlinx.coroutines.flow.StateFlow",
     "kotlinx.coroutines.flow.asStateFlow",
+    "kotlinx.coroutines.job",
+    "kotlinx.coroutines.launch",
     "kotlinx.coroutines.suspendCancellableCoroutine",
+    "kotlinx.coroutines.sync.withLock",
 ]
 compose = [
     "androidx.compose.foundation.layout.Arrangement",
@@ -808,6 +845,7 @@ java_last = true
 # ============================================================
 [cross_cutting]
 must_read = [
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/auth.toml",
     ".code-generation-config/stack/wear-app/design-rules/composition_root/_composition_root_rules.toml",
     ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/companion-datalayer.toml",
     ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/performance.toml",
@@ -1283,7 +1321,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.wear.compose.material3.CircularProgressIndicator
 import androidx.wear.compose.material3.Text
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import {project_package}.sdk.kernel.interfaces.technicalcontracts.Clock
 import {project_package}.sdk.kernel.models.types.primitives.Timestamp
 import {project_package}.sdk.kernel.models.types.results.Outcome
@@ -1311,12 +1353,14 @@ private const val MIN_POLL_INTERVAL_SECONDS: Int = 1
  * The display-only auth gate the root renders while the session is signed out (S-54).
  *
  * Purpose: Drives one sign-in attempt from the watch without a keyboard. It calls
- * `WearAuth.begin()`, then `WearAuth.poll()` at the device code's `pollIntervalSeconds` until the
+ * `WearAuth.begin()`, then `WearAuth.poll(initial)` at the device code's `pollIntervalSeconds` until the
  * flow reports `SignedIn`, and calls `onPaired` exactly once at that point. Every device code goes
  * through `DeviceCodeValidator` before display and after each expiry-bounded wait, so it shows the
  * validator's message with a retry instead. A failed start shows its own error code's text with its
  * retry flag; a poll that ends the attempt shows the validator's expired-code message when the code
- * has expired and its own error's text otherwise. Every attempt ends through `WearAuth.end`.
+ * has expired and its own error's text otherwise. At expiry a child coroutine shows the
+ * validator message, enables retry and cancels the poll even while adoption is suspended.
+ * Every attempt ends through `WearAuth.end`.
  *
  * Parameters:
  * - `auth: WearAuth`: the sign-in port the app state reads from the Hilt graph
@@ -1376,65 +1420,70 @@ public fun WearAuthGate(
     var retryable by remember(auth) { mutableStateOf(true) }
     var attempt by remember(auth) { mutableIntStateOf(0) }
     val currentOnPaired by rememberUpdatedState(onPaired)
-    // Hide the code at expiry even if an earlier poll is still suspended in the SDK.
-    LaunchedEffect(auth, attempt, state) {
-        val code = state as? AuthState.DeviceCode ?: return@LaunchedEffect
-        delay((code.expiresAt.unixMillis - clock.now().unixMillis).milliseconds)
-        if (state === code && code.refusal(clock.now()) != null) state = AuthState.SignedOut
-    }
     LaunchedEffect(auth, attempt) {
         failure = null
         state = AuthState.SignedOut
         var initial: AuthState = AuthState.SignedOut
+        var expiry: Job? = null
+        fun reject(message: UiText, allowRetry: Boolean = true) {
+            state = AuthState.SignedOut
+            failure = message
+            retryable = allowRetry
+        }
         try {
-            initial =
-                when (val started = auth.begin()) {
-                    is Outcome.Ok -> started.value
-                    is Outcome.Err -> {
-                        failure = errorMessages.map(started.error.code)
-                        retryable = started.error.retryable
-                        return@LaunchedEffect
-                    }
+            when (val started = auth.begin()) {
+                is Outcome.Ok -> initial = started.value
+                is Outcome.Err -> {
+                    ensureActive()
+                    reject(errorMessages.map(started.error.code), started.error.retryable)
+                    return@LaunchedEffect
                 }
+            }
+            ensureActive()
+            val code = initial as? AuthState.DeviceCode
+            if (code != null) {
+                val polling = coroutineContext.job
+                expiry = launch {
+                    val remaining = code.expiresAt.unixMillis - clock.now().unixMillis
+                    delay(remaining.milliseconds)
+                    val expired = code.refusal(clock.now()) ?: return@launch
+                    reject(expired)
+                    polling.cancel()
+                }
+            }
             var current = initial
             while (current != AuthState.SignedIn) {
                 val now = clock.now()
-                val refused = current.refusal(now)
-                if (refused != null) {
-                    state = AuthState.SignedOut
-                    failure = refused
-                    retryable = true
+                current.refusal(now)?.let {
+                    reject(it)
                     return@LaunchedEffect
                 }
                 state = current
                 delay(current.pollInterval(now))
-                val expired = current.refusal(clock.now())
-                if (expired != null) {
-                    state = AuthState.SignedOut
-                    failure = expired
-                    retryable = true
+                current.refusal(clock.now())?.let {
+                    reject(it)
                     return@LaunchedEffect
                 }
-                current =
-                    when (val polled = auth.poll()) {
-                        is Outcome.Ok -> polled.value
-                        is Outcome.Err -> {
-                            if (!polled.error.retryable) {
-                                // Expiry keeps the validator's message; anything else, its own.
-                                state = AuthState.SignedOut
-                                failure =
-                                    current.refusal(clock.now())
-                                        ?: errorMessages.map(polled.error.code)
-                                retryable = true
-                                return@LaunchedEffect
-                            }
-                            current
+                val polled = auth.poll(initial)
+                ensureActive()
+                current.refusal(clock.now())?.let {
+                    reject(it)
+                    return@LaunchedEffect
+                }
+                current = when (polled) {
+                    is Outcome.Ok -> polled.value
+                    is Outcome.Err -> {
+                        if (!polled.error.retryable) {
+                            reject(errorMessages.map(polled.error.code))
+                            return@LaunchedEffect
                         }
+                        current
                     }
+                }
             }
             state = current
         } finally {
-            // Drops this attempt's challenge only; a newer attempt keeps its own.
+            expiry?.cancel()
             auth.end(initial)
         }
         currentOnPaired()

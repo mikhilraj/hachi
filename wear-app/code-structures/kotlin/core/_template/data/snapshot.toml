@@ -285,7 +285,7 @@ public data class WearAuthError(
 public interface WearAuth {
     public suspend fun begin(): Outcome<AuthState, WearAuthError>
 
-    public suspend fun poll(): Outcome<AuthState, WearAuthError>
+    public suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError>
 
     public fun end(attempt: AuthState)
 }
@@ -423,6 +423,12 @@ signature = "suspend fun WearSession.check(): Outcome<AuthState, WearAuthError>"
 description = "The SDK-backed session check: a successful authenticated read answers SignedIn and an SDK Unauthenticated answers SignedOut, and only those two answers are kept for the process; any other SDK failure (offline, unavailable, internal) is inconclusive, returns its WearAuthError and keeps the session unresolved so the shell offers a retry"
 
 [[methods.common]]
+name = "poll"
+visibility = "public"
+signature = "suspend fun WearAuth.poll(attempt: AuthState): Outcome<AuthState, WearAuthError>"
+description = "Pass the original state from begin(). Pending returns that same instance. Expiry or replacement terminates polling without reading or clearing another attempt's challenge."
+
+[[methods.common]]
 name = "end"
 visibility = "public"
 signature = "fun WearAuth.end(attempt: AuthState)"
@@ -532,6 +538,7 @@ as garbage. The serializer's round-trip and its unknown-version branch are the t
 # ============================================================
 [cross_cutting]
 must_read = [
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/auth.toml",
     ".code-generation-config/stack/wear-app/design-rules/data/snapshot.toml",
     ".code-generation-config/stack/wear-app/design-rules/data/_data_rules.toml",
     ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/companion-datalayer.toml",
@@ -2202,11 +2209,10 @@ public data class WearAuthError(
  *
  * Contract:
  * - `begin()`: starts companion pairing or the device-code flow and returns its first state
- * - `poll()`: reports the active flow's next state without starting another flow
+ * - `poll(attempt)`: advances only the original state returned by `begin()`
  * - `end(attempt)`: drops the challenge one attempt displayed, once that attempt stops
  *
- * Threading: Both members suspend on the caller's coroutine and are main-safe, because the SDK
- * moves its own work off the main thread.
+ * Threading: `begin` and `poll` suspend on the caller and are main-safe. `end` is synchronous.
  *
  * Trust Boundary: The port returns display states only; a token, the watch secret and the
  * device token never cross it, and the QR payload and user code are redacted in `toString()`.
@@ -2262,23 +2268,23 @@ public interface WearAuth {
     public suspend fun begin(): Outcome<AuthState, WearAuthError>
 
     /**
-     * Polls the active flow; a pending answer is a state, not a failure.
+     * Polls the originating sign-in attempt. A pending answer keeps the original code.
      *
-     * Purpose: Asks the active flow for its next state at the interval the device code carries.
-     * A pending authorization answers the same `DeviceCode` again, an approved one answers
-     * `SignedIn`, and only an SDK failure becomes an error, so the gate can tell waiting apart from
-     * a refused or expired code and offer a fresh attempt only when one is needed.
+     * Purpose: Advances only this attempt. Pending returns its original code. Approval returns
+     * `SignedIn`. A suspended companion operation must recheck ownership before returning or
+     * falling back. An expired or superseded challenge ends this poll without calling the
+     * device endpoint or exposing a later challenge.
      *
      * Parameters:
-     * - None: the poll reads the attempt the last `begin()` call started
+     * - `attempt`: the original instance returned by `begin()`, never a copy
      *
      * Returns: The flow's current `AuthState`, or the mapped `WearAuthError`.
      *
-     * State Changes: Clears the pending device code once the SDK reports it authorized or expired.
+     * State Changes: Releases only this attempt's code on a terminal device response.
      *
      * Threading: Suspends on the caller; main-safe through the SDK.
      *
-     * Errors: A non-retryable error means the code expired or was refused; begin again.
+     * Errors: An expired, superseded or refused code requires a fresh attempt.
      *
      * Generics: None
      *
@@ -2292,7 +2298,7 @@ public interface WearAuth {
      * Related_tickets: N/A
      */
 
-    public suspend fun poll(): Outcome<AuthState, WearAuthError>
+    public suspend fun poll(attempt: AuthState): Outcome<AuthState, WearAuthError>
 
     /**
      * Ends one sign-in attempt and drops the challenge it displayed.
@@ -2491,8 +2497,9 @@ public interface WearSession {
  * - `Pairing`: no payload; the gate waits for the phone's pairing token
  * - `SignedIn`: no payload; the root opens the nav host
  *
- * Transitions: `SignedOut` becomes `DeviceCode` or `Pairing` through `begin()`, either becomes
- * `SignedIn` through `poll()`, and a reported sign-out returns the session to `SignedOut`.
+ * Transitions: `begin()` returns `DeviceCode`, `Pairing` or immediate `SignedIn`. Only the
+ * originating attempt can reach `SignedIn` through `poll(attempt)`. Sign-out returns to
+ * `SignedOut`. Expiry shows `SignedOut` with the validator message and a fresh attempt action.
  *
  * Stability: Sealed, with `data object` and `data class` variants, so every `when` over it is
  * exhaustive and comparable.
