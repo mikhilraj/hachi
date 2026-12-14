@@ -1041,13 +1041,14 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * - The overloads build Conflict, NotFound or Unavailable errors
  *
  * Invariants:
- * - pendingApprovals starts at Loading until emitApprovals publishes
+ * - pendingApprovals starts at Loading until emitApprovals or a successful listApprovals
+ * - Successful decisions remove the matching loaded approval. Errors leave the list intact.
  * - Each armed error is consumed by exactly one call
  *
  * Lifecycle: Created fresh by each host test and discarded with it; it holds no resource that needs
  * closing.
  *
- * Performance Characteristics: A list append or a field read per call; no I/O and no delay.
+ * Performance Characteristics: Decisions filter the loaded list once. No I/O or delay.
  *
  * Testing Support: The fake is the testing support itself: a host test constructs it, injects it
  * where the surface is used and asserts its call logs.
@@ -1914,8 +1915,8 @@ public class FakeCirculation : Circulation {
      *
      * Preconditions: None: a test may arm it at any point before the call it scripts.
      *
-     * Postconditions: pendingApprovals holds Loaded(approvals) until the next emitApprovals. Every
-     * earlier recorded call is kept.
+     * Postconditions: Successful decisions remove matching entries until the next emitApprovals.
+     * Every earlier recorded call is kept.
      *
      * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
      * one thread at a time, as runTest's scheduler does.
@@ -2080,7 +2081,7 @@ public class FakeCirculation : Circulation {
         return decide(approvalId, ApprovalDecision.DENIED)
     }
 
-    /** Answers the armed error once, otherwise the loaded approvals, or none while loading. */
+    /** Returns the armed error once or the loaded list, loading an empty list on first read. */
     public override suspend fun listApprovals(): SdkResult<List<PendingApproval>> =
         nextError?.let { error ->
             nextError = null
@@ -2088,7 +2089,7 @@ public class FakeCirculation : Circulation {
         } ?: Outcome.Ok(
             when (val current = _pendingApprovals.value) {
                 is Loadable.Loaded -> current.value
-                Loadable.Loading -> emptyList()
+                Loadable.Loading -> emptyList<PendingApproval>().also(::emitApprovals)
             },
         )
 
@@ -2130,7 +2131,7 @@ public class FakeCirculation : Circulation {
                 ?.progress
         }
 
-    /** Records one decision and answers the scripted outcome. */
+    /** Removes the resolved approval on success and answers the scripted outcome. */
     private fun decide(
         approvalId: ApprovalId,
         default: ApprovalDecision,
@@ -2141,6 +2142,10 @@ public class FakeCirculation : Circulation {
         }
         val decision: ApprovalDecision = scriptedDecision ?: default
         scriptedDecision = null
+        val current = _pendingApprovals.value
+        if (current is Loadable.Loaded) {
+            emitApprovals(current.value.filterNot { it.approvalId == approvalId })
+        }
         return Outcome.Ok(
             ApprovalOutcome(
                 approvalId = approvalId,

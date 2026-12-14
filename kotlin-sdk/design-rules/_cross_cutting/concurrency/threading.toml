@@ -19,11 +19,11 @@ description = """
 `SdkDispatchers(main, default, io, screenReader, audio, callback)` is a kernel value built once
 by `ScopePhase` and injected. `Dispatchers.*` is written only in `ScopePhase` and in tests.
 Every infrastructure class and every `suspend` member of a surface carries a `Threading:`
-section: which thread runs the body, where it hops, and what may block (only the one callback
-adapter). The Android main thread is for the node tree, gestures, the overlay and the service
-callbacks; `screenReader` is for detached tree processing and screenshot
-conversion; `audio` is the `AudioRecord.read` thread; `callback` runs the sanctioned
-`runBlocking` body.
+section naming the dispatcher, each hop and any blocking work. The Android main thread owns
+live nodes, gestures, overlays, screenshot requests and service callbacks. `screenReader`
+processes detached trees and converts screenshots. `audio` runs `AudioRecord.read` and
+`callback` runs the sanctioned `runBlocking` body. The start-up coroutine closes the graph's
+native core on `io` after synchronous cleanup.
 """
 
 # ============================================================
@@ -35,7 +35,7 @@ value = "SdkDispatchers(main, default, io, screenReader, audio, callback), :sdk:
 built_by = ":sdk:runtime bootstrap/ScopePhase.kt, once per process"
 main = "Dispatchers.Main.immediate (the Android main thread); node tree reads, gestures, text entry, overlay windows, screenshots' platform calls"
 default = "Dispatchers.Default; CPU work, mapping, the event relay"
-io = "Dispatchers.IO; a file read or write the SDK owns (keystore.bin through the keystore owner, and the data directory ConfigPhase.coreConfig resolves and creates at start-up) and the one blocking listener lookup of NotificationReplyAdapter, so neither the caller of initialize nor the reply caller blocks on it"
+io = "Dispatchers.IO for blocking core teardown, a file read or write the SDK owns (keystore.bin through the keystore owner, and the data directory ConfigPhase.coreConfig resolves and creates at start-up) and the one blocking listener lookup of NotificationReplyAdapter, so neither the caller of initialize nor the reply caller blocks on it"
 screenReader = "a single-thread dispatcher with a named thread; detached tree processing, bitmap conversion and downscaling"
 audio = "a single-thread dispatcher with a named thread; AudioRecord.read"
 callback = "the dispatcher the sanctioned runBlocking body runs on; it exists for UniffiDeviceControllerAdapter only"
@@ -54,7 +54,7 @@ required_on = ["every infrastructure class", "every suspend member of a surface 
 content = [
   "the thread or dispatcher that runs the body",
   "each hop and its direction (main -> screenReader, callback -> main)",
-  "what may block (only the one adapter; every other body is non-blocking)",
+  "what may block, including native teardown on io and the one runBlocking adapter",
   "the API-level branch, when the thread differs by level",
 ]
 override = "an override's thread is its class's Threading: section; the interface member carries the contract"
@@ -70,6 +70,7 @@ service_callback = "onServiceConnected, onAccessibilityEvent, onNotificationPost
 never = "no disk I/O, no network, no core call and no lock wait on the main thread: initialize runs from Application.onCreate, so its synchronous phases touch no file (the data directory is created on io inside the start-up coroutine)"
 
 [background_obligations]
+core_close = "The start-up coroutine closes a built graph's core on io after synchronous cleanup, outside the bootstrap monitor. A graph construction failure closes its unbound handle on the CorePhase worker."
 audio = "AudioRecord.read on the audio thread, never main; the frames go to the core through pushFrames"
 screen_reader = "build the text-free shape from detached UiNode values and convert bitmaps on screenReader. Never pass a live node across dispatchers"
 callback = "the core's spawn_blocking thread enters the adapter, which hops to main and returns inside the budget"
@@ -90,13 +91,21 @@ fun onAccessibilityEvent(event: AccessibilityEvent) { core.pushNotification(snap
 
 good = """
 ✅ // NodeTreeReaderAdapter.readTree (infrastructure/adapters.toml [example])
-✅ val tree = withContext(dispatchers.main) {
-✅     val root = rootProvider() ?: return@withContext null
-✅     try {
-✅         TreeCopier.copy(root, DeviceConstants.MAX_NODES, DeviceConstants.MAX_DEPTH)
-✅     } finally {
-✅         TreeCopier.release(root)
+✅ val tree = try {
+✅     withContext(dispatchers.main) {
+✅         val root = rootProvider() ?: return@withContext null
+✅         try {
+✅             TreeCopier.copy(root, DeviceConstants.MAX_NODES, DeviceConstants.MAX_DEPTH)
+✅         } finally {
+✅             TreeCopier.release(root)
+✅         }
 ✅     }
+✅ } catch (cancelled: CancellationException) {
+✅     throw cancelled
+✅ } catch (_: SecurityException) {
+✅     return Outcome.Err(PortError.Denied)
+✅ } catch (_: IllegalStateException) {
+✅     return Outcome.Err(PortError.Interrupted)
 ✅ } ?: return Outcome.Err(PortError.Unavailable)
 ✅ lastTree = withContext(dispatchers.screenReader) {
 ✅     ScreenTree(tree.nodes.map {

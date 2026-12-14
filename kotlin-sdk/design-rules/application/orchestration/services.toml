@@ -53,8 +53,12 @@ without calling the core. The drain sorts an answer newest first by `requestedAt
 all requests and resolutions between markers. A late answer cannot erase a new request or
 resurrect a resolved approval. In `finally`, even on failure or cancellation, enqueue the end
 marker and await acknowledgement under `withContext(NonCancellable)` before unlocking.
-The drain acknowledges publication. A refused or undelivered marker also completes the wait
-at shutdown. Neither the callback nor the event emitter takes the mutex.
+For every received end marker the drain completes the acknowledgement in finally, covering
+the cancellation check and reconciliation. It supplies that window's published list, or null
+if nothing was published. Refused and undelivered markers also complete with null. Return the
+original read error or the acknowledged list, never a later state value. Cancel a successful
+read if publication was lost. Public stateIn mapping is asynchronous and may conflate updates.
+Neither the callback nor the event emitter takes the mutex.
 `requestApprovals` runs the same window on the relay's scope only while nothing is published:
 `DefaultCirculation` calls it when the Ready graph builds the surface and whenever a collector
 arrives while the state is still `null`, so `Loadable.Loading` ends without a host call and a
@@ -75,7 +79,9 @@ check = """
 ✅ No scheduler, no Thread, no GlobalScope?
 ✅ Does pendingApprovals stay Loading until the core's first approval answer, events included?
 ✅ Is the approval list newest first, snapshots included, and do read windows run one at a time
-   under a Mutex that is released only after the drain acknowledged the publication?
+   under a Mutex held until the end marker is acknowledged, even without publication?
+✅ Do cancellation after dequeue and a reconciliation failure both release the window?
+✅ Does a successful refresh return its own reconciled snapshot even if state advances?
 ✅ Does the surface start a snapshot at Ready and again for a collector arriving while Loading?
 """
 
@@ -126,11 +132,11 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * later sees only later events (replay 0). An approval read runs between a start and an end
  * marker in the same inbox, so the approval changes drained while the read was in flight are
  * applied again over its answer and a late answer cannot resurrect or erase an approval. One
- * coroutine `Mutex` serialises the read windows, and a window closes only after the drain has
- * acknowledged its end marker, so an older read can never publish after a newer one and a second
- * read starts after the first has published, while event delivery never waits for the window. The
- * state stays `null` until the first successful answer, and the list is newest first, a snapshot
- * sorted by `requestedAt` before the drained changes are applied.
+ * coroutine `Mutex` serialises reads until each end marker is acknowledged. A successful
+ * refresh returns the reconciled list for that window, even if another event has since changed
+ * the state. Event delivery never waits for the window. State stays `null` until the first
+ * successful answer. The drain sorts each snapshot newest first by `requestedAt` before
+ * applying the changes.
  * ...
  */
 @OptIn({Project}InternalApi::class)
@@ -145,7 +151,7 @@ public class CoreEventRelayService(
         class ReadFinished(
             val token: Any,
             val values: List<PendingApprovalDto>?,
-            val published: CompletableDeferred<Unit>,
+            val published: CompletableDeferred<List<PendingApprovalDto>?>,
         ) : Input
         data class Resolved(val id: ApprovalId) : Input
     }
@@ -159,7 +165,7 @@ public class CoreEventRelayService(
     private val inbox: Channel<Input> = Channel(
         capacity = Channel.UNLIMITED,
         onUndeliveredElement = { input: Input ->
-            (input as? Input.ReadFinished)?.published?.complete(Unit)
+            (input as? Input.ReadFinished)?.published?.complete(null)
         },
     )
 
@@ -202,28 +208,35 @@ public class CoreEventRelayService(
             launch { emitEvents() }
             delivery.await()
             for (input in inbox) {
-                ensureActive()
-                when (input) {
-                    is Input.ReadStarted -> openReads[input.token] = mutableListOf()
-                    is Input.ReadFinished -> {
-                        val missed: List<Change> = openReads.remove(input.token).orEmpty()
-                        input.values?.let { answer: List<PendingApprovalDto> ->
-                            // Business rule: a snapshot is newest first too, before the changes.
-                            val newestFirst: List<PendingApprovalDto> =
-                                answer.sortedByDescending { it.requestedAt.unixMillis }
-                            _pendingApprovals.value = missed.fold(newestFirst, ::applyChange)
+                var reconciled: List<PendingApprovalDto>? = null
+                try {
+                    ensureActive()
+                    when (input) {
+                        is Input.ReadStarted -> openReads[input.token] = mutableListOf()
+                        is Input.ReadFinished -> {
+                            val missed: List<Change> = openReads.remove(input.token).orEmpty()
+                            input.values?.let { answer: List<PendingApprovalDto> ->
+                                // Sort the snapshot before replaying the changes.
+                                val newestFirst: List<PendingApprovalDto> =
+                                    answer.sortedByDescending { it.requestedAt.unixMillis }
+                                val snapshot = missed.fold(newestFirst, ::applyChange)
+                                _pendingApprovals.value = snapshot
+                                reconciled = snapshot
+                            }
                         }
-                        input.published.complete(Unit)
-                    }
-                    is Input.Resolved -> record(Change.Resolved(input.id))
-                    is Input.Event -> {
-                        val event = input.value
-                        if (event is CoreEvent.ApprovalRequested) {
-                            val item = CirculationEventMapper.toPending(event, clock.now())
-                            record(Change.Requested(item))
+                        is Input.Resolved -> record(Change.Resolved(input.id))
+                        is Input.Event -> {
+                            val event = input.value
+                            if (event is CoreEvent.ApprovalRequested) {
+                                val item = CirculationEventMapper.toPending(event, clock.now())
+                                record(Change.Requested(item))
+                            }
+                            outbox.trySend(event).getOrThrow()
                         }
-                        outbox.trySend(event).getOrThrow()
                     }
+                } finally {
+                    // Once received, even cancellation before processing must release the reader.
+                    if (input is Input.ReadFinished) input.published.complete(reconciled)
                 }
             }
         }.invokeOnCompletion {
@@ -268,41 +281,37 @@ public class CoreEventRelayService(
     }
 
     /**
-     * One read window, run while `readWindow` is held: the start marker, `read`, the end marker,
-     * then the wait for the drain's acknowledgement that it applied the end marker.
-     *
-     * Purpose: Keeps the window open until the answer is published, so the next window's read
-     * cannot start while `pendingApprovals` still shows the older state. The markers go through
-     * the same inbox as the events, so the end marker reaches the drain after every approval
-     * change drained during the read, and the acknowledgement is completed by the drain or, when
-     * the drain has stopped, by the refused or undelivered marker, so the wait always ends. The
-     * wait runs `NonCancellable`: cancelling the caller cannot release the window before the
-     * drain has acknowledged the end marker.
+     * One read window under `readWindow`: start marker, `read`, end marker, then a `NonCancellable`
+     * wait in `finally` for the drain's acknowledgement, so no caller releases the window early.
      */
     private suspend fun <E> readInWindow(
         read: suspend () -> Outcome<List<PendingApprovalDto>, E>,
     ): Outcome<List<PendingApprovalDto>, E> {
         val token = Any()
-        val published: CompletableDeferred<Unit> = CompletableDeferred()
+        val published: CompletableDeferred<List<PendingApprovalDto>?> = CompletableDeferred()
         scope.ensureActive()
         if (inbox.trySend(Input.ReadStarted(token)).isFailure) {
             throw CancellationException()
         }
         var answer: List<PendingApprovalDto>? = null
-        try {
+        val result = try {
             scope.ensureActive()
-            return read().also { outcome ->
+            read().also { outcome ->
                 if (outcome is Outcome.Ok) answer = outcome.value.toList()
             }
         } finally {
             // Closes the read on every path, cancellation included, so no change log outlives it.
             if (inbox.trySend(Input.ReadFinished(token, answer, published)).isFailure) {
-                published.complete(Unit)
+                published.complete(null)
             }
-            // Invariant: a failed or cancelled read still holds the window until the drain
-            // acknowledges its end marker, so the next reader never enters before the answer is
-            // published; the drain, or the inbox's cancellation on shutdown, always completes it.
-            withContext(NonCancellable) { published.await() }
+            // Keep the mutex until the drain has settled this window, even on cancellation.
+            answer = withContext(NonCancellable) { published.await() }
+        }
+        currentCoroutineContext().ensureActive()
+        return when (result) {
+            is Outcome.Err -> result
+            // A stopped drain cannot acknowledge a successful publication.
+            is Outcome.Ok -> Outcome.Ok(answer ?: throw CancellationException())
         }
     }
 

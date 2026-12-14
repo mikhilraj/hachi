@@ -50,8 +50,8 @@ public class {Project}Sdk{Kind}Plugin : Plugin<Project> {
 }
 """
 # One file per plugin, named after the id `{project}.sdk.{kind}`, plus its registration in
-# `build-logic/convention/build.gradle.kts` (the `gradlePlugin { plugins { ... } }` block) and the
-# `id("{project}.sdk.{kind}")` alias in `libs.versions.toml` `[plugins]` (this target's rows).
+# `build-logic/convention/build.gradle.kts` (the `gradlePlugin { plugins { ... } }` block).
+# Apply local plugins by ID. Only externally versioned plugins need catalog aliases.
 notes = """
 The plugin reads the SDK levels and the toolchain from the shared catalog rows
 (`minSdk`/`compileSdk`/`targetSdk`/`jvmToolchain`/`jvmTarget`), never a literal: those rows are
@@ -159,8 +159,8 @@ configures = """
 `explicitApi()`, `jvmToolchain` from the catalog, `compilerOptions.jvmTarget` equal to it, the
 kotlinx inheritance opt-in read-only state views need (flows.toml [state_flow].derived_view), the
 `junit5` test task (`useJUnitPlatform()`) with the catalog's `junit-platform-launcher` on
-`testRuntimeOnly` (Gradle 9 supplies none), and the `checkLayerEdges` hook for a JVM project. It
-adds no Android dependency, so a domain project cannot compile against `android.*`.
+`testRuntimeOnly` (Gradle 9 supplies none). It adds no Android dependency, so a domain project
+cannot compile against `android.*`. The separate firewall plugin registers `checkLayerEdges`.
 """
 consumers = "the kernel, every module domain and application, shared:core:domain, shared:core:application, shared:gate:domain, shared:common:infrastructure, shared:observability:domain, shared:observability:application, shared:observability:infrastructure, testing"
 
@@ -218,11 +218,12 @@ consumers = "every project except :sdk:fixture: :sdk:runtime, :sdk:kernel, every
 [[plugins]]
 id = "{project}.sdk.firewall"
 class = "{Project}SdkFirewallPlugin"
-applies = "no language plugin of its own; applied beside jvm/android"
+applies = "no language plugin of its own; applied explicitly beside jvm/android/ffi and by the fixture plugin"
 configures = """
 `checkDependencyOwners` (parsing `android/sdk/dependency-owners.toml` as TOML, so a comment or a
-quoted word outside a value grants nothing) and `checkLayerEdges`, both over every dependency a
-production or test configuration declares or inherits (`allDependencies`, one entry per scope): a
+quoted word outside a value grants nothing) and `checkLayerEdges`. Both inspect `allDependencies`
+of every declarable configuration, including processors and custom buckets. The layer check
+also validates inherited project edges on derived classpaths and outgoing variants. A
 third-party coordinate outside its owner or the catalog, a coordinate two `[[owner]]` rows wrap, a
 local file dependency, an Android-only library (the platform set or `kotlinx-coroutines-android`) in
 a project that is not Android, test-time projects and test configurations included,
@@ -233,7 +234,7 @@ whose path does not end strictly in `:{domain,application,infrastructure,api}` (
 which Gradle creates for the include and which has no build file, is never checked. Both tasks are
 part of `check` and the `just lint` fan-out.
 """
-consumers = ":sdk:runtime, :sdk:fixture (applied by {project}.sdk.fixture) and every project with dependencies to check (applied by the kind plugins' convention)"
+consumers = "every published SDK project by explicit id, and :sdk:fixture through {project}.sdk.fixture"
 
 [[plugins]]
 id = "{project}.sdk.fixture"
@@ -1437,8 +1438,8 @@ private fun requiredPomValue(target: Project, key: String): Provider<String> {
  * The manifest's public projects: runtime, kernel, shared:common:api and each module api.
  *
  * Purpose: These are the projects whose ABI a host compiles against, so the publishing plugin turns
- * on ABI validation for them and the firewall allows an `api(...)` edge only between two of them;
- * every other project is published as an implementation artefact without a dump.
+ * on ABI validation for them. Production `api(project(...))` edges join two public projects.
+ * Test-time and implementation artefacts have no dump. The fixture is unpublished.
  *
  * Signature: internal fun isPublicProject(path: String): Boolean, an expression body over the
  * project path alone.
@@ -1523,14 +1524,15 @@ private fun attachAndroidReleaseAbi(project: Project, release: LibraryVariant) {
 /*
 # {Project}SdkFirewallPlugin
 The {project}.sdk.firewall convention plugin of :build-logic:convention, applied by every SDK
-project with dependencies to check. It records each declarable configuration's dependencies, local
-files included, and adds checkDependencyOwners and checkLayerEdges to check. The owner check reads
-dependency-owners.toml as typed TOML, fails a coordinate two rows own, a local file, a library
+project, explicitly for published projects and through the fixture plugin for :sdk:fixture.
+It records declarations and inherited project edges and adds both checks to check. The owner
+check parses dependency-owners.toml as TOML and rejects duplicate ownership, a local file, a library
 outside the catalog, an Android-only library in a JVM project and an unowned main library; the edge
 check enforces the layer table and the shared-path rule. It changes no dependency.
 
 ## Provides
-- checkDependencyOwners: every third-party coordinate is in the catalog and has an owner
+- checkDependencyOwners: check group and artifact against the catalog and enforce ownership
+  where required. Check version pins separately.
 - checkLayerEdges: every project edge is in the §3.1 table, and every code-bearing or
   depended-on :sdk:shared: project ends in a layer
 
@@ -1568,7 +1570,9 @@ import org.gradle.api.provider.Provider
  * configuration inherits through `extendsFrom` is checked under the configuration that inherits
  * it; every distinct (configuration, edge) pair is checked, so a `compileOnly` declaration can
  * never hide the same edge's `releaseApi` exposure, including in tests. Only library edges
- * already checked in production are elided from tests.
+ * already checked in production are elided from tests. Derived configurations also contribute
+ * inherited project edges. AGP's variant-prefixed test classpaths carry test status only as
+ * resolution-only consumers, never as additional places to declare fakes.
  * `checkDependencyOwners` parses `android/sdk/dependency-owners.toml` as typed TOML (a comment or
  * a quoted word outside a value grants nothing, `libraries` and `wraps` must be flat string arrays
  * and `project` a string, never a table) and fails a coordinate two rows wrap, before any row is
@@ -1619,10 +1623,12 @@ public class {Project}SdkFirewallPlugin : Plugin<Project> {
         with(target) {
             val owners: File = rootProject.file("sdk/dependency-owners.toml")
             val projectPath: String = path
-            val declared: Provider<List<String>> = provider { declaredDependencies(target) }
             val android: Provider<Boolean> = provider {
                 pluginManager.hasPlugin("com.android.library") ||
                     pluginManager.hasPlugin("com.android.application")
+            }
+            val declared: Provider<List<String>> = provider {
+                declaredDependencies(target, android.get())
             }
             val catalog: Provider<Set<String>> = provider {
                 libs.libraryAliases
@@ -1666,7 +1672,7 @@ public class {Project}SdkFirewallPlugin : Plugin<Project> {
     }
 }
 
-/** The runtime project, the only one a host or the fixture may depend on. */
+/** The runtime project, the only SDK dependency of a host or fixture in main. */
 private const val RUNTIME: String = ":sdk:runtime"
 /** The kernel project every module may depend on. */
 private const val KERNEL: String = ":sdk:kernel"
@@ -1682,8 +1688,9 @@ private const val OBSERVABILITY: String = ":sdk:shared:observability:"
 private const val OBSERVABILITY_APPLICATION: String = ":sdk:shared:observability:application"
 /** The four layer names a module project path may end in. */
 private val LAYERS: Set<String> = setOf("domain", "application", "infrastructure", "api")
-/** The configurations whose dependencies the firewall reads. */
-private val DECLARABLE: Regex = Regex("(?i).*(api|implementation|compileOnly|runtimeOnly)")
+/** AGP prefixes its derived test classpaths with the variant name. */
+private val ANDROID_TEST_CLASSPATH: Regex =
+    Regex(".+(UnitTest|AndroidTest)(Compile|Runtime)Classpath")
 /** The two test-time projects, exempt from owner rows. */
 private val TEST_PROJECTS: Set<String> = setOf(":sdk:testing", ":sdk:testing-android")
 /** The AndroidX libraries every Android project may declare. */
@@ -1695,22 +1702,36 @@ private val PLATFORM_STD: Set<String> = setOf(
 private val ANDROID_ONLY: Set<String> = setOf("org.jetbrains.kotlinx:kotlinx-coroutines-android")
 
 /**
- * Each declared or inherited dependency as `configuration|project|path`, `configuration|module|g:a`
- * or `configuration|files|local`; only library entries may skip duplicate test checks.
+ * Project inputs record configuration, kind, path and test status. Library and local inputs use
+ * `configuration|module|g:a` or `configuration|files|local`. Only libraries skip duplicate checks.
  */
-private fun declaredDependencies(project: Project): List<String> {
+private fun declaredDependencies(project: Project, android: Boolean): List<String> {
     val entries: List<Pair<String, String>> = project.configurations
-        .filter { DECLARABLE.matches(it.name) }
+        .filter { it.isCanBeDeclared || it.extendsFrom.isNotEmpty() }
         .sortedBy { it.name }
         .flatMap { configuration ->
-            configuration.allDependencies.mapNotNull { dependency ->
+            val name = configuration.name
+            val test = isTest(name) || (
+                android && !configuration.isCanBeDeclared && configuration.isCanBeResolved &&
+                    !configuration.isCanBeConsumed && ANDROID_TEST_CLASSPATH.matches(name)
+            )
+            // Check every declaration, including processors and custom buckets. At a derived
+            // classpath or outgoing variant, recheck inherited project edges in the consumer.
+            val dependencies = if (configuration.isCanBeDeclared) {
+                configuration.allDependencies
+            } else {
+                configuration.extendsFrom.flatMap { parent ->
+                    parent.allDependencies.withType(ProjectDependency::class.java)
+                }
+            }
+            dependencies.mapNotNull { dependency ->
                 when (dependency) {
-                    is ProjectDependency -> configuration.name to "project|${dependency.path}"
+                    is ProjectDependency -> name to "project|${dependency.path}|$test"
                     is ExternalModuleDependency ->
-                        configuration.name to "module|${dependency.group}:${dependency.name}"
+                        name to "module|${dependency.group}:${dependency.name}"
                     // Edge case: a local jar has no coordinate; it is kept so the owner check
                     // fails it.
-                    is FileCollectionDependency -> configuration.name to "files|local"
+                    is FileCollectionDependency -> name to "files|local"
                     else -> null
                 }
             }
@@ -2155,11 +2176,10 @@ private fun edgeFailures(
     sharedPathFailure(projectPath)?.let(failures::add)
     declared.map { it.split('|') }
         .filter { (_, kind, _) -> kind == "project" }
-        .forEach { (configuration, _, to) ->
+        .forEach { (configuration, _, to, test) ->
             sharedPathFailure(to)?.let(failures::add)
-            layerEdgeFailure(projectPath, to, configuration, android)?.let { reason: String ->
-                failures += "$configuration $projectPath -> $to: $reason"
-            }
+            val reason = layerEdgeFailure(projectPath, to, configuration, android, test.toBoolean())
+            if (reason != null) failures += "$configuration $projectPath -> $to: $reason"
         }
     return failures.distinct()
 }
@@ -2183,13 +2203,14 @@ private fun sharedPathFailure(path: String): String? =
 
 /**
  * Null when layer-dependencies.toml allows `from -> to`; otherwise the reason it does not. The
- * special projects come first, and an `api` configuration must join two public projects.
+ * special projects come first. Production `api` project edges must join two public projects.
  */
 private fun layerEdgeFailure(
     from: String,
     to: String,
     configuration: String,
     android: Boolean,
+    test: Boolean,
 ): String? {
     val toLayer: String? = layerOf(to)
     val sharedTo: Boolean = to.startsWith(":sdk:shared:")
@@ -2197,8 +2218,8 @@ private fun layerEdgeFailure(
         !to.startsWith(":sdk:") -> "only first-party SDK projects are allowed"
         from == to -> "a project cannot depend on itself"
         // Test source sets add only the designated fake projects to the normal layer table.
-        isTest(configuration) && to == ":sdk:testing" -> null
-        isTest(configuration) && android && to == ":sdk:testing-android" -> null
+        test && to == ":sdk:testing" -> null
+        test && android && to == ":sdk:testing-android" -> null
         to in TEST_PROJECTS -> "test-only dependency or Android fakes in a JVM project"
         configuration.endsWith("api", ignoreCase = true) &&
             from !in TEST_PROJECTS && (!isPublicProject(from) || !isPublicProject(to)) ->

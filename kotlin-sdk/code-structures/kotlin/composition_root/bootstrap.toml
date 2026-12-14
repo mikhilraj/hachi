@@ -103,17 +103,18 @@ constructor_properties = false
 mutable_state = [
     "`graph: SdkGraph?`, the private `stateFlow: MutableStateFlow<SdkState>` exposed only as `state = stateFlow.asStateFlow()` (flows.toml [state_flow].shape: a host never receives the writable flow), `started: Boolean` (written under the lifecycle monitor, read through `hasStarted`)",
     "`initialized: Boolean` and `coreVersionValue: String`",
+    "`closeRequested: CompletableDeferred<Unit>`, completed after component detachment",
 ]
 notes = """
 Start, shutdown and asynchronous publication synchronize on the same monitor. Start reserves its
 one attempt before creating a scope. The graph, version and initialization flag have volatile
 backing fields. Publication records the version and starts events before Ready. If shutdown wins,
-publication closes the unpublished core. If reading the core version or starting the events
-throws, publication releases the candidate once and fails Starting with CoreStartFailed(INTERNAL);
-an unexpected exception from an asynchronous phase fails it the same way, once, while a
-cancellation is rethrown and a shutdown that already won keeps its state. CorePhase owns the new
-core until it returns a graph
-and closes it if graph construction fails or is cancelled. Bind a single CoreEventRelayService
+publication closes the candidate overlay and leaves core close to the start-up coroutine.
+If the version read or event start throws, publication releases the candidate once and fails
+Starting with CoreStartFailed(INTERNAL). Unexpected asynchronous phase exceptions follow
+the same failure path. Cancellation propagates and a shutdown that already won keeps its state.
+CorePhase owns the new core until it returns a graph. It closes the unbound handle on its
+worker if construction fails or is cancelled. Bind a single CoreEventRelayService
 with the SDK scope and injected kernel clock before create. The bridge factory adapts that relay,
 the component controller and the log sink to the three Rust callbacks. Pass that same relay to
 SdkGraph.build after create succeeds so surfaces and runtime services observe native events.
@@ -131,7 +132,8 @@ notes = """
 run`) returning `BootstrapOutcome<T>` for its own result type. `start` is not `suspend`, because it
 must be callable from `Application.onCreate`; it launches the asynchronous phases on the scope it
 just created. Synchronous `shutdown` stops events, cancels the scope, closes overlays on main
-and closes the core.
+and detaches components. Its last finally signals the start-up coroutine, which owns the
+core until it finishes close on io, including after a failed or superseded publication.
 Scope shutdown is safe before scope creation and after cancellation. Component detachment clears any
 registered services and is idempotent even after partial registration.
 """
@@ -149,7 +151,7 @@ a synchronous failure (`InvalidConfig`, `Conflict`). The asynchronous outcome is
 name = "shutdown"
 signature = "public fun shutdown()"
 returns = "Unit"
-description = "Cancels the scope, closes the core, sets `Failed(ShutDown)`. Idempotent."
+description = "Sets `Failed(ShutDown)`, cancels the scope and signals off-main core close. Idempotent."
 
 [[methods.common]]
 name = "toSdkError"
@@ -168,12 +170,16 @@ kotlin = [
     "java.util.concurrent.atomic.AtomicReference",
 ]
 kotlinx = [
+    "kotlinx.coroutines.CancellationException",
+    "kotlinx.coroutines.CompletableDeferred",
     "kotlinx.coroutines.CoroutineScope",
     "kotlinx.coroutines.NonCancellable",
     "kotlinx.coroutines.SupervisorJob",
     "kotlinx.coroutines.flow.MutableStateFlow",
     "kotlinx.coroutines.flow.StateFlow",
+    "kotlinx.coroutines.flow.asStateFlow",
     "kotlinx.coroutines.launch",
+    "kotlinx.coroutines.withContext",
 ]
 android = [
     "android.content.Context",
@@ -191,6 +197,7 @@ first_party = [
     "{project_package}.sdk.shared.common.api.models.SdkState",
     "{project_package}.sdk.shared.common.api.params.SdkConfig",
     "{project_package}.sdk.shared.core.domain.errors.CoreError",
+    "{project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract",
     "{project_package}.sdk.shared.core.domain.models.valueobjects.CoreConfig",
     "{project_package}.sdk.wiring.SdkGraph",
 ]
@@ -250,14 +257,14 @@ synchronous phases on the caller's thread without any disk I/O, so a component t
 boot never finds an empty registry, then launches the data-directory step on the io dispatcher and
 the keystore, native-library and core phases on the SDK scope; the graph is published and Ready set
 only once the core exists. shutdown stops the event fan-out,
-cancels the scope, closes both overlay hosts on main, clears the component registries and closes
-the core, each step in its own finally. The file owns no business rule and maps every phase
+cancels the scope, closes both overlay hosts on main and clears the component registries.
+The start-up coroutine then closes the core on io. Bootstrap maps every phase
 failure through BootstrapError.toSdkError.
 
 ## Provides
 - The four synchronous phases run before initialize returns
 - The three asynchronous phases launched on the SDK scope
-- Deterministic shutdown stopping EventsWiring, closing core and cancelling the SDK scope
+- Synchronous shutdown on main with core close completed on io by the SDK scope
 
 ## Phases
 - 1. ConfigPhase: validates SdkConfig and builds BootstrapConfig (caller's thread); creates the data
@@ -289,6 +296,7 @@ package {project_package}.sdk.bootstrap
 import java.util.concurrent.atomic.AtomicReference
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -309,6 +317,7 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
 import {project_package}.sdk.shared.common.api.models.SdkState
 import {project_package}.sdk.shared.common.api.models.SdkVersion
 import {project_package}.sdk.shared.common.api.params.SdkConfig
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreConfig
 import {project_package}.sdk.wiring.SdkGraph
 
@@ -335,6 +344,7 @@ import {project_package}.sdk.wiring.SdkGraph
  *
  * Properties:
  * - `phases`: the seven phases in start-up order
+ * - `closeRequested`: one signal to the core owner after the last synchronous release step
  * - `state`: the `SdkState` flow, `Starting` until `Ready` or `Failed`
  * - `language`: the stable account language; every write is synchronous, so `value` is current
  *   without a collector
@@ -354,8 +364,8 @@ import {project_package}.sdk.wiring.SdkGraph
  *
  * Threading: `start` runs on the caller's (main) thread and does no disk I/O and no blocking work;
  * the launched phases run on the SDK scope's default dispatcher, and the data-directory step and
- * the keystore read on io. Publication and graph teardown run on main after the off-main
- * version read. State changes take this object's monitor,
+ * the keystore read on io. Publication and overlay teardown run on main. The start-up
+ * coroutine closes the core on io outside the monitor. State changes take this object's monitor,
  * so `start`, `shutdown`, a failure and the publication never interleave.
  *
  * Lifecycle: A process-lifetime object: `start` runs once per process, and a second call answers
@@ -396,6 +406,9 @@ internal object Bootstrap {
         NativeLibraryPhase,
         CorePhase,
     )
+
+    /** One start per process. Release signals the core owner even if detachment throws. */
+    private val closeRequested: CompletableDeferred<Unit> = CompletableDeferred()
 
     /** The writable lifecycle state; hosts only ever see `state`. */
     private val stateFlow: MutableStateFlow<SdkState> = MutableStateFlow(SdkState.Starting)
@@ -554,11 +567,8 @@ internal object Bootstrap {
     /**
      * Shuts the SDK down.
      *
-     * Purpose: Cancels the scope and closes the core; idempotent. After it, every surface answers
-     * `SdkError.ShutDown` and the graph is no longer readable. It stops the event fan-out first,
-     * then cancels the scope, closes overlays, clears registries and closes the core, each step
-     * in its own `finally`, so a failing step never skips the next and a late start-up answer
-     * cannot publish a released graph.
+     * Purpose: Makes shutdown terminal and idempotent. Every gate answers `SdkError.ShutDown`
+     * before cleanup starts. A late candidate cannot replace the released graph.
      *
      * Parameters:
      * - None: it takes no argument and reads only this object's state
@@ -566,24 +576,23 @@ internal object Bootstrap {
      * Returns: Nothing: the result is the terminal `Failed(SdkError.ShutDown)` state, which every
      * gate and collector observes.
      *
-     * Exceptions: An exception from a release step propagates only after every later step ran,
-     * because each step sits in the previous one's `finally`.
+     * Exceptions: A synchronous cleanup failure propagates after signalling the core owner.
+     * A failure on io reaches the SDK coroutine exception handler.
      *
      * Workflow Orchestration: Returns at once when `state` already holds `Failed(ShutDown)`;
      * otherwise marks the SDK started and uninitialised, clears the core version, takes the graph
      * out, publishes `Failed(ShutDown)`, restores the configured language and then releases the old
      * graph: stop events, cancel the SDK scope, close overlays on main, detach registries and
-     * close the core.
+     * signal the core owner in the last finally.
      *
      * Error Handling: Each release step runs in the previous step's `finally`, so a throwing step
      * never skips the next one; the state is published before any release, so a failure inside the
      * release never leaves a readable graph.
      *
-     * Side Effects: Cancels every coroutine of the SDK scope and closes the native core.
+     * Side Effects: Cancels the SDK scope and requests native teardown.
      *
-     * Threading: Runs under this object's monitor on main and never suspends. A
-     * start-up publication racing it waits for the monitor, sees the terminal state and closes its
-     * own core instead.
+     * Threading: Runs on main under the monitor. Never waits for the native flush or thread
+     * shutdown. The start-up coroutine completes both on io outside the monitor.
      *
      * Cancellation: Not suspending; it is the call that cancels the SDK scope, and nothing cancels
      * it.
@@ -681,7 +690,7 @@ internal object Bootstrap {
                     try {
                         ComponentsPhase.detachAll()
                     } finally {
-                        current?.core?.close()
+                        closeRequested.complete(Unit)
                     }
                 }
             }
@@ -703,12 +712,12 @@ internal object Bootstrap {
         if (stateFlow.value == SdkState.Starting) fail(error)
     }
 
-    /** Publishes the graph and Ready, or closes it when shutdown won. */
+    /** Publishes Ready or closes the unpublished overlay. runAsync retains the core. */
     @Synchronized
     private fun publish(candidate: SdkGraph, version: String?) {
         if (stateFlow.value != SdkState.Starting) {
-            // A shutdown already won: this core was never published, so it is closed here.
-            candidate.core.close()
+            // Shutdown already detached the registries and signalled the core owner.
+            candidate.kiosk.closeOverlay()
             return
         }
         var published = false
@@ -733,7 +742,7 @@ internal object Bootstrap {
         }
     }
 
-    /** The start-up coroutine: data dir, key, library, core. */
+    /** Owns each built core through publication and until its off-main close completes. */
     private suspend fun runAsync(
         components: ScopeComponents,
         context: Context,
@@ -745,6 +754,7 @@ internal object Bootstrap {
         // withContext drops that value when shutdown() cancels the start-up, so the finally below
         // zeroes it on every path (secrets-and-keystore.toml [database_key].handover).
         val keyHolder = AtomicReference<ByteArray?>(null)
+        var ownedCore: CirculationCoreContract? = null
         try {
             // Business rule: the data directory is disk I/O, so it is resolved and created here on
             // the io dispatcher, never on the caller's thread inside start (threading.toml).
@@ -776,11 +786,12 @@ internal object Bootstrap {
             when (built) {
                 is Outcome.Ok -> {
                     val candidate = built.value
+                    ownedCore = candidate.core
                     var version: String? = null
                     try {
                         version = candidate.core.coreVersion()
                     } finally {
-                        // Hand ownership to main even if shutdown raced the off-main read.
+                        // Finish publication on main even if shutdown raced the off-main read.
                         // A missing version takes the same failure path as a failed event start.
                         withContext(NonCancellable + components.dispatchers.main) {
                             publish(candidate, version)
@@ -795,6 +806,14 @@ internal object Bootstrap {
         } catch (_: Exception) {
             // An unexpected phase exception still ends Starting, once, under the monitor.
             failAsync(BootstrapError.CoreStartFailed(ErrorCodes.INTERNAL))
+        } finally {
+            ownedCore?.let { core ->
+                // Stay a child of the SDK job. Its cancellation cannot skip or race detachment.
+                withContext(NonCancellable + components.dispatchers.io) {
+                    closeRequested.await()
+                    core.close()
+                }
+            }
         }
     }
 }
@@ -1484,8 +1503,8 @@ internal object ComponentsPhase : BootstrapPhase {
      * and observers in one call, and the listener state returns to `Disabled`.
      *
      * Error Handling: There is no failure path to handle: detaching an empty or already cleared
-     * registry is a no-op, and `Bootstrap.release` closes the core in a `finally` even if this call
-     * threw.
+     * registry is a no-op. Even if detachment throws, the last finally in `Bootstrap.release`
+     * signals the start-up coroutine to close the core on io.
      *
      * Threading: Runs synchronously under `Bootstrap`'s monitor on the thread that calls `shutdown`
      * or fails the start; the registry's volatile fields make the cleared slots visible to every

@@ -49,9 +49,10 @@ public class {Name}Service(
 notes = """
 A service is constructed once by the module's wiring and lives as long as the SDK scope. It owns
 no dispatcher and no scope of its own: work that must hop uses an injected `CoroutineDispatcher`
-or the caller's coroutine. The only mutable state allowed is a `MutableStateFlow` the service
-exposes as a read-only `StateFlow`, plus the lossless `MutableSharedFlow` of the event relay.
-Every public method returns `Outcome` and names its `PortError` or `ApplicationError` in the KDoc.
+or the caller's coroutine. A service exposes mutable state only through read-only flows.
+CoreEventRelayService also owns the private coordination state listed in [properties].
+Use-case methods return `Outcome` and name their `PortError` or `ApplicationError` in the KDoc.
+Relay callbacks and delivery triggers return Unit.
 """
 
 # ============================================================
@@ -73,12 +74,14 @@ no ABI dump. An `@RequiresApi` belongs on the adapter that touches the platform,
 default_visibility = "private"
 val_only = true
 constructor_properties = true
-mutable_state = ["the MutableStateFlow a service exposes as a read-only StateFlow"]
+mutable_state = [
+    "a private MutableStateFlow exposed as a read-only StateFlow",
+    "CoreEventRelayService only: the private MutableSharedFlow, inbox and outbox channels, delivery and acknowledgement deferreds, change logs and read-window mutex",
+]
 notes = """
-Collaborators are `private val` constructor properties. The one allowed mutable field is a
-`MutableStateFlow<T>` kept `private` and exposed as `val x: StateFlow<T> = _x.asStateFlow()`; a
-`MutableSharedFlow` is never exposed. No `Context`, no `View`, no `Activity` reference is stored:
-a service that needs one takes it as a call parameter from the api surface and drops it.
+Collaborators are `private val` constructor properties. Expose flows only through `asStateFlow()`
+or `asSharedFlow()`. Only the relay drain mutates the change logs. A service never stores a
+`Context`, `View` or `Activity`. A call that needs one takes it as a parameter and drops it.
 """
 
 # ============================================================
@@ -86,8 +89,8 @@ a service that needs one takes it as a call parameter from the api surface and d
 # ============================================================
 [methods]
 notes = """
-The contract's `suspend` members are implemented with `override`; a relay adds one internal
-trigger and no public method. `override` members do not repeat the interface's full KDoc: they
+Implement contract members with `override`. A relay trigger is internal unless runtime wiring
+must call it across projects, as with CoreEventRelayService.startDelivery. Overrides
 follow the interface member and add only a `Threading:` note when the implementation's thread
 differs. A service with more than five public operations is a sign two capabilities were merged.
 """
@@ -314,9 +317,9 @@ public class KioskControllerService(
      * a tree larger than its budget.
      *
      * Returns:
-     * `Outcome.Ok(ScreenTree)`; `PortError.Unavailable` when the accessibility service is not
-     * bound, `.Denied` when the host lost the access, `.Interrupted` when the window changed
-     * under the read.
+     * `Outcome.Ok(ScreenTree)` on success, `PortError.Unsupported` on a watch,
+     * `.Unavailable` for a missing root, `.Denied` for revoked
+     * access and `.Interrupted` when the window changes during the read.
      *
      * Cancellation: Cancelling interrupts the copy; no platform state changes.
      *
@@ -954,7 +957,7 @@ import {project_package}.sdk.lending.application.dtos.PendingApprovalDto
  * - syncApprovals and requestApprovals never let an older read publish after a newer one
  *
  * Methods:
- * - syncApprovals: one serialised read window that returns the read's outcome
+ * - syncApprovals: one serialised read window returning its reconciled list or the read error
  * - requestApprovals: the same window on the relay scope, only while nothing is published
  * - onApprovalResolved: record a resolution the core confirmed
  *
@@ -984,18 +987,17 @@ public interface CirculationEventsContract {
     /**
      * Runs one approval read inside the serialised read window.
      *
-     * Purpose: The read DefaultCirculation calls for a host's approval refresh: it brackets the
-     * core read with start and end markers in the relay's inbox and waits until the drain has
-     * published the answer, so the next read cannot start while the state still shows the older
-     * answer.
+     * Purpose: Brackets a host refresh with start and end markers in the relay's inbox.
+     * DefaultCirculation maps the list acknowledged for this window. The public flow may
+     * observe that update later or conflate it with a subsequent change.
      *
      * Parameters:
      * - read: the core call that lists the open approvals; its error type is kept and returned
      *   unchanged
      *
-     * Returns: The read's own Outcome, after the answer, if any, has been published.
+     * Returns: The reconciled list published for this window, or the original read error.
      *
-     * Exceptions: A closed relay refuses the read with CancellationException. Cancellation
+     * Exceptions: A refused start or unpublished success throws CancellationException. Cancellation
      * during an accepted read propagates after the end marker is acknowledged.
      *
      * Workflow Orchestration: Take the window mutex, queue the start marker, run read, queue the
@@ -1011,13 +1013,13 @@ public interface CirculationEventsContract {
      *   call
      *
      * Ordering And Consistency: Windows are serialised, so an older read never publishes after a
-     * newer one and a second read starts only after the first published.
+     * newer one. Each window ends when its marker is acknowledged, even on failure.
      *
-     * Input Validation: None: the read is supplied by the api layer and its result is published as
-     * the core returned it.
+     * Input Validation: The api layer supplies the read. The relay copies each successful
+     * list before queueing it for reconciliation.
      *
-     * Error Handling: A failed read publishes nothing and returns its error to the caller; the
-     * state keeps its previous value or stays null.
+     * Error Handling: A failed read returns its error and publishes no snapshot. Events
+     * and resolutions can still update an already loaded list.
      *
      * Side Effects: Queues two markers and may publish a new pending-approvals list.
      *
@@ -1167,8 +1169,8 @@ The lending module's relay from core events to the api layer, in :sdk:lending:ap
 CoreEventRelayService drains one unlimited inbox in core order on the SDK scope: it emits every
 CoreEvent on a replay-zero flow and keeps the one pending-approval state, applying every approval
 change it drained during a read again over that read's answer. One coroutine Mutex serialises the
-read windows and each window waits, without being cancellable, until the drain has published its
-answer, so an older read never publishes after a newer one. The relay owns no business rule.
+read windows. Each window awaits its end marker's acknowledgement even on cancellation. A
+successful refresh returns that marker's reconciled list. The relay owns no business rule.
 
 ## Provides
 - CoreEventRelayService in :sdk:lending:application
@@ -1230,11 +1232,11 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * later sees only later events (replay 0). An approval read runs between a start and an end
  * marker in the same inbox, so the approval changes drained while the read was in flight are
  * applied again over its answer and a late answer cannot resurrect or erase an approval. One
- * coroutine `Mutex` serialises the read windows, and a window closes only after the drain has
- * acknowledged its end marker, so an older read can never publish after a newer one and a second
- * read starts after the first has published, while event delivery never waits for the window. The
- * state stays `null` until the first successful answer, and the list is newest first, a snapshot
- * sorted by `requestedAt` before the drained changes are applied.
+ * coroutine `Mutex` serialises reads until each end marker is acknowledged. A successful
+ * refresh returns the reconciled list for that window, even if another event has since changed
+ * the state. Event delivery never waits for the window. State stays `null` until the first
+ * successful answer. The drain sorts each snapshot newest first by `requestedAt` before
+ * applying the changes.
  *
  * Use Case Responsibilities:
  * - Deliver every CoreEvent in core order on a replay-zero flow
@@ -1254,8 +1256,8 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * collector. Start markers open a change log, end markers publish the reconciled answer and
  * acknowledge the window even when an event collector is itself awaiting a read.
  *
- * Error Handling: A failed read publishes nothing; an undelivered end marker completes its
- * acknowledgement through onUndeliveredElement, and every input after shutdown is refused quietly.
+ * Error Handling: A failed read publishes nothing; the drain acknowledges received end markers in
+ * finally. Refused and undelivered markers complete with null, cancelling an unpublished success.
  *
  * Ordering And Consistency: Events, markers and resolutions share one inbox, so the state follows
  * core order; the window mutex and the non-cancellable acknowledgement keep reads from publishing
@@ -1270,9 +1272,9 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * Cancellation: Cancelling the SDK scope stops both jobs, cancels both queues and completes every
  * pending acknowledgement, so no read window outlives the scope.
  *
- * Testing Support: Coroutine tests drive it with a held dispatcher and real scheduling: initial and
- * collector-arrival reads, newest-first sorting, reconciliation during a read and a cancelled
- * caller that keeps the window until publication.
+ * Testing Support: Test initial and collector-arrival reads, sorting and reconciliation.
+ * Hold the reader while later events arrive. Cancel before and after dequeue and force a
+ * reconciliation failure to check that each acknowledgement releases the window.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -1309,8 +1311,8 @@ public class CoreEventRelayService(
             val token: Any,
             /** The read's answer, or null when the read failed. */
             val values: List<PendingApprovalDto>?,
-            /** Completed once the drain has published the answer. */
-            val published: CompletableDeferred<Unit>,
+            /** This window's reconciled list, or null if no answer was published. */
+            val published: CompletableDeferred<List<PendingApprovalDto>?>,
         ) : Input
         /** A resolved approval to drop. */
         data class Resolved(
@@ -1338,7 +1340,7 @@ public class CoreEventRelayService(
     private val inbox: Channel<Input> = Channel(
         capacity = Channel.UNLIMITED,
         onUndeliveredElement = { input: Input ->
-            (input as? Input.ReadFinished)?.published?.complete(Unit)
+            (input as? Input.ReadFinished)?.published?.complete(null)
         },
     )
 
@@ -1385,28 +1387,35 @@ public class CoreEventRelayService(
             launch { emitEvents() }
             delivery.await()
             for (input in inbox) {
-                ensureActive()
-                when (input) {
-                    is Input.ReadStarted -> openReads[input.token] = mutableListOf()
-                    is Input.ReadFinished -> {
-                        val missed: List<Change> = openReads.remove(input.token).orEmpty()
-                        input.values?.let { answer: List<PendingApprovalDto> ->
-                            // Business rule: a snapshot is newest first too, before the changes.
-                            val newestFirst: List<PendingApprovalDto> =
-                                answer.sortedByDescending { it.requestedAt.unixMillis }
-                            _pendingApprovals.value = missed.fold(newestFirst, ::applyChange)
+                var reconciled: List<PendingApprovalDto>? = null
+                try {
+                    ensureActive()
+                    when (input) {
+                        is Input.ReadStarted -> openReads[input.token] = mutableListOf()
+                        is Input.ReadFinished -> {
+                            val missed: List<Change> = openReads.remove(input.token).orEmpty()
+                            input.values?.let { answer: List<PendingApprovalDto> ->
+                                // Sort the snapshot before replaying the changes.
+                                val newestFirst: List<PendingApprovalDto> =
+                                    answer.sortedByDescending { it.requestedAt.unixMillis }
+                                val snapshot = missed.fold(newestFirst, ::applyChange)
+                                _pendingApprovals.value = snapshot
+                                reconciled = snapshot
+                            }
                         }
-                        input.published.complete(Unit)
-                    }
-                    is Input.Resolved -> record(Change.Resolved(input.id))
-                    is Input.Event -> {
-                        val event = input.value
-                        if (event is CoreEvent.ApprovalRequested) {
-                            val item = CirculationEventMapper.toPending(event, clock.now())
-                            record(Change.Requested(item))
+                        is Input.Resolved -> record(Change.Resolved(input.id))
+                        is Input.Event -> {
+                            val event = input.value
+                            if (event is CoreEvent.ApprovalRequested) {
+                                val item = CirculationEventMapper.toPending(event, clock.now())
+                                record(Change.Requested(item))
+                            }
+                            outbox.trySend(event).getOrThrow()
                         }
-                        outbox.trySend(event).getOrThrow()
                     }
+                } finally {
+                    // Once received, even cancellation before processing must release the reader.
+                    if (input is Input.ReadFinished) input.published.complete(reconciled)
                 }
             }
         }.invokeOnCompletion {
@@ -1510,26 +1519,30 @@ public class CoreEventRelayService(
         read: suspend () -> Outcome<List<PendingApprovalDto>, E>,
     ): Outcome<List<PendingApprovalDto>, E> {
         val token = Any()
-        val published: CompletableDeferred<Unit> = CompletableDeferred()
+        val published: CompletableDeferred<List<PendingApprovalDto>?> = CompletableDeferred()
         scope.ensureActive()
         if (inbox.trySend(Input.ReadStarted(token)).isFailure) {
             throw CancellationException()
         }
         var answer: List<PendingApprovalDto>? = null
-        try {
+        val result = try {
             scope.ensureActive()
-            return read().also { outcome ->
+            read().also { outcome ->
                 if (outcome is Outcome.Ok) answer = outcome.value.toList()
             }
         } finally {
             // Closes the read on every path, cancellation included, so no change log outlives it.
             if (inbox.trySend(Input.ReadFinished(token, answer, published)).isFailure) {
-                published.complete(Unit)
+                published.complete(null)
             }
-            // Invariant: a failed or cancelled read still holds the window until the drain
-            // acknowledges its end marker, so the next reader never enters before the answer is
-            // published; the drain, or the inbox's cancellation on shutdown, always completes it.
-            withContext(NonCancellable) { published.await() }
+            // Keep the mutex until the drain has settled this window, even on cancellation.
+            answer = withContext(NonCancellable) { published.await() }
+        }
+        currentCoroutineContext().ensureActive()
+        return when (result) {
+            is Outcome.Err -> result
+            // A stopped drain cannot acknowledge a successful publication.
+            is Outcome.Ok -> Outcome.Ok(answer ?: throw CancellationException())
         }
     }
 

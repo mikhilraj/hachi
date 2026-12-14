@@ -8,7 +8,7 @@ description = """
 The public entry `{Project}Sdk`: a `public object` in `{project_package}.sdk` that holds the one
 SDK scope and one composed graph. `initialize` is synchronous and never blocks on the core; it
 runs the four synchronous phases, launches the three asynchronous ones, and exposes `state`.
-`shutdown` cancels the scope and closes the core. Every public surface is a stable gate object
+`shutdown` cancels the scope and requests core close on io. Each surface is a stable gate
 returned by one property of this object, and the object is the only global the SDK allows.
 """
 kotlin_type = "public object"
@@ -123,7 +123,7 @@ notes = """
 `initialize` and `shutdown` are the only lifecycle methods; the rest are the surface properties.
 `initialize` is not `suspend` (it must be callable from `Application.onCreate` and never blocks on
 the core). Synchronous `shutdown` runs on main, cancels the scope, closes the overlays, detaches
-components and closes the core. A second `initialize` answers `SdkError.Conflict`.
+components and signals the core owner on io. A second `initialize` answers `SdkError.Conflict`.
 """
 
 [[methods.common]]
@@ -140,10 +140,9 @@ name = "shutdown"
 signature = "public fun shutdown()"
 returns = "Unit"
 description = """
-On main, cancels the scope, closes overlays, detaches components, closes the core and sets
-`state` to
-`SdkState.Failed(SdkError.ShutDown)`. Idempotent. Every gate answers `SdkError.ShutDown` from then
-on, through the surface's normal result type.
+On main, sets `state` to `SdkState.Failed(SdkError.ShutDown)`, cancels the scope, closes
+overlays and detaches components. Core close completes asynchronously on io. Idempotent.
+Every gate then answers `SdkError.ShutDown` through the surface's normal result type.
 """
 
 # ============================================================
@@ -230,10 +229,10 @@ output_example = """
 # {Project}Sdk
 Declares {Project}Sdk, the Android SDK's one public entry object and its only sanctioned global, in
 :sdk:runtime. initialize, called from Application.onCreate, runs the synchronous start-up phases and
-launches the asynchronous ones without blocking on the core; shutdown releases everything for the
-rest of the process. state, isInitialized, version and coreVersion expose the lifecycle, and twelve
-properties hand out one stable gate per public surface, each created once, waiting while the SDK
-starts and answering a typed error before initialize or after shutdown.
+launches the asynchronous ones without blocking on the core. shutdown makes the gates terminal
+and signals core close on io. state, isInitialized, version and coreVersion expose the lifecycle.
+Twelve properties hand out one stable gate per surface. Each waits during start-up and answers
+a typed error before initialize or after shutdown.
 
 ## Provides
 - initialize and shutdown, the only lifecycle calls a host makes
@@ -310,7 +309,7 @@ import {project_package}.sdk.wiring.SurfaceGates
  *
  * Threading: `initialize` and `shutdown` are main-thread calls and do only fast work with no disk
  * I/O; the asynchronous phases run on the SDK scope's default dispatcher, and the data-directory
- * step and the keystore read on its io dispatcher.
+ * step, keystore read and graph's native teardown run on its io dispatcher.
  *
  * Lifecycle:
  * - `Starting`: `initialize` ran and the asynchronous phases are in flight
@@ -400,7 +399,7 @@ public object {Project}Sdk {
     /**
      * Shuts the SDK down for this process.
      *
-     * Purpose: Cancels the SDK scope, detaches every component, closes the core and reports
+     * Purpose: Cancels the SDK scope, detaches components, requests core close and reports
      * `Failed(ShutDown)` to any later surface call. Idempotent: a second call does nothing. It
      * delegates to `Bootstrap.shutdown` on main and never suspends.
      *
@@ -410,19 +409,20 @@ public object {Project}Sdk {
      * Returns: Nothing; afterwards `state` stays `Failed(ShutDown)` and every later surface call
      * answers `SdkError.ShutDown`.
      *
-     * Exceptions: An exception from a release step propagates only after every later step ran; none
-     * is expected.
+     * Exceptions: Synchronous cleanup errors propagate after the signal to close the core.
+     * An unexpected core close failure reaches the SDK coroutine exception handler.
      *
      * Workflow Orchestration: Delegates to `Bootstrap.shutdown`, which publishes
      * `Failed(ShutDown)`, restores the configured language and then stops the event fan-out,
-     * cancels the scope, closes overlays, detaches registries and closes the core, each step in
-     * the previous one's `finally`.
+     * cancels the scope, closes overlays and detaches registries. Its last `finally` signals
+     * the start-up coroutine to close the core on io.
      *
      * Error Handling: Each release step runs even when an earlier one throws, and the terminal
      * state is published first, so a failing step never leaves a readable graph behind.
      *
      * Threading: Call on main, including in test teardown. Both window strategies close
-     * synchronously before this method returns. Off-main teardown fails with IllegalStateException.
+     * synchronously before return. Shutdown never waits for the core to flush or stop its
+     * threads. An initial shutdown call off main fails with IllegalStateException.
      *
      * Cancellation: Not suspending; it is the call that cancels the SDK scope, and nothing cancels
      * it.

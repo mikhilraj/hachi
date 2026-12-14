@@ -980,7 +980,7 @@ public object DeviceFactory {
             dispatchers = dispatchers,
             rootProvider = { accessibility()?.rootInActiveWindow },
         )
-        val screenshot = ScreenshotAdapter(context)
+        val screenshot = ScreenshotAdapter(context, dispatchers)
         val stopRun: (RunId) -> Unit = { runId -> scope.launch { core.cancelRun(runId) } }
         // Business rule: one watch flag, computed once, for the controller and the overlay (W2).
         val watch: Boolean = isWear ||
@@ -1225,6 +1225,7 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.kiosk.infrastructure.adapters
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
@@ -1270,8 +1271,10 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  * every platform call it makes exists there.
  *
  * Error Handling:
- * - No connected service is `PortError.Unavailable`
- * - A vanished node is `Interrupted`
+ * - A missing root, including after a service disconnect, is `PortError.Unavailable`
+ * - Lost access during acquisition or traversal is `PortError.Denied`
+ * - A stale window during a read or a vanished tap target is `PortError.Interrupted`
+ * - Cancellation propagates unchanged
  * - Every platform node is released in a finally
  *
  * Invariants:
@@ -1314,13 +1317,21 @@ internal class NodeTreeReaderAdapter(
 
     /** Copies the active window into a bounded ScreenTree. */
     public override suspend fun readTree(): Outcome<ScreenTree, PortError> {
-        val tree = withContext(dispatchers.main) {
-            val root = rootProvider() ?: return@withContext null
-            try {
-                TreeCopier.copy(root, DeviceConstants.MAX_NODES, DeviceConstants.MAX_DEPTH)
-            } finally {
-                TreeCopier.release(root)
+        val tree = try {
+            withContext(dispatchers.main) {
+                val root = rootProvider() ?: return@withContext null
+                try {
+                    TreeCopier.copy(root, DeviceConstants.MAX_NODES, DeviceConstants.MAX_DEPTH)
+                } finally {
+                    TreeCopier.release(root)
+                }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: SecurityException) {
+            return Outcome.Err(PortError.Denied)
+        } catch (_: IllegalStateException) {
+            return Outcome.Err(PortError.Interrupted)
         } ?: return Outcome.Err(PortError.Unavailable)
         lastTree = withContext(dispatchers.screenReader) {
             ScreenTree(tree.nodes.map {
@@ -1359,7 +1370,7 @@ internal class NodeTreeReaderAdapter(
      * Interrupted when the node is gone or no longer matches, Unavailable without a root; the
      * caller runs it on main.
      */
-    public suspend fun tap(id: NodeId): Outcome<Unit, PortError> {
+    internal suspend fun tap(id: NodeId): Outcome<Unit, PortError> {
         val expected = lastTree?.nodes?.getOrNull(id.value)
             ?: return Outcome.Err(PortError.Interrupted)
         val root = rootProvider() ?: return Outcome.Err(PortError.Unavailable)
@@ -1420,9 +1431,11 @@ package {project_package}.sdk.kiosk.infrastructure.adapters
 
 import android.content.Context
 
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.models.types.primitives.Pixels
 import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.ScreenshotContract
 import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCapture
 
@@ -1444,11 +1457,12 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCaptur
  *
  * Constructor Dependencies:
  * - `context`: the application context the platform screenshot call needs
+ * - `dispatchers`: the graph's SdkDispatchers passed by DeviceFactory
  *
- * Properties: None beyond the context; no capture is kept between calls.
+ * Properties: Only the injected context and dispatchers. No capture is kept between calls.
  *
- * Threading: The platform call runs on main and the copy and downscale on the screenReader thread,
- * as threading.toml [main_thread_obligations].screenshot requires.
+ * Threading: Use dispatchers.main for the platform call and dispatchers.screenReader for the
+ * buffer copy and downscale (threading.toml [main_thread_obligations].screenshot).
  *
  * Api Level: No API-level branch beyond the shared minSdk floor of min-sdk-and-api-levels.toml;
  * every platform call it makes exists there.
@@ -1483,9 +1497,12 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCaptur
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
+@OptIn({Project}InternalApi::class)
 internal class ScreenshotAdapter(
     /** The application context the platform screenshot call needs. */
     private val context: Context,
+    /** Main for capture and screenReader for pixel conversion. */
+    private val dispatchers: SdkDispatchers,
 ) : ScreenshotContract {
     /** Captures and downscales one screenshot. */
     public override suspend fun capture(
