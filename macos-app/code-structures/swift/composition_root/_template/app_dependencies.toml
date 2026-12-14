@@ -291,7 +291,7 @@ name = "assemble"
 visibility = "internal"
 signature = "@MainActor static func assemble(loans:holds:approvals:fines:receipts:diagnostics:members:sdkState:events:capabilities:buildEnabled:permissionProbe:preferencesRepository:bookmarkStore:loginItem:logger:requestNotificationAuthorization:renewalDetail:loansList:)"
 returns = "the same graph for live or test inputs"
-notes = "Distributes the injected state source, the event source, the capability set and the ports to the four features, hands the renewals feature the shared error table with RenewalsErrorMessages' own rows, and keeps the build-enabled set and the permission probe for the shell's capability snapshot; a DEBUG fixture passes its scripted renewal detail source, its scripted loans list source and the probe that reports nothing."
+notes = "Distributes the injected state source, the event source, the capability set and the ports to the four features, hands the renewals feature the shared error table with RenewalsErrorMessages' own rows, and keeps the build-enabled set and the permission probe for the shell's capability snapshot; a DEBUG fixture passes scripted renewal and list sources, an inert login-item port, the non-forwarding pre-start logger and the probe that reports nothing."
 
 [[methods.common]]
 name = "logger"
@@ -311,7 +311,7 @@ notes = "OSLogLogger(subsystem:forwardingTo:) mirroring each entry into SDKForwa
 name = "preStartLogger"
 visibility = "internal"
 signature = "@MainActor static func preStartLogger() -> Logger"
-returns = "the logger AppState uses before the graph exists"
+returns = "the non-forwarding logger used at startup and throughout a DEBUG fixture launch"
 notes = "OSLogLogger without a mirror in every configuration: the SDK's diagnostics accept an entry only once the SDK is ready, so a start failure forwarded there would be dropped exactly when initialisation failed; the delegate passes this logger to AppState, so sdkInitialiseFailed always reaches a sink."
 
 [dependency_injection]
@@ -397,6 +397,8 @@ files = [
     "the test graph has one fake per field",
     "each feature receives only the fields it reads",
     "the configuration's logger carries a Report's correlation reference into the SDK's redacted export in DEBUG and in release",
+    "a fixture keeps the non-forwarding logger even after attachment and opening its route",
+    "login-item-refused opens Settings with the login item off and refuses registration inline",
     "the loans-list fixture's own graph mounts one scroll view whose document outgrows its viewport only with the fixture's scripted rows",
 ]
 
@@ -425,7 +427,7 @@ output_example = """
 // - `AppDependencies.live(sdk:)`: the live factory
 // - `AppDependencies.logger(sdk:)`, `logger(diagnostics:)`: the configuration's logger once the
 //   SDK is ready, which forwards every entry to the SDK's redacted export
-// - `AppDependencies.preStartLogger()`: the OSLog logger used before the graph exists
+// - `AppDependencies.preStartLogger()`: the OSLog sink for startup and fixtures
 // - `AppDependencies.assemble(...)`: the one narrowing of the inputs to each feature
 // - `AppEventSource`: the SDK-reported connectivity and permission events
 // - `DeviceControlPermissionReport`, `DeviceControlPermissionProbe`: the port AppState re-reads
@@ -448,7 +450,7 @@ output_example = """
 // - `preferencesRepository`, `bookmarkStore`: the UserDefaults stores, or fakes
 // - `loginItem`: `LoginItemController`, or an inert or fake port
 // - `logger`: `OSLogLogger` mirroring into `SDKForwardingLogger` in DEBUG, `SDKForwardingLogger` in
-//   release, or `RecordingLogger`
+//   release, non-forwarding `OSLogLogger` in a fixture, or `RecordingLogger` in a unit test
 // - `sdkState`, `events`, `capabilities`: the lifecycle, the reported events, the capability set
 // - `permissionProbe`: `UnreportedPermissionProbe`, or a test's scripted probe
 //
@@ -488,8 +490,8 @@ import {Project}Sdk
 /// - `preferencesRepository`: the live UserDefaults store, or a fake
 /// - `bookmarkStore`: the live bookmark store, or a fake
 /// - `loginItem`: the shell's `LoginItemController` behind `LoginItemPort`, or a fake
-/// - `logger`: the configuration's logger adapter, which forwards every entry to the SDK's
-///   redacted export in DEBUG and in release
+/// - `logger`: the live adapter forwards to the SDK's redacted export in DEBUG and release.
+///   A fixture keeps the pre-start logger without a diagnostics mirror.
 /// - `sdkState`: the live, fixed or scripted state source the shell observes for the gate
 /// - `events`: the SDK-reported connectivity and permission events, or a scripted list
 /// - `capabilities`: the SDK's capability set, read once after initialisation, or a test's set
@@ -2221,7 +2223,7 @@ fixture_output_example = """
 //
 // ## Provides
 // - `AppLaunchFixture`: the fixtures a `-uiTestFixture <name>` argument selects, each scripting
-//   the renewal detail calls and the loans list rows it shows
+//   the renewal detail calls, loans list rows and login-item outcome
 // - `AppDependencies.fixture(_:sdk:buildEnabled:)`: the scripted graph a fixture launch attaches
 // - `UITestLoginItem`: the inert login-item port a fixture launch or the disable switch injects
 //
@@ -2260,6 +2262,7 @@ import {Project}Sdk
 /// this file, so an ordinary launch always takes the production path.
 ///
 /// Cases:
+/// - `loginItemRefused`: Settings with the toggle off and a scripted registration failure
 /// - `loansList`: the ready, populated loans list, with onboarding already completed, so the
 ///   scroll-performance test measures the list's scroll view through the launch path
 /// - `renewalPending`: one pending, unpriced renewal, opened in its detail window with
@@ -2278,6 +2281,7 @@ import {Project}Sdk
 /// Domain_expert: macOS Platform Lead
 /// Related_tickets: N/A
 nonisolated enum AppLaunchFixture: String, Sendable {
+    case loginItemRefused = "login-item-refused"
     case loansList = "loans-list"
     case renewalPending = "renewal-pending"
     case renewalExpired = "renewal-expired"
@@ -2291,6 +2295,8 @@ nonisolated enum AppLaunchFixture: String, Sendable {
     /// The route the fixture opens once its graph is attached.
     var route: AppRoute {
         switch self {
+        case .loginItemRefused:
+            return .settings(.list)
         case .loansList:
             return .loans(.list)
         case .renewalPending, .renewalExpired, .renewalAlreadyDecided:
@@ -2341,11 +2347,11 @@ nonisolated enum AppLaunchFixture: String, Sendable {
         })
     }
 
-    /// The SDK refusal either decision meets: none for the pending renewal or the loans list, and
+    /// The SDK refusal either decision meets: none for Settings, the pending renewal or the list, and
     /// the terminal code each terminal fixture scripts.
     private var decisionRefusal: SdkError? {
         switch self {
-        case .loansList, .renewalPending: nil
+        case .loginItemRefused, .loansList, .renewalPending: nil
         case .renewalExpired: .conflict(code: ErrorCodes.renewalTimeBoxEnded)
         case .renewalAlreadyDecided: .conflict(code: ErrorCodes.renewalRequestAlreadyDecided)
         }
@@ -2366,9 +2372,9 @@ nonisolated enum AppLaunchFixture: String, Sendable {
 extension AppDependencies {
     /// The fixture's graph: the scripted renewal calls and loans list, the isolated stores seeded
     /// with the fixture's preferences, the inert login item, a ready lifecycle, no SDK-reported
-    /// event and the build-enabled set the app target compiled in. The remaining surfaces are the
-    /// SDK object's, never initialised, so no SDK call is made and the SDK drops the DEBUG logger's
-    /// mirrored entries until it is ready; nil when the suite cannot be opened.
+    /// event and the build-enabled set the app target compiled in. The remaining surfaces stay
+    /// unused. The graph and stores use the non-forwarding pre-start logger so even opening the
+    /// route makes no diagnostics call. Returns nil when the suite cannot be opened.
     @MainActor
     static func fixture(
         _ fixture: AppLaunchFixture,
@@ -2384,7 +2390,8 @@ extension AppDependencies {
             buildEnabled: buildEnabled, permissionProbe: UnreportedPermissionProbe(),
             preferencesRepository: stores.preferences,
             bookmarkStore: stores.bookmarks,
-            loginItem: UITestLoginItem(), logger: logger(sdk: sdk),
+            loginItem: UITestLoginItem(refusesRegistration: fixture == .loginItemRefused),
+            logger: preStartLogger(),
             requestNotificationAuthorization: { false },
             renewalDetail: fixture.renewalDetail,
             loansList: fixture.loansList,
@@ -2396,7 +2403,7 @@ extension AppDependencies {
 /// `-uiTestDisableLoginItemRegistration`, injects.
 ///
 /// Implements: `LoginItemPort`; it reports not registered and never reaches `SMAppService`, so a
-/// UI test asserts the toggle without a system registration.
+/// UI test can assert the default and a scripted registration refusal without a system call.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -2407,9 +2414,17 @@ extension AppDependencies {
 /// Domain_expert: macOS Platform Lead
 /// Related_tickets: N/A
 nonisolated struct UITestLoginItem: LoginItemPort {
+    private let refusesRegistration: Bool
+
+    init(refusesRegistration: Bool = false) {
+        self.refusesRegistration = refusesRegistration
+    }
+
     var status: LoginItemStatus { .notRegistered }
 
-    func register() -> LoginItemOutcome { .updated(.notRegistered) }
+    func register() -> LoginItemOutcome {
+        refusesRegistration ? .registrationFailed : .updated(.notRegistered)
+    }
 
     func unregister() -> LoginItemOutcome { .updated(.notRegistered) }
 

@@ -15,7 +15,7 @@ description = """
 An @Observable @MainActor final class: surfaces and ports in init, private(set) var state, one
 effects AsyncStream and func onEvent. It calls the SDK's surfaces directly (D4), maps every
 SdkError through ErrorMessageMapper and logs once with the SDK error code.
-It is the only mutating entry point of a window: a view calls onEvent and never writes state. One
+A view sends every intent through onEvent and never writes state. One
 intent performs at most one surface call, and a long read is cancelled by the Route's .task. The
 model owns no navigation: an effect tells the Route what to do, and the Route decides. It owns no
 view and no AppKit type, so a test drives it without a renderer.
@@ -46,7 +46,7 @@ enum has no `default`, so a new intent is a compile error.
 
 [template]
 access = "internal"
-name_pattern = "{Screen}ViewModel, {Feature}HistoryUiState, {Feature}HistoryViewModel"
+name_pattern = "{Screen}ViewModel, {Feature}HistoryUiState, {Feature}HistoryUiEvent, {Feature}HistoryViewModel"
 mutability = "mutable state behind private(set)"
 body = """
 @Observable @MainActor
@@ -234,6 +234,12 @@ nonisolated enum {Feature}HistoryUiState: Equatable, Sendable {
     }
 }
 
+nonisolated enum {Feature}HistoryUiEvent: Equatable, Sendable {
+    case appeared
+    case retryClicked
+    case reportClicked
+}
+
 @Observable @MainActor
 final class {Feature}HistoryViewModel {
     private(set) var state: {Feature}HistoryUiState = .loading
@@ -260,7 +266,22 @@ final class {Feature}HistoryViewModel {
         self.callbacks = callbacks
     }
 
-    func load() async {
+    /// Accepts appearance and only the actions offered by the current failure.
+    func onEvent(_ event: {Feature}HistoryUiEvent) async {
+        guard !Task.isCancelled else { return }
+        switch event {
+        case .appeared:
+            await load()
+        case .retryClicked:
+            guard case .failed(_, true, _) = state else { return }
+            await load()
+        case .reportClicked:
+            if state.offersReport { callbacks.onReport(nil) }
+        }
+    }
+
+    /// Only the newest live read may update the window or call the shell.
+    private func load() async {
         guard !Task.isCancelled else { return }
         readGeneration += 1
         let generation = readGeneration
@@ -274,11 +295,6 @@ final class {Feature}HistoryViewModel {
             else { return }
             fail(error)
         }
-    }
-
-    func report() {
-        guard state.offersReport else { return }
-        callbacks.onReport(nil)
     }
 
     private func fail(_ error: Error) {
@@ -307,8 +323,8 @@ final class {Feature}HistoryViewModel {
 """
 notes = """
 One class per window, one file. `state` and `banner` are `private(set)`: the view reads them and
-only `onEvent` and its private helpers write them, so every state change has one mutating entry
-point. A decision is sent only from an acknowledged review, and the state guard ignores a second
+each intent enters through `onEvent`. Only the detail Route’s reconciliation task calls `load()`
+directly after an interrupted decision. A decision is sent only from an acknowledged review, and the state guard ignores a second
 decision, a reload or a Close while one is in flight. Each read takes a generation and assigns
 only while it is the newest read and no decision is in flight or on screen, so an older Retry
 never reopens a decided window. The two terminal codes become their own states, a kind the mapper
@@ -351,7 +367,7 @@ no subclass can widen the state. No `@State` and no `@Binding`: those belong to 
 
 [properties]
 visibility = "internal"
-state = "private(set) var state; written only by onEvent and its private helpers"
+state = "private(set) var state; written only by the model in response to events or reconciliation"
 effects = "one EffectQueue for effects() and the Route's main-actor effects(_:) callback"
 dependencies = "let fields typed as surface protocols and app ports"
 observation = "@ObservationIgnored on the read generation"
@@ -361,7 +377,7 @@ notes = """
 opens a fresh stream and ends the previous collector's stream. A dependency is read once in
 the method that needs it; the class does not cache a surface result, because a cache would have to
 be invalidated on an approval decision. The class holds no task: the Route owns the `.task` that
-calls `load()` and cancels it on disappear.
+calls `onEvent(.appeared)` and cancels it on disappearance.
 """
 
 [methods]
@@ -373,14 +389,14 @@ name = "onEvent"
 visibility = "internal"
 signature = "func onEvent(_ event: {Screen}UiEvent) async"
 returns = "Void"
-notes = "The only mutating entry point; the switch over the event enum is exhaustive and one intent performs at most one surface call."
+notes = "The only entry for user intents; the switch over the event enum is exhaustive and one intent performs at most one surface call."
 
 [[methods.common]]
 name = "load"
 visibility = "internal"
 signature = "func load() async"
 returns = "Void"
-notes = "Reads the surface once and moves state to review (unacknowledged), decided(status), expired, unsupported, empty or failed; it does nothing while a decision is in flight or an outcome is shown, a load whose task is already cancelled returns before it takes a generation, so it never outdates a live read, only the newest read assigns, and a cancelled read leaves the state untouched, whichever error it threw."
+notes = "The detail Route may call this directly only for reconciliation after an interrupted decision. Reads the surface once and moves state to review (unacknowledged), decided(status), expired, unsupported, empty or failed; it does nothing while a decision is in flight or an outcome is shown, a load whose task is already cancelled returns before it takes a generation, so it never outdates a live read, only the newest read assigns, and a cancelled read leaves the state untouched, whichever error it threw."
 
 [[methods.common]]
 name = "isCurrentRead"
@@ -527,7 +543,7 @@ review = "a test that needs a live surface or a device is a finding"
 [verification]
 architecture_test = "ViewModelTestCoverageTests and SdkAccessTests in {Project}ArchitectureTests"
 script = "macos/macos-app/scripts/check-boundaries.sh for an import edge"
-review = "a public setter, a second mutating entry or an AppKit import is a blocking finding"
+review = "a public setter, a user intent bypassing onEvent or an AppKit import is a blocking finding"
 
 [test_expectations]
 files = [
@@ -872,6 +888,7 @@ history_output_example = """
 //
 // ## Provides
 // - `RenewalHistoryUiState`: the history window's loading, loaded, empty and failed states
+// - `RenewalHistoryUiEvent`: appearance, Retry and Report
 // - `RenewalHistoryViewModel`: the observable model the history Route owns with `@State`
 //
 // ## Related Files
@@ -938,6 +955,13 @@ nonisolated enum RenewalHistoryUiState: Equatable, Sendable {
     }
 }
 
+/// The history read and the two actions a failure may offer.
+nonisolated enum RenewalHistoryUiEvent: Equatable, Sendable {
+    case appeared
+    case retryClicked
+    case reportClicked
+}
+
 /// The read-only renewal history model.
 ///
 /// Purpose: Reads one loan's renewal count through the history read the feature's dependencies
@@ -950,8 +974,8 @@ nonisolated enum RenewalHistoryUiState: Equatable, Sendable {
 /// second property for the same fact.
 ///
 /// Events Handled:
-/// - `load()`: reads the count once; the Route's `.task` and Retry call it
-/// - `report()`: hands a failure that offers Report to the shell's support route
+/// - `appeared` and `retryClicked`: read once on appearance or a permitted retry
+/// - `reportClicked`: hands a failure that offers Report to the shell's support route
 ///
 /// Effects Emitted:
 /// - none: the model calls the shell's `onSignInRequired` and `onReport` callbacks directly
@@ -1007,8 +1031,22 @@ final class RenewalHistoryViewModel {
         self.callbacks = callbacks
     }
 
-    /// Reads the loan's renewal count once and assigns only while it is the newest read.
-    func load() async {
+    /// Accepts appearance and only the actions offered by the current failure.
+    func onEvent(_ event: RenewalHistoryUiEvent) async {
+        guard !Task.isCancelled else { return }
+        switch event {
+        case .appeared:
+            await load()
+        case .retryClicked:
+            guard case .failed(_, true, _) = state else { return }
+            await load()
+        case .reportClicked:
+            if state.offersReport { callbacks.onReport(nil) }
+        }
+    }
+
+    /// Only the newest live read may update the window or call the shell.
+    private func load() async {
         guard !Task.isCancelled else { return }
         readGeneration += 1
         let generation = readGeneration
@@ -1022,12 +1060,6 @@ final class RenewalHistoryViewModel {
             else { return }
             fail(error)
         }
-    }
-
-    /// Hands a failure that offers Report to the shell; every other state ignores the intent.
-    func report() {
-        guard state.offersReport else { return }
-        callbacks.onReport(nil)
     }
 
     /// Logs one failed read and shows its text, or raises sign-in for an authentication refusal.
@@ -1065,6 +1097,7 @@ sign_in_output_example = """
 // ## Provides
 // - `SignInStep`: the step the sign-in form shows
 // - `SignInNotice`: the inline hint or failure, with the failure's Report details
+// - `SignInUiEvent`: Send code, Verify, Send a new code and Report
 // - `SignInViewModel`: the observable model the sign-in Route owns with `@State`
 //
 // ## Related Files
@@ -1167,6 +1200,14 @@ nonisolated enum SignInNotice: Equatable, Sendable {
     }
 }
 
+/// Each form action carries only the input needed for that submission.
+nonisolated enum SignInUiEvent: Equatable, Sendable {
+    case sendCode(String)
+    case verify(String)
+    case startOver
+    case reportClicked
+}
+
 /// The Settings sign-in model.
 ///
 /// Purpose: The destination the shell opens after an `UNAUTHENTICATED` or `TOKEN_EXPIRED` refusal.
@@ -1176,6 +1217,11 @@ nonisolated enum SignInNotice: Equatable, Sendable {
 ///
 /// UI State: `step`, starting at `.phone`, plus `isSubmitting` and the inline `notice`, whose
 /// `message` the form shows and whose `offersReport` decides the Report action.
+///
+/// Events Handled: Send code and Verify submit the current input, Start over returns to the
+/// phone step and Report forwards the reference only for an eligible failure.
+///
+/// Effects Emitted: none. Report calls the shell through the injected callback.
 ///
 /// Surfaces Used: `Members.signIn(phone:)` and `Members.verifyOtp(challenge:code:)`, once per
 /// submit.
@@ -1237,9 +1283,20 @@ final class SignInViewModel {
         self.onReport = onReport
     }
 
+    /// Handles each form intent through the same entry while the form is available.
+    func onEvent(_ event: SignInUiEvent) async {
+        guard !Task.isCancelled, !isSubmitting else { return }
+        switch event {
+        case .sendCode(let phone): await sendCode(to: phone)
+        case .verify(let code): await verify(code)
+        case .startOver: startOver()
+        case .reportClicked: report()
+        }
+    }
+
     /// Requests a code for the typed number; a number that is not E.164 makes no call.
-    func sendCode(to phone: String) async {
-        guard step == .phone, !isSubmitting else { return }
+    private func sendCode(to phone: String) async {
+        guard step == .phone else { return }
         guard let number = try? PhoneNumber(e164: phone.filter { !$0.isWhitespace }) else {
             notice = .hint(UiText("preferences_sign_in_phone_invalid", bundle: .module))
             return
@@ -1258,8 +1315,8 @@ final class SignInViewModel {
 
     /// Verifies the typed code against the current challenge; an invalid code makes no call, a
     /// wrong or expired code stays on the code step, and any other refusal shows its own text.
-    func verify(_ code: String) async {
-        guard case .code(let challenge) = step, !isSubmitting else { return }
+    private func verify(_ code: String) async {
+        guard case .code(let challenge) = step else { return }
         guard let otp = try? OtpCode(validating: code.filter { !$0.isWhitespace }) else {
             notice = .hint(UiText("preferences_sign_in_code_invalid", bundle: .module))
             return
@@ -1280,15 +1337,14 @@ final class SignInViewModel {
     }
 
     /// Returns to the number step for a new code.
-    func startOver() {
-        guard !isSubmitting else { return }
+    private func startOver() {
         step = .phone
         notice = nil
     }
 
     /// Hands a failure that offers Report to the support route with its reference; a hint or a
     /// failure that offers only a new submit ignores the intent.
-    func report() {
+    private func report() {
         guard let notice, notice.offersReport else { return }
         onReport(notice.reference)
     }
@@ -1318,6 +1374,152 @@ final class SignInViewModel {
             message: messages.map(sdkError),
             retryable: sdkError.retryable,
             reference: reference,
+            unknownCode: !messages.knows(sdkError.code),
+        )
+    }
+}
+"""
+
+loans_list_output_example = """
+//
+// # Loans List View Model
+// Reads the desk once on appearance and once per requested retry.
+//
+// ## Provides
+// - `LoansListUiState` and `LoansListUiEvent`: the list states and actions
+// - `LoansListViewModel`: the observable model the Route owns
+//
+// ## Related Files
+// - `../Windows/LoansListRoute.swift`: renders the list
+// - `../Dependencies/LoansDependencies.swift`: supplies the live or scripted desk read
+// - `../Navigation/LoansCallbacks.swift`: sign-in and Report
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: loans
+// ## Swift Package: {Project}FeatureLoans
+//
+import Foundation
+import Observation
+import {Project}CoreCommon
+import {Project}CoreUI
+import {Project}Sdk
+
+/// Only a successful read with no loans is empty. Failures carry display text and action policy.
+nonisolated enum LoansListUiState: Equatable, Sendable {
+    case loading
+    case loaded([LoansListSource.Row])
+    case empty
+    case failed(message: UiText, retryable: Bool, unknownCode: Bool)
+
+    /// Whether the state offers Report: a failure that is not retryable or whose code is unknown.
+    var offersReport: Bool {
+        guard case .failed(_, let retryable, let unknownCode) = self else { return false }
+        return !retryable || unknownCode
+    }
+}
+
+/// The desk read and the two actions a failure may offer.
+nonisolated enum LoansListUiEvent: Equatable, Sendable {
+    case appeared
+    case retryClicked
+    case reportClicked
+}
+
+/// The loans list model.
+///
+/// Purpose: Reads the first settled desk snapshot for the Route, preserving the previous content
+/// until a newer live read finishes. A failed read offers recovery or opens the account page.
+/// Only the shell chooses the destination of sign-in and Report.
+///
+/// UI State: `LoansListUiState` starts at `.loading`, then becomes loaded, empty or failed.
+///
+/// Events Handled: `appeared` reads once, `retryClicked` repeats a retryable read once and
+/// `reportClicked` requests support for a non-retryable failure or an unknown code.
+///
+/// Effects Emitted: none. The model calls the shell's sign-in and Report callbacks directly.
+///
+/// Surfaces Used: `LoansListSource` reads `Loans.desk` or the fixture's scripted rows.
+///
+/// Isolation: the Route and model run on the main actor.
+///
+/// Cancellation: a cancelled or superseded task never assigns, logs or navigates.
+///
+/// Error Handling: log one code per failure. Authentication opens sign-in. The injected table
+/// maps other SDK errors. Unexpected errors use the generic text and offer Report.
+@Observable @MainActor
+final class LoansListViewModel {
+    private(set) var state: LoansListUiState = .loading
+
+    private let source: LoansListSource
+    private let messages: ErrorMessageMapper
+    private let logger: Logger
+    private let callbacks: LoansCallbacks
+
+    @ObservationIgnored private var readGeneration = 0
+
+    init(
+        source: LoansListSource,
+        messages: ErrorMessageMapper,
+        logger: Logger,
+        callbacks: LoansCallbacks,
+    ) {
+        self.source = source
+        self.messages = messages
+        self.logger = logger
+        self.callbacks = callbacks
+    }
+
+    /// Accepts appearance and only the actions offered by the current failure.
+    func onEvent(_ event: LoansListUiEvent) async {
+        guard !Task.isCancelled else { return }
+        switch event {
+        case .appeared:
+            await load()
+        case .retryClicked:
+            guard case .failed(_, true, _) = state else { return }
+            await load()
+        case .reportClicked:
+            if state.offersReport { callbacks.onReport(nil) }
+        }
+    }
+
+    /// Only the newest live read may update the window or call the shell.
+    private func load() async {
+        guard !Task.isCancelled else { return }
+        readGeneration += 1
+        let generation = readGeneration
+        do {
+            let rows = try await source.read()
+            guard !Task.isCancelled, generation == readGeneration else { return }
+            state = rows.isEmpty ? .empty : .loaded(rows)
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError),
+                generation == readGeneration
+            else { return }
+            fail(error)
+        }
+    }
+
+    /// Logs one failed read and shows its text, or raises sign-in for an authentication refusal.
+    private func fail(_ error: Error) {
+        guard let sdkError = error as? SdkError else {
+            logger.log(.featureActionFailed, [.errorCode(ErrorCodes.internal)])
+            state = .failed(
+                message: CoreUIStrings.genericError,
+                retryable: false,
+                unknownCode: true,
+            )
+            return
+        }
+        logger.log(.featureActionFailed, [.errorCode(sdkError.code)])
+        if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
+            state = .loading
+            callbacks.onSignInRequired()
+            return
+        }
+        state = .failed(
+            message: messages.map(sdkError),
+            retryable: sdkError.retryable,
             unknownCode: !messages.knows(sdkError.code),
         )
     }
