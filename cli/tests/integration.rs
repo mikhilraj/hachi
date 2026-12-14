@@ -10742,10 +10742,19 @@ fn wait_until_dead(pid: i32) -> bool {
 
 #[cfg(unix)]
 fn mcp_socket(app: &Path) -> (McpChild, std::os::unix::net::UnixStream) {
+    mcp_socket_with(app, |_| {})
+}
+
+#[cfg(unix)]
+fn mcp_socket_with(
+    app: &Path,
+    configure: impl FnOnce(&std::os::unix::net::UnixStream),
+) -> (McpChild, std::os::unix::net::UnixStream) {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
 
     let (mut client, server) = UnixStream::pair().unwrap();
+    configure(&server);
     client
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();
@@ -10782,6 +10791,93 @@ fn socket_write_shutdown_drains_the_project_context_response() {
     let response: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(response["id"], 1);
     assert_eq!(tool_payload(&response)["resolution_mode"], "legacy-subtree");
+}
+
+#[cfg(target_vendor = "apple")]
+fn set_socket_int(socket: &std::os::unix::net::UnixStream, opt: libc::c_int, value: libc::c_int) {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: the socket and integer remain valid for the call.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            opt,
+            (&raw const value).cast(),
+            size_of_val(&value) as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0, "setsockopt: {}", std::io::Error::last_os_error());
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn socket_write_shutdown_drains_a_small_send_buffer_to_a_slow_reader() {
+    let tmp = TempDir::new("mcp-small-send");
+    let (session, client) = mcp_socket_with(tmp.path(), |server| {
+        set_socket_int(server, libc::SO_SNDBUF, 512);
+    });
+    drain_socket_ping(session, client, 400);
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn socket_write_shutdown_drains_at_the_receive_low_water_mark() {
+    let tmp = TempDir::new("mcp-low-water");
+    let (session, client) = mcp_socket(tmp.path());
+    set_socket_int(&client, libc::SO_RCVLOWAT, 8192);
+    drain_socket_ping(session, client, 8192);
+}
+
+#[cfg(target_vendor = "apple")]
+fn drain_socket_ping(
+    mut session: McpChild,
+    mut client: std::os::unix::net::UnixStream,
+    chunk: usize,
+) {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    let id = "x".repeat(16 * 1024);
+    let ping = json!({"jsonrpc":"2.0","id":id,"method":"ping"});
+    client
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    writeln!(client, "{ping}").unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+
+    let mut response = Vec::new();
+    let mut buf = vec![0; chunk];
+    loop {
+        std::thread::sleep(Duration::from_millis(5));
+        // Wait for readiness explicitly. A timed read can return a partial
+        // buffer below SO_RCVLOWAT and hide a stalled writer.
+        let mut pollfd = libc::pollfd {
+            fd: client.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd for the live client socket.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, 5000) };
+        assert_eq!(ready, 1, "reader stalled after {} bytes", response.len());
+        let n = client.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        response.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(
+        session.child.take().unwrap().wait().unwrap().code(),
+        Some(0)
+    );
+    let expected = json!({"jsonrpc":"2.0","id":id,"result":{}});
+    assert_eq!(response.len(), expected.to_string().len() + 1);
+    assert_eq!(response.last(), Some(&b'\n'));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response).unwrap(),
+        expected
+    );
 }
 
 #[cfg(unix)]
@@ -10826,7 +10922,7 @@ fn socket_write_shutdown_allows_a_slow_reader_to_drain_large_replies() {
 #[cfg(unix)]
 #[test]
 fn socket_read_shutdown_cancels_a_running_gate_before_and_after_eof() {
-    check_socket_reader_shutdown(0);
+    check_socket_reader_shutdown(0, false);
 }
 
 #[cfg(unix)]
@@ -10834,12 +10930,19 @@ fn socket_read_shutdown_cancels_a_running_gate_before_and_after_eof() {
 fn socket_read_shutdown_with_unread_output_cancels_a_gate_before_and_after_eof() {
     // A nearly full Darwin socket can hold the whole ping, but the larger
     // worker reply must wait for the reader to make room.
-    check_socket_reader_shutdown(7_900);
-    check_socket_reader_shutdown(12_000);
+    check_socket_reader_shutdown(7_900, false);
+    check_socket_reader_shutdown(12_000, false);
 }
 
 #[cfg(unix)]
-fn check_socket_reader_shutdown(unread: usize) {
+#[test]
+fn socket_close_with_unread_output_cancels_a_gate_before_and_after_eof() {
+    check_socket_reader_shutdown(7_900, true);
+    check_socket_reader_shutdown(12_000, true);
+}
+
+#[cfg(unix)]
+fn check_socket_reader_shutdown(unread: usize, close: bool) {
     use std::net::Shutdown;
     use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
@@ -10895,7 +10998,11 @@ fn check_socket_reader_shutdown(unread: usize) {
             };
             assert_eq!(received, 1, "expected unread reply before shutdown");
         }
-        client.shutdown(Shutdown::Read).unwrap();
+        if close {
+            drop(client);
+        } else {
+            client.shutdown(Shutdown::Read).unwrap();
+        }
         assert!(
             wait_until_dead(pid),
             "gate survived reader shutdown (EOF: {eof}, unread ID bytes: {unread})"

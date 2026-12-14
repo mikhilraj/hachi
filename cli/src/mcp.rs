@@ -1126,9 +1126,31 @@ enum StdoutMonitor {
 }
 
 #[cfg(unix)]
+fn socket_int(file: &std::fs::File, option: libc::c_int) -> io::Result<libc::c_int> {
+    use std::os::fd::AsRawFd;
+
+    let mut value: libc::c_int = 0;
+    let mut len = size_of_val(&value) as libc::socklen_t;
+    // SAFETY: the supplied buffer holds one int for the duration of the call.
+    if unsafe {
+        libc::getsockopt(
+            file.as_raw_fd(),
+            libc::SOL_SOCKET,
+            option,
+            (&raw mut value).cast(),
+            &mut len,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(value)
+}
+
+#[cfg(unix)]
 impl StdoutMonitor {
     fn open() -> io::Result<Option<Self>> {
-        use std::os::fd::{AsFd, AsRawFd};
+        use std::os::fd::AsFd;
         use std::os::unix::fs::FileTypeExt;
 
         let file = std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?);
@@ -1138,22 +1160,7 @@ impl StdoutMonitor {
         }
 
         // A zero-byte send would deliver a real message on a datagram or seqpacket socket.
-        let mut ty: libc::c_int = 0;
-        let mut len = size_of_val(&ty) as libc::socklen_t;
-        // SAFETY: SO_TYPE writes one int into the supplied buffer.
-        if unsafe {
-            libc::getsockopt(
-                file.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_TYPE,
-                (&raw mut ty).cast(),
-                &mut len,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if ty != libc::SOCK_STREAM {
+        if socket_int(&file, libc::SO_TYPE)? != libc::SOCK_STREAM {
             return Ok(Some(Self::Poll));
         }
         #[cfg(target_vendor = "apple")]
@@ -1169,7 +1176,7 @@ impl StdoutMonitor {
         match self {
             Self::Poll => events & libc::POLLHUP != 0,
             #[cfg(target_vendor = "apple")]
-            Self::Stream(stream) => stream.write_capacity().is_err(),
+            Self::Stream(stream) => stream.write_capacity(&stream.lock_queue()).is_err(),
             #[cfg(not(target_vendor = "apple"))]
             Self::Stream => {
                 // A peer can close its reader without causing POLLHUP on Linux.
@@ -1192,9 +1199,8 @@ impl StdoutMonitor {
     }
 }
 
-// Darwin Unix streams silently discard writes after peer SHUT_RD. EVFILT_WRITE
-// then disappears, just as it would for a full buffer. Keep one byte writable
-// so only reader shutdown can remove the event. SHUT_WR affects the read filter only.
+// Darwin Unix streams silently discard writes after peer SHUT_RD. Both that
+// shutdown and ordinary backpressure suppress EVFILT_WRITE without EV_EOF.
 #[cfg(target_vendor = "apple")]
 struct DarwinStream {
     file: std::fs::File,
@@ -1241,7 +1247,70 @@ impl DarwinStream {
         Ok(Self { file, queue, local })
     }
 
-    fn write_capacity(&self) -> io::Result<usize> {
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, std::os::fd::OwnedFd> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Serialize the empty-queue check and second kevent with all local writes.
+    // A reader can drain the queue between observations, restoring writability.
+    fn write_capacity(&self, queue: &std::os::fd::OwnedFd) -> io::Result<usize> {
+        let room = self.write_event(queue)?;
+        #[cfg(target_os = "macos")]
+        if room == 0 && self.local && self.send_buffer_empty() {
+            let room = self.write_event(queue)?;
+            if room == 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            return Ok(room);
+        }
+        Ok(room)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn send_buffer_empty(&self) -> bool {
+        use std::os::fd::AsRawFd;
+
+        let fd = self.file.as_raw_fd();
+        // A zero-byte send succeeds even on SHUT_RD, but refreshes the sender's
+        // accounting after the peer discarded unread data. SO_NWRITE stays zero
+        // even for a full Unix stream because the bytes live on the peer.
+        // SAFETY: this is a stream socket and send reads no bytes.
+        if unsafe {
+            libc::send(
+                fd,
+                b"".as_ptr().cast(),
+                0,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        } < 0
+        {
+            return false;
+        }
+
+        // macOS sys/proc_info.h: socket_fdinfo.psi.soi_snd.sbi_hiwat is the
+        // remaining byte allowance. SO_SNDBUF includes the bytes still queued.
+        // libc exposes proc_pidfdinfo but not this structure. Only accept the
+        // known ABI and treat unavailable accounting as backpressure.
+        const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+        const SOCKET_FDINFO_SIZE: usize = 792;
+        const SND_HIWAT: usize = 236;
+        let mut info = [0i32; SOCKET_FDINFO_SIZE / 4];
+        // SAFETY: info is a writable buffer of exactly the supplied byte size.
+        let n = unsafe {
+            libc::proc_pidfdinfo(
+                libc::getpid(),
+                fd,
+                PROC_PIDFDSOCKETINFO,
+                info.as_mut_ptr().cast(),
+                SOCKET_FDINFO_SIZE as libc::c_int,
+            )
+        };
+        n == SOCKET_FDINFO_SIZE as libc::c_int
+            && socket_int(&self.file, libc::SO_SNDBUF)
+                .is_ok_and(|total| total > 0 && info[SND_HIWAT / 4] == total)
+    }
+
+    fn write_event(&self, queue: &std::os::fd::OwnedFd) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
 
         let change = libc::kevent {
@@ -1256,8 +1325,6 @@ impl DarwinStream {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // Only one caller may collect the write event at a time.
-        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let mut event = change;
             // SAFETY: both event buffers and the zero timeout live through kevent.
@@ -1269,10 +1336,10 @@ impl DarwinStream {
                 }
                 return Err(err);
             }
-            if n == 0 && !self.local {
+            if n == 0 {
                 return Ok(0);
             }
-            if n == 0 || event.flags & (libc::EV_EOF | libc::EV_ERROR) != 0 {
+            if event.flags & (libc::EV_EOF | libc::EV_ERROR) != 0 {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             return Ok(event.data.max(0) as usize);
@@ -1287,11 +1354,12 @@ impl Write for &DarwinStream {
             return (&self.file).write(bytes);
         }
         loop {
-            let room = self.write_capacity()?.saturating_sub(1);
+            let queue = self.lock_queue();
+            let room = self.write_capacity(&queue)?;
             if room != 0 {
                 return (&self.file).write(&bytes[..bytes.len().min(room)]);
             }
-            // The reserved byte keeps the socket write-ready even under pressure.
+            drop(queue);
             thread::sleep(std::time::Duration::from_millis(1));
         }
     }
