@@ -10,10 +10,10 @@ Pure JVM tests of the watch's pure code: `{Name}UiMapperTest.kt`, `{Name}Formatt
 and the core's `DataStorePreferencesRepositoryTest.kt` and `WearSnapshotSerializerTest.kt`. They run
 without Robolectric: a mapper is fed an SDK model, a formatter a fixed locale and a fixed reference
 time, a validator a string and the kernel constants, and the snapshot serializer round-trips and
-rejects an unknown version. They are the fastest lane and the one a pull request runs first.
+rejects an unknown version. The app tests its production starter with a controlled initializer.
 """
 kotlin_type = "JUnit 4 test class"
-file_pattern = "{Name}UiMapperTest.kt, {Name}FormatterTest.kt, {Name}ValidatorTest.kt, DataStorePreferencesRepositoryTest.kt, WearSnapshotSerializerTest.kt"
+file_pattern = "{Name}UiMapperTest.kt, {Name}FormatterTest.kt, {Name}ValidatorTest.kt, DataStorePreferencesRepositoryTest.kt, WearSnapshotSerializerTest.kt, WearSdkStarterTest.kt"
 source_set = "test"
 
 # ============================================================
@@ -37,7 +37,7 @@ no_android_import = true
 # ============================================================
 [template]
 visibility = "internal"
-name_pattern = "{Name}UiMapperTest, {Name}FormatterTest, {Name}ValidatorTest, DataStorePreferencesRepositoryTest, WearSnapshotSerializerTest"
+name_pattern = "{Name}UiMapperTest, {Name}FormatterTest, {Name}ValidatorTest, DataStorePreferencesRepositoryTest, WearSnapshotSerializerTest, WearSdkStarterTest"
 mutability = "immutable test class"
 body = """
 internal class {Name}FormatterTest {
@@ -91,7 +91,7 @@ class.
 [properties]
 visibility = "private"
 mutability = "val"
-subject = "the mapper, formatter, validator or serializer under test, constructed once per class"
+subject = "the mapper, formatter, validator, serializer or starter under test, fresh for each case"
 fixtures = "WearFixtures and WearFixtures.NOW; no random, no clock"
 expected = "an exact expected value, never a snapshot of the implementation"
 notes = """
@@ -136,6 +136,12 @@ signature = "@Test fun `a long s never uppercases into a protocol letter`()"
 description = "PairingCodeValidatorTest: with CompanionProtocol's length and alphabet passed as the shell passes them, Valid, the required, length and shape messages, and ß, ſ, ﬀ and ﬆ are all asserted"
 
 [[methods.common]]
+name = "shares startup across callers"
+visibility = "internal"
+signature = "@Test fun `concurrent starts and recreation share acceptance`()"
+description = "WearSdkStarterTest: Construct the production WearSdkStarter with a counting initializer that performs no caching and a controlled state flow. Verify zero calls at construction. Race activity and ordinary worker calls to awaitReady on one instance, then call again for recreation. Require one initialization and the same answer for every caller, separately for acceptance with Ready and synchronous refusal. Never resolve the SDK or use TestSdkModule.Startup here."
+
+[[methods.common]]
 name = "round-trips the snapshot"
 visibility = "internal"
 signature = "@Test fun `the serializer round-trips every field`()"
@@ -168,6 +174,12 @@ stdlib = [
     "java.nio.ByteBuffer",
     "java.time.Duration",
     "java.util.Locale",
+    "java.util.concurrent.CountDownLatch",
+    "java.util.concurrent.Executors",
+    "java.util.concurrent.TimeUnit",
+    "java.util.concurrent.atomic.AtomicInteger",
+    "kotlinx.coroutines.flow.MutableStateFlow",
+    "kotlinx.coroutines.runBlocking",
     "kotlinx.coroutines.test.runTest",
 ]
 compose = []
@@ -175,6 +187,7 @@ first_party = [
     "{project_package}.sdk.kernel.models.types.primitives.CurrencyCode",
     "{project_package}.sdk.kernel.models.types.primitives.Timestamp",
     "{project_package}.sdk.kernel.models.valueobjects.Money",
+    "{project_package}.sdk.shared.common.api.models.SdkState",
     "{project_package}.wear.core.ui.formatting.MoneyFormatter",
     "{project_package}.wear.core.data.snapshot.WearSnapshot",
     "{project_package}.wear.core.data.snapshot.WearSnapshotSerializer",
@@ -607,6 +620,70 @@ internal class PairingCodeValidatorTest {
     @Test
     fun `an st ligature never uppercases into two protocol letters`() {
         assertEquals(R.string.enrolment_pairing_length, messageOf(validate("bcdfghﬆ")))
+    }
+}
+
+// android/wear/app/src/test/kotlin/{project_package_path}/wear/app/WearSdkStarterTest.kt
+/*
+# Wear SDK Starter Test
+*/
+
+package {project_package}.wear.app
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import {project_package}.sdk.shared.common.api.models.SdkState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+internal class WearSdkStarterTest {
+    @Test
+    fun `concurrent starts and recreation share acceptance`() = checkSharing(accepted = true)
+
+    @Test
+    fun `concurrent starts and recreation share refusal`() = checkSharing(accepted = false)
+
+    private fun checkSharing(accepted: Boolean) {
+        val calls = AtomicInteger()
+        val initializing = CountDownLatch(1)
+        val workerStarted = CountDownLatch(1)
+        val ready = MutableStateFlow<SdkState>(SdkState.Ready)
+        val starter = WearSdkStarter(
+            initialize = {
+                calls.incrementAndGet()
+                initializing.countDown()
+                assertTrue(workerStarted.await(5, TimeUnit.SECONDS))
+                accepted
+            },
+            state = {
+                assertTrue(accepted)
+                ready
+            },
+        )
+        assertEquals(0, calls.get())
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val activity = pool.submit<Boolean> { runBlocking { starter.awaitReady() } }
+            assertTrue(initializing.await(5, TimeUnit.SECONDS))
+            val worker = pool.submit<Boolean> {
+                runBlocking {
+                    workerStarted.countDown()
+                    starter.awaitReady()
+                }
+            }
+            assertEquals(accepted, activity.get(5, TimeUnit.SECONDS))
+            assertEquals(accepted, worker.get(5, TimeUnit.SECONDS))
+            // A recreated activity reaches the same singleton after both callers finish.
+            assertEquals(accepted, runBlocking { starter.awaitReady() })
+            assertEquals(1, calls.get())
+        } finally {
+            pool.shutdownNow()
+        }
     }
 }
 """

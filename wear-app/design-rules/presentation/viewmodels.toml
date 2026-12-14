@@ -60,7 +60,7 @@ cancel = "the last subscriber leaving stops the SDK collector after five seconds
 
 [errors]
 mapping = "An unauthenticated decision resets its session inside the guard, a retryable refusal keeps reviewed content and emits ShowMessage, and a permanent refusal sets Failed. Stream failures use ErrorMessageMapper.map(ErrorCodes.INTERNAL)."
-decision = "Atomically compare the displayed id, title and lines in ReviewCompleted with current Content before marking it reviewed. Require matching Content and a completed review for approval. Approve and deny share one atomic guard released in finally."
+decision = "Atomically compare the displayed id, title and lines in ReviewCompleted with current Content before marking it reviewed. Capture the displayed Content at confirmation or denial. Inside withFeatureGuard immediately before dispatch, match its id, title and lines against both uiState and the latest contentState. Require review for approval at both checks. Cancel only the stale decision with no SDK call, error or effect. Release both guards in finally."
 unknown = "an unknown code uses the generic text; a correlation id is read only from a result model that carries one"
 no_throw = "an expected failure is returned, not thrown; a thrown exception is a defect the ViewModel logs and maps"
 
@@ -145,16 +145,24 @@ internal class RenewalDetailViewModel @Inject constructor(
     }
 
     private fun submit(approve: Boolean) {
-        val current = contentState.value
-        if (current !is RenewalDetailUiState.Content || current.approvalId != approvalId) {
-            return
-        }
-        if (approve && !current.reviewed) return
+        val confirmed = uiState.value as? RenewalDetailUiState.Content ?: return
+        if (confirmed.approvalId != approvalId || (approve && !confirmed.reviewed)) return
+
+        fun matches(state: RenewalDetailUiState): Boolean =
+            state is RenewalDetailUiState.Content &&
+                state.hasSameFields(confirmed) &&
+                (!approve || state.reviewed)
+
+        if (!matches(contentState.value)) return
         val started = session.featureEpoch() ?: return
         if (!submitting.compareAndSet(expect = false, update = true)) return
         viewModelScope.launch {
             try {
                 val result = session.withFeatureGuard(started) {
+                    // The shared UI flow can trail its source during admission.
+                    if (!matches(uiState.value) || !matches(contentState.value)) {
+                        throw CancellationException("Decision is no longer current")
+                    }
                     if (approve) agent.approveStep(approvalId) else agent.denyStep(approvalId)
                 }
                 if (result == null) {

@@ -33,6 +33,7 @@ single_source = "one StateFlow per screen; a derived flag is computed in the Vie
 sealed = "{Screen}UiEvent is a sealed interface; every user action is one event"
 handler = "onEvent(event) handles it exhaustively and returns Unit; the ViewModel does the work in viewModelScope"
 review = "The scroll observer sends ReviewCompleted(displayed). In one atomic update, compare the displayed id, title and lines with current Content before opening the gate."
+decision = "Capture the displayed Content at confirmation or denial. Inside withFeatureGuard immediately before dispatch, match its id, title and lines against both uiState and the latest contentState. Require review for approval at both checks. Cancel only the stale decision with no SDK call, error or effect. Release both guards in finally."
 no_callbacks_in_state = "a callback is a Screen parameter, never a field of UiState"
 no_viewmodel_in_screen = "the Screen never receives the ViewModel, a surface or a StateFlow"
 
@@ -70,16 +71,24 @@ private fun markReviewed(displayed: RenewalDetailUiState.Content) {
 }
 
 private fun submit(approve: Boolean) {
-    val current = contentState.value
-    if (current !is RenewalDetailUiState.Content || current.approvalId != approvalId) {
-        return
-    }
-    if (approve && !current.reviewed) return
+    val confirmed = uiState.value as? RenewalDetailUiState.Content ?: return
+    if (confirmed.approvalId != approvalId || (approve && !confirmed.reviewed)) return
+
+    fun matches(state: RenewalDetailUiState): Boolean =
+        state is RenewalDetailUiState.Content &&
+            state.hasSameFields(confirmed) &&
+            (!approve || state.reviewed)
+
+    if (!matches(contentState.value)) return
     val started = session.featureEpoch() ?: return
     if (!submitting.compareAndSet(expect = false, update = true)) return
     viewModelScope.launch {
         try {
             val result = session.withFeatureGuard(started) {
+                // The shared UI flow can trail its source during admission.
+                if (!matches(uiState.value) || !matches(contentState.value)) {
+                    throw CancellationException("Decision is no longer current")
+                }
                 if (approve) agent.approveStep(approvalId) else agent.denyStep(approvalId)
             }
             if (result == null) {

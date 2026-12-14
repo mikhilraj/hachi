@@ -52,14 +52,15 @@ internal class {Screen}ViewModelTest {
     private val savedState =
         SavedStateHandle(mapOf(ARG_{ID} to WearFixtures.APPROVAL_ID.value))
 
-    private fun viewModel() = {Screen}ViewModel(
-        agent = agent,
-        session = FakeWearSession(),
-        mapper = mapper,
-        errorMessages = errorMessages,
-        logger = logger,
-        savedStateHandle = savedState,
-    )
+    private fun viewModel(session: FakeWearSession = FakeWearSession()) =
+        {Screen}ViewModel(
+            agent = agent,
+            session = session,
+            mapper = mapper,
+            errorMessages = errorMessages,
+            logger = logger,
+            savedStateHandle = savedState,
+        )
 
     private suspend fun awaitContent(
         next: suspend () -> {Screen}UiState,
@@ -131,6 +132,109 @@ internal class {Screen}ViewModelTest {
             cancelAndIgnoreRemainingEvents()
         }
     }
+
+    private enum class Update { CHANGED, REVIEWED_AGAIN, REMOVED, RESTORED, UNCHANGED }
+
+    private fun checkAdmission(update: Update, approve: Boolean = true) = runTest {
+        val waiting = CompletableDeferred<Unit>()
+        val admit = CompletableDeferred<Unit>()
+        val session = FakeWearSession {
+            waiting.complete(Unit)
+            admit.await()
+        }
+        val original = WearFixtures.pendingApproval()
+        agent.emitApprovals(listOf(original))
+        val viewModel = viewModel(session)
+        viewModel.uiState.test {
+            val displayed = awaitContent { awaitItem() }
+            if (approve) {
+                viewModel.onEvent({Screen}UiEvent.ReviewCompleted(displayed))
+                assertTrue(awaitContent { awaitItem() }.reviewed)
+                viewModel.onEvent({Screen}UiEvent.HoldConfirmed)
+            } else {
+                viewModel.onEvent({Screen}UiEvent.DenyClicked)
+            }
+            waiting.await()
+            val busy = awaitContent { awaitItem() }
+            assertTrue(busy.submitting)
+            assertEquals(approve, busy.reviewed)
+            when (update) {
+                Update.CHANGED, Update.REVIEWED_AGAIN -> {
+                    agent.emitApprovals(listOf(original.copy(kind = ApprovalKind.WAIVE_FINE)))
+                    val changed = awaitContent { awaitItem() }
+                    assertEquals(displayed.{id}, changed.{id})
+                    assertFalse(displayed.lines == changed.lines)
+                    assertFalse(changed.reviewed)
+                    if (update == Update.REVIEWED_AGAIN) {
+                        viewModel.onEvent({Screen}UiEvent.ReviewCompleted(changed))
+                        assertTrue(awaitContent { awaitItem() }.reviewed)
+                    }
+                }
+                Update.REMOVED, Update.RESTORED -> {
+                    agent.emitApprovals(emptyList())
+                    assertEquals({Screen}UiState.Empty, awaitItem())
+                    if (update == Update.RESTORED) {
+                        agent.emitApprovals(listOf(original))
+                        val restored = awaitContent { awaitItem() }
+                        assertTrue(restored.hasSameFields(displayed))
+                        assertFalse(restored.reviewed)
+                    }
+                }
+                Update.UNCHANGED -> assertEquals(busy, viewModel.uiState.value)
+            }
+            assertTrue(agent.approveCalls.isEmpty())
+            assertTrue(agent.denyCalls.isEmpty())
+            val dispatch = update == Update.UNCHANGED
+            viewModel.effects.test {
+                expectNoEvents()
+                admit.complete(Unit)
+                runCurrent()
+                if (dispatch) assertEquals({Screen}UiEffect.NavigateBack, awaitItem())
+                expectNoEvents()
+            }
+            val expected = listOf(WearFixtures.APPROVAL_ID)
+            assertEquals(if (dispatch && approve) expected else emptyList(), agent.approveCalls)
+            assertEquals(if (dispatch && !approve) expected else emptyList(), agent.denyCalls)
+            assertTrue(logger.lines.none { it.event == LogEvents.APPROVAL_DECISION_FAILED })
+            assertEquals(0, session.activeGuards)
+            // A successful fake decision also removes the approval. Empty has no busy flag.
+            if (dispatch || update == Update.REMOVED) {
+                assertEquals({Screen}UiState.Empty, viewModel.uiState.value)
+                agent.emitApprovals(listOf(original))
+                runCurrent()
+            }
+            assertFalse((viewModel.uiState.value as {Screen}UiState.Content).submitting)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `given confirmation when fields change during admission then skip approval`() =
+        checkAdmission(Update.CHANGED)
+
+    @Test
+    fun `given confirmation when new fields are reviewed then discard the old hold`() =
+        checkAdmission(Update.REVIEWED_AGAIN)
+
+    @Test
+    fun `given confirmation when removed during admission then skip approval`() =
+        checkAdmission(Update.REMOVED)
+
+    @Test
+    fun `given confirmation when restored without review then skip approval`() =
+        checkAdmission(Update.RESTORED)
+
+    @Test
+    fun `given confirmation when unchanged during admission then approve once`() =
+        checkAdmission(Update.UNCHANGED)
+
+    @Test
+    fun `given denial when fields change during admission then skip denial`() =
+        checkAdmission(Update.CHANGED, approve = false)
+
+    @Test
+    fun `given denial when unchanged during admission then deny without review`() =
+        checkAdmission(Update.UNCHANGED, approve = false)
 
     @Test
     fun `given a review when offline then keep content and show one message`() = runTest {
@@ -252,6 +356,12 @@ signature = "@Test fun `{event} updates the state`() = runTest"
 description = "Raises one onEvent and asserts the resulting UiState and, where relevant, the effect"
 
 [[methods.common]]
+name = "rechecks the decision after admission"
+visibility = "private"
+signature = "private fun checkAdmission(update: Update, approve: Boolean = true)"
+description = "Pause guard admission after confirmation. For changed fields on the same id await reviewed=false before release. Repeat with a fresh review of changed fields, removal, restoration without review and unchanged content. Only unchanged reviewed content dispatches once and navigates once. Stale decisions produce no SDK calls, effects or failure logs. Verify guard release and submitting=false, restoring removed content to observe it. Denial also requires unchanged fields but no review."
+
+[[methods.common]]
 name = "maps a failure"
 visibility = "internal"
 signature = "@Test fun `given a review when offline then keep content and show one message`() = runTest"
@@ -273,6 +383,7 @@ clock for stable relative dates.
 # ============================================================
 [imports]
 stdlib = [
+    "kotlinx.coroutines.CompletableDeferred",
     "kotlinx.coroutines.ExperimentalCoroutinesApi",
     "kotlinx.coroutines.test.advanceTimeBy",
     "kotlinx.coroutines.test.runCurrent",
@@ -371,6 +482,7 @@ package {project_package}.wear.feature.renewals.presentation.viewmodels
 
 import androidx.lifecycle.SavedStateHandle
 import app.cash.turbine.test
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -416,10 +528,10 @@ internal class RenewalDetailViewModelTest {
         SavedStateHandle(mapOf(ARG_RENEWAL_ID to WearFixtures.APPROVAL_ID.value))
 
     // A fresh ViewModel per test; nothing is shared between tests.
-    private fun viewModel() =
+    private fun viewModel(session: FakeWearSession = FakeWearSession()) =
         RenewalDetailViewModel(
             agent = agent,
-            session = FakeWearSession(),
+            session = session,
             mapper = mapper,
             errorMessages = errorMessages,
             logger = logger,
@@ -535,6 +647,109 @@ internal class RenewalDetailViewModelTest {
             cancelAndIgnoreRemainingEvents()
         }
     }
+
+    private enum class Update { CHANGED, REVIEWED_AGAIN, REMOVED, RESTORED, UNCHANGED }
+
+    private fun checkAdmission(update: Update, approve: Boolean = true) = runTest {
+        val waiting = CompletableDeferred<Unit>()
+        val admit = CompletableDeferred<Unit>()
+        val session = FakeWearSession {
+            waiting.complete(Unit)
+            admit.await()
+        }
+        val original = WearFixtures.pendingApproval()
+        agent.emitApprovals(listOf(original))
+        val viewModel = viewModel(session)
+        viewModel.uiState.test {
+            val displayed = awaitContent { awaitItem() }
+            if (approve) {
+                viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
+                assertTrue(awaitContent { awaitItem() }.reviewed)
+                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            } else {
+                viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            }
+            waiting.await()
+            val busy = awaitContent { awaitItem() }
+            assertTrue(busy.submitting)
+            assertEquals(approve, busy.reviewed)
+            when (update) {
+                Update.CHANGED, Update.REVIEWED_AGAIN -> {
+                    agent.emitApprovals(listOf(original.copy(kind = ApprovalKind.WAIVE_FINE)))
+                    val changed = awaitContent { awaitItem() }
+                    assertEquals(displayed.approvalId, changed.approvalId)
+                    assertFalse(displayed.lines == changed.lines)
+                    assertFalse(changed.reviewed)
+                    if (update == Update.REVIEWED_AGAIN) {
+                        viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(changed))
+                        assertTrue(awaitContent { awaitItem() }.reviewed)
+                    }
+                }
+                Update.REMOVED, Update.RESTORED -> {
+                    agent.emitApprovals(emptyList())
+                    assertEquals(RenewalDetailUiState.Empty, awaitItem())
+                    if (update == Update.RESTORED) {
+                        agent.emitApprovals(listOf(original))
+                        val restored = awaitContent { awaitItem() }
+                        assertTrue(restored.hasSameFields(displayed))
+                        assertFalse(restored.reviewed)
+                    }
+                }
+                Update.UNCHANGED -> assertEquals(busy, viewModel.uiState.value)
+            }
+            assertTrue(agent.approveCalls.isEmpty())
+            assertTrue(agent.denyCalls.isEmpty())
+            val dispatch = update == Update.UNCHANGED
+            viewModel.effects.test {
+                expectNoEvents()
+                admit.complete(Unit)
+                runCurrent()
+                if (dispatch) assertEquals(RenewalDetailUiEffect.NavigateBack, awaitItem())
+                expectNoEvents()
+            }
+            val expected = listOf(WearFixtures.APPROVAL_ID)
+            assertEquals(if (dispatch && approve) expected else emptyList(), agent.approveCalls)
+            assertEquals(if (dispatch && !approve) expected else emptyList(), agent.denyCalls)
+            assertTrue(logger.lines.none { it.event == LogEvents.APPROVAL_DECISION_FAILED })
+            assertEquals(0, session.activeGuards)
+            // A successful fake decision also removes the approval. Empty has no busy flag.
+            if (dispatch || update == Update.REMOVED) {
+                assertEquals(RenewalDetailUiState.Empty, viewModel.uiState.value)
+                agent.emitApprovals(listOf(original))
+                runCurrent()
+            }
+            assertFalse((viewModel.uiState.value as RenewalDetailUiState.Content).submitting)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `given confirmation when fields change during admission then skip approval`() =
+        checkAdmission(Update.CHANGED)
+
+    @Test
+    fun `given confirmation when new fields are reviewed then discard the old hold`() =
+        checkAdmission(Update.REVIEWED_AGAIN)
+
+    @Test
+    fun `given confirmation when removed during admission then skip approval`() =
+        checkAdmission(Update.REMOVED)
+
+    @Test
+    fun `given confirmation when restored without review then skip approval`() =
+        checkAdmission(Update.RESTORED)
+
+    @Test
+    fun `given confirmation when unchanged during admission then approve once`() =
+        checkAdmission(Update.UNCHANGED)
+
+    @Test
+    fun `given denial when fields change during admission then skip denial`() =
+        checkAdmission(Update.CHANGED, approve = false)
+
+    @Test
+    fun `given denial when unchanged during admission then deny without review`() =
+        checkAdmission(Update.UNCHANGED, approve = false)
 
     @Test
     fun `given a review when offline then keep content and show one message`() = runTest {

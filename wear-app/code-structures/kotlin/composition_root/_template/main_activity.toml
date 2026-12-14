@@ -142,45 +142,60 @@ public class MainActivity : AppCompatActivity() {
 private const val KEY_PENDING_LAUNCH: String = "wear_pending_launch"
 
 @Singleton
-internal class WearSdkStarter @Inject constructor(
-    @ApplicationContext private val context: Context,
-    private val sdk: {Project}Sdk,
-    private val logger: Logger,
+internal class WearSdkStarter(
+    initialize: () -> Boolean,
+    private val state: () -> StateFlow<SdkState>,
 ) {
-    private val started: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        sdk.isInitialized || initializeSdk()
-    }
+    /** Only the production constructor captures the SDK. Both paths share the same lazy start. */
+    @Inject
+    constructor(
+        @ApplicationContext context: Context,
+        sdk: {Project}Sdk,
+        logger: Logger,
+    ) : this(
+        initialize = { sdk.isInitialized || initializeSdk(context, sdk, logger) },
+        state = { sdk.state },
+    )
+
+    /** Share the synchronous result, including refusal, before waiting for readiness. */
+    private val started: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED, initialize)
 
     private fun start(): Boolean = started
 
     /** Waits for Ready or Failed after a successful start, outside the start lock. */
     suspend fun awaitReady(): Boolean =
-        start() && sdk.state.first { it != SdkState.Starting } == SdkState.Ready
+        start() && state().first { it != SdkState.Starting } == SdkState.Ready
 
-    /** Starts signed-out with the device language and logs a synchronous failure once. */
-    private fun initializeSdk(): Boolean {
-        return when (
-            val result = sdk.initialize(
-                context,
-                SdkConfig(
-                    hostAppVersion = BuildConfig.VERSION_NAME,
-                    languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag())
-                        .getOrElse {
-                            LanguageTag.parse("en-GB").getOrElse {
-                                error("Invalid default language tag")
-                            }
-                        },
-                    isWear = true,
-                ),
-            )
-        ) {
-            is Outcome.Ok -> true
-            is Outcome.Err -> {
-                logger.error(
-                    LogEvents.SDK_INIT_FAILED,
-                    WearLogField.ErrorCode(result.error.code),
+    private companion object {
+        /** Starts signed-out with the device language and logs a synchronous failure once. */
+        private fun initializeSdk(
+            context: Context,
+            sdk: {Project}Sdk,
+            logger: Logger,
+        ): Boolean {
+            return when (
+                val result = sdk.initialize(
+                    context,
+                    SdkConfig(
+                        hostAppVersion = BuildConfig.VERSION_NAME,
+                        languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag())
+                            .getOrElse {
+                                LanguageTag.parse("en-GB").getOrElse {
+                                    error("Invalid default language tag")
+                                }
+                            },
+                        isWear = true,
+                    ),
                 )
-                false
+            ) {
+                is Outcome.Ok -> true
+                is Outcome.Err -> {
+                    logger.error(
+                        LogEvents.SDK_INIT_FAILED,
+                        WearLogField.ErrorCode(result.error.code),
+                    )
+                    false
+                }
             }
         }
     }
@@ -458,6 +473,7 @@ compose = [
     "androidx.lifecycle.Lifecycle",
     "androidx.lifecycle.lifecycleScope",
     "androidx.lifecycle.repeatOnLifecycle",
+    "kotlinx.coroutines.flow.StateFlow",
     "kotlinx.coroutines.flow.first",
     "kotlinx.coroutines.launch",
 ]
@@ -630,6 +646,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.wear.compose.material3.CircularProgressIndicator
 import dagger.hilt.android.AndroidEntryPoint
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import {project_package}.sdk.{Project}Sdk
@@ -948,6 +965,8 @@ private const val KEY_PENDING_LAUNCH: String = "wear_pending_launch"
  * passed.
  *
  * Wiring:
+ * - `initialize`: one synchronous start attempt, supplied by the injected constructor
+ * - `state`: reads the readiness flow only after an accepted start
  * - `context`: the application context the SDK keeps for the whole process
  * - `sdk`: the SDK entry object; this class holds the app's one `initialize` call
  * - `logger`: the app logger, which records a synchronous start failure by its code
@@ -964,7 +983,7 @@ private const val KEY_PENDING_LAUNCH: String = "wear_pending_launch"
  *
  * Threading: Only fast local work is synchronized. The SDK finishes startup asynchronously.
  *
- * Implements: N/A; the activity and the flush worker share it, and no port stands in front of it.
+ * Implements: None. SdkModule delegates WearWorkerStartup to this singleton.
  *
  * Generics: None
  *
@@ -979,62 +998,67 @@ private const val KEY_PENDING_LAUNCH: String = "wear_pending_launch"
  */
 
 @Singleton
-internal class WearSdkStarter
+internal class WearSdkStarter(
+    initialize: () -> Boolean,
+    private val state: () -> StateFlow<SdkState>,
+) {
+    /** Only the production constructor captures the SDK. Both paths share the same lazy start. */
     @Inject
     constructor(
-        /** The application context handed to the SDK at its start; a Context Hilt injects as
-         * @ApplicationContext; read on the caller's thread; never null, the process's own */
-        @ApplicationContext private val context: Context,
-        /** The SDK entry object whose initialize runs here and nowhere else; the {Project}Sdk
-         * object from SdkModule; called under the start lock; never null, one per process */
-        private val sdk: {Project}Sdk,
-        /** The app logger that records a refused start by its registry code; a Logger bound by
-         * AppModule; called on the caller's thread; never null, one per process */
-        private val logger: Logger,
-    ) {
-        /** The synchronous start result shared by the activity and worker. */
-        private val started: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-            sdk.isInitialized || initializeSdk()
-        }
+        @ApplicationContext context: Context,
+        sdk: {Project}Sdk,
+        logger: Logger,
+    ) : this(
+        initialize = { sdk.isInitialized || initializeSdk(context, sdk, logger) },
+        state = { sdk.state },
+    )
 
-        /**
-         * Shares the synchronous SDK start result across all callers.
-         *
-         * Purpose: The activity and the flush worker may race to start a cold process. Both
-         * receive the same result once the SDK accepts or refuses initialization. A caller that
-         * needs a surface must also wait for asynchronous startup through `awaitReady()`.
-         *
-         * Parameters:
-         * - None: the context, the entry object and the logger are the starter's own
-         *
-         * Returns: True if already initialized or accepted, false on a synchronous refusal.
-         *
-         * State Changes: Caches the first result for the process.
-         *
-         * Threading: Only the fast local initialize call runs under the lazy initializer lock.
-         *
-         * Errors: Logs a synchronous refusal once by code.
-         *
-         * Generics: None
-         *
-         * Created_on: 11th-Dec-2026
-         * Created_by: Rusty
-         * Updated_on: N/A
-         * Updated_by: N/A
-         * Reviewed_by: Tech Lead
-         * Review_date: N/A
-         * Domain_expert: Android Platform Lead
-         * Related_tickets: N/A
-         */
+    /** Share the synchronous result, including refusal, before waiting for readiness. */
+    private val started: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED, initialize)
 
-        private fun start(): Boolean = started
+    /**
+     * Shares the synchronous SDK start result across all callers.
+     *
+     * Purpose: The activity and the flush worker may race to start a cold process. Both
+     * receive the same result once the SDK accepts or refuses initialization. A caller that
+     * needs a surface must also wait for asynchronous startup through `awaitReady()`.
+     *
+     * Parameters:
+     * - None: the context, the entry object and the logger are the starter's own
+     *
+     * Returns: True if already initialized or accepted, false on a synchronous refusal.
+     *
+     * State Changes: Caches the first result for the process.
+     *
+     * Threading: Only the fast local initialize call runs under the lazy initializer lock.
+     *
+     * Errors: Logs a synchronous refusal once by code.
+     *
+     * Generics: None
+     *
+     * Created_on: 11th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
 
-        /** Waits for Ready or Failed after a successful start, outside the start lock. */
-        suspend fun awaitReady(): Boolean =
-            start() && sdk.state.first { it != SdkState.Starting } == SdkState.Ready
+    private fun start(): Boolean = started
 
+    /** Waits for Ready or Failed after a successful start, outside the start lock. */
+    suspend fun awaitReady(): Boolean =
+        start() && state().first { it != SdkState.Starting } == SdkState.Ready
+
+    private companion object {
         /** Starts signed-out with the device language and logs a synchronous failure once. */
-        private fun initializeSdk(): Boolean {
+        private fun initializeSdk(
+            context: Context,
+            sdk: {Project}Sdk,
+            logger: Logger,
+        ): Boolean {
             return when (
                 val result =
                     sdk.initialize(
@@ -1064,6 +1088,7 @@ internal class WearSdkStarter
             }
         }
     }
+}
 
 // android/wear/app/src/main/kotlin/{project_package_path}/wear/app/navigation/IntentRouting.kt
 /*

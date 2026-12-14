@@ -67,17 +67,39 @@ private suspend fun onDecisionFailed(error: SdkError) {
     }
 }
 
-// Capture the owner before dispatch. Cancellation must not become a message.
-val started = session.featureEpoch() ?: return
-try {
-    session.withFeatureGuard(started) { agent.refreshPlan(loanId) }
-} catch (cancellation: CancellationException) {
-    throw cancellation
-} catch (unexpected: Exception) {
-    logger.error(
-        LogEvents.LOANS_REFRESH_UNEXPECTED,
-        WearLogField.ErrorCode(ErrorCodes.INTERNAL),
-    )
+// LoanPlanViewModel captures the session before scheduling a refresh.
+private fun refreshPlan(loanId: LoanId) {
+    val started = session.featureEpoch() ?: return
+    viewModelScope.launch {
+        val result = try {
+            session.withFeatureGuard(started) { agent.refreshPlan(loanId) }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (unexpected: Exception) {
+            logger.error(
+                LogEvents.LOANS_REFRESH_UNEXPECTED,
+                WearLogField.ErrorCode(ErrorCodes.INTERNAL),
+            )
+            null
+        }
+
+        // A reset or replacement owns its own screen. Never publish the old result there.
+        if (session.featureEpoch() != started) return@launch
+        when (result) {
+            null -> _effects.send(
+                LoanPlanUiEffect.ShowMessage(errorMessages.map(ErrorCodes.INTERNAL)),
+            )
+            is Outcome.Ok -> contentState.value = mapper.toState(result.value)
+            is Outcome.Err -> {
+                val error = result.error
+                if (error is SdkError.Unauthenticated) return@launch // Handled inside the guard.
+                contentState.value = LoanPlanUiState.Failed(
+                    message = errorMessages.map(error),
+                    retryable = error.retryable,
+                )
+            }
+        }
+    }
 }
 '''
 
