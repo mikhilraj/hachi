@@ -45,9 +45,10 @@ Count new startRecording calls separately from listConsents reads and predecesso
 Require zero new starts on gate refusal or cancellation before dispatch. Check cancellation
 between commit and handler return by cancelling in the mapper. Require one release and one
 compensating stop before cancellation escapes. Separately cancel the public continuation
-after handler handoff. With the SDK alive, use only activeRecordingId.value on that surface
-to explicitly stop the recording. Never guess an id or withdraw consent. Check the other
-kind exposes null and replay the recovered stop against a replacement. Assert the exact
+at the dispatcher return from the real entry call after handler handoff. Start and recover
+voice notes through {Project}Sdk.notices and ordinary recordings through {Project}Sdk.receipts.
+Stop using only that surface's activeRecordingId.value. Never guess an id or withdraw consent.
+Check the other kind exposes null. Replay the stop against a replacement. Assert the exact
 start, commit, release and core stop counts. Stop the opposite kind and check
 identity, frame progress and core state, then stop the correct kind. Block producer join,
 cancel stop and verify audio release and core completion before cancellation escapes. Separately
@@ -63,6 +64,11 @@ each barrier remains closed, resume admission, drive microphone reads and comple
 frame. Require zero further successful commits, reads or pushes for that generation.
 Release and replay the callback. Assert one teardown and no effect on a regranted session.
 Check a failed reply alone leaves the generation and capture unchanged.
+Queue a read on the audio dispatcher. Pause the callback claimant just after Stopping,
+before producer cancellation. Complete the native command while paused. Require the public
+reply to await audio quiescence and zero subsequent platform reads. Repeat with cancellation
+in the start mapper. Hold the initial core response after release and verify rollback still
+waits, even though withdrawal can now succeed. Require one release and one initial stop.
 Race both stop owners. Delay teardown of A across regrant without starting B. Even if
 the grant is present before withdrawal delivery, A must never resume, commit or push
 a late read. Check equality and higher generations, different counters for two purposes
@@ -122,13 +128,15 @@ failNextVerifyWithCodeRefused(), which
 builds SdkError.CodeRefused(ErrorCodes.UNAUTHENTICATED) inside :sdk:testing-android, so a host
 test never constructs an SdkError
 """
-conversation = """
-FakeConversation exposes the voice note’s activeRecordingId and scripts the message flow, send(text, loanId?) and voice-note start and stop by RecordingId, so
-a chat test asserts the loan id and the text it sent
+notices = """
+FakeNotices scripts the message flow, send(text, loanId?), startVoiceNote() and
+stopVoiceNote(recordingId). Its activeRecordingId exposes the committed voice note only.
 """
-recordings = """
-FakeRecordings exposes the ordinary recording’s activeRecordingId and scripts list(), transcript(recordingId), start() and stop(recordingId), so a recordings test
-asserts the one command it sent
+receipts = """
+FakeReceipts scripts list(), transcript(receiptId), start() and stop(recordingId).
+Its activeRecordingId exposes the committed ordinary recording only. Both surface fakes
+publish a fresh id on commit and clear it on a matching claim. A stale id returns NotFound
+without clearing a replacement.
 """
 visibility = "main source, not test source: a host imports it from the test-time artefact"
 mirror = "the fake implements the contract, so a contract change breaks the fake in the same build"
@@ -220,10 +228,18 @@ good = """
 [examples.capture]
 note = """
 Place these methods inside the capture fixture. Run each case for each kind on a queued
-test dispatcher in a fresh fixture with a separate live SDK job. Import kotlin.coroutines.resume for the delivery barrier. Drive the
-scripted microphone one read or push at a time. Hold the drain at its subscription barrier
+test dispatcher in a fresh fixture with a separate live SDK job. Drive the scripted
+microphone one read or push at a time. Hold the drain at its subscription barrier
 or hold the callback before ingress. Count only successful commits. Start returns through
 the public gate. Stop forwards its observed argument unchanged.
+
+For callbackFirst use a paused audio dispatcher. In queueReadAndPauseCallback, step the
+committed producer until a read is queued. Send the native event through trySend and step
+the relay to a barrier immediately after the winning phase update, before cancellation.
+Hold the native reply at the fake core. signalEntered marks direct command delivery.
+Hold the first core stop response separately. Count reads at the platform call.
+For losePublicResult use distinct host and surface dispatchers. Start the host undispatched
+so its first queued task is the real withContext return from the SDK entry call.
 """
 code = """
 private suspend fun withdrawWhileBlocked(holdCallback: Boolean, pending: Boolean) =
@@ -275,28 +291,88 @@ private suspend fun cancelDuringMapping() = coroutineScope {
     check(commits == 1 && releases == 1 && stops == 1)
 }
 
-private suspend fun losePublicResult() = coroutineScope {
-    var received = false
-    val caller = async {
-        val result = start()
-        suspendCancellableCoroutine { continuation ->
-            launch {
-                continuation.resume(result)
-                continuation.context.job.cancel() // Cancel before the queued resumption.
-            }
+private suspend fun callbackFirst(cancelMapping: Boolean) = coroutineScope {
+    holdWithdrawalReply()
+    holdCoreStop()
+    // Start withdrawal only after admission has released the consent mutex.
+    lateinit var command: Deferred<SdkResult<Unit>>
+    fun claim() {
+        command = async(start = CoroutineStart.UNDISPATCHED) { withdraw(holdCallback = true) }
+        check(awaitingWithdrawal.isCompleted)
+        queueReadAndPauseCallback()
+    }
+    val caller = async(start = CoroutineStart.LAZY) { start() }
+    if (cancelMapping) onMap = {
+        check(activeRecordingId.value != null)
+        claim()
+        caller.cancel()
+    }
+    caller.start()
+    if (!cancelMapping) {
+        check(caller.await() is Outcome.Ok)
+        claim()
+    }
+    awaitingWithdrawal.await()
+    stopping.await()
+    check(activeRecordingId.value == null && reads == 0)
+    releaseWithdrawalReply()
+    signalEntered.await()
+    testScheduler.runCurrent()
+    check(!command.isCompleted)
+    if (cancelMapping) check(caller.isCancelled && !caller.isCompleted)
+    runQueuedRead()
+    testScheduler.runCurrent()
+    check(reads == 0 && !command.isCompleted)
+    resumeCallback()
+    awaitingCoreStop.await()
+    check(command.await() is Outcome.Ok)
+    testScheduler.runCurrent()
+    runQueuedRead()
+    check(reads == 0 && releases == 1 && stops == 1)
+    if (cancelMapping) check(!caller.isCompleted)
+    releaseCoreStop()
+    caller.join()
+    awaitDrain()
+    check(caller.isCancelled == cancelMapping && sdk.isActive)
+    check(commits == 1 && releases == 1 && stops == 1 && completedStops == 1)
+}
+
+private suspend fun losePublicResult(voiceNote: Boolean) = coroutineScope {
+    val notices = {Project}Sdk.notices
+    val receipts = {Project}Sdk.receipts
+    suspend fun begin() = if (voiceNote) notices.startVoiceNote() else receipts.start()
+    suspend fun end(id: RecordingId) =
+        if (voiceNote) notices.stopVoiceNote(id) else receipts.stop(id)
+
+    val delivery = CompletableDeferred<Runnable>()
+    val host = object : CoroutineDispatcher() {
+        override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+            check(delivery.complete(block))
         }
+    }
+    var received = false
+    val caller = async(host, start = CoroutineStart.UNDISPATCHED) {
+        withContext(surfaceDispatcher) { begin() }
         received = true
     }
+    val resumeHost = delivery.await()
+    check(!received && commits == 1 && stops == 0)
+    caller.cancel()
+    resumeHost.run()
     caller.join()
     check(!received && caller.isCancelled && sdk.isActive && stops == 0)
-    val observed = checkNotNull(activeRecordingId.value)
-    check(otherRecordingId.value == null)
-    check(stop(observed) is Outcome.Ok && activeRecordingId.value == null)
-    val replacement = (start() as Outcome.Ok).value
-    val stale = stop(observed)
+    val matching = if (voiceNote) notices.activeRecordingId else receipts.activeRecordingId
+    val other = if (voiceNote) receipts.activeRecordingId else notices.activeRecordingId
+    val observed = checkNotNull(matching.value)
+    check(other.value == null)
+    check(end(observed) is Outcome.Ok && matching.value == null)
+    val replacement = (begin() as Outcome.Ok).value
+    check(replacement != observed)
+    val stale = end(observed)
     check(stale is Outcome.Err && stale.error is SdkError.NotFound)
-    check(activeRecordingId.value == replacement && releases == 1 && stops == 1)
-    check(stop(replacement) is Outcome.Ok)
+    check(matching.value == replacement && releases == 1 && stops == 1)
+    check(end(replacement) is Outcome.Ok && matching.value == null)
+    check(commits == 2 && releases == 2 && stops == 2)
 }
 """
 

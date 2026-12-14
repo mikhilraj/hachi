@@ -144,6 +144,7 @@ android = [
     "android.content.Intent",
 ]
 first_party = [
+    "{project_package}.sdk.kernel.models.types.identifiers.RecordingId",
     "{project_package}.sdk.{module}.application.dtos.{Dto}",
     "{project_package}.sdk.{module}.application.orchestration.handlers.{Verb}{Noun}Handler",
     "{project_package}.sdk.{module}.api.errors.toSdkError",
@@ -3116,43 +3117,106 @@ public interface Desk {
 """
 
 capture_identity = """
-For voice notes and ordinary recordings, return the core RecordingId from each successful
-start. Pass it unchanged through the surface gate and stop command. For ordinary recordings
-use start(): SdkResult<RecordingId> and stop(recordingId: RecordingId): SdkResult<Unit>.
-Both Conversation and Recordings expose public val activeRecordingId: StateFlow<RecordingId?>.
-DefaultConversation and DefaultRecordings delegate to their respective start handler's
-activeRecordingId without stateIn or another cache. Use gateState(null) in both gates.
-The id is readable at commit and clears on the first stop claim, including rollback, withdrawal
-or the bound. A caller that lost a start result may explicitly stop the observed recording.
-Capture its id once when deciding to stop. Never reread or substitute a later id on dispatch.
+The lending surfaces are Notices (voice notes) and Receipts (ordinary recordings).
+CirculationSurfaceFactory.create passes each handler pair to its Default implementation.
+Build the generated StartVoiceNoteCommand and StartRecordingCommand at their handle calls.
+The product supplies the remaining notice, receipt and transcript members.
+Expose the start handler's activeRecordingId directly, without stateIn or a last-result cache.
+The id is readable at commit without a collector. It clears on the first stop claim, including
+rollback, withdrawal or the bound. Both gates use gateState(null) outside Ready. A caller
+that lost a start result can stop the observed recording. Capture its id once and pass it
+unchanged through the gate and stop command, including delayed calls and retries.
 """
 
-recordings_surface_example = """
-// Recording members of Recordings.kt. Forward the same state from StartRecordingHandler.
-/** The host's ordinary recordings. Since: 1.0.0. */
-public interface Recordings {
-    /** The committed ordinary recording, or null. Never a voice note. Since: 1.0.0. */
-    public val activeRecordingId: StateFlow<RecordingId?>
+capture_implementations = """
+// Recording members of DefaultNotices.kt
+@OptIn({Project}InternalApi::class)
+internal class DefaultNotices(
+    private val startVoiceNote: StartVoiceNoteHandler,
+    private val stopVoiceNote: StopVoiceNoteHandler,
+    ...
+) : Notices {
+    /** Read the voice-note commit directly. */
+    public override val activeRecordingId: StateFlow<RecordingId?> =
+        startVoiceNote.activeRecordingId
 
-    /**
-     * Cancellation: The handler compensates an abandoned start. If only delivery was
-     * cancelled, activeRecordingId still identifies the recording. Since: 1.0.0.
-     */
-    public suspend fun start(): SdkResult<RecordingId>
+    /** Return the committed voice-note id. */
+    public override suspend fun startVoiceNote(): SdkResult<RecordingId> =
+        startVoiceNote.handle({startVoiceNoteCommand}).mapErr { it.toSdkError() }
+            .map { it.recordingId }
 
-    /**
-     * Stop the id returned at start or observed in activeRecordingId. Preserve it on retry.
-     * Cancellation: Finish a claimed stop before propagating cancellation. Since: 1.0.0.
-     */
-    public suspend fun stop(recordingId: RecordingId): SdkResult<Unit>
+    /** Forward the original voice-note id. */
+    public override suspend fun stopVoiceNote(recordingId: RecordingId): SdkResult<Unit> =
+        stopVoiceNote.handle(StopVoiceNoteCommand(recordingId = recordingId))
+            .mapErr { it.toSdkError() }
+            .map { Unit }
+
+    ...
 }
+
+// Recording members of DefaultReceipts.kt
+@OptIn({Project}InternalApi::class)
+internal class DefaultReceipts(
+    private val startRecording: StartRecordingHandler,
+    private val stopRecording: StopRecordingHandler,
+    ...
+) : Receipts {
+    /** Read the ordinary recording commit directly. */
+    public override val activeRecordingId: StateFlow<RecordingId?> =
+        startRecording.activeRecordingId
+
+    /** Return the committed recording id. */
+    public override suspend fun start(): SdkResult<RecordingId> =
+        startRecording.handle({startRecordingCommand}).mapErr { it.toSdkError() }
+            .map { it.recordingId }
+
+    /** Forward the original recording id. */
+    public override suspend fun stop(recordingId: RecordingId): SdkResult<Unit> =
+        stopRecording.handle(StopRecordingCommand(recordingId = recordingId))
+            .mapErr { it.toSdkError() }
+            .map { Unit }
+
+    ...
+}
+
+// CirculationSurfaceFactory.kt
+/** Assemble the lending surfaces from application handlers and the event stream. */
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public object CirculationSurfaceFactory {
+    /** Bind each recording kind to the same start and stop pair for the graph lifetime. */
+    public fun create(
+        startRun: StartRunHandler,
+        relay: CirculationEventsContract,
+        startVoiceNote: StartVoiceNoteHandler,
+        stopVoiceNote: StopVoiceNoteHandler,
+        startRecording: StartRecordingHandler,
+        stopRecording: StopRecordingHandler,
+        ...
+    ): CirculationSurfaces = CirculationSurfaces(
+        notices = DefaultNotices(startVoiceNote, stopVoiceNote, ...),
+        receipts = DefaultReceipts(startRecording, stopRecording, ...),
+        ...
+    )
+}
+
+// CirculationSurfaces.kt
+/** Return all nine surfaces to the runtime by public interface. */
+@{Project}InternalApi
+public class CirculationSurfaces(
+    /** Voice notes and messages. */
+    public val notices: Notices,
+    /** Ordinary recordings and receipts. */
+    public val receipts: Receipts,
+    ...
+)
 """
 
-conversation_surface_example = """
-// android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Conversation.kt
+notices_surface_example = """
+// android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Notices.kt
 /*
-# Conversation.kt (public surface contract)
-Declares Conversation, the lending module's notice and loan-reply thread, in :sdk:lending:api. A
+# Notices.kt (public surface contract)
+Declares Notices, the lending module's notice and loan-reply thread, in :sdk:lending:api. A
 host sends one typed message, optionally bound to a loan, and starts and stops one bounded voice
 note whose transcript then reaches the thread through the event flow. The active note's id is
 observable even if start result delivery is cancelled. Every operation returns SdkResult
@@ -3162,7 +3226,7 @@ so a call before initialize answers SdkError.NotInitialised and a call after shu
 SdkError.ShutDown.
 
 ## Provides
-- Conversation: send, activeRecordingId, startVoiceNote and stopVoiceNote
+- Notices: send, activeRecordingId, startVoiceNote and stopVoiceNote
 
 ## Related Files
 - The events the thread arrives on: Circulation.events and AgentEvent.MessageReceived
@@ -3211,13 +3275,13 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * - startVoiceNote and stopVoiceNote: bound one voice note
  *
  * Properties:
- * - activeRecordingId: the current voice note's id, or null
+ * - activeRecordingId: null outside Ready or without a committed voice note
  *
  * Threading: Every member is main-safe. The SDK runs audio capture on its own thread.
  *
- * Cancellation: Start reconciles a successful core admission before propagating cancellation.
- * If result delivery is lost, read activeRecordingId.value. A matching stop finishes even
- * if its caller is cancelled.
+ * Cancellation: collector-scoped for state. Start reconciles admission before propagating
+ * cancellation. If delivery is lost, read activeRecordingId.value without collecting.
+ * Keep that id for retries. A matching stop finishes even if its caller is cancelled.
  *
  * Error Handling:
  * - Every failure is an SdkError mapped by its registry code
@@ -3231,7 +3295,7 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * - A sent message or a stopped note appears as a MessageReceived event
  *
  * Implementors:
- * - The lending module's internal Conversation implementation
+ * - The lending module's internal Notices implementation
  * - A fake in :sdk:testing-android for host tests
  *
  * Since: 1.0.0, part of the SDK's first public release.
@@ -3252,15 +3316,9 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-public interface Conversation {
-    /**
-     * The committed voice note's id. Null outside Ready, while preparing, during teardown
-     * or when only an ordinary recording is active. Reads work without a collector.
-     * If cancellation lost the start result, use this value to stop the observed note.
-     * Keep that exact id for delayed calls and retries.
-     *
-     * Since: 1.0.0
-     */
+public interface Notices {
+    /** Capture StateFlow of the voice-note id, initially null and null when idle, replay 1.
+     * Emits on the collector's dispatcher. Cancellation: collector-scoped. Since: 1.0.0 */
     public val activeRecordingId: StateFlow<RecordingId?>
 
     /**
@@ -3319,7 +3377,7 @@ public interface Conversation {
      * Since: 1.0.0, part of the SDK's first public release.
      *
      * Examples:
-     * val sent = conversation.send(text, loanId = selectedLoan)
+     * val sent = {Project}Sdk.notices.send(text, loanId = selectedLoan)
      * if (sent is Outcome.Err) showError(sent.error.code)
      *
      * Created_on: 22nd-Oct-2026
@@ -3385,13 +3443,13 @@ public interface Conversation {
      * module tests drive the Default implementation over a controllable core.
      *
      * Related:
-     * - stopVoiceNote and Conversation.send
+     * - stopVoiceNote and Notices.send
      * - SdkResult
      *
      * Since: 1.0.0, part of the SDK's first public release.
      *
      * Examples:
-     * val started = conversation.startVoiceNote()
+     * val started = {Project}Sdk.notices.startVoiceNote()
      * if (started is Outcome.Ok) showRecording(started.value)
      *
      * Created_on: 22nd-Oct-2026
@@ -3458,12 +3516,12 @@ public interface Conversation {
      *
      * Related:
      * - startVoiceNote and AgentEvent.MessageReceived
-     * - Conversation.send for typed messages
+     * - Notices.send for typed messages
      *
      * Since: 1.0.0, part of the SDK's first public release.
      *
      * Examples:
-     * conversation.stopVoiceNote(recordingId)
+     * {Project}Sdk.notices.stopVoiceNote(recordingId)
      * // The transcript arrives as a MessageReceived event.
      *
      * Created_on: 22nd-Oct-2026
@@ -3476,6 +3534,128 @@ public interface Conversation {
      * Related_tickets: N/A
      */
     public suspend fun stopVoiceNote(recordingId: RecordingId): SdkResult<Unit>
+
+    // Additional notice members come from the product.
+    ...
+}
+"""
+
+receipts_surface_example = """
+// android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Receipts.kt
+/*
+# Receipts.kt (public surface contract)
+Declares Receipts, the lending module's public surface for loan receipts and ordinary
+recordings. The product supplies the receipt and transcript members. The runtime gate
+exposes the committed recording id even if the start result never reaches the host.
+
+## Provides
+- Receipts: activeRecordingId, start, stop and the product's receipt members
+
+## Related Files
+- The gate holder that exposes it: the runtime's surface gate
+- The rules it follows: design-rules/api/surface rules of the api layer
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
+## Gradle Project: :sdk:lending:api
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.lending.api.surface
+
+import kotlinx.coroutines.flow.StateFlow
+
+import {project_package}.sdk.kernel.models.types.identifiers.RecordingId
+import {project_package}.sdk.shared.common.api.models.SdkResult
+
+/**
+ * The lending module's public loan receipts and recordings surface.
+ *
+ * Purpose: Start and stop an ordinary recording and recover its identity from the SDK.
+ *
+ * Members: generated from the product's data; every fallible member returns SdkResult, flows are
+ * collector-scoped, suspend members are main-safe and cancellable, and only public models cross the
+ * interface, never a core record or an application DTO.
+ *
+ * Lifecycle: the runtime's surface gate wraps it, so a call before initialize answers
+ * SdkError.NotInitialised and a call after shutdown answers SdkError.ShutDown.
+ *
+ * Threading: Main-safe: a host may call every member from the main thread.
+ *
+ * Since: 1.0.0
+ *
+ * Contract: The lending module's loan receipts and recordings entry point.
+ *
+ * Methods:
+ * - start and stop: control one ordinary recording by id
+ *
+ * Properties:
+ * - activeRecordingId: null outside Ready or without a committed ordinary recording
+ *
+ * Cancellation: collector-scoped for state. Cancelling collection leaves capture running.
+ *
+ * Error Handling: Before `initialize` the runtime's gate answers NotInitialised, after a failed
+ * start or `shutdown` the failure's SdkError; a member never throws an expected failure.
+ *
+ * Preconditions: None for the interface itself; a member called before Ready is answered by the
+ * runtime's gate as its Error Handling says.
+ *
+ * Postconditions: A member changes no state the host did not ask for; the core and the module
+ * services own every effect.
+ *
+ * Implementors:
+ * - The module's internal Default implementation, built by its surface factory
+ * - The runtime's gate, which delegates to it while Ready
+ *
+ * Usage Context:
+ * - A host receipts screen
+ *
+ * Testing Support: Host tests use the matching fake in :sdk:testing-android where one exists; the
+ * module tests drive the Default implementation over a controllable core.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 9th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+public interface Receipts {
+    /** Capture StateFlow of the ordinary recording id, initially null and null when idle, replay 1.
+     * Emits on the collector's dispatcher. Cancellation: collector-scoped. Since: 1.0.0 */
+    public val activeRecordingId: StateFlow<RecordingId?>
+
+    /**
+     * Start an ordinary recording and return its id.
+     * Threading: Main-safe. Capture uses the audio dispatcher. Resume on the caller's dispatcher.
+     * Cancellation: Compensate an abandoned start. After handoff, recover a lost result
+     * through activeRecordingId.value without collecting.
+     * Since: 1.0.0
+     */
+    public suspend fun start(): SdkResult<RecordingId>
+
+    /**
+     * Stop the id returned at start or observed in activeRecordingId. Preserve it on retry.
+     * Threading: Main-safe. Suspend through cleanup and resume on the caller's dispatcher.
+     * Cancellation: Finish a claimed stop before propagating cancellation.
+     * Since: 1.0.0
+     */
+    public suspend fun stop(recordingId: RecordingId): SdkResult<Unit>
+
+    // Generate list() and transcript(receiptId) from the product's receipt types.
+    ...
 }
 """
 
@@ -4333,12 +4513,12 @@ internal class CollectorArrivalSharing(
 [surfaces]
 note = """
 The remaining public surfaces of the gate holder: the stack's own `Access` and `Overlay`, and the
-lending module's `Fines`, `Holds`, `Notices`, `Receipts` and `ReadingLog`
+lending module's `Fines`, `Holds` and `ReadingLog`
 (blueprint §4.4 `surface`; surface_gate's twelve-surface holder; folder-structures api/surface
 [subjects]). `Access` carries the one api-layer platform exception, `settingsIntent`; `Overlay`
-carries the one non-flow member the gate's note spells, `visible`. The five lending surfaces'
-members are their module's product data and are not spelled by a stack rule, so the templates
-declare the public interface only.
+carries the one non-flow member the gate's note spells, `visible`.
+See [examples].notices_surface_example and [examples].receipts_surface_example.
+Generate other product members alongside the recording members of Notices and Receipts.
 """
 example = """
 // android/sdk/entry/api/src/main/kotlin/{project_package_path}/sdk/entry/api/surface/Access.kt
@@ -4748,196 +4928,6 @@ package {project_package}.sdk.lending.api.surface
  * Related_tickets: N/A
  */
 public interface Holds
-
-// android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Notices.kt
-/*
-# Notices.kt (public surface contract)
-Declares Notices, the lending module's public notices surface, in :sdk:lending:api. Its members are
-the lending module's product data for library notices, so the stack rules do not spell them and the
-template declares the public interface only; the generated members follow the surface rules:
-SdkResult for every fallible member, collector-scoped flows, main-safe and cancellable suspend
-members, and public models only, never a core record or an application DTO. The runtime's surface
-gate wraps it, so a call before initialize answers SdkError.NotInitialised and a call after shutdown
-answers SdkError.ShutDown.
-
-## Provides
-- Notices: the public interface of the lending module's notice members, generated per product
-
-## Related Files
-- The gate holder that exposes it: the runtime's surface gate
-- The rules it follows: design-rules/api/surface rules of the api layer
-
-## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
-models and application project; never a domain, infrastructure or other module's project (S-68).
-## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
-speaks the lending module's public vocabulary only.
-## Gradle Project: :sdk:lending:api
-## Team: {team}
-
-Created_on: 22nd-Oct-2026
-Created_by: Rusty
-Updated_on: 8th-Dec-2026
-Updated_by: Rusty
-Reviewed_by: Tech Lead
-Review_date: N/A
-Domain_expert: Product Owner
-Related_tickets: N/A
-*/
-package {project_package}.sdk.lending.api.surface
-
-/**
- * The lending module's public library notices surface.
- *
- * Purpose: Its members are the lending module's product data for library notices, so the stack
- * rules do not spell them and the template declares the public interface only.
- *
- * Members: generated from the product's data; every fallible member returns SdkResult, flows are
- * collector-scoped, suspend members are main-safe and cancellable, and only public models cross the
- * interface, never a core record or an application DTO.
- *
- * Lifecycle: the runtime's surface gate wraps it, so a call before initialize answers
- * SdkError.NotInitialised and a call after shutdown answers SdkError.ShutDown.
- *
- * Threading: Main-safe: a host may call every member from the main thread.
- *
- * Since: 1.0.0
- *
- * Contract: The lending module's library notices entry point.
- *
- * Methods:
- * - None yet: the passive surface declares no member; the product generates its members from the
- *   module rule
- *
- * Properties:
- * - None yet
- *
- * Cancellation: Not applicable: the surface declares no suspend member yet, so there is nothing to
- * cancel.
- *
- * Error Handling: Before `initialize` the runtime's gate answers NotInitialised, after a failed
- * start or `shutdown` the failure's SdkError; a member never throws an expected failure.
- *
- * Preconditions: None for the interface itself; a member called before Ready is answered by the
- * runtime's gate as its Error Handling says.
- *
- * Postconditions: A member changes no state the host did not ask for; the core and the module
- * services own every effect.
- *
- * Implementors:
- * - The module's internal Default implementation, built by its surface factory
- * - The runtime's gate, which delegates to it while Ready
- *
- * Usage Context:
- * - A host notices screen
- *
- * Testing Support: Host tests use the matching fake in :sdk:testing-android where one exists; the
- * module tests drive the Default implementation over a controllable core.
- *
- * Created_on: 22nd-Oct-2026
- * Created_by: Rusty
- * Updated_on: 9th-Dec-2026
- * Updated_by: Rusty
- * Reviewed_by: Tech Lead
- * Review_date: N/A
- * Domain_expert: Product Owner
- * Related_tickets: N/A
- */
-public interface Notices
-
-// android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Receipts.kt
-/*
-# Receipts.kt (public surface contract)
-Declares Receipts, the lending module's public receipts surface, in :sdk:lending:api. Its members
-are the lending module's product data for loan receipts and their recordings, so the stack rules do
-not spell them and the template declares the public interface only; the generated members follow the
-surface rules: SdkResult for every fallible member, collector-scoped flows, main-safe suspend
-members and public models only. The runtime's surface gate wraps it, so a call before initialize
-answers SdkError.NotInitialised and a call after shutdown answers SdkError.ShutDown.
-
-## Provides
-- Receipts: the public interface of the lending module's receipt members, generated per product
-
-## Related Files
-- The gate holder that exposes it: the runtime's surface gate
-- The rules it follows: design-rules/api/surface rules of the api layer
-
-## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
-models and application project; never a domain, infrastructure or other module's project (S-68).
-## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
-speaks the lending module's public vocabulary only.
-## Gradle Project: :sdk:lending:api
-## Team: {team}
-
-Created_on: 22nd-Oct-2026
-Created_by: Rusty
-Updated_on: 8th-Dec-2026
-Updated_by: Rusty
-Reviewed_by: Tech Lead
-Review_date: N/A
-Domain_expert: Product Owner
-Related_tickets: N/A
-*/
-package {project_package}.sdk.lending.api.surface
-
-/**
- * The lending module's public loan receipts and their recordings surface.
- *
- * Purpose: Its members are the lending module's product data for loan receipts and their
- * recordings, so the stack rules do not spell them and the template declares the public interface
- * only.
- *
- * Members: generated from the product's data; every fallible member returns SdkResult, flows are
- * collector-scoped, suspend members are main-safe and cancellable, and only public models cross the
- * interface, never a core record or an application DTO.
- *
- * Lifecycle: the runtime's surface gate wraps it, so a call before initialize answers
- * SdkError.NotInitialised and a call after shutdown answers SdkError.ShutDown.
- *
- * Threading: Main-safe: a host may call every member from the main thread.
- *
- * Since: 1.0.0
- *
- * Contract: The lending module's loan receipts and recordings entry point.
- *
- * Methods:
- * - None yet: the passive surface declares no member; the product generates its members from the
- *   module rule
- *
- * Properties:
- * - None yet
- *
- * Cancellation: Not applicable: the surface declares no suspend member yet, so there is nothing to
- * cancel.
- *
- * Error Handling: Before `initialize` the runtime's gate answers NotInitialised, after a failed
- * start or `shutdown` the failure's SdkError; a member never throws an expected failure.
- *
- * Preconditions: None for the interface itself; a member called before Ready is answered by the
- * runtime's gate as its Error Handling says.
- *
- * Postconditions: A member changes no state the host did not ask for; the core and the module
- * services own every effect.
- *
- * Implementors:
- * - The module's internal Default implementation, built by its surface factory
- * - The runtime's gate, which delegates to it while Ready
- *
- * Usage Context:
- * - A host receipts screen
- *
- * Testing Support: Host tests use the matching fake in :sdk:testing-android where one exists; the
- * module tests drive the Default implementation over a controllable core.
- *
- * Created_on: 22nd-Oct-2026
- * Created_by: Rusty
- * Updated_on: 9th-Dec-2026
- * Updated_by: Rusty
- * Reviewed_by: Tech Lead
- * Review_date: N/A
- * Domain_expert: Product Owner
- * Related_tickets: N/A
- */
-public interface Receipts
 
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/ReadingLog.kt
 /*

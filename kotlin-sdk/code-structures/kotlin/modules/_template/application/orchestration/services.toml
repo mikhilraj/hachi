@@ -76,7 +76,7 @@ val_only = true
 constructor_properties = true
 mutable_state = [
     "a private MutableStateFlow exposed as a read-only StateFlow",
-    "CaptureService only: the current session, its phase and its bounded audio producer",
+    "CaptureService only: session phase, producer, audio lock, error and teardown signals",
     "CoreEventRelayService only: the private MutableSharedFlow, inbox and outbox channels, delivery and acknowledgement deferreds, change logs and read-window mutex",
 ]
 notes = """
@@ -112,6 +112,8 @@ application error.
 [imports]
 kotlin = []
 kotlinx = [
+    "kotlinx.coroutines.CompletableDeferred",
+    "kotlinx.coroutines.CoroutineStart",
     "kotlinx.coroutines.NonCancellable",
     "kotlinx.coroutines.currentCoroutineContext",
     "kotlinx.coroutines.delay",
@@ -493,7 +495,9 @@ example = """
 // kiosk/application/orchestration/services/CaptureService.kt
 package {project_package}.sdk.kiosk.application.orchestration.services
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -565,7 +569,7 @@ public class CaptureService(
             /** Once bound, an older event cannot change the phase or pause delivery. */
             fun withdraw(purpose: SharingPurpose, generation: Long): Phase {
                 if (generation < (admitted?.get(purpose) ?: 0L)) return this
-                if (recordingId != null) return Stopping
+                if (recordingId != null) return Stopping(this)
                 if (generation <= (withdrawn[purpose] ?: -1L)) return this
                 return copy(withdrawn = withdrawn + (purpose to generation))
             }
@@ -574,13 +578,18 @@ public class CaptureService(
             fun refusal(): CaptureRefusal.ConsentRequired? =
                 if (withdrawn.isEmpty()) null else CaptureRefusal.ConsentRequired(withdrawn.keys)
         }
-        data object Stopping : Phase
+        data class Stopping(val previous: Open) : Phase
         data object PendingCoreStop : Phase
     }
 
     /** Each reservation has its own identity, even for consecutive captures of one kind. */
-    private class Session(val kind: RecordingKind, val purposes: Set<SharingPurpose>) {
+    private inner class Session(val kind: RecordingKind, val purposes: Set<SharingPurpose>) {
         val phase = MutableStateFlow<Phase>(Phase.Open())
+        val producer = scope.launch(start = CoroutineStart.LAZY) { produce(this@Session) }
+        val audioLock = kotlinx.coroutines.sync.Mutex()
+        val audioFailure = MutableStateFlow<PortError?>(null)
+        val audioQuiescent = CompletableDeferred<Unit>()
+        val teardownComplete = CompletableDeferred<Unit>()
     }
 
     /** Reserve before either probe so even a withdrawal during a stale read is observed. */
@@ -619,7 +628,10 @@ public class CaptureService(
         }
         scope.ensureActive()
         val session = Session(kind, requiredPurposes(kind))
-        if (!current.compareAndSet(null, session)) return Outcome.Err(PortError.Unavailable)
+        if (!current.compareAndSet(null, session)) {
+            session.producer.cancel()
+            return Outcome.Err(PortError.Unavailable)
+        }
         var handedOff = false
         try {
             val result = prepare(session)
@@ -630,7 +642,7 @@ public class CaptureService(
             return result
         } finally {
             if (!handedOff) {
-                session.phase.value = Phase.Stopping
+                session.phase.updateAndGet { Phase.Stopping(it as Phase.Open) }
                 finish(session, stopCore = false)
             }
         }
@@ -674,11 +686,15 @@ public class CaptureService(
     /** Cancellation: The start owner still holds captureLock, excluding any replacement. */
     public override suspend fun rollback(coreAdmitted: Boolean) {
         val session = current.value ?: return
-        session.phase.getAndUpdate {
-            if (it !is Phase.Open) return // Withdrawal or the bound already owns teardown.
-            Phase.Stopping
+        val previous = session.phase.getAndUpdate {
+            if (it is Phase.Open) Phase.Stopping(it) else it
         }
-        finish(session, stopCore = coreAdmitted)
+        if (previous is Phase.Open) {
+            finish(session, stopCore = coreAdmitted)
+        } else {
+            // The winner settles the initial stop without acquiring captureLock.
+            withContext(NonCancellable) { session.teardownComplete.await() }
+        }
     }
 
     /** Cancellation: The handler shields this claim through completeStop under captureLock. */
@@ -691,14 +707,14 @@ public class CaptureService(
         if (session == null || session.kind != kind) return Outcome.Ok(refused)
         session.phase.getAndUpdate {
             if (it !is Phase.Open || it.recordingId != recordingId) return Outcome.Ok(refused)
-            Phase.Stopping
+            Phase.Stopping(it)
         }
         return closeAudio(session).map { null }
     }
 
     /** Cancellation: Only the stop claimant reports the raw answer before unlocking. */
     public override suspend fun completeStop(result: Outcome<Unit, *>?) {
-        settle(checkNotNull(current.value), result)
+        settle(checkNotNull(current.value), terminated = terminal(result))
     }
 
     /** Cancellation: Invalidate before suspending and finish only the claimed teardown. */
@@ -709,18 +725,42 @@ public class CaptureService(
         val session = current.value ?: return
         if (purpose !in session.purposes) return
         val previous = session.phase.getAndUpdate {
-            if (it !is Phase.Open) return
-            val next = it.withdraw(purpose, withdrawalGeneration)
-            if (next === it) return
-            next
-        } as Phase.Open
-        // An in-flight snapshot resolves buffered events before any audio can open.
-        if (previous.admitted == null) return
-        if (previous.recordingId != null) {
-            finish(session, stopCore = true)
-        } else if (previous.withdrawn.isEmpty()) {
-            // Only the start owner knows whether native admission succeeded.
-            withContext(NonCancellable) { closeAudio(session) }
+            if (it is Phase.Open) it.withdraw(purpose, withdrawalGeneration) else it
+        }
+        val open = when (previous) {
+            is Phase.Open -> previous
+            is Phase.Stopping -> previous.previous
+            Phase.PendingCoreStop -> return // Audio already joined.
+        }
+        // An unbound snapshot filters buffered withdrawals before opening audio.
+        val grants = open.admitted ?: return
+        if (withdrawalGeneration < (grants[purpose] ?: 0L)) return
+        // Even a losing command can cancel a queued read before the winner resumes.
+        session.producer.cancel()
+        when {
+            previous is Phase.Stopping || open.withdrawn.isNotEmpty() ->
+                withContext(NonCancellable) { session.audioQuiescent.await() }
+            open.recordingId != null -> finish(session, stopCore = true)
+            // Pending admission: only the start owner can decide whether to stop core.
+            else -> closeAudio(session)
+        }
+    }
+
+    /** The first closer owns the unblock. A pending withdrawal can race start rollback. */
+    private suspend fun closeAudio(session: Session): Outcome<Unit, PortError> {
+        session.producer.cancel()
+        return withContext(NonCancellable) {
+            session.audioLock.withLock {
+                if (!session.audioQuiescent.isCompleted) {
+                    try {
+                        unblockRead(session)
+                    } finally {
+                        session.producer.join()
+                        session.audioQuiescent.complete(Unit)
+                    }
+                }
+                session.audioFailure.value?.let { Outcome.Err(it) } ?: Outcome.Ok(Unit)
+            }
         }
     }
 
@@ -730,15 +770,11 @@ public class CaptureService(
             try {
                 closeAudio(session)
             } finally {
-                if (stopCore) {
-                    var answer: Outcome<Unit, CoreError>? = null
-                    try {
-                        answer = core.stopRecording()
-                    } finally {
-                        settle(session, answer)
-                    }
-                } else {
-                    current.compareAndSet(session, null)
+                var answer: Outcome<Unit, CoreError>? = null
+                try {
+                    if (stopCore) answer = core.stopRecording()
+                } finally {
+                    settle(session, terminated = !stopCore || terminal(answer))
                 }
             }
         }
@@ -748,13 +784,22 @@ public class CaptureService(
     private fun terminal(result: Outcome<Unit, *>?): Boolean =
         result is Outcome.Ok || (result is Outcome.Err && result.error is CoreError.NotFound)
 
-    /** Schedule one bounded series per failed initial stop. Never reschedule a retry. */
-    private fun settle(session: Session, result: Outcome<Unit, *>?) {
-        if (terminal(result)) {
-            current.compareAndSet(session, null)
-            return
+    /** Signal initial finalization even on failure. Recovery runs separately under captureLock. */
+    private fun settle(session: Session, terminated: Boolean) {
+        try {
+            if (terminated) {
+                current.compareAndSet(session, null)
+            } else {
+                session.phase.value = Phase.PendingCoreStop
+                scheduleRecovery(session)
+            }
+        } finally {
+            session.teardownComplete.complete(Unit)
         }
-        session.phase.value = Phase.PendingCoreStop
+    }
+
+    /** Schedule one bounded series per failed initial stop. Never reschedule a retry. */
+    private fun scheduleRecovery(session: Session) {
         if (!scope.isActive) return
         scope.launch {
             val interval = DurationMillis(KioskApplicationConstants.CORE_STOP_INTERVAL_MS)
@@ -781,19 +826,22 @@ public class CaptureService(
     }
 
     /**
-     * Install SDK cleanup before handing off. Start only while the bound Open phase has
-     * no withdrawals. Cancel a partial open on invalidation and release even a late recorder.
-     * Require Open with a non-null recordingId before every read and again before pushFrames.
-     * Discard a late read after the irreversible transition to Stopping.
+     * Start session.producer only for a bound, valid Open phase. Await its open result
+     * or cancellation, including cancellation before the lazy job starts. Install SDK
+     * cleanup before handoff. The bound and shutdown claim a committed Open session
+     * atomically and call finish outside the producer. Never self-join.
      */
     private suspend fun openPending(session: Session): Outcome<CaptureRefusal?, PortError> { ... }
 
     /**
-     * Idempotent per session, including concurrent withdrawal and rollback. Cancel the
-     * producer, unblock reads and join. Its NonCancellable finally releases audio exactly
-     * once, even on port failure. Await the same release for a partial open. Never self-join.
+     * Own the recorder from partial open through one NonCancellable release in finally,
+     * including late acquisition. Require a committed Open phase before each read and
+     * pushFrames. Run reads as children of this job. Report release errors in audioFailure.
      */
-    private suspend fun closeAudio(session: Session): Outcome<Unit, PortError> { ... }
+    private suspend fun produce(session: Session) { ... }
+
+    /** Unblock a live read off the audio dispatcher. Record any port error in audioFailure. */
+    private suspend fun unblockRead(session: Session) { ... }
 }
 
 // lending/application/orchestration/services/AgentComponentService.kt
