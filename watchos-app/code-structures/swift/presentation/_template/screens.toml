@@ -147,7 +147,7 @@ notes = """
 The Route is the only stateful view; the Screen takes values and closures. The Route has five
 responsibilities: build the model from the argument and the ports RootView passes,
 start the load in `.task(id: snapshot)` so it re-runs whenever the shell applies a new snapshot,
-own detail events with `.task(id: pendingEvent)` and forward the matching buffered reply to the
+own events in `.task(id: pendingEvent)` and forward the matching buffered reply to the detail
 model once with `onReply(_:)` and acknowledge it with `onTakeReply` (the glance also forwards each
 reachability change), hand the navigation closure down, and compose the Screen. It never computes
 a display value and never formats a deadline, and it never renders `snapshot`: the value is the
@@ -212,7 +212,7 @@ The Route holds no `NavigationPath`: the path is `WatchAppState`'s and RootView'
 """
 
 [methods]
-constructor = "the Route takes its argument, the three ports, the shell's ActionReservations and the buffered replies with their take acknowledgement (the detail Route), the reachability (the glance Route), the shell's snapshot and two closures; the Screen takes state, onEvent and onNavigate"
+constructor = "the Route takes its argument, the three ports, the shell's ActionReservations and the buffered replies with their take acknowledgement (the detail Route), the reachability (the glance Route), onRequestSnapshot (the Renewals Route), the shell's snapshot and two closures; the Screen takes state, onEvent and onNavigate"
 
 [[methods.common]]
 name = "init(argument:relay:clock:logger:reservations:snapshot:replies:onTakeReply:onNavigate:onBack:)"
@@ -243,7 +243,7 @@ cannot move the screen.
 
 [concurrency]
 isolation = "@MainActor by default"
-cancellation = "the .task(id: snapshot) owns load(); a new snapshot cancels the running load and starts the next; the detail Route cancels .task(id: pendingEvent) on disappearance and .task(id: model.bufferedReply(in: replies)) takes one buffered reply and does not outlive the view; the glance's .onChange task is one-shot"
+cancellation = "the .task(id: snapshot) owns load(); a new snapshot cancels the running load and starts the next; the detail Route cancels .task(id: pendingEvent) on disappearance and .task(id: model.bufferedReply(in: replies)) takes one buffered reply and does not outlive the view; every Route owns pendingEvent and the glance observes reachability in .task(id: reachability)"
 sendable = "the views are values; the model is main-actor isolated"
 notes = """
 The Route is main-actor isolated through the target default, and the model is `@MainActor` too, so
@@ -254,7 +254,9 @@ in `.task(id: pendingEvent)` and clears the event on disappearance. Its reply ta
 the pending ID and matching reply, so either arrival order works. It takes the reply after
 `onReply(_:)`, so a
 reply is rendered once and a redelivered reply is ignored by the model's pending-action check. The
-glance's `.onChange` task is one-shot and does not outlive the view.
+glance forwards changes in `.task(id: reachability)` and skips unchanged values. Every Route
+clears pendingEvent on disappearance. Renewals passes the shell's onRequestSnapshot callback
+to the model so Retry requests a page when the visible rows run out with a positive total.
 """
 
 [dependency_injection]
@@ -748,7 +750,8 @@ pairing_example = """
 // over its declared state; the glance also re-renders each reachability change. The
 // glance shows the pending count, the nearest renewal and the phone's reachability with two
 // navigation buttons; the list pushes one renewal's detail; About shows the version and the last
-// correlation reference. Every Screen renders loading, content, empty and a retryable failure.
+// correlation reference. Every Route owns its events. The list shows the pending count with
+// Retry when the last visible row disappears but the total is positive.
 //
 // ## Provides
 // - `SnapshotRoute`, `SnapshotScreen`, `RenewalsRoute`, `RenewalsScreen`, `AboutRoute`,
@@ -778,6 +781,7 @@ import SwiftUI
 
 public struct SnapshotRoute: View {
     @State private var model: SnapshotViewModel
+    @State private var pendingEvent: SnapshotUiEvent?
     private let reachability: Reachability
     private let snapshot: WatchSnapshot?
     private let onNavigate: WatchNavigation
@@ -811,13 +815,17 @@ public struct SnapshotRoute: View {
     public var body: some View {
         SnapshotScreen(
             state: model.state,
-            onEvent: { event in Task { await model.onEvent(event) } },
+            onEvent: { pendingEvent = $0 },
             onNavigate: onNavigate,
         )
-        .task(id: snapshot) { await model.load() }
-        .onChange(of: reachability) { _, value in
-            Task { await model.update(reachability: value) }
+        .task(id: pendingEvent) {
+            guard let event = pendingEvent, !Task.isCancelled else { return }
+            await model.onEvent(event)
+            if !Task.isCancelled { pendingEvent = nil }
         }
+        .onDisappear { pendingEvent = nil }
+        .task(id: snapshot) { await model.load() }
+        .task(id: reachability) { await model.update(reachability: reachability) }
     }
 }
 
@@ -890,6 +898,7 @@ struct SnapshotScreen: View {
 
 public struct RenewalsRoute: View {
     @State private var model: RenewalsViewModel
+    @State private var pendingEvent: RenewalsUiEvent?
     private let snapshot: WatchSnapshot?
     private let onNavigate: WatchNavigation
     private let onBack: () -> Void
@@ -900,6 +909,7 @@ public struct RenewalsRoute: View {
         clock: any AppClock,
         logger: any Logger,
         snapshot: WatchSnapshot?,
+        onRequestSnapshot: @escaping () async -> Void,
         onNavigate: @escaping WatchNavigation,
         onBack: @escaping () -> Void,
     ) {
@@ -909,6 +919,7 @@ public struct RenewalsRoute: View {
                 relay: relay,
                 clock: clock,
                 logger: logger,
+                onRequestSnapshot: onRequestSnapshot,
             ),
         )
         self.snapshot = snapshot
@@ -919,9 +930,15 @@ public struct RenewalsRoute: View {
     public var body: some View {
         RenewalsScreen(
             state: model.state,
-            onEvent: { event in Task { await model.onEvent(event) } },
+            onEvent: { pendingEvent = $0 },
             onNavigate: onNavigate,
         )
+        .task(id: pendingEvent) {
+            guard let event = pendingEvent, !Task.isCancelled else { return }
+            await model.onEvent(event)
+            if !Task.isCancelled { pendingEvent = nil }
+        }
+        .onDisappear { pendingEvent = nil }
         .task(id: snapshot) { await model.load() }
     }
 }
@@ -957,6 +974,7 @@ struct RenewalsScreen: View {
 
 public struct AboutRoute: View {
     @State private var model: AboutViewModel
+    @State private var pendingEvent: AboutUiEvent?
     private let snapshot: WatchSnapshot?
     private let onNavigate: WatchNavigation
     private let onBack: () -> Void
@@ -986,9 +1004,15 @@ public struct AboutRoute: View {
     public var body: some View {
         AboutScreen(
             state: model.state,
-            onEvent: { event in Task { await model.onEvent(event) } },
+            onEvent: { pendingEvent = $0 },
             onNavigate: onNavigate,
         )
+        .task(id: pendingEvent) {
+            guard let event = pendingEvent, !Task.isCancelled else { return }
+            await model.onEvent(event)
+            if !Task.isCancelled { pendingEvent = nil }
+        }
+        .onDisappear { pendingEvent = nil }
         .task(id: snapshot) { await model.load() }
     }
 }

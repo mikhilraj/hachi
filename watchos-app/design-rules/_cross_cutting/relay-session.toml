@@ -38,7 +38,7 @@ importer = "Platform/WatchSessionClient.swift is the only file that imports Watc
 supported = "guard WCSession.isSupported() else { return }; activation is skipped and the noPhone gate applies"
 default = "WCSession.default is the one session; no second session and no custom delegate object"
 delegate = "the client is the delegate; it implements activationDidComplete and the three receive callbacks"
-activate = "activate() is called at launch after the first frame and before every send; it waits for the activation callback, so a send never checks reachability on a session that is still activating"
+activate = "activate() is called at launch after the first frame and before every send; it waits for the activation callback, so a send never checks reachability on a session that is still activating. Cancellation immediately removes and resumes its own waiter exactly once without restarting shared activation"
 state = "a .notActivated, .inactive and .activated state maps to the reachability and noPhone gates"
 no_ui = "the client decodes inbound Data through RelayCodec on the delegate queue, then delivers the envelope or RelayError on the main actor"
 
@@ -47,7 +47,7 @@ snapshot = "phone -> watch only: the watch receives it through didReceiveApplica
 event = "phone -> watch only: received through didReceiveUserInfo; send(.event) throws unsupportedKind"
 action = "watch -> phone: transferUserInfo for a sign-off action after activation and a final synchronous check of cancellation and the exact live reservation (including its deadline); the system carries it across a lost connection"
 reply = "phone -> watch only: received through didReceiveUserInfo only; send(.reply) throws unsupportedKind"
-request = "watch -> phone: after activation, sendMessage with @Sendable reply and error handlers when the phone is reachable; transferUserInfo when it is not, so an unreachable request queues and never throws"
+request = "watch -> phone: after activation, sendMessage with @Sendable reply and error handlers when the phone is reachable; transferUserInfo when it is not, so an unreachable request queues and never throws. A queue receipt is not data. With no snapshot, loading offers Retry on reconnection"
 matrix = "the watch's send matrix is exactly action and request; snapshot, event, reply and .unknown are the phone's to send and throw RelayError.unsupportedKind"
 request_completion = "one exactly-once completion per request on the main actor: the reply, the error, cancellation and the 10-second timeout race for it; success needs a reply body that decodes to a snapshot; WCError.Code.notReachable (7007) becomes RelayError.unreachable; only the winner removes the pending entry and publishes a validated snapshot; a winning version refusal reaches the shell through the thrown error, and losing callbacks publish nothing"
 one_at_a_time = "one action in flight per renewal: the detail model reserves it in the shell's ActionReservations before the send, so a second confirm, a reload or a second model waits for it and one tap is one action and one action_id (D19)"
@@ -67,7 +67,7 @@ completion = "after the last pending delivery: a drain check queued behind every
 early_task = "a task delivered before RootScene attaches the client is kept by WatchExtensionDelegate with its original deadline and handed over on attachment"
 no_scheduled_refresh = "no scheduleBackgroundRefresh and no WKApplicationRefreshBackgroundTask request; a wake is a bonus"
 no_work = "the task starts no network call and no second decode; the client completes it after applying the delivery"
-test = "Exercise late snapshots and version errors after timeout or cancellation, wrong-kind replies and activation delayed past cancellation, release or expiry (no delivery or action transfer). WatchSessionClientTests in {Project}WatchShellTests asserts one completion per task on the success and the timeout path, the confirmation behind a delivery queued at a drain check, and false for a refused delivery and at the deadline"
+test = "Exercise late snapshots and version errors after timeout or cancellation, wrong-kind replies and activation delayed past cancellation, release or expiry (no delivery or action transfer). Assert the cancelled waiter returns before activation completes while other waiters still share that activation. WatchSessionClientTests in {Project}WatchShellTests asserts one completion per task on the success and the timeout path, the confirmation behind a delivery queued at a drain check, and false for a refused delivery and at the deadline"
 
 [forbidden]
 entries = ["a second WatchConnectivity importer", "a second WCSession", "a local outbox or retry loop", "a scheduled background refresh", "a notification scheduler", "a send from a view", "the widget naming the session"]
@@ -181,7 +181,8 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
     var isActionReserved: ((WatchAction) -> Bool)?
     private var pendingTasks: [PendingBackgroundTask] = []
     private var pendingRequests: [UUID: PendingRequest] = [:]
-    private var activationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var activationWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var isActivating = false
     private var lastCorrelationId: CorrelationId?
     private var deliveryEpoch = 0
     private var drainObservation: NSObject?
@@ -207,14 +208,27 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         guard session.activationState != .activated else { return }
-        await withCheckedContinuation { continuation in
-            activationWaiters.append(continuation)
-            guard activationWaiters.count == 1 else { return }
-            session.delegate = self
-            drainObservation = session.observe(\.hasContentPending) { @Sendable [inbound] _, _ in
-                inbound.yield(.drainCheck)
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume()
+                    return
+                }
+                activationWaiters[id] = continuation
+                guard !isActivating else { return }
+                isActivating = true
+                session.delegate = self
+                drainObservation = session.observe(\.hasContentPending) {
+                    @Sendable [inbound] _, _ in
+                    inbound.yield(.drainCheck)
+                }
+                session.activate()
             }
-            session.activate()
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.activationWaiters.removeValue(forKey: id)?.resume()
+            }
         }
     }
 
@@ -389,7 +403,8 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
     }
 
     private func finishActivation() {
-        let waiters = activationWaiters
+        isActivating = false
+        let waiters = activationWaiters.values
         activationWaiters.removeAll()
         for waiter in waiters {
             waiter.resume()

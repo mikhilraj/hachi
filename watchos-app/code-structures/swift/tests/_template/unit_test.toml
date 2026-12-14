@@ -194,7 +194,7 @@ review = "a test without an assertion or with a copied fixture is a blocking fin
 
 [test_expectations]
 files = ["every public behaviour has a test and every boundary value has a row"]
-shell_state = "WatchAppStateTests (shell_state_example) asserts the no-snapshot gate, failed-request retry, exact stale threshold, off-page watermark, the sign-out watermark (a snapshot generated at or before the sign-out stays refused, a stale phone event keeps a newer snapshot, a same-instant tie signs out in either arrival order, the gate's sign-out ignores the phone stamp, and a fresh snapshot signs back in), the event freshness watermark and its relaunch baseline, the per-action reply buffer (a reopened screen and a lapsed reservation), and the contract-mismatch refusal"
+shell_state = "WatchAppStateTests (shell_state_example) asserts the no-snapshot gate, retry after failure or queueing without data, exact stale threshold, exhausted page refresh, off-page watermark, the sign-out watermark (a snapshot generated at or before the sign-out stays refused, a stale phone event keeps a newer snapshot, a same-instant tie signs out in either arrival order, gate sign-out covers watch time and discarded freshness, and a fresh snapshot signs back in), the event freshness watermark and its relaunch baseline, the per-action reply buffer (a reopened screen and a lapsed reservation), and the contract-mismatch refusal"
 review = "each table row has a positive case and a failure case"
 
 [edge_cases]
@@ -368,15 +368,24 @@ import Testing
 
 @testable import {Project}WatchRelay
 
-@Test("given a failed unlink when the widget and app reopen then neither reads the old session")
-func failedDeletionRevokesSnapshot() throws {
+@Test(
+    "given failed unlink with or without replacement when readers reopen then both see nil",
+    arguments: [false, true],
+)
+func failedDeletionRevokesSnapshot(failReplacement: Bool) throws {
     try TestLifetime.withTemporaryDirectory { url in
         let store = SnapshotStore(containerURL: url)
         let snapshot = try SnapshotFixtures.pending
         try store.save(snapshot)
         #expect(try store.load() == snapshot)
         #expect(throws: SnapshotStoreError.writeFailed) {
-            try store.delete { _ in throw CocoaError(.fileWriteNoPermission) }
+            try store.delete(
+                removing: { _ in throw CocoaError(.fileWriteNoPermission) },
+                replacing: { destination, data in
+                    if failReplacement { throw CocoaError(.fileWriteOutOfSpace) }
+                    try store.replace(destination, with: data)
+                },
+            )
         }
         let widget = SnapshotStore(containerURL: url)
         let relaunched = SnapshotStore(containerURL: url)
@@ -388,6 +397,48 @@ func failedDeletionRevokesSnapshot() throws {
         try relaunched.delete()
         #expect(try widget.load() == nil)
     }
+}
+"""
+
+renewals_page_example = """
+// Tests/{Project}WatchUITests/RenewalsViewModelTests.swift
+import Foundation
+import {Project}WatchTesting
+import Testing
+
+@testable import {Project}WatchUI
+
+@Test("given an exhausted page when loaded then show the pending count and allow a fresh request")
+@MainActor
+func renewalsDistinguishMissingPageFromZero() async throws {
+    let relay = FakeRelaySession()
+    let clock = FakeAppClock()
+    var requests = 0
+    let model = RenewalsViewModel(
+        argument: (),
+        relay: relay,
+        clock: clock,
+        logger: RecordingLogger(),
+        onRequestSnapshot: { requests += 1 },
+    )
+    var page = try SnapshotFixtures.snapshot(at: clock.now, pendingCount: 2)
+    relay.snapshotValue = page
+    await model.load()
+    guard case .content(let rows) = model.state else {
+        Issue.record("Expected a visible renewal")
+        return
+    }
+    #expect(rows.count == 1)
+    page.apply(SnapshotFixtures.event(at: clock.now.addingTimeInterval(1)))
+    relay.snapshotValue = page
+    await model.load()
+    #expect(model.state == .failed(message: .snapshotPendingCount(1), retryable: true))
+    await model.onEvent(.retryTapped)
+    #expect(requests == 1)
+    #expect(model.state != .empty)
+    relay.snapshotValue = try SnapshotFixtures.snapshot(at: clock.now, ids: [])
+    await model.load()
+    #expect(model.state == .empty)
 }
 """
 
@@ -428,8 +479,8 @@ shell_state_example = """
 // buffers, driven through its public apply and handle entry points with the testing fakes. A cold
 // start with an empty store waits in loading while the phone is reachable; a snapshot generated at
 // or before a sign-out never undoes it, and a same-instant pair leaves the session signed out in
-// either arrival order; a stale phone event keeps a newer snapshot while the gate's sign-out never
-// consults the phone clock; a snapshot generated before an applied event never restores a removed
+// either arrival order. A stale phone event keeps a newer snapshot. Gate sign-out always clears
+// and covers watch time and discarded freshness. An older snapshot never restores a removed
 // row for the run, and a relaunch re-baselines at the stored snapshot; two replies in one turn keep
 // their own actions, a reopened screen takes its buffered reply and a lapsed reservation prunes
 // it; and a contract mismatch applies and saves nothing later.
@@ -457,9 +508,10 @@ shell_state_example = """
 // Related_tickets: N/A
 //
 import Foundation
-import {Project}WatchShell
 import {Project}WatchTesting
 import Testing
+
+@testable import {Project}WatchShell
 
 /// Verifies `WatchAppState`'s gate, the snapshots and events it refuses, and its reply buffer.
 @Suite("Watch app state")
@@ -488,9 +540,28 @@ struct WatchAppStateTests {
         #expect(state.canRetrySnapshot)
         relay.error = nil
         await state.onGateEvent(.requestSnapshot)
-        #expect(!state.canRetrySnapshot)
+        #expect(state.canRetrySnapshot)
         #expect(state.gate == .loading)
         state.apply(try SnapshotFixtures.snapshot(at: base))
+        #expect(state.gate == .ready)
+    }
+
+    @Test("given an offline queue when the phone returns without data then Retry stays available")
+    func queuedColdStart() async throws {
+        let relay = FakeRelaySession()
+        let state = makeState(store: FakeSnapshotStore(), relay: relay)
+        state.setReachability(false)
+        await state.start()
+        #expect(relay.snapshotRequests == 1)
+        #expect(state.gate == .noPhone)
+        state.setReachability(true)
+        #expect(state.gate == .loading)
+        #expect(state.canRetrySnapshot)
+        await state.onGateEvent(.requestSnapshot)
+        #expect(relay.snapshotRequests == 2)
+        #expect(state.canRetrySnapshot)
+        state.apply(try SnapshotFixtures.snapshot(at: base))
+        #expect(!state.canRetrySnapshot)
         #expect(state.gate == .ready)
     }
 
@@ -556,12 +627,64 @@ struct WatchAppStateTests {
         let state = makeState(store: store, reloader: reloader)
         await state.start()
         state.handle(.versionMismatch(found: 2))
+        await state.reloadTask?.value
         let reloads = reloader.reloads
         state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(60)))
         #expect(state.gate == .contractMismatch)
         #expect(state.snapshot == nil)
         #expect(store.stored == nil)
+        await state.reloadTask?.value
         #expect(reloader.reloads == reloads)
+    }
+
+    @Test("given failed deletion when a mismatch races a reply then no reload escapes")
+    func mismatchBlocksReloadUntilCleanup() async throws {
+        let store = FakeSnapshotStore()
+        let reloader = FakeComplicationReloader()
+        let state = makeState(store: store, reloader: reloader)
+        await state.start()
+        let action = ActionFixtures.approved
+        #expect(state.reservations.reserve(action, until: .now.advanced(by: .seconds(10))))
+        state.apply(try SnapshotFixtures.snapshot(at: base))
+        let scheduled = state.reloadTask
+        #expect(state.apply(ReplyFixtures.applied))
+        store.failsDeletion = true
+        state.markContractMismatch()
+        #expect(state.replies.isEmpty)
+        #expect(state.reservations.reservation(for: action.approvalId) == nil)
+        #expect(!state.apply(ReplyFixtures.applied))
+        await scheduled?.value
+        await state.reloadTask?.value
+        #expect(reloader.reloads == 0)
+        #expect(store.stored != nil)
+        store.failsDeletion = false
+        await state.onGateEvent(.reloadStore)
+        await state.reloadTask?.value
+        #expect(store.stored == nil)
+        #expect(reloader.reloads == 1)
+    }
+
+    @Test("given more pending than visible when the last row leaves then request a new page")
+    func exhaustedPage() async throws {
+        let store = FakeSnapshotStore()
+        let relay = FakeRelaySession()
+        let reloader = FakeComplicationReloader()
+        let state = makeState(store: store, relay: relay, reloader: reloader)
+        await state.start()
+        state.apply(try SnapshotFixtures.snapshot(at: base, pendingCount: 2))
+        let event = SnapshotFixtures.event(at: base.addingTimeInterval(1))
+        #expect(state.apply(event))
+        await state.replacementTask?.value
+        await state.reloadTask?.value
+        #expect(reloader.reloads == 1)
+        #expect(relay.snapshotRequests == 2)
+        #expect(state.snapshot?.pendingCount == 1)
+        #expect(state.snapshot?.renewals.isEmpty == true)
+        #expect(store.stored == state.snapshot)
+        #expect(!state.apply(try SnapshotFixtures.snapshot(at: event.occurredAt)))
+        let next = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(2), ids: ["next"])
+        #expect(state.apply(next))
+        #expect(state.snapshot == next)
     }
 
     @Test("given a newer snapshot when a stale sign-out arrives then the session and store stay")
@@ -633,17 +756,29 @@ struct WatchAppStateTests {
         #expect(state.snapshot == later)
     }
 
-    @Test("given a phone stamp ahead of the watch clock when the gate signs out then it signs out")
-    func gateSignOutIgnoresPhoneClock() async throws {
+    @Test("given clock skew when the gate signs out then replays and delays stay refused")
+    func gateSignOutRejectsSkewedReplays() async throws {
         let store = FakeSnapshotStore()
         let state = makeState(store: store)
         await state.start()
-        state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(2)))
+        let held = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(2))
+        state.apply(held)
         #expect(state.gate == .ready)
         await state.onGateEvent(.signOut)
+        #expect(!state.apply(held))
+        #expect(!state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(1))))
         #expect(state.gate == .signedOut)
         #expect(state.snapshot == nil)
         #expect(store.stored == nil)
+        let later = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(3))
+        #expect(state.apply(later))
+        let event = SnapshotFixtures.event(at: base.addingTimeInterval(5))
+        #expect(state.apply(event))
+        await state.onGateEvent(.signOut)
+        #expect(!state.apply(try SnapshotFixtures.snapshot(at: event.occurredAt)))
+        #expect(state.gate == .signedOut)
+        #expect(state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(6))))
+        #expect(state.gate == .ready)
     }
 
     @Test("given an event that removed a row when an older snapshot arrives then it is refused")

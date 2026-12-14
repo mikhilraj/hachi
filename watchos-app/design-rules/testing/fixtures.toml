@@ -45,11 +45,11 @@ names = "Fake{Name}, Recording{Name}, {Name}Fixtures and FixtureLoader: FakeRela
 loader = "FixtureLoader.load(_:) reads the one fixture from the repository root and FixtureLoader.isKeyed(_:) distinguishes a keyed fixture from a standalone envelope and FixtureLoader.rows(_:) yields one row per kind; no test embeds JSON"
 
 [fake_table]
-FakeRelaySession = "implements WatchRelaying; records sent envelopes, returns snapshotValue from snapshot() (nil throws RelayError.unreachable) and throws error when it is set"
-FakeSnapshotStore = "implements SnapshotStoring; holds one WatchSnapshot? and accepts save and delete without touching the file"
+FakeRelaySession = "implements WatchRelaying; records sent envelopes and counts snapshotRequests, returns snapshotValue from snapshot() (nil throws RelayError.unreachable) and throws error when it is set"
+FakeSnapshotStore = "implements SnapshotStoring; holds one WatchSnapshot? and accepts save and delete without touching the file. With failsDeletion set, delete throws and keeps the previous snapshot"
 FakeAppClock = "implements AppClock; returns the fixed now it was built with"
 RecordingLogger = "implements Logger; records events and fields without printing"
-SnapshotFixtures = "pending, empty, stale and decided samples; the dated builders, event envelopes and codec round trip keep shell tests within WatchShell and WatchTesting; a preview uses PendingRenewalUiModel.fixture and SnapshotUiModel.preview in {Project}WatchUI"
+SnapshotFixtures = "pending, empty, stale and decided samples; the dated builders with optional pendingCount above the visible row count, event envelopes and codec round trip keep shell tests within WatchShell and WatchTesting; a preview uses PendingRenewalUiModel.fixture and SnapshotUiModel.preview in {Project}WatchUI"
 FixtureLoader = "loads the one committed watch-relay.json from the repository root and yields one row per kind; no test copies the JSON"
 WatchDependenciesTest = "WatchDependencies.test is a {Project}WatchShellTests extension over the five fakes; it never lives in the shell target"
 ActionFixtures = "one approved and one declined action with fixed ids"
@@ -90,6 +90,7 @@ import os.lock
 public nonisolated final class FakeRelaySession: WatchRelaying {
     private struct Storage: Sendable {
         var sent: [RelayEnvelope] = []
+        var snapshotRequests = 0
         var snapshotValue: WatchSnapshot?
         var error: RelayError?
     }
@@ -129,8 +130,13 @@ public nonisolated final class FakeRelaySession: WatchRelaying {
         }
     }
 
+    public var snapshotRequests: Int {
+        storage.withLock { $0.snapshotRequests }
+    }
+
     public func requestSnapshot() async throws {
         try storage.withLock { state in
+            state.snapshotRequests += 1
             if let error = state.error { throw error }
         }
     }
@@ -139,6 +145,12 @@ public nonisolated final class FakeRelaySession: WatchRelaying {
 // Sources/{Project}WatchTesting/Fixtures/FakeSnapshotStore.swift
 public nonisolated final class FakeSnapshotStore: SnapshotStoring {
     private let storage: OSAllocatedUnfairLock<WatchSnapshot?>
+    private let deletionFailure = OSAllocatedUnfairLock(initialState: false)
+
+    public var failsDeletion: Bool {
+        get { deletionFailure.withLock { $0 } }
+        set { deletionFailure.withLock { $0 = newValue } }
+    }
 
     public var stored: WatchSnapshot? {
         get { storage.withLock { $0 } }
@@ -158,6 +170,7 @@ public nonisolated final class FakeSnapshotStore: SnapshotStoring {
     }
 
     public func delete() throws {
+        if failsDeletion { throw SnapshotStoreError.writeFailed }
         storage.withLock { $0 = nil }
     }
 }
@@ -228,6 +241,7 @@ public nonisolated enum SnapshotFixtures {
     public static func snapshot(
         at date: Date,
         ids: [String] = ["renewal-1"],
+        pendingCount: Int? = nil,
     ) throws -> WatchSnapshot {
         let renewals = ids.map { id in
             WatchRenewal(
@@ -238,7 +252,7 @@ public nonisolated enum SnapshotFixtures {
             )
         }
         return try WatchSnapshot(
-            pendingCount: renewals.count,
+            pendingCount: pendingCount ?? renewals.count,
             renewals: renewals,
             correlationId: CorrelationId("phone-ref-1"),
             generatedAt: date,

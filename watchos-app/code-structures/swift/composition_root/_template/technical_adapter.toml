@@ -47,21 +47,35 @@ body = """
 @MainActor
 public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelaying {
     private nonisolated let inbound: AsyncStream<Inbound>.Continuation
-    private var activationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var activationWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var isActivating = false
     private var drainObservation: NSObject?
 
     public func activate() async {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         guard session.activationState != .activated else { return }
-        await withCheckedContinuation { continuation in
-            activationWaiters.append(continuation)
-            guard activationWaiters.count == 1 else { return }
-            session.delegate = self
-            drainObservation = session.observe(\\.hasContentPending) { @Sendable [inbound] _, _ in
-                inbound.yield(.drainCheck)
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume()
+                    return
+                }
+                activationWaiters[id] = continuation
+                guard !isActivating else { return }
+                isActivating = true
+                session.delegate = self
+                drainObservation = session.observe(\\.hasContentPending) {
+                    @Sendable [inbound] _, _ in
+                    inbound.yield(.drainCheck)
+                }
+                session.activate()
             }
-            session.activate()
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.activationWaiters.removeValue(forKey: id)?.resume()
+            }
         }
     }
 
@@ -193,7 +207,8 @@ notes = """
 Checks `WCSession.isSupported()`, sets the delegate, observes `hasContentPending`, calls
 `activate()` and waits for the activation callback. It is idempotent: a second call while
 activation is in flight waits for the same callback, and a call after activation returns at once.
-No snapshot is requested here; the state object asks, after activation.
+Cancellation removes and resumes only that caller's waiter immediately. Activation continues
+for other callers even if the last waiter left. The state object requests a snapshot separately.
 """
 
 [[methods.common]]
@@ -351,6 +366,7 @@ review = "the adapters stay translation-only; a rule added here belongs in the l
 cases = [
     "activation on a watch with no paired phone leaves isSupported false and the noPhone gate applies",
     "a snapshot request while unreachable queues one transferUserInfo and never throws; a phone-owned kind throws unsupportedKind",
+    "cancelling an activation waiter resumes only that caller before the delegate callback",
     "a request sent before activation completes waits for the activation callback, then picks sendMessage or transferUserInfo",
     "a reply, an error, a cancellation and the timeout race for one request; the first completes it and the rest are ignored",
     "an empty or non-snapshot reply fails the request; WCError.Code.notReachable (7007) becomes RelayError.unreachable",
@@ -469,7 +485,8 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
     var isActionReserved: ((WatchAction) -> Bool)?
     private var pendingTasks: [PendingBackgroundTask] = []
     private var pendingRequests: [UUID: PendingRequest] = [:]
-    private var activationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var activationWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var isActivating = false
     private var lastCorrelationId: CorrelationId?
     private var deliveryEpoch = 0
     private var drainObservation: NSObject?
@@ -497,14 +514,27 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         guard session.activationState != .activated else { return }
-        await withCheckedContinuation { continuation in
-            activationWaiters.append(continuation)
-            guard activationWaiters.count == 1 else { return }
-            session.delegate = self
-            drainObservation = session.observe(\\.hasContentPending) { @Sendable [inbound] _, _ in
-                inbound.yield(.drainCheck)
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume()
+                    return
+                }
+                activationWaiters[id] = continuation
+                guard !isActivating else { return }
+                isActivating = true
+                session.delegate = self
+                drainObservation = session.observe(\\.hasContentPending) {
+                    @Sendable [inbound] _, _ in
+                    inbound.yield(.drainCheck)
+                }
+                session.activate()
             }
-            session.activate()
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.activationWaiters.removeValue(forKey: id)?.resume()
+            }
         }
     }
 
@@ -687,7 +717,8 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
     }
 
     private func finishActivation() {
-        let waiters = activationWaiters
+        isActivating = false
+        let waiters = activationWaiters.values
         activationWaiters.removeAll()
         for waiter in waiters {
             waiter.resume()

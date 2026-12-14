@@ -79,10 +79,15 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
     public func load() throws -> WatchSnapshot? {
         let url = try fileURL()
         do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard let mode = attributes[.posixPermissions] as? NSNumber else {
+                throw SnapshotStoreError.readFailed
+            }
+            guard mode.intValue != 0 else { return nil }
             let data = try Data(contentsOf: url)
             guard data != Self.tombstone else { return nil }
             return try codec.decodeSnapshot(data)
-        } catch CocoaError.fileReadNoSuchFile {
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
             return nil
         } catch {
             throw SnapshotStoreError.readFailed
@@ -100,7 +105,7 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
 
     private static let tombstone = Data("null".utf8)
 
-    private func replace(_ url: URL, with data: Data) throws {
+    func replace(_ url: URL, with data: Data) throws {
         let fileManager = FileManager.default
         var staging = url.deletingLastPathComponent()
             .appending(path: "snapshot.json.\\(UUID().uuidString).tmp")
@@ -109,14 +114,9 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try staging.setResourceValues(values)
-            if fileManager.fileExists(atPath: url.path) {
-                _ = try fileManager.replaceItemAt(
-                    url,
-                    withItemAt: staging,
-                    options: [.usingNewMetadataOnly],
-                )
-            } else {
-                try fileManager.moveItem(at: staging, to: url)
+            // Install the staged inode without opening a revoked destination for reading.
+            guard rename(staging.path, url.path) == 0 else {
+                throw SnapshotStoreError.writeFailed
             }
         } catch {
             try? fileManager.removeItem(at: staging)
@@ -125,18 +125,32 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
     }
 
     public func delete() throws {
-        try delete(removing: FileManager.default.removeItem(at:))
+        try delete(removing: FileManager.default.removeItem(at:), replacing: replace)
     }
 
-    func delete(removing remove: (URL) throws -> Void) throws {
+    func delete(
+        removing remove: (URL) throws -> Void,
+        replacing replace: (URL, Data) throws -> Void,
+    ) throws {
         let url = try fileURL()
         do {
             try remove(url)
         } catch CocoaError.fileNoSuchFile {
             return
         } catch {
-            // Revoke the old bytes before the shell asks WidgetKit to read again.
-            try replace(url, with: Self.tombstone)
+            do {
+                try replace(url, Self.tombstone)
+            } catch {
+                // Changing the existing inode needs neither a staging file nor a directory write.
+                do {
+                    try FileManager.default.setAttributes(
+                        [.posixPermissions: 0],
+                        ofItemAtPath: url.path,
+                    )
+                } catch {
+                    throw SnapshotStoreError.protectionUnavailable
+                }
+            }
             throw SnapshotStoreError.writeFailed
         }
     }
@@ -154,16 +168,21 @@ One protocol, one file, one codec, three methods. `SnapshotStoring` is the port 
 so a test substitutes `FakeSnapshotStore` without touching the file system. The container URL
 comes from the App Group; the file name is `snapshot.json`. `save` writes the encoded snapshot to
 a unique sibling staging file with `.completeFileProtection`, marks that file excluded from backup,
-then replaces (or moves onto) the destination in one rename; any failure removes the staging file
+then uses rename to install it without opening the old file. Any failure removes the staging file
 and throws `writeFailed`. A reader therefore never sees a partial or a zero-byte file, a failed
 first save leaves no file (the next `load` is still nil), a failed overwrite keeps the old bytes,
 the file is unreadable while the watch is locked and it is not copied to a backup. The store reads
 and writes through `RelayCodec`, so the disk uses the wire's one date strategy. `load` returns
-nil for a missing file or a revoked snapshot. A permission error remains a read failure, so
+nil for a missing file, a null marker or mode 000. Any other access failure throws, so
 the shell never mistakes an inaccessible file for proof of deletion.
 
-The store has no cache and no second file: no manifest, no index and no second store. A sign-out
-and a contract version mismatch delete the file (D20). A contract version mismatch is `RelayError.versionMismatch` on the envelope; the
+Revocation uses the same file. If the directory refuses both removal and replacement, its
+owner can still clear the file's permission bits without allocating another file. Both readers
+check those bits before decoding. A fresh atomic save installs the new file's permissions.
+If the system also denies the metadata change, the store throws protectionUnavailable. The
+shell withholds reload and retries on activation. With all mutations denied, one unchanged
+file alone cannot communicate revocation to a new process. There is no second store (D20).
+Sign-out and mismatch trigger deletion. A mismatch is `RelayError.versionMismatch`. The
 codec refuses it before a body is decoded and the shell shows the mismatch gate. The store never
 fetches, retries or syncs.
 """
@@ -211,7 +230,7 @@ notes = "stages a unique sibling file with complete protection and backup exclus
 name = "delete"
 signature = "public func delete() throws"
 returns = "Void"
-notes = "sign-out; a missing file is a no-op, never an error"
+notes = "sign-out or mismatch. A missing file is a no-op. Failed removal falls back to protected null, then mode 000"
 
 [store]
 container = "group.{bundle_id}.watchkitapp"
@@ -220,7 +239,7 @@ path = "group.{bundle_id}.watchkitapp/snapshot.json"
 write = "atomic: a unique staging file in the same container, protected and excluded from backup before it replaces the destination; the staging file is deleted on any failure"
 protection = ".completeFileProtection: unreadable while the watch is locked"
 backup = "excluded from backup; the snapshot is a cache of the phone's state"
-deletion = "on sign-out or mismatch, remove snapshot.json. On unlink failure atomically replace it with protected, backup-excluded JSON null and report writeFailed. Both app and widget read null as nil across launches. Retry cleanup on activation and withhold reload until removal or verified revocation"
+deletion = "on sign-out or mismatch remove snapshot.json. If unlink fails, atomically replace it with protected, backup-excluded JSON null. If replacement also fails, revoke read access with mode 000 on the same file. Both readers treat null or mode 000 as nil across launches. Report writeFailed for pending cleanup or protectionUnavailable if revocation fails. Retry cleanup on activation and block every reload until removal or verified revocation"
 missing_file = "nil, never an error; the app opens on loading or noPhone"
 size = "one file; the 16 KiB envelope cap is RelayCodec's, not the store's"
 no_userdefaults = "no UserDefaults, Keychain or database: this is the watch's only persisted value"
@@ -289,7 +308,7 @@ review = "a non-atomic write or a missing protection class is a blocking finding
 
 [test_expectations]
 files = ["SnapshotStoreTests covers save/load/delete, the missing file and the protection", "the contract test measures the write against the budget"]
-unit = "a missing file loads nil; a corrupt file throws readFailed; a delete of nothing is a no-op; force unlink failure and assert nil from fresh app and widget readers"
+unit = "a missing file loads nil; a corrupt file throws readFailed; a delete of nothing is a no-op; force unlink failure with and without replacement and assert nil from fresh app and widget readers"
 review = "every error case has a test"
 
 [edge_cases]
@@ -297,7 +316,7 @@ missing = "load returns nil and the app shows loading or noPhone"
 corrupt = "a truncated file throws readFailed; the shell treats the read as nil and shows loading or noPhone"
 locked = "a complete-protected file is unreadable while locked; the read throws and the app waits for the next unlock"
 mismatch = "a version mismatch is RelayError.versionMismatch on the envelope; the shell shows contractMismatch, drops its held snapshot and deletes this file (D20); the store holds no version"
-sign_out = "delete removes the file; a second delete is a no-op. A failed unlink leaves a protected null marker, never session data"
+sign_out = "delete removes the file; a second delete is a no-op. Failed unlink falls back to protected null, then mode 000 on the same file"
 container = "a missing App Group is containerUnavailable, never a silently different directory"
 
 [examples]
@@ -353,7 +372,8 @@ import Foundation
 /// old bytes. The dates use `RelayCodec`'s one fractional-second ISO 8601 strategy.
 ///
 /// Deletion: a missing file is a no-op. If removal fails, atomically replace the old bytes
-/// with protected JSON null. A fresh app or widget reader treats that marker as missing.
+/// with protected JSON null. If replacement fails, set mode 000 on the file. A fresh app
+/// or widget checks permissions before decoding and treats either marker as missing.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -394,10 +414,15 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
     public func load() throws -> WatchSnapshot? {
         let url = try fileURL()
         do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard let mode = attributes[.posixPermissions] as? NSNumber else {
+                throw SnapshotStoreError.readFailed
+            }
+            guard mode.intValue != 0 else { return nil }
             let data = try Data(contentsOf: url)
             guard data != Self.tombstone else { return nil }
             return try codec.decodeSnapshot(data)
-        } catch CocoaError.fileReadNoSuchFile {
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
             return nil
         } catch {
             throw SnapshotStoreError.readFailed
@@ -417,7 +442,7 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
 
     private static let tombstone = Data("null".utf8)
 
-    private func replace(_ url: URL, with data: Data) throws {
+    func replace(_ url: URL, with data: Data) throws {
         let fileManager = FileManager.default
         var staging = url.deletingLastPathComponent()
             .appending(path: "snapshot.json.\\(UUID().uuidString).tmp")
@@ -426,14 +451,9 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try staging.setResourceValues(values)
-            if fileManager.fileExists(atPath: url.path) {
-                _ = try fileManager.replaceItemAt(
-                    url,
-                    withItemAt: staging,
-                    options: [.usingNewMetadataOnly],
-                )
-            } else {
-                try fileManager.moveItem(at: staging, to: url)
+            // Install the staged inode without opening a revoked destination for reading.
+            guard rename(staging.path, url.path) == 0 else {
+                throw SnapshotStoreError.writeFailed
             }
         } catch {
             try? fileManager.removeItem(at: staging)
@@ -443,18 +463,32 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
 
     /// Deletes the snapshot; a missing file is a no-op.
     public func delete() throws {
-        try delete(removing: FileManager.default.removeItem(at:))
+        try delete(removing: FileManager.default.removeItem(at:), replacing: replace)
     }
 
-    func delete(removing remove: (URL) throws -> Void) throws {
+    func delete(
+        removing remove: (URL) throws -> Void,
+        replacing replace: (URL, Data) throws -> Void,
+    ) throws {
         let url = try fileURL()
         do {
             try remove(url)
         } catch CocoaError.fileNoSuchFile {
             return
         } catch {
-            // Revoke the old bytes before the shell asks WidgetKit to read again.
-            try replace(url, with: Self.tombstone)
+            do {
+                try replace(url, Self.tombstone)
+            } catch {
+                // Changing the existing inode needs neither a staging file nor a directory write.
+                do {
+                    try FileManager.default.setAttributes(
+                        [.posixPermissions: 0],
+                        ofItemAtPath: url.path,
+                    )
+                } catch {
+                    throw SnapshotStoreError.protectionUnavailable
+                }
+            }
             throw SnapshotStoreError.writeFailed
         }
     }

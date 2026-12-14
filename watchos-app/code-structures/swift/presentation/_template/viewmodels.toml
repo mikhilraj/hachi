@@ -468,6 +468,7 @@ second_model = "a second model for the same renewal, or a reload of the first, f
 overlapping_loads = "an older suspended read that finishes after a newer one changes nothing: each load claims the state"
 timeout = "no reply within ten seconds of entering waiting moves to a retryable failure; the action is not re-sent"
 cancelled_load = "a cancelled load or send restores the previous state and emits nothing"
+renewals_page = "only pendingCount zero is empty. With a positive count and no rows, show the localised pending count in the retryable branch and ask the shell for a snapshot on Retry"
 refresh = "a new shell snapshot re-runs load(): the glance, the list and About render it, the glance's update(reachability:) renders a reachability change, and the detail keeps a reply's outcome and a reserved action"
 unknown_outcome = "a reply outcome the watch does not know renders the generic text and no retry"
 already_applied = "an alreadyApplied reply is a success, not an error: the rendered outcome is the same"
@@ -794,7 +795,8 @@ pairing_example = """
 // and the glance's update(reachability:) re-renders the phone's latest reachability. Each load
 // claims a generation, so an older suspended read never overwrites a newer one, and a cancelled
 // read restores the state it replaced. None of the three sends an action; only the detail model
-// decides.
+// decides. With a positive total and no rows, Renewals displays the pending count and
+// requests a fresh snapshot through the shell on Retry.
 //
 // ## Provides
 // - `SnapshotViewModel`, `RenewalsViewModel` and `AboutViewModel` with their state and event enums
@@ -886,6 +888,7 @@ final class SnapshotViewModel {
     }
 
     func update(reachability: Reachability) async {
+        guard !Task.isCancelled, self.reachability != reachability else { return }
         self.reachability = reachability
         await load()
     }
@@ -919,10 +922,18 @@ final class RenewalsViewModel {
     private let relay: any WatchRelaying
     private let clock: any AppClock
     private let logger: any Logger
+    private let onRequestSnapshot: () async -> Void
     private var messages = ErrorMessageMapper.live
     @ObservationIgnored private var generation = 0
 
-    init(argument: Void, relay: any WatchRelaying, clock: any AppClock, logger: any Logger) {
+    init(
+        argument: Void,
+        relay: any WatchRelaying,
+        clock: any AppClock,
+        logger: any Logger,
+        onRequestSnapshot: @escaping () async -> Void,
+    ) {
+        self.onRequestSnapshot = onRequestSnapshot
         self.relay = relay
         self.clock = clock
         self.logger = logger
@@ -944,7 +955,14 @@ final class RenewalsViewModel {
                 deadline: DeadlineFormatter(locale: AppInfo.current.locale, calendar: .current),
             )
             let rows = snapshot.renewals.prefix(RelayContract.maxPendingApprovals)
-            state = rows.isEmpty ? .empty : .content(rows.map(mapper.model(for:)))
+            if snapshot.needsRenewalPage {
+                state = .failed(
+                    message: .snapshotPendingCount(snapshot.pendingCount),
+                    retryable: true,
+                )
+            } else {
+                state = snapshot.pendingCount == 0 ? .empty : .content(rows.map(mapper.model(for:)))
+            }
         } catch is CancellationError {
             guard current == generation else { return }
             state = previous
@@ -965,7 +983,11 @@ final class RenewalsViewModel {
 
     func onEvent(_ event: RenewalsUiEvent) async {
         switch event {
-        case .appeared, .retryTapped:
+        case .appeared:
+            await load()
+        case .retryTapped:
+            await onRequestSnapshot()
+            guard !Task.isCancelled else { return }
             await load()
         }
     }
