@@ -837,11 +837,12 @@ class Context:
         self.split_app_root = (self.app_root_str != self.root_str) or self.split_stack_root
         self.examples_root = os.path.abspath(os.path.join(self.stack_root_str, EXAMPLES_DIR))
         self.app_is_example = is_inside(self.app_root_str, self.examples_root)
-        self.app_links = []
+        self.app_files = set()
+        self.app_errors = {}
         if self.split_stack_root:
             stack_files = walk_files(self._stack_root, exclude=self.app_root_str)
             legacy_stack = os.path.join(self.app_root_str, STACK_DIR)
-            app_files = walk_files(self.app_root, exclude=legacy_stack, links=self.app_links)
+            app_files = walk_files(self.app_root, exclude=legacy_stack, app=self)
             self.files = stack_files + app_files
         elif self.split_app_root:
             # The config root still holds the default app layer (its own config/ and product/).
@@ -855,9 +856,9 @@ class Context:
                 for path in walk_files(config_root, exclude=self.app_root_str)
                 if not any(is_inside(os.path.abspath(str(path)), root) for root in default_app)
             ]
-            self.files = stack_files + walk_files(self.app_root, links=self.app_links)
+            self.files = stack_files + walk_files(self.app_root, app=self)
         else:
-            self.files = walk_files(config_root, links=self.app_links)
+            self.files = walk_files(config_root, app=self)
         if self.app_is_example:
             # Check 18 runs one example at a time. Every other example's config/ and product/
             # layer is another product's answers, not stack text: drop it so two examples never
@@ -1014,6 +1015,8 @@ class Context:
         """ok, pending (inside a target folder not generated yet), missing, or outside."""
         if not self.inside(path):
             return OUTSIDE
+        if kind == FILE and path in self.app_files:
+            return OK
         if os.path.islink(str(path)):
             return MISSING
         exists = path.is_file() if kind == FILE else path.is_dir()
@@ -1072,8 +1075,8 @@ def realpath_inside(path, root):
 
 
 def contained_file(path, root):
-    """Apply the walk's file-link exclusion and check parents before a direct read."""
-    return realpath_inside(path, root) and not path.is_symlink() and path.is_file()
+    """Require an unlinked file and check parent containment before a direct read."""
+    return not path.is_symlink() and realpath_inside(path, root) and path.is_file()
 
 
 def example_file(path, example):
@@ -1100,23 +1103,23 @@ def in_example_app_layer(path, stack_root, app_root=None):
     return len(parts) >= 2 and parts[1] in (CONFIG_DIR, PRODUCT_DIR)
 
 
-def walk_files(top, exclude=None, links=None):
-    """Every regular file under top, sorted, without following symbolic links.
+def walk_files(top, exclude=None, app=None):
+    """Collect regular files without descending into linked directories.
 
     exclude is an absolute directory to leave out of the walk: --app-root can sit inside the
     config root (stack/examples/<name>), and its config/ and product/ must not also appear as
-    stack files under examples/. Collect excluded links separately for containment checks.
+    stack files under examples/. In the app layer keep contained file links under their logical
+    names. Check 17 also needs files normally ignored by repository tooling and any walk errors.
     """
-    def is_link(path):
-        if not os.path.islink(path):
-            return False
-        if links is not None:
-            links.append(Path(path))
-        return True
+    def app_layer(path):
+        return app is not None and os.path.relpath(path, top).split(os.sep, 1)[0] in (CONFIG_DIR, PRODUCT_DIR)
+
+    def walk_error(error):
+        path = Path(error.filename or top)
+        if app is not None and (path == top or app_layer(path)):
+            app.app_errors[app.rel(path) or "."] = "cannot scan directory: %s" % error.strerror
 
     found = []
-    if not top.is_dir():
-        return found
     skipped = os.path.abspath(str(exclude)) if exclude is not None else None
     if skipped is not None and os.path.abspath(str(top)) == skipped:
         return found
@@ -1125,23 +1128,37 @@ def walk_files(top, exclude=None, links=None):
         os.path.join(top_abs, "cli"),
         os.path.join(top_abs, STACK_DIR, "cli"),
     }
-    for dirpath, dirnames, filenames in os.walk(str(top), followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(str(top), followlinks=False, onerror=walk_error):
+        directory = Path(dirpath)
+        in_app = app_layer(dirpath)
+        at_app_root = app is not None and directory == top
+        # Handle directory links alongside file links so both get the same containment check.
+        links = {d for d in dirnames if os.path.islink(os.path.join(dirpath, d))}
         dirnames[:] = sorted(
             d
             for d in dirnames
-            if not is_link(os.path.join(dirpath, d))
-            and d not in IGNORED_DIR_NAMES
+            if d not in links
+            and (in_app or d not in IGNORED_DIR_NAMES)
             and not (d == "target" and os.path.abspath(dirpath) in cli_dirs)
             and (
                 skipped is None
                 or os.path.abspath(os.path.join(dirpath, d)) != skipped
             )
         )
-        for name in sorted(filenames):
-            full = os.path.join(dirpath, name)
-            if is_link(full) or name in IGNORED_FILE_NAMES:
+        for name in sorted(filenames + list(links)):
+            path = directory / name
+            if in_app or (at_app_root and name in (CONFIG_DIR, PRODUCT_DIR)):
+                if not realpath_inside(path, top):
+                    app.app_errors[app.rel(path)] = "its real path leaves the app root, so check 17 never reads it"
+                    continue
+                if not path.is_file():
+                    app.app_errors[app.rel(path)] = "check 17 cannot scan a non-regular file"
+                    continue
+                app.app_files.add(path)
+            elif path.is_symlink():
                 continue
-            found.append(Path(full))
+            if name not in IGNORED_FILE_NAMES:
+                found.append(path)
     return found
 
 
@@ -1563,7 +1580,7 @@ def compliance_prompt_files(ctx, target):
         if ctx.rel(p).startswith(target + "/" + COMPLIANCE_DIR + "/") and p.suffix == ".md"
     ]
     product = ctx.path(PRODUCT_COMPLIANCE_DIR + "/" + target + ".md")
-    if contained_file(product, ctx.app_root):
+    if product in ctx.app_files:
         prompts.append(product)
     return prompts
 
@@ -1581,7 +1598,7 @@ def product_compliance_row_ids(ctx, target):
     """Every rule-id cell in product/compliance/<target>.md only (check 15's requirement)."""
     ids = set()
     prompt = ctx.path(PRODUCT_COMPLIANCE_DIR + "/" + target + ".md")
-    if contained_file(prompt, ctx.app_root):
+    if prompt in ctx.app_files:
         for _, cells in rule_tables(read_text(prompt) or ""):
             ids.add(normalise_row_id(cells[0]))
     return ids
@@ -1815,7 +1832,7 @@ def fill_marked_line(ctx, relative, needle):
     A required list whose declaration line is still a fill placeholder is unfilled, not empty on
     purpose: check 17 and --todo report the line, and check 6 must not turn it into a failure."""
     path = ctx.path(relative)
-    text = read_text(path) if contained_file(path, ctx.app_root) else None
+    text = read_text(path) if path in ctx.app_files else None
     if text is None:
         return False
     for line in text.splitlines():
@@ -2190,22 +2207,32 @@ def check_repo_scripts(ctx, result):
     `stack/repo-scripts/<name>` is the stack's source of it, so a root copy that exists must
     be byte-identical. `scripts/box_gate.sh` has no stack copy and is never compared."""
     shipped = ctx.path(REPO_SCRIPTS_DIR)
+    root = ctx.app_root.parent / "scripts"
+    for directory in (shipped, root):
+        if directory.is_symlink():
+            result.failures.append("%s/: refusing a symbolic link" % directory.name)
+            return
     if not shipped.is_dir():
         result.failures.append(
             "%s/: missing; the stack ships the repo-root scripts a new app copies (STACK.md)"
             % REPO_SCRIPTS_DIR
         )
         return
-    root = ctx.app_root.parent / "scripts"
     files, compared, identical = [], 0, 0
     for path in sorted(shipped.iterdir()):
         relative = ctx.rel(path)
-        if path.is_symlink() or not path.is_file():
+        if not contained_file(path, ctx.stack_root):
             result.failures.append("%s: is not a regular file" % relative)
             continue
         files.append(path.name)
         target = root / path.name
-        if not target.is_file():
+        if target.is_symlink():
+            result.failures.append("scripts/%s: refusing a symbolic link" % path.name)
+            continue
+        if not target.exists():
+            continue
+        if not contained_file(target, root.parent):
+            result.failures.append("scripts/%s: is not a regular file" % path.name)
             continue
         compared += 1
         try:
@@ -4060,8 +4087,10 @@ def check_manifest(ctx):
 def ledger_rows(ctx, relative):
     """One ledger's table rows (id -> [(line number, line)]), or None when it is unreadable."""
     path = ctx.path(relative)
-    root = ctx.app_root if relative.startswith(PRODUCT_DIR + "/") else ctx.stack_root
-    if not contained_file(path, root):
+    if relative.startswith(PRODUCT_DIR + "/"):
+        if path not in ctx.app_files:
+            return None
+    elif not contained_file(path, ctx.stack_root):
         return None
     text = read_text(path)
     if text is None:
@@ -4590,13 +4619,15 @@ def marker_citations(line, match):
     ids = LEDGER_CITE.findall(match.group(0))
     if ids:
         return list(dict.fromkeys(ids))
-    after = line[match.end():]
-    group = re.match(r"\s*\(([^)]*)\)", after)
-    if group:
-        return list(dict.fromkeys(LEDGER_CITE.findall(group.group(1))))
+    following = CONFIRM_MARKER.search(line, match.end())
+    after = line[match.end():following.start() if following else None]
     direct = re.match(r"\s+((?:L|S|P)-\d+)", after)
     if direct:
         return [direct.group(1)]
+    # A TOML comment may describe the open value before its parenthesised citation.
+    group = re.match(r"[^()]*\(([^)]*)\)", after)
+    if group:
+        return list(dict.fromkeys(LEDGER_CITE.findall(group.group(1))))
     before = LEDGER_CITE.findall(line[max(0, match.start() - 45):match.start()])
     return [before[-1]] if before else []
 
@@ -4653,7 +4684,7 @@ def check_confirm_markers(ctx):
                             "%s:%d: marker %r cites %s, which is not a row of either ledger"
                             % (relative, number, match.group(0), rid)
                         )
-                    elif state.lower().startswith(("decided", "settled-dropped")):
+                    elif state.lower() != "confirm-later":
                         result.failures.append(
                             "%s:%d: marker %r cites %s, a %s row"
                             % (relative, number, match.group(0), rid, state)
@@ -4900,35 +4931,20 @@ def check_fill_markers(ctx):
                 "%s: %s is listed but does not exist under %s/"
                 % (ONBOARDING_FILE, relative, TEMPLATES_DIR)
             )
-    links = {
-        ctx.rel(link) for link in ctx.app_links
-        if ctx.rel(link).split("/", 1)[0] in (CONFIG_DIR, PRODUCT_DIR)
-    }
-    linked_files = []
-    for relative in sorted(listed | links):
+    problems.extend("%s: %s" % item for item in sorted(ctx.app_errors.items()))
+    for relative in sorted(listed - ctx.app_errors.keys()):
         app_path = ctx.path(relative)
         if not realpath_inside(app_path, ctx.app_root_str):
             problems.append(
                 "%s: its real path leaves the app root, so check 17 never reads it" % relative
             )
-        elif relative in links:
-            # The walk omits links. Scan a contained file under its app name, but
-            # refuse directories, cycles and broken links whose contents it missed.
-            if app_path.is_file():
-                linked_files.append(app_path)
-            else:
-                problems.append("%s: check 17 cannot scan a link to a non-regular file" % relative)
     result.failures.extend(problems)
 
     markers = 0
     marker_files = 0
     scanned = 0
-    for path in ctx.files + linked_files:
+    for path in sorted(ctx.app_files):
         relative = ctx.rel(path)
-        if not (
-            relative.startswith(CONFIG_DIR + "/") or relative.startswith(PRODUCT_DIR + "/")
-        ):
-            continue
         if not realpath_inside(path, ctx.app_root_str):
             result.failures.append(
                 "%s: its real path leaves the app root, so check 17 never reads it" % relative
@@ -7140,11 +7156,11 @@ def _decl_parse(code, lang):
     elif lang == "typescript":
         patterns.append(
             r"\b(?:export\s+)?(?:declare\s+)?(?:abstract\s+)?"
-            r"(?P<kind>class|interface|enum|namespace)\s+(?P<name>[A-Z]\w*)"
+            r"(?P<kind>class|interface|enum|namespace)\s+(?P<name>[A-Z][\w$]*)"
         )
-        patterns.append(r"\b(?:export\s+)?type\s+(?P<name>[A-Z]\w*)\s*(?:<[^>]*>)?\s*=")
+        patterns.append(r"\b(?:export\s+)?type\s+(?P<name>[A-Z][\w$]*)\s*(?:<[^>]*>)?\s*=")
         patterns.append(
-            r"\b(?:export\s+)?(?:default\s+)?(?:const|let|var|function|class)\s+(?P<name>[A-Z]\w*)"
+            r"\b(?:export\s+)?(?:default\s+)?(?:const|let|var|function|class)\s+(?P<name>[A-Z][\w$]*)"
         )
     elif lang == "c":
         patterns.append(r"\b(?P<kind>struct|enum|union)\s+(?P<name>[A-Z]\w*)")
@@ -8112,6 +8128,8 @@ def _decl_generic_types(cleaned, lang):
     if lang not in ("swift", "kotlin", "rust", "typescript"):
         return params, uses
     identifier = _DECL_KOTLIN_SEGMENT if lang == "kotlin" else r"[A-Za-z_]\w*"
+    if lang == "typescript":
+        identifier = r"[A-Za-z_$][\w$]*"
     token = re.compile(r"(?<![\w`])" + identifier)
     # A declaration binds only the leading name of each top-level parameter.
     # A nested list in a bound or a default type is entirely made of uses.
@@ -8154,7 +8172,7 @@ def _decl_generic_types(cleaned, lang):
                     cleaned.startswith(":", tail) and prefix.endswith(("=", ":", "(", ","))
                 ) or (
                     cleaned.startswith(("{", ":"), tail)
-                    and re.search(r"(?:^|[;{},\n])\s*(?:\w+\s+)*\w+$", prefix)
+                    and re.search(r"(?:^|[;{},\n])\s*(?:\w+\s+)*[\w$]+\s*\??$", prefix)
                 ):
                     declaration = True
         if not declaration:
@@ -8199,21 +8217,32 @@ def _decl_annotation_types(text, lang, source):
     and a comma outside the type's own delimiters starts another parameter.
     """
     ts = lang == "typescript"
-    starts = r"\btype\s+\w+\s*(?:=|(?P<generic><))"
+    identifier = _DECL_TS_WORD.pattern if ts else r"\w+"
+    prefixes = _DECL_TS_PREFIX_OPERATORS | {"...", "abstract", "new"} if ts else {"...", "*"}
+    starts = r"\btype\s+" + identifier + r"\s*(?:=|(?P<generic><))"
     if ts:
-        starts += r"|(?<!:):(?!:)|\b(?:as|satisfies|is)\s+"
+        starts += r"|(?<!:):(?!:)|\b(?:as|satisfies|is)\s+|\bextends\b"
         starts += r"|(?<!\?)\?(?!\s*[,\]])"
     else:
         starts += r"|->|:\s*TypeAlias\s*=|(?<!:):(?!:)"
         starts += r"|\b(?:list|tuple|dict|set|[A-Z]\w*)\s*(?=\[)"
     token = re.compile(
-        r"\s*(=>|\.\.\.|(?P<number>-?(?:" + _DECL_TS_NUMBER.pattern + r"))|\w+(?:\s*\.\s*\w+)*|\S)"
+        r"\s*(=>|\.\.\.|(?P<number>-?(?:" + _DECL_TS_NUMBER.pattern + r"))|"
+        + identifier + r"(?:\s*\.\s*" + identifier + r")*|\S)"
     )
     label = re.compile(r"\s*\??\s*:")
     import_members = re.compile(r"(?:\s*\.\s*[\w$]+)*")
     scopes = []
     ternaries = []
     type_objects = set()
+    conditional_questions = set()
+    if ts:
+        for declaration in re.finditer(r"\b(?:interface|class)\s+[\w$]+", text):
+            start = _decl_after_type_params(text, declaration.end())
+            if start is not None:
+                body = re.match(r"(?:(?:extends|implements)\b[^{};]*)?\{", text[start:])
+                if body:
+                    type_objects.add(start + body.end() - 1)
     for head in re.finditer(starts + r"|[(){}\[\]]", text):
         pos = head.end()
         if head.group("generic"):
@@ -8226,12 +8255,14 @@ def _decl_annotation_types(text, lang, source):
             pos = equals + 1
         if head.group() in "([{":
             scope = head.group()
-            if scope == "{" and head.start() not in type_objects:
+            if head.start() in type_objects:
+                scope = "members"
+            elif scope == "{":
                 # Dictionary and object properties introduce values. A TypeScript
                 # object reached by the type walk below instead declares fields.
                 if not ts or re.search(r"(?:\breturn|\byield|\bdefault|[=(\[,:?])\s*$", text[:head.start()]):
                     scope = "object"
-            scopes.append((scope, pos))
+            scopes.append(scope)
             continue
         if head.group() in ")]}":
             while ternaries and ternaries[-1] == len(scopes):
@@ -8247,17 +8278,22 @@ def _decl_annotation_types(text, lang, source):
             following = _DECL_SPACE.match(text, pos).end()
             if text.startswith(":", following) and not _decl_strip_comments(source[pos:following], lang).strip():
                 continue
-            # A value conditional owns its colon at the same delimiter depth.
-            # Both branches of a conditional type remain type positions.
-            start = scopes[-1][1] if scopes else 0
-            if not re.search(r"\bextends\b[^;?]*$", text[start:head.start()]):
+            if head.start() not in conditional_questions:
+                # An optional method owns a return annotation after its parameters.
+                # A conditional in a class field initializer still owns its colon.
+                if scopes and scopes[-1] == "members" and re.search(
+                        r"[{;},\n]\s*(?:(?:public|private|protected|static|abstract|override)\s+)*"
+                        r"(?:[\w$]+|\[[^\]]+\])?\s*$", text[:head.start()]):
+                    args = _decl_after_type_params(text, following)
+                    if args is not None and text.startswith("(", args):
+                        continue
                 ternaries.append(len(scopes))
                 continue
         if head.group() == ":":
             if ternaries and ternaries[-1] == len(scopes):
                 ternaries.pop()
                 continue
-            parent = scopes[-1][0] if scopes else None
+            parent = scopes[-1] if scopes else None
             if not ts and parent == "[":
                 continue  # A slice bound is a value.
             if parent == "object" and not (ts and text[:head.start()].rstrip().endswith(")")):
@@ -8274,7 +8310,12 @@ def _decl_annotation_types(text, lang, source):
         while match := token.match(text, pos):
             word = match.group(1)
             pos = match.end()
-            if word == "<" and ts and not operand:
+            if ts and word == "?" and not closers and head.group() == "extends":
+                # The constraint walk skips balanced objects and type arguments,
+                # including their optional members and statement separators.
+                conditional_questions.add(match.start(1))
+                break
+            if word == "<" and ts and (not operand or previous == "new"):
                 # Angle-bracket arguments and bounds have their own scope-aware scan.
                 pos = _decl_group_end(text, pos - 1, 1)
                 if pos is None:
@@ -8297,7 +8338,8 @@ def _decl_annotation_types(text, lang, source):
                 operand = True
             elif ts and word == "=>" and previous == ")":
                 operand = True
-            elif operand and (word == "..." or (ts and word in ("readonly", "keyof", "typeof"))):
+            elif operand and word in prefixes:
+                previous = word
                 continue
             elif ts and operand and word == "import":
                 # An import type names an external module member. Resume after
@@ -8310,7 +8352,7 @@ def _decl_annotation_types(text, lang, source):
                     break
                 pos = import_members.match(text, after).end()
                 operand = False
-            elif operand and (word[0].isalpha() or word[0] == "_"):
+            elif operand and (word[0].isalpha() or word[0] == "_" or (ts and word[0] == "$")):
                 if ts and closers and (suffix := label.match(text, pos)):
                     pos = suffix.end()  # A tuple label or a function type's parameter name.
                     continue
@@ -8482,7 +8524,7 @@ def _decl_type_uses(code, lang):
     elif lang == "typescript":
         for match in re.finditer(r"\bnew\s+([A-Z]\w*)", cleaned):
             add(match.group(1), match.start(1), "ctor")
-        for match in re.finditer(r"\b(?:extends|implements)\s+([A-Z]\w*)", cleaned):
+        for match in re.finditer(r"\b(?:extends|implements)\s+([A-Z][\w$]*)", cleaned):
             add(match.group(1), match.start(1), "heritage")
         for match in re.finditer(r"=\s*([A-Z]\w*)\s*(?:;|$)", cleaned):
             add(match.group(1), match.start(1), "alias")
@@ -9789,7 +9831,7 @@ def todo_report(ctx):
                 if relative.endswith(".gitkeep") or relative in TEMPLATE_SCAFFOLDS:
                     continue
                 path = ctx.path(relative)
-                if not contained_file(path, ctx.app_root):
+                if path not in ctx.app_files:
                     continue
                 remaining.append(
                     "delete: %s (its targets %s are not listed)"
@@ -9815,7 +9857,7 @@ def todo_report(ctx):
                         "outside: %s (its real path leaves the app root)" % relative
                     )
                 continue
-            if not path.is_file() or os.path.islink(str(path)):
+            if path not in ctx.app_files:
                 if not scaffold:
                     remaining.append("missing: " + relative)
                 continue

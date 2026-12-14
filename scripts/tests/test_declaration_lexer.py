@@ -652,6 +652,16 @@ class DeclarationVisibilityTests(unittest.TestCase):
             ("typescript", "function read(x: [number?, MissingType?]): void {}"),
             ("typescript", "function read(x?: string | MissingType): void {}"),
             ("typescript", "type Read = { x? /* optional */ : string | MissingType };"),
+            ("typescript", "interface Hooks { onLoad?(): MissingType; }"),
+            ("typescript", "interface Hooks { onLoad?(): string | MissingType; }"),
+            ("typescript", "interface Hooks<T extends { id: string; }> { onLoad?<ItemType>(x: ItemType): MissingType; }"),
+            ("typescript", "type Box<T = string> = { fn?(): MissingType };"),
+            ("typescript", "type Select<T> = T extends { id?: string } ? string : MissingType;"),
+            ("typescript", "type Select<T> = T extends { id: string; } ? MissingType : string;"),
+            ("typescript", "type $Local = string; function read(x: $Local | MissingType): void {}"),
+            ("typescript", "type Local$Id = string; function read(x: Local$Id | MissingType): void {}"),
+            ("typescript", "function read(x: (new () => string) | MissingType): void {}"),
+            ("typescript", "function read(x: (abstract new <T>() => T) | MissingType): void {}"),
             ("typescript", 'function read(x: import("mod").Value | MissingType): void {}'),
             ("typescript", 'type Read = import("mod").Nested.Value<string> & MissingType;'),
             ("typescript", "type Box<T = string> = { value: MissingType };"),
@@ -666,6 +676,7 @@ class DeclarationVisibilityTests(unittest.TestCase):
             ("python", "def read() -> dict[str, MissingType]:\n    pass"),
             ("python", "def read(x:\n    str | MissingType):\n    pass"),
             ("python", "def read() -> tuple[Literal[0], MissingType]:\n    pass"),
+            ("python", "def read(x: tuple[*tuple[int, ...], MissingType]) -> None:\n    pass"),
         ):
             with self.subTest(code=code):
                 findings, _ = self.scan_targets(lang, "source", (), (code,), "")
@@ -676,6 +687,11 @@ class DeclarationVisibilityTests(unittest.TestCase):
             ("typescript", "function read(mask: number, ExtraBits: number) {\n"
              "  const value = { bits: mask | ExtraBits }; return { nested: value };\n}"),
             ("typescript", "type Box<T = string> = { value: T | string };"),
+            ("typescript", "interface Hooks { onLoad?(): string; }"),
+            ("typescript", "class Hooks { value = mask ? (mask) : mask | ExtraBits; }"),
+            ("typescript", "type Select<T> = T extends { id?: string; } ? string : number;"),
+            ("typescript", "function read(mask: number, ExtraBits: number) {\n"
+             "  return mask ? (mask) : mask | ExtraBits;\n}"),
             ("typescript", "function read(mask: number, ExtraBits: number) {\n"
              "  return mask ? 0 : mask | ExtraBits;\n}"),
             ("typescript", "function read<T extends number>(mask: T, ExtraBits: number) {\n"
@@ -2562,6 +2578,94 @@ class ManifestCoverageTests(unittest.TestCase):
         shutil.copyfile(scripts_dir.parent / check_config.REGISTRY_FILE, registry)
         shutil.copytree(scripts_dir.parent / "examples/library", app)
         return app, stack
+
+    def test_linked_override_is_checked_under_its_logical_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = self.fill_marker_fixture(Path(tmp))
+            (stack / "rust-sdk/design-rules").mkdir(parents=True)
+            relative = "product/overrides/rust-sdk/design-rules/extra.toml"
+            link = app / relative
+            link.parent.mkdir(parents=True)
+            (app / "drafts").mkdir()
+            marker = "confirm"
+            (app / "drafts/rule.txt").write_text(f"# [{marker}] undecided\nbroken = [", encoding="utf-8")
+            link.symlink_to("../../../../drafts/rule.txt")
+            ctx = check_config.Context(app, stack_root=stack)
+            for check in (check_config.check_toml_parse, check_config.check_overrides,
+                          check_config.check_confirm_markers):
+                with self.subTest(check=check.__name__):
+                    failures = check(ctx).failures
+                    self.assertTrue(any(line.startswith(relative + ":") for line in failures), failures)
+
+    def test_fill_markers_include_tooling_names_and_directory_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = self.fill_marker_fixture(Path(tmp))
+            names = ("product/.meta.json", "product/compliance/.gitkeep", "config/__pycache__/notes.md")
+            for name in names:
+                (app / name).parent.mkdir(parents=True, exist_ok=True)
+                (app / name).write_text("[fill] unanswered", encoding="utf-8")
+            private = app / "product/private"
+            private.mkdir()
+            scandir = os.scandir
+
+            def deny_private(path):
+                if Path(path) == private:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return scandir(path)
+
+            with mock.patch.object(os, "scandir", deny_private):
+                ctx = check_config.Context(app, stack_root=stack)
+                failures = check_config.check_fill_markers(ctx).failures
+            self.assertCountEqual([line.split(":")[0] for line in failures], [*names, "product/private"])
+            self.assertIn("Permission denied", "\n".join(failures))
+
+    def test_repo_script_comparison_refuses_links_before_reading(self):
+        for shipped in (False, True):
+            for directory in (False, True):
+                with self.subTest(shipped=shipped, directory=directory), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    stack, repo = root / "stack", root / "repo"
+                    source, copies = stack / "repo-scripts", repo / "scripts"
+                    external = root / "outside"
+                    for folder in (source, copies, external):
+                        folder.mkdir(parents=True)
+                        (folder / "rename.sh").write_bytes(b"same")
+                    ctx = check_config.Context(repo / "app", stack_root=stack)
+                    result = check_config.Result("registry")
+                    check_config.check_repo_scripts(ctx, result)
+                    self.assertFalse(result.failures)
+                    self.assertIn("1 byte-identical", result.notes[0])
+                    linked = source if shipped else copies
+                    (linked / "rename.sh").unlink()
+                    if directory:
+                        linked.rmdir()
+                        linked.symlink_to(external, target_is_directory=True)
+                    else:
+                        (linked / "rename.sh").symlink_to(external / "rename.sh")
+                    result = check_config.Result("registry")
+                    with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("read a link")):
+                        check_config.check_repo_scripts(ctx, result)
+                    self.assertTrue(result.failures)
+
+    def test_confirm_markers_require_explicit_open_status_and_accept_descriptions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = Path(tmp) / "app", Path(tmp) / "stack"
+            (app / "product").mkdir(parents=True)
+            stack.mkdir()
+            marker = "confirm"
+            ledger = app / "product/DECISIONS.md"
+            states = ("confirm-later", "deferred", "decided", "", "confirm-later-invalid")
+            rows = {f"P-{i}": state for i, state in enumerate(states, 1)}
+            ledger.write_text("".join(f"| {rid} | x | x | x | {state} |\n"
+                                      for rid, state in rows.items()), encoding="utf-8")
+            later, deferred = list(rows)[:2]
+            sample = app / "product/extra.toml"
+            sample.write_text("".join(f"# [{marker}] Python version ({rid})\n" for rid in rows) +
+                              f"# [{marker}] ({later}, {deferred})\n# [{marker}] missing [{marker}] ({later})\n",
+                              encoding="utf-8")
+            failures = check_config.check_confirm_markers(check_config.Context(app, stack_root=stack)).failures
+            self.assertEqual([line.split(":")[1] for line in failures], ["2", "3", "4", "5", "6", "7"])
+            self.assertIn("cites no ledger row", failures[-1])
 
     def test_fill_markers_scan_internal_file_links_and_refuse_unwalked_links(self):
         with tempfile.TemporaryDirectory() as tmp:
