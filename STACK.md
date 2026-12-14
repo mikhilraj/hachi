@@ -222,7 +222,11 @@ owes no product data, module, exemption or companion.
 | `contracts/callback-interfaces.toml` | `device_controller.methods`; `device_controller.errors.type` | 14 |
 | `contracts/rust-backend-routes.toml` | none; the file must exist when rust-backend is listed | 14 |
 | `contracts/rust-sdk-consent.toml`, `contracts/rust-sdk-modules.toml` | none; the rust-sdk prompts name them | 5 |
-| `contracts/kotlin-app-modules.toml`, `contracts/kotlin-sdk-modules.toml`, `contracts/swift-app-modules.toml`, `contracts/macos-app-modules.toml` | none; the target module rows | 12 |
+| `contracts/kotlin-app-modules.toml` | One `[[feature_modules]]` row per feature module. When both Kotlin targets are active, each row needs a `surfaces` array of names published in `kotlin-sdk-surfaces.toml`. | 12, 14 |
+| `contracts/kotlin-sdk-surfaces.toml` | `surfaces.list` is the array of published names when both Kotlin targets are active. | 14 |
+| `contracts/kotlin-sdk-kernel.toml` | `kernel.identifiers` matches `holds.kernel_ids` in `contract-inventory.toml`. The `kernel.value_names` string includes every identifier. | 14 |
+| `contracts/kotlin-sdk-modules.toml` | `[module_boundaries]` describes what each business module owns. | 12 (file) |
+| `contracts/swift-app-modules.toml`, `contracts/macos-app-modules.toml` | The target module rows. | 12 |
 | `contracts/watch-relay.json` | the snapshot fixture; delete its `_comments` block when filled | 14 |
 | `overrides/<target>/...` | optional; a `.toml` with `[metadata] rule_id` and a row in `compliance/<target>.md` | 15 |
 

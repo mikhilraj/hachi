@@ -178,6 +178,11 @@ check_rust() {
             }
             l = out
             gsub(/^[ \t]+|[ \t]+$/, "", l)
+            # A visibility modifier can be separated from its item by comments or newlines.
+            if (visibility != "" && l != "") {
+                l = visibility " " l
+                visibility = ""
+            }
             while (l != "") {
                 if (inuse) {
                     semi = index(l, ";")
@@ -189,6 +194,11 @@ check_rust() {
                     l = substr(l, semi + 1)
                     gsub(/^[ \t]+/, "", l)
                     continue
+                }
+                if (l ~ /^pub(\([^)]*\))?$/) {
+                    visibility = l
+                    visibility_line = FNR
+                    break
                 }
                 if (l ~ /^(pub(\([^)]*\))?[ \t]+)?mod[ \t]+(r#)?[A-Za-z_\200-\377][A-Za-z0-9_\200-\377]*[ \t]*;/) {
                     semi = index(l, ";")
@@ -222,6 +232,9 @@ check_rust() {
             }
         }
         END {
+            if (visibility != "" && !reported) {
+                print file ":" visibility_line ": " visibility
+            }
             if (attr_depth > 0 && !reported) {
                 print file ":0: unclosed Rust attribute"
             }

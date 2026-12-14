@@ -157,6 +157,7 @@ import argparse  # noqa: E402  (imported after the version guard on purpose)
 import os  # noqa: E402
 import posixpath  # noqa: E402
 import re  # noqa: E402
+import stat  # noqa: E402
 import tomllib  # noqa: E402
 from pathlib import Path  # noqa: E402
 from urllib.parse import urlparse  # noqa: E402
@@ -353,7 +354,7 @@ def sample_blocks(lines):
 # Folders whose text is commentary, not a generated marker site. Context.rel strips the stack
 # prefix, so the stack's own blueprint folder appears as _blueprints/. The checker itself is
 # skipped by name: it holds the marker patterns it looks for (L-140).
-MARKER_SCAN_EXCLUDED = ("_blueprints/", PRODUCT_DIR + "/_blueprints/", "cli/", "skills/")
+MARKER_SCAN_EXCLUDED = ("_blueprints/", PRODUCT_DIR + "/_blueprints/")
 MARKER_SCAN_SELF = "scripts/check_config.py"
 # Documentation that defines the markers is not a marker site: STACK.md and the onboarding plan
 # name [confirm] and [fill] to explain them, exactly as the checker holds the patterns it looks
@@ -2219,19 +2220,29 @@ def check_repo_scripts(ctx, result):
         )
         return
     files, compared, identical = [], 0, 0
-    for path in sorted(shipped.iterdir()):
+    try:
+        scripts = sorted(shipped.iterdir())
+    except OSError as error:
+        result.failures.append("%s/: cannot inspect: %s" % (REPO_SCRIPTS_DIR, error))
+        return
+    for path in scripts:
         relative = ctx.rel(path)
         if not contained_file(path, ctx.stack_root):
             result.failures.append("%s: is not a regular file" % relative)
             continue
         files.append(path.name)
         target = root / path.name
-        if target.is_symlink():
+        try:
+            mode = target.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # An app need not have copied every shipped script.
+        except OSError as error:
+            result.failures.append("scripts/%s: cannot inspect: %s" % (path.name, error))
+            continue
+        if stat.S_ISLNK(mode):
             result.failures.append("scripts/%s: refusing a symbolic link" % path.name)
             continue
-        if not target.exists():
-            continue
-        if not contained_file(target, root.parent):
+        if not stat.S_ISREG(mode) or not realpath_inside(target, root.parent):
             result.failures.append("scripts/%s: is not a regular file" % path.name)
             continue
         compared += 1
@@ -4608,6 +4619,17 @@ def ledger_statuses(ctx):
     return statuses
 
 
+def _following_citations(text):
+    """Match a direct list or the first parenthesised citation after a description."""
+    direct = re.match(r"\s+[LSP]-\d+(?:\s*,\s*[LSP]-\d+)*", text)
+    if direct:
+        return direct
+    for group in re.finditer(r"\([^()]*\)", text):
+        if LEDGER_CITE.search(group.group()):
+            return group
+    return None
+
+
 def marker_citations(line, match):
     """The ledger ids one marker cites, in order, without duplicates.
 
@@ -4621,14 +4643,17 @@ def marker_citations(line, match):
         return list(dict.fromkeys(ids))
     following = CONFIRM_MARKER.search(line, match.end())
     after = line[match.end():following.start() if following else None]
-    direct = re.match(r"\s+((?:L|S|P)-\d+)", after)
-    if direct:
-        return [direct.group(1)]
-    # A TOML comment may describe the open value before its parenthesised citation.
-    group = re.match(r"[^()]*\(([^)]*)\)", after)
-    if group:
-        return list(dict.fromkeys(LEDGER_CITE.findall(group.group(1))))
-    before = LEDGER_CITE.findall(line[max(0, match.start() - 45):match.start()])
+    citation = _following_citations(after)
+    if citation:
+        return list(dict.fromkeys(LEDGER_CITE.findall(citation.group())))
+    # A preceding id can belong to this marker only after the previous citation ends.
+    start = max(0, match.start() - 45)
+    previous = list(CONFIRM_MARKER.finditer(line, 0, match.start()))
+    if previous:
+        end = previous[-1].end()
+        prior = _following_citations(line[end:match.start()])
+        start = max(start, end + (prior.end() if prior else 0))
+    before = LEDGER_CITE.findall(line[start:match.start()])
     return [before[-1]] if before else []
 
 
@@ -4647,7 +4672,8 @@ def check_confirm_markers(ctx):
     files = 0
     per_row = {}
     stack_root = os.path.abspath(str(ctx.stack_root)) + os.sep
-    for path in ctx.files:
+    # The repository inventory omits bookkeeping files that can still contain product text.
+    for path in sorted(ctx.app_files.union(ctx.files)):
         relative = ctx.rel(path)
         physical = os.path.abspath(str(path))
         if in_example_app_layer(path, stack_root, ctx.app_root_str if ctx.split_app_root else None):
@@ -5621,6 +5647,9 @@ _DECL_TS_REGEX = re.compile(
     r"|[^/\\[\r\n\u2028\u2029])+/[a-zA-Z]*"
 )
 _DECL_TS_WORD = re.compile(r"[\w$]+")
+_DECL_TS_IDENTIFIER = r"[A-Za-z_$][\w$]*"
+_DECL_TS_TYPE_NAME = r"\$*[A-Z][\w$]*"
+_DECL_TS_EXTENDS = re.compile(r"(?<![\w$])extends(?![\w$])")
 _DECL_TS_NUMBER = re.compile(
     r"0(?:[xX][\da-fA-F](?:_?[\da-fA-F])*|[bB][01](?:_?[01])*|[oO][0-7](?:_?[0-7])*)n?"
     r"|(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?n?"
@@ -6835,12 +6864,12 @@ def _decl_enum_variants(body):
     return names
 
 
-def _decl_base_names(value, own_name):
+def _decl_base_names(value, own_name, name_pattern=r"[A-Z]\w*"):
     """The supertypes of an inheritance/conformance list, not the generic arguments."""
     names = set()
     value = re.split(r"\bwhere\b", value, maxsplit=1)[0]
     for part in _decl_split_top(value):
-        match = re.match(r"\s*([A-Z]\w*)", part)
+        match = re.match(r"\s*(" + name_pattern + ")", part)
         if match and match.group(1) != own_name:
             names.add(match.group(1))
     return names
@@ -7080,12 +7109,33 @@ def _decl_kotlin_members(body):
     return _decl_split_top("".join(pieces), ";}\n", expressions=True)
 
 
+def _decl_ts_body_start(text, name_end):
+    """Find a class or interface body beyond its type parameters and heritage clauses."""
+    pos = _decl_after_type_params(text, name_end)
+    if pos is None or text.startswith("{", pos):
+        return pos
+    if not re.match(r"(?:extends|implements)\b", text[pos:]):
+        return None
+    while pos < len(text):
+        if text[pos] == "{":
+            return pos
+        if text[pos] in ";}":
+            break
+        if text[pos] in "<([":
+            pos = _decl_group_end(text, pos, 1)
+            if pos is None:
+                break
+        else:
+            pos += 1
+    return None
+
+
 def _decl_typescript_members(declaration, body):
     """Collect required interface signatures and public instance implementations."""
     interface = declaration.kind == "interface"
     field = re.compile(
         r"\s*(?P<modifiers>(?:(?:public|private|protected|readonly|static|abstract|override|async|get|accessor)\s+)*)"
-        r"(?P<name>\w+)\s*(?P<optional>\??)!?\s*(?=[:(<=])"
+        r"(?P<name>" + _DECL_TS_IDENTIFIER + r")\s*(?P<optional>\??)!?\s*(?=[:(<=])"
     )
 
     def collect(part, *, parameter=False):
@@ -7114,7 +7164,7 @@ def _decl_typescript_members(declaration, body):
             callable_member = "get" not in modifiers
         else:
             callable_member = bool(re.search(
-                r"(?:^:|=)\s*(?:async\s+)?(?:<[^>]+>\s*)?(?:\([^)]*\)|\w+)\s*(?::[^=]+)?=>",
+                r"(?:^:|=)\s*(?:async\s+)?(?:<[^>]+>\s*)?(?:\([^)]*\)|" + _DECL_TS_IDENTIFIER + r")\s*(?::[^=]+)?=>",
                 part[pos:],
             ))
         member_kind = "method" if callable_member else "property"
@@ -7154,13 +7204,14 @@ def _decl_parse(code, lang):
             r"\b(?:pub(?:\([^)]*\))?\s+)?(?P<kind>struct|enum|trait|union|type)\s+(?P<name>[A-Z]\w*)"
         )
     elif lang == "typescript":
+        name_group = r"(?P<name>" + _DECL_TS_TYPE_NAME + ")"
         patterns.append(
-            r"\b(?:export\s+)?(?:declare\s+)?(?:abstract\s+)?"
-            r"(?P<kind>class|interface|enum|namespace)\s+(?P<name>[A-Z][\w$]*)"
+            r"(?<![\w$])(?:export\s+)?(?:declare\s+)?(?:abstract\s+)?"
+            r"(?P<kind>class|interface|enum|namespace)\s+" + name_group
         )
-        patterns.append(r"\b(?:export\s+)?type\s+(?P<name>[A-Z][\w$]*)\s*(?:<[^>]*>)?\s*=")
+        patterns.append(r"(?<![\w$])(?:export\s+)?type\s+" + name_group + r"\s*(?:<[^>]*>)?\s*=")
         patterns.append(
-            r"\b(?:export\s+)?(?:default\s+)?(?:const|let|var|function|class)\s+(?P<name>[A-Z][\w$]*)"
+            r"(?<![\w$])(?:export\s+)?(?:default\s+)?(?:const|let|var|function)\s+" + name_group
         )
     elif lang == "c":
         patterns.append(r"\b(?P<kind>struct|enum|union)\s+(?P<name>[A-Z]\w*)")
@@ -7354,16 +7405,19 @@ def _decl_parse(code, lang):
                         body, opened, ended = _decl_brace_body(cleaned, brace_pos)
                         declaration.body = body
                         declaration.start, declaration.end = opened, ended
+            elif lang == "typescript" and kind in ("class", "interface"):
+                opened = _decl_ts_body_start(cleaned, match.end())
+                if opened is not None:
+                    body, opened, ended = _decl_brace_body(cleaned, opened)
+                    declaration.body = body
+                    declaration.start, declaration.end = opened, ended
+                    start = _decl_after_type_params(cleaned, match.end())
+                    for bases in re.split(r"\b(?:extends|implements)\b", cleaned[start:opened])[1:]:
+                        declaration.bases |= _decl_base_names(bases, name, _DECL_TS_TYPE_NAME)
             elif kind not in ("typealias", "type"):
                 body, opened, ended = _decl_brace_body(cleaned, match.end())
                 declaration.body = body
                 declaration.start, declaration.end = opened, ended
-                if lang == "typescript" and kind in ("class", "interface"):
-                    header = cleaned[match.end():opened]
-                    start = _decl_after_type_params(header, 0)
-                    if start is not None:
-                        for bases in re.split(r"\b(?:extends|implements)\b", header[start:])[1:]:
-                            declaration.bases |= _decl_base_names(bases, name)
             declaration.inits = []
             if lang == "swift":
                 init_labels, init_required = [], set()
@@ -7790,7 +7844,8 @@ def _decl_snippets(path, rel, target, target_langs):
 
 
 def _decl_type_ok(name, lang, extra=()):
-    if not name or not name[0].isupper():
+    initial = name.lstrip("$") if lang == "typescript" and name else name
+    if not initial or not initial[0].isupper():
         return False
     if name.isupper() and name not in extra:
         return False
@@ -8091,16 +8146,39 @@ def _decl_staff_binding_sources(targets, languages, edges, declarations):
     return sources
 
 
-def _decl_generic_scope_end(text, start, lang):
+def _decl_ts_signature_tail(text, opening):
+    """Position after a balanced parameter list, before its arrow or return annotation."""
+    if text.startswith("(", opening):
+        end = _decl_group_end(text, opening, 1)
+        if end is not None:
+            return _DECL_SPACE.match(text, end).end()
+    return None
+
+
+def _decl_generic_scope_end(text, start, lang, *, arrow=False):
     """End a parameter binding at its body, or at the end of a bodyless signature."""
-    heritage = lang == "typescript" and re.match(r"\s*(?:extends|implements)\b", text[start:])
+    ts = lang == "typescript"
+    heritage = ts and re.match(r"\s*(?:extends|implements)\b", text[start:])
+    type_alias = ts and text.startswith("=", _DECL_SPACE.match(text, start).end())
     i = start
+    conditionals = 0
     while i < len(text):
         ch = text[i]
+        if arrow:
+            # A function type used as a constraint ends at the outer question mark.
+            # A conditional in its own return type still belongs to the signature.
+            if _DECL_TS_EXTENDS.match(text, i):
+                conditionals += 1
+            if (ch == ">" and text[i - 1] != "=") or (ch in "?:" and not conditionals):
+                return i
+            if ch == ":":
+                conditionals -= 1
         if ch == "{":
             end = _decl_brace_body(text, i)[2]
-            if lang == "typescript" and text[start:i].rstrip().endswith(":"):
-                # An object return annotation can precede a body or arrow.
+            if type_alias or (ts and text[start:i].rstrip().endswith(":")) or (
+                arrow and text[end:].lstrip().startswith(("|", "&", "extends "))
+            ):
+                # Object types in aliases and return annotations can precede more types.
                 i = end
                 continue
             return end
@@ -8109,12 +8187,13 @@ def _decl_generic_scope_end(text, start, lang):
             if after is not None:
                 i = after
                 continue
-        if ch in ";})]" or (lang == "typescript" and ch == "," and not heritage):
+        if ch in ";})]" or (ts and ch == "," and not heritage):
             return i
         if ch == "\n":
             before = text[start:i].rstrip()
             rest = text[i + 1:].lstrip()
             if not (before.endswith((":", ",", "=", "->", "=>", "where", "extends", "implements"))
+                    or (ts and (before.endswith(("|", "&", "?")) or rest.startswith(("|", "&", "?", ":"))))
                     or re.match(r"(?:[{:=(]|->|where\b|extends\b|implements\b|throws\b|async\b)", rest)
                     or (not before and lang == "kotlin" and re.match(r"\w+\s*\(", rest))):
                 return i
@@ -8128,11 +8207,13 @@ def _decl_generic_types(cleaned, lang):
     if lang not in ("swift", "kotlin", "rust", "typescript"):
         return params, uses
     identifier = _DECL_KOTLIN_SEGMENT if lang == "kotlin" else r"[A-Za-z_]\w*"
-    if lang == "typescript":
-        identifier = r"[A-Za-z_$][\w$]*"
-    token = re.compile(r"(?<![\w`])" + identifier)
+    ts = lang == "typescript"
+    if ts:
+        identifier = _DECL_TS_IDENTIFIER
+    boundary = r"(?<![\w$])" if ts else r"(?<![\w`])"
+    token = re.compile(boundary + identifier)
     # A declaration binds only the leading name of each top-level parameter.
-    # A nested list in a bound or a default type is entirely made of uses.
+    # Nested function signatures can introduce their own parameters inside a type list.
     # A keyword in one language can be a callable name in another, e.g.
     # init<First, Second>() is an ordinary call in Kotlin or TypeScript.
     named, anonymous = {
@@ -8144,7 +8225,7 @@ def _decl_generic_types(cleaned, lang):
     head = r"(?:" + named + r")\s+" + identifier
     if anonymous:
         head += "|" + anonymous
-    header = re.compile(r"\b(?:" + head + r")\s*<")
+    header = re.compile(boundary + r"(?:" + head + r")\s*<")
     declarations = {match.end() - 1: match for match in header.finditer(cleaned)}
     extension_scopes = {}
     if lang == "swift":
@@ -8152,9 +8233,9 @@ def _decl_generic_types(cleaned, lang):
             extension_scopes.setdefault(owner, []).append((opened, ended))
     parameter = re.compile(r"\s*(?:(?:in|out|reified|const|each)\s+)*(" + identifier + r")")
     end = 0
-    for opening in re.finditer(r"<(?![<=])", cleaned):
+    for opening in re.finditer(r"<(?!=)" if ts else r"<(?![<=])", cleaned):
         pos = opening.start()
-        if pos < end:
+        if pos < end and not ts:
             continue
         after = _decl_group_end(cleaned, pos, 1)
         if after is None:
@@ -8163,12 +8244,13 @@ def _decl_generic_types(cleaned, lang):
         following = _DECL_SPACE.match(cleaned, after).end()
         has_args = cleaned.startswith("(", following)
         declaration = pos in declarations
-        if lang == "typescript" and has_args:
+        arrow = False
+        if ts and has_args:
             # Generic methods and arrow functions need no 'function' keyword.
-            params_end = _decl_group_end(cleaned, following, 1)
-            if params_end is not None:
-                tail = _DECL_SPACE.match(cleaned, params_end).end()
-                if cleaned.startswith("=>", tail) or (
+            tail = _decl_ts_signature_tail(cleaned, following)
+            if tail is not None:
+                arrow = cleaned.startswith("=>", tail)
+                if arrow or (
                     cleaned.startswith(":", tail) and prefix.endswith(("=", ":", "(", ","))
                 ) or (
                     cleaned.startswith(("{", ":"), tail)
@@ -8176,28 +8258,31 @@ def _decl_generic_types(cleaned, lang):
                 ):
                     declaration = True
         if not declaration:
-            if not re.search(r"(?:\b[A-Za-z_]\w*|`[^`\n]+`|::)$", prefix):
+            if pos < end or not re.search(r"(?:" + token.pattern + r"|::)$", prefix):
                 continue
             # A spaced comparison such as 'a < value && b > limit' has no type list.
-            if cleaned[pos - 1].isspace() and re.search(r"\b[a-z_]\w*$", prefix) and not has_args:
+            lower = r"(?<![\w$])\$*[a-z_][\w$]*$" if ts else r"\b[a-z_]\w*$"
+            if cleaned[pos - 1].isspace() and re.search(lower, prefix) and not has_args:
                 continue
-        end = after
         if declaration:
-            scopes = [(pos, _decl_generic_scope_end(cleaned, end, lang))]
+            scopes = [(pos, _decl_generic_scope_end(cleaned, after, lang, arrow=arrow))]
             if extension_scopes:
                 owner = re.match(r"(?:class|struct|enum|actor|protocol)\s+(\w+)", declarations[pos].group())
                 if owner:
                     scopes.extend(extension_scopes.get(owner.group(1), ()))
-            args = cleaned[pos + 1:end - 1]
+            args = cleaned[pos + 1:after - 1]
             if lang == "rust":
                 args = re.sub(r"'\w+", "", args)
             for part in _decl_split_top(args):
                 bound = parameter.match(part)
                 if bound:
                     params.setdefault(bound.group(1).strip("`"), []).extend(scopes)
+        if pos < end:
+            continue  # The enclosing list already collected these uses.
+        end = after
         for match in token.finditer(cleaned, pos + 1, end - 1):
             name = match.group().strip("`")
-            if not name[:1].isupper():
+            if not _decl_type_ok(name, lang):
                 continue
             # As in a top-level type annotation, a qualified path names its root.
             # A nested argument of that path is a new, independent type position.
@@ -8219,9 +8304,9 @@ def _decl_annotation_types(text, lang, source):
     ts = lang == "typescript"
     identifier = _DECL_TS_WORD.pattern if ts else r"\w+"
     prefixes = _DECL_TS_PREFIX_OPERATORS | {"...", "abstract", "new"} if ts else {"...", "*"}
-    starts = r"\btype\s+" + identifier + r"\s*(?:=|(?P<generic><))"
+    starts = (r"(?<![\w$])" if ts else r"\b") + r"type\s+" + identifier + r"\s*(?:=|(?P<generic><))"
     if ts:
-        starts += r"|(?<!:):(?!:)|\b(?:as|satisfies|is)\s+|\bextends\b"
+        starts += r"|(?<!:):(?!:)|(?<![\w$])(?:as|satisfies|is)\s+|" + _DECL_TS_EXTENDS.pattern
         starts += r"|(?<!\?)\?(?!\s*[,\]])"
     else:
         starts += r"|->|:\s*TypeAlias\s*=|(?<!:):(?!:)"
@@ -8237,12 +8322,10 @@ def _decl_annotation_types(text, lang, source):
     type_objects = set()
     conditional_questions = set()
     if ts:
-        for declaration in re.finditer(r"\b(?:interface|class)\s+[\w$]+", text):
-            start = _decl_after_type_params(text, declaration.end())
-            if start is not None:
-                body = re.match(r"(?:(?:extends|implements)\b[^{};]*)?\{", text[start:])
-                if body:
-                    type_objects.add(start + body.end() - 1)
+        for declaration in re.finditer(r"(?<![\w$])(?:interface|class)\s+" + _DECL_TS_IDENTIFIER, text):
+            body = _decl_ts_body_start(text, declaration.end())
+            if body is not None:
+                type_objects.add(body)
     for head in re.finditer(starts + r"|[(){}\[\]]", text):
         pos = head.end()
         if head.group("generic"):
@@ -8315,11 +8398,15 @@ def _decl_annotation_types(text, lang, source):
                 # including their optional members and statement separators.
                 conditional_questions.add(match.start(1))
                 break
-            if word == "<" and ts and (not operand or previous == "new"):
+            if word == "<" and ts:
                 # Angle-bracket arguments and bounds have their own scope-aware scan.
                 pos = _decl_group_end(text, pos - 1, 1)
                 if pos is None:
                     break
+                if operand and previous != "new":
+                    tail = _decl_ts_signature_tail(text, _DECL_SPACE.match(text, pos).end())
+                    if tail is None or not text.startswith("=>", tail):
+                        break
             elif word == "{" and ts and operand:
                 type_objects.add(pos - 1)
                 pos = _decl_brace_body(text, pos - 1)[2]
@@ -8374,7 +8461,7 @@ def _decl_type_uses(code, lang):
     module_bindings = set()
     if lang == "typescript":
         for match in re.finditer(
-            r"(?m)^\s*import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\b", cleaned
+            r"(?m)^\s*import\s+\*\s+as\s+(" + _DECL_TS_IDENTIFIER + r")\s+from\b", cleaned
         ):
             module_bindings.add(match.group(1))
     elif lang == "python":
@@ -8389,7 +8476,7 @@ def _decl_type_uses(code, lang):
     def add(name, position, context):
         if any(start <= position < end for start, end in generic_params.get(name, ())):
             return
-        if name in module_bindings:
+        if name in module_bindings and context != "import":
             return
         if not _decl_type_ok(name, lang):
             return
@@ -8522,28 +8609,35 @@ def _decl_type_uses(code, lang):
         for match in re.finditer(r"\btype\s+\w+\s*=\s*([A-Z]\w*)", cleaned):
             add(match.group(1), match.start(1), "type")
     elif lang == "typescript":
-        for match in re.finditer(r"\bnew\s+([A-Z]\w*)", cleaned):
-            add(match.group(1), match.start(1), "ctor")
-        for match in re.finditer(r"\b(?:extends|implements)\s+([A-Z][\w$]*)", cleaned):
-            add(match.group(1), match.start(1), "heritage")
-        for match in re.finditer(r"=\s*([A-Z]\w*)\s*(?:;|$)", cleaned):
-            add(match.group(1), match.start(1), "alias")
-        for match in re.finditer(r"(?<!\w)<([A-Z]\w*)[\s/>]", cleaned):
-            add(match.group(1), match.start(1), "jsx")
-        for match in re.finditer(r"</([A-Z]\w*)>", cleaned):
-            add(match.group(1), match.start(1), "jsx")
+        type_name = "(" + _DECL_TS_TYPE_NAME + ")"
+        # An import alias binds the local name. Check the original at the import site.
+        specifier = re.compile(
+            r"(?:^|,)\s*(?:type\s+)?(" + _DECL_TS_IDENTIFIER + r")(?:\s+as\s+(" + _DECL_TS_IDENTIFIER + r"))?"
+        )
         for match in re.finditer(r"(?m)^\s*import\s+(?:type\s+)?\{([^}]*)\}\s+from", cleaned):
-            for token in re.finditer(r"\b([A-Z]\w*)", match.group(1)):
+            for token in specifier.finditer(match.group(1)):
                 add(token.group(1), match.start(1) + token.start(1), "import")
-        for match in re.finditer(r"(?m)^\s*import\s+(?:type\s+)?(\w+)\s+from", cleaned):
+                if token.group(2):
+                    module_bindings.add(token.group(2))
+        for match in re.finditer(r"(?m)^\s*import\s+(?:type\s+)?" + type_name + r"\s+from", cleaned):
             add(match.group(1), match.start(1), "import")
-        for match in re.finditer(r"(?<!\.)\b([A-Z]\w*)\s*\(", cleaned):
-            if not skip_call(match.start(1)):
+        for match in re.finditer(r"(?<![\w$])new\s+" + type_name, cleaned):
+            add(match.group(1), match.start(1), "ctor")
+        for match in re.finditer(r"(?<![\w$])(?:extends|implements)\s+" + type_name, cleaned):
+            add(match.group(1), match.start(1), "heritage")
+        for match in re.finditer(r"=\s*" + type_name + r"\s*(?:;|$)", cleaned):
+            add(match.group(1), match.start(1), "alias")
+        for match in re.finditer(r"(?<![\w$])<" + type_name + r"[\s/>]", cleaned):
+            add(match.group(1), match.start(1), "jsx")
+        for match in re.finditer(r"</" + type_name + r">", cleaned):
+            add(match.group(1), match.start(1), "jsx")
+        for match, _ in _decl_constructor_calls(cleaned, r"(?<!\$)" + _DECL_TS_TYPE_NAME):
+            if match.start(1) not in used_positions and not skip_call(match.start(1)):
                 add(match.group(1), match.start(1), "call")
         # A static call on a type (`AudioEncoder.isConfigSupported(`) is a use of the receiver;
         # `add` drops a name a namespace import binds, because that name is a module.
         for match in re.finditer(
-            r"(?<![.\w])([A-Z]\w*)(\s*)\.\s*[a-z_]\w*\s*(?:<[^<>\n]*>)?\s*\(", cleaned
+            r"(?<![.\w$])" + type_name + r"(\s*)\.\s*[a-z_$][\w$]*\s*(?:<[^<>\n]*>)?\s*\(", cleaned
         ):
             # A masked regex can have its own .test(), immediately after a UMD declaration.
             gap = code[match.start(2):match.end(2)]

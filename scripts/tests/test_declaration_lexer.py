@@ -658,6 +658,19 @@ class DeclarationVisibilityTests(unittest.TestCase):
             ("typescript", "type Box<T = string> = { fn?(): MissingType };"),
             ("typescript", "type Select<T> = T extends { id?: string } ? string : MissingType;"),
             ("typescript", "type Select<T> = T extends { id: string; } ? MissingType : string;"),
+            ("typescript", "type Choose<T> = T extends <U>(x: U) => U ? MissingType : never;"),
+            ("typescript", "type Choose<T> = T extends <U>(x: U) => U ? string : MissingType;"),
+            ("typescript", "type Choose<T> = T extends (x: string) => string ? string : MissingType;"),
+            ("typescript", "type Mapper = <T>(value: T) => MissingType;"),
+            ("typescript", "function read(x: (<T>(y: T) => T) | MissingType): void {}"),
+            ("typescript", "type Mapper = <Item extends { id: string }>(x: Item) => Item | MissingType;"),
+            ("typescript", "type Mapper = (<MissingType>(x: MissingType) => MissingType) | MissingType;"),
+            ("typescript", "type Choose<T> = T extends <MissingType>(x: MissingType) => MissingType "
+             "? MissingType : never;"),
+            ("typescript", "type Mapper = Array<<Item>(x: Item) => Item | MissingType>;"),
+            ("typescript", "type Mapper = <Item extends MissingType>(x: Item) => Item;"),
+            ("typescript", "type Choose<Input> = Input extends <Item>(x: Item) => {id: Item} "
+             "? Input : MissingType;"),
             ("typescript", "type $Local = string; function read(x: $Local | MissingType): void {}"),
             ("typescript", "type Local$Id = string; function read(x: Local$Id | MissingType): void {}"),
             ("typescript", "function read(x: (new () => string) | MissingType): void {}"),
@@ -682,12 +695,55 @@ class DeclarationVisibilityTests(unittest.TestCase):
                 findings, _ = self.scan_targets(lang, "source", (), (code,), "")
                 self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "MissingType")])
 
+    def test_typescript_heritage_skips_balanced_arguments(self):
+        for header, method in (
+            ("interface Hooks extends Parent<{ id: string }>", "onLoad?"),
+            ("interface Hooks extends Parent<{ id: string }>", "onLoad"),
+            ("interface Hooks extends Parent<string>", "onLoad?"),
+            ("interface Hooks extends Parent<Array<{ id: string; fn: () => number }>>", "onLoad?"),
+            ("class Hooks implements Parent<{ id: string }>", "onLoad?"),
+        ):
+            with self.subTest(header=header, method=method):
+                code = f"interface Parent<T> {{}}\n{header} {{\n    {method}(): MissingType;\n}}"
+                findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+                self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "MissingType")])
+                hooks = next(d for d in check_config._decl_parse(code, "typescript") if d.name == "Hooks")
+                self.assertIn("onLoad", hooks.members)
+
+    def test_typescript_dollar_identifiers_resolve_as_whole_names(self):
+        for name in ("Local", "Local$id", "$Local", "Local$"):
+            with self.subTest(name=name):
+                code = f"class {name} {{}}\nconst ok = new {name}();"
+                findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+                self.assertEqual(findings, [])
+        for use in ("new NAME()", "NAME()", "NAME<string>()", "NAME.make$one()", "NAME.$load()",
+                    "let x: NAME", "let x: Array<NAME>", "class Child extends NAME {}",
+                    "import { NAME } from 'mod'", "import NAME from 'mod'",
+                    "import { NAME as $Renamed } from 'mod';\nnew $Renamed()"):
+            for name in ("Local$missing", "$Local"):
+                with self.subTest(use=use, name=name):
+                    code = "class Local {}\n" + use.replace("NAME", name) + ";"
+                    findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+                    self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", name)])
+                    declared = f"class {name} {{}}\n" + use.replace("NAME", name) + ";"
+                    findings, _ = self.scan_targets("typescript", "source", (), (declared,), "")
+                    self.assertEqual(findings, [])
+
     def test_object_values_and_suite_bodies_are_not_annotations(self):
         for lang, code in (
             ("typescript", "function read(mask: number, ExtraBits: number) {\n"
              "  const value = { bits: mask | ExtraBits }; return { nested: value };\n}"),
             ("typescript", "type Box<T = string> = { value: T | string };"),
             ("typescript", "interface Hooks { onLoad?(): string; }"),
+            ("typescript", "type Choose<T> = T extends <Item>(x: Item) => Item ? string : number;"),
+            ("typescript", "type Choose<Input> = Input extends <Item>(x: Item) => Item ? Input : never;"),
+            ("typescript", "type Choose<Input> = Input extends (x: string) => string ? Input : never;"),
+            ("typescript", "type Mapper = <Item>(x: Item) => Item extends number ? Item : never;"),
+            ("typescript", "type Mapper = <Item>(x: Item) => { id: Item }\n | Item;"),
+            ("typescript", "type Mapper = <$Item>(value: $Item) => $Item;"),
+            ("typescript", "type Mapper = Array<<Item>(x: Item) => Item>;"),
+            ("typescript", "import * as $Local from 'mod';\n$Local.load();"),
+            ("typescript", "const local$Thing = () => 1; local$Thing();"),
             ("typescript", "class Hooks { value = mask ? (mask) : mask | ExtraBits; }"),
             ("typescript", "type Select<T> = T extends { id?: string; } ? string : number;"),
             ("typescript", "function read(mask: number, ExtraBits: number) {\n"
@@ -1605,8 +1661,15 @@ class RepositoryScriptTests(unittest.TestCase):
                             (path.parent if parent else path).unlink()
 
     def test_rust_reexport_can_start_its_tree_on_the_next_line(self):
-        self.write_files({"sdk/src/mod.rs": "pub use\n    {std::fmt, std::io};\n"})
+        self.write_files({"sdk/src/mod.rs": "pub use\n    {std::fmt, std::io};\n"
+                          "pub use crate::One;\npub\nuse crate::Two;\n"
+                          "pub(crate) // exported here\n\nuse crate::Three;\n"})
         self.check_script("check_module_files.sh", 0)
+        self.write_files({"sdk/src/mod.rs": "pub\nuse crate::Two; fn bad() {}\n",
+                          "sdk/src/lib.rs": "pub\nfn bad() {}\n"})
+        lines = self.check_script("check_module_files.sh", 1)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all("fn bad()" in line for line in lines))
 
     def test_rename_scans_only_hosts_in_indented_multiline_urls(self):
         self.write_files({
@@ -2619,6 +2682,48 @@ class ManifestCoverageTests(unittest.TestCase):
             self.assertCountEqual([line.split(":")[0] for line in failures], [*names, "product/private"])
             self.assertIn("Permission denied", "\n".join(failures))
 
+    def test_optional_repo_scripts_distinguish_missing_and_inaccessible_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stack, repo = Path(tmp) / "stack", Path(tmp) / "repo"
+            source, copies = stack / "repo-scripts", repo / "scripts"
+            source.mkdir(parents=True)
+            (source / "rename.sh").write_bytes(b"shipped")
+            repo.mkdir()
+            ctx = check_config.Context(repo / "app", stack_root=stack)
+
+            def compare():
+                result = check_config.Result("registry")
+                check_config.check_repo_scripts(ctx, result)
+                return result.failures
+
+            self.assertEqual(compare(), [])
+            copies.write_bytes(b"not a directory")
+            self.assertEqual(compare(), [])
+            copies.unlink()
+            copies.mkdir()
+            self.assertEqual(compare(), [])
+            (copies / "rename.sh").write_bytes(b"different")
+            copies.chmod(0o755)
+            self.assertIn("differs from", compare()[0])
+            if os.geteuid() != 0:
+                copies.chmod(0)
+                try:
+                    failures = compare()
+                    self.assertIn("scripts/rename.sh: cannot inspect", failures[0])
+                    self.assertIn("Permission denied", failures[0])
+                finally:
+                    copies.chmod(0o755)
+            self.assertIn("differs from", compare()[0])
+            original = Path.lstat
+
+            def fail_inspection(path):
+                if path == copies / "rename.sh":
+                    raise OSError(5, "Input/output error", str(path))
+                return original(path)
+
+            with mock.patch.object(Path, "lstat", fail_inspection):
+                self.assertIn("Input/output error", compare()[0])
+
     def test_repo_script_comparison_refuses_links_before_reading(self):
         for shipped in (False, True):
             for directory in (False, True):
@@ -2646,6 +2751,54 @@ class ManifestCoverageTests(unittest.TestCase):
                     with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("read a link")):
                         check_config.check_repo_scripts(ctx, result)
                     self.assertTrue(result.failures)
+
+    def confirmation_fixture(self, root):
+        app, stack = root / "app", root / "stack"
+        (app / "product/compliance").mkdir(parents=True)
+        (stack / "_blueprints").mkdir(parents=True)
+        (stack / "_blueprints/DECISIONS.md").write_text(
+            "| L-125 | x | x | x | confirm-later |\n| L-38 | x | x | x | deferred |\n"
+            "| L-01 | x | x | x | decided |\n", encoding="utf-8")
+        return app, stack
+
+    def test_confirmation_markers_include_hidden_product_files_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = self.confirmation_fixture(Path(tmp))
+            names = ("product/.meta.json", "product/notes.json", "product/compliance/.gitkeep",
+                     "product/ordinary.md", "product/.DS_Store", "product/.hidden/notes.txt")
+            marker = "confirm"
+            for name in (*names, "product/_blueprints/notes.md", "product/DECISIONS.md", "config/notes.md"):
+                path = app / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('{"comment":"[' + marker + '] (L-38)"}', encoding="utf-8")
+            failures = check_config.check_confirm_markers(check_config.Context(app, stack_root=stack)).failures
+            self.assertCountEqual([line.split(":")[0] for line in failures], names)
+            self.assertTrue(all("L-38, a deferred row" in line for line in failures))
+
+    def test_confirmation_citations_belong_to_one_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = self.confirmation_fixture(Path(tmp))
+            marker = "confirm"
+            rows = (
+                f"[{marker}] L-125, L-38",
+                f"[{marker}] L-125, L-01",
+                f"[{marker}] (L-125, L-38)",
+                f"[{marker}] (L-125) followed by [{marker}]",
+                f"[{marker}] missing [{marker}] (L-125)",
+                f"[{marker}] Python (minor) (L-125)",
+                f"[{marker}] L-125 followed by [{marker}]",
+                f"[{marker}] L-125, L-38, L-01, L-38",
+                f"L-125 [{marker}]",
+                f"[{marker}] L-125, L-125",
+                f"[{marker}] (L-125) and [{marker}] (L-125)",
+            )
+            (app / "product/notes.md").write_text("\n".join(rows), encoding="utf-8")
+            failures = check_config.check_confirm_markers(check_config.Context(app, stack_root=stack)).failures
+            self.assertEqual([(int(line.split(":")[1]), line.split("cites ")[1]) for line in failures], [
+                (1, "L-38, a deferred row"), (2, "L-01, a decided row"), (3, "L-38, a deferred row"),
+                (4, "no ledger row"), (5, "no ledger row"), (7, "no ledger row"),
+                (8, "L-38, a deferred row"), (8, "L-01, a decided row"),
+            ])
 
     def test_confirm_markers_require_explicit_open_status_and_accept_descriptions(self):
         with tempfile.TemporaryDirectory() as tmp:

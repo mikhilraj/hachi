@@ -49,9 +49,11 @@ How to read this file:
 
 ---
 
-## 3. Expected file counts
+## 3. Current and historical file counts
 
-Taken from `check_config.py --all`'s `inventory` lines on 5th-Nov-2026, one per generated folder. The cited blueprint section stays the authority for the shape of its folder; when an inventory changes, its blueprint changes first and this table follows.
+For current counts, compare the `inventory` lines from `check_config.py --all` with the [structure index](structures/README.md). The cited blueprint section governs the shape of each folder. When that shape changes, update the blueprint first and regenerate the structure maps after changing the tree.
+
+The table below records the checker output on 5th-Nov-2026 for historical reference.
 
 | Target folder | Source | folder-structures | design-rules | code-structures | comment-structures | compliance | Total | Compliance rows |
 |---|---|---:|---:|---:|---:|---:|---:|---|
@@ -74,7 +76,7 @@ Taken from `check_config.py --all`'s `inventory` lines on 5th-Nov-2026, one per 
 
 L-110 (the target registry and the explicit rule scope) adds keys and tables to `stack/_cross_target/`, no file: it stays at 31 files and 20 rows.
 
-The sixteen folders this table counts hold 4,511 files: the sum of the checker's `inventory` lines (31 + 781 + 606 + 493 + 253 + 174 + 67 + 272 + 135 + 449 + 291 + 147 + 127 + 287 + 185 + 213), besides `config/`, `stack/_blueprints/`, `scripts/` and `README.md`. c-lib's 174 files include the 64 config files of `c-lib.md` §7.8, generated now under L-82 as amended on 5th-Nov-2026; only c-lib's native code waits for the first hot-path admission. `check_config.py` prints an `inventory` line per generated folder, sub-folder by sub-folder, to compare with this table.
+The sixteen folders held 4,511 files on that date. The 174 c-lib files included the 64 config files of `c-lib.md` §7.8 generated under L-82 as amended on 5th-Nov-2026. Only c-lib's native code waits for the first hot-path admission.
 
 ---
 
@@ -174,7 +176,7 @@ Each is a deferred ledger row. How a pin is chosen: read the tool's official rel
 A step is done when all of these hold:
 
 1. `check_config.py` passes with the step's folder generated, every earlier folder still passing.
-2. Its `inventory` line equals the step's row of §3, sub-folder by sub-folder.
+2. Its `inventory` line matches the current [structure index](structures/README.md), sub-folder by sub-folder. Account for any change from the previous inventory against the target blueprint.
 3. Every confirm-later row the target gates has its marker, and every marker passes check 16 (`confirm-markers`): it cites an existing confirm-later row, and no marker cites a decided row (§5).
 4. The depth review against the blueprint's §8 reference files is done: each generated file has the sections and density of its reference.
 5. The blueprint's §7 inventory has been read against the generated tree, and anything the step could not generate is reported with its reason.
