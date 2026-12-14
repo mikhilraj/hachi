@@ -1205,6 +1205,9 @@ impl StdoutMonitor {
 struct DarwinStream {
     file: std::fs::File,
     queue: Mutex<std::os::fd::OwnedFd>,
+    // A second kqueue, so a writer can block for room without the queue lock
+    // that the disconnect check needs.
+    waiter: std::os::fd::OwnedFd,
     local: bool,
 }
 
@@ -1237,14 +1240,21 @@ impl DarwinStream {
                 return Err(io::Error::last_os_error());
             }
         }
-        // SAFETY: kqueue takes no arguments and returns a new descriptor on success.
-        let fd = unsafe { libc::kqueue() };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: take sole ownership of the descriptor just created.
-        let queue = Mutex::new(unsafe { OwnedFd::from_raw_fd(fd) });
-        Ok(Self { file, queue, local })
+        let kqueue = || {
+            // SAFETY: kqueue takes no arguments and returns a new descriptor on success.
+            let fd = unsafe { libc::kqueue() };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: take sole ownership of the descriptor just created.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        };
+        Ok(Self {
+            file,
+            queue: Mutex::new(kqueue()?),
+            waiter: kqueue()?,
+            local,
+        })
     }
 
     fn lock_queue(&self) -> std::sync::MutexGuard<'_, std::os::fd::OwnedFd> {
@@ -1254,10 +1264,10 @@ impl DarwinStream {
     // Serialize the empty-queue check and second kevent with all local writes.
     // A reader can drain the queue between observations, restoring writability.
     fn write_capacity(&self, queue: &std::os::fd::OwnedFd) -> io::Result<usize> {
-        let room = self.write_event(queue)?;
+        let room = self.write_event(queue, 0)?;
         #[cfg(target_os = "macos")]
         if room == 0 && self.local && self.send_buffer_empty() {
-            let room = self.write_event(queue)?;
+            let room = self.write_event(queue, 0)?;
             if room == 0 {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
@@ -1310,7 +1320,12 @@ impl DarwinStream {
                 .is_ok_and(|total| total > 0 && info[SND_HIWAT / 4] == total)
     }
 
-    fn write_event(&self, queue: &std::os::fd::OwnedFd) -> io::Result<usize> {
+    /// Report the room for a write, waiting up to `wait_ms` for some. Zero means none yet.
+    fn write_event(
+        &self,
+        queue: &std::os::fd::OwnedFd,
+        wait_ms: libc::c_long,
+    ) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
 
         let change = libc::kevent {
@@ -1323,11 +1338,11 @@ impl DarwinStream {
         };
         let timeout = libc::timespec {
             tv_sec: 0,
-            tv_nsec: 0,
+            tv_nsec: wait_ms * 1_000_000,
         };
         loop {
             let mut event = change;
-            // SAFETY: both event buffers and the zero timeout live through kevent.
+            // SAFETY: both event buffers and the timeout live through kevent.
             let n = unsafe { libc::kevent(queue.as_raw_fd(), &change, 1, &mut event, 1, &timeout) };
             if n < 0 {
                 let err = io::Error::last_os_error();
@@ -1360,7 +1375,9 @@ impl Write for &DarwinStream {
                 return (&self.file).write(&bytes[..bytes.len().min(room)]);
             }
             drop(queue);
-            thread::sleep(std::time::Duration::from_millis(1));
+            // A reader that makes room wakes this wait. A peer SHUT_RD never does,
+            // so the timeout returns to the full check above.
+            self.write_event(&self.waiter, 50)?;
         }
     }
 
@@ -1470,12 +1487,7 @@ impl InFlight {
                 revents: 0,
             },
         ];
-        // SAFETY: fds holds two initialized entries for the duration of the call.
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) } < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                self.active().fail(HachiError::io("stdio", err));
-            }
+        if !self.poll(&mut fds, 50) {
             return InputStatus::Waiting;
         }
         if self
@@ -1483,18 +1495,27 @@ impl InFlight {
             .as_ref()
             .is_some_and(|out| out.disconnected(fds[1].revents))
         {
-            let mut active = self.active();
             // At EOF let writes report their own errors. A client may already have
             // received the final newline while the worker is still in flush().
-            if active.workers == active.writing {
+            let idle = {
+                let active = self.active();
+                active.workers == active.writing
+            };
+            // Only this thread starts tools, so none starts during the second poll.
+            if idle {
                 if stdin < 0 {
+                    return InputStatus::Waiting;
+                }
+                // A client that closes both ends can close stdout first. Give its
+                // stdin a moment to follow before treating stdout as lost.
+                if fds[0].revents == 0 && !self.poll(&mut fds[..1], 25) {
                     return InputStatus::Waiting;
                 }
                 if fds[0].revents != 0 {
                     return InputStatus::CheckEof;
                 }
             }
-            active.broken_pipe();
+            self.active().broken_pipe();
             return InputStatus::Waiting;
         }
         if fds[0].revents != 0 {
@@ -1502,6 +1523,20 @@ impl InFlight {
         } else {
             InputStatus::Waiting
         }
+    }
+
+    #[cfg(unix)]
+    /// Poll `fds` once. A failed poll returns false, and is recorded unless a signal caused it.
+    fn poll(&self, fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> bool {
+        // SAFETY: fds is a slice of initialized entries for the duration of the call.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                self.active().fail(HachiError::io("stdio", err));
+            }
+            return false;
+        }
+        true
     }
 
     #[cfg(unix)]

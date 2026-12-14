@@ -11029,6 +11029,42 @@ fn closing_both_stdio_pipes_while_idle_exits_cleanly() {
 
 #[cfg(unix)]
 #[test]
+fn closing_stdout_just_before_stdin_while_idle_exits_cleanly() {
+    let (mut session, mut stdin, mut reader) = McpChild::spawn(|_| {});
+    mcp_handshake(&mut stdin, &mut reader);
+    drop(reader);
+    // Let the server see the stdout hangup alone before stdin follows.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    drop(stdin);
+    assert_eq!(
+        session.child.take().unwrap().wait().unwrap().code(),
+        Some(0)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_only_stdout_while_idle_reports_a_broken_pipe() {
+    use std::time::{Duration, Instant};
+
+    let (mut session, mut stdin, mut reader) = McpChild::spawn(|_| {});
+    mcp_handshake(&mut stdin, &mut reader);
+    drop(reader);
+    let child = session.child.as_mut().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "server kept running");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(2));
+    drop(stdin);
+}
+
+#[cfg(unix)]
+#[test]
 fn closing_stdout_after_the_final_response_at_eof_exits_cleanly() {
     let tmp = TempDir::new("mcp-final-response");
     let app = tmp.path().join("app");
