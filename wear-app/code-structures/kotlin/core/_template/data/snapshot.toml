@@ -259,7 +259,7 @@ public enum class CompanionError {
 
 public interface CompanionTransport {
     /**
-     * Consumes the latest validated token once, when the watch opens its pairing gate
+     * Consumes the latest validated token once at sign-in or while polling a live code
      *
      * Created_on: 5th-Nov-2026
      * Created_by: Rusty
@@ -280,6 +280,7 @@ public interface CompanionTransport {
 public data class WearAuthError(
     public val code: ErrorCode,
     public val retryable: Boolean,
+    public val failedStart: Boolean = false,
 )
 
 public interface WearAuth {
@@ -426,13 +427,13 @@ description = "The SDK-backed session check: a successful authenticated read ans
 name = "poll"
 visibility = "public"
 signature = "suspend fun WearAuth.poll(attempt: AuthState): Outcome<AuthState, WearAuthError>"
-description = "Pass the original state from begin(). Pending returns that same instance. Expiry or replacement terminates polling without reading or clearing another attempt's challenge."
+description = "Poll the exact code from begin or a fresh authorization. Pending preserves identity. Only a non-retryable UNAUTHENTICATED companion refusal replaces the code. Expiry stops dispatch, while admitted SDK writes settle under the session lock."
 
 [[methods.common]]
 name = "end"
 visibility = "public"
 signature = "fun WearAuth.end(attempt: AuthState)"
-description = "Ends the original state returned by begin() on cancellation, replacement, failure or success, including late companion success. Only the exact DeviceCode may clear its own challenge by compareAndSet. Other states own nothing."
+description = "Ends the exact state returned by begin or fresh authorization on cancellation, replacement, failure or success, including late companion success. Only the exact DeviceCode may clear its own challenge by compareAndSet. Other states own nothing."
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -493,7 +494,7 @@ forbidden = [
 notes = """
 The module imports the kernel's ids, `LoanStatus`, `ErrorCode`, `Outcome` and `Timestamp`; it never
 imports Compose, `:sdk:runtime`, `SdkError`, Play services or a JSON codec. `WearAuth` returns
-`WearAuthError(code: ErrorCode, retryable: Boolean)` mapped from `SdkError` in `:wear:app/auth/`.
+`WearAuthError(code: ErrorCode, retryable: Boolean, failedStart: Boolean = false)` mapped from `SdkError` in `:wear:app/auth/`.
 The serializer implements `androidx.datastore.core.Serializer<WearSnapshot>` and writes the fields
 itself.
 """
@@ -2011,7 +2012,7 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
 
 public interface CompanionTransport {
     /**
-     * Consumes the latest validated token once, when the watch opens its pairing gate.
+     * Consumes the latest validated token once at sign-in or while polling a live code.
      *
      * Purpose: Gives the pairing attempt the one token the phone sent, then forgets it, so a token
      * is used at most once and never lingers in memory after the SDK adopts it. When no valid token
@@ -2122,7 +2123,7 @@ only, so neither port ever sees an `SdkError`, a token or a socket; the implemen
 `:wear:app/auth/` and keep every credential inside the SDK's encrypted store.
 
 ## Provides
-- `WearAuthError`: the kernel error code and retry flag an auth call failed with
+- `WearAuthError`: the kernel error code, retry flag and whether a device start failed
 - `WearAuth`: the begin, poll and end port the auth gate drives until sign-in
 - `WearSession`: the SDK-backed session the shell gates on and updates
 - `AuthState`: the closed set of states the gate and the session report
@@ -2161,13 +2162,14 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  *
  * Purpose: `:wear:core:data` depends on `:sdk:kernel` only and never imports `SdkError` from
  * `:sdk:runtime`, so the implementations in `:wear:app/auth/` project each `SdkError` into this
- * pair before it crosses into the shell. The gate reads the registry code to choose a message and
+ * value before it crosses into the shell. The gate reads the registry code to choose a message and
  * the retry flag to decide whether a new attempt is offered; it never sees the SDK's error class,
- * a backend message or a credential, and the pair holds nothing a log line could leak.
+ * a backend message or a credential, and the value holds nothing a log line could leak.
  *
  * Fields:
  * - `code`: the exact registry `ErrorCode` the SDK reported for the call
  * - `retryable`: true when the same call may succeed if it is repeated
+ * - `failedStart`: a failed device start ends polling and uses the SDK retry flag
  *
  * Serialization: None; the value lives in memory for one gate render and is never written to a
  * preference, a snapshot, a log line or saved state.
@@ -2196,6 +2198,9 @@ public data class WearAuthError(
     /** Whether the same auth call may succeed if the member starts it again; a Boolean from
      * SdkError.retryable; read on the gate's main thread; never null, copied unchanged */
     public val retryable: Boolean,
+    /** A failed device start has no live code to poll, even when requested during a poll.
+     * Set by DeviceCodeAuth on the caller thread. Defaults to false for other SDK errors. */
+    public val failedStart: Boolean = false,
 )
 
 /**
@@ -2209,7 +2214,7 @@ public data class WearAuthError(
  *
  * Contract:
  * - `begin()`: starts companion pairing or the device-code flow and returns its first state
- * - `poll(attempt)`: advances only the original state returned by `begin()`
+ * - `poll(attempt)`: advances only the exact code from begin or fresh authorization
  * - `end(attempt)`: drops the challenge one attempt displayed, once that attempt stops
  *
  * Threading: `begin` and `poll` suspend on the caller and are main-safe. `end` is synchronous.
@@ -2237,17 +2242,16 @@ public interface WearAuth {
     /**
      * Starts the companion pairing or S-54 QR-bound device-authorization flow.
      *
-     * Purpose: Opens one sign-in attempt. Companion pairing is tried first, because a token the
-     * phone already sent signs the watch in without any display; when no token is waiting the
-     * device-code flow starts and its QR payload and user code are returned for display. The gate
-     * calls it once per attempt and again only when the member asks to retry.
+     * Purpose: Waits for any admitted credential operation and joins its successful session.
+     * Otherwise try companion pairing first. An empty transport or a non-retryable companion
+     * authentication refusal starts device authorization. Other errors reach the gate.
      *
      * Parameters:
      * - None: the attempt reads only the transport and the SDK account surface
      *
      * Returns: The first `AuthState` of the attempt, or the mapped `WearAuthError`.
      *
-     * State Changes: Replaces any earlier attempt's pending device code with the new one.
+     * State Changes: Supersedes any earlier code only after the SDK operation has settled.
      *
      * Threading: Suspends on the caller; main-safe through the SDK.
      *
@@ -2270,21 +2274,23 @@ public interface WearAuth {
     /**
      * Polls the originating sign-in attempt. A pending answer keeps the original code.
      *
-     * Purpose: Advances only this attempt. Pending returns its original code. Approval returns
-     * `SignedIn`. A suspended companion operation must recheck ownership before returning or
-     * falling back. An expired or superseded challenge ends this poll without calling the
-     * device endpoint or exposing a later challenge.
+     * Purpose: Try a late token under the same lock as starts. Only an empty transport polls
+     * the device. Pending returns this instance. A non-retryable UNAUTHENTICATED adoption
+     * starts a new authorization and returns its distinct instance or a failed start. Other
+     * adoption errors keep their code and retry flag. Revalidate before fallback. Expiry
+     * prevents further dispatch. An admitted SDK success still updates the shared session
+     * before a waiting start can proceed, even if cancellation suppresses the UI result.
      *
      * Parameters:
-     * - `attempt`: the original instance returned by `begin()`, never a copy
+     * - `attempt`: the exact instance from `begin()` or fresh authorization, never a copy
      *
      * Returns: The flow's current `AuthState`, or the mapped `WearAuthError`.
      *
-     * State Changes: Releases only this attempt's code on a terminal device response.
+     * State Changes: Releases this code on success, replacement or terminal failure.
      *
      * Threading: Suspends on the caller; main-safe through the SDK.
      *
-     * Errors: An expired, superseded or refused code requires a fresh attempt.
+     * Errors: A failed start ends polling even if its SDK error is retryable.
      *
      * Generics: None
      *
@@ -2310,7 +2316,7 @@ public interface WearAuth {
      * attempt can never clear the challenge a newer attempt is displaying.
      *
      * Parameters:
-     * - `attempt`: the original state from `begin()`, or `SignedOut` if it failed
+     * - `attempt`: the exact state from begin or fresh authorization, or `SignedOut` on failure
      *
      * Returns: Unit; the call reports nothing back to the gate.
      *
@@ -2342,20 +2348,20 @@ public interface WearAuth {
  * Purpose: Answers one question for the whole process: is this watch signed in? The first answer
  * comes from a session check against the SDK, which restores its own stored token at start, so a
  * recreated activity or a restored session never falls back to the pairing gate. Later answers
- * come from the transitions the shell reports: the auth gate signs in, and a surface that answers
+ * come from the transitions the shell reports: the auth port signs in, and a surface that answers
  * `Unauthenticated` signs out. The credential itself never leaves the SDK; only the state does.
  *
  * Contract:
  * - `state`: null until a check settles the session, then `SignedIn` or `SignedOut`
  * - `check()`: asks the SDK and keeps only a conclusive answer for the rest of the process
- * - `signedIn()`: records that the auth gate completed pairing or device authorization
+ * - `signedIn()`: publishes the SDK commit under the auth lock
  * - `signedOut()`: records that the SDK reported the session ended and resets the session data
  *
  * Threading: Every member is main-safe; `check()` suspends on the caller while the SDK answers, and
  * the other members update a state flow without blocking.
  *
- * Trust Boundary: The port carries a state, never a token; only an SDK answer or the gate's own
- * completed flow can move it to `SignedIn`, and an intent extra or a preference never can.
+ * Trust Boundary: The port carries a state, never a token. Only an SDK session check or a
+ * committed SDK authorization can move it to `SignedIn`.
  *
  * Protocol Version: The session check uses the SDK surface only, so it has no wire version of its
  * own; companion pairing keeps its version check in `CompanionTransport`.
@@ -2413,15 +2419,15 @@ public interface WearSession {
     public suspend fun check(): Outcome<AuthState, WearAuthError>
 
     /**
-     * Records that the auth gate completed pairing or device authorization.
+     * Records an SDK credential commit before another authorization can start.
      *
-     * Purpose: Moves the session to `SignedIn` the moment the gate's flow reports success, so the
+     * Purpose: Publishes `SignedIn` even when the gate expired during an SDK write, so the
      * root swaps the gate for the nav host without asking the SDK again. The SDK already holds
      * the new token by then; this call records only the state the shell renders, and it is the
      * only sign-in transition the shell can make.
      *
      * Parameters:
-     * - None: the gate's completed flow is the only caller
+     * - None: only the composite auth port publishes a commit under its lock
      *
      * Returns: Unit; the new state is read from `state`.
      *
@@ -2497,9 +2503,9 @@ public interface WearSession {
  * - `Pairing`: no payload; the gate waits for the phone's pairing token
  * - `SignedIn`: no payload; the root opens the nav host
  *
- * Transitions: `begin()` returns `DeviceCode`, `Pairing` or immediate `SignedIn`. Only the
- * originating attempt can reach `SignedIn` through `poll(attempt)`. Sign-out returns to
- * `SignedOut`. Expiry shows `SignedOut` with the validator message and a fresh attempt action.
+ * Transitions: A start yields a code, pairing wait or sign-in. A refused companion token
+ * replaces the code. Expiry shows the validator message and retry in SignedOut. An admitted
+ * SDK success publishes SignedIn before any retry proceeds. Sign-out returns to SignedOut.
  *
  * Stability: Sealed, with `data object` and `data class` variants, so every `when` over it is
  * exhaustive and comparable.
