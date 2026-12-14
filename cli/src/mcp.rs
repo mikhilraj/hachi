@@ -110,14 +110,15 @@ impl McpServer {
     ) -> Result<()> {
         let shared = SharedWriter {
             inner: Mutex::new(writer),
+            hub,
         };
         let result = thread::scope(|scope| {
-            let result = self.pump(&mut reader, &shared, hub, scope);
+            let result = self.pump(&mut reader, &shared, scope);
             if result.is_err() {
-                hub.cancel_all();
+                hub.active().cancel_all();
             }
             #[cfg(unix)]
-            if result.is_ok() && hub.monitor_stdout {
+            if result.is_ok() && hub.stdout.is_some() {
                 // Keep watching the client until the last worker finishes. The implicit
                 // scope join alone cannot detect a disconnect after stdin EOF.
                 while hub.is_draining() {
@@ -144,7 +145,6 @@ impl McpServer {
         &mut self,
         reader: &mut R,
         out: &'scope SharedWriter<W>,
-        hub: &'scope InFlight,
         scope: &'scope thread::Scope<'scope, 'env>,
     ) -> Result<()>
     where
@@ -152,6 +152,7 @@ impl McpServer {
         W: Write + Send,
         'env: 'scope,
     {
+        let hub = out.hub;
         loop {
             if let Some(err) = hub.take_error() {
                 return Err(err);
@@ -194,7 +195,7 @@ impl McpServer {
                             continue;
                         }
                     };
-                    self.dispatch_frame(parsed, out, hub, scope)?;
+                    self.dispatch_frame(parsed, out, scope)?;
                 }
             }
         }
@@ -204,14 +205,13 @@ impl McpServer {
         &mut self,
         msg: Value,
         out: &'scope SharedWriter<W>,
-        hub: &'scope InFlight,
         scope: &'scope thread::Scope<'scope, 'env>,
     ) -> Result<()>
     where
         W: Write + Send,
         'env: 'scope,
     {
-        match self.admit(&msg, hub) {
+        match self.admit(&msg, out.hub) {
             Err(err) => emit(out, &err),
             Ok(Some(guard)) => {
                 let worker = self.snapshot();
@@ -1003,7 +1003,16 @@ pub fn serve_stdio(offline: bool) -> Result<()> {
             .map_err(|e| HachiError::io("stdout", e))?
             .file_type();
         let hub = InFlight {
-            monitor_stdout: stdout_type.is_fifo() || stdout_type.is_socket(),
+            stdout: if stdout_type.is_fifo() {
+                Some(StdoutMonitor::Pipe)
+            } else if stdout_type.is_socket() {
+                Some(StdoutMonitor::Socket {
+                    #[cfg(target_vendor = "apple")]
+                    backpressured: Mutex::new(false),
+                })
+            } else {
+                None
+            },
             ..InFlight::default()
         };
         // Buffer above the poll, so a complete buffered line never waits for more input.
@@ -1079,16 +1088,26 @@ impl ResponseFrame {
 }
 
 /// Stdout shared by the reader thread and tool workers. Each write is one complete frame.
-struct SharedWriter<W> {
+struct SharedWriter<'a, W> {
+    hub: &'a InFlight,
     inner: Mutex<W>,
 }
 
-impl<W: Write> SharedWriter<W> {
+impl<W: Write> SharedWriter<'_, W> {
     fn write_frame(&self, frame: ResponseFrame) -> Result<()> {
         if frame.replies.is_empty() {
             return Ok(());
         }
         let mut writer = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        #[cfg(target_vendor = "apple")]
+        if let Some(StdoutMonitor::Socket { backpressured }) = &self.hub.stdout {
+            let mut blocked = backpressured.lock().unwrap_or_else(|e| e.into_inner());
+            frame.write_to(&mut *writer)?;
+            *blocked = socket_write_events().map_err(|e| HachiError::io("stdout", e))?
+                & libc::POLLOUT
+                == 0;
+            return Ok(());
+        }
         frame.write_to(&mut *writer)
     }
 }
@@ -1102,11 +1121,89 @@ fn emit<W: Write>(out: &SharedWriter<W>, resp: &Value) -> Result<()> {
     out.write_frame(frame)
 }
 
+#[cfg(unix)]
+enum StdoutMonitor {
+    Pipe,
+    Socket {
+        #[cfg(target_vendor = "apple")]
+        backpressured: Mutex<bool>,
+    },
+}
+
+// Poll only the write filter on Darwin. Including POLLHUP also watches the read
+// filter and reports EOF on a socket whose peer can still receive every reply.
+#[cfg(target_vendor = "apple")]
+fn socket_write_events() -> io::Result<libc::c_short> {
+    let mut fd = libc::pollfd {
+        fd: libc::STDOUT_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: fd is an initialized pollfd for the duration of the call.
+        if unsafe { libc::poll(&mut fd, 1, 0) } >= 0 {
+            return Ok(fd.revents);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl StdoutMonitor {
+    fn disconnected(&self, events: libc::c_short) -> bool {
+        if events & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return true;
+        }
+        match self {
+            Self::Pipe => events & libc::POLLHUP != 0,
+            #[cfg(target_vendor = "apple")]
+            Self::Socket { backpressured } => {
+                // Darwin silently accepts sends after peer SHUT_RD. A socket that
+                // was writable after the last frame cannot fill up without a write.
+                let state = backpressured.try_lock();
+                let Ok(events) = socket_write_events() else {
+                    return true;
+                };
+                if events & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
+                    return true;
+                }
+                let Ok(mut blocked) = state else { return false };
+                if events & libc::POLLOUT != 0 {
+                    *blocked = false;
+                    return false;
+                }
+                !*blocked
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            Self::Socket { .. } => {
+                // A peer can close its reader without causing POLLHUP on Linux.
+                // SAFETY: send reads no bytes and cannot block or raise SIGPIPE.
+                let sent = unsafe {
+                    libc::send(
+                        libc::STDOUT_FILENO,
+                        b"".as_ptr().cast(),
+                        0,
+                        libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                    )
+                };
+                sent < 0
+                    && !matches!(
+                        io::Error::last_os_error().kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    )
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct InFlight {
     active: Mutex<Active>,
     #[cfg(unix)]
-    monitor_stdout: bool,
+    stdout: Option<StdoutMonitor>,
 }
 
 #[derive(Default)]
@@ -1114,6 +1211,19 @@ struct Active {
     workers: usize,
     flags: CancelFlags,
     failed: Option<HachiError>,
+}
+
+impl Active {
+    fn cancel_all(&self) {
+        for flag in self.flags.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn fail(&mut self, err: HachiError) {
+        self.failed.get_or_insert(err);
+        self.cancel_all();
+    }
 }
 
 impl InFlight {
@@ -1158,17 +1268,6 @@ impl InFlight {
         }
     }
 
-    fn cancel_all(&self) {
-        for flag in self.active().flags.values() {
-            flag.store(true, Ordering::SeqCst);
-        }
-    }
-
-    fn fail(&self, err: HachiError) {
-        self.active().failed.get_or_insert(err);
-        self.cancel_all();
-    }
-
     #[cfg(unix)]
     /// Poll once for input or a silent disconnect. Negative descriptors are ignored by poll.
     fn poll_stdio(&self, stdin: std::os::fd::RawFd) -> bool {
@@ -1179,7 +1278,10 @@ impl InFlight {
                 revents: 0,
             },
             libc::pollfd {
-                fd: if self.monitor_stdout {
+                // A Darwin socket's read-side EOF would wake every poll during drain.
+                fd: if matches!(self.stdout, Some(StdoutMonitor::Pipe))
+                    || (!cfg!(target_vendor = "apple") && self.stdout.is_some())
+                {
                     libc::STDOUT_FILENO
                 } else {
                     -1
@@ -1192,12 +1294,20 @@ impl InFlight {
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) } < 0 {
             let err = io::Error::last_os_error();
             if err.kind() != io::ErrorKind::Interrupted {
-                self.fail(HachiError::io("stdio", err));
+                self.active().fail(HachiError::io("stdio", err));
             }
             return false;
         }
-        if fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            self.fail(HachiError::io("stdout", io::ErrorKind::BrokenPipe.into()));
+        if self
+            .stdout
+            .as_ref()
+            .is_some_and(|out| out.disconnected(fds[1].revents))
+        {
+            // A worker may have flushed the final reply while poll was asleep.
+            let mut active = self.active();
+            if stdin >= 0 || active.workers != 0 {
+                active.fail(HachiError::io("stdout", io::ErrorKind::BrokenPipe.into()));
+            }
             return false;
         }
         fds[0].revents != 0
@@ -1245,8 +1355,8 @@ fn execute_frame<W: Write + Send>(
     }));
     match run {
         Ok(Ok(())) => {}
-        Ok(Err(err)) => guard.hub.fail(err),
-        Err(_) => guard.hub.fail(HachiError::InvalidArgument(
+        Ok(Err(err)) => guard.hub.active().fail(err),
+        Err(_) => guard.hub.active().fail(HachiError::InvalidArgument(
             "internal error while handling a tool call".to_string(),
         )),
     }
@@ -1793,6 +1903,7 @@ mod tests {
             assert_eq!(frame.replies.len(), guard.flags.len());
             let out = SharedWriter {
                 inner: Mutex::new(Vec::new()),
+                hub: &hub,
             };
             thread::scope(|scope| {
                 let lock = out.inner.lock().unwrap();

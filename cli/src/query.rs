@@ -2874,13 +2874,13 @@ fn narrow_compliance_documents(
     Ok((kept, warnings))
 }
 
-/// Consume one Markdown line, treating both delimiters as part of the fenced block.
-fn in_markdown_fence(active: &mut Option<(u8, usize)>, line: &str) -> bool {
+/// Skip indented code and fenced code, including the fence delimiters.
+fn in_markdown_code(active: &mut Option<(u8, usize)>, line: &str) -> bool {
     let indent = line.bytes().take_while(|&b| b == b' ').count();
-    if indent > 3 {
-        return active.is_some();
-    }
     let line = &line[indent..];
+    if indent >= 4 || line.starts_with('\t') {
+        return true;
+    }
     let Some(marker @ (b'`' | b'~')) = line.as_bytes().first().copied() else {
         return active.is_some();
     };
@@ -2919,7 +2919,7 @@ fn narrow_markdown_sections(
     };
     let mut fence = None;
     for line in content.lines() {
-        if !in_markdown_fence(&mut fence, line) && line.trim_start().starts_with('#') {
+        if !in_markdown_code(&mut fence, line) && line.trim_start().starts_with('#') {
             sections.push(current);
             current = Section {
                 heading: Some(line),
@@ -2996,7 +2996,7 @@ fn narrow_markdown_tables(body: &str, query: Option<&str>) -> Option<String> {
     let mut in_table = false;
     let mut fence = None;
     for line in body.lines() {
-        if in_markdown_fence(&mut fence, line) || !line.trim().starts_with('|') {
+        if in_markdown_code(&mut fence, line) || !line.trim().starts_with('|') {
             table.write(&mut out);
             table = Table::default();
             in_table = false;
@@ -4730,6 +4730,24 @@ mod tests {
                 narrow_markdown_sections(&doc, "security", Some("audit")),
                 (Some(section.to_string()), 1),
                 "{example:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn indented_examples_neither_split_sections_nor_supply_table_rows() {
+        for indent in ["    ", "\t", "  \t"] {
+            let table = "   | Rule |\n   |---|\n   | real match |";
+            let doc = format!(
+                "   # Rules\n\n{indent}# Example\n{indent}| Fake |\n{indent}|---|\n{indent}| fake match |\n\n{table}\n\n# Other\nend"
+            );
+            assert_eq!(
+                narrow_markdown_tables(&doc, Some("match")),
+                Some(format!("{table}\n"))
+            );
+            assert_eq!(
+                narrow_markdown_sections(&doc, "rules", Some("match")),
+                (Some(format!("   # Rules\n{table}")), 1)
             );
         }
     }

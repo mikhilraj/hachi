@@ -167,10 +167,7 @@ fn init_params(protocol_version: &str) -> Value {
 
 /// Open the MCP session of a raw `hachi mcp` child: `initialize` (whose answer is required) and
 /// `notifications/initialized`, as every session must start.
-fn mcp_handshake(
-    stdin: &mut std::process::ChildStdin,
-    reader: &mut BufReader<std::process::ChildStdout>,
-) {
+fn mcp_handshake(stdin: &mut impl Write, reader: &mut impl BufRead) {
     let init = json!({
         "jsonrpc": "2.0",
         "id": "handshake",
@@ -10741,6 +10738,119 @@ fn wait_until_dead(pid: i32) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     !process_alive(pid)
+}
+
+#[cfg(unix)]
+fn mcp_socket(app: &Path) -> (McpChild, std::os::unix::net::UnixStream) {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let child = hachi_cmd(app)
+        .arg("mcp")
+        .stdin(OwnedFd::from(server.try_clone().unwrap()))
+        .stdout(OwnedFd::from(server))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+    mcp_handshake(&mut client, &mut reader);
+    (McpChild { child: Some(child) }, client)
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_write_shutdown_drains_the_project_context_response() {
+    let tmp = TempDir::new("mcp-socket");
+    let app = tmp.path().join("app");
+    write_legacy_app(&app, &[]);
+    let (mut session, mut client) = mcp_socket(&app);
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"hachi_project_context","arguments":{"repo_path":app}}});
+    writeln!(client, "{call}").unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut line = String::new();
+    BufReader::new(&client).read_line(&mut line).unwrap();
+    assert_eq!(
+        session.child.take().unwrap().wait().unwrap().code(),
+        Some(0)
+    );
+    assert!(line.ends_with('\n'));
+    let response: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(response["id"], 1);
+    assert_eq!(tool_payload(&response)["resolution_mode"], "legacy-subtree");
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_read_shutdown_cancels_a_running_gate_before_and_after_eof() {
+    use std::net::Shutdown;
+    use std::time::{Duration, Instant};
+
+    for eof in [false, true] {
+        let tmp = TempDir::new("mcp-socket-disconnect");
+        let app = tmp.path().join("app");
+        write_legacy_app(
+            &app,
+            &[("check_boundaries.sh", "echo $$ > pid\nexec sleep 30\n")],
+        );
+        run_git(&app, &["init", "--quiet"]);
+        let (mut session, mut client) = mcp_socket(&app);
+        let gate = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"hachi_run_gates","arguments":{"repo_path":app,"gate":"boundaries"}}});
+        write!(client, "{gate}").unwrap();
+        if eof {
+            client.shutdown(Shutdown::Write).unwrap();
+        } else {
+            writeln!(client).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(app.join("pid"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "gate did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        client.shutdown(Shutdown::Read).unwrap();
+        assert!(
+            wait_until_dead(pid),
+            "gate survived reader shutdown (EOF: {eof})"
+        );
+        assert_eq!(
+            session.child.take().unwrap().wait().unwrap().code(),
+            Some(2)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_stdout_after_the_final_response_at_eof_exits_cleanly() {
+    let tmp = TempDir::new("mcp-final-response");
+    let app = tmp.path().join("app");
+    write_legacy_app(&app, &[]);
+    let (mut session, mut stdin, mut reader) = McpChild::spawn(|_| {});
+    mcp_handshake(&mut stdin, &mut reader);
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"hachi_project_context","arguments":{"repo_path":app}}});
+    // EOF, rather than a newline, completes the last request.
+    write!(stdin, "{call}").unwrap();
+    drop(stdin);
+    let line = read_mcp_line(&mut reader, std::time::Duration::from_secs(5)).unwrap();
+    drop(reader);
+    assert_eq!(
+        session.child.take().unwrap().wait().unwrap().code(),
+        Some(0)
+    );
+    let response: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(tool_payload(&response)["resolution_mode"], "legacy-subtree");
 }
 
 #[cfg(unix)]
