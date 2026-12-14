@@ -374,12 +374,13 @@ public class StartRunHandler(
 [capture_handlers]
 note = """
 One file per handler. After command validation use the matching body below, with the
-operation's RecordingKind and DTO mapper. CirculationFactory supplies one captureLock
+operation's RecordingKind and DTO mapper. CirculationFactory passes the service's captureLock
 for all four handlers so a competing stop or replacement cannot interleave with rollback.
 CaptureService owns partial opens. Only Ok(null) transfers cleanup to the start handler.
 Core success transfers responsibility for a matching core stop to the start transaction.
 Commit transfers that responsibility to the SDK. Until then CaptureService.rollback owns
 compensation for an admitted start. Never compensate a refused or failed core call.
+Both start DTOs preserve the core RecordingId. Both stop commands require that exact id.
 """
 example = """
 package {project_package}.sdk.lending.application.orchestration.handlers
@@ -469,8 +470,8 @@ return captureLock.withLock {
             val started = core.startRecording(kind)
             admitted = started is Outcome.Ok
             caller.ensureActive()
-            if (admitted) {
-                val withdrawn = captureControl.commit()
+            if (started is Outcome.Ok) {
+                val withdrawn = captureControl.commit(started.value.recordingId)
                 if (withdrawn != null) {
                     val missing = GateReason.MissingConsent(withdrawn.purposes)
                     return@withContext Outcome.Err(ApplicationError.GateRefused(missing))
@@ -496,19 +497,16 @@ return captureLock.withLock {
     val caller = currentCoroutineContext()
     val result = withContext(NonCancellable) {
         caller.ensureActive()
-        val local = captureControl.stop(kind)
+        val local = captureControl.stop(kind, command.recordingId)
         if (local is Outcome.Ok && local.value != null) {
             val missing = PortError.NotFound(ErrorCodes.NOT_FOUND)
             return@withContext Outcome.Err(ApplicationError.from(missing))
         }
-        var terminal = false
+        var answer: Outcome<Unit, CoreError>? = null
         val finalized = try {
-            core.stopRecording().also {
-                terminal = it is Outcome.Ok ||
-                    (it is Outcome.Err && it.error is CoreError.NotFound)
-            }
+            core.stopRecording().also { answer = it }
         } finally {
-            captureControl.completeStop(terminal)
+            captureControl.completeStop(answer)
         }
         when (local) {
             is Outcome.Err -> Outcome.Err(ApplicationError.from(local.error))

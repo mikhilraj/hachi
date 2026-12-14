@@ -1222,6 +1222,8 @@ services before native creation. The generated body wraps them and the log sink 
 UniFFI adapters. Only the controller adapter needs dispatchers.callback. Native create still
 receives the config and exactly three callbacks. Neither the factory nor the adapters keep the
 borrowed key. A failed create releases its callbacks before returning the mapped CoreError.
+Create one ConsentOrder before native creation. Share it between the event adapter and the
+guarded core's consent operations and discard it together with the callbacks on close.
 """
 example = """
 // android/sdk/shared/core/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/core/infrastructure/services/factories/UniffiCoreFactory.kt
@@ -1255,6 +1257,97 @@ public object UniffiCoreFactory {
 }
 """
 
+[consent_order]
+note = """
+The wire withdrawal carries a purpose and the operation's correlation id. Keep this ordering
+metadata private to the live bridge. The event adapter calls withdrawal at callback
+ingress and sends the resulting CoreEvent.ConsentWithdrawn to the relay. Native replays keep the original
+operation id. Use that id only for equality. Neither a timestamp nor relay arrival gives order.
+
+Consent decisions enter through the guarded core. Serialize grantConsent, withdrawConsent
+and listConsents with the same mutex. Each effective withdrawal produces one distinct event
+in core order. Count it at both boundaries, using the higher count for admission. Thus the
+first withdrawal closes generation zero even if its callback first arrives after a second
+grant. A callback before the command reply advances the same counter position only once.
+Keep both counters per purpose for this core lifetime. Repeated grants without a withdrawal
+remain in the same generation. Never reset counters on a notice change or an account switch.
+
+Use ordered for grant and list. Freeze the map before listConsents and attach the generation
+(default zero) to each returned purpose. ConsentService filters that snapshot against the
+notice versions. Shield dispatched changes through the raw answer. The bridge requires one
+ordered first event per successful withdrawal and a stable, unique operation id for replays.
+Verify this at the native seam. A binding without that guarantee must supply the original
+mutation generation with both records instead of inferring order from delivery times.
+"""
+example = """
+// Inside UniffiCoreFactory.kt, beside the generated adapter bindings.
+package {project_package}.sdk.shared.core.infrastructure.services.factories
+
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
+import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
+import {project_package}.sdk.kernel.models.types.identifiers.UserId
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.shared.core.domain.errors.CoreError
+import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
+
+// Private to the shared core bridge. No grant decisions or notice data are cached.
+private class ConsentOrder {
+    /** The core's single ordered callback task owns replay keys until close. */
+    private val delivered = mutableMapOf<Pair<SharingPurpose, CorrelationId>, Long>()
+
+    /** Only that task publishes counts. Admission reads the immutable map. */
+    private val emitted = MutableStateFlow<Map<SharingPurpose, Long>>(emptyMap())
+
+    /** Serialize native consent operations, never callback delivery. */
+    private val mutex = kotlinx.coroutines.sync.Mutex()
+
+    /** Only the mutex owner touches successful command counts. */
+    private val completed = mutableMapOf<SharingPurpose, Long>()
+
+    /** A replay closes its original generation even if the grant has since changed. */
+    fun withdrawal(
+        purpose: SharingPurpose,
+        id: CorrelationId,
+        accountId: UserId?,
+    ): CoreEvent.ConsentWithdrawn {
+        val generation = delivered.getOrPut(purpose to id) {
+            val counts = emitted.value
+            val original = counts[purpose] ?: 0L
+            emitted.value = counts + (purpose to original + 1L)
+            original
+        }
+        return CoreEvent.ConsentWithdrawn(purpose, generation, id, accountId)
+    }
+
+    /** Freeze the epochs before calling the core. Callback delivery never takes mutex. */
+    suspend fun <T> ordered(call: suspend (Map<SharingPurpose, Long>) -> T): T =
+        mutex.withLock {
+            val snapshot = emitted.value.toMutableMap()
+            for ((purpose, count) in completed) {
+                snapshot[purpose] = maxOf(snapshot[purpose] ?: 0L, count)
+            }
+            call(snapshot)
+        }
+
+    /** Record raw success before a cancelled caller can lose it or another grant can run. */
+    suspend fun withdraw(
+        purpose: SharingPurpose,
+        call: suspend () -> Outcome<Unit, CoreError>,
+    ): Outcome<Unit, CoreError> = ordered { before ->
+        withContext(NonCancellable) {
+            val result = call()
+            if (result is Outcome.Ok) completed[purpose] = (before[purpose] ?: 0L) + 1L
+            result
+        }
+    }
+}
+"""
+
 [gate_factories]
 note = """
 Signatures and handoff for the generated module factories. {AccessHandlers} stands for the
@@ -1270,6 +1363,7 @@ import kotlinx.coroutines.CoroutineScope
 import android.content.Context
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.entry.application.orchestration.services.ConsentService
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract
@@ -1287,7 +1381,9 @@ public object AccessFactory {
         // Supply the host overlay declaration to RunGateService. PermissionWatchService
         // delegates checkRun(consentGate) to runGate.check(this, consentGate).
         val permissionGate: PermissionGateContract = ...
-        val consentGate: ConsentGateContract = ...
+        // ConsentService.grantedGenerations maps valid PurposeConsent entries to generation
+        // from one ordered listConsents read. Preserve read failures as PortError.
+        val consentGate: ConsentGateContract = ConsentService(core)
         val access: {AccessHandlers} = ... // Build from these same services.
         return AccessComponents(access, permissionGate, consentGate)
     }
@@ -1360,7 +1456,7 @@ public object CirculationFactory {
     ): CirculationComponents {
         val startRun = StartRunHandler(core, permissionGate, consentGate)
         // Serialize both recording kinds through admission or rollback and through stop.
-        val captureLock = kotlinx.coroutines.sync.Mutex()
+        val captureLock = captureControl.captureLock
         return CirculationComponents(
             startRun = startRun,
             relay = relay,

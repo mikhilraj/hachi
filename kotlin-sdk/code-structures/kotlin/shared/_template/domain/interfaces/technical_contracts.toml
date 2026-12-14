@@ -87,7 +87,7 @@ returning `Outcome`.
 [methods]
 notes = """
 Operations suspend unless they are pure capabilities or resident reads such as `Clock.now()`,
-the off-main `KeyProvider.databaseKey()`, or the nonblocking `CaptureControlContract.commit()`
+the off-main `KeyProvider.databaseKey()`, or the nonblocking `CaptureControlContract.commit(recordingId)`
 signal. Only commit changes capture state synchronously. It never opens audio, waits or calls
 the core. A write that must not be lost
 documents its retry or back-pressure in the method's `Cancellation:` section. Overloads are not
@@ -878,12 +878,16 @@ import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.models.types.enums.PermissionKind
 import {project_package}.sdk.kernel.models.types.enums.RecordingKind
 import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
+import {project_package}.sdk.kernel.models.types.identifiers.RecordingId
 import {project_package}.sdk.kernel.models.types.results.Outcome
 
 /** One scope-bound capture controlled by lending and implemented by kiosk. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public interface CaptureControlContract {
+    /** Serializes all four handler transactions with SDK reconciliation. */
+    public val captureLock: kotlinx.coroutines.sync.Mutex
+
     /** Successful probes can still refuse admission. Failed probes return Err(PortError). */
     public sealed interface CaptureRefusal {
         /** The permission the host must request. */
@@ -909,7 +913,7 @@ public interface CaptureControlContract {
      * Nonblocking atomic handoff after core success. Return the intervening withdrawal
      * instead of enabling frames if the pending session was invalidated.
      */
-    public fun commit(): CaptureRefusal.ConsentRequired?
+    public fun commit(recordingId: RecordingId): CaptureRefusal.ConsentRequired?
 
     /**
      * Release the newly prepared capture independent of kind. Only a successful core
@@ -919,27 +923,27 @@ public interface CaptureControlContract {
     public suspend fun rollback(coreAdmitted: Boolean)
 
     /**
-     * Claim a matching committed capture or retry its pending core stop without audio.
-     * Ok(refusal) alone skips core stop. Ok(null) and teardown Err both reserve the
-     * slot until the caller reports its core result through completeStop.
+     * Claim only the committed recording named by both arguments. A stale, pending or
+     * mismatched stop returns Ok(refusal). Ok(null) and teardown Err require completeStop.
      * Cancellation: The handler shields teardown and core finalization together.
      */
-    public suspend fun stop(kind: RecordingKind): Outcome<StopRefusal?, PortError>
+    public suspend fun stop(
+        kind: RecordingKind,
+        recordingId: RecordingId,
+    ): Outcome<StopRefusal?, PortError>
 
     /**
-     * Report the raw core stop outcome exactly once under the handlers' shared lock.
-     * Only Ok and NotFound are terminal. Otherwise retain the kind and block starts
-     * until a matching stop reconciles the recording.
-     * Cancellation: Called in the stop owner's NonCancellable finally.
+     * Pass the raw stop result in finally, or null if the call exited without an answer.
+     * The gate cannot import the core error family. Only the service classifies it.
+     * Cancellation: Report once before releasing captureLock under NonCancellable.
      */
-    public suspend fun completeStop(terminal: Boolean)
+    public suspend fun completeStop(result: Outcome<Unit, *>?)
 
     /**
-     * Hold the observed session before suspending. Recheck current consent, accumulate
-     * missing purposes during admission and terminate only an affected recording.
+     * Compare the original withdrawal with the observed session before suspending.
      * Cancellation: Finish claimed cleanup before propagating cancellation.
      */
-    public suspend fun onConsentWithdrawn(purpose: SharingPurpose)
+    public suspend fun onConsentWithdrawn(purpose: SharingPurpose, withdrawalGeneration: Long)
 }
 
 // kiosk/domain/interfaces/technicalcontracts/AudioCaptureContract.kt

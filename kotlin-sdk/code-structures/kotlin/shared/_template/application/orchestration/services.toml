@@ -436,6 +436,54 @@ public class KioskControllerService(
 }
 """
 
+[consent_gate]
+example = """
+// entry/application/orchestration/services/ConsentService.kt
+package {project_package}.sdk.entry.application.orchestration.services
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.errors.PortError
+import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.types.results.map
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
+import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
+import {project_package}.sdk.shared.gate.domain.models.valueobjects.ConsentState
+
+/**
+ * Implements: ConsentGateContract over the guarded core.
+ * Threading: Read once per request and retain no consent decisions between calls.
+ */
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public class ConsentService(
+    private val core: CirculationCoreContract,
+) : ConsentGateContract {
+    /** Cancellation: Discard the snapshot if the caller leaves. */
+    public override suspend fun grantedGenerations(
+        purposes: Set<SharingPurpose>,
+    ): Outcome<Map<SharingPurpose, Long>, PortError> =
+        readValidGrants().map { state ->
+            state.purposes.filterKeys { it in purposes && it != SharingPurpose.UNKNOWN }
+                .mapValues { it.value.generation }
+        }
+
+    /** Cancellation: Propagate cancellation. A failed read denies the passive signal. */
+    public override suspend fun isGranted(purpose: SharingPurpose): Boolean =
+        when (val result = check(setOf(purpose))) {
+            is Outcome.Ok -> result.value.isEmpty()
+            is Outcome.Err -> false
+        }
+
+    /**
+     * Map one ordered core.listConsents() result, preserving the generation of every
+     * active grant with a current handshake notice. Omit withdrawn and stale entries.
+     * A failed read is Err(PortError), never an empty ConsentState.
+     */
+    private suspend fun readValidGrants(): Outcome<ConsentState, PortError> { ... }
+}
+"""
+
 [capture_and_foreground]
 note = """
 Constructor excerpts for DeviceFactory.create and CirculationFactory.installComponents.
@@ -447,9 +495,15 @@ package {project_package}.sdk.kiosk.application.orchestration.services
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
@@ -457,8 +511,11 @@ import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.models.types.enums.PermissionKind
 import {project_package}.sdk.kernel.models.types.enums.RecordingKind
 import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
+import {project_package}.sdk.kernel.models.types.identifiers.RecordingId
+import {project_package}.sdk.kernel.models.types.primitives.DurationMillis
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kernel.models.types.results.map
+import {project_package}.sdk.kiosk.application.constants.KioskApplicationConstants
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.AudioCaptureContract
 import {project_package}.sdk.shared.core.domain.errors.CoreError
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
@@ -482,22 +539,35 @@ public class CaptureService(
     private val consentGate: ConsentGateContract,
     private val audio: AudioCaptureContract,
 ) : CaptureControlContract {
-    /** Each delivery owns one check, including concurrent duplicates of a purpose. */
-    private class Check(val purpose: SharingPurpose)
+    /** Also used by the handlers. Withdrawal invalidates without waiting for this lock. */
+    public override val captureLock: kotlinx.coroutines.sync.Mutex = kotlinx.coroutines.sync.Mutex()
 
     private sealed interface Phase {
-        /** Only a committed session with no outstanding checks may deliver frames. */
+        /** Retain the highest withdrawal per purpose while the admission read is in flight. */
         data class Open(
-            val committed: Boolean = false,
-            val checking: Set<Check> = emptySet(),
-            val missing: Set<SharingPurpose> = emptySet(),
+            val admitted: Map<SharingPurpose, Long>? = null,
+            val withdrawn: Map<SharingPurpose, Long> = emptyMap(),
+            val recordingId: RecordingId? = null,
         ) : Phase {
-            /** Fail closed if the synchronous handoff races an unresolved check. */
-            fun refusal(): CaptureRefusal.ConsentRequired? {
-                if (checking.isEmpty() && missing.isEmpty()) return null
-                val denied = checking.mapTo(missing.toMutableSet()) { it.purpose }
-                return CaptureRefusal.ConsentRequired(denied)
+            /** Bind the immutable grant snapshot and drop older events in the same CAS. */
+            fun bind(grants: Map<SharingPurpose, Long>): Open = copy(
+                admitted = grants,
+                withdrawn = withdrawn.filter { (purpose, generation) ->
+                    generation >= (grants[purpose] ?: 0L)
+                },
+            )
+
+            /** Once bound, an older event cannot change the phase or pause delivery. */
+            fun withdraw(purpose: SharingPurpose, generation: Long): Phase {
+                if (generation < (admitted?.get(purpose) ?: 0L)) return this
+                if (recordingId != null) return Stopping
+                if (generation <= (withdrawn[purpose] ?: -1L)) return this
+                return copy(withdrawn = withdrawn + (purpose to generation))
             }
+
+            /** Only applicable withdrawals remain after bind. */
+            fun refusal(): CaptureRefusal.ConsentRequired? =
+                if (withdrawn.isEmpty()) null else CaptureRefusal.ConsentRequired(withdrawn.keys)
         }
         data object Stopping : Phase
         data object PendingCoreStop : Phase
@@ -513,6 +583,11 @@ public class CaptureService(
 
     /** Cancellation: Release any partial open before returning control to the handler. */
     public override suspend fun start(kind: RecordingKind): Outcome<CaptureRefusal?, PortError> {
+        scope.ensureActive()
+        // The handler holds captureLock. Give the previous owner one core-only attempt.
+        current.value?.let { previous ->
+            if (!reconcile(previous)) return Outcome.Err(PortError.Unavailable)
+        }
         scope.ensureActive()
         val session = Session(kind, requiredPurposes(kind))
         if (!current.compareAndSet(null, session)) return Outcome.Err(PortError.Unavailable)
@@ -544,25 +619,25 @@ public class CaptureService(
                 return Outcome.Ok(CaptureRefusal.PermissionMissing(mic))
             }
         }
-        when (val consent = consentGate.check(session.purposes)) {
-            is Outcome.Err -> return consent
-            is Outcome.Ok -> if (consent.value.isNotEmpty()) {
-                val withdrawn = pending(session).refusal()?.purposes.orEmpty()
-                return Outcome.Ok(CaptureRefusal.ConsentRequired(consent.value + withdrawn))
-            }
+        val grants = when (val read = consentGate.grantedGenerations(session.purposes)) {
+            is Outcome.Err -> return read
+            is Outcome.Ok -> read.value.toMap()
         }
-        pending(session).refusal()?.let { return Outcome.Ok(it) }
+        val bound = session.phase.updateAndGet { (it as Phase.Open).bind(grants) } as Phase.Open
+        val missing = (session.purposes - grants.keys) + bound.withdrawn.keys
+        if (missing.isNotEmpty()) return Outcome.Ok(CaptureRefusal.ConsentRequired(missing))
         val opened = openPending(session)
         pending(session).refusal()?.let { return Outcome.Ok(it) }
         return opened
     }
 
-    /** Signal the producer with one atomic transition. No dispatcher hop or audio work. */
-    public override fun commit(): CaptureRefusal.ConsentRequired? {
+    /** Publish the core id and enable frames in the same atomic handoff. */
+    public override fun commit(recordingId: RecordingId): CaptureRefusal.ConsentRequired? {
         val session = checkNotNull(current.value)
         scope.ensureActive()
         val previous = session.phase.getAndUpdate {
-            if (it == Phase.Open()) Phase.Open(committed = true) else it
+            val open = it as Phase.Open
+            if (open.withdrawn.isEmpty()) open.copy(recordingId = recordingId) else open
         }
         return (previous as Phase.Open).refusal()
     }
@@ -571,98 +646,117 @@ public class CaptureService(
     public override suspend fun rollback(coreAdmitted: Boolean) {
         val session = current.value ?: return
         val previous = session.phase.getAndUpdate {
-            if (it is Phase.Open && !it.committed) Phase.Stopping else it
+            if (it is Phase.Open && it.recordingId == null) Phase.Stopping else it
         }
-        if (previous is Phase.Open && !previous.committed) {
+        if (previous is Phase.Open && previous.recordingId == null) {
             finish(session, stopCore = coreAdmitted)
         }
     }
 
-    /** Cancellation: The handler shields this claim through completeStop under its mutex. */
+    /** Cancellation: The handler shields this claim through completeStop under captureLock. */
     public override suspend fun stop(
         kind: RecordingKind,
+        recordingId: RecordingId,
     ): Outcome<CaptureControlContract.StopRefusal?, PortError> {
         val session = current.value
         val refused = CaptureControlContract.StopRefusal.NO_MATCHING_RECORDING
         if (session == null || session.kind != kind) return Outcome.Ok(refused)
-        val previous = session.phase.getAndUpdate {
-            if (it == Phase.PendingCoreStop || (it is Phase.Open && it.committed)) {
-                Phase.Stopping
-            } else it
+        session.phase.getAndUpdate {
+            if (it !is Phase.Open || it.recordingId != recordingId) return Outcome.Ok(refused)
+            Phase.Stopping
         }
-        if (previous == Phase.PendingCoreStop) return Outcome.Ok(null)
-        if (previous !is Phase.Open || !previous.committed) return Outcome.Ok(refused)
         return closeAudio(session).map { null }
     }
 
-    /** Cancellation: Only the successful stop claimant calls this, before unlocking. */
-    public override suspend fun completeStop(terminal: Boolean) {
-        settle(checkNotNull(current.value), terminal)
+    /** Cancellation: Only the stop claimant reports the raw answer before unlocking. */
+    public override suspend fun completeStop(result: Outcome<Unit, *>?) {
+        settle(checkNotNull(current.value), result)
     }
 
-    /**
-     * Hold reads, pushes and commit before the first suspension. The event carries no
-     * consent generation, so check the current grants against this exact session.
-     * Cancellation: Finish claimed teardown even if the SDK scope is cancelled.
-     */
-    public override suspend fun onConsentWithdrawn(purpose: SharingPurpose) {
+    /** Cancellation: Invalidate before suspending and finish only the claimed teardown. */
+    public override suspend fun onConsentWithdrawn(
+        purpose: SharingPurpose,
+        withdrawalGeneration: Long,
+    ) {
         val session = current.value ?: return
         if (purpose !in session.purposes) return
-        val check = Check(purpose)
-        val observed = session.phase.getAndUpdate {
-            if (it is Phase.Open) it.copy(checking = it.checking + check) else it
-        }
-        if (observed !is Phase.Open) return
-        val missing = when (val grants = consentGate.check(session.purposes)) {
-            is Outcome.Ok -> grants.value
-            is Outcome.Err -> setOf(purpose)
-        }
         val previous = session.phase.getAndUpdate {
-            when {
-                it !is Phase.Open -> it
-                it.committed && missing.isNotEmpty() -> Phase.Stopping
-                else -> it.copy(checking = it.checking - check, missing = it.missing + missing)
-            }
-        }
-        if (previous !is Phase.Open || missing.isEmpty()) return
-        if (previous.committed) {
+            if (it !is Phase.Open) return
+            val next = it.withdraw(purpose, withdrawalGeneration)
+            if (next === it) return
+            next
+        } as Phase.Open
+        // An in-flight snapshot resolves buffered events before any audio can open.
+        if (previous.admitted == null) return
+        if (previous.recordingId != null) {
             finish(session, stopCore = true)
-        } else if (previous.missing.isEmpty()) {
-            // Only the start owner knows whether the core admitted this capture.
+        } else if (previous.withdrawn.isEmpty()) {
+            // Only the start owner knows whether native admission succeeded.
             withContext(NonCancellable) { closeAudio(session) }
         }
     }
 
-    /** Keep the slot until core termination is confirmed, even after local failure. */
-    private suspend fun finish(session: Session, stopCore: Boolean) =
+    /** Keep ownership through both steps, including compensation and automatic stops. */
+    private suspend fun finish(session: Session, stopCore: Boolean) {
         withContext(NonCancellable) {
-            var terminal = !stopCore
             try {
-                try {
-                    closeAudio(session)
-                } finally {
-                    if (stopCore) {
-                        val result = core.stopRecording()
-                        terminal = result is Outcome.Ok ||
-                            (result is Outcome.Err && result.error is CoreError.NotFound)
-                    }
-                }
+                closeAudio(session)
             } finally {
-                settle(session, terminal)
+                if (stopCore) {
+                    var answer: Outcome<Unit, CoreError>? = null
+                    try {
+                        answer = core.stopRecording()
+                    } finally {
+                        settle(session, answer)
+                    }
+                } else {
+                    current.compareAndSet(session, null)
+                }
             }
         }
+    }
 
-    /** A retry owns only the unresolved core stop, never another audio teardown. */
-    private fun settle(session: Session, terminal: Boolean) {
-        if (terminal) current.compareAndSet(session, null)
-        else session.phase.value = Phase.PendingCoreStop
+    /** The single terminal classification for explicit, automatic and recovery calls. */
+    private fun terminal(result: Outcome<Unit, *>?): Boolean =
+        result is Outcome.Ok || (result is Outcome.Err && result.error is CoreError.NotFound)
+
+    /** Schedule one bounded series per failed initial stop. Never reschedule a retry. */
+    private fun settle(session: Session, result: Outcome<Unit, *>?) {
+        if (terminal(result)) {
+            current.compareAndSet(session, null)
+            return
+        }
+        session.phase.value = Phase.PendingCoreStop
+        if (!scope.isActive) return
+        scope.launch {
+            val interval = DurationMillis(KioskApplicationConstants.CORE_STOP_INTERVAL_MS)
+            repeat(KioskApplicationConstants.CORE_STOP_ATTEMPTS) {
+                delay(interval.value)
+                captureLock.withLock {
+                    if (current.value !== session || reconcile(session)) return@launch
+                }
+            }
+        }
+    }
+
+    /** Under captureLock only. A failed or interrupted attempt leaves the same owner. */
+    private suspend fun reconcile(session: Session): Boolean {
+        if (session.phase.value != Phase.PendingCoreStop) return false
+        val caller = currentCoroutineContext()
+        val released = withContext(NonCancellable) {
+            caller.ensureActive()
+            scope.ensureActive()
+            terminal(core.stopRecording()) && current.compareAndSet(session, null)
+        }
+        caller.ensureActive()
+        return released
     }
 
     /**
-     * Install SDK cleanup before handing off. Cancel a partial open on confirmed loss
-     * and release even a late recorder. Wait for Phase.Open(committed = true) before
-     * each read. Discard a late read unless still in that exact state before pushFrames.
-     * A provisional check pauses delivery. A fresh grant resumes the same producer.
+     * Install SDK cleanup before handing off. Start only while the bound Open phase has
+     * no withdrawals. Cancel a partial open on invalidation and release even a late recorder.
+     * Require Open with a non-null recordingId before every read and again before pushFrames.
+     * Discard a late read after the irreversible transition to Stopping.
      */
     private suspend fun openPending(session: Session): Outcome<CaptureRefusal?, PortError> { ... }
 
@@ -1733,9 +1827,12 @@ public class CoreEventRelayService(
                                 record(Change.Requested(item))
                             }
                             if (event is CoreEvent.ConsentWithdrawn) {
-                                // Hold capture before queuing for UI, without awaiting I/O.
+                                // Invalidate before UI delivery without waiting for teardown.
                                 launch(start = CoroutineStart.UNDISPATCHED) {
-                                    captureControl.onConsentWithdrawn(event.purpose)
+                                    captureControl.onConsentWithdrawn(
+                                        event.purpose,
+                                        event.withdrawalGeneration,
+                                    )
                                 }
                             }
                             outbox.trySend(event).getOrThrow()
