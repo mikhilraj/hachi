@@ -195,7 +195,7 @@ Under HiltTestApplication create CHANNEL_ONGOING at low importance without a bad
 [annotations]
 standard = ["@Test", "@Before (instrumented notification setup)"]
 compose = []
-hilt = ["@HiltAndroidTest", "@TestInstallIn (instrumented TestSdkModule)"]
+hilt = ["@HiltAndroidTest", "@Module", "@Inject", "@TestInstallIn (instrumented TestSdkModule)"]
 serialization = []
 opt_in = []
 notes = """
@@ -296,6 +296,24 @@ signature = "@Test fun coldExpiryAwaitsPersistentClear()"
 description = "AuthGateTest: Seed authenticated DataStore in a cold worker graph without an activity. Return Unauthenticated and suspend clear. Require no terminal worker result or self-cancellation until EMPTY commits and the tile update is requested. After termination close the store scope and reopen the same file cold. Assert EMPTY. Interrupt after marker creation and verify cold reads hide the old count. Inject a clear IOException, require retry with backoff and complete recovery. Delay the clear until a newer session commits and verify its snapshot survives."
 
 [[methods.common]]
+name = "late run start cannot change owner"
+visibility = "internal"
+signature = "@Test fun lateStartCannotChangeOwner()"
+description = "WearOngoingServiceTest: Suspend the SDK run start after admission in session A. Sign out, once remaining signed out and once reauthenticating as B. Release A’s successful result and await callback completion. Assert no record, start command, foreground service, notification, status dispatch or replacement-session expiry. Separately delay delivery of an accepted command across reset, reuse its RunId in B and reject the old or missing generation without affecting B."
+
+[[methods.common]]
+name = "service expiry awaits durable invalidation"
+visibility = "internal"
+signature = "@Test fun serviceExpiryAwaitsDurableClear()"
+description = "WearOngoingServiceTest: With no activity, seed authenticated DataStore and expire the current service via status and cancel separately. Block before marker creation, also behind an admitted write. Assert SDK calls stop but the service and notification remain until durable cleanup. Release and verify EMPTY and refresh. Independently fail the first clear before and after marker creation. Hold WorkManager enqueue acknowledgement and require no shutdown until recovery is durable. After service termination verify notification removal, reopen the same files cold and require EMPTY from flow, current() and tile. Run clear-only recovery without SDK startup, verify persisted EMPTY, refresh and no pending files. Repeat with a newer session commit and preserve it."
+
+[[methods.common]]
+name = "worker retry recovers before SDK startup"
+visibility = "internal"
+signature = "@Test fun retryRecoversBeforeSdkStartup()"
+description = "AuthGateTest: For cold worker expiry inject IOException before marker creation and after marker creation separately. Require retry with durable pending intent. Reopen cold without an activity and assert EMPTY from flow, current() and tile. For each fault retry with startup refusal and separately with a permanent SDK error. Fail recovery once more and require retry with zero startup calls or reads. Then assert persisted EMPTY, tile refresh and intent and marker removal before readiness, followed by failure with zero reads on refusal or one read on permanent error. Commit a newer session before a delayed retry and verify no stale clear or refresh, including after process restart."
+
+[[methods.common]]
 name = "worker uses only test readiness"
 visibility = "internal"
 signature = "@Test fun workerUsesOnlyTestReadiness()"
@@ -335,7 +353,7 @@ description = "AuthGateTest: Use RecordingLogger with the pairing listener. For 
 name = "the ongoing service stops for a phone-started run"
 visibility = "internal"
 signature = "@Test fun `a phone-started run posts no second notification`()"
-description = "The instrumented @HiltAndroidTest prepares the notification channel and permission under HiltTestApplication, starts the service without a StartedHereStore record and asserts no notification"
+description = "WearOngoingServiceTest: Send a valid unrecorded RunId and current signed-in generation with startService. Observe the started service on MAIN before command dispatch, then await its removal with a deadline. Assert both service termination and no ongoing notification."
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -365,6 +383,7 @@ first_party = [
     "{project_package}.sdk.members.api.surface.Account",
     "{project_package}.sdk.NotificationExtras",
     "{project_package}.wear.R",
+    "{project_package}.wear.app.auth.SdkWearSession",
     "{project_package}.wear.app.ongoing.WearOngoingService",
     "{project_package}.wear.core.data.snapshot.StartedHereStore",
     "{project_package}.wear.app.di.SdkModule",
@@ -378,6 +397,8 @@ external = [
     "dagger.Provides",
     "dagger.hilt.components.SingletonComponent",
     "javax.inject.Singleton",
+    "javax.inject.Inject",
+    "dagger.hilt.testing.TestInstallIn",
     "android.app.Application",
     "android.Manifest",
     "android.app.NotificationChannel",
@@ -639,6 +660,7 @@ package {project_package}.wear.app.ongoing
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -647,11 +669,13 @@ import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import {project_package}.sdk.NotificationExtras
 import {project_package}.wear.R
+import {project_package}.wear.app.auth.SdkWearSession
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import javax.inject.Inject
 
 // The JVM lane cannot start a foreground service or read the notification shade, so this test
 // runs on the Wear AVD: a run with no started-here record posts nothing and the service stops. The
@@ -662,6 +686,8 @@ import org.junit.runner.RunWith
 internal class WearOngoingServiceTest {
     @get:Rule
     val hilt = HiltAndroidRule(this)
+
+    @Inject lateinit var session: SdkWearSession
 
     @Before
     fun prepareNotifications() {
@@ -691,20 +717,39 @@ internal class WearOngoingServiceTest {
     }
 
     @Test
+    @Suppress("DEPRECATION") // API 26+ still lists the calling app's own services.
     fun `a phone-started run posts no second notification`() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
         val notifications = context.getSystemService(NotificationManager::class.java)
-        val intent =
-            Intent(context, WearOngoingService::class.java)
-                .putExtra(NotificationExtras.EXTRA_RUN_ID, "00000000-0000-4000-8000-000000000099")
+        val services =
+            context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        session.signedIn()
+        val intent = Intent(context, WearOngoingService::class.java)
+            .putExtra(NotificationExtras.EXTRA_RUN_ID, "00000000-0000-4000-8000-000000000099")
+            .putExtra(EXTRA_RUN_GENERATION, requireNotNull(session.runGeneration()))
 
-        // Callers check StartedHereStore before calling startForegroundService(); testing the
-        // phone-started guard with startService() exercises stopSelf(startId) without throwing
-        // ForegroundServiceDidNotStartInTimeException on API 31+.
-        context.startService(intent)
-        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        fun running() = services.getRunningServices(Int.MAX_VALUE)
+            .firstOrNull { it.service == intent.component }
 
-        assertTrue(notifications.activeNotifications.isEmpty())
+        assertTrue(running() == null)
+        // MAIN cannot deliver the command until this block returns. Observe the accepted
+        // start first so an absent service before dispatch cannot satisfy the test.
+        var accepted = false
+        instrumentation.runOnMainSync {
+            val component = context.startService(intent)
+            accepted = component == intent.component && running()?.started == true
+        }
+        assertTrue(accepted)
+
+        // No bind or test-side stop. Only the service's rejection can end this start.
+        val startedAt = System.nanoTime()
+        while (running() != null && System.nanoTime() - startedAt < 5_000_000_000L) {
+            Thread.sleep(20L)
+        }
+        instrumentation.waitForIdleSync()
+        assertTrue(running() == null)
+        assertTrue(notifications.activeNotifications.none { it.id == NOTIFICATION_ID })
     }
 }
 

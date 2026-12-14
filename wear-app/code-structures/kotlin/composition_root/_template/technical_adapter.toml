@@ -621,6 +621,9 @@ internal class SdkWearSession @Inject constructor(
 
     override val state: StateFlow<AuthState?> = current.asStateFlow()
 
+    /** Shared by the active service and an expiring worker, guarded by publication. */
+    private var resetCompletion: Deferred<Boolean>? = null
+
     override suspend fun check(): Outcome<AuthState, WearAuthError> {
         current.value?.let { return Outcome.Ok(it) }
         val answer = when (val probe = circulation.listApprovals()) {
@@ -647,6 +650,15 @@ internal class SdkWearSession @Inject constructor(
         publish(AuthState.SignedOut())
     }
 
+    /** Read the completion installed before the reset signal. Await outside this monitor. */
+    @Synchronized
+    internal fun snapshotReset(): Deferred<Boolean> = checkNotNull(resetCompletion)
+
+    /** Capture ownership at feature admission, before the SDK can suspend. */
+    @Synchronized
+    internal fun runGeneration(): Long? =
+        startedHere.session.value.takeIf { current.value == AuthState.SignedIn }
+
     /** The service checks exact start identity on MAIN immediately before this call. */
     @Synchronized
     internal fun expireRun(owner: Long) {
@@ -655,9 +667,9 @@ internal class SdkWearSession @Inject constructor(
         }
     }
 
-    /** Give a worker its reset epoch without cancelling its own clear. */
+    /** Give the worker the completion for its own guarded reset. */
     @Synchronized
-    internal fun expireSnapshot(started: Long, deferred: Boolean): Long? {
+    internal fun expireSnapshot(started: Long, deferred: Boolean): Deferred<Boolean>? {
         if (!snapshotWriter.isCurrentEpoch(started)) return null
         return publish(AuthState.SignedOut(), deferred = deferred)
     }
@@ -668,13 +680,14 @@ internal class SdkWearSession @Inject constructor(
         next: AuthState,
         fromCheck: Boolean = false,
         deferred: Boolean = false,
-    ): Long? {
+    ): Deferred<Boolean>? {
         val previous = current.value
         if (fromCheck && previous != null) return null
         transport.setPairingEnabled(next is AuthState.SignedOut)
         if (next is AuthState.SignedOut) {
-            startedHere.clear()
             val reset = snapshotWriter.signOut(deferred)
+            resetCompletion = reset
+            startedHere.clear()
             current.value = previous as? AuthState.SignedOut ?: next
             return reset
         }
@@ -832,8 +845,20 @@ description = "SdkWearSession: disables pairing and drops pending tokens before 
 [[methods.common]]
 name = "expireSnapshot"
 visibility = "internal"
-signature = "internal fun expireSnapshot(started: Long, deferred: Boolean): Long?"
-description = "Check the read epoch and publish sign-out under one monitor. Return the reset epoch for a guarded clear or null for an obsolete read."
+signature = "internal fun expireSnapshot(started: Long, deferred: Boolean): Deferred<Boolean>?"
+description = "Check the read epoch and publish sign-out under one monitor. Return the shared completion or null for an obsolete read."
+
+[[methods.common]]
+name = "runGeneration"
+visibility = "internal"
+signature = "internal fun runGeneration(): Long?"
+description = "Return the signed-in generation under the publication monitor, or null. Capture before the feature calls the SDK."
+
+[[methods.common]]
+name = "snapshotReset"
+visibility = "internal"
+signature = "internal fun snapshotReset(): Deferred<Boolean>"
+description = "Read the reset completion under the publication monitor. Await it outside the monitor after observing the generation change."
 
 [[methods.common]]
 name = "expireRun"
@@ -845,7 +870,7 @@ description = "After the service verifies the exact start on MAIN, recheck its g
 name = "signedOut"
 visibility = "public"
 signature = "override fun signedOut()"
-description = "SdkWearSession: reopens pairing once and resets before publishing a new SignedOut instance: clears StartedHereStore to stop ongoing work and remove its notification, then calls WearSnapshotWriter.signOut(), which cancels the queued flush, voids an in-flight write and writes the empty snapshot unless a newer session already wrote"
+description = "SdkWearSession: reopens pairing once and resets before publishing a new SignedOut instance: install the completion from WearSnapshotWriter.signOut() before StartedHereStore.clear() invalidates dispatch. The service awaits durable cleanup outside the monitor before shutdown"
 
 [[methods.common]]
 name = "end"
@@ -894,6 +919,7 @@ stdlib = [
     "kotlin.time.Duration",
     "kotlin.time.Duration.Companion.milliseconds",
     "kotlin.time.Duration.Companion.seconds",
+    "kotlinx.coroutines.Deferred",
     "kotlinx.coroutines.Job",
     "kotlinx.coroutines.NonCancellable",
     "kotlinx.coroutines.awaitCancellation",
@@ -1895,6 +1921,7 @@ Related_tickets: N/A
 
 package {project_package}.wear.app.auth
 
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -1940,7 +1967,7 @@ import javax.inject.Singleton
  *
  * Threading: `check()` suspends on the caller while the SDK answers and is main-safe; the
  * synchronized publication orders pairing availability and the state flow. Snapshot expiry checks
- * its epoch and service expiry its generation under that monitor. The worker awaits the
+ * its epoch and service expiry its generation under that monitor. Service and worker await the
  * persistent reset outside the monitor. SDK reads run outside it too.
  *
  * Implements: `WearSession`, the port `{Project}WearAppState` observes through its entry point. A
@@ -1980,6 +2007,9 @@ internal class SdkWearSession
         /** The read-only view of the latest session answer that the shell's root collects. */
         override val state: StateFlow<AuthState?> = current.asStateFlow()
 
+        /** Shared by the active service and an expiring worker, guarded by publication. */
+        private var resetCompletion: Deferred<Boolean>? = null
+
         /** Keeps only a conclusive SDK answer, resetting on signed-out; else Err for a retry. */
         override suspend fun check(): Outcome<AuthState, WearAuthError> {
             current.value?.let { return Outcome.Ok(it) }
@@ -2008,6 +2038,15 @@ internal class SdkWearSession
             publish(AuthState.SignedOut())
         }
 
+        /** Read the completion installed before the reset signal. Await outside this monitor. */
+        @Synchronized
+        internal fun snapshotReset(): Deferred<Boolean> = checkNotNull(resetCompletion)
+
+        /** Capture ownership at feature admission, before the SDK can suspend. */
+        @Synchronized
+        internal fun runGeneration(): Long? =
+            startedHere.session.value.takeIf { current.value == AuthState.SignedIn }
+
         /** The service checks exact start identity on MAIN immediately before this call. */
         @Synchronized
         internal fun expireRun(owner: Long) {
@@ -2016,9 +2055,12 @@ internal class SdkWearSession
             }
         }
 
-        /** Give a worker its reset epoch without cancelling its own clear. */
+        /** Give the worker the completion for its own guarded reset. */
         @Synchronized
-        internal fun expireSnapshot(started: Long, deferred: Boolean): Long? {
+        internal fun expireSnapshot(
+            started: Long,
+            deferred: Boolean,
+        ): Deferred<Boolean>? {
             if (!snapshotWriter.isCurrentEpoch(started)) return null
             return publish(AuthState.SignedOut(), deferred = deferred)
         }
@@ -2029,13 +2071,14 @@ internal class SdkWearSession
             next: AuthState,
             fromCheck: Boolean = false,
             deferred: Boolean = false,
-        ): Long? {
+        ): Deferred<Boolean>? {
             val previous = current.value
             if (fromCheck && previous != null) return null
             transport.setPairingEnabled(next is AuthState.SignedOut)
             if (next is AuthState.SignedOut) {
-                startedHere.clear()
                 val reset = snapshotWriter.signOut(deferred)
+                resetCompletion = reset
+                startedHere.clear()
                 current.value = previous as? AuthState.SignedOut ?: next
                 return reset
             }

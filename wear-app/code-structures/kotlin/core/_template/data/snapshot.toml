@@ -72,6 +72,15 @@ public interface WearSnapshotStore {
     public val snapshot: Flow<WearSnapshot>
     public suspend fun current(): WearSnapshot
     public suspend fun write(snapshot: WearSnapshot)
+    /** Persist intent before marker creation. Both paths mask cold reads. */
+    public suspend fun beginClear()
+
+    /** Check the intent and marker on disk before worker startup or any write. */
+    public suspend fun hasPendingClear(): Boolean
+
+    /** Remove intent only after EMPTY commits and the tile refresh is requested. */
+    public suspend fun acknowledgeClear()
+
     public suspend fun clear()
 }
 
@@ -80,14 +89,19 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
     @ApplicationContext private val context: Context,
     @Dispatcher({Project}WearDispatchers.IO) private val io: CoroutineDispatcher,
 ) : WearSnapshotStore {
-    /** An empty file survives process death without changing the snapshot format. */
-    private val pendingClear by lazy {
-        context.noBackupFilesDir.toPath().resolve("wear-snapshot.clear")
-    }
+    /** Both files are empty and private. The intent spans the clear and tile refresh. */
+    private val directory by lazy { context.noBackupFilesDir.toPath() }
+    /** Outstanding reset, independent of the next SDK response. */
+    private val intent by lazy { directory.resolve("wear-snapshot.pending") }
+    /** DataStore replacement is in progress. */
+    private val marker by lazy { directory.resolve("wear-snapshot.clear") }
+
+    /** Unknown file status fails closed. */
+    private fun pending(): Boolean = !Files.notExists(intent) || !Files.notExists(marker)
 
     /** Hide the old value even on a cold bind during recovery. */
     override val snapshot: Flow<WearSnapshot> = dataStore.data
-        .map { if (Files.notExists(pendingClear)) it else WearSnapshot.EMPTY }
+        .map { if (pending()) WearSnapshot.EMPTY else it }
         .catch { failure ->
             if (failure !is IOException) throw failure
             emit(WearSnapshot.EMPTY)
@@ -96,26 +110,40 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
 
     override suspend fun current(): WearSnapshot = snapshot.first()
 
-    /** The sole writer serializes both operations under its write lock. */
+    /** The writer recovers pending invalidation under the same lock before any write. */
     override suspend fun write(snapshot: WearSnapshot) {
         withContext(io) {
-            if (!Files.notExists(pendingClear)) finishClear()
+            if (pending()) throw IOException("Snapshot clear pending")
             dataStore.updateData { snapshot }
         }
     }
 
-    /** Mark invalid before replacing the previous authenticated value. */
-    override suspend fun clear() {
-        withContext(io) {
-            Files.write(pendingClear, byteArrayOf())
-            finishClear()
+    /** Persist intent independently of marker creation and SDK availability. */
+    override suspend fun beginClear() {
+        withContext(io) { Files.write(intent, byteArrayOf()) }
+    }
+
+    /** Cold processes also recognize an interrupted clear from an earlier installation. */
+    override suspend fun hasPendingClear(): Boolean = withContext(io) {
+        when {
+            Files.exists(intent) || Files.exists(marker) -> true
+            !pending() -> false
+            else -> throw IOException("Cannot determine snapshot invalidation state")
         }
     }
 
-    /** Only a durable EMPTY allows the next authenticated write. */
-    private suspend fun finishClear() {
-        dataStore.updateData { WearSnapshot.EMPTY }
-        Files.deleteIfExists(pendingClear)
+    /** Leave intent in place until the writer requests a tile refresh. */
+    override suspend fun clear() {
+        withContext(io) {
+            Files.write(marker, byteArrayOf())
+            dataStore.updateData { WearSnapshot.EMPTY }
+            Files.deleteIfExists(marker)
+        }
+    }
+
+    /** No later snapshot can commit between the clear and its acknowledgement. */
+    override suspend fun acknowledgeClear() {
+        withContext(io) { Files.deleteIfExists(intent) }
     }
 }
 
@@ -236,7 +264,12 @@ public class StartedHereStore @Inject constructor() {
     /** The service observes this independently of status reads and rechecks it on dispatch. */
     public val session: StateFlow<Long> = generation.asStateFlow()
 
-    public fun record(runId: RunId) { runIds.add(runId) }
+    @Synchronized
+    public fun record(runId: RunId, expectedGeneration: Long): Boolean {
+        if (expectedGeneration != generation.value) return false
+        runIds.add(runId)
+        return true
+    }
 
     public fun contains(runId: RunId): Boolean = runIds.contains(runId)
 
@@ -377,7 +410,7 @@ notes = """
 The snapshot has exactly seven fields and no more; a new field is a cache shape change with the
 blueprint, a serializer version bump and a review of the tile. `EMPTY` is the signed-out value and
 the value a failed or unknown-version read yields. The store port has a `Flow`, a `suspend write`
-and a `suspend clear`; the two implementations are the DataStore one and the fake.
+and suspending clear operations. DataStore and the fake implement the same recovery contract.
 """
 
 # ============================================================
@@ -393,8 +426,8 @@ notes = """
 `:wear:core:data` is Compose-free (`{project}.wear.library` + `{project}.wear.hilt`), so `@Immutable`
 is never imported here: every field of `WearSnapshot` is a `val` primitive, enum or kernel value
 type that Compose's strong skipping infers as stable. `StartedHereStore` is annotated `@Singleton`
-so feature ViewModels and `WearOngoingService` share the one thread-safe set. `DataStoreWearSnapshotStore`
-uses injected IO and application context for a private pending-clear marker.
+so the shell and service share one thread-safe set. `DataStoreWearSnapshotStore`
+uses injected IO and application context for the private clear intent and marker.
 The serializer implements `Serializer<WearSnapshot>` with no
 reflective annotation.
 """
@@ -407,7 +440,7 @@ visibility = "public for the model and ports; internal for the implementation"
 mutability = "val"
 fields = "generatedAt, signedIn, needsYou, waiting, nextDueAt, topLoanId, topStatus - exactly these, no text and no amount"
 version = "SNAPSHOT_VERSION is an Int the serializer writes first and checks on read; a change is append-only"
-started_here = "StartedHereStore is an in-memory Set<RunId>, cleared on process death; a run without a record is phone-started; remove(runId, owner) retires a finished run only in its session. Sign-out calls clear() to empty the set and advance the session StateFlow observed by the ongoing service"
+started_here = "StartedHereStore is an in-memory Set<RunId>, cleared on process death; record(runId, expectedGeneration) checks the original owner under the reset lock. A run without a record is phone-started. remove(runId, owner) retires a finished run only in its session. Sign-out calls clear() to empty the set and advance the session StateFlow observed by the ongoing service"
 protocol = "CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION is the u32 the data-layer message carries; a mismatch shows the device-code path"
 notes = """
 The snapshot never stores a `String` of user text. `topLoanId` and `topStatus` are nullable because a
@@ -437,7 +470,25 @@ description = "Suspends on DataStore's persisted snapshot (`snapshot.first()`) s
 name = "write"
 visibility = "public"
 signature = "suspend fun write(snapshot: WearSnapshot)"
-description = "Finish any pending clear before replacing the stored snapshot in one transaction. A failed replacement leaves the previous valid value or EMPTY."
+description = "The writer must recover any pending clear before replacing the stored snapshot in one transaction. A failed replacement leaves the previous valid value or EMPTY."
+
+[[methods.common]]
+name = "beginClear"
+visibility = "public"
+signature = "suspend fun beginClear()"
+description = "Persist intent before marker creation. Both paths mask cold reads."
+
+[[methods.common]]
+name = "hasPendingClear"
+visibility = "public"
+signature = "suspend fun hasPendingClear(): Boolean"
+description = "Check the intent and marker on disk before worker startup or any write."
+
+[[methods.common]]
+name = "acknowledgeClear"
+visibility = "public"
+signature = "suspend fun acknowledgeClear()"
+description = "Remove intent only after EMPTY commits and the tile refresh is requested."
 
 [[methods.common]]
 name = "clear"
@@ -456,6 +507,12 @@ name = "writeTo"
 visibility = "public"
 signature = "override suspend fun writeTo(t: WearSnapshot, output: OutputStream)"
 description = "Writes the version, then the seven fields in declaration order; no JSON and no reflection"
+
+[[methods.common]]
+name = "record"
+visibility = "public"
+signature = "fun StartedHereStore.record(runId: RunId, expectedGeneration: Long): Boolean"
+description = "Compare the generation captured before the SDK call and insert under the clear monitor. On mismatch return false and send no command."
 
 [[methods.common]]
 name = "remove"
@@ -843,6 +900,7 @@ import kotlinx.coroutines.flow.Flow
  * - `snapshot`: emits the stored value or `EMPTY` when unset or pending a clear
  * - `current()`: reads the stored value once without blocking the caller
  * - `write(snapshot)`: replaces the whole stored value in one transaction
+ * - beginClear, hasPendingClear and acknowledgeClear: durable intent through tile refresh
  * - `clear()`: writes `EMPTY` on sign-out, the whole-session reset
  *
  * Threading: Every call is main-safe: the DataStore implementation runs its file work on its own IO
@@ -936,6 +994,15 @@ public interface WearSnapshotStore {
      */
 
     public suspend fun write(snapshot: WearSnapshot)
+
+    /** Persist intent before marker creation. Both paths mask cold reads. */
+    public suspend fun beginClear()
+
+    /** Check the intent and marker on disk before worker startup or any write. */
+    public suspend fun hasPendingClear(): Boolean
+
+    /** Remove intent only after EMPTY commits and the tile refresh is requested. */
+    public suspend fun acknowledgeClear()
 
     /**
      * Writes EMPTY on sign-out; the same caller clears the started-here records.
@@ -1346,7 +1413,7 @@ import javax.inject.Singleton
  * The thread-safe, singleton in-memory set of runs this watch started.
  *
  * Purpose: Decides whether a run gets the watch's one ongoing notification. Annotated `@Singleton`
- * so feature ViewModels and `WearOngoingService` share the exact same instance, and backed by a
+ * so the shell callback and `WearOngoingService` share the exact same instance, and backed by a
  * concurrent set so calls from the main thread and the service cannot race. A run without a record
  * is phone-started and keeps the phone's notification. One finished run is retired with `remove`;
  * `clear` is reserved for sign-out, and process death empties the whole set.
@@ -1358,7 +1425,7 @@ import javax.inject.Singleton
  * Serialization: None; the record lives in memory only, so a restarted process treats every run as
  * phone-started until the watch starts one again.
  *
- * Threading: The set is concurrent. Retirement and reset share a monitor for the session check.
+ * Threading: The set is concurrent. Registration, retirement and reset share a monitor.
  *
  * Invariants: An id is present only between the watch starting the run and that run finishing, or
  * until sign-out clears every record at once.
@@ -1391,21 +1458,21 @@ public class StartedHereStore
         /**
          * Records a run this watch started.
          *
-         * Purpose: Marks the run as watch-started the moment the watch starts it, so the ongoing
-         * service will post the one ongoing notification for it and a later start command for the
-         * same id is accepted. A run the phone started is never recorded, which is how the watch
-         * avoids posting a second notification beside the phone's.
+         * Purpose: Register an SDK result only for the signed-in session that admitted the
+         * feature action. A late result cannot restore a record after sign-out or attach to
+         * another member, even if both runs have the same id.
          *
          * Parameters:
          * - `runId`: the id the SDK returned when this watch started the run
+         * - `expectedGeneration`: captured before dispatching the SDK operation
          *
-         * Returns: Unit; the record is read back with `contains`.
+         * Returns: True for a current owner, including a repeated id. Only then send a start.
          *
-         * State Changes: Adds the id to the set; recording it twice keeps one entry.
+         * State Changes: Adds the id only for the original generation.
          *
-         * Threading: Non-blocking and safe from any thread.
+         * Threading: Compare and insert under the same monitor as clear and remove.
          *
-         * Errors: None; recording cannot fail and stores no payload beyond the id.
+         * Errors: An obsolete generation returns false without changing the set.
          *
          * Generics: None
          *
@@ -1419,8 +1486,11 @@ public class StartedHereStore
          * Related_tickets: N/A
          */
 
-        public fun record(runId: RunId) {
+        @Synchronized
+        public fun record(runId: RunId, expectedGeneration: Long): Boolean {
+            if (expectedGeneration != generation.value) return false
             runIds.add(runId)
+            return true
         }
 
         /**
@@ -2553,8 +2623,9 @@ public interface WearSession {
      *
      * Purpose: Moves the session to `SignedOut` when a surface answers `Unauthenticated`, so the
      * root re-opens the auth gate, and resets the session-scoped watch data: the started-here
-     * records are cleared and the generation change stops the ongoing service and notification,
-     * and the tile snapshot is reset. Cancel queued work and invalidate old writes.
+     * records are cleared and the generation change cancels SDK calls. Await durable cache
+     * invalidation before stopping the service and removing the notification. Cancel ordinary
+     * flushes except the expiring worker and invalidate old writes.
      * A worker detecting expiry finishes its own guarded clear before returning.
      * Finishing a single run never resets the session.
      *
