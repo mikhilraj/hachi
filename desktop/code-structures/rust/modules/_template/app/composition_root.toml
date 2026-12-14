@@ -60,7 +60,7 @@ private_after_public = false
 visibility = "pub"
 file = "src-tauri/src/app/composition_root.rs"
 name_pattern = "ProcessGuards | TauriEventSink | UiChannel"
-companion = "run(), start_core(), launch_message(), forward_second_launch(), setup(), on_run_event(), shutdown(), flush_log(), log_lifecycle(), report_drain_deadline_expired(), spawn_notice_worker(), spawn_single_instance_listener(), spawn_activation_listener(), listen(), poll_of(), Poll, ipc_event_from_core(), notice_kind(), notification_body(), show_notice(), notice_route(), NOTIFICATION_TITLE, HOLD_AVAILABLE_BODY, DUE_SOON_BODY, UI_RETAIN_CAPACITY, NOTICE_RETAIN_CAPACITY, TRANSIENT_RETAIN_CAPACITY, EMIT_RETRY_DELAY, EMIT_RETRY_MAX_DELAY, NOTICE_DRAIN_TIMEOUT, Lane, Outgoing, TauriEventSink, UiChannel, PendingUi, NativeNotices, NativeDrain, ShellLogSink, StartedCore, Listeners and ProcessGuards (AppState and ShellError live in crates/shell/application/src/state.rs)"
+companion = "run(), open_keyring(), KEYRING_RECOVERY, start_core(), launch_message(), forward_second_launch(), setup(), on_run_event(), shutdown(), flush_log(), log_lifecycle(), report_drain_deadline_expired(), spawn_notice_worker(), spawn_single_instance_listener(), spawn_activation_listener(), listen(), poll_of(), Poll, ipc_event_from_core(), notice_kind(), notification_body(), show_notice(), notice_route(), NOTIFICATION_TITLE, HOLD_AVAILABLE_BODY, DUE_SOON_BODY, UI_RETAIN_CAPACITY, NOTICE_RETAIN_CAPACITY, TRANSIENT_RETAIN_CAPACITY, EMIT_RETRY_DELAY, EMIT_RETRY_MAX_DELAY, NOTICE_DRAIN_TIMEOUT, Lane, Outgoing, TauriEventSink, UiChannel, PendingUi, NativeNotices, NativeDrain, ShellLogSink, StartedCore, Listeners and ProcessGuards (AppState and ShellError live in crates/shell/application/src/state.rs)"
 mutability = "immutable after construction"
 mod_file = "src-tauri/src/app/mod.rs"
 mod_rule = "mod.rs declares composition_root, window and tray and re-exports run; no other module joins app/ without a row in folder-structures/app/composition_root.toml"
@@ -111,6 +111,12 @@ name = "run"
 visibility = "pub"
 signature = "pub fn run() -> Result<(), Box<dyn Error>>"
 description = "Settles single-instance ownership before init_log, builds every adapter once (start_core falls back to IncompatibleCore on an ABI refusal; the notifier follows the detected package mode, and so does the tray-host answer setup uses; CabiConfig, AppState and the first hello all receive APP_VERSION, the binary's own CARGO_PKG_VERSION), constructs shell_application::AppState::new(...) and ProcessGuards, registers AppState, the nineteen-command handler list and the page-load hook (a document that starts loading clears the UI's listener report), runs setup and enters the RunEvent loop"
+
+[[methods.common]]
+name = "open_keyring"
+visibility = "private"
+signature = "fn open_keyring(selected: Result<Arc<dyn KeyStore>, PlatformError>, log: &dyn ShellLog, show: impl FnOnce(&str, &str) -> Result<(), PlatformError>) -> Result<(Arc<dyn KeyStore>, platform::keyring::KeyBytes), PlatformError>"
+description = "On selection or read_or_generate failure, offer a redacted error through try_log, show fixed recovery guidance with the mapped code, flush with the bounded retry and return KeyringUnavailable."
 
 [[methods.common]]
 name = "start_core"
@@ -176,7 +182,7 @@ description = "Calls state.shutdown_core(), then UiChannel::finish_native. Nativ
 name = "flush_log"
 visibility = "private"
 signature = "fn flush_log(log: &dyn ShellLog)"
-description = "The pump calls flush_log after its last line. Shutdown calls it after the last notice diagnostic. On LogFlushError each offers one best-effort diagnostic through try_log and retries the bounded flush once."
+description = "open_keyring calls flush_log on fatal failure. The pump calls flush_log after its last line. Shutdown calls it after the last notice diagnostic. On LogFlushError each caller offers one best-effort diagnostic through try_log and retries the bounded flush once."
 
 [[methods.common]]
 name = "log_lifecycle"
@@ -238,7 +244,7 @@ std = [
 ]
 external = [
     "shared_logging_domain::{LogLevel, ShellLog, ShellLogLine}",
-    "shared_platform_domain::{ForwardedLaunch, Notice, Notifier, PlatformError}",
+    "shared_platform_domain::{ForwardedLaunch, KeyStore, Notice, Notifier, PlatformError}",
     "shared_tauri_infrastructure::async_runtime",
     "shared_tauri_presentation::tauri::{App, AppHandle, Emitter, Listener, Manager, RunEvent}",
     "shell_application::{AppState, ShellError}",
@@ -306,7 +312,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 use shared_logging_domain::{LogLevel, ShellLog, ShellLogLine};
-use shared_platform_domain::{ForwardedLaunch, Notice, Notifier, PlatformError};
+use shared_platform_domain::{ForwardedLaunch, KeyStore, Notice, Notifier, PlatformError};
 use shared_tauri_infrastructure::async_runtime;
 use shared_tauri_presentation::tauri::{App, AppHandle, Emitter, Listener, Manager, RunEvent};
 use shell_application::{AppState, ShellError};
@@ -1503,6 +1509,46 @@ fn report_drain_deadline_expired(log: &dyn ShellLog, action_kind: &str) {
     });
 }
 
+/// Fixed guidance for startup failures before the UI loads.
+const KEYRING_RECOVERY: &str =
+    "Cannot access the system keyring. Enable or unlock it, allow access, then restart the app.";
+
+/// Report both selection and credential failures before the runtime or webview exists.
+/// Only a successful read or first-use generation can reach core construction.
+fn open_keyring(
+    selected: Result<Arc<dyn KeyStore>, PlatformError>,
+    log: &dyn ShellLog,
+    show: impl FnOnce(&str, &str) -> Result<(), PlatformError>,
+) -> Result<(Arc<dyn KeyStore>, platform::keyring::KeyBytes), PlatformError> {
+    let result = selected.and_then(|store| {
+        let key = platform::keyring::read_or_generate(store.as_ref())?;
+        Ok((store, key))
+    });
+    result.map_err(|error| {
+        let code = commands::IpcError::from(ShellError::from(error))
+            .code
+            .to_string();
+        let message = format!("{KEYRING_RECOVERY} ({code})");
+        log.try_log(ShellLogLine {
+            level: LogLevel::Error,
+            action_kind: Some("keyring".to_owned()),
+            status: Some("failed".to_owned()),
+            error_code: Some(code),
+            ..ShellLogLine::empty()
+        });
+        if show(NOTIFICATION_TITLE, &message).is_err() {
+            log.try_log(ShellLogLine {
+                level: LogLevel::Warn,
+                action_kind: Some("startup_error_display".to_owned()),
+                status: Some("failed".to_owned()),
+                ..ShellLogLine::empty()
+            });
+        }
+        flush_log(log);
+        PlatformError::KeyringUnavailable
+    })
+}
+
 /// The packaged app's version: this binary's CARGO_PKG_VERSION, which Tauri.toml's version repeats.
 /// run() hands it to CabiConfig (the SDK's host_app_version), to AppState (hello reports it) and
 /// to the first hello, so no library crate's own version reaches the UI or the core.
@@ -1565,8 +1611,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     )?;
     log_lifecycle(log.as_ref(), "startup", "starting");
 
-    let key_store = platform::keyring::select()?;
-    let key = platform::keyring::read_or_generate(key_store.as_ref())?;
+    let (key_store, key) = open_keyring(
+        platform::keyring::select(),
+        log.as_ref(),
+        platform::notifications::show_startup_error,
+    )?;
 
     // Install Tauri's global Tokio handle before EventPump::start so synchronous startup code
     // spawns onto Tauri's blocking pool without panicking outside an async runtime context.
@@ -1895,6 +1944,63 @@ fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiCha
         }));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! # Keyring startup
+    use super::*;
+    use desktop_test_support::{FakeKeyStore, RecordingLog};
+
+    #[test]
+    fn keyring_selection_and_read_failures_are_fatal_before_setup() {
+        let keys = FakeKeyStore::unavailable();
+        let selected: Result<Arc<dyn KeyStore>, PlatformError> = Ok(keys.clone());
+        for store in [Err(PlatformError::KeyringUnavailable), selected] {
+            let log = RecordingLog::default();
+            let mut shown = None;
+            let result = open_keyring(store, &log, |title, message| {
+                assert_eq!(title, NOTIFICATION_TITLE);
+                shown = Some(message.to_owned());
+                Ok(())
+            });
+            assert!(matches!(result, Err(PlatformError::KeyringUnavailable)));
+            assert_eq!(
+                shown,
+                Some(format!("{KEYRING_RECOVERY} (PLATFORM_UNAVAILABLE)"))
+            );
+            let lines = log.lines();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].level, LogLevel::Error);
+            assert_eq!(lines[0].action_kind.as_deref(), Some("keyring"));
+            assert_eq!(lines[0].status.as_deref(), Some("failed"));
+            assert_eq!(lines[0].error_code.as_deref(), Some("PLATFORM_UNAVAILABLE"));
+            assert!(lines[0].correlation_id.is_none());
+        }
+        assert_eq!(keys.calls(), ["read_or_generate"]);
+    }
+
+    #[test]
+    fn display_failure_preserves_the_keyring_error() {
+        let log = RecordingLog::default();
+        let result = open_keyring(Err(PlatformError::KeyringUnavailable), &log, |_, _| {
+            Err(PlatformError::NotificationRefused)
+        });
+        assert!(matches!(result, Err(PlatformError::KeyringUnavailable)));
+        let lines = log.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].action_kind.as_deref(), Some("startup_error_display"));
+    }
+
+    #[test]
+    fn first_use_proceeds_without_an_error_report() {
+        let log = RecordingLog::default();
+        let keys = FakeKeyStore::empty();
+        let result = open_keyring(Ok(keys.clone()), &log, |_, _| panic!("unexpected display"));
+        assert!(result.is_ok());
+        assert_eq!(keys.calls(), ["read_or_generate", "generate"]);
+        assert!(log.lines().is_empty());
+    }
+}
 '''
 
 # ============================================================
@@ -1906,6 +2012,7 @@ check = """
 - Is AppState the only managed state, with one field per facade?
 - Does the generate_handler! list name every command of ipc::commands::ALL_COMMANDS exactly once (nineteen), checked as a set?
 - Is single-instance ownership settled before init_log, so a second launch never opens shell.log?
+- Do both keyring failures show safe recovery guidance, offer PLATFORM_UNAVAILABLE through try_log, bound the flush and exit before start_core?
 - Does an ABI refusal open the window on the update-required view through IncompatibleCore instead of exiting?
 - Does the activation listener start after the main window is ready and consume each route once, leaving it in UiChannel's order until the current document's LISTENER_READY_NAME report and acknowledgement?
 - Does a failed _core_shutdown record through try_log (one try_send to the background log writer, no I/O on the shutdown thread), so state.shutdown_core() always reaches finish_native's native deadline?

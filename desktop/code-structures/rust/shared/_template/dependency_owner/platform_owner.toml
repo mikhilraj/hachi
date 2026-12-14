@@ -52,6 +52,7 @@ no_network = "no socket or HTTP call; the single-instance channel is a local pip
 
 [facade]
 key_store = "WindowsKeyStore and LinuxKeyStore implementing shared_platform_domain::KeyStore"
+startup_error = "show_startup_error(title: &str, message: &str) -> Result<(), PlatformError> in src/notifications.rs. Use MessageBoxW with the error icon for both Windows packages and a single org.freedesktop.Notifications.Notify call with no actions on Linux. Wait for the service reply with a finite timeout. Map failure to NotificationRefused. Test both paths with fake OS handles."
 notifier = "WindowsNotifier (packaged AppNotification/WinRT toast), WindowsTrayBalloonNotifier (unpackaged NSIS: a Shell_NotifyIcon balloon, which needs no package identity) and LinuxNotifier implementing shared_platform_domain::Notifier; each queues its activation routes and on_activated returns each once"
 startup = "WindowsStartupTask, WindowsStartupShortcut, LinuxStartup implementing shared_platform_domain::Startup, plus is_windows_packaged() -> bool (queries Win32 GetCurrentPackageFullName; returns false on non-Windows)"
 single_instance = "WindowsSingleInstance and LinuxSingleInstance implementing shared_platform_domain::SingleInstance plus ::forward(...)"
@@ -69,6 +70,10 @@ startup = "WindowsStartupTask::open(task_id: &str) / WindowsStartupShortcut::ope
 single_instance = "WindowsSingleInstance::open(mutex_name: &str, pipe_name: &str) / LinuxSingleInstance::open(lock_file: &str, socket_name: &str) -> Result<Self, PlatformError>; open() claims the session-local mutex (or Linux lock file) first and records whether this launch won ownership; only when it owns the mutex does open() create the local listening channel (on Windows, pipe_name suffixed with `.<session id>` via ProcessIdToSessionId of the current process and created with FILE_FLAG_FIRST_PIPE_INSTANCE so a name another user already holds fails with SingleInstanceUnavailable rather than sharing a pipe; on Linux, socket_name); a second launch creates no pipe or socket and returns Ok(Self) so is_first() reports false and the caller forwards to the first instance"
 paths = "WindowsPaths::open(app_dir, log_dir, cache_dir, config_dir) / LinuxPaths::open(app_dir, log_dir, cache_dir, config_dir) -> Result<Paths, PlatformError>"
 logging_bridge = "zeroize_bytes, random_uuid_v4 and the key-generation helpers; no tracing type (shared-logging-infrastructure owns it)"
+
+[methods.notifications]
+windows_error = "In notifications.rs implement show_error_box(title: &str, message: &str) -> Result<(), PlatformError> with the windows crate's Win32_UI_WindowsAndMessaging feature. Keep both UTF-16 strings alive through MessageBoxW, use no parent window and map a zero result to NotificationRefused."
+linux_error = "Share send_desktop_notification(title: &str, message: &str, route: Option<&str>) -> Result<(), PlatformError> with LinuxNotifier. For None send no actions, wait only for the bounded Notify reply and retain no activation state. A missing bus, refusal or timeout is NotificationRefused."
 
 [methods.single_instance]
 forward = "WindowsSingleInstance::forward(pipe_name: &str, launch: &ForwardedLaunch) / LinuxSingleInstance::forward(socket_name: &str, launch: &ForwardedLaunch) -> Result<(), PlatformError>; the second launch writes one local message and exits; on Windows it connects to the session-scoped name open() created (pipe_name plus `.<session id>`). The message frames each OsString losslessly (raw bytes on Unix, UTF-16 code units on Windows), so a non-Unicode argument arrives as it was given"
@@ -98,6 +103,7 @@ external = [
     "shared_platform_domain::{ForwardedLaunch, KeyStore, Notice, Notifier, Paths, PlatformError, SingleInstance, Startup}",
     "windows::Win32::Security::Credentials",
     "windows::Win32::System::Shutdown",
+    "windows::Win32::UI::WindowsAndMessaging",
     "zbus::Connection",
     "keyring::Entry",
     "zeroize::Zeroize",
@@ -134,6 +140,7 @@ pub mod startup;
 pub use keyring::{LinuxKeyStore, WindowsKeyStore};
 pub use notifications::{
     LinuxNotifier, WindowsNotifier, WindowsTrayBalloonNotifier, has_status_notifier_host,
+    show_startup_error,
 };
 pub use paths::{LinuxPaths, WindowsPaths};
 pub use single_instance::{LinuxSingleInstance, WindowsSingleInstance};
@@ -287,6 +294,24 @@ pub fn is_windows_packaged() -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         false
+    }
+}
+
+/// Show a fatal error before the tray, activation listener or app window exists.
+pub fn show_startup_error(title: &str, message: &str) -> Result<(), PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        // Both packages use an ownerless MessageBoxW with MB_OK | MB_ICONERROR.
+        show_error_box(title, message)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Reuse the bounded Notify call without registering a click route.
+        send_desktop_notification(title, message, None)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        Err(PlatformError::NotificationRefused)
     }
 }
 
