@@ -109,7 +109,8 @@ observation = "The surface stream is upstream of uiState.stateIn. The pending st
 dependencies = "private val, one per injected dependency; a dependency the class does not use is deleted"
 visibility = "Expose only uiState (or state) as StateFlow<{Screen}UiState> and effects as Flow<{Screen}UiEffect> from kotlinx.coroutines.flow. Use concrete screen types and reject mutable aliases. Keep callable references out of exposed initializers and getters."
 notes = """
-No `var` is public. Expose collections as immutable values within UiState.
+Keep UiState, UiEvent, UiEffect and every variant immutable. No function inputs, callback
+properties, invoke operators or forwarding methods belong in them. Use immutable collections.
 Consumers must never invoke state or effect values as callbacks. Use `stateIn(viewModelScope,
 SharingStarted.WhileSubscribed(5_000), initial)` when the screen needs an initial state
 before the first emission from a surface stream.
@@ -179,14 +180,15 @@ forbidden = [
 notes = """
 Inject each surface as a plain interface parameter or private property. Never expose it through a
 property initializer, getter or method return, even when Kotlin infers the type. Keep inner
-classes private. In companions and other accessible nested types, non-private functions,
-properties and constructors cannot take the enclosing ViewModel as an argument or extension
-receiver, invoke its methods or contain callable references. Declare property and function
-results explicitly and never return a function or surface. Private helpers may infer their
-types. Exclude constructor arguments, by delegation, callable references, references to the
-enclosing ViewModel and function types from accessible nested supertype lists. Never retrieve
-callbacks through a ViewModel type or companion. Pure nested value constructors, SupportReport
-and the @AssistedFactory interface remain valid.
+classes private. Only expose immutable nested values, sealed hierarchies, enums and the
+@AssistedFactory interface. Allow only sealed bases, without arguments or delegation.
+Forbid secondary constructors, even private ones, and super(...) delegation.
+Nested APIs cannot take the model, call its methods, bind callbacks or return functions
+or surfaces. Require explicit value types. Never bind a handler through this, labeled this
+or the enclosing ViewModel type, even in a private helper, companion or init block.
+Consumers may read nested objects and enum entries and construct values. Never chain a
+member call after a nested constructor. SupportReport lives in its own file so the same
+export behavior can be exercised with a failing export function.
 Keep approveStep, denyStep and two-argument answer on the injected Circulation property and
 two-argument send on the injected Notices property. Call them directly in the top-level
 ViewModel's own member handlers, including their lambdas. Never shadow the property with a local
@@ -322,7 +324,7 @@ rules and money arithmetic.
 
 ## Architecture Layer: Presentation
 ## Bounded Context: renewals
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 23rd-Oct-2026
 Created_by: Rusty
@@ -660,6 +662,29 @@ package {project_package}.feature.preferences.presentation.viewmodels
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.StateFlow
+import {project_package}.core.common.logging.Logger
+import {project_package}.feature.preferences.presentation.state.SupportUiState
+import {project_package}.sdk.lending.api.surface.Diagnostics
+import javax.inject.Inject
+
+/** Prepare diagnostics once. An export failure leaves the original reference available. */
+@HiltViewModel
+internal class SupportViewModel @Inject constructor(
+    diagnostics: Diagnostics,
+    logger: Logger,
+) : ViewModel() {
+    private val report = SupportReport(viewModelScope, logger, diagnostics::exportRedactedLogs)
+    val uiState: StateFlow<SupportUiState> = report.state
+}
+
+// android/feature/preferences/src/main/kotlin/{project_package_path}/feature/preferences/presentation/viewmodels/SupportReport.kt
+/*
+# Support Report
+Keep one redacted attachment and its export status for the lifetime of a Support entry.
+*/
+package {project_package}.feature.preferences.presentation.viewmodels
+
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -672,45 +697,33 @@ import {project_package}.feature.preferences.presentation.state.SupportUiState
 import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kernel.models.valueobjects.RedactedLogBundle
-import {project_package}.sdk.lending.api.surface.Diagnostics
 import {project_package}.sdk.shared.common.api.models.SdkResult
-import javax.inject.Inject
 
-/** Prepare diagnostics once. An export failure leaves the original reference available. */
-@HiltViewModel
-internal class SupportViewModel @Inject constructor(
-    diagnostics: Diagnostics,
+/** The entry retains the attachment and final status even without collectors. */
+internal class SupportReport(
+    scope: CoroutineScope,
     logger: Logger,
-) : ViewModel() {
-    private val report = SupportReport(viewModelScope, logger, diagnostics::exportRedactedLogs)
-    val uiState: StateFlow<SupportUiState> = report.state
+    export: suspend () -> SdkResult<RedactedLogBundle>,
+) {
+    private var attachment: RedactedLogBundle? = null
+    private val status = MutableStateFlow<SupportUiState>(SupportUiState.Loading)
+    val state: StateFlow<SupportUiState> = status.asStateFlow()
 
-    /** The entry retains the attachment and final status even without collectors. */
-    internal class SupportReport(
-        scope: CoroutineScope,
-        logger: Logger,
-        export: suspend () -> SdkResult<RedactedLogBundle>,
-    ) {
-        private var attachment: RedactedLogBundle? = null
-        private val status = MutableStateFlow<SupportUiState>(SupportUiState.Loading)
-        val state: StateFlow<SupportUiState> = status.asStateFlow()
-
-        init {
-            scope.launch {
-                val exportId = CorrelationId(java.util.UUID.randomUUID().toString())
-                status.value = when (val result = export()) {
-                    is Outcome.Ok -> {
-                        attachment = result.value
-                        SupportUiState.Ready
-                    }
-                    is Outcome.Err -> {
-                        logger.warn(
-                            LogEvents.DIAGNOSTICS_EXPORT_FAILED,
-                            AppLogField.CorrelationIdField(exportId),
-                            AppLogField.ErrorCodeField(result.error.code),
-                        )
-                        SupportUiState.Unavailable
-                    }
+    init {
+        scope.launch {
+            val exportId = CorrelationId(java.util.UUID.randomUUID().toString())
+            status.value = when (val result = export()) {
+                is Outcome.Ok -> {
+                    attachment = result.value
+                    SupportUiState.Ready
+                }
+                is Outcome.Err -> {
+                    logger.warn(
+                        LogEvents.DIAGNOSTICS_EXPORT_FAILED,
+                        AppLogField.CorrelationIdField(exportId),
+                        AppLogField.ErrorCodeField(result.error.code),
+                    )
+                    SupportUiState.Unavailable
                 }
             }
         }
