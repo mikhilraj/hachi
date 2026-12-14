@@ -37,7 +37,8 @@ must_read = [
 
 [codec_rules]
 cap_first = "decode checks data.count against RelayContract.maxEnvelopeBytes before any JSON work"
-version_first = "decode reads contract_version first and throws versionMismatch without decoding the body"
+envelope_keys = "After the cap, count top-level members in the UTF-8 JSON before keyed decoding collapses duplicates. A fourth member is malformed(kind: .unknown). RelayEnvelope requires all three distinct keys. Ignore nested keys and quoted punctuation when counting"
+version_first = "decode probes contract_version before decoding the body. RelayEnvelope checks it before encoding any key. Both throw versionMismatch on an unsupported version"
 malformed = "a missing or malformed kind or body is RelayError.malformed(kind:), with .unknown when the envelope declared none"
 unknown = "an unrecognised enum raw value becomes .unknown; the codec never throws for it"
 one_decoder = "one JSONDecoder and one JSONEncoder are configured once; a second decoder in the shell is a finding"
@@ -73,12 +74,13 @@ allowed = "decode(data) throws .tooLarge(actualBytes:) before the envelope decod
 forbidden = "A decoder that reads the body and then compares the version."
 
 [enforcement]
-compliance_scan = "Read RelayCodec and RelayError. Flag a decode without the cap, a version check after the body decode, a throw on an unknown raw value, a second decoder, a non-ISO date strategy and a file or session call. Report file:line and the check that must move first."
+compliance_scan = "Read RelayCodec and RelayError. Flag a decode without the cap, a repeated envelope key accepted, a version check after the body decode or after encoding begins, a throw on an unknown raw value, a second decoder, a non-ISO date strategy and a file or session call. Report file:line and the check that must move first."
 
 [quick_check]
 check = """
 ✅ Is the cap checked before decoding?
-✅ Is the version refused before the body decodes?
+✅ Are duplicate envelope keys malformed even when escaped?
+✅ Is an unsupported version refused before encoding or decoding the body?
 ✅ Does every unknown raw value decode to .unknown?
 ✅ Is a malformed envelope RelayError.malformed(kind:)?
 ✅ Is the codec pure and deterministic?
@@ -87,7 +89,7 @@ check = """
 
 [test_expectations]
 files = ["Tests/{Project}WatchRelayTests/Contract/RelayCodecTests.swift", "Tests/{Project}WatchRelayTests/Contract/RelayVersionTests.swift"]
-rule = "the suite asserts the cap, the version refusal, every unknown path, the malformed cases and byte-equal re-encoding"
+rule = "the suite asserts the cap, duplicate envelope keys, version refusal in both directions, every unknown path, the malformed cases and byte-equal re-encoding"
 
 [example]
 code = '''
@@ -95,6 +97,35 @@ code = '''
 public struct RelayCodec: Sendable {
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
+
+    // Keyed decoding collapses duplicates. Count top-level members before decoding.
+    // RelayEnvelope requires all three distinct keys, so a fourth member is malformed.
+    private static func hasExtraEnvelopeKey(_ data: Data) -> Bool {
+        let quote: UInt8 = 0x22
+        var depth = 0
+        var members = 0
+        var quoted = false
+        var escaped = false
+        for byte in data {
+            if escaped {
+                escaped = false
+            } else if quoted && byte == UInt8(ascii: "\\") {
+                escaped = true
+            } else if byte == quote {
+                quoted.toggle()
+            } else if !quoted {
+                switch byte {
+                case UInt8(ascii: "{"), UInt8(ascii: "["): depth += 1
+                case UInt8(ascii: "}"), UInt8(ascii: "]"): depth -= 1
+                case UInt8(ascii: ":") where depth == 1:
+                    members += 1
+                    if members > 3 { return true }
+                default: break
+                }
+            }
+        }
+        return false
+    }
 
     private struct RelayVersionProbe: Decodable {
         let contractVersion: UInt32
@@ -124,7 +155,9 @@ public struct RelayCodec: Sendable {
         guard data.count <= RelayContract.maxEnvelopeBytes else {
             throw RelayError.tooLarge(actualBytes: data.count)
         }
-        guard let probe = try? decoder.decode(RelayVersionProbe.self, from: data) else {
+        guard !data.contains(0), !Self.hasExtraEnvelopeKey(data),
+            let probe = try? decoder.decode(RelayVersionProbe.self, from: data)
+        else {
             throw RelayError.malformed(kind: .unknown)
         }
         guard probe.contractVersion == RelayContract.contractVersion else {

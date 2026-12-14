@@ -85,6 +85,70 @@ struct RelayContractFixtureTests {
         }
     }
 
+    @Test("given a repeated envelope key then decoding refuses the ambiguous envelope")
+    func duplicateEnvelopeKeys() throws {
+        let codec = RelayCodec()
+        let inputs = [
+            #"{"contract_version":1,"contract_version":2,"kind":"refresh","body":{}}"#,
+            #"{"contract_version":1,"kind":"refresh","k\\u0069nd":"refresh","body":{}}"#,
+            #"{"contract_version":1,"kind":"refresh","body":{},"body":{}}"#,
+        ]
+        for input in inputs {
+            #expect(throws: RelayError.malformed(kind: .unknown)) {
+                try codec.decode(Data(input.utf8))
+            }
+        }
+        let valid =
+            #"{"body":{"kind":"\\":}","nested":[{"body":{}}]},"kind":"x","contract_version":1}"#
+        #expect(try codec.decode(Data(valid.utf8)).kind == .unknown)
+    }
+
+    @Test("given a reply with a free-text id then redact it and omit it on requests")
+    func invalidCorrelationId() throws {
+        let codec = RelayCodec()
+        let reply = ReplyFixtures.rejectedExpired
+        let id = reply.correlationId.rawValue
+        try #require(UUID(uuidString: id) != nil)
+        let uppercase = id.uppercased()
+        #expect(CorrelationId(uppercase).rawValue == uppercase)
+        let data = try codec.encode(SnapshotFixtures.envelope(.reply(reply)))
+        let original = String(decoding: data, as: UTF8.self)
+        let valid = original.replacingOccurrences(of: id, with: uppercase)
+        guard case .reply(let preserved) = try codec.decode(Data(valid.utf8)).body else {
+            Issue.record("Expected a reply")
+            return
+        }
+        #expect(preserved.correlationId.rawValue == uppercase)
+        let wire = original.replacingOccurrences(of: id, with: "customer@example.com")
+        let decoded = try codec.decode(Data(wire.utf8))
+        guard case .reply(let received) = decoded.body else {
+            Issue.record("Expected a reply")
+            return
+        }
+        #expect(received.correlationId.rawValue == "unknown")
+        #expect(received.outcome == reply.outcome)
+        let request = WatchRequest(
+            requestId: "r-1",
+            kind: .snapshot,
+            correlationId: received.correlationId,
+        )
+        let sent = try codec.encode(SnapshotFixtures.envelope(.request(request)))
+        #expect(!String(decoding: sent, as: UTF8.self).contains("correlation_id"))
+        #expect(try codec.decode(sent).body == .request(request))
+    }
+
+    @Test("given an unsupported version then encoding and decoding both refuse it")
+    func versionRefusal() {
+        let data = Data(#"{"contract_version":2,"kind":"snapshot","body":{}}"#.utf8)
+        #expect(throws: RelayError.versionMismatch(found: 2)) { try RelayCodec().decode(data) }
+        let envelope = RelayEnvelope(
+            contractVersion: 2,
+            kind: .reply,
+            body: .reply(ReplyFixtures.applied),
+        )
+        #expect(throws: RelayError.versionMismatch(found: 2)) { try RelayCodec().encode(envelope) }
+    }
+
     @Test("given duplicate approval ids when building or decoding a snapshot then reject it")
     func duplicateApprovalIdsAreMalformed() throws {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
@@ -182,9 +246,9 @@ notes = "encode, decode and compare every body; a lossy field fails"
 
 [[methods.common]]
 name = "versionRefusal"
-signature = "@Test func versionRefusal() throws"
+signature = "@Test func versionRefusal()"
 returns = "Void"
-notes = "a version other than 1 throws versionMismatch and decodes nothing"
+notes = "an unsupported version throws versionMismatch before encoding or decoding a body"
 
 [[methods.common]]
 name = "caps"
@@ -208,12 +272,13 @@ notes = "every AppLogField.key is in the allow-list and every used allow-list fi
 fixture = "the five kinds decode, one row each"
 round_trip = "snapshot, event, action, reply and request re-encode and decode to the same value"
 unknown = "unknown enum values decode to .unknown. An unknown kind still requires a body object"
-version = "version 2 is refused; version 1 is accepted"
+version = "version 2 is refused on encode and decode. Version 1 is accepted"
+envelope = "reject repeated top-level keys, including escaped names. Ignore nested keys and quoted punctuation when counting members"
 snapshot = "duplicate approval ids are malformed at construction and decoding. Replaying a decision leaves the remaining rows and count unchanged"
 caps = "16 KiB + 1 is tooLarge before decode; a 65-character label is caught by the vocabulary test"
 store = "save, load and delete in a temporary directory; a missing file is nil"
 write_budget = "the write time is measured and asserted with a generous bound"
-log = "every emitted key is checked against fields in [log_field_allowlist] only, ignoring other tables, comments and spacing. An unregistered error field renders INTERNAL"
+log = "every emitted key is checked against fields in [log_field_allowlist] only, including quoted table and key names. Ignore comments, other tables and table text inside multiline strings. Unregistered codes render INTERNAL and invalid correlation strings render unknown"
 
 [concurrency]
 isolation = "the suite is nonisolated; a store test may be main-actor isolated"
@@ -281,7 +346,7 @@ review = "each contract row has a positive and a negative case"
 [edge_cases]
 missing_fixture = "a missing fixture is a broken checkout; the suite fails before a decode"
 unknown = "an unknown raw value is a value, not a throw; the test asserts .unknown"
-version = "a mismatched version decodes nothing; the test asserts the throw and no value"
+version = "a mismatched version encodes and decodes nothing. Assert versionMismatch in both directions"
 caps = "an oversized payload is refused before the decoder reads it"
 store = "a corrupt file throws readFailed; a missing file is nil"
 dates = "a non-ISO 8601 date is malformed, not a defaulted Date"
@@ -293,7 +358,7 @@ output_example = """
 // Decodes every kind in the one committed relay fixture and tells its two sanctioned shapes
 // apart: a keyed fixture must carry all five kinds, and the standalone snapshot envelope is the
 // one single-kind shape. Each of the five bodies also round-trips independently in code, and the
-// encoder refuses a mismatched kind and the local unknown sentinel its own decoder would refuse.
+// encoder refuses an unsupported version, a mismatched kind and the local unknown sentinel.
 // Snapshot approval ids must be unique so replaying a decision cannot decrement the total twice.
 //
 // ## Provides
@@ -366,6 +431,70 @@ struct RelayContractFixtureTests {
         }
     }
 
+    @Test("given a repeated envelope key then decoding refuses the ambiguous envelope")
+    func duplicateEnvelopeKeys() throws {
+        let codec = RelayCodec()
+        let inputs = [
+            #"{"contract_version":1,"contract_version":2,"kind":"refresh","body":{}}"#,
+            #"{"contract_version":1,"kind":"refresh","k\\u0069nd":"refresh","body":{}}"#,
+            #"{"contract_version":1,"kind":"refresh","body":{},"body":{}}"#,
+        ]
+        for input in inputs {
+            #expect(throws: RelayError.malformed(kind: .unknown)) {
+                try codec.decode(Data(input.utf8))
+            }
+        }
+        let valid =
+            #"{"body":{"kind":"\\":}","nested":[{"body":{}}]},"kind":"x","contract_version":1}"#
+        #expect(try codec.decode(Data(valid.utf8)).kind == .unknown)
+    }
+
+    @Test("given a reply with a free-text id then redact it and omit it on requests")
+    func invalidCorrelationId() throws {
+        let codec = RelayCodec()
+        let reply = ReplyFixtures.rejectedExpired
+        let id = reply.correlationId.rawValue
+        try #require(UUID(uuidString: id) != nil)
+        let uppercase = id.uppercased()
+        #expect(CorrelationId(uppercase).rawValue == uppercase)
+        let data = try codec.encode(SnapshotFixtures.envelope(.reply(reply)))
+        let original = String(decoding: data, as: UTF8.self)
+        let valid = original.replacingOccurrences(of: id, with: uppercase)
+        guard case .reply(let preserved) = try codec.decode(Data(valid.utf8)).body else {
+            Issue.record("Expected a reply")
+            return
+        }
+        #expect(preserved.correlationId.rawValue == uppercase)
+        let wire = original.replacingOccurrences(of: id, with: "customer@example.com")
+        let decoded = try codec.decode(Data(wire.utf8))
+        guard case .reply(let received) = decoded.body else {
+            Issue.record("Expected a reply")
+            return
+        }
+        #expect(received.correlationId.rawValue == "unknown")
+        #expect(received.outcome == reply.outcome)
+        let request = WatchRequest(
+            requestId: "r-1",
+            kind: .snapshot,
+            correlationId: received.correlationId,
+        )
+        let sent = try codec.encode(SnapshotFixtures.envelope(.request(request)))
+        #expect(!String(decoding: sent, as: UTF8.self).contains("correlation_id"))
+        #expect(try codec.decode(sent).body == .request(request))
+    }
+
+    @Test("given an unsupported version then encoding and decoding both refuse it")
+    func versionRefusal() {
+        let data = Data(#"{"contract_version":2,"kind":"snapshot","body":{}}"#.utf8)
+        #expect(throws: RelayError.versionMismatch(found: 2)) { try RelayCodec().decode(data) }
+        let envelope = RelayEnvelope(
+            contractVersion: 2,
+            kind: .reply,
+            body: .reply(ReplyFixtures.applied),
+        )
+        #expect(throws: RelayError.versionMismatch(found: 2)) { try RelayCodec().encode(envelope) }
+    }
+
     @Test("given duplicate approval ids when building or decoding a snapshot then reject it")
     func duplicateApprovalIdsAreMalformed() throws {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
@@ -425,7 +554,7 @@ struct RelayContractFixtureTests {
                 WatchEvent(
                     eventKind: WatchEvent.signedOutEventKind,
                     approvalId: nil,
-                    correlationId: CorrelationId("phone-ref-1"),
+                    correlationId: CorrelationId("cb000000-0000-4000-8000-000000000005"),
                     occurredAt: decidedAt,
                 ),
             ),
@@ -436,11 +565,17 @@ struct RelayContractFixtureTests {
                 WatchReply(
                     actionId: actionId,
                     outcome: .rejected(reason: .expired, code: "RATE_LIMITED"),
-                    correlationId: CorrelationId("phone-ref-2"),
+                    correlationId: CorrelationId("cb000000-0000-4000-8000-000000000006"),
                     decidedAt: decidedAt,
                 ),
             ),
-            .request(WatchRequest(requestId: "r-1", kind: .snapshot)),
+            .request(
+                WatchRequest(
+                    requestId: "r-1",
+                    kind: .snapshot,
+                    correlationId: ReplyFixtures.applied.correlationId,
+                ),
+            ),
         ]
         for body in bodies {
             let envelope = RelayEnvelope(
@@ -499,7 +634,7 @@ import {Project}WatchCommon
 import {Project}WatchTesting
 import Testing
 
-/// Checks the product allow-list and the registry fallback for rendered error codes.
+/// Checks the product allow-list and the rendering of error codes and correlation ids.
 @Suite("Log field parity")
 struct LogFieldParityTests {
     @Test("given the product allow-list when every field is emitted then every key is allowed")
@@ -514,7 +649,8 @@ struct LogFieldParityTests {
 
     private static func everyField() -> [AppLogField] {
         let fields: [AppLogField] = [
-            .correlationId("c"), .status("pending"), .errorCode("INTERNAL"), .durationMillis(1),
+            .correlationId(ReplyFixtures.applied.correlationId.rawValue),
+            .status("pending"), .errorCode("INTERNAL"), .durationMillis(1),
         ]
         for field in fields {
             switch field {
@@ -542,24 +678,71 @@ struct LogFieldParityTests {
         #expect(Self.allowList(in: missing).isEmpty)
     }
 
+    @Test("given table text inside multiline strings then only the quoted table supplies keys")
+    func quotedAllowList() {
+        let decoys = [
+            "note = \\"\\"\\"",
+            "[log_field_allowlist]",
+            "fields = ['wrong']",
+            "\\"\\"\\"",
+            "other = '''",
+            "[log_field_allowlist]",
+            "fields = ['also_wrong']",
+            "'''",
+        ].joined(separator: "\\n")
+        #expect(Self.allowList(in: decoys).isEmpty)
+        let literal = decoys + "\\n['log_field_allowlist']\\n\\"fields\\" = ['status']"
+        let basic = decoys + "\\n[\\"log_field_allowlist\\"]\\n'fields' = [\\"error_code\\"]"
+        #expect(Self.allowList(in: literal) == ["status"])
+        #expect(Self.allowList(in: basic) == ["error_code"])
+    }
+
+    @Test("given a directly built correlation field then only a hyphenated UUID renders")
+    func renderedCorrelationId() {
+        let id = "cb000000-0000-4000-8000-000000000001"
+        #expect(AppLogField.correlationId(id).text == id)
+        let invalid = [
+            "", "customer@example.com", "bad reference", id + "\\n",
+            String(repeating: "x", count: 36),
+        ]
+        for raw in invalid {
+            #expect(AppLogField.correlationId(raw).text == "unknown")
+        }
+    }
+
     @Test("given an unchecked error field then its rendered value is still a registry code")
     func renderedErrorCode() {
         #expect(AppLogField.errorCode("unexpected diagnostic text").text == "INTERNAL")
         #expect(AppLogField.errorCode("OFFLINE").text == "OFFLINE")
     }
 
-    /// Read the field-name array from the product log table, ignoring comments and other tables.
+    /// Match whole strings before inspecting lines so embedded TOML cannot supply fields.
     private static func allowList(in text: String) -> Set<String> {
+        let token = #/
+            "{3} (?: \\\\ [\\s\\S] | (?! "{3} ) [^\\\\] )* "{3,5}
+          | '{3} [\\s\\S]*? '{3,5}
+          | " (?: \\\\ . | [^"\\\\] )* "
+          | ' [^']* '
+          | \\x23 [^\\r\\n]*
+        /#
+        let source = text.replacing(token.matchingSemantics(.unicodeScalar)) { match in
+            let value = match.output
+            if value.first == "#" { return "" }
+            // Only simple field names can be emitted. Mask all other string contents.
+            return value.wholeMatch(of: /["'][A-Za-z0-9_-]+["']/) == nil ? "?" : String(value)
+        }
         var inTable = false
         var array: String?
-        for line in text.split(whereSeparator: \\.isNewline) {
-            let code = line.prefix { $0 != "#" }.trimmingCharacters(in: .whitespaces)
+        for line in source.split(whereSeparator: \\.isNewline) {
+            let code = line.trimmingCharacters(in: .whitespaces)
             if array == nil {
                 if code.hasPrefix("[") {
-                    inTable = code.wholeMatch(of: /\\[\\s*log_field_allowlist\\s*\\]/) != nil
+                    let header = #/\\[\\s*["']?log_field_allowlist["']?\\s*\\]/#
+                    inTable = code.wholeMatch(of: header) != nil
                     continue
                 }
-                guard inTable, let start = code.prefixMatch(of: /fields\\s*=\\s*\\[/) else {
+                let fields = /["']?fields["']?\\s*=\\s*\\[/
+                guard inTable, let start = code.prefixMatch(of: fields) else {
                     continue
                 }
                 array = String(code[start.range.upperBound...])
@@ -569,9 +752,7 @@ struct LogFieldParityTests {
             guard let array, let end = array.firstIndex(of: "]") else { continue }
             return Set(array[..<end].split(separator: ",").compactMap { item in
                 let key = item.trimmingCharacters(in: .whitespaces)
-                guard let quote = key.first, quote == "\\"" || quote == "'",
-                    key.last == quote, key.count > 2
-                else { return nil }
+                guard key.wholeMatch(of: /["'][A-Za-z0-9_-]+["']/) != nil else { return nil }
                 return String(key.dropFirst().dropLast())
             })
         }

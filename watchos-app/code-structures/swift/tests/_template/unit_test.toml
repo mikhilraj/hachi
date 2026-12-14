@@ -194,8 +194,8 @@ review = "a test without an assertion or with a copied fixture is a blocking fin
 
 [test_expectations]
 files = ["every public behaviour has a test and every boundary value has a row"]
-detail_reply = "RenewalDetailViewModelTests checks restored replies and the exact recorded and rendered fields for known, unknown and free-text rejection codes"
-shell_state = "WatchAppStateTests (shell_state_example) asserts the no-snapshot gate, retry after failure or queueing without data, exact stale threshold, exhausted page refresh, pre-snapshot and off-page watermarks, blocked queued and matched-reply reloads after failed saves, the sign-out watermark (a snapshot generated at or before the sign-out stays refused, a stale phone event keeps a newer snapshot, a same-instant tie signs out in either arrival order, gate sign-out covers watch time and discarded freshness, and a fresh snapshot signs back in), the event freshness watermark and its relaunch baseline, the per-action reply buffer (a reopened screen and a lapsed reservation), and the contract-mismatch refusal"
+detail_reply = "RenewalDetailViewModelTests checks restored replies and recorded and rendered fields for valid and invalid correlation ids and known, unknown and free-text rejection codes"
+shell_state = "WatchAppStateTests (shell_state_example) asserts the no-snapshot gate, retry after failure or queueing without data, exact stale threshold, exhausted page refresh, pre-snapshot and off-page watermarks, blocked queued and matched-reply reloads after failed saves, the sign-out watermark (a snapshot generated at or before the sign-out stays refused, a stale phone event keeps a newer snapshot, a same-instant tie signs out in either arrival order, gate sign-out covers watch time and discarded freshness, and a fresh snapshot signs back in), the event freshness watermark and its relaunch baseline, ignored replies and later diagnostics with valid and invalid ids, the per-action reply buffer (a reopened screen and a lapsed reservation), and the contract-mismatch refusal"
 review = "each table row has a positive case and a failure case"
 
 [edge_cases]
@@ -473,17 +473,17 @@ func restoredActionFindsReply() async throws {
 }
 
 @Test(
-    "given a rejected reply then only registered error codes are recorded and rendered",
+    "given a rejected reply then only safe codes and references are recorded and rendered",
     arguments: [
-        ("RATE_LIMITED", "RATE_LIMITED"),
-        ("PROTOCOL_UNSUPPORTED", "PROTOCOL_UNSUPPORTED"),
-        ("CODE_FROM_A_NEWER_RELEASE", "INTERNAL"),
-        ("unexpected diagnostic text", "INTERNAL"),
-        ("", "INTERNAL"),
+        ("RATE_LIMITED", "RATE_LIMITED", false),
+        ("PROTOCOL_UNSUPPORTED", "PROTOCOL_UNSUPPORTED", false),
+        ("CODE_FROM_A_NEWER_RELEASE", "INTERNAL", false),
+        ("unexpected diagnostic text", "INTERNAL", true),
+        ("", "INTERNAL", false),
     ],
 )
 @MainActor
-func rejectedReplyLog(code: String, expected: String) async throws {
+func rejectedReplyLog(code: String, expected: String, invalidId: Bool) async throws {
     let action = ActionFixtures.approved
     let reservations = ActionReservations()
     try #require(reservations.reserve(action, until: .now.advanced(by: .seconds(10))))
@@ -501,11 +501,11 @@ func rejectedReplyLog(code: String, expected: String) async throws {
         .init(
             actionId: action.actionId,
             outcome: .rejected(reason: .unknown, code: code),
-            correlationId: reply.correlationId,
+            correlationId: invalidId ? .init("customer@example.com") : reply.correlationId,
             decidedAt: reply.decidedAt,
         ),
     )
-    let reference = reply.correlationId.rawValue
+    let reference = invalidId ? "unknown" : reply.correlationId.rawValue
     #expect(logger.events == ["approval_decision_failed"])
     #expect(logger.fields == [[.errorCode(expected), .correlationId(reference)]])
     let fields = try #require(logger.fields.first)
@@ -1063,8 +1063,46 @@ struct WatchAppStateTests {
         #expect(state.handle(SnapshotFixtures.envelope(.event(event))) == false)
     }
 
+    @Test(
+        "given an ignored reply then both it and later diagnostics use a safe reference",
+        arguments: [
+            ("customer@example.com", "unknown"),
+            ("cb000000-0000-4000-8000-000000000001", "cb000000-0000-4000-8000-000000000001"),
+        ],
+    )
+    func ignoredReplyLog(raw: String, expected: String) {
+        let logger = RecordingLogger()
+        let state = makeState(store: FakeSnapshotStore(), logger: logger)
+        let reply = ReplyFixtures.applied
+        let envelope = SnapshotFixtures.envelope(
+            .reply(
+                .init(
+                    actionId: reply.actionId,
+                    outcome: reply.outcome,
+                    correlationId: .init(raw),
+                    decidedAt: reply.decidedAt,
+                ),
+            ),
+        )
+        #expect(!state.handle(envelope))
+        state.handle(.unreachable)
+        #expect(logger.events == ["reply_ignored", "snapshot_request_failed"])
+        #expect(logger.fields == [
+            [.correlationId(expected)],
+            [.errorCode("OFFLINE"), .correlationId(expected)],
+        ])
+        let payloads = logger.fields.map { fields in
+            fields.map { "\\($0.key)=\\($0.text)" }.joined(separator: " ")
+        }
+        #expect(payloads == [
+            "correlation_id=\\(expected)",
+            "error_code=OFFLINE correlation_id=\\(expected)",
+        ])
+    }
+
     private func makeState(
         store: FakeSnapshotStore,
+        logger: RecordingLogger = RecordingLogger(),
         relay: FakeRelaySession = FakeRelaySession(),
         reloader: FakeComplicationReloader = FakeComplicationReloader(),
     ) -> WatchAppState {
@@ -1073,7 +1111,7 @@ struct WatchAppStateTests {
                 relay: relay,
                 store: store,
                 clock: FakeAppClock(now: base),
-                logger: RecordingLogger(),
+                logger: logger,
                 reloader: reloader,
             ),
         )

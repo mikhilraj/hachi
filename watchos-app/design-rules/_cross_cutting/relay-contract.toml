@@ -35,12 +35,12 @@ must_read = [
 
 [envelope]
 keys = ["contract_version", "kind", "body"]
-contract_version = "RelayContract.contractVersion = 1; a different value decodes nothing and shows the contractMismatch gate"
+contract_version = "RelayContract.contractVersion = 1; encoding and decoding reject other versions before the body. An incoming mismatch shows the contractMismatch gate"
 kind = "the five spellings: snapshot, event, action, reply and request"
 body = "the kind's body object; the envelope never carries a second field"
 direction = { snapshot = "phone -> watch", event = "phone -> watch", reply = "phone -> watch", action = "watch -> phone", request = "watch -> phone" }
-coding_keys = "explicit CodingKeys in RelayEnvelope; a synthesised key is not accepted (D18)"
-encode = "RelayEnvelope.encode(to:) refuses a kind that differs from the body's RelayBody.kind (malformed) and the local .unknown (unsupportedKind), so the encoder never writes an envelope its decoder refuses"
+coding_keys = "explicit CodingKeys in RelayEnvelope, each required once. RelayCodec rejects a fourth top-level member before keyed decoding can hide a duplicate (D18)"
+encode = "RelayEnvelope.encode(to:) first rejects an unsupported contract version with versionMismatch(found:), then refuses a kind that differs from the body's RelayBody.kind (malformed) and the local .unknown (unsupportedKind), so the encoder never writes an envelope its decoder refuses"
 
 [kinds]
 snapshot = "the pending list and its metadata; updateApplicationContext or the winning sendMessage snapshot response carries it"
@@ -52,6 +52,7 @@ ordering = "the two phone channels are independent (snapshots ride updateApplica
 watch_sends = "the watch sends only action and request; it refuses to send a snapshot, event or reply (phone-owned) with RelayError.unsupportedKind"
 
 [body_schemas]
+correlation_id = "The phone supplies a hyphenated UUID (shared-vocabularies.toml [values.ids]). Preserve its spelling. At construction and decode replace any other string with unknown, keep processing the body and omit the marker on outgoing requests. Missing required ids and non-string ids remain malformed"
 snapshot = "WatchSnapshot: pending (array of WatchRenewal with distinct approval_id values, short_label, deadline, status, high_value), generated_at, optional pending_count (defaults to pending.count) and optional correlation_id"
 event = "WatchEvent: the event kind, the affected approval id, the correlation id and the occurred-at date"
 action = "WatchAction: action_id (a lowercased UUID), approval_id and the decision (approved or declined)"
@@ -73,7 +74,7 @@ readers = ["ios/watchos-app/Tests/{Project}WatchRelayTests/Contract/RelayContrac
 rule = "the fixture is committed, read at test time and never copied into a test; a change is a version decision, not a local edit"
 
 [compatibility]
-additive = "an optional field with a default is added within version 1; both sides ignore a field they do not know"
+additive = "an optional body field with a default is added within version 1. Both sides ignore unknown body fields"
 breaking = "a removed, renamed or retyped field, a changed meaning or a new kind is a version bump, a ledger row and a fixture change"
 version_refusal = "the watch refuses a version it does not know, decodes nothing and shows contractMismatch"
 no_second_contract = "no shared Swift package, no shared .swift file and no second schema: the fixture is the shared artefact (D2, L-07)"
@@ -94,11 +95,11 @@ forbidden = "An envelope with a fourth key or a sixth kind called refresh."
 fixture = "A field added as optional with a default ships in 1; a renamed field bumps the version."
 
 [enforcement]
-compliance_scan = "Read RelayContract, RelayEnvelope, RelayKind, the five bodies and the fixture test. Flag a fourth envelope key, a sixth kind, a synthesised CodingKey, a missing .unknown, duplicate approval ids accepted at construction or decode, a cap not read from RelayContract, a missing fixture example and a field that breaks version 1. Report file:line and the contract row it breaks."
+compliance_scan = "Read RelayContract, RelayEnvelope, RelayKind, the five bodies and the fixture test. Flag a repeated or fourth envelope key, an unvalidated correlation string, an unsupported version accepted for encoding, a sixth kind, a synthesised CodingKey, a missing .unknown, duplicate approval ids accepted at construction or decode, a cap not read from RelayContract, a missing fixture example and a field that breaks version 1. Report file:line and the contract row it breaks."
 
 [quick_check]
 check = """
-✅ Does every envelope have exactly contract_version, kind and body?
+✅ Does every envelope have exactly contract_version, kind and body, each once?
 ✅ Are there exactly five kinds with the directions above?
 ✅ Is every body round-tripped and every enum's unknown handled?
 ✅ Are the 16 KiB, 64-character, five-item and 10-second limits read from RelayContract?
@@ -135,7 +136,8 @@ public struct RelayEnvelope: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case contractVersion = "contract_version"
-        case kind, body
+        case kind
+        case body
     }
 
     public init(contractVersion: UInt32, kind: RelayKind, body: RelayBody) {
@@ -166,6 +168,9 @@ public struct RelayEnvelope: Codable, Sendable, Equatable {
     }
 
     public func encode(to encoder: any Encoder) throws {
+        guard contractVersion == RelayContract.contractVersion else {
+            throw RelayError.versionMismatch(found: contractVersion)
+        }
         guard kind != .unknown else { throw RelayError.unsupportedKind(kind) }
         guard body.kind == kind else { throw RelayError.malformed(kind: kind) }
         var container = encoder.container(keyedBy: CodingKeys.self)
@@ -195,7 +200,9 @@ public struct WatchAction: Codable, Sendable, Equatable {
     public let decision: RelayDecision
 
     private enum CodingKeys: String, CodingKey {
-        case actionId = "action_id", approvalId = "approval_id", decision
+        case actionId = "action_id"
+        case approvalId = "approval_id"
+        case decision
     }
 
     public init(actionId: UUID, approvalId: ApprovalId, decision: RelayDecision) {

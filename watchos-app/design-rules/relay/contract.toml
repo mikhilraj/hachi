@@ -40,13 +40,13 @@ must_read = [
 
 [contract_rules]
 explicit_keys = "every Codable type declares CodingKeys with the snake_case wire spelling; a synthesised key is a finding"
-three_envelope_keys = "RelayEnvelope holds exactly contract_version, kind and body; a fourth key is a version bump"
+three_envelope_keys = "RelayEnvelope requires contract_version, kind and body exactly once. RelayCodec rejects a fourth member, including a duplicate, before keyed decoding"
 five_bodies = "WatchSnapshot, WatchEvent, WatchAction, WatchReply and WatchRequest; a sixth body is a version bump, and RelayBody's .unknown is the local sentinel, never a wire body"
-encode_pair = "RelayEnvelope.encode(to:) refuses a kind that differs from RelayBody.kind (malformed) and the local .unknown (unsupportedKind), so the encoder never emits an envelope its decoder refuses or a sixth kind spelling; an unrecognised kind with a body object yields .unknown. A missing or non-object body is malformed"
+encode_pair = "RelayEnvelope.encode(to:) first rejects an unsupported contract version with versionMismatch(found:), then refuses a kind that differs from RelayBody.kind (malformed) and the local .unknown (unsupportedKind), so the encoder never emits an envelope its decoder refuses or a sixth kind spelling; an unrecognised kind with a body object yields .unknown. A missing or non-object body is malformed"
 snapshot_invariants = "WatchSnapshot validates at construction and at decoding: at most RelayContract.maxPendingApprovals visible rows, unique ApprovalId values and a pending_count that covers the rows (a total above five is valid). Duplicate ids are malformed. A repeated decision returns .needsSnapshot without a second decrement. needsRenewalPage is true only for a positive total with no visible rows"
 snapshot_freshness = "an applied event records its occurred-at in the runtime, never-encoded lastEventAt; freshnessDate is the later of it and generatedAt, and the shell refuses a snapshot not newer than it, so an event's removal is never rolled back while the run holds the snapshot. Before the first snapshot the shell tracks the latest decision in memory and requires a newer replacement. The watermark is not persisted (D20), so a relaunch re-baselines at the stored snapshot's generatedAt and the phone's next snapshot is the authority"
 sign_out = "the phone's sign-out is a WatchEvent with event_kind signed_out (WatchEvent.signedOutEventKind) and no approval_id; it adds no kind spelling (Ruling 38)"
-typed_ids = "ApprovalId and CorrelationId are structs over the wire string; the body keeps them typed"
+typed_ids = "ApprovalId and CorrelationId are structs over the wire string; the body keeps them typed. CorrelationId preserves a 36-byte hyphenated UUID verbatim and maps other strings to unknown at construction and decode. WatchRequest omits the marker when encoding"
 decision = "RelayDecision is approved or declined; a string decision is a finding"
 outcome = "RelayOutcome is applied, alreadyApplied or rejected(reason:code:); the reason is RelayReason"
 reason = "RelayReason is expired, alreadyDecided or notPermitted; a sign-off's terminal state is a reason, not an error code"
@@ -82,12 +82,12 @@ allowed = "WatchReply(actionId:outcome:correlationId:decidedAt:) with CodingKeys
 forbidden = "A reply carrying code: \"RENEWAL_TIME_BOX_ENDED\"."
 
 [enforcement]
-compliance_scan = "Read every contract type. Flag a synthesised CodingKey, a fourth envelope key, a sixth body, a primitive id, a snapshot accepting duplicate approval ids, a string decision, an invented error code, a class body and a missing .unknown. Report file:line and the wire spelling or enum case that should change."
+compliance_scan = "Read every contract type. Flag a synthesised CodingKey, a repeated or fourth envelope key, an unsupported version encoded, an unchecked correlation string, a sixth body, a primitive id, a snapshot accepting duplicate approval ids, a string decision, an invented error code, a class body and a missing .unknown. Report file:line and the wire spelling or enum case that should change."
 
 [quick_check]
 check = """
 ✅ Does every type declare explicit CodingKeys?
-✅ Does the envelope hold exactly three keys?
+✅ Does the envelope require each of its three keys exactly once?
 ✅ Are there exactly five body types?
 ✅ Do ApprovalId and CorrelationId stay typed?
 ✅ Do construction and decoding reject duplicate approval ids, and does replay preserve the total?
@@ -97,7 +97,7 @@ check = """
 
 [test_expectations]
 files = ["Tests/{Project}WatchRelayTests/Contract/RelayContractFixtureTests.swift", "Tests/{Project}WatchRelayTests/Contract/RelayVocabularyMirrorTests.swift"]
-rule = "the suite round-trips every body, asserts every case and .unknown against the fixture, rejects duplicate approval ids and checks replay removes a row only once"
+rule = "the suite round-trips every body, asserts every case and .unknown against the fixture, rejects duplicate envelope keys and approval ids, checks version refusal in both directions, preserves valid UUIDs, redacts invalid correlation strings and checks replay removes a row only once"
 
 [example]
 code = '''
@@ -109,7 +109,8 @@ public struct RelayEnvelope: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case contractVersion = "contract_version"
-        case kind, body
+        case kind
+        case body
     }
 
     public init(contractVersion: UInt32, kind: RelayKind, body: RelayBody) {
@@ -140,6 +141,9 @@ public struct RelayEnvelope: Codable, Sendable, Equatable {
     }
 
     public func encode(to encoder: any Encoder) throws {
+        guard contractVersion == RelayContract.contractVersion else {
+            throw RelayError.versionMismatch(found: contractVersion)
+        }
         guard kind != .unknown else { throw RelayError.unsupportedKind(kind) }
         guard body.kind == kind else { throw RelayError.malformed(kind: kind) }
         var container = encoder.container(keyedBy: CodingKeys.self)

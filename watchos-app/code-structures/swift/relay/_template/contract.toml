@@ -93,6 +93,9 @@ public struct RelayEnvelope: Codable, Sendable, Equatable {
     }
 
     public func encode(to encoder: any Encoder) throws {
+        guard contractVersion == RelayContract.contractVersion else {
+            throw RelayError.versionMismatch(found: contractVersion)
+        }
         guard kind != .unknown else { throw RelayError.unsupportedKind(kind) }
         guard body.kind == kind else { throw RelayError.malformed(kind: kind) }
         var container = encoder.container(keyedBy: CodingKeys.self)
@@ -181,11 +184,12 @@ public struct CorrelationId: Codable, Hashable, Sendable {
     public let rawValue: String
 
     public init(_ rawValue: String) {
-        self.rawValue = rawValue
+        self.rawValue = rawValue.utf8.count == 36 && UUID(uuidString: rawValue) != nil
+            ? rawValue : "unknown"
     }
 
     public init(from decoder: any Decoder) throws {
-        rawValue = try decoder.singleValueContainer().decode(String.self)
+        self.init(try decoder.singleValueContainer().decode(String.self))
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -426,7 +430,16 @@ public struct WatchRequest: Codable, Sendable, Equatable {
     public init(requestId: String, kind: RelayKind, correlationId: CorrelationId? = nil) {
         self.requestId = requestId
         self.kind = kind
-        self.correlationId = correlationId
+        self.correlationId = correlationId?.rawValue == "unknown" ? nil : correlationId
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            requestId: container.decode(String.self, forKey: .requestId),
+            kind: container.decode(RelayKind.self, forKey: .kind),
+            correlationId: container.decodeIfPresent(CorrelationId.self, forKey: .correlationId),
+        )
     }
 }
 
@@ -559,12 +572,14 @@ three `CodingKeys`; a fourth key is a contract change, not a convenience. `Relay
 envelope's one sum type: the decoder switches on `RelayKind` and decodes the matching body, so the
 wire form stays `contract_version`, `kind` and `body`.
 
-`ApprovalId` and `CorrelationId` are the watch-local typed ids: each wraps one lowercased string in
-a single-value `Codable` container, so the boundary is typed and the JSON stays text. They are the
-watch's own structs, never an imported SDK or kernel type.
+`ApprovalId` and `CorrelationId` are watch-local single-string values. On construction and decode,
+`CorrelationId` preserves a phone-issued hyphenated UUID verbatim and replaces any other string
+with `unknown` before storage, display or logging. This keeps a reply or sign-out actionable.
+`WatchRequest` omits the marker so the watch never sends it as a phone-issued id.
 
-`RelayEnvelope.encode(to:)` refuses what its decoder would refuse: a kind that differs from the
-body's `RelayBody.kind` throws `malformed(kind:)`, and the local `.unknown` sentinel throws
+`RelayEnvelope.encode(to:)` checks the version before writing any key. An unsupported version
+throws `versionMismatch(found:)`. A kind that differs from the body's `RelayBody.kind` throws
+`malformed(kind:)`, and the local `.unknown` sentinel throws
 `unsupportedKind(.unknown)`, so the encoder never writes a sixth spelling. Decoding stays forward
 compatible: an unrecognised kind still decodes to `.unknown`.
 
@@ -640,7 +655,8 @@ name = "init(from:)"
 signature = "public init(from decoder: any Decoder) throws"
 returns = "Self"
 notes = """
-`RelayEnvelope` switches on `kind` and decodes one body. `WatchSnapshot` defaults a missing count
+`RelayEnvelope` switches on `kind` and decodes one body. `CorrelationId` and `WatchRequest`
+delegate to their validating initializers. `WatchSnapshot` defaults a missing count
 to the number of visible rows and checks the cap, count and unique approval ids. Enums with
 unknown raw values fall back to `.unknown`.
 """
@@ -649,7 +665,7 @@ unknown raw values fall back to `.unknown`.
 name = "encode(to:)"
 signature = "public func encode(to encoder: any Encoder) throws"
 returns = "Void"
-notes = "RelayEnvelope writes the body under `body`. WatchSnapshot encodes only its wire fields and omits the runtime event watermark"
+notes = "RelayEnvelope checks the version before writing any key. WatchRequest omits a redacted id. WatchSnapshot encodes only its wire fields and omits the runtime event watermark"
 
 [[methods.common]]
 name = "activate"
@@ -696,6 +712,7 @@ reply = "phone -> watch; the answer to one action; transferUserInfo carries it"
 request = "watch -> phone; a one-shot ask for a fresh snapshot; sendMessage when reachable, transferUserInfo otherwise"
 
 [body_schemas]
+correlation_id = "Preserve the phone's hyphenated UUID verbatim. Replace invalid strings with unknown before storage, display or logging and omit the marker from requests"
 snapshot = "WatchSnapshot: pending (array of WatchRenewal), generated_at, optional pending_count (defaults to pending.count) and optional correlation_id"
 event = "WatchEvent: event_kind, optional approval_id (omitted on the signed_out sign-out event), correlation_id, occurred_at"
 action = "WatchAction: action_id (lowercased UUID), approval_id, decision"
@@ -804,16 +821,16 @@ script = "check-boundaries.sh asserts Foundation is this layer's only framework"
 review = "a contract type that imports SwiftUI or names a session is a blocking finding"
 
 [test_expectations]
-files = ["RelayContractFixtureTests decodes every kind from the one fixture, rejects duplicate approval ids and checks that replay removes a row only once", "RelayVocabularyMirrorTests compares every spelling", "every body has a round-trip test"]
+files = ["RelayContractFixtureTests decodes every kind from the one fixture, rejects duplicate envelope keys, unsupported versions and duplicate approval ids and checks that replay removes a row only once", "RelayVocabularyMirrorTests compares every spelling", "every body has a round-trip test"]
 review = "each field has a JSON key row and a fixture example"
 
 [edge_cases]
 unknown_raw = "an unrecognised status, decision, outcome or kind decodes to .unknown and renders the generic text"
-version = "a version other than 1 throws versionMismatch and decodes nothing"
+version = "a version other than 1 throws versionMismatch before encoding or decoding the body"
 label_cap = "a 65-character label is a contract violation the phone enforces; the watch displays at most 64"
 pending_cap = "a snapshot with six renewals, duplicate approval ids or a pending_count below its visible rows throws at construction and is malformed at decode; a total above five is valid"
 missing_field = "a missing required field is malformed, never a defaulted value"
-duplicate_key = "a second envelope key is a malformed envelope, not a field to ignore"
+duplicate_key = "RelayCodec rejects a fourth top-level member before keyed decoding. Each of the three required keys must occur once"
 
 [examples]
 excerpt_note = "Multi-declaration excerpts show collaborating types together. Apply the element comment template and stakeholder include to each emitted declaration."
@@ -821,8 +838,8 @@ output_example = """
 //
 // # Relay Envelope and Watch Action
 // The relay's three-key envelope, its five kinds and the watch's one action body, plus the snapshot
-// and its one merge. Encoding refuses a kind that differs from its body and the local unknown
-// sentinel. Construction and decoding check the snapshot row cap, count and unique approval ids.
+// and its one merge. Encoding refuses an unsupported version, a mismatched kind and the local
+// unknown sentinel. Snapshot construction and decoding check the row cap, count and unique ids.
 // A decision removes a renewal at most once.
 //
 // ## Provides
@@ -858,8 +875,8 @@ import Foundation
 ///
 /// Fields: `contractVersion` (`contract_version`), `kind` and `body`.
 ///
-/// Invariants: the version is `RelayContract.contractVersion`. Even an unknown kind requires a
-/// body object, whose contents are ignored. For a known kind the body matches the kind, and
+/// Invariants: each key occurs once. Encoding checks the version before writing any key. Even an
+/// unknown kind requires a body object. For a known kind the body matches the kind, and
 /// encoding a mismatched pair or the local `.unknown` throws instead of writing a sixth spelling;
 /// the encoded form is at most `RelayContract.maxEnvelopeBytes`.
 ///
@@ -915,6 +932,9 @@ public struct RelayEnvelope: Codable, Sendable, Equatable {
     }
 
     public func encode(to encoder: any Encoder) throws {
+        guard contractVersion == RelayContract.contractVersion else {
+            throw RelayError.versionMismatch(found: contractVersion)
+        }
         guard kind != .unknown else { throw RelayError.unsupportedKind(kind) }
         guard body.kind == kind else { throw RelayError.malformed(kind: kind) }
         var container = encoder.container(keyedBy: CodingKeys.self)
