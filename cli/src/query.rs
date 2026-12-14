@@ -1290,12 +1290,12 @@ fn read_applicable_override(
     let Some(doc) = read_override(app, target, rel_under_target)? else {
         return Ok(None);
     };
-    if let Ok(parsed) = toml::from_str::<toml::Value>(&doc.content)
-        && !RuleBindings::read(target, &parsed).applies(active_set)
-    {
+    let Ok(parsed) = toml::from_str::<toml::Value>(&doc.content) else {
         return Ok(None);
-    }
-    Ok(Some(doc))
+    };
+    Ok(RuleBindings::read(target, &parsed)
+        .applies(active_set)
+        .then_some(doc))
 }
 
 enum ListingOverride {
@@ -2876,7 +2876,11 @@ fn narrow_compliance_documents(
 
 /// Consume one Markdown line, treating both delimiters as part of the fenced block.
 fn in_markdown_fence(active: &mut Option<(u8, usize)>, line: &str) -> bool {
-    let line = line.trim_start();
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return active.is_some();
+    }
+    let line = &line[indent..];
     let Some(marker @ (b'`' | b'~')) = line.as_bytes().first().copied() else {
         return active.is_some();
     };
@@ -2886,7 +2890,7 @@ fn in_markdown_fence(active: &mut Option<(u8, usize)>, line: &str) -> bool {
             *active = None;
         }
         true
-    } else if len >= 3 {
+    } else if len >= 3 && (marker != b'`' || !line[len..].contains('`')) {
         *active = Some((marker, len));
         true
     } else {
@@ -4715,6 +4719,19 @@ mod tests {
             matches!(err, HachiError::InvalidArgument(_)) && err.to_string().contains("byte limit")
         );
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn inline_code_and_indented_fences_leave_compliance_sections_visible() {
+        let section = "## Security\n| Rule |\n|---|\n| audit |";
+        for example in ["```code```", "    ```md", "\t~~~md"] {
+            let doc = format!("# Examples\n{example}\n{section}");
+            assert_eq!(
+                narrow_markdown_sections(&doc, "security", Some("audit")),
+                (Some(section.to_string()), 1),
+                "{example:?}"
+            );
+        }
     }
 
     #[test]

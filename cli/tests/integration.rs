@@ -2071,6 +2071,34 @@ fn mcp_warns_about_malformed_bindings_and_never_serves_the_rule() {
 }
 
 #[test]
+fn mcp_get_rule_omits_unparseable_inactive_overrides() {
+    let tmp = TempDir::new("invalid-override");
+    let app = tmp.path().join("app");
+    write_legacy_app(&app, &[]);
+    let config = app.join(".code-generation-config");
+    let path = "_cross_target/design-rules/shared.toml";
+    write_file(
+        &config.join("stack").join(path),
+        "[metadata]\nrule_id = \"shared\"\nbinds = [\"rust-backend\"]\n",
+    );
+    write_file(
+        &config.join("product/overrides").join(path),
+        "[metadata]\nbinds = [\"graphics\"]\n[private_table]\nkey = \"private_value\"\n[private_table]\n",
+    );
+    let mut session = McpSession::spawn(|_| {});
+    let response = session.call(
+        "hachi_get_rule",
+        json!({"repo_path": app, "target": "_cross_target", "rule_id": "shared"}),
+    );
+    let rule = tool_payload(&response);
+    assert_eq!(rule["source"], "stack");
+    assert!(rule["product_override"].is_null());
+    assert!(!response.to_string().contains("private_table"));
+    assert!(!response.to_string().contains("private_value"));
+    session.finish();
+}
+
+#[test]
 fn padded_binds_read_the_same_for_override_flags_listings_and_lookups() {
     let tmp = TempDir::new("padded-binds");
     let stack = tmp.path().join("stack");
@@ -10963,10 +10991,10 @@ fn cancelling_stack_resolution_stops_git_clone_and_fetch() {
 
 #[cfg(unix)]
 #[test]
-fn cancellation_and_broken_stdout_stop_an_interpreter_probe_with_stdin_open() {
+fn cancellation_and_silent_stdout_disconnect_stop_an_interpreter_probe() {
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
-    for broken_pipe in [false, true] {
+    for (broken_pipe, eof) in [(false, false), (true, false), (true, true)] {
         let tmp = TempDir::new("mcp-probe");
         let app = tmp.path().join("app");
         write_legacy_app(&app, &[]);
@@ -10987,7 +11015,15 @@ fn cancellation_and_broken_stdout_stop_an_interpreter_probe_with_stdin_open() {
         mcp_handshake(&mut stdin, &mut reader);
         let gate = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":"hachi_run_gates","arguments":{"repo_path":app,"gate":"check"}}});
-        writeln!(stdin, "{gate}").unwrap();
+        let stdin = if eof {
+            // Only EOF can complete the final frame. The probe cannot start before it.
+            write!(stdin, "{gate}").unwrap();
+            drop(stdin);
+            None
+        } else {
+            writeln!(stdin, "{gate}").unwrap();
+            Some(stdin)
+        };
         let deadline = Instant::now() + Duration::from_secs(5);
         let pid = loop {
             if let Some(pid) = fs::read_to_string(&marker)
@@ -11000,10 +11036,10 @@ fn cancellation_and_broken_stdout_stop_an_interpreter_probe_with_stdin_open() {
             std::thread::sleep(Duration::from_millis(10));
         };
         if broken_pipe {
+            if let Some(mut input) = stdin.as_ref() {
+                write!(input, "{{").unwrap();
+            }
             drop(reader);
-            let quick = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-                "params":{"name":"hachi_project_context","arguments":{"repo_path":app}}});
-            write!(stdin, "{quick}\n{{").unwrap();
             let child = session.child.as_mut().unwrap();
             let deadline = Instant::now() + Duration::from_secs(4);
             loop {
@@ -11013,13 +11049,13 @@ fn cancellation_and_broken_stdout_stop_an_interpreter_probe_with_stdin_open() {
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "still waiting for stdin after a failed write"
+                    "server did not exit after stdout disconnected (stdin EOF: {eof})"
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
         } else {
             let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
-            writeln!(stdin, "{cancel}").unwrap();
+            writeln!(stdin.as_ref().unwrap(), "{cancel}").unwrap();
         }
         assert!(wait_until_dead(pid), "interpreter probe survived");
         drop(stdin);

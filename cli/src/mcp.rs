@@ -116,6 +116,14 @@ impl McpServer {
             if result.is_err() {
                 hub.cancel_all();
             }
+            #[cfg(unix)]
+            if result.is_ok() && hub.monitor_stdout {
+                // Keep watching the client until the last worker finishes. The implicit
+                // scope join alone cannot detect a disconnect after stdin EOF.
+                while hub.is_draining() {
+                    hub.poll_stdio(-1);
+                }
+            }
             result
         });
         match (result, hub.take_error()) {
@@ -987,7 +995,17 @@ pub fn serve_stdio(offline: bool) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
-        let hub = InFlight::default();
+        use std::os::unix::fs::FileTypeExt;
+        let stdout_type = io::stdout()
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(|fd| std::fs::File::from(fd).metadata())
+            .map_err(|e| HachiError::io("stdout", e))?
+            .file_type();
+        let hub = InFlight {
+            monitor_stdout: stdout_type.is_fifo() || stdout_type.is_socket(),
+            ..InFlight::default()
+        };
         // Buffer above the poll, so a complete buffered line never waits for more input.
         let fd = io::stdin()
             .as_fd()
@@ -1013,18 +1031,9 @@ struct SessionInput<'a> {
 impl io::Read for SessionInput<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
-        let mut fd = libc::pollfd {
-            fd: self.file.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // A worker can lose stdout even while the client holds stdin open mid-line.
         while !self.hub.has_failed() {
-            // SAFETY: fd describes the one live file owned by this reader.
-            match unsafe { libc::poll(&mut fd, 1, 50) } {
-                -1 => return Err(io::Error::last_os_error()),
-                0 => continue,
-                _ => return self.file.read(buf),
+            if self.hub.poll_stdio(self.file.as_raw_fd()) {
+                return self.file.read(buf);
             }
         }
         Ok(0)
@@ -1096,6 +1105,8 @@ fn emit<W: Write>(out: &SharedWriter<W>, resp: &Value) -> Result<()> {
 #[derive(Default)]
 struct InFlight {
     active: Mutex<Active>,
+    #[cfg(unix)]
+    monitor_stdout: bool,
 }
 
 #[derive(Default)]
@@ -1156,6 +1167,46 @@ impl InFlight {
     fn fail(&self, err: HachiError) {
         self.active().failed.get_or_insert(err);
         self.cancel_all();
+    }
+
+    #[cfg(unix)]
+    /// Poll once for input or a silent disconnect. Negative descriptors are ignored by poll.
+    fn poll_stdio(&self, stdin: std::os::fd::RawFd) -> bool {
+        let mut fds = [
+            libc::pollfd {
+                fd: stdin,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if self.monitor_stdout {
+                    libc::STDOUT_FILENO
+                } else {
+                    -1
+                },
+                events: libc::POLLERR | libc::POLLHUP,
+                revents: 0,
+            },
+        ];
+        // SAFETY: fds holds two initialized entries for the duration of the call.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                self.fail(HachiError::io("stdio", err));
+            }
+            return false;
+        }
+        if fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            self.fail(HachiError::io("stdout", io::ErrorKind::BrokenPipe.into()));
+            return false;
+        }
+        fds[0].revents != 0
+    }
+
+    #[cfg(unix)]
+    fn is_draining(&self) -> bool {
+        let active = self.active();
+        active.workers != 0 && active.failed.is_none()
     }
 
     #[cfg(unix)]
