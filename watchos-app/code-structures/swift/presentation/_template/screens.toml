@@ -62,6 +62,7 @@ public typealias WatchNavigation = (WatchRoute) -> Void
 
 public struct {Screen}Route: View {
     @State private var model: {Screen}ViewModel
+    @State private var pendingEvent: {Screen}UiEvent?
     private let snapshot: WatchSnapshot?
     private let replies: [UUID: WatchReply]
     private let onTakeReply: (UUID) -> Void
@@ -99,16 +100,20 @@ public struct {Screen}Route: View {
     public var body: some View {
         {Screen}Screen(
             state: model.state,
-            onEvent: { event in Task { await model.onEvent(event) } },
+            onEvent: { pendingEvent = $0 },
             onNavigate: onNavigate,
         )
+        .task(id: pendingEvent) {
+            guard let event = pendingEvent, !Task.isCancelled else { return }
+            await model.onEvent(event)
+            if !Task.isCancelled { pendingEvent = nil }
+        }
+        .onDisappear { pendingEvent = nil }
         .task(id: snapshot) { await model.load() }
-        .task(id: replies) {
-            guard let actionId = model.pendingActionId, let reply = replies[actionId] else {
-                return
-            }
+        .task(id: model.bufferedReply(in: replies)) {
+            guard !Task.isCancelled, let reply = model.bufferedReply(in: replies) else { return }
             await model.onReply(reply)
-            onTakeReply(actionId)
+            onTakeReply(reply.actionId)
         }
     }
 }
@@ -139,10 +144,10 @@ struct {Screen}Screen: View {
 }
 """
 notes = """
-The Route is the only stateful view; the Screen takes values and closures. The Route carries five
-responsibilities and no more: build the model from the argument and the ports RootView passes,
+The Route is the only stateful view; the Screen takes values and closures. The Route has five
+responsibilities: build the model from the argument and the ports RootView passes,
 start the load in `.task(id: snapshot)` so it re-runs whenever the shell applies a new snapshot,
-take the shell's buffered reply for its waiting action in `.task(id: replies)`, forward it to the
+own detail events with `.task(id: pendingEvent)` and forward the matching buffered reply to the
 model once with `onReply(_:)` and acknowledge it with `onTakeReply` (the glance also forwards each
 reachability change), hand the navigation closure down, and compose the Screen. It never computes
 a display value and never formats a deadline, and it never renders `snapshot`: the value is the
@@ -194,7 +199,7 @@ state = "@State(initialValue:) in the Route; @State for a local UI fact in the S
 callbacks = "onNavigate and onBack arrive from RootView; the Route forwards them"
 derived = "no stored display value: a formatted deadline is computed in the mapper, never in the body"
 notes = """
-`model`, `snapshot`, `onNavigate` and `onBack`, the detail Route's `replies` and `onTakeReply` (and
+`model`, `snapshot`, `onNavigate` and `onBack`, the detail Route's `pendingEvent`, `replies` and `onTakeReply` (and
 the glance's `reachability`) are the Route's only stored properties. The model is created in `init`
 from the route argument and the shell's dependencies, so a rebuild of the Route does not create a
 second model; a rebuild only refreshes the shell values the Route keys its tasks on. The Screen
@@ -238,14 +243,16 @@ cannot move the screen.
 
 [concurrency]
 isolation = "@MainActor by default"
-cancellation = "the .task(id: snapshot) owns load(); a new snapshot cancels the running load and starts the next; the detail Route's .task(id: replies) takes one buffered reply and does not outlive the view; the glance's .onChange task is one-shot"
+cancellation = "the .task(id: snapshot) owns load(); a new snapshot cancels the running load and starts the next; the detail Route cancels .task(id: pendingEvent) on disappearance and .task(id: model.bufferedReply(in: replies)) takes one buffered reply and does not outlive the view; the glance's .onChange task is one-shot"
 sendable = "the views are values; the model is main-actor isolated"
 notes = """
 The Route is main-actor isolated through the target default, and the model is `@MainActor` too, so
 every state read in `body` is a main-actor read. `.task(id: snapshot)` owns the load: it is
 restarted when the shell's snapshot changes and cancelled when the view leaves the hierarchy, and a
-cancelled load leaves the previous state and reports no error. The detail Route's `.task(id:
-replies)` finds the reply for the model's pending action and takes it after `onReply(_:)`, so a
+cancelled load leaves the previous state and reports no error. The detail Route owns the send
+in `.task(id: pendingEvent)` and clears the event on disappearance. Its reply task observes
+the pending ID and matching reply, so either arrival order works. It takes the reply after
+`onReply(_:)`, so a
 reply is rendered once and a redelivered reply is ignored by the model's pending-action check. The
 glance's `.onChange` task is one-shot and does not outlive the view.
 """
@@ -475,7 +482,8 @@ public typealias WatchNavigation = (WatchRoute) -> Void
 /// - `onNavigate: (WatchRoute) -> Void`: a cross-surface push
 /// - `onBack: () -> Void`: the pop the shell's path owns
 ///
-/// State: the model is `@State`; the UiState is the model's.
+/// State: the model and pending event are `@State`. The event task cancels on disappearance.
+/// The reply task observes the pending ID and its matching value, including after restoration.
 ///
 /// Concurrency: main-actor isolated; the `.task(id:)` restarts when the snapshot changes and is
 /// cancelled with the view.
@@ -496,6 +504,7 @@ public typealias WatchNavigation = (WatchRoute) -> Void
 /// Related_tickets: N/A
 public struct RenewalDetailRoute: View {
     @State private var model: RenewalDetailViewModel
+    @State private var pendingEvent: RenewalDetailUiEvent?
     private let snapshot: WatchSnapshot?
     private let replies: [UUID: WatchReply]
     private let onTakeReply: (UUID) -> Void
@@ -533,16 +542,20 @@ public struct RenewalDetailRoute: View {
     public var body: some View {
         RenewalDetailScreen(
             state: model.state,
-            onEvent: { event in Task { await model.onEvent(event) } },
+            onEvent: { pendingEvent = $0 },
             onNavigate: onNavigate,
         )
+        .task(id: pendingEvent) {
+            guard let event = pendingEvent, !Task.isCancelled else { return }
+            await model.onEvent(event)
+            if !Task.isCancelled { pendingEvent = nil }
+        }
+        .onDisappear { pendingEvent = nil }
         .task(id: snapshot) { await model.load() }
-        .task(id: replies) {
-            guard let actionId = model.pendingActionId, let reply = replies[actionId] else {
-                return
-            }
+        .task(id: model.bufferedReply(in: replies)) {
+            guard !Task.isCancelled, let reply = model.bufferedReply(in: replies) else { return }
             await model.onReply(reply)
-            onTakeReply(actionId)
+            onTakeReply(reply.actionId)
         }
     }
 }
@@ -809,6 +822,7 @@ public struct SnapshotRoute: View {
 }
 
 struct SnapshotScreen: View {
+    @Environment(\\.dynamicTypeSize) private var dynamicTypeSize
     let state: SnapshotUiState
     let onEvent: (SnapshotUiEvent) -> Void
     let onNavigate: WatchNavigation
@@ -823,17 +837,24 @@ struct SnapshotScreen: View {
                 .accessibilityLabel(Text(.coreLoading))
         case .content(let model):
             VStack(alignment: .leading, spacing: theme.spacing.sm) {
-                Text(.snapshotPendingCount(model.pendingCount))
-                    .font(theme.typography.title)
-                Text(model.nearestLabel)
-                    .font(theme.typography.body)
-                    .lineLimit(1)
-                Text(model.nearestDeadline)
-                    .font(theme.typography.caption)
-                    .foregroundStyle(theme.colors.textMuted)
-                Text(model.reachabilityText)
-                    .font(theme.typography.caption)
-                    .foregroundStyle(theme.colors.textMuted)
+                HStack(spacing: theme.spacing.xs) {
+                    Text(.snapshotPendingCount(model.pendingCount))
+                        .font(theme.typography.title)
+                        .layoutPriority(1)
+                    Text(model.reachabilityText)
+                        .font(theme.typography.caption)
+                        .foregroundStyle(theme.colors.textMuted)
+                }
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                HStack(spacing: theme.spacing.xs) {
+                    Text(model.nearestLabel)
+                        .font(theme.typography.body)
+                    Text(model.nearestDeadline)
+                        .font(theme.typography.caption)
+                        .foregroundStyle(theme.colors.textMuted)
+                        .layoutPriority(1)
+                }
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 navigation
             }
             .navigationTitle(Text(.snapshotTitle))

@@ -40,7 +40,7 @@ comment_before_each_case = true
 
 [template]
 access = "public in {Project}WatchTesting; internal in a test target's local fixture"
-name_pattern = "FakeRelaySession, FakeSnapshotStore, FakeAppClock, RecordingLogger, FakeComplicationReloader, SnapshotFixtures, FixtureLoader"
+name_pattern = "FakeRelaySession, FakeSnapshotStore, FakeAppClock, RecordingLogger, FakeComplicationReloader, SnapshotFixtures, ActionFixtures, ReplyFixtures, TestLifetime, FixtureLoader"
 mutability = "the doubles are final classes with recorded state; the fixtures are immutable enums"
 body = """
 public nonisolated final class FakeRelaySession: WatchRelaying {
@@ -176,6 +176,66 @@ public nonisolated final class FakeComplicationReloader: ComplicationReloading {
 }
 
 public nonisolated enum SnapshotFixtures {
+    public static func snapshot(
+        at date: Date,
+        ids: [String] = ["renewal-1"],
+    ) throws -> WatchSnapshot {
+        let renewals = ids.map { id in
+            WatchRenewal(
+                id: ApprovalId(id),
+                label: "Book renewal",
+                deadline: date.addingTimeInterval(86_400),
+                status: .pending,
+            )
+        }
+        return try WatchSnapshot(
+            pendingCount: renewals.count,
+            renewals: renewals,
+            correlationId: CorrelationId("phone-ref-1"),
+            generatedAt: date,
+        )
+    }
+
+    public static func envelope(_ body: RelayBody) -> RelayEnvelope {
+        RelayEnvelope(
+            contractVersion: RelayContract.contractVersion,
+            kind: body.kind,
+            body: body,
+        )
+    }
+
+    public static func signedOut(at date: Date) -> RelayEnvelope {
+        let event = WatchEvent(
+            eventKind: WatchEvent.signedOutEventKind,
+            approvalId: nil,
+            correlationId: CorrelationId("phone-ref-2"),
+            occurredAt: date,
+        )
+        return RelayEnvelope(
+            contractVersion: RelayContract.contractVersion,
+            kind: .event,
+            body: .event(event),
+        )
+    }
+
+    public static func event(at date: Date, id: String = "renewal-1") -> WatchEvent {
+        WatchEvent(
+            eventKind: "decided",
+            approvalId: ApprovalId(id),
+            correlationId: CorrelationId("phone-ref-2"),
+            occurredAt: date,
+        )
+    }
+
+    public static func roundTrip(_ snapshot: WatchSnapshot) throws -> WatchSnapshot {
+        let codec = RelayCodec()
+        let decoded = try codec.decode(codec.encode(envelope(.snapshot(snapshot))))
+        guard case .snapshot(let stored) = decoded.body else {
+            throw RelayError.malformed(kind: decoded.kind)
+        }
+        return stored
+    }
+
     public static var pending: WatchSnapshot {
         get throws {
             try WatchSnapshot(
@@ -187,12 +247,101 @@ public nonisolated enum SnapshotFixtures {
                         deadline: Date(timeIntervalSince1970: 1_800_086_400),
                         status: .pending,
                         highValue: true,
-                    )
+                    ),
                 ],
                 correlationId: CorrelationId("fixture-0000"),
                 generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
             )
         }
+    }
+    public static let empty = WatchSnapshot.empty(
+        generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
+        correlationId: CorrelationId("c-2"),
+    )
+    public static var stale: WatchSnapshot {
+        get throws {
+            try WatchSnapshot(
+                pendingCount: 1,
+                renewals: [
+                    WatchRenewal(
+                        id: ApprovalId("2b8e"),
+                        label: "Payment approval",
+                        deadline: Date(timeIntervalSince1970: 1_799_913_600),
+                        status: .expired,
+                    ),
+                ],
+                correlationId: CorrelationId("c-3"),
+                generatedAt: Date(timeIntervalSince1970: 1_799_827_200),
+            )
+        }
+    }
+    public static let decided = WatchSnapshot.empty(
+        generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
+        correlationId: CorrelationId("c-4"),
+    )
+}
+
+// Sources/{Project}WatchTesting/Fixtures/ActionFixtures.swift
+public nonisolated enum ActionFixtures {
+    public static let approved = WatchAction(
+        actionId: UUID(uuidString: "6F9619FF-8B86-4D01-B42D-00CF4FC964FF")!,
+        approvalId: ApprovalId("7f1c"),
+        decision: .approved
+    )
+    public static let declined = WatchAction(
+        actionId: UUID(uuidString: "6F9619FF-8B86-4D01-B42D-00CF4FC96400")!,
+        approvalId: ApprovalId("2b8e"),
+        decision: .declined
+    )
+}
+
+// Sources/{Project}WatchTesting/Fixtures/ReplyFixtures.swift
+public nonisolated enum ReplyFixtures {
+    public static let applied = WatchReply(
+        actionId: UUID(uuidString: "6F9619FF-8B86-4D01-B42D-00CF4FC964FF")!,
+        outcome: .applied,
+        correlationId: CorrelationId("c-1"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    public static let second = WatchReply(
+        actionId: ActionFixtures.declined.actionId,
+        outcome: .applied,
+        correlationId: CorrelationId("c-2"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000),
+    )
+    public static let alreadyApplied = WatchReply(
+        actionId: applied.actionId,
+        outcome: .alreadyApplied,
+        correlationId: CorrelationId("c-1"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    public static let rejectedExpired = WatchReply(
+        actionId: applied.actionId,
+        outcome: .rejected(reason: .expired, code: "OFFLINE"),
+        correlationId: CorrelationId("c-1"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    public static let rejectedAlreadyDecided = WatchReply(
+        actionId: applied.actionId,
+        outcome: .rejected(reason: .alreadyDecided, code: "PROTOCOL_UNSUPPORTED"),
+        correlationId: CorrelationId("c-1"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    public static let rejectedNotPermitted = WatchReply(
+        actionId: applied.actionId,
+        outcome: .rejected(reason: .notPermitted, code: "PROTOCOL_UNSUPPORTED"),
+        correlationId: CorrelationId("c-1"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+}
+
+// Sources/{Project}WatchTesting/Fixtures/TestLifetime.swift
+public nonisolated enum TestLifetime {
+    public static func withTemporaryDirectory<T>(_ body: (URL) throws -> T) throws -> T {
+        let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: url) }
+        return try body(url)
     }
 }
 
@@ -341,7 +490,7 @@ test_double = "this category is the test double"
 
 [testing]
 unit = "the suite that uses the double asserts the recorded calls"
-snapshot = "SnapshotFixtures.pending (a throwing static property, because WatchSnapshot validates at construction) is the canonical sample the snapshot suites render"
+snapshot = "SnapshotFixtures.pending is the canonical sample. Dated builders, action and reply fixtures and the codec round trip let shell tests import just WatchShell and WatchTesting"
 architecture = "PlacementTests asserts no main target declares {Project}WatchTesting"
 review = "a fake with logic or a copied fixture is a finding"
 
@@ -478,8 +627,66 @@ public nonisolated final class FakeRelaySession: WatchRelaying {
 
 /// The canonical fixture set and the one fixture reader row.
 public nonisolated enum SnapshotFixtures {
-    /// The pending sample every snapshot and reply fixture wraps, built through the validating
-    /// initialiser.
+    public static func snapshot(
+        at date: Date,
+        ids: [String] = ["renewal-1"],
+    ) throws -> WatchSnapshot {
+        let renewals = ids.map { id in
+            WatchRenewal(
+                id: ApprovalId(id),
+                label: "Book renewal",
+                deadline: date.addingTimeInterval(86_400),
+                status: .pending,
+            )
+        }
+        return try WatchSnapshot(
+            pendingCount: renewals.count,
+            renewals: renewals,
+            correlationId: CorrelationId("phone-ref-1"),
+            generatedAt: date,
+        )
+    }
+
+    public static func envelope(_ body: RelayBody) -> RelayEnvelope {
+        RelayEnvelope(
+            contractVersion: RelayContract.contractVersion,
+            kind: body.kind,
+            body: body,
+        )
+    }
+
+    public static func signedOut(at date: Date) -> RelayEnvelope {
+        let event = WatchEvent(
+            eventKind: WatchEvent.signedOutEventKind,
+            approvalId: nil,
+            correlationId: CorrelationId("phone-ref-2"),
+            occurredAt: date,
+        )
+        return RelayEnvelope(
+            contractVersion: RelayContract.contractVersion,
+            kind: .event,
+            body: .event(event),
+        )
+    }
+
+    public static func event(at date: Date, id: String = "renewal-1") -> WatchEvent {
+        WatchEvent(
+            eventKind: "decided",
+            approvalId: ApprovalId(id),
+            correlationId: CorrelationId("phone-ref-2"),
+            occurredAt: date,
+        )
+    }
+
+    public static func roundTrip(_ snapshot: WatchSnapshot) throws -> WatchSnapshot {
+        let codec = RelayCodec()
+        let decoded = try codec.decode(codec.encode(envelope(.snapshot(snapshot))))
+        guard case .snapshot(let stored) = decoded.body else {
+            throw RelayError.malformed(kind: decoded.kind)
+        }
+        return stored
+    }
+
     public static var pending: WatchSnapshot {
         get throws {
             try WatchSnapshot(
@@ -491,12 +698,101 @@ public nonisolated enum SnapshotFixtures {
                         deadline: Date(timeIntervalSince1970: 1_800_086_400),
                         status: .pending,
                         highValue: true,
-                    )
+                    ),
                 ],
                 correlationId: CorrelationId("fixture-0000"),
                 generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
             )
         }
+    }
+    public static let empty = WatchSnapshot.empty(
+        generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
+        correlationId: CorrelationId("c-2"),
+    )
+    public static var stale: WatchSnapshot {
+        get throws {
+            try WatchSnapshot(
+                pendingCount: 1,
+                renewals: [
+                    WatchRenewal(
+                        id: ApprovalId("2b8e"),
+                        label: "Payment approval",
+                        deadline: Date(timeIntervalSince1970: 1_799_913_600),
+                        status: .expired,
+                    ),
+                ],
+                correlationId: CorrelationId("c-3"),
+                generatedAt: Date(timeIntervalSince1970: 1_799_827_200),
+            )
+        }
+    }
+    public static let decided = WatchSnapshot.empty(
+        generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
+        correlationId: CorrelationId("c-4"),
+    )
+}
+
+// Sources/{Project}WatchTesting/Fixtures/ActionFixtures.swift
+public nonisolated enum ActionFixtures {
+    public static let approved = WatchAction(
+        actionId: UUID(uuidString: "6F9619FF-8B86-4D01-B42D-00CF4FC964FF")!,
+        approvalId: ApprovalId("7f1c"),
+        decision: .approved
+    )
+    public static let declined = WatchAction(
+        actionId: UUID(uuidString: "6F9619FF-8B86-4D01-B42D-00CF4FC96400")!,
+        approvalId: ApprovalId("2b8e"),
+        decision: .declined
+    )
+}
+
+// Sources/{Project}WatchTesting/Fixtures/ReplyFixtures.swift
+public nonisolated enum ReplyFixtures {
+    public static let applied = WatchReply(
+        actionId: UUID(uuidString: "6F9619FF-8B86-4D01-B42D-00CF4FC964FF")!,
+        outcome: .applied,
+        correlationId: CorrelationId("c-1"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    public static let second = WatchReply(
+        actionId: ActionFixtures.declined.actionId,
+        outcome: .applied,
+        correlationId: CorrelationId("c-2"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000),
+    )
+    public static let alreadyApplied = WatchReply(
+        actionId: applied.actionId,
+        outcome: .alreadyApplied,
+        correlationId: CorrelationId("c-1"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    public static let rejectedExpired = WatchReply(
+        actionId: applied.actionId,
+        outcome: .rejected(reason: .expired, code: "OFFLINE"),
+        correlationId: CorrelationId("c-1"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    public static let rejectedAlreadyDecided = WatchReply(
+        actionId: applied.actionId,
+        outcome: .rejected(reason: .alreadyDecided, code: "PROTOCOL_UNSUPPORTED"),
+        correlationId: CorrelationId("c-1"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    public static let rejectedNotPermitted = WatchReply(
+        actionId: applied.actionId,
+        outcome: .rejected(reason: .notPermitted, code: "PROTOCOL_UNSUPPORTED"),
+        correlationId: CorrelationId("c-1"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+}
+
+// Sources/{Project}WatchTesting/Fixtures/TestLifetime.swift
+public nonisolated enum TestLifetime {
+    public static func withTemporaryDirectory<T>(_ body: (URL) throws -> T) throws -> T {
+        let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: url) }
+        return try body(url)
     }
 }
 

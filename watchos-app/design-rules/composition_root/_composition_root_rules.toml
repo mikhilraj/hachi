@@ -41,10 +41,10 @@ must_read = [
 [composition_rules]
 wiring_only = "the shell builds the graph, owns the path and switches on the gate; it holds no screen beyond RootView and no business rule"
 four_reads = "activate in WatchSessionClient, assemble in WatchDependencies, apply in WatchAppState, complete in WatchSessionClient"
-gate_order = "loading, contractMismatch, signedOut, noPhone, stale, ready; the order is a tested invariant, and a missing snapshot resolves loading (reachable phone) or noPhone, never ready"
+gate_order = "loading, contractMismatch, signedOut, noPhone, stale, ready; the order is a tested invariant, and a missing snapshot resolves loading (reachable phone) or noPhone, never ready. After a failed cold request the loading gate offers .requestSnapshot. A snapshot becomes stale at 24 hours"
 dependencies = "WatchDependencies.live() is the one graph; the extension delegate and the app target never build their own"
 background = "the extension delegate hands every WKWatchConnectivityRefreshBackgroundTask to the shell, which completes it exactly once after a confirmation behind its last queued delivery, or at its budget's deadline with false (D17); a task that arrives before the client attaches is kept and handed over, or completed with no snapshot at its budget's deadline"
-sign_out = "the phone's signed_out event runs the one sign-out path before any data; an event generated before the held snapshot only advances the sign-out watermark and keeps the session, one generated at or after it signs out (the same instant included, in either arrival order), the gate's sign-out runs on the watch clock and is never compared with the phone's stamp, and a snapshot generated at or before the last sign-out is refused; the watermarks are runtime only, so a relaunch re-baselines at the stored snapshot; after a contract mismatch no snapshot is applied or saved"
+sign_out = "the phone's signed_out event runs the one sign-out path before any data; an event generated before the held snapshot only advances the sign-out watermark and keeps the session, one generated at or after it signs out (the same instant included, in either arrival order), the gate's sign-out runs on the watch clock and is never compared with the phone's stamp, and a snapshot generated at or before the last sign-out is refused; off-page events advance freshness in memory even while awaiting a replacement. Failed unlink requires protected null replacement before widget reload. The watermarks are runtime only, so a relaunch re-baselines at the stored snapshot; after a contract mismatch no snapshot is applied or saved"
 scene_phase = "RootScene's one scenePhase callback calls setActive and queues .reloadStore on .active (lifecycle.toml)"
 plist = "App/Info.plist and Widgets/{Project}WatchWidget/Info.plist carry only their allow-listed keys, each with its bundle keys (APPL for the app, XPC! for the widget) because GENERATE_INFOPLIST_FILE = NO; no usage description and no background mode"
 entitlements = "the watch App Group is the only entitlement in both targets"
@@ -116,6 +116,9 @@ public struct RootScene: View {
                 appState?.setReachability(reachable)
             }
             client.snapshotSource = { [weak appState] in appState?.snapshot }
+            client.isActionReserved = { [weak appState] action in
+                appState?.reservations.reservation(for: action.approvalId)?.action == action
+            }
         }
         _state = State(initialValue: appState)
         self.onSessionClient = onSessionClient
@@ -146,8 +149,9 @@ public struct RootScene: View {
     @ViewBuilder
     private var content: some View {
         switch state.gate {                        // ✅ the one order
-        case .loading: ProgressView()
-        case .contractMismatch, .signedOut, .noPhone:
+        case .loading where !state.canRetrySnapshot:
+            ProgressView().accessibilityLabel(Text(WatchCoreStrings.loading))
+        case .loading, .contractMismatch, .signedOut, .noPhone:
             GateView(gate: state.gate, onEvent: { pendingGateEvent = $0 })
         case .stale:
             VStack(spacing: theme.spacing.xs) {

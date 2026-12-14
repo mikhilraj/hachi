@@ -44,7 +44,7 @@ must_read = [
 route_screen_split = "{Screen}Route.swift holds the stateful view and {Screen}Screen.swift the stateless one; one pair per surface"
 route_home = "WatchRoute.swift holds the public WatchRoute enum; the shell carries [WatchRoute] and declares no case, so presentation never imports Shell"
 route_owns_model = "the Route creates the model with @State(initialValue:) from the ports the builder passes; the Screen receives a value"
-task_on_appear = "the Route's one load .task(id: snapshot) reads the snapshot on appear, re-runs when the shell applies a new snapshot and is cancelled with the view; the detail Route's one reply .task(id: replies) takes its buffered reply, the glance also forwards each reachability change, and a third task is a finding"
+task_on_appear = "the Route's one load .task(id: snapshot) reads the snapshot on appear, re-runs when the shell applies a new snapshot and is cancelled with the view; the detail Route's one reply .task(id: model.bufferedReply(in: replies)) takes its buffered reply, the glance also forwards each reachability change, and the detail send belongs to .task(id: pendingEvent), cancelled and cleared on disappearance"
 screen_is_stateless = "the Screen holds no model, no store and no session; every value comes from the state and every action leaves through onEvent or a callback"
 callbacks_not_path = "navigation callbacks are parameters; a screen never holds a NavigationPath or pushes a WatchRoute itself"
 four_states = "every screen switches over its declared state and renders loading, content, empty where it applies, and a failure with Retry when retryable (and not in reduced luminance); an unconditional ProgressView is a finding, every model's load() reads the snapshot, and the glance's list and About buttons call onNavigate(.renewals) and onNavigate(.about)"
@@ -62,16 +62,17 @@ allowed = "RenewalDetailRoute owns RenewalDetailViewModel and passes state plus 
 forbidden = "RenewalDetailScreen starts its own task, decodes a reply and pushes a route."
 
 [enforcement]
-compliance_scan = "Scan every {Screen}Route.swift and {Screen}Screen.swift. Check the split, the model ownership, the load task and the detail reply task, statelessness, callbacks, the four states, the keyed reply lookup and the preview. Report file:line and the missing half of the pair."
+compliance_scan = "Scan every {Screen}Route.swift and {Screen}Screen.swift. Check the split, the model ownership, the load task, the owned detail send task and the matching reply task, statelessness, callbacks, the four states, the keyed reply lookup and the preview. Report file:line and the missing half of the pair."
 
 [quick_check]
 check = """
 ✅ Is the Route stateful and the Screen stateless?
 ✅ Does the Route own the model with @State?
-✅ Is load owned by one .task(id: snapshot), and the detail reply by one .task(id: replies)?
+✅ Is load owned by one .task(id: snapshot), and the detail reply by one .task(id: model.bufferedReply(in: replies))?
 ✅ Are navigation callbacks used instead of a path in a screen?
 ✅ Are loading, content, empty and failure rendered?
-✅ Is the buffered reply looked up by action id and taken after onReply(_:)?
+✅ Does a restored pending action ID trigger the matching reply task before acknowledgement?
+✅ Does .task(id: pendingEvent) own the send and cancel on disappearance?
 """
 
 [test_expectations]
@@ -83,6 +84,7 @@ code = '''
 // Sources/{Project}WatchUI/Screens/RenewalDetailRoute.swift
 public struct RenewalDetailRoute: View {
     @State private var model: RenewalDetailViewModel
+    @State private var pendingEvent: RenewalDetailUiEvent?
     private let snapshot: WatchSnapshot?
     private let replies: [UUID: WatchReply]
     private let onTakeReply: (UUID) -> Void
@@ -120,16 +122,20 @@ public struct RenewalDetailRoute: View {
     public var body: some View {
         RenewalDetailScreen(
             state: model.state,
-            onEvent: { event in Task { await model.onEvent(event) } },
+            onEvent: { pendingEvent = $0 },
             onNavigate: onNavigate,
         )
+        .task(id: pendingEvent) {
+            guard let event = pendingEvent, !Task.isCancelled else { return }
+            await model.onEvent(event)
+            if !Task.isCancelled { pendingEvent = nil }
+        }
+        .onDisappear { pendingEvent = nil }
         .task(id: snapshot) { await model.load() }  // ✅ the one load task, re-run on a snapshot
-        .task(id: replies) {  // ✅ the reply is keyed and taken once
-            guard let actionId = model.pendingActionId, let reply = replies[actionId] else {
-                return
-            }
+        .task(id: model.bufferedReply(in: replies)) {
+            guard !Task.isCancelled, let reply = model.bufferedReply(in: replies) else { return }
             await model.onReply(reply)
-            onTakeReply(actionId)
+            onTakeReply(reply.actionId)
         }
     }
 }

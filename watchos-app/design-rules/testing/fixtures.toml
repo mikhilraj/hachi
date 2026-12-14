@@ -42,14 +42,14 @@ one_sample_owner = "a canonical sample lives in {Project}WatchTesting; a local f
 valid = "a snapshot or reply fixture is wrapped in a RelayEnvelope and decodes through the RelayCodec, and carries a correlation id; an action fixture has action_id, approval_id and decision and no correlation id"
 never_in_main = "no main target declares {Project}WatchTesting"
 names = "Fake{Name}, Recording{Name}, {Name}Fixtures and FixtureLoader: FakeRelaySession, RecordingLogger, SnapshotFixtures, FixtureLoader and the WatchDependencies.test factory in {Project}WatchShellTests"
-loader = "FixtureLoader.load(_:) reads the one fixture from the repository root and FixtureLoader.rows(_:) yields one row per kind; no test embeds JSON"
+loader = "FixtureLoader.load(_:) reads the one fixture from the repository root and FixtureLoader.isKeyed(_:) distinguishes a keyed fixture from a standalone envelope and FixtureLoader.rows(_:) yields one row per kind; no test embeds JSON"
 
 [fake_table]
 FakeRelaySession = "implements WatchRelaying; records sent envelopes, returns snapshotValue from snapshot() (nil throws RelayError.unreachable) and throws error when it is set"
 FakeSnapshotStore = "implements SnapshotStoring; holds one WatchSnapshot? and accepts save and delete without touching the file"
 FakeAppClock = "implements AppClock; returns the fixed now it was built with"
 RecordingLogger = "implements Logger; records events and fields without printing"
-SnapshotFixtures = "pending, empty, stale and decided samples; the snapshot and test input; a preview uses PendingRenewalUiModel.fixture and SnapshotUiModel.preview in {Project}WatchUI"
+SnapshotFixtures = "pending, empty, stale and decided samples; the dated builders, event envelopes and codec round trip keep shell tests within WatchShell and WatchTesting; a preview uses PendingRenewalUiModel.fixture and SnapshotUiModel.preview in {Project}WatchUI"
 FixtureLoader = "loads the one committed watch-relay.json from the repository root and yields one row per kind; no test copies the JSON"
 WatchDependenciesTest = "WatchDependencies.test is a {Project}WatchShellTests extension over the five fakes; it never lives in the shell target"
 ActionFixtures = "one approved and one declined action with fixed ids"
@@ -65,7 +65,7 @@ allowed = "FakeRelaySession().snapshotValue = try SnapshotFixtures.pending; try 
 forbidden = "A fake that decodes a fixture and changes its answer by the action's content."
 
 [enforcement]
-compliance_scan = "Read {Project}WatchTesting and every local Fixtures/ folder. Flag a fake with logic, a mock framework, a copied canonical sample and a fixture that fails the codec. Report file:line and the double or the one sample owner that should carry it."
+compliance_scan = "Read {Project}WatchTesting and every local Fixtures/ folder. Flag a fake with logic, a mock framework, a copied canonical sample, a missing isKeyed(_:) discriminator, a direct Relay import in shell tests or a fixture that fails the codec. Report file:line and the double or the one sample owner that should carry it."
 
 [quick_check]
 check = """
@@ -225,10 +225,70 @@ public nonisolated final class FakeComplicationReloader: ComplicationReloading {
 
 // Sources/{Project}WatchTesting/Fixtures/SnapshotFixtures.swift
 public nonisolated enum SnapshotFixtures {
+    public static func snapshot(
+        at date: Date,
+        ids: [String] = ["renewal-1"],
+    ) throws -> WatchSnapshot {
+        let renewals = ids.map { id in
+            WatchRenewal(
+                id: ApprovalId(id),
+                label: "Book renewal",
+                deadline: date.addingTimeInterval(86_400),
+                status: .pending,
+            )
+        }
+        return try WatchSnapshot(
+            pendingCount: renewals.count,
+            renewals: renewals,
+            correlationId: CorrelationId("phone-ref-1"),
+            generatedAt: date,
+        )
+    }
+
+    public static func envelope(_ body: RelayBody) -> RelayEnvelope {
+        RelayEnvelope(
+            contractVersion: RelayContract.contractVersion,
+            kind: body.kind,
+            body: body,
+        )
+    }
+
+    public static func signedOut(at date: Date) -> RelayEnvelope {
+        let event = WatchEvent(
+            eventKind: WatchEvent.signedOutEventKind,
+            approvalId: nil,
+            correlationId: CorrelationId("phone-ref-2"),
+            occurredAt: date,
+        )
+        return RelayEnvelope(
+            contractVersion: RelayContract.contractVersion,
+            kind: .event,
+            body: .event(event),
+        )
+    }
+
+    public static func event(at date: Date, id: String = "renewal-1") -> WatchEvent {
+        WatchEvent(
+            eventKind: "decided",
+            approvalId: ApprovalId(id),
+            correlationId: CorrelationId("phone-ref-2"),
+            occurredAt: date,
+        )
+    }
+
+    public static func roundTrip(_ snapshot: WatchSnapshot) throws -> WatchSnapshot {
+        let codec = RelayCodec()
+        let decoded = try codec.decode(codec.encode(envelope(.snapshot(snapshot))))
+        guard case .snapshot(let stored) = decoded.body else {
+            throw RelayError.malformed(kind: decoded.kind)
+        }
+        return stored
+    }
+
     public static var pending: WatchSnapshot {
         get throws {
             try WatchSnapshot(
-                pendingCount: 3,
+                pendingCount: 1,
                 renewals: [
                     WatchRenewal(
                         id: ApprovalId("7f1c"),
@@ -238,7 +298,7 @@ public nonisolated enum SnapshotFixtures {
                         highValue: true,
                     ),
                 ],
-                correlationId: CorrelationId("c-1"),
+                correlationId: CorrelationId("fixture-0000"),
                 generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
             )
         }
@@ -279,7 +339,7 @@ public nonisolated enum ActionFixtures {
     )
     public static let declined = WatchAction(
         actionId: UUID(uuidString: "6F9619FF-8B86-4D01-B42D-00CF4FC96400")!,
-        approvalId: ApprovalId("7f1c"),
+        approvalId: ApprovalId("2b8e"),
         decision: .declined
     )
 }
@@ -291,6 +351,12 @@ public nonisolated enum ReplyFixtures {
         outcome: .applied,
         correlationId: CorrelationId("c-1"),
         decidedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    public static let second = WatchReply(
+        actionId: ActionFixtures.declined.actionId,
+        outcome: .applied,
+        correlationId: CorrelationId("c-2"),
+        decidedAt: Date(timeIntervalSince1970: 1_800_000_000),
     )
     public static let alreadyApplied = WatchReply(
         actionId: applied.actionId,
@@ -331,11 +397,11 @@ public nonisolated enum TestLifetime {
 // Tests/{Project}WatchShellTests/Fixtures/WatchDependenciesTest.swift
 extension WatchDependencies {
     static func test(
-        relay: any WatchRelaying = FakeRelaySession(),
-        store: any SnapshotStoring = FakeSnapshotStore(),
-        clock: any AppClock = FakeAppClock(),
-        logger: any Logger = RecordingLogger(),
-        reloader: any ComplicationReloading = FakeComplicationReloader(),
+        relay: FakeRelaySession = FakeRelaySession(),
+        store: FakeSnapshotStore = FakeSnapshotStore(),
+        clock: FakeAppClock = FakeAppClock(),
+        logger: RecordingLogger = RecordingLogger(),
+        reloader: FakeComplicationReloader = FakeComplicationReloader(),
     ) -> WatchDependencies {
         WatchDependencies(
             relay: relay,
@@ -366,6 +432,13 @@ public nonisolated enum FixtureLoader {
             .deletingLastPathComponent().deletingLastPathComponent()
         let file = root.appending(path: ".code-generation-config/product/contracts/\(name)")
         return try Data(contentsOf: file)
+    }
+
+    public static func isKeyed(_ data: Data) throws -> Bool {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return object["kind"] == nil || object["contract_version"] == nil
     }
 
     public static func rows(_ data: Data) throws -> [Row] {

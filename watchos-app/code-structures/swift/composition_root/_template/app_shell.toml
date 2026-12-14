@@ -54,6 +54,7 @@ body = """
 public final class WatchAppState {
     public var path: [WatchRoute] = []
     public private(set) var gate: WatchGate = .loading
+    public private(set) var canRetrySnapshot = false
     public private(set) var snapshot: WatchSnapshot?
     public private(set) var reachability: Reachability = .unknown
     public private(set) var replies: [UUID: WatchReply] = [:]
@@ -61,6 +62,7 @@ public final class WatchAppState {
 
     let dependencies: WatchDependencies
     private var isLoaded = false
+    private var deletionPending = false
     private var hasContractMismatch = false
     private var isSignedOut = false
     private var signedOutAt: Date?
@@ -73,7 +75,9 @@ public final class WatchAppState {
     }
 
     public func start() async {
-        snapshot = try? dependencies.store.load()
+        if !isLoaded {
+            snapshot = try? dependencies.store.load()
+        }
         lastCorrelationId = snapshot?.correlationId
         isLoaded = true
         applyGate()
@@ -107,7 +111,9 @@ public final class WatchAppState {
         case .versionMismatch:
             dependencies.logger.error(LogEvents.contractMismatch, diagnostics(code: error.code))
             markContractMismatch()
-        case .malformed, .tooLarge, .unsupportedKind, .unreachable:
+        case .unreachable:
+            dependencies.logger.warn(LogEvents.snapshotRequestFailed, diagnostics(code: error.code))
+        case .malformed, .tooLarge, .unsupportedKind:
             dependencies.logger.error(
                 LogEvents.snapshotRequestFailed,
                 diagnostics(code: error.code),
@@ -118,9 +124,8 @@ public final class WatchAppState {
     public func markContractMismatch() {
         hasContractMismatch = true
         snapshot = nil
-        deleteStoredSnapshot()
         applyGate()
-        dependencies.reloader.reload()
+        deleteStoredSnapshot()
     }
 
     public func open(_ route: WatchRoute) {
@@ -136,6 +141,7 @@ public final class WatchAppState {
     public func apply(_ incoming: WatchSnapshot) -> Bool {
         guard accepts(incoming) else { return false }
         isSignedOut = false
+        canRetrySnapshot = false
         snapshot = incoming
         persist(incoming)
         applyGate()
@@ -152,6 +158,7 @@ public final class WatchAppState {
             applyGate()
             return true
         case .needsSnapshot:
+            snapshot = current
             Task { [weak self] in await self?.requestSnapshot() }
             return false
         case .ignored:
@@ -198,6 +205,10 @@ public final class WatchAppState {
         case .requestSnapshot:
             await requestSnapshot()
         case .reloadStore:
+            if deletionPending {
+                deleteStoredSnapshot()
+                return
+            }
             if !isSignedOut, let stored = try? dependencies.store.load(), accepts(stored) {
                 snapshot = stored
             }
@@ -228,9 +239,8 @@ public final class WatchAppState {
         reservations.releaseAll()
         replies.removeAll()
         snapshot = nil
-        deleteStoredSnapshot()
         applyGate()
-        dependencies.reloader.reload()
+        deleteStoredSnapshot()
         return true
     }
 
@@ -250,6 +260,7 @@ public final class WatchAppState {
     private func persist(_ value: WatchSnapshot) {
         do {
             try dependencies.store.save(value)
+            deletionPending = false
             dependencies.reloader.reload()
         } catch {
             dependencies.logger.error(LogEvents.storeFailed, diagnostics(code: error.code))
@@ -259,21 +270,34 @@ public final class WatchAppState {
     private func deleteStoredSnapshot() {
         do {
             try dependencies.store.delete()
+            deletionPending = false
         } catch {
+            deletionPending = true
             dependencies.logger.error(LogEvents.storeFailed, diagnostics(code: error.code))
+            do {
+                guard try dependencies.store.load() == nil else { return }
+            } catch {
+                return
+            }
         }
+        dependencies.reloader.reload()
     }
 
     private func requestSnapshot() async {
+        canRetrySnapshot = false
         do {
             try await dependencies.relay.requestSnapshot()
-        } catch is CancellationError {
-            return
+        } catch RelayError.versionMismatch(let found) {
+            handle(.versionMismatch(found: found))
         } catch {
-            dependencies.logger.error(
-                LogEvents.snapshotRequestFailed,
-                diagnostics(code: error.code),
-            )
+            canRetrySnapshot = snapshot == nil
+            guard !(error is CancellationError) else { return }
+            let fields = diagnostics(code: error.code)
+            if canRetrySnapshot || error.isRetryable {
+                dependencies.logger.warn(LogEvents.snapshotRequestFailed, fields)
+            } else {
+                dependencies.logger.error(LogEvents.snapshotRequestFailed, fields)
+            }
         }
     }
 
@@ -342,6 +366,9 @@ public struct RootScene: View {
                 appState?.setReachability(reachable)
             }
             client.snapshotSource = { [weak appState] in appState?.snapshot }
+            client.isActionReserved = { [weak appState] action in
+                appState?.reservations.reservation(for: action.approvalId)?.action == action
+            }
         }
         _state = State(initialValue: appState)
         self.onSessionClient = onSessionClient
@@ -372,8 +399,9 @@ public struct RootScene: View {
     @ViewBuilder
     private var content: some View {
         switch state.gate {
-        case .loading: ProgressView()
-        case .contractMismatch, .signedOut, .noPhone:
+        case .loading where !state.canRetrySnapshot:
+            ProgressView().accessibilityLabel(Text(WatchCoreStrings.loading))
+        case .loading, .contractMismatch, .signedOut, .noPhone:
             GateView(
                 gate: state.gate,
                 onEvent: { event in pendingGateEvent = event },
@@ -489,7 +517,7 @@ public enum WatchGate: Sendable, Equatable {
         if hasContractMismatch { return .contractMismatch }
         if isSignedOut { return .signedOut }
         guard let snapshotDate else { return isReachable ? .loading : .noPhone }
-        return now.timeIntervalSince(snapshotDate) > staleAfter ? .stale : .ready
+        return now >= snapshotDate.addingTimeInterval(staleAfter) ? .stale : .ready
     }
 }
 
@@ -516,9 +544,11 @@ public struct GateView: View {
             Text(title)
                 .font(theme.typography.title)
                 .accessibilityIdentifier(WatchUIConstants.rootGate)
-            Text(message)
-                .font(theme.typography.body)
-                .foregroundStyle(theme.colors.textMuted)
+            if let message {
+                Text(message)
+                    .font(theme.typography.body)
+                    .foregroundStyle(theme.colors.textMuted)
+            }
             if let event {
                 {Project}WatchButton(title: WatchCoreStrings.retry) {
                     onEvent(event)
@@ -530,7 +560,7 @@ public struct GateView: View {
 
     private var title: LocalizedStringResource {
         switch gate {
-        case .loading: WatchCoreStrings.loading
+        case .loading: WatchCoreStrings.genericError
         case .contractMismatch: .gateContractMismatchTitle
         case .signedOut: .gateSignedOutTitle
         case .noPhone: .gateNoPhoneTitle
@@ -539,9 +569,10 @@ public struct GateView: View {
         }
     }
 
-    private var message: LocalizedStringResource {
+    private var message: LocalizedStringResource? {
         switch gate {
-        case .loading, .stale, .ready: .gateStaleBody
+        case .loading: nil
+        case .stale, .ready: .gateStaleBody
         case .contractMismatch: WatchCoreStrings.genericError
         case .signedOut: WatchCoreStrings.sessionError
         case .noPhone: .gateNoPhoneBody
@@ -550,7 +581,7 @@ public struct GateView: View {
 
     private var event: WatchGateEvent? {
         switch gate {
-        case .loading: .retryActivation
+        case .loading: .requestSnapshot
         case .contractMismatch, .signedOut: nil
         case .noPhone, .stale, .ready: .requestSnapshot
         }
@@ -613,7 +644,7 @@ the one record of the action in flight per renewal, reserved by the detail model
 RootView hands every Route the shell's `snapshot`, and the glance also its `reachability`: each
 Route's one `.task(id:)` reloads when that value changes, so an applied snapshot, an event's
 removal or a reachability change refreshes the open screens. With no snapshot the gate is
-`loading` while the phone is reachable (its first snapshot is on the way) and `noPhone` while it
+`loading` while the phone is reachable (progress until a request fails, then GateView offers .requestSnapshot through canRetrySnapshot) and `noPhone` while it
 is not, never `ready` over an empty glance.
 
 `handle(_:)` dispatches the phone's `signed_out` event (`WatchEvent.signedOutEventKind`, Ruling 38)
@@ -625,14 +656,16 @@ included — clears the session, so a same-instant snapshot and sign-out leave t
 whichever arrives first; the gate's own sign-out runs on the watch clock and is never compared with
 the phone's generated-at. A snapshot is accepted only when it was generated after the last sign-out
 and after the held snapshot's freshness watermark (its `generatedAt`, or the occurred-at of the
-last event it applied), so an older delivery, a delayed pre-sign-out application context, a snapshot
+latest observed event, including an off-page decision), so an older delivery, a delayed pre-sign-out application context, a snapshot
 generated before an applied event or an older foreground disk read never rolls state back while the
 run holds the newer value. Those two watermarks live for the run: D20 makes the snapshot file the
 watch's only persisted value, so a relaunch re-baselines at the stored snapshot's `generatedAt` and
 starts a new sign-out epoch after the store was deleted, and the phone's next snapshot is the
 authority. A save failure is logged and the complication reloads only after a successful write; a
-contract mismatch clears the held snapshot, deletes the stored file through the port (logging a
-failed delete), reloads the complication and refuses every later snapshot until the app relaunches.
+contract mismatch clears the held snapshot and refuses every later snapshot until relaunch.
+Sign-out and mismatch remove the file through the port. A failed unlink revokes the stored
+bytes with protected JSON null. The shell logs the failure, retries cleanup on activation and
+reloads the complication only after removal or verified revocation.
 A reply is buffered under its action id only while its action's reservation is live, so two replies
 in one turn both reach
 their screens; the detail Route takes its own with `takeReply(for:)`, which releases the
@@ -671,7 +704,7 @@ through `@State`, and a detached task that captured it would be a concurrency er
 
 [properties]
 visibility = "private(set) on every WatchAppState property except path, which RootView binds; let on WatchDependencies"
-state = "path, gate, snapshot, reachability, replies and the owned ActionReservations; the action in flight is a reservation, not a seventh value"
+state = "path, gate, canRetrySnapshot, snapshot, reachability, replies and the owned ActionReservations. The shell tracks pending deletion cleanup privately"
 navigation = "path is a settable [WatchRoute]; the back stack is not persisted and a cold start begins at .snapshot"
 relay = "snapshot, reservations and replies; the store is read once at start and on foreground activation (a newer held snapshot wins), and is deleted on sign-out and on a contract version mismatch; a snapshot generated before the last sign-out, before an applied event or after a mismatch is refused for the run, and a relaunch re-baselines at the stored snapshot (D20 keeps the two watermarks out of the store)"
 dependencies = "one internal let WatchDependencies in WatchAppState; RootScene builds it with WatchDependencies.live() and hands it to the environment"
@@ -700,20 +733,21 @@ returns = "Void"
 notes = """
 Reads the stored snapshot once, applies the gate and asks the phone for a fresh snapshot through
 the relay port. It starts no second read and no timer: a missing file is nil, not an error, and
-the noPhone or loading gate follows from the state.
+the noPhone or loading gate follows from the state. After request failure with no data,
+canRetrySnapshot makes the loading gate offer a fresh .requestSnapshot.
 """
 
 [[methods.common]]
 name = "apply(_:)"
 signature = "public func apply(_ snapshot: WatchSnapshot) -> Bool, apply(_ event: WatchEvent) -> Bool, apply(_ reply: WatchReply) -> Bool"
-returns = "Bool: true only when the delivery changed the held snapshot or matched a live reservation"
+returns = "Bool: true only when a snapshot was accepted, a row removed or a live reply matched. A watermark alone returns false"
 notes = """
 The three apply methods are the shell's one mutation path for relay input. A snapshot replaces the
 held value only when its `generatedAt` is newer than the held snapshot's freshness watermark and
 postdates the last sign-out (both watermarks are runtime, so a relaunch re-baselines at the stored
 snapshot, D20), and never while a contract mismatch holds; it then saves through the port; an event
 removes the one visible renewal it names once and advances the watermark, or asks the phone for the
-total when the renewal is off-page; a reply that matches a live reservation is buffered under its
+total when the renewal is off-page, retaining the advanced watermark only in memory; a reply that matches a live reservation is buffered under its
 action id for the screen that is waiting or returns to take it, and any other reply is ignored. A
 refused snapshot or event returns false, so a background task is never told a delivery was applied
 when the shell refused it. A save failure is logged with the code and the correlation id, and the
@@ -751,7 +785,7 @@ never a decision.
 name = "markContractMismatch"
 signature = "public func markContractMismatch()"
 returns = "Void"
-notes = "records the codec's version refusal, clears the held snapshot, deletes the stored file through SnapshotStoring (a failed delete is logged) and reloads the complication once; the mismatch gate then wins (D20) and every later snapshot is refused (never applied, saved or reloaded) until the app relaunches"
+notes = "records the codec's version refusal, clears the held snapshot, deletes the stored file through SnapshotStoring (a failed delete is logged and retried on activation) and reloads only after verified removal or revocation; the mismatch gate then wins (D20) and every later snapshot is refused (never applied, saved or reloaded) until the app relaunches"
 
 [[methods.common]]
 name = "open"
@@ -777,11 +811,11 @@ bounded = "no history, no per-item cache, no second decoded envelope and no repl
 [gates]
 order = ["loading", "contractMismatch", "signedOut", "noPhone", "stale", "ready"]
 resolve = "public static func resolve(isLoaded:hasContractMismatch:isSignedOut:isReachable:snapshotDate:now:) -> WatchGate; the one order, tested in WatchGateTests"
-loading = "the store has not been read yet, or no snapshot is held and the phone is reachable (its first snapshot is on the way); the pre-read loading is the only gate that precedes a version check"
+loading = "the store has not been read yet, or no snapshot is held and the phone is reachable (progress until a request fails, then GateView offers .requestSnapshot through canRetrySnapshot); the pre-read loading is the only gate that precedes a version check"
 contract_mismatch = "a decoded contract_version other than RelayContract.contractVersion; nothing is decoded"
 signed_out = "the phone sent the signed_out event (kind event, event_kind signed_out, no approval_id; Ruling 38) or the gate's sign-out ran. The phone's event is a wire delivery that can arrive out of order: one generated before the held snapshot only advances the watermark and keeps the session, while one generated at or after it — the same instant included — clears the path, the reservations, the buffered replies and the snapshot, deletes the store through the port and records the watermark, so a same-instant snapshot and sign-out leave the gate signedOut whichever arrives first. The gate's sign-out runs on the watch clock and is never compared with the phone's generated-at. The gate stays signedOut until the phone sends a snapshot generated after the watermark, and one generated at or before it is refused; the watermarks are runtime only, so a relaunch starts a new epoch at the store load"
 no_phone = "no snapshot and no reachable phone (not yet activated or out of reach); with a snapshot, ready or stale applies instead"
-stale = "the snapshot is older than 24 hours; it is still shown with its age, and an open app crosses into it on time through the one stale-gate timer"
+stale = "the snapshot is at least 24 hours old; it is still shown with its age, and an open app crosses into it on time through the one stale-gate timer"
 ready = "a held snapshot younger than 24 hours, with a reachable or unreachable phone; never without a snapshot"
 precedence = "the order is a tested invariant in WatchGateTests; a second resolve in a view is a finding"
 
@@ -809,7 +843,7 @@ environment = "\\.watchDependencies exists for the shell's own views only (D4)"
 
 [concurrency]
 isolation = "@MainActor by default; the whole target is main-actor isolated"
-cancellation = "RootScene's .task owns start(); the detail Route's .task(id: replies) owns the reply forwarding"
+cancellation = "RootScene's .task owns start(); the detail Route's .task(id: model.bufferedReply(in: replies)) owns the reply forwarding"
 sendable = "the value types are Sendable; WatchAppState is main-actor isolated and never sent"
 notes = """
 Every shell type is main-actor isolated through the target's default isolation, and the only
@@ -908,14 +942,14 @@ script = "ios/watchos-app/scripts/check-boundaries.sh reads Package.swift and ev
 review = "a gate branch outside WatchGate.resolve or a route string is a blocking finding"
 
 [test_expectations]
-files = ["WatchGateTests covers every order step, the stale threshold and the no-snapshot gate (loading while reachable, noPhone otherwise)", "WatchAppStateTests (tests/_template/unit_test.toml shell_state_example) covers the three apply methods, the phone's sign-out event (a stale one before a newer snapshot, a fresh one, and a same-instant tie in both arrival orders), the gate's sign-out when the phone's stamp is ahead of the watch clock, the snapshot ordering after an event and across a relaunch, the matched-reply buffer (a reopened screen and a lapsed reservation), a pre-sign-out snapshot delivered after the sign-out and a snapshot delivered after a contract mismatch", "RootViewTests covers every destination and the snapshot each Route reloads on"]
+files = ["WatchGateTests covers every order step, the stale threshold and the no-snapshot gate (loading while reachable, noPhone otherwise)", "WatchAppStateTests (tests/_template/unit_test.toml shell_state_example) covers cold-start retry, the exact stale threshold, off-page ordering, the three apply methods, the phone's sign-out event (a stale one before a newer snapshot, a fresh one, and a same-instant tie in both arrival orders), the gate's sign-out when the phone's stamp is ahead of the watch clock, the snapshot ordering after an event and across a relaunch, the matched-reply buffer (a reopened screen and a lapsed reservation), a pre-sign-out snapshot delivered after the sign-out and a snapshot delivered after a contract mismatch", "RootViewTests covers every destination and the snapshot each Route reloads on"]
 review = "each gate has a test and each route has a destination"
 
 [edge_cases]
 cases = [
     "a contract version mismatch decodes nothing, deletes the stored snapshot and shows contractMismatch; a later valid snapshot is neither applied nor saved and reloads nothing until the app relaunches",
     "a cold start with an empty store shows loading while the phone is reachable and noPhone while it is not, never ready over an empty glance",
-    "a stored snapshot older than 24 hours shows stale with its age, not noPhone",
+    "a stored snapshot at least 24 hours old shows stale with its age, not noPhone",
     "a signed-out phone deletes the store and shows signedOut before the stale check",
     "a reply for an unknown action id is ignored: it is never buffered and never answers a different action",
     "two replies in one turn are buffered under their action ids while their reservations live: the detail Route takes its own and neither overwrites the other",
@@ -927,6 +961,7 @@ cases = [
     "a buffered reply whose screen never returns is pruned when its reservation lapses; a reopened detail finds the live reservation and takes its reply",
     "a relaunch re-baselines the ordering at the stored snapshot: the two runtime watermarks are not persisted (D20)",
     "an older snapshot, a snapshot generated before an applied event, or an older foreground disk read never replaces a newer held state while the run holds it",
+    "after unlink failure the app and widget load nil from the protected null marker. Unverified removal blocks reload and retries on activation",
     "a failed save is logged and the complication is not reloaded against the old file",
     "a burst of deliveries applies once each and triggers at most one reload",
     "the app relaunches with a path that is not restored: it starts at .snapshot",
@@ -1021,6 +1056,8 @@ public final class WatchAppState {
     public var path: [WatchRoute] = []
     /// The exclusive gate the scene renders.
     public private(set) var gate: WatchGate = .loading
+    /// A snapshot request ended without data. The loading gate now offers Retry.
+    public private(set) var canRetrySnapshot = false
     /// The last accepted snapshot for this session, or nil before the store read and after a
     /// sign-out or a contract mismatch.
     public private(set) var snapshot: WatchSnapshot?
@@ -1034,6 +1071,7 @@ public final class WatchAppState {
 
     let dependencies: WatchDependencies
     private var isLoaded = false
+    private var deletionPending = false
     private var hasContractMismatch = false
     private var isSignedOut = false
     private var signedOutAt: Date?
@@ -1048,7 +1086,9 @@ public final class WatchAppState {
 
     /// Reads the stored snapshot once, activates the session and asks the phone for a fresh one.
     public func start() async {
-        snapshot = try? dependencies.store.load()
+        if !isLoaded {
+            snapshot = try? dependencies.store.load()
+        }
         lastCorrelationId = snapshot?.correlationId
         isLoaded = true
         applyGate()
@@ -1085,7 +1125,9 @@ public final class WatchAppState {
         case .versionMismatch:
             dependencies.logger.error(LogEvents.contractMismatch, diagnostics(code: error.code))
             markContractMismatch()
-        case .malformed, .tooLarge, .unsupportedKind, .unreachable:
+        case .unreachable:
+            dependencies.logger.warn(LogEvents.snapshotRequestFailed, diagnostics(code: error.code))
+        case .malformed, .tooLarge, .unsupportedKind:
             dependencies.logger.error(
                 LogEvents.snapshotRequestFailed,
                 diagnostics(code: error.code),
@@ -1093,14 +1135,13 @@ public final class WatchAppState {
         }
     }
 
-    /// Records a version the watch does not know: drops and deletes the snapshot, reloads the
-    /// complication once and lets the mismatch gate win; no later snapshot is applied or saved.
+    /// Drops the snapshot on version mismatch. Reload only after removal or verified revocation.
+    /// The mismatch gate wins and no later snapshot is applied or saved.
     public func markContractMismatch() {
         hasContractMismatch = true
         snapshot = nil
-        deleteStoredSnapshot()
         applyGate()
-        dependencies.reloader.reload()
+        deleteStoredSnapshot()
     }
 
     /// Appends one route; the only navigation mutation in the app.
@@ -1120,6 +1161,7 @@ public final class WatchAppState {
     public func apply(_ incoming: WatchSnapshot) -> Bool {
         guard accepts(incoming) else { return false }
         isSignedOut = false
+        canRetrySnapshot = false
         snapshot = incoming
         persist(incoming)
         applyGate()
@@ -1138,6 +1180,7 @@ public final class WatchAppState {
             applyGate()
             return true
         case .needsSnapshot:
+            snapshot = current
             Task { [weak self] in await self?.requestSnapshot() }
             return false
         case .ignored:
@@ -1191,6 +1234,10 @@ public final class WatchAppState {
         case .requestSnapshot:
             await requestSnapshot()
         case .reloadStore:
+            if deletionPending {
+                deleteStoredSnapshot()
+                return
+            }
             if !isSignedOut, let stored = try? dependencies.store.load(), accepts(stored) {
                 snapshot = stored
             }
@@ -1229,9 +1276,8 @@ public final class WatchAppState {
         reservations.releaseAll()
         replies.removeAll()
         snapshot = nil
-        deleteStoredSnapshot()
         applyGate()
-        dependencies.reloader.reload()
+        deleteStoredSnapshot()
         return true
     }
 
@@ -1256,32 +1302,46 @@ public final class WatchAppState {
     private func persist(_ value: WatchSnapshot) {
         do {
             try dependencies.store.save(value)
+            deletionPending = false
             dependencies.reloader.reload()
         } catch {
             dependencies.logger.error(LogEvents.storeFailed, diagnostics(code: error.code))
         }
     }
 
-    /// Deletes the stored snapshot through the port and logs a failure once.
+    /// Reloads only after removal or verified revocation. Retry cleanup on the next active phase.
     private func deleteStoredSnapshot() {
         do {
             try dependencies.store.delete()
+            deletionPending = false
         } catch {
+            deletionPending = true
             dependencies.logger.error(LogEvents.storeFailed, diagnostics(code: error.code))
+            do {
+                guard try dependencies.store.load() == nil else { return }
+            } catch {
+                return
+            }
         }
+        dependencies.reloader.reload()
     }
 
     /// Asks the phone for a fresh snapshot through the relay port.
     private func requestSnapshot() async {
+        canRetrySnapshot = false
         do {
             try await dependencies.relay.requestSnapshot()
-        } catch is CancellationError {
-            return
+        } catch RelayError.versionMismatch(let found) {
+            handle(.versionMismatch(found: found))
         } catch {
-            dependencies.logger.error(
-                LogEvents.snapshotRequestFailed,
-                diagnostics(code: error.code),
-            )
+            canRetrySnapshot = snapshot == nil
+            guard !(error is CancellationError) else { return }
+            let fields = diagnostics(code: error.code)
+            if canRetrySnapshot || error.isRetryable {
+                dependencies.logger.warn(LogEvents.snapshotRequestFailed, fields)
+            } else {
+                dependencies.logger.error(LogEvents.snapshotRequestFailed, fields)
+            }
         }
     }
 

@@ -37,7 +37,7 @@ no_preconcurrency = "no @preconcurrency import and no @_exported import"
 
 [structured]
 task = ".task owns work started by a view; .task(id:) re-runs and cancels when the id changes"
-await = "an async call is awaited in the caller's task; a fire-and-forget Task is allowed only for the one send whose reply arrives through onReply"
+await = "the detail Route awaits onEvent in .task(id: pendingEvent). Cancellation and the exact live reservation are checked again after activation before transfer. The reply arrives separately through onReply"
 cancel = "a nonthrowing model clears its pending send and returns on CancellationError"
 no_detached = "Task.detached and DispatchQueue.* are banned; a background need is a nonisolated function or an actor"
 no_timer = "a Timer that outlives its view is banned; a delay is Task.sleep and is cancelled with the task"
@@ -66,7 +66,7 @@ forbidden = '''Task.detached {
         ),
     )
 } and DispatchQueue.main.asyncAfter'''
-cancel = "catch is CancellationError { pendingActionId = nil; return } in a model's send"
+cancel = "on cancellation before transfer clear the matching reservation, cancel its timer and restore the prior state while still the owner"
 
 [enforcement]
 compliance_scan = "Read every task, actor, nonisolated declaration and async function. Flag Task.detached, DispatchQueue, a Timer, @unchecked Sendable, @preconcurrency import, an unstructured Task with no owner, a second send in flight and a swallowed CancellationError. Report file:line and the structured form it should use."
@@ -89,17 +89,24 @@ review = "a finding without a file:line is not a finding; a green mechanical che
 [example]
 code = '''
 // ✅ structured work owned by the view
-public struct RenewalsRoute: View {
-    @State private var model: RenewalsViewModel
+public struct RenewalDetailRoute: View {
+    @State private var model: RenewalDetailViewModel
+    @State private var pendingEvent: RenewalDetailUiEvent?
     private let snapshot: WatchSnapshot?
 
     public var body: some View {
-        RenewalsScreen(
+        RenewalDetailScreen(
             state: model.state,
-            onEvent: { event in Task { await model.onEvent(event) } },
+            onEvent: { pendingEvent = $0 },
             onNavigate: { _ in },
         )
-            .task(id: snapshot) { await model.load() }
+        .task(id: pendingEvent) {
+            guard let event = pendingEvent, !Task.isCancelled else { return }
+            await model.onEvent(event)
+            if !Task.isCancelled { pendingEvent = nil }
+        }
+        .onDisappear { pendingEvent = nil }
+        .task(id: snapshot) { await model.load() }
     }
 }
 
@@ -116,7 +123,7 @@ func onEvent(_ event: RenewalDetailUiEvent) async {
 }
 
 private func decide(_ decision: RelayDecision) async {
-    guard pendingActionId == nil else { return }
+    guard !Task.isCancelled, pendingActionId == nil else { return }
     if let reserved = reservations.reservation(for: argument) {
         awaitReply(to: reserved.action.actionId, until: reserved.deadline)
         return

@@ -45,11 +45,11 @@ no_ui = "the client decodes inbound Data through RelayCodec on the delegate queu
 [send]
 snapshot = "phone -> watch only: the watch receives it through didReceiveApplicationContext and never sends one; send(.snapshot) throws unsupportedKind"
 event = "phone -> watch only: received through didReceiveUserInfo; send(.event) throws unsupportedKind"
-action = "watch -> phone: transferUserInfo for a sign-off action after activation; the system carries it across a lost connection"
-reply = "phone -> watch only: received through didReceiveUserInfo or as sendMessage's reply; send(.reply) throws unsupportedKind"
+action = "watch -> phone: transferUserInfo for a sign-off action after activation and a final synchronous check of cancellation and the exact live reservation (including its deadline); the system carries it across a lost connection"
+reply = "phone -> watch only: received through didReceiveUserInfo only; send(.reply) throws unsupportedKind"
 request = "watch -> phone: after activation, sendMessage with @Sendable reply and error handlers when the phone is reachable; transferUserInfo when it is not, so an unreachable request queues and never throws"
 matrix = "the watch's send matrix is exactly action and request; snapshot, event, reply and .unknown are the phone's to send and throw RelayError.unsupportedKind"
-request_completion = "one exactly-once completion per request on the main actor: the reply, the error, cancellation and the 10-second timeout race for it; success needs a reply body that decodes to a snapshot; WCError.Code.notReachable (7007) becomes RelayError.unreachable; a callback after completion is ignored"
+request_completion = "one exactly-once completion per request on the main actor: the reply, the error, cancellation and the 10-second timeout race for it; success needs a reply body that decodes to a snapshot; WCError.Code.notReachable (7007) becomes RelayError.unreachable; only the winner removes the pending entry and publishes a validated snapshot; a winning version refusal reaches the shell through the thrown error, and losing callbacks publish nothing"
 one_at_a_time = "one action in flight per renewal: the detail model reserves it in the shell's ActionReservations before the send, so a second confirm, a reload or a second model waits for it and one tap is one action and one action_id (D19)"
 fallback = "an unreachable send queues through transferUserInfo; it is never dropped and never re-sent by the watch"
 no_outbox = "no local outbox, no retry loop and no persisted pending action: the system's queue is the outbox (D19)"
@@ -67,7 +67,7 @@ completion = "after the last pending delivery: a drain check queued behind every
 early_task = "a task delivered before RootScene attaches the client is kept by WatchExtensionDelegate with its original deadline and handed over on attachment"
 no_scheduled_refresh = "no scheduleBackgroundRefresh and no WKApplicationRefreshBackgroundTask request; a wake is a bonus"
 no_work = "the task starts no network call and no second decode; the client completes it after applying the delivery"
-test = "WatchSessionClientTests in {Project}WatchShellTests asserts one completion per task on the success and the timeout path, the confirmation behind a delivery queued at a drain check, and false for a refused delivery and at the deadline"
+test = "Exercise late snapshots and version errors after timeout or cancellation, wrong-kind replies and activation delayed past cancellation, release or expiry (no delivery or action transfer). WatchSessionClientTests in {Project}WatchShellTests asserts one completion per task on the success and the timeout path, the confirmation behind a delivery queued at a drain check, and false for a refused delivery and at the deadline"
 
 [forbidden]
 entries = ["a second WatchConnectivity importer", "a second WCSession", "a local outbox or retry loop", "a scheduled background refresh", "a notification scheduler", "a send from a view", "the widget naming the session"]
@@ -83,14 +83,15 @@ forbidden = "A view model calling WCSession.default.transferUserInfo directly."
 completion = "A background task is completed once a confirmation behind every queued delivery finds the session activated with no pending content and nothing new yielded; it completes false at the 10 s deadline."
 
 [enforcement]
-compliance_scan = "Read Platform/WatchSessionClient.swift and every call site of WCSession. Flag a second importer, a second session, a missing isSupported guard, a send from a view, a local outbox, a scheduled refresh and an uncompleted background task. Report file:line and the call that must move or complete."
+compliance_scan = "Read Platform/WatchSessionClient.swift and every call site of WCSession. Flag a second importer, a second session, a missing isSupported guard, a send from a view, a local outbox, a scheduled refresh and a transfer without a final cancellation and reservation check, a reply published before winning and validating the snapshot, or an uncompleted background task. Report file:line and the call that must move or complete."
 
 [quick_check]
 check = """
 ✅ Is WatchConnectivity imported in exactly one file?
 ✅ Is the session activated once with isSupported and .default?
 ✅ Is a snapshot updateApplicationContext and an event/action/reply transferUserInfo?
-✅ Is exactly one send in flight, with no local outbox?
+✅ Does only the winning interactive request publish a validated snapshot?
+✅ Is there one send per renewal with a live reservation and a final cancellation check?
 ✅ Does the reachability chip tell the truth?
 ✅ Is every background task completed exactly once, after a quiet drain confirmation or at the timeout?
 """
@@ -177,6 +178,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
     public var onError: ((RelayError) -> Void)?
     public var onReachabilityChange: ((Bool) -> Void)?
     public var snapshotSource: (() -> WatchSnapshot?)?
+    var isActionReserved: ((WatchAction) -> Bool)?
     private var pendingTasks: [PendingBackgroundTask] = []
     private var pendingRequests: [UUID: PendingRequest] = [:]
     private var activationWaiters: [CheckedContinuation<Void, Never>] = []
@@ -226,11 +228,18 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         case .action, .request:
             let data = try codec.encode(envelope)
             await activate()
+            try Task.checkCancellation()
             let session = WCSession.default
             guard session.activationState == .activated else { throw RelayError.unreachable }
             if envelope.kind == .request, session.isReachable {
                 try await sendMessage(data, through: session)
             } else {
+                if envelope.kind == .action {
+                    guard case .action(let action) = envelope.body,
+                        isActionReserved?(action) == true
+                    else { throw RelayError.unreachable }
+                }
+                try Task.checkCancellation()
                 session.transferUserInfo(["body": data])
             }
         case .snapshot, .event, .reply, .unknown:
@@ -346,20 +355,13 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         }
     }
 
-    private nonisolated func replyResult(_ reply: [String: Any]) -> Result<Void, any Error> {
+    private nonisolated func replyResult(
+        _ reply: [String: Any],
+    ) -> Result<RelayEnvelope, any Error> {
         guard let data = reply["body"] as? Data else {
             return .failure(RelayError.malformed(kind: .unknown))
         }
-        let delivery = decode(data)
-        inbound.yield(.delivery(delivery))
-        switch delivery {
-        case .success(let envelope) where envelope.kind == .snapshot:
-            return .success(())
-        case .success(let envelope):
-            return .failure(RelayError.malformed(kind: envelope.kind))
-        case .failure(let error):
-            return .failure(error)
-        }
+        return decode(data).mapError { $0 as any Error }
     }
 
     private nonisolated static func relayError(for error: any Error) -> any Error {
@@ -370,10 +372,20 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         return RelayError.unreachable
     }
 
-    private func finishRequest(_ id: UUID, with result: Result<Void, any Error>) {
+    private func finishRequest(_ id: UUID, with result: Result<RelayEnvelope, any Error>) {
         guard let pending = pendingRequests.removeValue(forKey: id) else { return }
         pending.timeout.cancel()
-        pending.continuation.resume(with: result)
+        switch result {
+        case .success(let envelope):
+            guard envelope.kind == .snapshot, case .snapshot = envelope.body else {
+                pending.continuation.resume(throwing: RelayError.malformed(kind: envelope.kind))
+                return
+            }
+            inbound.yield(.delivery(.success(envelope)))
+            pending.continuation.resume()
+        case .failure(let error):
+            pending.continuation.resume(throwing: error)
+        }
     }
 
     private func finishActivation() {

@@ -85,6 +85,7 @@ final class {Screen}ViewModel {
 
     func load() async {
         if let reserved = reservations.reservation(for: argument) {
+            guard pendingActionId != reserved.action.actionId else { return }
             awaitReply(to: reserved.action.actionId, until: reserved.deadline)
             return
         }
@@ -128,8 +129,15 @@ final class {Screen}ViewModel {
         }
     }
 
+    func bufferedReply(in replies: [UUID: WatchReply]) -> WatchReply? {
+        pendingActionId.flatMap { replies[$0] }
+    }
+
+    /// Applies only a reply for the live action.
     func onReply(_ reply: WatchReply) async {
-        guard let pendingActionId, reply.actionId == pendingActionId else { return }
+        guard let pendingActionId, reply.actionId == pendingActionId,
+            reservations.reservation(forActionId: pendingActionId) != nil
+        else { return }
         clearPendingAction()
         claimState()
         let reference = reply.correlationId.rawValue
@@ -152,8 +160,9 @@ final class {Screen}ViewModel {
     }
 
     private func decide(_ decision: RelayDecision) async {
-        guard pendingActionId == nil else { return }
+        guard !Task.isCancelled, pendingActionId == nil else { return }
         if let reserved = reservations.reservation(for: argument) {
+            guard pendingActionId != reserved.action.actionId else { return }
             awaitReply(to: reserved.action.actionId, until: reserved.deadline)
             return
         }
@@ -221,13 +230,15 @@ final class {Screen}ViewModel {
 
     private func fail(_ error: Error) {
         let message = messages.text(for: error)
-        logger.error(
-            LogEvents.approvalDecisionFailed,
-            [
-                .errorCode(messages.code(for: error)),
-                .correlationId(messages.correlationId(for: error)),
-            ],
-        )
+        let fields: [AppLogField] = [
+            .errorCode(messages.code(for: error)),
+            .correlationId(messages.correlationId(for: error)),
+        ]
+        if error.isRetryable {
+            logger.warn(LogEvents.approvalDecisionFailed, fields)
+        } else {
+            logger.error(LogEvents.approvalDecisionFailed, fields)
+        }
         state = .failed(message: message, retryable: error.isRetryable)
     }
 }
@@ -274,7 +285,7 @@ never crosses an isolation boundary.
 [properties]
 visibility = "internal"
 state = "private(set) var state; written only by load, onEvent, onReply and the private helpers"
-ports = "the relay port, the clock, the logger, the shared ActionReservations and the error mapper, all private let"
+ports = "the relay, clock, logger and shared reservations are private let. The error mapper tracks the last snapshot correlation id"
 pending = "the one action id in flight, or nil; the one-send rule, the reply match and the Route's buffered-reply lookup (it never writes the id)"
 argument = "the typed route id; the model never keeps the whole snapshot"
 notes = """
@@ -283,7 +294,7 @@ snapshot is the relay's and the store's, and a copy here would have to be invali
 The argument is a typed id (`ApprovalId`), never a String and never a display label.
 
 A dependency is read in the method that needs it; the class does not cache a relay result. The
-model holds no task: the Route owns the `.task(id:)` that calls `load()`, re-runs it when the
+model owns the deadline task. The Route owns the pending event task and the task that calls `load()`, re-runs it when the
 shell's snapshot changes and cancels it on disappear.
 """
 
@@ -320,6 +331,12 @@ notes = """
 The only view-facing mutating entry point. One event becomes at most one relay send; a confirm while
 `pendingActionId` is set is ignored. The switch is exhaustive over the event enum.
 """
+
+[[methods.common]]
+name = "bufferedReply"
+signature = "func bufferedReply(in replies: [UUID: WatchReply]) -> WatchReply?"
+returns = "WatchReply?"
+notes = "Key the detail reply task on the matching reply for the pending ID so restoring the ID rechecks an unchanged buffer."
 
 [[methods.common]]
 name = "onReply"
@@ -570,6 +587,7 @@ final class RenewalDetailViewModel {
     /// renders this renewal.
     func load() async {
         if let reserved = reservations.reservation(for: argument) {
+            guard pendingActionId != reserved.action.actionId else { return }
             awaitReply(to: reserved.action.actionId, until: reserved.deadline)
             return
         }
@@ -614,9 +632,16 @@ final class RenewalDetailViewModel {
         }
     }
 
-    /// Applies the reply the shell forwarded; a reply for another action is ignored.
+    /// The reply task key changes when a pending action is restored or its reply arrives.
+    func bufferedReply(in replies: [UUID: WatchReply]) -> WatchReply? {
+        pendingActionId.flatMap { replies[$0] }
+    }
+
+    /// Applies only a reply for the live action.
     func onReply(_ reply: WatchReply) async {
-        guard let pendingActionId, reply.actionId == pendingActionId else { return }
+        guard let pendingActionId, reply.actionId == pendingActionId,
+            reservations.reservation(forActionId: pendingActionId) != nil
+        else { return }
         clearPendingAction()
         claimState()
         let reference = reply.correlationId.rawValue
@@ -640,8 +665,9 @@ final class RenewalDetailViewModel {
 
     /// Reserves one decision, starts its deadline and sends it once.
     private func decide(_ decision: RelayDecision) async {
-        guard pendingActionId == nil else { return }
+        guard !Task.isCancelled, pendingActionId == nil else { return }
         if let reserved = reservations.reservation(for: argument) {
+            guard pendingActionId != reserved.action.actionId else { return }
             awaitReply(to: reserved.action.actionId, until: reserved.deadline)
             return
         }
@@ -712,13 +738,15 @@ final class RenewalDetailViewModel {
     /// Maps one error and logs its code once, with the correlation id the snapshot carried.
     private func fail(_ error: Error) {
         let message = messages.text(for: error)
-        logger.error(
-            LogEvents.approvalDecisionFailed,
-            [
-                .errorCode(messages.code(for: error)),
-                .correlationId(messages.correlationId(for: error)),
-            ],
-        )
+        let fields: [AppLogField] = [
+            .errorCode(messages.code(for: error)),
+            .correlationId(messages.correlationId(for: error)),
+        ]
+        if error.isRetryable {
+            logger.warn(LogEvents.approvalDecisionFailed, fields)
+        } else {
+            logger.error(LogEvents.approvalDecisionFailed, fields)
+        }
         state = .failed(message: message, retryable: error.isRetryable)
     }
 }
@@ -801,6 +829,7 @@ final class SnapshotViewModel {
     private let clock: any AppClock
     private let logger: any Logger
     private var reachability: Reachability
+    private var messages = ErrorMessageMapper.live
     @ObservationIgnored private var generation = 0
 
     init(
@@ -824,6 +853,9 @@ final class SnapshotViewModel {
         do {
             let snapshot = try await relay.snapshot()
             guard current == generation else { return }
+            messages = ErrorMessageMapper(
+                correlationId: snapshot.correlationId?.rawValue ?? "unknown",
+            )
             guard snapshot.pendingCount > 0 else {
                 state = .empty
                 return
@@ -840,8 +872,16 @@ final class SnapshotViewModel {
             state = previous
         } catch {
             guard current == generation else { return }
-            logger.error(LogEvents.snapshotRequestFailed, [.errorCode(error.code)])
-            state = .failed(message: ErrorMessageMapper.live.text(for: error), retryable: true)
+            let fields: [AppLogField] = [
+                .errorCode(messages.code(for: error)),
+                .correlationId(messages.correlationId(for: error)),
+            ]
+            if error.isRetryable {
+                logger.warn(LogEvents.snapshotRequestFailed, fields)
+            } else {
+                logger.error(LogEvents.snapshotRequestFailed, fields)
+            }
+            state = .failed(message: messages.text(for: error), retryable: error.isRetryable)
         }
     }
 
@@ -879,6 +919,7 @@ final class RenewalsViewModel {
     private let relay: any WatchRelaying
     private let clock: any AppClock
     private let logger: any Logger
+    private var messages = ErrorMessageMapper.live
     @ObservationIgnored private var generation = 0
 
     init(argument: Void, relay: any WatchRelaying, clock: any AppClock, logger: any Logger) {
@@ -895,6 +936,9 @@ final class RenewalsViewModel {
         do {
             let snapshot = try await relay.snapshot()
             guard current == generation else { return }
+            messages = ErrorMessageMapper(
+                correlationId: snapshot.correlationId?.rawValue ?? "unknown",
+            )
             let mapper = RenewalUiMapper(
                 clock: clock,
                 deadline: DeadlineFormatter(locale: AppInfo.current.locale, calendar: .current),
@@ -906,8 +950,16 @@ final class RenewalsViewModel {
             state = previous
         } catch {
             guard current == generation else { return }
-            logger.error(LogEvents.snapshotRequestFailed, [.errorCode(error.code)])
-            state = .failed(message: ErrorMessageMapper.live.text(for: error), retryable: true)
+            let fields: [AppLogField] = [
+                .errorCode(messages.code(for: error)),
+                .correlationId(messages.correlationId(for: error)),
+            ]
+            if error.isRetryable {
+                logger.warn(LogEvents.snapshotRequestFailed, fields)
+            } else {
+                logger.error(LogEvents.snapshotRequestFailed, fields)
+            }
+            state = .failed(message: messages.text(for: error), retryable: error.isRetryable)
         }
     }
 

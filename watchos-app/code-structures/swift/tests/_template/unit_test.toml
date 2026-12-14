@@ -194,7 +194,7 @@ review = "a test without an assertion or with a copied fixture is a blocking fin
 
 [test_expectations]
 files = ["every public behaviour has a test and every boundary value has a row"]
-shell_state = "WatchAppStateTests (shell_state_example) asserts the no-snapshot gate, the sign-out watermark (a snapshot generated at or before the sign-out stays refused, a stale phone event keeps a newer snapshot, a same-instant tie signs out in either arrival order, the gate's sign-out ignores the phone stamp, and a fresh snapshot signs back in), the event freshness watermark and its relaunch baseline, the per-action reply buffer (a reopened screen and a lapsed reservation), and the contract-mismatch refusal"
+shell_state = "WatchAppStateTests (shell_state_example) asserts the no-snapshot gate, failed-request retry, exact stale threshold, off-page watermark, the sign-out watermark (a snapshot generated at or before the sign-out stays refused, a stale phone event keeps a newer snapshot, a same-instant tie signs out in either arrival order, the gate's sign-out ignores the phone stamp, and a fresh snapshot signs back in), the event freshness watermark and its relaunch baseline, the per-action reply buffer (a reopened screen and a lapsed reservation), and the contract-mismatch refusal"
 review = "each table row has a positive case and a failure case"
 
 [edge_cases]
@@ -360,6 +360,67 @@ struct ErrorMessageMapperTests {
 }
 """
 
+store_deletion_example = """
+// Tests/{Project}WatchRelayTests/Store/SnapshotStoreTests.swift
+import Foundation
+import {Project}WatchTesting
+import Testing
+
+@testable import {Project}WatchRelay
+
+@Test("given a failed unlink when the widget and app reopen then neither reads the old session")
+func failedDeletionRevokesSnapshot() throws {
+    try TestLifetime.withTemporaryDirectory { url in
+        let store = SnapshotStore(containerURL: url)
+        let snapshot = try SnapshotFixtures.pending
+        try store.save(snapshot)
+        #expect(try store.load() == snapshot)
+        #expect(throws: SnapshotStoreError.writeFailed) {
+            try store.delete { _ in throw CocoaError(.fileWriteNoPermission) }
+        }
+        let widget = SnapshotStore(containerURL: url)
+        let relaunched = SnapshotStore(containerURL: url)
+        #expect(try widget.load() == nil)
+        #expect(try relaunched.load() == nil)
+        try relaunched.save(snapshot)
+        #expect(try widget.load() == snapshot)
+        try relaunched.delete()
+        try relaunched.delete()
+        #expect(try widget.load() == nil)
+    }
+}
+"""
+
+detail_reply_example = """
+// Tests/{Project}WatchUITests/RenewalDetailViewModelTests.swift
+import {Project}WatchTesting
+import Testing
+
+@testable import {Project}WatchUI
+
+@Test("given a buffered reply before load when the reservation restores then the task key changes")
+@MainActor
+func restoredActionFindsReply() async throws {
+    let action = ActionFixtures.approved
+    let reservations = ActionReservations()
+    try #require(reservations.reserve(action, until: .now.advanced(by: .seconds(10))))
+    let model = RenewalDetailViewModel(
+        argument: action.approvalId,
+        relay: FakeRelaySession(),
+        clock: FakeAppClock(),
+        logger: RecordingLogger(),
+        reservations: reservations,
+    )
+    let replies = [action.actionId: ReplyFixtures.applied]
+    #expect(model.bufferedReply(in: replies) == nil)
+    await model.load()
+    let reply = try #require(model.bufferedReply(in: replies))
+    await model.onReply(reply)
+    #expect(model.state == .decided(.applied))
+    #expect(model.bufferedReply(in: replies) == nil)
+}
+"""
+
 shell_state_example = """
 //
 // # Watch App State Tests
@@ -374,8 +435,8 @@ shell_state_example = """
 // it; and a contract mismatch applies and saves nothing later.
 //
 // ## Provides
-// - `WatchAppStateTests`: the no-snapshot gate, the sign-out watermark, the event freshness
-//   watermark and its relaunch baseline, the per-action reply buffer and the mismatch refusal
+// - `WatchAppStateTests`: cold-start retry, staleness, sign-out and event ordering,
+//   relaunch, the per-action reply buffer and the mismatch refusal
 //
 // ## Related Files
 // - `WatchAppState.swift`: the type under test
@@ -396,7 +457,6 @@ shell_state_example = """
 // Related_tickets: N/A
 //
 import Foundation
-import {Project}WatchRelay
 import {Project}WatchShell
 import {Project}WatchTesting
 import Testing
@@ -413,22 +473,65 @@ struct WatchAppStateTests {
         await state.start()
         state.setReachability(true)
         #expect(state.gate == .loading)
-        state.apply(try snapshot(at: base))
+        state.apply(try SnapshotFixtures.snapshot(at: base))
         #expect(state.gate == .ready)
+    }
+
+    @Test("given a failed cold start when retried then the gate still requires a snapshot")
+    func retryColdStart() async throws {
+        let relay = FakeRelaySession()
+        relay.error = .unreachable
+        let state = makeState(store: FakeSnapshotStore(), relay: relay)
+        state.setReachability(true)
+        await state.start()
+        #expect(state.gate == .loading)
+        #expect(state.canRetrySnapshot)
+        relay.error = nil
+        await state.onGateEvent(.requestSnapshot)
+        #expect(!state.canRetrySnapshot)
+        #expect(state.gate == .loading)
+        state.apply(try SnapshotFixtures.snapshot(at: base))
+        #expect(state.gate == .ready)
+    }
+
+    @Test("given a snapshot exactly 24 hours old when loaded then the gate is stale")
+    func staleAtThreshold() async throws {
+        let date = base.addingTimeInterval(-WatchGate.staleAfter)
+        let store = FakeSnapshotStore(stored: try SnapshotFixtures.snapshot(at: date))
+        let state = makeState(store: store)
+        await state.start()
+        #expect(state.gate == .stale)
+    }
+
+    @Test("given an off-page event when an intermediate snapshot arrives then it is refused")
+    func offPageWatermark() async throws {
+        let store = FakeSnapshotStore(stored: try SnapshotFixtures.snapshot(at: base))
+        let state = makeState(store: store)
+        await state.start()
+        let date = base.addingTimeInterval(30)
+        let event = SnapshotFixtures.event(at: date, id: "outside-page")
+        #expect(!state.apply(event))
+        #expect(state.snapshot?.lastEventAt == date)
+        #expect(store.stored?.lastEventAt == nil)
+        let older = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(20))
+        #expect(!state.apply(older))
+        #expect(!state.apply(try SnapshotFixtures.snapshot(at: date)))
+        #expect(state.apply(try SnapshotFixtures.snapshot(at: date.addingTimeInterval(1))))
     }
 
     @Test("given the phone's sign-out when an older snapshot arrives then it stays signed out")
     func delayedSnapshotAfterSignOut() async throws {
-        let store = FakeSnapshotStore(stored: try snapshot(at: base.addingTimeInterval(-60)))
+        let initial = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(-60))
+        let store = FakeSnapshotStore(stored: initial)
         let state = makeState(store: store)
         await state.start()
-        state.handle(signedOut(at: base))
-        state.apply(try snapshot(at: base.addingTimeInterval(-3_600)))
-        state.apply(try snapshot(at: base))
+        state.handle(SnapshotFixtures.signedOut(at: base))
+        state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(-3_600)))
+        state.apply(try SnapshotFixtures.snapshot(at: base))
         #expect(state.gate == .signedOut)
         #expect(state.snapshot == nil)
         #expect(store.stored == nil)
-        let fresh = try snapshot(at: base.addingTimeInterval(60))
+        let fresh = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(60))
         state.apply(fresh)
         #expect(state.gate == .ready)
         #expect(state.snapshot == fresh)
@@ -438,23 +541,23 @@ struct WatchAppStateTests {
     func gateSignOutRefusesOlder() async throws {
         let state = makeState(store: FakeSnapshotStore())
         await state.start()
-        state.apply(try snapshot(at: base.addingTimeInterval(-60)))
+        state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(-60)))
         await state.onGateEvent(.signOut)
-        state.apply(try snapshot(at: base.addingTimeInterval(-1)))
+        state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(-1)))
         #expect(state.gate == .signedOut)
-        state.apply(try snapshot(at: base.addingTimeInterval(1)))
+        state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(1)))
         #expect(state.gate == .ready)
     }
 
     @Test("given a contract mismatch when a valid snapshot arrives then nothing is saved")
     func mismatchRefusesSnapshots() async throws {
-        let store = FakeSnapshotStore(stored: try snapshot(at: base))
+        let store = FakeSnapshotStore(stored: try SnapshotFixtures.snapshot(at: base))
         let reloader = FakeComplicationReloader()
         let state = makeState(store: store, reloader: reloader)
         await state.start()
-        state.handle(RelayError.versionMismatch(found: 2))
+        state.handle(.versionMismatch(found: 2))
         let reloads = reloader.reloads
-        state.apply(try snapshot(at: base.addingTimeInterval(60)))
+        state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(60)))
         #expect(state.gate == .contractMismatch)
         #expect(state.snapshot == nil)
         #expect(store.stored == nil)
@@ -466,14 +569,14 @@ struct WatchAppStateTests {
         let store = FakeSnapshotStore()
         let state = makeState(store: store)
         await state.start()
-        let fresh = try snapshot(at: base.addingTimeInterval(20))
+        let fresh = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(20))
         state.apply(fresh)
         #expect(state.gate == .ready)
-        state.handle(signedOut(at: base.addingTimeInterval(10)))
+        state.handle(SnapshotFixtures.signedOut(at: base.addingTimeInterval(10)))
         #expect(state.gate == .ready)
         #expect(state.snapshot == fresh)
         #expect(store.stored == fresh)
-        state.apply(try snapshot(at: base.addingTimeInterval(15)))
+        state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(15)))
         #expect(state.snapshot == fresh)
         #expect(store.stored == fresh)
     }
@@ -483,14 +586,14 @@ struct WatchAppStateTests {
         let store = FakeSnapshotStore()
         let state = makeState(store: store)
         await state.start()
-        state.apply(try snapshot(at: base.addingTimeInterval(20)))
-        state.handle(signedOut(at: base.addingTimeInterval(30)))
+        state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(20)))
+        state.handle(SnapshotFixtures.signedOut(at: base.addingTimeInterval(30)))
         #expect(state.gate == .signedOut)
         #expect(state.snapshot == nil)
         #expect(store.stored == nil)
-        state.apply(try snapshot(at: base.addingTimeInterval(25)))
+        state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(25)))
         #expect(state.gate == .signedOut)
-        let signIn = try snapshot(at: base.addingTimeInterval(35))
+        let signIn = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(35))
         state.apply(signIn)
         #expect(state.gate == .ready)
         #expect(state.snapshot == signIn)
@@ -498,33 +601,33 @@ struct WatchAppStateTests {
 
     @Test("given a same-instant snapshot first then the sign-out wins")
     func sameInstantSnapshotThenSignOut() async throws {
-        let store = FakeSnapshotStore(stored: try snapshot(at: base))
+        let store = FakeSnapshotStore(stored: try SnapshotFixtures.snapshot(at: base))
         let state = makeState(store: store)
         await state.start()
         #expect(state.gate == .ready)
-        state.handle(signedOut(at: base))
+        state.handle(SnapshotFixtures.signedOut(at: base))
         #expect(state.gate == .signedOut)
         #expect(state.snapshot == nil)
         #expect(store.stored == nil)
-        state.apply(try snapshot(at: base))
+        state.apply(try SnapshotFixtures.snapshot(at: base))
         #expect(state.gate == .signedOut)
         #expect(state.snapshot == nil)
     }
 
     @Test("given a same-instant sign-out first then the snapshot is refused")
     func sameInstantSignOutThenSnapshot() async throws {
-        let store = FakeSnapshotStore(stored: try snapshot(at: base))
+        let store = FakeSnapshotStore(stored: try SnapshotFixtures.snapshot(at: base))
         let state = makeState(store: store)
         await state.start()
-        state.handle(signedOut(at: base))
+        state.handle(SnapshotFixtures.signedOut(at: base))
         #expect(state.gate == .signedOut)
         #expect(store.stored == nil)
-        let tied = try snapshot(at: base)
+        let tied = try SnapshotFixtures.snapshot(at: base)
         state.apply(tied)
         #expect(state.gate == .signedOut)
         #expect(state.snapshot == nil)
         #expect(store.stored == nil)
-        let later = try snapshot(at: base.addingTimeInterval(1))
+        let later = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(1))
         state.apply(later)
         #expect(state.gate == .ready)
         #expect(state.snapshot == later)
@@ -535,7 +638,7 @@ struct WatchAppStateTests {
         let store = FakeSnapshotStore()
         let state = makeState(store: store)
         await state.start()
-        state.apply(try snapshot(at: base.addingTimeInterval(2)))
+        state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(2)))
         #expect(state.gate == .ready)
         await state.onGateEvent(.signOut)
         #expect(state.gate == .signedOut)
@@ -546,58 +649,40 @@ struct WatchAppStateTests {
     @Test("given an event that removed a row when an older snapshot arrives then it is refused")
     func olderSnapshotAfterEventKeepsRemoval() async throws {
         let ids = ["renewal-1", "renewal-2"]
-        let store = FakeSnapshotStore(stored: try snapshot(at: base, ids: ids))
+        let store = FakeSnapshotStore(stored: try SnapshotFixtures.snapshot(at: base, ids: ids))
         let state = makeState(store: store)
         await state.start()
-        let event = WatchEvent(
-            eventKind: "decided",
-            approvalId: ApprovalId("renewal-1"),
-            correlationId: CorrelationId("phone-ref-2"),
-            occurredAt: base.addingTimeInterval(30),
-        )
-        state.handle(envelope(.event(event)))
-        #expect(state.snapshot?.renewals.map(\\.id) == [ApprovalId("renewal-2")])
-        #expect(store.stored?.renewals.map(\\.id) == [ApprovalId("renewal-2")])
-        state.apply(try snapshot(at: base.addingTimeInterval(10), ids: ids))
-        #expect(state.snapshot?.renewals.map(\\.id) == [ApprovalId("renewal-2")])
-        #expect(store.stored?.renewals.map(\\.id) == [ApprovalId("renewal-2")])
+        let event = SnapshotFixtures.event(at: base.addingTimeInterval(30))
+        state.handle(SnapshotFixtures.envelope(.event(event)))
+        #expect(state.snapshot?.renewals.map(\\.id) == [.init("renewal-2")])
+        #expect(store.stored?.renewals.map(\\.id) == [.init("renewal-2")])
+        state.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(10), ids: ids))
+        #expect(state.snapshot?.renewals.map(\\.id) == [.init("renewal-2")])
+        #expect(store.stored?.renewals.map(\\.id) == [.init("renewal-2")])
     }
 
     @Test("given a relaunch when an older snapshot arrives then the store is the baseline")
     func relaunchRebaselinesOrdering() async throws {
         let ids = ["renewal-1", "renewal-2"]
-        let store = FakeSnapshotStore(stored: try snapshot(at: base, ids: ids))
+        let store = FakeSnapshotStore(stored: try SnapshotFixtures.snapshot(at: base, ids: ids))
         let state = makeState(store: store)
         await state.start()
-        let event = WatchEvent(
-            eventKind: "decided",
-            approvalId: ApprovalId("renewal-1"),
-            correlationId: CorrelationId("phone-ref-2"),
-            occurredAt: base.addingTimeInterval(30),
-        )
-        state.handle(envelope(.event(event)))
-        #expect(state.snapshot?.renewals.map(\\.id) == [ApprovalId("renewal-2")])
+        let event = SnapshotFixtures.event(at: base.addingTimeInterval(30))
+        state.handle(SnapshotFixtures.envelope(.event(event)))
+        #expect(state.snapshot?.renewals.map(\\.id) == [.init("renewal-2")])
         #expect(state.snapshot?.lastEventAt == base.addingTimeInterval(30))
-        let codec = RelayCodec()
-        let stored = RelayEnvelope(
-            contractVersion: RelayContract.contractVersion,
-            kind: .snapshot,
-            body: .snapshot(try #require(store.stored)),
-        )
-        let decoded = try codec.decode(codec.encode(stored))
-        guard case .snapshot(let onDisk) = decoded.body else {
-            Issue.record("the stored envelope must carry a snapshot")
-            return
-        }
+        let stored = try #require(store.stored)
+        let onDisk = try SnapshotFixtures.roundTrip(stored)
         #expect(onDisk.lastEventAt == nil)
         let relaunched = makeState(store: FakeSnapshotStore(stored: onDisk))
         await relaunched.start()
         #expect(relaunched.snapshot?.lastEventAt == nil)
         #expect(relaunched.snapshot?.freshnessDate == base)
-        #expect(relaunched.apply(try snapshot(at: base.addingTimeInterval(10), ids: ids)))
+        let replacement = try SnapshotFixtures.snapshot(at: base.addingTimeInterval(10), ids: ids)
+        #expect(relaunched.apply(replacement))
         #expect(
             relaunched.snapshot?.renewals.map(\\.id)
-                == [ApprovalId("renewal-1"), ApprovalId("renewal-2")],
+                == [.init("renewal-1"), .init("renewal-2")],
         )
     }
 
@@ -606,14 +691,14 @@ struct WatchAppStateTests {
         let store = FakeSnapshotStore()
         let state = makeState(store: store)
         await state.start()
-        state.apply(try snapshot(at: base))
-        state.handle(signedOut(at: base.addingTimeInterval(10)))
+        state.apply(try SnapshotFixtures.snapshot(at: base))
+        state.handle(SnapshotFixtures.signedOut(at: base.addingTimeInterval(10)))
         #expect(state.gate == .signedOut)
         #expect(store.stored == nil)
         let relaunched = makeState(store: store)
         await relaunched.start()
         #expect(relaunched.gate == .noPhone)
-        #expect(relaunched.apply(try snapshot(at: base.addingTimeInterval(5))))
+        #expect(relaunched.apply(try SnapshotFixtures.snapshot(at: base.addingTimeInterval(5))))
         #expect(relaunched.gate == .ready)
     }
 
@@ -621,41 +706,15 @@ struct WatchAppStateTests {
     func twoRepliesAreBufferedByAction() async throws {
         let state = makeState(store: FakeSnapshotStore())
         await state.start()
-        let actionA = UUID()
-        let actionB = UUID()
-        let replyA = WatchReply(
-            actionId: actionA,
-            outcome: .applied,
-            correlationId: CorrelationId("phone-ref-2"),
-            decidedAt: base,
-        )
-        let replyB = WatchReply(
-            actionId: actionB,
-            outcome: .applied,
-            correlationId: CorrelationId("phone-ref-3"),
-            decidedAt: base,
-        )
+        let first = ActionFixtures.approved
+        let second = ActionFixtures.declined
+        let actionA = first.actionId
+        let actionB = second.actionId
+        let replyA = ReplyFixtures.applied
+        let replyB = ReplyFixtures.second
         let deadline = ContinuousClock.now.advanced(by: .seconds(10))
-        #expect(
-            state.reservations.reserve(
-                WatchAction(
-                    actionId: actionA,
-                    approvalId: ApprovalId("renewal-1"),
-                    decision: .approved,
-                ),
-                until: deadline,
-            ),
-        )
-        #expect(
-            state.reservations.reserve(
-                WatchAction(
-                    actionId: actionB,
-                    approvalId: ApprovalId("renewal-2"),
-                    decision: .declined,
-                ),
-                until: deadline,
-            ),
-        )
+        #expect(state.reservations.reserve(first, until: deadline))
+        #expect(state.reservations.reserve(second, until: deadline))
         state.apply(replyA)
         state.apply(replyB)
         #expect(state.replies.count == 2)
@@ -670,28 +729,19 @@ struct WatchAppStateTests {
     func reopenedDetailTakesBufferedReply() async throws {
         let state = makeState(store: FakeSnapshotStore())
         await state.start()
-        let action = WatchAction(
-            actionId: UUID(),
-            approvalId: ApprovalId("renewal-1"),
-            decision: .approved,
-        )
+        let action = ActionFixtures.approved
         #expect(
             state.reservations.reserve(
                 action,
                 until: ContinuousClock.now.advanced(by: .seconds(10)),
             ),
         )
-        let reply = WatchReply(
-            actionId: action.actionId,
-            outcome: .applied,
-            correlationId: CorrelationId("phone-ref-2"),
-            decidedAt: base,
-        )
+        let reply = ReplyFixtures.applied
         #expect(state.apply(reply))
         #expect(state.replies[action.actionId] == reply)
-        #expect(state.reservations.reservation(for: ApprovalId("renewal-1")) != nil)
+        #expect(state.reservations.reservation(for: action.approvalId) != nil)
         #expect(state.takeReply(for: action.actionId) == reply)
-        #expect(state.reservations.reservation(for: ApprovalId("renewal-1")) == nil)
+        #expect(state.reservations.reservation(for: action.approvalId) == nil)
         #expect(state.replies.isEmpty)
     }
 
@@ -699,23 +749,14 @@ struct WatchAppStateTests {
     func bufferedReplyLapsesWithItsReservation() async throws {
         let state = makeState(store: FakeSnapshotStore())
         await state.start()
-        let action = WatchAction(
-            actionId: UUID(),
-            approvalId: ApprovalId("renewal-1"),
-            decision: .declined,
-        )
+        let action = ActionFixtures.approved
         #expect(
             state.reservations.reserve(
                 action,
                 until: ContinuousClock.now.advanced(by: .seconds(10)),
             ),
         )
-        let reply = WatchReply(
-            actionId: action.actionId,
-            outcome: .applied,
-            correlationId: CorrelationId("phone-ref-2"),
-            decidedAt: base,
-        )
+        let reply = ReplyFixtures.applied
         #expect(state.apply(reply))
         #expect(state.replies.count == 1)
         state.reservations.release(action.actionId)
@@ -728,70 +769,27 @@ struct WatchAppStateTests {
     func handleReportsApplication() async throws {
         let state = makeState(store: FakeSnapshotStore())
         await state.start()
-        let fresh = try snapshot(at: base)
-        #expect(state.handle(envelope(.snapshot(fresh))))
-        #expect(state.handle(envelope(.snapshot(fresh))) == false)
-        let event = WatchEvent(
-            eventKind: "decided",
-            approvalId: ApprovalId("renewal-1"),
-            correlationId: CorrelationId("phone-ref-2"),
-            occurredAt: base.addingTimeInterval(60),
-        )
-        #expect(state.handle(envelope(.event(event))))
-        #expect(state.handle(envelope(.event(event))) == false)
+        let fresh = try SnapshotFixtures.snapshot(at: base)
+        #expect(state.handle(SnapshotFixtures.envelope(.snapshot(fresh))))
+        #expect(state.handle(SnapshotFixtures.envelope(.snapshot(fresh))) == false)
+        let event = SnapshotFixtures.event(at: base.addingTimeInterval(60))
+        #expect(state.handle(SnapshotFixtures.envelope(.event(event))))
+        #expect(state.handle(SnapshotFixtures.envelope(.event(event))) == false)
     }
 
     private func makeState(
         store: FakeSnapshotStore,
+        relay: FakeRelaySession = FakeRelaySession(),
         reloader: FakeComplicationReloader = FakeComplicationReloader(),
     ) -> WatchAppState {
         WatchAppState(
             dependencies: WatchDependencies(
-                relay: FakeRelaySession(),
+                relay: relay,
                 store: store,
                 clock: FakeAppClock(now: base),
                 logger: RecordingLogger(),
                 reloader: reloader,
             ),
-        )
-    }
-
-    private func snapshot(at date: Date, ids: [String] = ["renewal-1"]) throws -> WatchSnapshot {
-        let renewals = ids.map { id in
-            WatchRenewal(
-                id: ApprovalId(id),
-                label: "Book renewal",
-                deadline: date.addingTimeInterval(86_400),
-                status: .pending,
-            )
-        }
-        return try WatchSnapshot(
-            pendingCount: renewals.count,
-            renewals: renewals,
-            correlationId: CorrelationId("phone-ref-1"),
-            generatedAt: date,
-        )
-    }
-
-    private func envelope(_ body: RelayBody) -> RelayEnvelope {
-        RelayEnvelope(
-            contractVersion: RelayContract.contractVersion,
-            kind: body.kind,
-            body: body,
-        )
-    }
-
-    private func signedOut(at date: Date) -> RelayEnvelope {
-        let event = WatchEvent(
-            eventKind: WatchEvent.signedOutEventKind,
-            approvalId: nil,
-            correlationId: CorrelationId("phone-ref-2"),
-            occurredAt: date,
-        )
-        return RelayEnvelope(
-            contractVersion: RelayContract.contractVersion,
-            kind: .event,
-            body: .event(event),
         )
     }
 }

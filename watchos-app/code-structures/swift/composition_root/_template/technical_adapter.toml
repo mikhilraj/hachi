@@ -211,7 +211,9 @@ Sends only the watch's two outbound kinds. It encodes once through the relay cod
 activation, then sends an action through transferUserInfo and a request through sendMessage when
 the phone is reachable or through transferUserInfo when it is not. A snapshot, event, reply or
 .unknown envelope throws RelayError.unsupportedKind. The one-action-per-approval reservation lives
-in the shell's ActionReservations, taken before the send.
+in the shell's ActionReservations, taken before the send. After activation, check cancellation
+and the exact unexpired reservation synchronously before transfer. Only a winning interactive
+callback can publish a validated snapshot. A winning version error is thrown to the shell.
 """
 
 [[methods.common]]
@@ -464,6 +466,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
     public var onError: ((RelayError) -> Void)?
     public var onReachabilityChange: ((Bool) -> Void)?
     public var snapshotSource: (() -> WatchSnapshot?)?
+    var isActionReserved: ((WatchAction) -> Bool)?
     private var pendingTasks: [PendingBackgroundTask] = []
     private var pendingRequests: [UUID: PendingRequest] = [:]
     private var activationWaiters: [CheckedContinuation<Void, Never>] = []
@@ -517,11 +520,18 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         case .action, .request:
             let data = try codec.encode(envelope)
             await activate()
+            try Task.checkCancellation()
             let session = WCSession.default
             guard session.activationState == .activated else { throw RelayError.unreachable }
             if envelope.kind == .request, session.isReachable {
                 try await sendMessage(data, through: session)
             } else {
+                if envelope.kind == .action {
+                    guard case .action(let action) = envelope.body,
+                        isActionReserved?(action) == true
+                    else { throw RelayError.unreachable }
+                }
+                try Task.checkCancellation()
                 session.transferUserInfo(["body": data])
             }
         case .snapshot, .event, .reply, .unknown:
@@ -643,20 +653,13 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         }
     }
 
-    private nonisolated func replyResult(_ reply: [String: Any]) -> Result<Void, any Error> {
+    private nonisolated func replyResult(
+        _ reply: [String: Any],
+    ) -> Result<RelayEnvelope, any Error> {
         guard let data = reply["body"] as? Data else {
             return .failure(RelayError.malformed(kind: .unknown))
         }
-        let delivery = decode(data)
-        inbound.yield(.delivery(delivery))
-        switch delivery {
-        case .success(let envelope) where envelope.kind == .snapshot:
-            return .success(())
-        case .success(let envelope):
-            return .failure(RelayError.malformed(kind: envelope.kind))
-        case .failure(let error):
-            return .failure(error)
-        }
+        return decode(data).mapError { $0 as any Error }
     }
 
     private nonisolated static func relayError(for error: any Error) -> any Error {
@@ -667,10 +670,20 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         return RelayError.unreachable
     }
 
-    private func finishRequest(_ id: UUID, with result: Result<Void, any Error>) {
+    private func finishRequest(_ id: UUID, with result: Result<RelayEnvelope, any Error>) {
         guard let pending = pendingRequests.removeValue(forKey: id) else { return }
         pending.timeout.cancel()
-        pending.continuation.resume(with: result)
+        switch result {
+        case .success(let envelope):
+            guard envelope.kind == .snapshot, case .snapshot = envelope.body else {
+                pending.continuation.resume(throwing: RelayError.malformed(kind: envelope.kind))
+                return
+            }
+            inbound.yield(.delivery(.success(envelope)))
+            pending.continuation.resume()
+        case .failure(let error):
+            pending.continuation.resume(throwing: error)
+        }
     }
 
     private func finishActivation() {

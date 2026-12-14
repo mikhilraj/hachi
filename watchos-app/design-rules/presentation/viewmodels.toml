@@ -42,12 +42,12 @@ must_read = [
 [viewmodel_rules]
 state = "private(set) var state: {Screen}UiState, initialised explicitly; a view cannot assign it"
 one_entry = "func onEvent(_ event: {Screen}UiEvent) async; one entry point and no second perform or handle"
-reply = "func onReply(_ reply: WatchReply) async; the shell buffers a matched reply only while its action's reservation is live, and the detail Route looks it up by pendingActionId, forwards it once and takes it"
+reply = "func onReply(_ reply: WatchReply) async; the shell buffers a matched reply only while its action's reservation is live, and the detail Route keys its reply task on bufferedReply(in:) so a restored pendingActionId rechecks an unchanged buffer, forwards it once and takes it"
 one_send = "one action in flight per renewal: the model reserves it in the shell's app-lifetime ActionReservations before the relay transfers it, and a second confirm, a reload or a second model for the same renewal waits for that action, so one tap is one action and one action_id (D19)"
 ports_in_init = "WatchRelaying, AppClock, Logger and the shared ActionReservations arrive in init; no global and no environment read in a model"
 no_decode = "the model never decodes JSON, reads the store or imports WatchConnectivity"
 error_mapping = "a RelayError or reply code becomes a localised text through ErrorMessageMapper; a retryable error offers Retry"
-cancellation = "the send task is cancelled with the Route; the model releases its reservation, clears its pending id and restores the state it replaced while it still owns the state"
+cancellation = "the Route owns .task(id: pendingEvent) and cancels it on disappearance; after activation the client checks task cancellation and the exact unexpired reservation immediately before transfer; on cancellation before transfer the model releases its reservation, clears its pending id and restores the state it replaced while it still owns the state"
 timeout = "the RelayContract.replyTimeout deadline starts when the model enters waiting, before it awaits the send; at the deadline the model releases the reservation, clears the pending id, offers Retry and ignores a late reply or a late send completion"
 ownership = "every load and decision claims the state with a new owner token; an older suspended read or send that finishes later changes nothing"
 refresh = "the Route re-runs load() whenever the shell applies a new snapshot (and the glance's update(reachability:) on a reachability change); the detail model keeps a reply's outcome, decided or a rejected reply's failure with its reference, and a reserved action on that reload"
@@ -78,7 +78,7 @@ check = """
 
 [test_expectations]
 files = ["Tests/{Project}WatchUITests/ViewModelTests.swift", "Tests/{Project}WatchArchitectureTests/PlacementTests.swift", "Tests/{Project}WatchArchitectureTests/FirewallTests.swift"]
-rule = "the unit suite asserts each event's state transition and the one-send rule; the architecture suite asserts the shape"
+rule = "the unit suite asserts each event's state transition, a reply buffered before restoration and the one-send rule; the architecture suite asserts the shape"
 
 [example]
 code = '''
@@ -115,6 +115,7 @@ final class RenewalDetailViewModel {
 
     func load() async {
         if let reserved = reservations.reservation(for: argument) {
+            guard pendingActionId != reserved.action.actionId else { return }
             awaitReply(to: reserved.action.actionId, until: reserved.deadline)
             return
         }
@@ -158,8 +159,14 @@ final class RenewalDetailViewModel {
         }
     }
 
+    func bufferedReply(in replies: [UUID: WatchReply]) -> WatchReply? {
+        pendingActionId.flatMap { replies[$0] }
+    }
+
     func onReply(_ reply: WatchReply) async {
-        guard let pendingActionId, reply.actionId == pendingActionId else { return }
+        guard let pendingActionId, reply.actionId == pendingActionId,
+            reservations.reservation(forActionId: pendingActionId) != nil
+        else { return }
         clearPendingAction()
         claimState()
         let reference = reply.correlationId.rawValue
@@ -182,8 +189,9 @@ final class RenewalDetailViewModel {
     }
 
     private func decide(_ decision: RelayDecision) async {
-        guard pendingActionId == nil else { return }
+        guard !Task.isCancelled, pendingActionId == nil else { return }
         if let reserved = reservations.reservation(for: argument) {
+            guard pendingActionId != reserved.action.actionId else { return }
             awaitReply(to: reserved.action.actionId, until: reserved.deadline)
             return
         }
@@ -251,13 +259,15 @@ final class RenewalDetailViewModel {
 
     private func fail(_ error: Error) {
         let message = messages.text(for: error)
-        logger.error(
-            LogEvents.approvalDecisionFailed,
-            [
-                .errorCode(messages.code(for: error)),
-                .correlationId(messages.correlationId(for: error)),
-            ],
-        )
+        let fields: [AppLogField] = [
+            .errorCode(messages.code(for: error)),
+            .correlationId(messages.correlationId(for: error)),
+        ]
+        if error.isRetryable {
+            logger.warn(LogEvents.approvalDecisionFailed, fields)
+        } else {
+            logger.error(LogEvents.approvalDecisionFailed, fields)
+        }
         state = .failed(message: message, retryable: error.isRetryable)
     }
 }

@@ -41,11 +41,11 @@ one_file = "one file, group.{bundle_id}.watchkitapp/snapshot.json; no second fil
 atomic = "a unique staging file in the same container, written with .complete protection and excluded from backup, then moved over the destination in one step; any failure deletes the staging file, so a failed first save leaves no snapshot.json and a failed overwrite keeps the old bytes"
 protection = ".completeFileProtection, set at creation; a device without the capability is a store error, not a silent downgrade"
 backup = "excluded from backup; the snapshot is a cache of the phone's state"
-deletion = "deleted on sign-out; a read after deletion is nil"
-missing = "a missing file is nil; the app opens on the empty snapshot state, never an error screen"
+deletion = "on sign-out or mismatch, remove snapshot.json. On unlink failure atomically replace it with protected, backup-excluded JSON null and report writeFailed. Both app and widget read null as nil across launches. Retry cleanup on activation and withhold reload until removal or verified revocation"
+missing = "a missing file is nil; the app opens on loading or noPhone, never an error screen"
 cap = "not checked by the store: the file holds a WatchSnapshot and the 16 KiB RelayContract.maxEnvelopeBytes cap is checked by RelayCodec on the envelope"
 no_second_store = "no UserDefaults, Keychain, database or second file (D20)"
-runtime_only = "the file holds the snapshot and nothing else: the shell's freshness and sign-out watermarks are runtime state, never persisted or encoded (D20), so a relaunch re-baselines at the stored snapshot"
+runtime_only = "the file holds a snapshot or a null deletion marker: the shell's freshness and sign-out watermarks are runtime state, never persisted or encoded (D20), so a relaunch re-baselines at the stored snapshot"
 reader = "the widget reads through the same type; the UI never touches FileManager"
 
 [stability_rules]
@@ -88,7 +88,7 @@ check = """
 
 [test_expectations]
 files = ["Tests/{Project}WatchRelayTests/Store/SnapshotStoreTests.swift"]
-rule = "the suite asserts the atomic replace, the protection attribute, the backup exclusion, deletion and the missing-file nil"
+rule = "the suite asserts the atomic replace, the protection attribute, the backup exclusion, deletion, forced unlink failure with nil on a fresh widget and app read, and the missing-file nil"
 
 [example]
 code = '''
@@ -127,9 +127,12 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
 
     public func load() throws -> WatchSnapshot? {
         let url = try fileURL()
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
-            return try codec.decodeSnapshot(Data(contentsOf: url))
+            let data = try Data(contentsOf: url)
+            guard data != Self.tombstone else { return nil }
+            return try codec.decodeSnapshot(data)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
         } catch {
             throw SnapshotStoreError.readFailed
         }
@@ -137,11 +140,20 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
 
     public func save(_ snapshot: WatchSnapshot) throws {
         let url = try fileURL()
+        do {
+            try replace(url, with: codec.encodeSnapshot(snapshot))
+        } catch {
+            throw SnapshotStoreError.writeFailed
+        }
+    }
+
+    private static let tombstone = Data("null".utf8)
+
+    private func replace(_ url: URL, with data: Data) throws {
         let fileManager = FileManager.default
         var staging = url.deletingLastPathComponent()
             .appending(path: "snapshot.json.\(UUID().uuidString).tmp")
         do {
-            let data = try codec.encodeSnapshot(snapshot)
             try data.write(to: staging, options: [.withoutOverwriting, .completeFileProtection])
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
@@ -162,11 +174,18 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
     }
 
     public func delete() throws {
+        try delete(removing: FileManager.default.removeItem(at:))
+    }
+
+    func delete(removing remove: (URL) throws -> Void) throws {
         let url = try fileURL()
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
         do {
-            try FileManager.default.removeItem(at: url)
+            try remove(url)
+        } catch CocoaError.fileNoSuchFile {
+            return
         } catch {
+            // Revoke the old bytes before the shell asks WidgetKit to read again.
+            try replace(url, with: Self.tombstone)
             throw SnapshotStoreError.writeFailed
         }
     }
