@@ -125,6 +125,10 @@ pub struct RuleListFilter<'a> {
 /// The longest `query` a listing searches for, so one call never lowercases more than this.
 const MAX_RULE_QUERY_BYTES: usize = 1024;
 
+fn nonblank(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// The validated search and paging part of a [`RuleListFilter`].
 struct RulePageQuery {
     needle: Option<String>,
@@ -134,17 +138,14 @@ struct RulePageQuery {
 
 impl RulePageQuery {
     fn from_filter(filter: &RuleListFilter<'_>) -> Result<Self> {
-        let needle = filter
-            .query
-            .map(str::trim)
-            .filter(|query| !query.is_empty())
+        let needle = nonblank(filter.query)
             .map(|query| {
                 if query.len() > MAX_RULE_QUERY_BYTES {
                     return Err(HachiError::InvalidArgument(format!(
                         "query is longer than the {MAX_RULE_QUERY_BYTES}-byte search limit"
                     )));
                 }
-                Ok(query.to_ascii_lowercase())
+                Ok(query.to_lowercase())
             })
             .transpose()?;
         let offset = filter.offset.unwrap_or(0);
@@ -165,7 +166,7 @@ impl RulePageQuery {
     /// Whether `text`, matched case-insensitively, holds the query.
     fn matches(&self, text: &str) -> bool {
         match &self.needle {
-            Some(needle) => text.to_ascii_lowercase().contains(needle),
+            Some(needle) => text.to_lowercase().contains(needle),
             None => true,
         }
     }
@@ -1294,7 +1295,13 @@ fn read_applicable_override(
     Ok(Some(doc))
 }
 
-/// Whether an applicable product override file exists for `rel_under_target`.
+enum ListingOverride {
+    Absent,
+    Unreadable,
+    Applicable { parsed: toml::Value, text: String },
+}
+
+/// Inspect the applicable product override for `rel_under_target`.
 ///
 /// Every regular file there counts, except an override with malformed `[metadata] binds` or
 /// a `_cross_target` override binding no active target. If read permission is withheld, the
@@ -1304,34 +1311,42 @@ fn read_applicable_override(
 /// Reaching the file is checked as for every read: a symlink on its path, or the file itself
 /// being one, is still refused, and a directory on its path that cannot be opened or searched
 /// still fails the listing.
-fn has_applicable_override(
+fn listing_override(
     app: Option<&QueryRoot>,
     target: &str,
     rel_under_target: &str,
     active_set: &BTreeSet<&str>,
-) -> Result<bool> {
+) -> Result<ListingOverride> {
     let Some(app) = app else {
-        return Ok(false);
+        return Ok(ListingOverride::Absent);
     };
     let rel = format!("product/overrides/{target}/{rel_under_target}");
     let Some((parent, name)) = app.parent_of(&rel)? else {
-        return Ok(false);
+        return Ok(ListingOverride::Absent);
     };
     if !parent.is_file(&name)? {
-        return Ok(false);
+        return Ok(ListingOverride::Absent);
     }
     let (file, len) = match parent.open_file(&name) {
         Ok(Some(found)) => found,
         // Replaced by something other than a regular file since it was found.
-        Ok(None) => return Ok(false),
-        Err(err) => return unopened_override_applies(err),
+        Ok(None) => return Ok(ListingOverride::Absent),
+        Err(err) => {
+            unopened_override_applies(err)?;
+            return Ok(ListingOverride::Unreadable);
+        }
     };
-    Ok(
-        read_text_capped(file, len, &app.path().join(&rel), MAX_QUERY_FILE_BYTES)
-            .ok()
-            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
-            .is_none_or(|parsed| RuleBindings::read(target, &parsed).applies(active_set)),
-    )
+    let Ok(text) = read_text_capped(file, len, &app.path().join(&rel), MAX_QUERY_FILE_BYTES) else {
+        return Ok(ListingOverride::Unreadable);
+    };
+    let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
+        return Ok(ListingOverride::Unreadable);
+    };
+    if RuleBindings::read(target, &parsed).applies(active_set) {
+        Ok(ListingOverride::Applicable { parsed, text })
+    } else {
+        Ok(ListingOverride::Absent)
+    }
 }
 
 /// Whether an override found as a regular file that then failed to open with
@@ -1462,10 +1477,7 @@ pub fn list_rules(
         None => active_targets.clone(),
     };
 
-    let cat_filter = filter
-        .category
-        .map(|c| c.trim().to_ascii_lowercase())
-        .filter(|c| !c.is_empty());
+    let cat_filter = nonblank(filter.category).map(str::to_lowercase);
     let active_set: BTreeSet<&str> = active_targets.iter().map(String::as_str).collect();
     let mut rules = Vec::new();
     let mut warnings = Warnings::new();
@@ -1502,9 +1514,19 @@ pub fn list_rules(
             let (_, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
             // Kept for every rule, the ones a filter drops below included.
             budget.charge(rel_under_target.len().saturating_add(effective_id.len()))?;
+            let product = listing_override(app, t, &rel_under_target, &active_set)?;
+            // Only search a second file as part of this summary if it will be deduplicated.
+            let extra = match &product {
+                ListingOverride::Applicable { parsed: ov, text }
+                    if page.needle.is_some()
+                        && effective_rule_id_from_toml(ov, &stem).1 == effective_id
+                        && same_path_override_shadowed(t, &parsed, ov, &active_set) =>
+                {
+                    Some(text.as_str())
+                }
+                _ => None,
+            };
             stack_rule_ids_by_rel.insert(rel_under_target.clone(), effective_id);
-
-            let overridden = has_applicable_override(app, t, &rel_under_target, &active_set)?;
             if let Some(summary) = build_rule_summary(
                 &parsed,
                 RuleBindings::for_listing(t, &parsed, &rel, &mut budget, &mut warnings)?,
@@ -1516,8 +1538,8 @@ pub fn list_rules(
                 &active_set,
                 cat_filter.as_deref(),
                 &page,
-                &text,
-                overridden,
+                &[&text, extra.unwrap_or_default()],
+                !matches!(product, ListingOverride::Absent),
             ) {
                 charge_rule_summary(&mut budget, &summary)?;
                 rules.push(summary);
@@ -1580,7 +1602,7 @@ pub fn list_rules(
                 &active_set,
                 cat_filter.as_deref(),
                 &page,
-                &text,
+                &[&text],
                 true,
             ) {
                 charge_rule_summary(&mut budget, &summary)?;
@@ -1604,8 +1626,8 @@ pub fn list_rules(
         pinned_version: ctx.resolved.version,
         active_targets: scope.active_targets,
         filter_target: target_trimmed.map(ToString::to_string),
-        filter_category: filter.category.map(|c| c.trim().to_string()),
-        filter_query: filter.query.map(|query| query.trim().to_string()),
+        filter_category: nonblank(filter.category).map(str::to_owned),
+        filter_query: nonblank(filter.query).map(str::to_owned),
         total,
         returned,
         has_more,
@@ -1619,11 +1641,26 @@ fn unreadable_rule_warning(rel: &str, error: &str) -> String {
     format!("rule file '{rel}' could not be read and was skipped: {error}")
 }
 
+/// Display includes the entire source line. Use only the parser message and position,
+/// falling back to a generic description for unbounded or quoted key names.
+fn rule_parse_error(text: &str, error: &toml::de::Error) -> String {
+    let message = error.message();
+    let description = if message.len() > 256
+        || message.starts_with("duplicate key")
+        || message.starts_with("dotted key")
+    {
+        "TOML syntax error"
+    } else {
+        message
+    };
+    format!("{description}{}", toml_error_position(text, error))
+}
+
 /// The warning for a rule TOML file that is not valid TOML, naming where the parser stopped.
 fn malformed_rule_warning(rel: &str, text: &str, error: &toml::de::Error) -> String {
     format!(
-        "rule file '{rel}' is not valid TOML and was skipped: {error}{}",
-        toml_error_position(text, error)
+        "rule file '{rel}' is not valid TOML and was skipped: {}",
+        rule_parse_error(text, error)
     )
 }
 
@@ -1658,7 +1695,7 @@ fn build_rule_summary(
     active_set: &BTreeSet<&str>,
     cat_filter: Option<&str>,
     page: &RulePageQuery,
-    content: &str,
+    contents: &[&str],
     has_product_override: bool,
 ) -> Option<RuleSummary> {
     let meta = parsed.get("metadata").and_then(|v| v.as_table());
@@ -1706,8 +1743,8 @@ fn build_rule_summary(
     };
 
     if let Some(filter) = cat_filter {
-        let path_lower = rel_under_target.to_ascii_lowercase();
-        let cat_lower = meta_category.to_ascii_lowercase();
+        let path_lower = rel_under_target.to_lowercase();
+        let cat_lower = meta_category.to_lowercase();
         if !cat_lower.contains(filter) && !path_lower.contains(filter) {
             return None;
         }
@@ -1722,9 +1759,9 @@ fn build_rule_summary(
             meta_category.as_str(),
             rel_under_target,
             display_path,
-            content,
         ]
         .into_iter()
+        .chain(contents.iter().copied())
         .any(|text| page.matches(text))
     {
         return None;
@@ -1924,23 +1961,42 @@ pub fn get_rule(
     })
 }
 
-/// A rule file that could not be read or parsed while a lookup gathered its candidates, so it
-/// never became one (see [`select_rule`]); named when the lookup finds no matching rule, so a
-/// broken file is reported as such instead of as a missing rule.
-struct UnusableRuleFile {
-    source: &'static str,
-    /// Path of the file under its query root (stack or app).
-    rel: String,
-    /// The listing's spelling of the file: `<target>/...` for a stack rule, the
-    /// `product/overrides/<target>/...` path for an override.
-    display_path: String,
-    /// The file stem, the last spelling a lookup accepts for it.
-    stem: String,
-    /// Why the file was skipped: its parse error, or none when it could not be read.
-    parse_error: Option<String>,
-    /// Where in the file the parse error was, as [`toml_error_position`] reads it (empty for a
-    /// file that could not be read).
-    error_position: String,
+/// Only matching broken files are relevant, and only if no usable candidate wins.
+#[derive(Default)]
+struct SkippedRules {
+    shown: Vec<String>,
+    total: usize,
+}
+
+impl SkippedRules {
+    fn record(
+        &mut self,
+        budget: &mut ResponseBudget,
+        query: &str,
+        path: &str,
+        under_target: &str,
+        reason: impl FnOnce() -> String,
+    ) -> Result<()> {
+        if query != path
+            && query != under_target
+            && query != rel_below(under_target, "design-rules")
+            && query != file_stem_string(path)
+        {
+            return Ok(());
+        }
+        self.total += 1;
+        if self.shown.len() < MAX_LISTED_CANDIDATES {
+            let source = if path.starts_with("product/overrides/") {
+                "product-override"
+            } else {
+                "stack"
+            };
+            let diagnostic = format!("'{path}' ({source}, {})", reason());
+            budget.charge(diagnostic.len())?;
+            self.shown.push(diagnostic);
+        }
+        Ok(())
+    }
 }
 
 /// Gather the rule files of `target` (stack rules and Check-15 product overrides) and select the
@@ -1962,7 +2018,7 @@ fn select_rule(
 ) -> Result<RuleCandidate> {
     let app = ctx.app.as_ref();
     let mut candidates = Vec::new();
-    let mut unusable: Vec<UnusableRuleFile> = Vec::new();
+    let mut skipped = SkippedRules::default();
     let mut stack_rule_ids_by_rel: BTreeMap<String, String> = BTreeMap::new();
 
     // 1. Gather stack rules for this target.
@@ -1977,28 +2033,18 @@ fn select_rule(
         let content = match ctx.stack.read(&rel) {
             Ok(content) => content,
             Err(_) => {
-                unusable.push(UnusableRuleFile {
-                    source: "stack",
-                    rel,
-                    display_path,
-                    stem,
-                    parse_error: None,
-                    error_position: String::new(),
-                });
+                skipped.record(budget, query_id, &rel, &rel_under_target, || {
+                    "it could not be read".to_string()
+                })?;
                 continue;
             }
         };
         let parsed = match toml::from_str::<toml::Value>(&content) {
             Ok(parsed) => parsed,
             Err(err) => {
-                unusable.push(UnusableRuleFile {
-                    source: "stack",
-                    rel,
-                    display_path,
-                    stem,
-                    error_position: toml_error_position(&content, &err),
-                    parse_error: Some(err.to_string()),
-                });
+                skipped.record(budget, query_id, &rel, &rel_under_target, || {
+                    format!("it is not valid TOML: {}", rule_parse_error(&content, &err))
+                })?;
                 continue;
             }
         };
@@ -2037,28 +2083,18 @@ fn select_rule(
         let content = match app.read(&rel) {
             Ok(content) => content,
             Err(_) => {
-                unusable.push(UnusableRuleFile {
-                    source: "product-override",
-                    display_path: rel.clone(),
-                    rel,
-                    stem,
-                    parse_error: None,
-                    error_position: String::new(),
-                });
+                skipped.record(budget, query_id, &rel, &rel_under_target, || {
+                    "it could not be read".to_string()
+                })?;
                 continue;
             }
         };
         let parsed = match toml::from_str::<toml::Value>(&content) {
             Ok(parsed) => parsed,
             Err(err) => {
-                unusable.push(UnusableRuleFile {
-                    source: "product-override",
-                    display_path: rel.clone(),
-                    rel,
-                    stem,
-                    error_position: toml_error_position(&content, &err),
-                    parse_error: Some(err.to_string()),
-                });
+                skipped.record(budget, query_id, &rel, &rel_under_target, || {
+                    format!("it is not valid TOML: {}", rule_parse_error(&content, &err))
+                })?;
                 continue;
             }
         };
@@ -2183,28 +2219,13 @@ fn select_rule(
     }
 
     // A file the lookup names but could not use is reported as broken, never as a missing rule.
-    let target_spelling = format!("{target}/{query_id}");
-    let broken: Vec<&UnusableRuleFile> = unusable
-        .iter()
-        .filter(|file| {
-            file.stem == query_id
-                || file.rel == query_id
-                || file.display_path == query_id
-                || file.display_path == target_spelling
-        })
-        .collect();
-    if !broken.is_empty() {
-        let shown = broken
-            .iter()
-            .map(|file| {
-                let reason = file.parse_error.as_deref().map_or_else(
-                    || "it could not be read".to_string(),
-                    |error| format!("it is not valid TOML: {error}{}", file.error_position),
-                );
-                format!("'{}' ({}, {reason})", file.display_path, file.source)
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+    if skipped.total > 0 {
+        if skipped.total > skipped.shown.len() {
+            skipped
+                .shown
+                .push(format!("and {} more", skipped.total - skipped.shown.len()));
+        }
+        let shown = skipped.shown.join(", ");
         return Err(HachiError::InvalidManifest(format!(
             "rule '{query_id}' under active target '{target}' exists but was skipped: {shown}; fix that rule file, then retry (call hachi_list_rules for the rules that do parse)"
         )));
@@ -2410,7 +2431,7 @@ pub fn get_folder_structure(
     let available_files: Vec<String> = available_set.into_iter().collect();
 
     let cat_filter = category
-        .map(|c| c.trim().to_ascii_lowercase())
+        .map(|c| c.trim().to_lowercase())
         .filter(|c| !c.is_empty());
 
     let mut documents = Vec::new();
@@ -2523,15 +2544,15 @@ fn matches_category_filter(rel: &str, rel_under_fs: &str, filter: Option<&str>) 
     let Some(filter) = filter else {
         return true;
     };
-    let stem = file_stem_string(rel).to_ascii_lowercase();
-    let path_lower = rel_under_fs.to_ascii_lowercase();
+    let stem = file_stem_string(rel).to_lowercase();
+    let path_lower = rel_under_fs.to_lowercase();
     stem == filter || path_lower.contains(filter)
 }
 
 /// `normalized` with the target (or product-override) prefix a `resolved_path` starts with
 /// removed, validated again so the remainder is as safe as a caller-supplied path.
 ///
-/// `/`-separated prefixes are matched exactly: `<target>/...` and
+/// `/`-separated prefixes are matched exactly: a target followed by a template root, and
 /// `product/overrides/<target>/...` are the two spellings this tool returns as `resolved_path`.
 fn strip_template_root_prefix(target: &str, normalized: &str) -> Result<String> {
     let override_prefix = format!("product/overrides/{target}/");
@@ -2539,8 +2560,12 @@ fn strip_template_root_prefix(target: &str, normalized: &str) -> Result<String> 
         return normalize_relative_input(rest);
     }
     match normalized.strip_prefix(&format!("{target}/")) {
-        Some(rest) => normalize_relative_input(rest),
-        None => Ok(normalized.to_string()),
+        Some(rest)
+            if rest.starts_with("code-structures/") || rest.starts_with("comment-structures/") =>
+        {
+            normalize_relative_input(rest)
+        }
+        _ => Ok(normalized.to_string()),
     }
 }
 
@@ -2751,6 +2776,7 @@ pub fn get_compliance_checklist(
         &mut budget,
     )? {
         let content = ctx.stack.read(&rel)?;
+        budget.charge_all(["stack", &rel, &content])?;
         documents.push(ComplianceDoc {
             source: "stack".to_string(),
             path: rel,
@@ -2764,6 +2790,7 @@ pub fn get_compliance_checklist(
     if let Some(app) = ctx.app.as_ref()
         && let Some(content) = app.read_optional(&prod_comp_rel)?
     {
+        budget.charge_all(["product", &prod_comp_rel, &content])?;
         documents.push(ComplianceDoc {
             source: "product".to_string(),
             path: prod_comp_rel,
@@ -2777,17 +2804,14 @@ pub fn get_compliance_checklist(
         )));
     }
 
-    let cat_filter = filter
-        .category
-        .map(|c| c.trim().to_ascii_lowercase())
-        .filter(|c| !c.is_empty());
-    let query_filter = filter
-        .query
-        .map(str::trim)
-        .filter(|q| !q.is_empty())
-        .map(str::to_ascii_lowercase);
-    let (documents, warnings) =
-        narrow_compliance_documents(documents, cat_filter.as_deref(), query_filter.as_deref());
+    let cat_filter = nonblank(filter.category).map(str::to_lowercase);
+    let query_filter = nonblank(filter.query).map(str::to_lowercase);
+    let (documents, warnings) = narrow_compliance_documents(
+        documents,
+        cat_filter.as_deref(),
+        query_filter.as_deref(),
+        &mut budget,
+    )?;
     if documents.is_empty() {
         let mut asked = Vec::new();
         if let Some(cat) = &cat_filter {
@@ -2802,19 +2826,11 @@ pub fn get_compliance_checklist(
         )));
     }
 
-    // Only what this call returns is charged: a filtered-out document is never serialized.
-    budget.charge_all(
-        documents
-            .iter()
-            .flat_map(|doc| [doc.source.as_str(), &doc.path, &doc.content]),
-    )?;
-    budget.charge_all(warnings.iter().map(String::as_str))?;
-
     Ok(ComplianceChecklistResponse {
         pinned_version: ctx.resolved.version,
         target: target.to_string(),
-        filter_category: filter.category.map(|c| c.trim().to_string()),
-        filter_query: filter.query.map(|q| q.trim().to_string()),
+        filter_category: nonblank(filter.category).map(str::to_owned),
+        filter_query: nonblank(filter.query).map(str::to_owned),
         documents,
         warnings,
     })
@@ -2835,12 +2851,12 @@ fn narrow_compliance_documents(
     documents: Vec<ComplianceDoc>,
     category: Option<&str>,
     query: Option<&str>,
-) -> (Vec<ComplianceDoc>, Vec<String>) {
+    budget: &mut ResponseBudget,
+) -> Result<(Vec<ComplianceDoc>, Vec<String>)> {
     let Some(category) = category else {
-        // A query alone narrows tables across every section; the section/prose filtering is the
-        // category's job, so a query-only call keeps the document's prose.
+        // A query alone narrows tables across every section.
         if query.is_none() {
-            return (documents, Vec::new());
+            return Ok((documents, Vec::new()));
         }
         let narrowed = documents
             .into_iter()
@@ -2849,7 +2865,7 @@ fn narrow_compliance_documents(
                     .map(|content| ComplianceDoc { content, ..doc })
             })
             .collect();
-        return (narrowed, Vec::new());
+        return Ok((narrowed, Vec::new()));
     };
 
     let mut kept = Vec::new();
@@ -2866,12 +2882,14 @@ fn narrow_compliance_documents(
         if let Some(query) = query {
             asked.push_str(&format!(" and query '{query}'"));
         }
-        warnings.push(format!(
+        let warning = format!(
             "compliance document '{}' has no section or table row matching {asked}",
             doc.path
-        ));
+        );
+        budget.charge(warning.len())?;
+        warnings.push(warning);
     }
-    (kept, warnings)
+    Ok((kept, warnings))
 }
 
 /// Split markdown into sections at its headings, the text before the first heading included when
@@ -2893,8 +2911,12 @@ fn narrow_markdown_sections(
         heading: None,
         body: Vec::new(),
     };
+    let mut fenced = false;
     for line in content.lines() {
-        if line.trim_start().starts_with('#') {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        if !fenced && line.trim_start().starts_with('#') {
             sections.push(current);
             current = Section {
                 heading: Some(line),
@@ -2912,14 +2934,16 @@ fn narrow_markdown_sections(
         let body = section.body.join("\n");
         let holds_category = section
             .heading
-            .is_some_and(|heading| heading.to_ascii_lowercase().contains(category))
-            || body.to_ascii_lowercase().contains(category);
+            .is_some_and(|heading| heading.to_lowercase().contains(category))
+            || body.to_lowercase().contains(category);
         // The text before the first heading is an introduction: it only matches by its body.
         if !holds_category {
             continue;
         }
+        let Some(narrowed_body) = narrow_markdown_tables(&body, query) else {
+            continue;
+        };
         matched += 1;
-        let narrowed_body = narrow_markdown_tables(&body, query);
         if let Some(heading) = section.heading {
             if !out.is_empty() {
                 out.push('\n');
@@ -2927,10 +2951,8 @@ fn narrow_markdown_sections(
             out.push_str(heading);
             out.push('\n');
         }
-        if let Some(narrowed_body) = narrowed_body {
-            out.push_str(&narrowed_body);
-            out.push('\n');
-        }
+        out.push_str(narrowed_body.trim_end_matches('\n'));
+        out.push('\n');
     }
     let kept = !out.trim().is_empty();
     (kept.then_some(out.trim_end().to_string()), matched)
@@ -2955,6 +2977,9 @@ fn narrow_markdown_tables(body: &str, query: Option<&str>) -> Option<String> {
         fn write(&self, out: &mut String) {
             if self.rows.is_empty() {
                 return;
+            }
+            if !out.is_empty() {
+                out.push('\n');
             }
             for line in self.header.iter().chain(&self.separator).chain(&self.rows) {
                 out.push_str(line);
@@ -2982,7 +3007,7 @@ fn narrow_markdown_tables(body: &str, query: Option<&str>) -> Option<String> {
             table.separator = Some(line);
             continue;
         }
-        if line.to_ascii_lowercase().contains(query) {
+        if line.to_lowercase().contains(query) {
             table.rows.push(line);
         }
     }
@@ -3003,7 +3028,9 @@ fn is_markdown_separator_row(row: &str) -> bool {
 /// Tool 7: `hachi_run_gates(repo_path, gate)`, where `gate` is exactly one of the gate names
 /// [`run_named_gate`] dispatches.
 pub fn run_gates(repo_path: &Path, gate: &str, offline: bool) -> Result<GateOutput> {
+    crate::gates::check_cancelled()?;
     let resolved = resolve_repo_and_stack(repo_path, offline)?;
+    crate::gates::check_cancelled()?;
     run_named_gate(&resolved, gate, offline)
 }
 
@@ -3188,8 +3215,11 @@ mod tests {
             })
         };
         for _ in 0..3000 {
-            match has_applicable_override(Some(&app), ARBITER, "design-rules/r.toml", &active) {
-                Ok(applies) => assert!(!applies, "an override binding no active target applied"),
+            match listing_override(Some(&app), ARBITER, "design-rules/r.toml", &active) {
+                Ok(found) => assert!(
+                    matches!(found, ListingOverride::Absent),
+                    "an override binding no active target applied"
+                ),
                 // Refused as a symlink, or given up on while it kept being swapped.
                 Err(err) => assert!(
                     err.to_string().contains("symlink") || err.to_string().contains("changed"),
@@ -4312,13 +4342,14 @@ mod tests {
         // A blank query is no filter at all.
         let blank = RuleListFilter {
             query: Some("  "),
-            category: None,
+            category: Some("  "),
             offset: None,
             limit: None,
         };
         let all = list_rules(&repo, None, &blank, true).expect("blank query");
         assert_eq!(all.total, 6, "a blank query narrows nothing");
-        assert_eq!(all.filter_query.as_deref(), Some(""));
+        assert_eq!(all.filter_query, None);
+        assert_eq!(all.filter_category, None);
         fs::remove_dir_all(&base).expect("cleanup");
     }
 
@@ -4510,12 +4541,160 @@ mod tests {
         // ...and so does one naming the broken product override by its path.
         let err = get_rule(&repo, "rust-backend", "organization/over-broken.toml", true)
             .expect_err("broken override");
-        assert!(err.to_string().contains("over-broken.toml"), "{err}");
+        assert!(matches!(err, HachiError::InvalidManifest(_)), "{err}");
+        let err = get_rule(
+            &repo,
+            "rust-backend",
+            "design-rules/organization/over-broken.toml",
+            true,
+        )
+        .expect_err("broken override by target-relative path");
+        assert!(matches!(err, HachiError::InvalidManifest(_)), "{err}");
 
         // A rule that is missing everywhere keeps the plain not-found answer.
         let err = get_rule(&repo, "rust-backend", "no-such-rule", true).expect_err("missing");
         assert!(matches!(err, HachiError::NotFound(_)), "{err}");
         fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn broken_rule_diagnostics_are_bounded_and_charged() {
+        for text in [
+            "private_key = 1\nprivate_key = 2",
+            "private_key = 1\nprivate_key.child = 2",
+        ] {
+            let err = toml::from_str::<toml::Value>(text).unwrap_err();
+            let diagnostic = rule_parse_error(text, &err);
+            assert!(!diagnostic.contains("private_key"), "{diagnostic}");
+            assert!(diagnostic.contains("line 2"), "{diagnostic}");
+        }
+        let mut spent = ResponseBudget {
+            used: MAX_QUERY_RESPONSE_BYTES,
+        };
+        let mut skipped = SkippedRules::default();
+        assert!(
+            skipped
+                .record(
+                    &mut spent,
+                    "bad",
+                    "t/design-rules/bad.toml",
+                    "design-rules/bad.toml",
+                    || "error".into()
+                )
+                .is_err()
+        );
+        assert!(
+            Warnings::new()
+                .push(
+                    &mut ResponseBudget {
+                        used: MAX_QUERY_RESPONSE_BYTES
+                    },
+                    "error".into()
+                )
+                .is_err()
+        );
+
+        let base = scratch("bad-candidates");
+        let repo = legacy_query_app(&base, REGISTRY, ACTIVE_PRODUCT, &[]);
+        let rules = repo.join(".code-generation-config/stack/rust-backend/design-rules");
+        for i in 0..MAX_LISTED_CANDIDATES + 2 {
+            write(&rules.join(format!("{i}/bad.toml")), "invalid = [");
+        }
+        let err = get_rule(&repo, "rust-backend", "bad", true)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err.matches("/bad.toml").count(), MAX_LISTED_CANDIDATES);
+        assert!(err.contains("and 2 more"));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn deduplicated_overrides_are_searchable_with_unicode_filters() {
+        let base = scratch("override-query");
+        let path = "rust-backend/design-rules/org/sample.toml";
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            ACTIVE_PRODUCT,
+            &[(path, "[metadata]\nrule_id='sample'\ncategory='SÉCURITÉ'\n")],
+        );
+        let product = repo
+            .join(".code-generation-config/product/overrides")
+            .join(path);
+        write(
+            &product,
+            "[metadata]\nrule_id='sample'\n[rule]\nname='ZÜRICH'\n",
+        );
+        let filter = RuleListFilter {
+            query: Some("zürich"),
+            category: Some("sécurité"),
+            ..Default::default()
+        };
+        let result = list_rules(&repo, None, &filter, true).unwrap();
+        assert_eq!(listed_ids(&result), ["sample"]);
+        assert_eq!(result.rules[0].source, "stack");
+        write(
+            &product,
+            "[metadata]\nrule_id='different'\n[rule]\nname='ZÜRICH'\n",
+        );
+        let result = list_rules(&repo, None, &search("zürich"), true).unwrap();
+        assert_eq!(listed_ids(&result), ["different"]);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn compliance_counts_filtered_out_files_and_omits_blank_filters() {
+        let base = scratch("compliance-gather");
+        let repo = compliance_query_app(&base);
+        let result = get_compliance_checklist(
+            &repo,
+            "rust-backend",
+            &ComplianceFilter {
+                category: Some("  "),
+                query: Some("\t"),
+            },
+            true,
+        )
+        .unwrap();
+        assert!(result.filter_query.is_none() && result.filter_category.is_none());
+        let config = repo.join(".code-generation-config");
+        let dir = config.join("stack/rust-backend/compliance-test-prompts-for-llm-agent");
+        let text = "x".repeat(MAX_QUERY_FILE_BYTES as usize);
+        for i in 0..3 {
+            write(&dir.join(format!("{i}.md")), &text);
+        }
+        write(&config.join("product/compliance/rust-backend.md"), &text);
+        let err = get_compliance_checklist(
+            &repo,
+            "rust-backend",
+            &ComplianceFilter {
+                category: None,
+                query: Some("audit"),
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, HachiError::InvalidArgument(_)) && err.to_string().contains("byte limit")
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn markdown_filters_keep_fenced_headings_and_separate_tables() {
+        let doc = "# Équipe\n```sh\n# comment\n```\n| A |\n|---|\n| ÉTÉ |\n\n| B |\n|---|\n| été |\n# Équipe two\nno row";
+        let (whole, _) = narrow_markdown_sections(doc, "équipe", None);
+        assert!(whole.unwrap().contains("```sh\n# comment\n```"));
+        let (filtered, count) = narrow_markdown_sections(doc, "équipe", Some("été"));
+        assert_eq!(count, 1);
+        assert_eq!(
+            filtered.unwrap(),
+            "# Équipe\n| A |\n|---|\n| ÉTÉ |\n\n| B |\n|---|\n| été |"
+        );
+        assert_eq!(
+            narrow_markdown_sections(doc, "équipe", Some("missing")),
+            (None, 0)
+        );
     }
 
     #[test]

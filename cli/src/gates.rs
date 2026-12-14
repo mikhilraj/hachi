@@ -18,7 +18,7 @@ use crate::proc::{
     self, BoundedOutput, DEFAULT_TIMEOUT_SECS, ENV_GATE_TIMEOUT_SECS, ENV_GIT_TIMEOUT_SECS,
     MAX_OUTPUT_BYTES, clear_git_repo_env, hold_termination, run_command_bounded, timeout_from_env,
 };
-use crate::python::discover_python;
+use crate::python::discover_python_cancellable;
 
 /// Environment variable passed to repo scripts so they read stack files from the resolved stack.
 pub const ENV_STACK_ROOT: &str = "HACHI_STACK_ROOT";
@@ -282,6 +282,7 @@ struct SealedScript {
 impl SealedScript {
     /// Seal the script `name` of the stack directory `folder`, returning it with its bytes.
     fn seal(resolved: &ResolvedStack, folder: &str, name: &str) -> Result<(Self, Vec<u8>)> {
+        check_cancelled()?;
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let shown = resolved.stack_root.join(folder).join(name);
         let missing = || HachiError::NotFound(format!("missing {name} at {}", shown.display()));
@@ -304,6 +305,7 @@ impl SealedScript {
             return Err(too_large());
         }
 
+        check_cancelled()?;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -355,6 +357,7 @@ impl SealedScript {
                 copy.set_permissions(permissions)
             })
             .map_err(|e| HachiError::io(&sealed.path, e))?;
+        check_cancelled()?;
         Ok((sealed, bytes))
     }
 }
@@ -430,6 +433,14 @@ fn active_gate_cancel() -> Option<Arc<AtomicBool>> {
     })
 }
 
+pub(crate) fn check_cancelled() -> Result<()> {
+    if active_gate_cancel().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        Err(HachiError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
 /// Outcome of one gate subprocess, distinct from a timeout so a cancelled run is not reported
 /// as a timed-out gate.
 enum GateCommand {
@@ -494,7 +505,8 @@ pub fn run_check_config(
     let supports_stack_root = contains(&bytes, b"--stack-root");
     let offline = is_offline(offline_flag);
 
-    let runner = discover_python()?;
+    let runner = discover_python_cancellable(active_gate_cancel().as_deref())?;
+    check_cancelled()?;
     let mut cmd = runner.command_for_script(&script.path, offline);
     cmd.current_dir(&resolved.repo_root);
     isolate_gate_env(&mut cmd);
@@ -604,6 +616,7 @@ pub fn run_repo_script(
 
     let top_level = ensure_work_tree_is_the_project(resolved, gate_name)?;
 
+    check_cancelled()?;
     let mut cmd = Command::new("bash");
     cmd.arg(&script.path)
         .args(extra_args)
@@ -906,6 +919,17 @@ mod tests {
             app_dir: None,
             stack_dir: Arc::new(Dir::open(&stack).expect("open the stack")),
         };
+        {
+            let _scope = CancelScope::enter(Arc::new(AtomicBool::new(true)));
+            assert!(matches!(
+                run_check_config(&resolved, false, false, None, true),
+                Err(HachiError::Cancelled)
+            ));
+            assert!(matches!(
+                run_repo_script(&resolved, "boundaries", "missing.sh", &[]),
+                Err(HachiError::Cancelled)
+            ));
+        }
         let (sealed, bytes) =
             SealedScript::seal(&resolved, "scripts", "check_config.py").expect("seal");
         assert_eq!(bytes, checked);

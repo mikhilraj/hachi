@@ -10313,7 +10313,7 @@ fn mcp_list_rules_warns_about_a_malformed_rule_and_lookup_reports_it() {
     let rules = app.join(".code-generation-config/stack/rust-backend/design-rules");
     write_file(
         &rules.join("contracts/broken.toml"),
-        "[metadata]\nrule_id = \"broken\n",
+        &format!("private_value = \"hidden-{}\n", "x".repeat(1_900_000)),
     );
     let repo = app.display().to_string();
     let mut session = McpSession::spawn(|_| {});
@@ -10323,6 +10323,8 @@ fn mcp_list_rules_warns_about_a_malformed_rule_and_lookup_reports_it() {
         json!({ "repo_path": repo, "target": "rust-backend" }),
     ));
     assert_eq!(listed["total"], 5, "{listed}");
+    assert!(!listed.to_string().contains("hidden-"));
+    assert!(listed.to_string().len() < 10_000);
     let warnings = listed["warnings"].as_array().expect("warnings");
     assert!(
         warnings.iter().any(|warning| {
@@ -10334,7 +10336,7 @@ fn mcp_list_rules_warns_about_a_malformed_rule_and_lookup_reports_it() {
 
     let lookup = session.call(
         "hachi_get_rule",
-        json!({ "repo_path": repo, "target": "rust-backend", "rule_id": "broken" }),
+        json!({ "repo_path": repo, "target": "rust-backend", "rule_id": "contracts/broken.toml" }),
     );
     assert_eq!(lookup["result"]["isError"], true, "{lookup}");
     assert!(
@@ -10342,6 +10344,8 @@ fn mcp_list_rules_warns_about_a_malformed_rule_and_lookup_reports_it() {
             && tool_text(&lookup).contains("not valid TOML"),
         "{lookup}"
     );
+    assert!(!tool_text(&lookup).contains("hidden-"));
+    assert!(tool_text(&lookup).len() < 1024);
     // A missing rule still says it is missing.
     let missing = session.call(
         "hachi_get_rule",
@@ -10426,6 +10430,13 @@ fn mcp_compliance_checklist_narrows_sections_and_rows() {
         "{none}"
     );
 
+    let no_rows = session.call(
+        "hachi_get_compliance_checklist",
+        json!({ "repo_path": repo, "target": "rust-backend", "category": "security", "query": "backend-layers" }),
+    );
+    assert_eq!(no_rows["result"]["isError"], true);
+    assert!(tool_text(&no_rows).contains("not found"));
+
     // The schema advertises both filters.
     let tools = session.request(json!({ "jsonrpc": "2.0", "id": 99, "method": "tools/list" }));
     let schema = tools["result"]["tools"]
@@ -10449,6 +10460,15 @@ fn mcp_get_template_round_trips_its_resolved_path() {
     write_query_ux_app(&app);
     let repo = app.display().to_string();
     let mut session = McpSession::spawn(|_| {});
+
+    let root = app.join(".code-generation-config/stack/rust-backend/code-structures");
+    write_file(&root.join("rust-backend/foo.rs"), "nested");
+    write_file(&root.join("foo.rs"), "top");
+    let nested = tool_payload(&session.call(
+        "hachi_get_template",
+        json!({"repo_path": repo, "target": "rust-backend", "path": "rust-backend/foo.rs"}),
+    ));
+    assert_eq!(nested["content"], "nested");
 
     let first = tool_payload(&session.call(
         "hachi_get_template",
@@ -10486,17 +10506,18 @@ fn mcp_get_template_round_trips_its_resolved_path() {
 
 #[test]
 fn mcp_help_states_the_command_reads_no_repository_and_commands_keep_repo_dir() {
-    let help = Command::new(hachi_bin())
-        .args(["mcp", "--help"])
-        .env_remove("HACHI_LOCAL_PATH")
-        .output()
-        .expect("run hachi mcp --help");
-    assert!(help.status.success());
-    let text = String::from_utf8_lossy(&help.stdout);
-    // No repository option is offered on `mcp`, in either spelling.
-    assert!(!text.contains("--repo-dir"), "{text}");
-    assert!(!text.contains("--offline"), "{text}");
-    assert!(text.contains("repo_path"), "{text}");
+    for args in [["mcp", "--help"], ["help", "mcp"]] {
+        let help = Command::new(hachi_bin())
+            .args(args)
+            .output()
+            .expect("mcp help");
+        assert!(help.status.success());
+        let text = String::from_utf8_lossy(&help.stdout);
+        assert!(text.contains("Usage: hachi mcp"), "{text}");
+        assert!(!text.contains("--repo-dir"), "{text}");
+        assert!(text.contains("--offline"), "{text}");
+        assert!(text.contains("repo_path"), "{text}");
+    }
 
     // The commands that read a repository still document --repo-dir, and its old placement
     // before the subcommand is still accepted (with no other argument this is a usage error,
@@ -10631,6 +10652,11 @@ fn read_mcp_line(
     limit: std::time::Duration,
 ) -> Option<String> {
     use std::os::fd::AsRawFd;
+    if reader.buffer().contains(&b'\n') {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("buffered response");
+        return Some(line);
+    }
     let mut pollfd = libc::pollfd {
         fd: reader.get_ref().as_raw_fd(),
         events: libc::POLLIN,
@@ -10681,10 +10707,13 @@ fn ping_returns_while_a_slow_gate_is_still_running() {
     fs::create_dir_all(&signals).expect("mkdir signals");
     write_legacy_app(
         &app,
-        &[(
-            "check_boundaries.sh",
-            "#!/usr/bin/env bash\ntouch \"$HACHI_TEST_GATE_SIGNAL_DIR/started\"\nwhile [ ! -e \"$HACHI_TEST_GATE_SIGNAL_DIR/release\" ]; do sleep 0.05; done\necho done\n",
-        )],
+        &[
+            (
+                "check_boundaries.sh",
+                "#!/usr/bin/env bash\ntouch \"$HACHI_TEST_GATE_SIGNAL_DIR/started\"\nwhile [ ! -e \"$HACHI_TEST_GATE_SIGNAL_DIR/release\" ]; do sleep 0.05; done\necho done\n",
+            ),
+            ("check_module_files.sh", "echo quick\n"),
+        ],
     );
     run_git(&app, &["init", "--quiet"]);
 
@@ -10704,6 +10733,12 @@ fn ping_returns_while_a_slow_gate_is_still_running() {
         }
     });
     writeln!(stdin, "{gate}").expect("write gate");
+    let mut quick = gate.clone();
+    quick["params"]["arguments"]["gate"] = json!("module-files");
+    for id in 3..9 {
+        quick["id"] = json!(id);
+        writeln!(stdin, "{quick}").expect("write quick gate");
+    }
     stdin.flush().expect("flush gate");
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -10714,6 +10749,17 @@ fn ping_returns_while_a_slow_gate_is_still_running() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+
+    let mut ids = Vec::new();
+    for _ in 3..9 {
+        let line = read_mcp_line(&mut reader, std::time::Duration::from_secs(5))
+            .expect("quick gate blocked behind the slow gate");
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        ids.push(reply["id"].as_i64().unwrap());
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, [3, 4, 5, 6, 7, 8]);
 
     let ping = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" });
     let sent = std::time::Instant::now();
@@ -10843,6 +10889,124 @@ fn cancelling_a_gate_kills_its_process_group_and_skips_the_response() {
     drop(stdin);
     let mut child = session.child.take().expect("child");
     assert!(child.wait().expect("wait mcp").success());
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_and_broken_stdout_stop_an_interpreter_probe_with_stdin_open() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    for broken_pipe in [false, true] {
+        let tmp = TempDir::new("mcp-probe");
+        let app = tmp.path().join("app");
+        write_legacy_app(&app, &[]);
+        write_file(
+            &app.join(".code-generation-config/stack/scripts/check_config.py"),
+            "# --stack-root\n",
+        );
+        let probe = tmp.path().join("probe");
+        let marker = tmp.path().join("pid");
+        write_file(
+            &probe,
+            "#!/bin/sh\necho $$ > \"$PROBE_PID\"\nexec sleep 30\n",
+        );
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o700)).unwrap();
+        let (mut session, mut stdin, mut reader) = McpChild::spawn(|cmd| {
+            cmd.env("HACHI_PYTHON", &probe).env("PROBE_PID", &marker);
+        });
+        mcp_handshake(&mut stdin, &mut reader);
+        let gate = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"hachi_run_gates","arguments":{"repo_path":app,"gate":"check"}}});
+        writeln!(stdin, "{gate}").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(&marker)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "probe did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        if broken_pipe {
+            drop(reader);
+            let quick = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"hachi_project_context","arguments":{"repo_path":app}}});
+            write!(stdin, "{quick}\n{{").unwrap();
+            let child = session.child.as_mut().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(!status.success());
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "still waiting for stdin after a failed write"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        } else {
+            let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+            writeln!(stdin, "{cancel}").unwrap();
+        }
+        assert!(wait_until_dead(pid), "interpreter probe survived");
+        drop(stdin);
+        let status = session.child.take().unwrap().wait().unwrap();
+        assert_eq!(status.success(), !broken_pipe);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn late_batch_cancellation_drops_a_finished_sibling_and_repeated_ids_do_not_run() {
+    use std::time::{Duration, Instant};
+    let tmp = TempDir::new("batch-cancel");
+    let app = tmp.path().join("app");
+    write_legacy_app(
+        &app,
+        &[(
+            "check_boundaries.sh",
+            "echo run >> runs\nwhile [ ! -f release ]; do sleep 0.05; done\n",
+        )],
+    );
+    run_git(&app, &["init", "--quiet"]);
+    let (mut session, mut stdin, mut reader) = McpChild::spawn(|cmd| {
+        cmd.env("HACHI_GATE_TIMEOUT_SECS", "15");
+    });
+    let init =
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":init_params("2025-03-26")});
+    let gate = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"hachi_run_gates","arguments":{"repo_path":app,"gate":"boundaries"}}});
+    let fast = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"hachi_project_context","arguments":{"repo_path":app}}});
+    let mut read = || -> Value {
+        let line = read_mcp_line(&mut reader, Duration::from_secs(5)).expect("response");
+        serde_json::from_str(&line).unwrap()
+    };
+    writeln!(stdin, "{init}").unwrap();
+    assert_eq!(read()["result"]["protocolVersion"], "2025-03-26");
+    writeln!(stdin, "[{gate},{gate}]").unwrap();
+    assert_eq!(read()["error"]["code"], -32600);
+    writeln!(stdin, "[{fast},{gate}]").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !app.join("runs").is_file() {
+        assert!(Instant::now() < deadline, "gate did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+    writeln!(stdin, "{cancel}\n{gate}").unwrap();
+    assert_eq!(read()["error"]["code"], -32600);
+    write_file(&app.join("release"), "");
+    let result = read();
+    assert_eq!(result.as_array().unwrap().len(), 1);
+    assert_eq!(result[0]["id"], 2);
+    assert_eq!(result[0]["result"]["isError"], false);
+    drop(stdin);
+    assert!(session.child.take().unwrap().wait().unwrap().success());
+    assert_eq!(fs::read_to_string(app.join("runs")).unwrap(), "run\n");
 }
 
 #[cfg(unix)]

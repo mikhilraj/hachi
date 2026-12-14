@@ -24,6 +24,7 @@ pub const ENV_GIT_TIMEOUT_SECS: &str = "HACHI_GIT_TIMEOUT_SECS";
 const TIMEOUT_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
 /// How often a cancellable wait rechecks its flag while a child produces no output.
+#[cfg(unix)]
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Git repository-context environment variables a caller's git hook or worktree can export.
@@ -762,7 +763,13 @@ mod imp {
                     "this process is ending on a termination signal",
                 ));
             }
-            let child = cmd.spawn()?;
+            // On macOS, pipe creation and setting CLOEXEC are separate operations. Keep
+            // another supervised fork from inheriting a pipe during that window.
+            static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let child = {
+                let _lock = SPAWN.lock().unwrap_or_else(|err| err.into_inner());
+                cmd.spawn()?
+            };
             let registration = register(child.id());
             // `_in_flight` is left first, then `blocked` restores this thread's signal mask.
             Ok((child, registration))
@@ -1373,6 +1380,47 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_quick_commands_finish_while_a_long_command_is_running() {
+        let start = std::sync::Barrier::new(7);
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let long = scope.spawn(|| {
+                start.wait();
+                run_command_bounded_cancellable(
+                    Command::new("sh").args(["-c", "sleep 15"]),
+                    Duration::from_secs(10),
+                    1024,
+                    &cancel,
+                )
+                .expect("long command")
+            });
+            let quick: Vec<_> = (0..6)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        run_command_bounded(
+                            Command::new("sh").args(["-c", "printf ok"]),
+                            Duration::from_secs(3),
+                            1024,
+                        )
+                    })
+                })
+                .collect();
+            let results: Vec<_> = quick
+                .into_iter()
+                .map(|child| child.join().unwrap())
+                .collect();
+            cancel.store(true, Ordering::SeqCst);
+            assert!(long.join().unwrap().cancelled);
+            for result in results {
+                let out = result.expect("quick command");
+                assert!(out.status.success() && !out.timed_out);
+                assert_eq!(out.stdout, b"ok");
+            }
+        });
+    }
+
+    #[test]
     fn completed_command_reports_exit_status_and_both_streams() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "printf out; printf err >&2; exit 3"]);
@@ -1531,51 +1579,41 @@ mod tests {
 
     #[test]
     fn a_child_reaped_elsewhere_is_never_signalled() {
-        // A host that ignores SIGCHLD has the kernel reap each child as it exits, so `waitid`
-        // then answers ECHILD. That disposition is process-wide, so it is set in a forked child
-        // alone, which runs a shell that exits at once and leaves a descendant in its process
-        // group, not holding the output streams. Signalling the group (or the reaped PID) could
-        // reach unrelated processes once those numbers are reused, so neither may happen.
+        // SIGCHLD is process-wide. Use a fresh test process so it cannot inherit a
+        // locked spawn mutex from another test thread across a bare fork.
+        const CHILD: &str = "HACHI_TEST_IGNORE_SIGCHLD";
+        if env::var_os(CHILD).is_none() {
+            let mut cmd = Command::new(env::current_exe().expect("test executable"));
+            cmd.args([
+                "--exact",
+                "proc::tests::a_child_reaped_elsewhere_is_never_signalled",
+                "--nocapture",
+            ])
+            .env(CHILD, "1");
+            let out = run_command_bounded(&mut cmd, Duration::from_secs(60), MAX_OUTPUT_BYTES)
+                .expect("isolated test");
+            assert!(
+                out.status.success() && !out.timed_out,
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            return;
+        }
+
+        // With SIGCHLD ignored the kernel reaps the shell. Neither its reusable PID
+        // nor the group containing its still-running descendant may be signalled.
         let mut witness = Witness::new("reaped-elsewhere");
         let script = format!("{} >/dev/null 2>&1 & exit 0", witness.hold("cat"));
-        // SAFETY: the child only allocates (which the system allocator supports after `fork`,
-        // having reset its locks for the child), spawns and supervises one command, and ends
-        // with `_exit`; the parent waits for it.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
-        if pid == 0 {
-            // SAFETY: changes this forked child's own SIGCHLD disposition, then ends it.
-            unsafe {
-                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
-                let mut cmd = Command::new("sh");
-                cmd.args(["-c", &script]);
-                let code = match run_command_bounded(&mut cmd, Duration::from_secs(20), 1024) {
-                    Err(err) if err.to_string().contains("ECHILD") => 0,
-                    Err(_) => 2,
-                    Ok(_) => 3,
-                };
-                libc::_exit(code);
-            }
-        }
+        // SAFETY: only the isolated process changes its own SIGCHLD disposition.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        assert!(matches!(
+            run_command_bounded(&mut cmd, Duration::from_secs(20), 1024),
+            Err(err) if err.to_string().contains("ECHILD")
+        ));
         let descendant = witness.wait_announced(Duration::from_secs(20));
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut status = 0;
-        // SAFETY: polls this test's own child.
-        while unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } != pid {
-            if Instant::now() >= deadline {
-                // SAFETY: the unreaped child `pid` is this test's own; it is then reaped.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                    libc::waitpid(pid, &mut status, 0);
-                }
-                panic!("the supervising child never returned");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "the run did not fail with ECHILD: {status:#x}"
-        );
         assert_eq!(
             witness.observe().expect("observe the descendant"),
             Liveness::Running,

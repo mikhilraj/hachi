@@ -1,8 +1,8 @@
-use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufWriter, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -21,10 +21,7 @@ const MAX_IN_FLIGHT: usize = 8;
 /// JSON-RPC server error returned when [`MAX_IN_FLIGHT`] is already reached.
 const SERVER_BUSY: i64 = -32000;
 
-thread_local! {
-    /// Cancellation flags for the requests the current worker is executing, keyed by JSON-RPC id.
-    static TOOL_CANCELS: RefCell<Vec<(Value, Arc<AtomicBool>)>> = const { RefCell::new(Vec::new()) };
-}
+type CancelFlags = HashMap<Value, Arc<AtomicBool>>;
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -101,17 +98,21 @@ impl McpServer {
     /// a failed read cancels them first so their child processes are reaped.
     ///
     /// Returns `Ok(())` on a clean end of input and an error when the transport fails.
-    pub fn serve_io<R: BufRead, W: Write + Send>(
+    pub fn serve_io<R: BufRead, W: Write + Send>(&mut self, reader: R, writer: W) -> Result<()> {
+        self.serve_with_hub(reader, writer, &InFlight::default())
+    }
+
+    fn serve_with_hub<R: BufRead, W: Write + Send>(
         &mut self,
         mut reader: R,
         writer: W,
+        hub: &InFlight,
     ) -> Result<()> {
         let shared = SharedWriter {
             inner: Mutex::new(writer),
         };
-        let hub = InFlight::new();
         let result = thread::scope(|scope| {
-            let result = self.pump(&mut reader, &shared, &hub, scope);
+            let result = self.pump(&mut reader, &shared, hub, scope);
             if result.is_err() {
                 hub.cancel_all();
             }
@@ -149,6 +150,9 @@ impl McpServer {
             }
             let line = read_bounded_line(reader, MAX_RPC_FRAME_BYTES)
                 .map_err(|err| HachiError::io("stdin", err))?;
+            if let Some(err) = hub.take_error() {
+                return Err(err);
+            }
             match line {
                 BoundedLine::Eof => return Ok(()),
                 BoundedLine::TooLarge => {
@@ -199,51 +203,45 @@ impl McpServer {
         W: Write + Send,
         'env: 'scope,
     {
-        // Argument validation stays on this thread, so a bad `tools/call` is answered without
-        // waiting for a worker or taking an in-flight slot.
-        if let Some(resp) = self.tool_rejection(&msg) {
-            note_cancellations(hub, &msg);
-            return emit(out, &resp);
+        match self.admit(&msg, hub) {
+            Err(err) => emit(out, &err),
+            Ok(Some(guard)) => {
+                let worker = self.snapshot();
+                scope.spawn(move || execute_frame(worker, msg, guard, out));
+                Ok(())
+            }
+            Ok(None) => out.write_frame(self.respond(&msg, &CancelFlags::new())),
         }
-        if self.frame_runs_a_tool(&msg) {
-            let ids = request_ids(&msg);
-            let Some(flags) = hub.try_acquire(&ids) else {
-                note_cancellations(hub, &msg);
-                return emit(out, &busy_response(&msg));
-            };
-            // Register the flags before applying a cancellation that names one of them, including
-            // a cancellation carried in this same frame.
-            note_cancellations(hub, &msg);
-            let worker = self.snapshot();
-            scope.spawn(move || execute_frame(worker, msg, flags, out, hub));
-            return Ok(());
-        }
-        note_cancellations(hub, &msg);
-        if lone_cancel(&msg) {
-            return Ok(());
-        }
-        let mut buf = Vec::new();
-        self.respond(&msg, &mut buf)?;
-        if !buf.is_empty() {
-            out.write_frame(&buf)?;
-        }
-        Ok(())
     }
 
-    /// The error response for a single `tools/call` that fails validation, or `None` when the
-    /// call should run (or the frame is not a single tool call).
-    fn tool_rejection(&self, msg: &Value) -> Option<Value> {
-        let obj = msg.as_object()?;
-        if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
-            return None;
+    fn admit<'a>(
+        &self,
+        msg: &Value,
+        hub: &'a InFlight,
+    ) -> std::result::Result<Option<FlightGuard<'a>>, Value> {
+        if let Value::Array(items) = msg
+            && let Some(rejection) = self.batch_rejection(items)
+        {
+            return Err(rejection);
         }
-        if obj.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
-            return None;
+        let runs_tool = self.frame_runs_a_tool(msg);
+        let guard = hub.try_acquire(msg, runs_tool)?;
+        // Register a batch's own IDs before applying any cancellations. Valid notifications
+        // for earlier requests still take effect when all workers are busy.
+        note_cancellations(hub, msg);
+        if runs_tool && guard.is_none() {
+            return Err(busy_response(msg));
         }
-        let id = obj.get("id").filter(|id| is_valid_request_id(id))?.clone();
-        self.protocol_version?;
-        let params = extract_object_params(obj.get("params")).ok()?;
-        self.begin_tool_call(&id, params).err()
+        Ok(guard)
+    }
+
+    /// Check the params envelope before reserving a worker, including in a batch.
+    fn tool_rejection(&self, id: &Value, raw: Option<&Value>) -> Option<Value> {
+        let params = match extract_object_params(raw) {
+            Ok(params) => params,
+            Err(message) => return Some(jsonrpc_error(id.clone(), -32602, message)),
+        };
+        self.begin_tool_call(id, params).err()
     }
 
     fn frame_runs_a_tool(&self, msg: &Value) -> bool {
@@ -251,12 +249,12 @@ impl McpServer {
             return false;
         }
         let is_tool = |message: &Value| {
-            let Some(obj) = message.as_object() else {
-                return false;
-            };
-            obj.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")
-                && obj.get("method").and_then(|v| v.as_str()) == Some("tools/call")
-                && obj.get("id").is_some_and(is_valid_request_id)
+            message.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+                && message.get("method").and_then(Value::as_str) == Some("tools/call")
+                && message.get("id").is_some_and(|id| {
+                    is_valid_request_id(id)
+                        && self.tool_rejection(id, message.get("params")).is_none()
+                })
         };
         match msg {
             Value::Array(items) => items.iter().any(is_tool),
@@ -264,24 +262,20 @@ impl McpServer {
         }
     }
 
-    /// Handle one decoded frame and write its response line, if one is due.
-    ///
-    /// A batch's responses are written into the one JSON array line as each message completes,
-    /// so only one response is held in memory at a time however large the batch's results are.
-    /// The whole line stays within [`MAX_RESPONSE_BYTES`]: each response gets the room the line
-    /// has left after keeping room for the shortest answer to every later message, which echoes
-    /// that message's own ID (see [`minimal_response`]), so one that does not fit is replaced by
-    /// a short error for the same request (see [`encode_response`]) and never loses its ID.
-    fn respond<W: Write>(&mut self, msg: &Value, writer: &mut W) -> Result<()> {
-        let Value::Array(messages) = msg else {
-            return match self.handle_single(msg, false) {
-                Some(resp) => write_response(writer, &resp),
-                None => Ok(()),
-            };
+    /// Encode each reply once, reserving room for every later ID. Keep the encoded
+    /// members separate until publication so cancellation never requires reparsing JSON.
+    fn respond(&mut self, msg: &Value, flags: &CancelFlags) -> ResponseFrame {
+        let mut frame = ResponseFrame {
+            batch: msg.is_array(),
+            replies: Vec::new(),
         };
-        if let Some(rejection) = self.batch_rejection(messages) {
-            return write_response(writer, &rejection);
-        }
+        let Value::Array(messages) = msg else {
+            let flag = msg.get("id").and_then(|id| flags.get(id));
+            if let Some(resp) = self.handle_single(msg, false, flag) {
+                frame.push(&resp, MAX_RESPONSE_BYTES, flag);
+            }
+            return frame;
+        };
         // The shortest answer to each message with its separator, and the closing bracket. A
         // notification needs none, but keeping room for one only leaves later members more.
         let shortest: Vec<usize> = messages
@@ -289,27 +283,18 @@ impl McpServer {
             .map(|message| serialized_len(&minimal_response(reply_id(message))) + 1)
             .collect();
         let mut reserved = shortest.iter().sum::<usize>() + 1;
-        let mut opened = false;
         let mut written = 0usize;
         for (message, shortest) in messages.iter().zip(shortest) {
             // From here on, kept only for the messages after this one.
             reserved -= shortest;
-            let Some(resp) = self.handle_single(message, true) else {
+            let flag = message.get("id").and_then(|id| flags.get(id));
+            let Some(resp) = self.handle_single(message, true, flag) else {
                 continue;
             };
             let room = MAX_RESPONSE_BYTES.saturating_sub(written + 1 + reserved);
-            let bytes = encode_response(&resp, room);
-            write_bytes(writer, if opened { b"," } else { b"[" })?;
-            write_bytes(writer, &bytes)?;
-            written += 1 + bytes.len();
-            opened = true;
+            written += 1 + frame.push(&resp, room, flag);
         }
-        // A batch of notifications alone gets no response at all.
-        if opened {
-            write_bytes(writer, b"]\n")?;
-            writer.flush().map_err(|e| HachiError::io("stdout", e))?;
-        }
-        Ok(())
+        frame
     }
 
     /// Handle one decoded JSON-RPC 2.0 frame; returns `None` when no response is due.
@@ -322,12 +307,15 @@ impl McpServer {
     /// most [`MAX_RESPONSE_BYTES`] of a batch's responses at a time, however large each result
     /// is (a response that does not fit is replaced by a short error for the same request).
     pub fn handle_message(&mut self, msg: &Value) -> Option<Value> {
+        let hub = InFlight::default();
+        let guard = match self.admit(msg, &hub) {
+            Ok(guard) => guard,
+            Err(err) => return Some(err),
+        };
+        let empty = CancelFlags::new();
+        let flags = guard.as_ref().map_or(&empty, |guard| &guard.flags);
         let mut line = Vec::new();
-        // Writing into memory never fails, and the line is the JSON text `respond` encoded; an
-        // empty line means no response is due.
-        if self.respond(msg, &mut line).is_err() || line.is_empty() {
-            return None;
-        }
+        self.respond(msg, flags).write_to(&mut line).ok()?;
         serde_json::from_slice(&line).ok()
     }
 
@@ -361,7 +349,12 @@ impl McpServer {
         None
     }
 
-    fn handle_single(&mut self, msg: &Value, in_batch: bool) -> Option<Value> {
+    fn handle_single(
+        &mut self,
+        msg: &Value,
+        in_batch: bool,
+        flag: Option<&Arc<AtomicBool>>,
+    ) -> Option<Value> {
         let Some(obj) = msg.as_object() else {
             return Some(jsonrpc_error(
                 Value::Null,
@@ -490,7 +483,7 @@ impl McpServer {
                     Ok(m) => m,
                     Err(msg) => return Some(jsonrpc_error(id, -32602, msg)),
                 };
-                self.answer_tool_call(id, params_obj)
+                self.answer_tool_call(id, params_obj, flag)
             }
             _ => Some(jsonrpc_error(
                 id,
@@ -550,18 +543,22 @@ impl McpServer {
     }
 
     /// Run a validated tool call. `None` when the request was cancelled and must not be answered.
-    fn answer_tool_call(&mut self, id: Value, params_obj: &Map<String, Value>) -> Option<Value> {
+    fn answer_tool_call(
+        &mut self,
+        id: Value,
+        params_obj: &Map<String, Value>,
+        flag: Option<&Arc<AtomicBool>>,
+    ) -> Option<Value> {
         let (name, args) = match self.begin_tool_call(&id, params_obj) {
             Ok(ready) => ready,
             Err(resp) => return Some(resp),
         };
-        let flag = tool_cancel_flag(&id);
-        if flag_is_set(&flag) {
+        if flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
             return None;
         }
-        let _scope = flag.clone().map(CancelScope::enter);
+        let _scope = flag.cloned().map(CancelScope::enter);
         let outcome = self.dispatch_tool(name, args);
-        if flag_is_set(&flag) {
+        if flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
             return None;
         }
         self.tool_response(id, outcome)
@@ -971,12 +968,52 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 
 /// Serve the MCP JSON-RPC 2.0 protocol over process `stdin` / `stdout`.
 pub fn serve_stdio(offline: bool) -> Result<()> {
-    let stdin = io::stdin();
-    let reader = stdin.lock();
-    // `Stdout` is `Send`, so worker threads can share a buffered writer. The lock guard from
-    // `stdout.lock()` is not.
     let writer = BufWriter::new(io::stdout());
-    serve_io(reader, writer, offline)
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let hub = InFlight::default();
+        // Buffer above the poll, so a complete buffered line never waits for more input.
+        let fd = io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| HachiError::io("stdin", e))?;
+        let reader = io::BufReader::new(SessionInput {
+            file: fd.into(),
+            hub: &hub,
+        });
+        McpServer::new(offline).serve_with_hub(reader, writer, &hub)
+    }
+    #[cfg(not(unix))]
+    serve_io(io::stdin().lock(), writer, offline)
+}
+
+#[cfg(unix)]
+struct SessionInput<'a> {
+    file: std::fs::File,
+    hub: &'a InFlight,
+}
+
+#[cfg(unix)]
+impl io::Read for SessionInput<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd {
+            fd: self.file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // A worker can lose stdout even while the client holds stdin open mid-line.
+        while !self.hub.has_failed() {
+            // SAFETY: fd describes the one live file owned by this reader.
+            match unsafe { libc::poll(&mut fd, 1, 50) } {
+                -1 => return Err(io::Error::last_os_error()),
+                0 => continue,
+                _ => return self.file.read(buf),
+            }
+        }
+        Ok(0)
+    }
 }
 
 /// Serve the MCP JSON-RPC 2.0 protocol over any `BufRead` / `Write` pair (for tests & stdio).
@@ -985,201 +1022,184 @@ pub fn serve_io<R: BufRead, W: Write + Send>(reader: R, writer: W, offline: bool
     server.serve_io(reader, writer)
 }
 
+struct ResponseFrame {
+    batch: bool,
+    replies: Vec<(Vec<u8>, Option<Arc<AtomicBool>>)>,
+}
+
+impl ResponseFrame {
+    fn push(&mut self, resp: &Value, room: usize, flag: Option<&Arc<AtomicBool>>) -> usize {
+        let bytes = encode_response(resp, room);
+        let len = bytes.len();
+        self.replies.push((bytes, flag.cloned()));
+        len
+    }
+
+    fn write_to(mut self, writer: &mut impl Write) -> Result<()> {
+        // The caller holds the stdout lock. Recheck even replies that finished before
+        // a slow sibling or before another writer released the lock.
+        self.replies
+            .retain(|(_, flag)| !flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)));
+        if self.replies.is_empty() {
+            return Ok(());
+        }
+        for (index, (bytes, _)) in self.replies.iter().enumerate() {
+            if self.batch {
+                write_bytes(writer, if index == 0 { b"[" } else { b"," })?;
+            }
+            write_bytes(writer, bytes)?;
+        }
+        write_bytes(writer, if self.batch { b"]\n" } else { b"\n" })?;
+        writer.flush().map_err(|e| HachiError::io("stdout", e))
+    }
+}
+
 /// Stdout shared by the reader thread and tool workers. Each write is one complete frame.
 struct SharedWriter<W> {
     inner: Mutex<W>,
 }
 
 impl<W: Write> SharedWriter<W> {
-    fn write_frame(&self, bytes: &[u8]) -> Result<()> {
+    fn write_frame(&self, frame: ResponseFrame) -> Result<()> {
+        if frame.replies.is_empty() {
+            return Ok(());
+        }
         let mut writer = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        writer
-            .write_all(bytes)
-            .map_err(|err| HachiError::io("stdout", err))?;
-        writer.flush().map_err(|err| HachiError::io("stdout", err))
+        frame.write_to(&mut *writer)
     }
 }
 
 fn emit<W: Write>(out: &SharedWriter<W>, resp: &Value) -> Result<()> {
-    let mut buf = Vec::new();
-    write_response(&mut buf, resp)?;
-    out.write_frame(&buf)
+    let mut frame = ResponseFrame {
+        batch: false,
+        replies: Vec::new(),
+    };
+    frame.push(resp, MAX_RESPONSE_BYTES, None);
+    out.write_frame(frame)
 }
 
-/// Tool calls accepted but not yet finished, and the cancellation flag of each request id.
+#[derive(Default)]
 struct InFlight {
-    n: AtomicUsize,
-    slots: Mutex<Vec<(Value, Arc<AtomicBool>)>>,
-    failed: Mutex<Option<HachiError>>,
+    active: Mutex<Active>,
+}
+
+#[derive(Default)]
+struct Active {
+    workers: usize,
+    flags: CancelFlags,
+    failed: Option<HachiError>,
 }
 
 impl InFlight {
-    fn new() -> Self {
-        Self {
-            n: AtomicUsize::new(0),
-            slots: Mutex::new(Vec::new()),
-            failed: Mutex::new(None),
-        }
+    fn active(&self) -> std::sync::MutexGuard<'_, Active> {
+        self.active.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    fn try_acquire(&self, ids: &[Value]) -> Option<Vec<(Value, Arc<AtomicBool>)>> {
-        let mut slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
-        if self.n.load(Ordering::SeqCst) >= MAX_IN_FLIGHT {
-            return None;
+    fn try_acquire(
+        &self,
+        msg: &Value,
+        runs_tool: bool,
+    ) -> std::result::Result<Option<FlightGuard<'_>>, Value> {
+        let mut active = self.active();
+        if active.failed.is_some() {
+            return Ok(None);
         }
-        self.n.fetch_add(1, Ordering::SeqCst);
-        let flags = ids
-            .iter()
-            .map(|id| {
-                let flag = Arc::new(AtomicBool::new(false));
-                slots.push((id.clone(), Arc::clone(&flag)));
-                (id.clone(), flag)
-            })
+        let mut seen = HashSet::new();
+        for id in request_ids(msg) {
+            if active.flags.contains_key(id) || !seen.insert(id) {
+                return Err(jsonrpc_error(
+                    id.clone(),
+                    -32600,
+                    "invalid request: duplicate request ID in flight or in this batch",
+                ));
+            }
+        }
+        if !runs_tool || active.workers >= MAX_IN_FLIGHT {
+            return Ok(None);
+        }
+        let flags: CancelFlags = seen
+            .into_iter()
+            .map(|id| (id.clone(), Arc::new(AtomicBool::new(false))))
             .collect();
-        Some(flags)
-    }
-
-    fn release(&self, flags: &[(Value, Arc<AtomicBool>)]) {
-        {
-            let mut slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
-            slots
-                .retain(|(_, existing)| !flags.iter().any(|(_, flag)| Arc::ptr_eq(existing, flag)));
-        }
-        self.n.fetch_sub(1, Ordering::SeqCst);
+        active.flags.extend(flags.clone());
+        active.workers += 1;
+        Ok(Some(FlightGuard { hub: self, flags }))
     }
 
     fn cancel_id(&self, id: &Value) {
-        let slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
-        for (existing, flag) in slots.iter() {
-            if existing == id {
-                flag.store(true, Ordering::SeqCst);
-            }
+        if let Some(flag) = self.active().flags.get(id) {
+            flag.store(true, Ordering::SeqCst);
         }
     }
 
     fn cancel_all(&self) {
-        let slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
-        for (_, flag) in slots.iter() {
+        for flag in self.active().flags.values() {
             flag.store(true, Ordering::SeqCst);
         }
     }
 
     fn fail(&self, err: HachiError) {
-        let mut failed = self
-            .failed
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if failed.is_none() {
-            *failed = Some(err);
-        }
+        self.active().failed.get_or_insert(err);
+        self.cancel_all();
+    }
+
+    #[cfg(unix)]
+    fn has_failed(&self) -> bool {
+        self.active().failed.is_some()
     }
 
     fn take_error(&self) -> Option<HachiError> {
-        self.failed
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take()
+        self.active().failed.take()
     }
 }
 
 struct FlightGuard<'a> {
     hub: &'a InFlight,
-    flags: Vec<(Value, Arc<AtomicBool>)>,
+    flags: CancelFlags,
 }
 
 impl Drop for FlightGuard<'_> {
     fn drop(&mut self) {
-        self.hub.release(&self.flags);
-    }
-}
-
-struct InstalledCancels {
-    prev: Vec<(Value, Arc<AtomicBool>)>,
-}
-
-impl InstalledCancels {
-    fn install(flags: &[(Value, Arc<AtomicBool>)]) -> Self {
-        let prev =
-            TOOL_CANCELS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), flags.to_vec()));
-        Self { prev }
-    }
-}
-
-impl Drop for InstalledCancels {
-    fn drop(&mut self) {
-        let prev = std::mem::take(&mut self.prev);
-        TOOL_CANCELS.with(|slot| *slot.borrow_mut() = prev);
+        let mut active = self.hub.active();
+        for id in self.flags.keys() {
+            active.flags.remove(id);
+        }
+        active.workers -= 1;
     }
 }
 
 fn execute_frame<W: Write + Send>(
     mut server: McpServer,
     msg: Value,
-    flags: Vec<(Value, Arc<AtomicBool>)>,
+    guard: FlightGuard<'_>,
     out: &SharedWriter<W>,
-    hub: &InFlight,
 ) {
-    let _installed = InstalledCancels::install(&flags);
-    let guard = FlightGuard { hub, flags };
-    let suppress_id =
-        (!msg.is_array()).then(|| msg.get("id").filter(|id| is_valid_request_id(id)).cloned());
     let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut buf = Vec::new();
-        if server.respond(&msg, &mut buf).is_err() || buf.is_empty() {
-            return;
-        }
-        let suppressed = suppress_id.is_some()
-            && guard
-                .flags
-                .iter()
-                .any(|(_, flag)| flag.load(Ordering::SeqCst));
-        if suppressed {
-            return;
-        }
-        if let Err(err) = out.write_frame(&buf) {
-            hub.fail(err);
-            hub.cancel_all();
-        }
+        out.write_frame(server.respond(&msg, &guard.flags))
     }));
-    if run.is_err() {
-        hub.fail(HachiError::InvalidArgument(
+    match run {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => guard.hub.fail(err),
+        Err(_) => guard.hub.fail(HachiError::InvalidArgument(
             "internal error while handling a tool call".to_string(),
-        ));
+        )),
     }
 }
 
-fn tool_cancel_flag(id: &Value) -> Option<Arc<AtomicBool>> {
-    TOOL_CANCELS.with(|slot| {
-        slot.borrow()
-            .iter()
-            .find(|(existing, _)| existing == id)
-            .map(|(_, flag)| Arc::clone(flag))
-    })
-}
-
-fn flag_is_set(flag: &Option<Arc<AtomicBool>>) -> bool {
-    flag.as_ref()
-        .is_some_and(|flag| flag.load(Ordering::SeqCst))
-}
-
-fn request_ids(msg: &Value) -> Vec<Value> {
-    let mut ids = Vec::new();
-    let mut collect = |message: &Value| {
-        if let Some(id) = message.get("id").filter(|id| is_valid_request_id(id)) {
-            ids.push(id.clone());
-        }
-    };
-    match msg {
-        Value::Array(items) => items.iter().for_each(&mut collect),
-        other => collect(other),
-    }
-    ids
+fn request_ids(msg: &Value) -> impl Iterator<Item = &Value> {
+    msg.as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(msg))
+        .iter()
+        .filter_map(|message| message.get("id").filter(|id| is_valid_request_id(id)))
 }
 
 fn note_cancellations(hub: &InFlight, msg: &Value) {
     let apply = |message: &Value| {
-        if message.get("method").and_then(|method| method.as_str())
-            != Some("notifications/cancelled")
+        if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+            || message.get("id").is_some()
+            || message.get("method").and_then(|method| method.as_str())
+                != Some("notifications/cancelled")
         {
             return;
         }
@@ -1197,28 +1217,13 @@ fn note_cancellations(hub: &InFlight, msg: &Value) {
     }
 }
 
-fn lone_cancel(msg: &Value) -> bool {
-    let Some(obj) = msg.as_object() else {
-        return false;
-    };
-    obj.get("method").and_then(|method| method.as_str()) == Some("notifications/cancelled")
-        && !obj.contains_key("id")
-}
-
 fn busy_response(msg: &Value) -> Value {
-    let id = if msg.is_array() {
-        Value::Null
+    let busy = |id| jsonrpc_error(id, SERVER_BUSY, "too many in-flight requests");
+    if msg.is_array() {
+        Value::Array(request_ids(msg).cloned().map(busy).collect())
     } else {
-        reply_id(msg)
-    };
-    jsonrpc_error(id, SERVER_BUSY, "too many in-flight requests")
-}
-
-/// Write one response line of at most [`MAX_RESPONSE_BYTES`] (see [`encode_response`]).
-fn write_response<W: Write>(writer: &mut W, resp: &Value) -> Result<()> {
-    write_bytes(writer, &encode_response(resp, MAX_RESPONSE_BYTES))?;
-    write_bytes(writer, b"\n")?;
-    writer.flush().map_err(|e| HachiError::io("stdout", e))
+        busy(reply_id(msg))
+    }
 }
 
 /// The ID the response to `message` carries: its own when it is a valid request ID, `null`
@@ -1521,7 +1526,7 @@ pub fn tool_definitions(offline: bool) -> Value {
         },
         {
             "name": "hachi_run_gates",
-            "description": "Run a hachi mechanical gate against the consumer repository and return structured pass/fail diagnostics. Executes the resolved stack's gate script (and any consumer-repository checker it invokes) as a subprocess with this server's permissions. isError is true when the gate fails or times out. The JSON text in the result still carries gate, passed, exit_code, timed_out, stdout, and stderr.",
+            "description": "Run a hachi mechanical gate against the consumer repository and return structured pass/fail diagnostics. Executes the resolved stack's gate script (and any consumer-repository checker it invokes) as a subprocess with this server's permissions. The JSON report includes gate, passed, exit_code, stdout, stderr, and timed_out only when true. A failed or timed-out gate returns the report with isError: true. Setup or precondition errors return plain text with isError: true.",
             "annotations": gate,
             "inputSchema": {
                 "type": "object",
@@ -1565,6 +1570,149 @@ fn jsonrpc_error(id: Value, err_num: i64, message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn batch_server() -> McpServer {
+        McpServer {
+            offline: true,
+            protocol_version: Some(BATCH_PROTOCOL_VERSION),
+        }
+    }
+
+    fn tool(id: usize) -> Value {
+        json!({"jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":"hachi_project_context"}})
+    }
+
+    #[test]
+    fn invalid_frames_cannot_cancel_or_take_worker_slots() {
+        let mut server = batch_server();
+        let hub = InFlight::default();
+        let guard = server.admit(&tool(1), &hub).unwrap().unwrap();
+        let cancel =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+        let mut oversized = vec![cancel.clone(); MAX_BATCH_MESSAGES];
+        oversized.push(tool(2));
+        let err = server.admit(&Value::Array(oversized), &hub).err().unwrap();
+        assert_eq!(err["error"]["code"], -32600);
+        server.protocol_version = Some(DEFAULT_PROTOCOL_VERSION);
+        let err = server.admit(&json!([tool(2), cancel]), &hub).err().unwrap();
+        assert_eq!(err["error"]["code"], -32600);
+        for (field, value) in [
+            ("id", json!(2)),
+            ("id", Value::Null),
+            ("jsonrpc", json!("1.0")),
+        ] {
+            let mut invalid = cancel.clone();
+            invalid[field] = value;
+            assert!(server.admit(&invalid, &hub).unwrap().is_none());
+        }
+        assert_eq!(hub.active().workers, 1);
+        assert!(!guard.flags[&json!(1)].load(Ordering::SeqCst));
+        server.protocol_version = Some(BATCH_PROTOCOL_VERSION);
+        server.admit(&json!([cancel]), &hub).unwrap();
+        assert!(guard.flags[&json!(1)].load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn duplicate_ids_reject_the_whole_frame_without_registering_a_prefix() {
+        let server = batch_server();
+        let hub = InFlight::default();
+        let guard = server.admit(&tool(1), &hub).unwrap().unwrap();
+        for msg in [
+            tool(1),
+            json!([tool(2), tool(1)]),
+            json!([tool(2), tool(2)]),
+            json!({"jsonrpc":"2.0","method":"ping","id":1}),
+        ] {
+            let err = server.admit(&msg, &hub).err().unwrap();
+            assert_eq!(err["error"]["code"], -32600);
+            assert!(
+                err["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("duplicate")
+            );
+            assert_eq!(hub.active().flags.len(), 1);
+        }
+        drop(guard);
+        assert!(server.admit(&tool(1), &hub).unwrap().is_some());
+    }
+
+    #[test]
+    fn saturated_batches_keep_ids_and_bad_params_are_answered_on_the_reader() {
+        let mut server = batch_server();
+        let hub = InFlight::default();
+        let _guards: Vec<_> = (0..MAX_IN_FLIGHT)
+            .map(|id| server.admit(&tool(id), &hub).unwrap().unwrap())
+            .collect();
+        let batch = json!([tool(42), {"jsonrpc":"2.0","method":"notifications/initialized"},
+                            {"jsonrpc":"2.0","method":"ping","id":"next"}]);
+        let bad = json!({"jsonrpc":"2.0","method":"tools/call","id":43,"params":[]});
+        let input = format!("{batch}\n{bad}\n[{bad}]\n");
+        let mut output = Vec::new();
+        server
+            .serve_with_hub(input.as_bytes(), &mut output, &hub)
+            .unwrap();
+        let lines: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<serde_json::Result<_>>()
+            .unwrap();
+        assert_eq!(lines[0].as_array().unwrap().len(), 2);
+        for (member, id) in lines[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip([json!(42), json!("next")])
+        {
+            assert_eq!(member["id"], id);
+            assert_eq!(member["error"]["code"], SERVER_BUSY);
+        }
+        assert_eq!(lines[1]["error"]["code"], -32602);
+        assert_eq!(lines[2][0]["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn cancellation_after_encoding_suppresses_single_and_batch_replies() {
+        let mut server = batch_server();
+        let hub = InFlight::default();
+        for msg in [tool(1), json!([tool(1)]), json!([tool(1), tool(2)])] {
+            let guard = server.admit(&msg, &hub).unwrap().unwrap();
+            let frame = server.respond(&msg, &guard.flags);
+            assert_eq!(frame.replies.len(), guard.flags.len());
+            let out = SharedWriter {
+                inner: Mutex::new(Vec::new()),
+            };
+            thread::scope(|scope| {
+                let lock = out.inner.lock().unwrap();
+                let writer = scope.spawn(|| out.write_frame(frame));
+                hub.cancel_id(&json!(1));
+                drop(lock);
+                writer.join().unwrap().unwrap();
+            });
+            let bytes = out.inner.into_inner().unwrap();
+            if guard.flags.len() == 1 {
+                assert!(bytes.is_empty());
+            } else {
+                let result: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(result.as_array().unwrap().len(), 1);
+                assert_eq!(result[0]["id"], 2);
+            }
+        }
+    }
+
+    #[test]
+    fn gate_description_distinguishes_reports_from_setup_errors() {
+        let tools = tool_definitions(true);
+        let gate = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "hachi_run_gates")
+            .unwrap();
+        let description = gate["description"].as_str().unwrap();
+        assert!(description.contains("timed_out only when true"));
+        assert!(description.contains("plain text with isError: true"));
+    }
 
     #[derive(Serialize)]
     struct Text {
@@ -1678,10 +1826,6 @@ mod tests {
 
     #[test]
     fn an_in_process_batch_answer_has_the_stdio_size_limit() {
-        let batch_session = || McpServer {
-            offline: true,
-            protocol_version: Some(BATCH_PROTOCOL_VERSION),
-        };
         // Forty "method not found" errors that each quote a 1 MiB method name: 40 MiB of
         // responses, which one answer must not hold.
         let method = "m".repeat(1024 * 1024);
@@ -1690,7 +1834,7 @@ mod tests {
                 .map(|id| json!({ "jsonrpc": "2.0", "id": id, "method": method }))
                 .collect(),
         );
-        let answer = batch_session()
+        let answer = batch_server()
             .handle_message(&batch)
             .expect("a batch answer");
         let encoded = serde_json::to_vec(&answer).expect("json");
@@ -1706,21 +1850,22 @@ mod tests {
 
         // The answer is the line the stdio transport writes for the same frame.
         let mut line = Vec::new();
-        batch_session()
-            .respond(&batch, &mut line)
+        batch_server()
+            .respond(&batch, &CancelFlags::new())
+            .write_to(&mut line)
             .expect("write into memory");
         assert_eq!(
             serde_json::from_slice::<Value>(&line).expect("one JSON line"),
             answer
         );
         // A single message is bounded the same way, and a notification still gets nothing.
-        let single = batch_session()
+        let single = batch_server()
             .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "x".repeat(20 << 20) }))
             .expect("an answer");
         assert_eq!(single["error"]["code"], -32601);
         assert!(serde_json::to_vec(&single).expect("json").len() <= MAX_RESPONSE_BYTES);
         assert!(
-            batch_session()
+            batch_server()
                 .handle_message(&json!({ "jsonrpc": "2.0", "method": "ping" }))
                 .is_none()
         );

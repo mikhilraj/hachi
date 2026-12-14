@@ -1,11 +1,12 @@
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::error::{HachiError, Result};
 use crate::pin::absolutize_path;
-use crate::proc::run_command_bounded;
+use crate::proc::{run_command_bounded, run_command_bounded_cancellable};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_MAX_BYTES: usize = 8 * 1024;
@@ -68,11 +69,15 @@ impl PythonRunner {
 
 /// Auto-discover a Python >= 3.11 interpreter (or `uv` fallback).
 pub fn discover_python() -> Result<PythonRunner> {
+    discover_python_cancellable(None)
+}
+
+pub(crate) fn discover_python_cancellable(cancel: Option<&AtomicBool>) -> Result<PythonRunner> {
     if let Ok(explicit) = env::var(ENV_PYTHON) {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             let path = explicit_interpreter_path(trimmed)?;
-            if probe_python_311(&path) {
+            if probe_python_311(&path, cancel)? {
                 return Ok(PythonRunner::Direct(path));
             }
             return Err(HachiError::PythonNotFound(format!(
@@ -94,7 +99,7 @@ pub fn discover_python() -> Result<PythonRunner> {
 
     for cand in candidates {
         let path = PathBuf::from(cand);
-        if probe_python_311(&path) {
+        if probe_python_311(&path, cancel)? {
             return Ok(PythonRunner::Direct(path));
         }
     }
@@ -103,10 +108,7 @@ pub fn discover_python() -> Result<PythonRunner> {
         let uv_path = PathBuf::from(uv_cand);
         let mut cmd = Command::new(&uv_path);
         cmd.arg("--version");
-        if run_command_bounded(&mut cmd, PROBE_TIMEOUT, PROBE_MAX_BYTES)
-            .map(|o| !o.timed_out && o.status.success())
-            .unwrap_or(false)
-        {
+        if probe(&mut cmd, cancel)? {
             return Ok(PythonRunner::Uv(uv_path));
         }
     }
@@ -133,14 +135,24 @@ fn explicit_interpreter_path(raw: &str) -> Result<PathBuf> {
     }
 }
 
-fn probe_python_311(candidate: &PathBuf) -> bool {
+fn probe_python_311(candidate: &PathBuf, cancel: Option<&AtomicBool>) -> Result<bool> {
     let mut cmd = Command::new(candidate);
     cmd.args([
         "-c",
         "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)",
     ])
     .env("PYTHONDONTWRITEBYTECODE", "1");
-    run_command_bounded(&mut cmd, PROBE_TIMEOUT, PROBE_MAX_BYTES)
-        .map(|o| !o.timed_out && o.status.success())
-        .unwrap_or(false)
+    probe(&mut cmd, cancel)
+}
+
+fn probe(cmd: &mut Command, cancel: Option<&AtomicBool>) -> Result<bool> {
+    let result = match cancel {
+        Some(flag) if flag.load(Ordering::SeqCst) => return Err(HachiError::Cancelled),
+        Some(flag) => run_command_bounded_cancellable(cmd, PROBE_TIMEOUT, PROBE_MAX_BYTES, flag),
+        None => run_command_bounded(cmd, PROBE_TIMEOUT, PROBE_MAX_BYTES),
+    };
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(HachiError::Cancelled);
+    }
+    Ok(result.is_ok_and(|out| !out.timed_out && out.status.success()))
 }
