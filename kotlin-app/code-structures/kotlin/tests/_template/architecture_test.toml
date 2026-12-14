@@ -387,7 +387,7 @@ internal class SdkAccessTest {
             for (model in tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtClass>()) {
                 val viewModel = model.name?.endsWith("ViewModel") == true ||
                     model.annotationEntries.any { it.shortName?.asString() == "HiltViewModel" }
-                if (viewModel && !validViewModelApi(model)) return false
+                if (viewModel && !validViewModelApi(model, surfaces)) return false
             }
         }
         if (app && !test) {
@@ -418,8 +418,8 @@ internal class SdkAccessTest {
             if (feature) {
                 val required = when (name) {
                     "approveStep", "denyStep" -> "Circulation"
-                    "answer" -> if (qualifiedTwoArgumentCall(ref)) "Circulation" else null
-                    "send" -> if (qualifiedTwoArgumentCall(ref)) "Notices" else null
+                    "answer" -> if (twoArgumentCall(ref)) "Circulation" else null
+                    "send" -> if (twoArgumentCall(ref)) "Notices" else null
                     else -> null
                 }
                 if (required != null &&
@@ -447,11 +447,20 @@ internal class SdkAccessTest {
             }
     }
 
-    private fun validViewModelApi(model: org.jetbrains.kotlin.psi.KtClass): Boolean {
-        // Direct members only. The assisted factory declares its own create method.
+    private fun validViewModelApi(
+        model: org.jetbrains.kotlin.psi.KtClass,
+        surfaces: Set<String>,
+    ): Boolean {
+        val injectsSurface = model.primaryConstructorParameters.any {
+            val type = it.typeReference?.typeElement as? org.jetbrains.kotlin.psi.KtUserType
+            type?.referencedName in surfaces
+        }
         for (member in model.declarations) {
             if (member.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.PRIVATE_KEYWORD)) continue
             when (member) {
+                is org.jetbrains.kotlin.psi.KtClassOrObject -> {
+                    if (injectsSurface && !validNestedApi(member)) return false
+                }
                 is org.jetbrains.kotlin.psi.KtProperty -> {
                     if (member.isVar) return false
                     val expected = when (member.name) {
@@ -460,8 +469,17 @@ internal class SdkAccessTest {
                         else -> return false
                     }
                     val type = member.typeReference?.typeElement
-                        as? org.jetbrains.kotlin.psi.KtUserType
-                    if (type?.referencedName != expected) return false
+                        as? org.jetbrains.kotlin.psi.KtUserType ?: return false
+                    if (type.referencedName != expected) return false
+                    val qualifier = type.qualifier
+                    val resolved = if (qualifier != null) {
+                        "${qualifier.text}.$expected"
+                    } else {
+                        model.containingKtFile.importDirectives.singleOrNull {
+                            it.importedName?.asString() == expected
+                        }?.importedFqName?.asString()
+                    }
+                    if (resolved != "kotlinx.coroutines.flow.$expected") return false
                 }
                 is org.jetbrains.kotlin.psi.KtNamedFunction -> {
                     if (member.name != "onEvent") return false
@@ -482,13 +500,36 @@ internal class SdkAccessTest {
         return true
     }
 
-    private fun qualifiedTwoArgumentCall(
+    // A companion can read private state through an instance. Require visible nested results
+    // to declare their types so the constructor-only surface type check also sees them.
+    private fun validNestedApi(owner: org.jetbrains.kotlin.psi.KtClassOrObject): Boolean {
+        for (member in owner.declarations) {
+            if (member.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.PRIVATE_KEYWORD)) continue
+            when (member) {
+                is org.jetbrains.kotlin.psi.KtClassOrObject -> {
+                    if (!validNestedApi(member)) return false
+                }
+                is org.jetbrains.kotlin.psi.KtProperty -> {
+                    if (member.typeReference == null &&
+                        !member.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.CONST_KEYWORD)
+                    ) return false
+                }
+                is org.jetbrains.kotlin.psi.KtNamedFunction -> {
+                    if (member.hasBody() && !member.hasBlockBody() &&
+                        member.typeReference == null
+                    ) return false
+                }
+            }
+        }
+        return true
+    }
+
+    private fun twoArgumentCall(
         ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
     ): Boolean {
         val call = ref.parent as? org.jetbrains.kotlin.psi.KtCallExpression ?: return false
-        val access = call.parent as? org.jetbrains.kotlin.psi.KtQualifiedExpression ?: return false
-        return call.calleeExpression == ref && access.selectorExpression == call &&
-            call.valueArguments.size == 2
+        // Also check implicit receivers in with/run. Only injectedReceiver accepts a call.
+        return call.calleeExpression == ref && call.valueArguments.size == 2
     }
 
     private fun injectedReceiver(
@@ -694,22 +735,27 @@ internal class SdkAccessTest {
         assertFalse(allowed(file, "$plain { val effects = agent }"))
         assertFalse(allowed(file, "$plain { private val copy = agent; val exposed = copy }"))
         expectAllowed(allowed(file, "$plain { private val pending = agent.pendingApprovals }"))
-        expectAllowed(allowed(file, "$stored { val uiState: StateFlow<DetailUiState> = state; " +
-            "val effects: Flow<DetailUiEffect> get() = events.receiveAsFlow() }"))
+        val flows = "import kotlinx.coroutines.flow.StateFlow" + Char(10) +
+            "import kotlinx.coroutines.flow.Flow" + Char(10)
+        val api = "val uiState: StateFlow<DetailUiState> = state; " +
+            "val effects: Flow<DetailUiEffect> get() = events.receiveAsFlow()"
+        expectAllowed(allowed(file, "$flows$stored { $api }"))
     }
 
     @Test
     fun `given another feature file when it answers through a model property then access fails`() {
         val root = "feature/renewals/src/main/kotlin/presentation"
-        val consumer = "suspend fun answer(model: DetailViewModel, " +
-            "questionId: QuestionId, text: String) = model.exposed.answer(questionId, text)"
-        assertFalse(allowed("$root/screens/Other.kt", consumer))
+        val consumer = "suspend fun reply(model: DetailViewModel, " +
+            "questionId: QuestionId, text: String) = "
+        val file = "$root/screens/Other.kt"
+        assertFalse(allowed(file, "${consumer}model.exposed.answer(questionId, text)"))
+        assertFalse(allowed(file, "${consumer}with(model.exposed) { answer(questionId, text) }"))
         val model = "import {project_package}.sdk.lending.api.surface.Circulation" + Char(10) +
             "@HiltViewModel class DetailViewModel @Inject constructor(" +
             "private val agent: Circulation) { " +
             "private suspend fun reply(id: QuestionId, text: String) = agent.answer(id, text) }"
         expectAllowed(allowed("$root/viewmodels/DetailViewModel.kt", model))
-        expectAllowed(allowed("$root/screens/Other.kt", "fun label(answer: String) = answer"))
+        expectAllowed(allowed(file, "fun label(answer: String) = answer"))
     }
 
     @Test
@@ -718,7 +764,21 @@ internal class SdkAccessTest {
         val model = "@HiltViewModel class HelpViewModel @Inject constructor() : ViewModel()"
         assertFalse(allowed(file, "$model { internal val extra: String = title }"))
         assertFalse(allowed(file, "$model { val uiState get() = state }"))
-        expectAllowed(allowed(file, "$model { val uiState: StateFlow<HelpUiState> = state }"))
+        expectAllowed(allowed(file,
+            "$model { val uiState: kotlinx.coroutines.flow.StateFlow<HelpUiState> = state }"))
+    }
+
+    @Test
+    fun `given a mutable flow when imported under a read-only name then it fails`() {
+        val file = "feature/help/src/main/kotlin/presentation/viewmodels/HelpViewModel.kt"
+        val model = "@HiltViewModel class HelpViewModel @Inject constructor() : ViewModel()"
+        val state = "$model { val uiState: StateFlow<HelpUiState> = state }"
+        val effects = "$model { val effects: Flow<HelpUiEffect> = events }"
+        val flow = "import kotlinx.coroutines.flow."
+        assertFalse(allowed(file, "${flow}MutableStateFlow as StateFlow" + Char(10) + state))
+        assertFalse(allowed(file, "${flow}MutableSharedFlow as Flow" + Char(10) + effects))
+        expectAllowed(allowed(file, "${flow}StateFlow" + Char(10) + state))
+        expectAllowed(allowed(file, "${flow}Flow" + Char(10) + effects))
     }
 
     @Test
@@ -746,6 +806,35 @@ internal class SdkAccessTest {
         assertFalse(allowed(file, "$model { ${reply}other.send(text, loanId) }"))
         val emit = "private suspend fun emit() = _effects.send(effect)"
         expectAllowed(allowed(file, "$model { $emit }"))
+    }
+
+    @Test
+    fun `given nested declarations when they expose notices then access fails`() {
+        val root = "feature/notices/src/main/kotlin/presentation"
+        val file = "$root/viewmodels/NoticesViewModel.kt"
+        val model = "import {project_package}.sdk.lending.api.surface.Notices" + Char(10) +
+            "@HiltViewModel internal class NoticesViewModel @Inject constructor(" +
+            "private val notices: Notices) : ViewModel()"
+        val leak = "internal fun replies(model: NoticesViewModel) = model.notices"
+        assertFalse(allowed(file, "$model { companion object { $leak } }"))
+        assertFalse(allowed(file, "$model { class Nested { object Replies { $leak } } }"))
+        assertFalse(allowed(file, "$model { inner class Nested { val exposed get() = notices } }"))
+        val consumer = "internal suspend fun reply(model: NoticesViewModel, text: String, " +
+            "loanId: LoanId) = with(NoticesViewModel.replies(model)) { send(text, loanId) }"
+        assertFalse(allowed("$root/screens/Other.kt", consumer))
+
+        val helper = "internal class Report(val label: String) { val state: String get() = label }"
+        expectAllowed(allowed(file, "$model { $helper }"))
+        val label = "fun label(id: Int) = id.toString()"
+        expectAllowed(allowed(file, "$model { companion object { private $label } }"))
+        expectAllowed(allowed(file, "$model { private object Helper { $label } }"))
+        val assisted = model.replace(
+            "@Inject constructor(",
+            "@AssistedInject constructor(@Assisted id: String, ",
+        )
+        val factory = "@AssistedFactory interface Factory { " +
+            "fun create(id: String): NoticesViewModel }"
+        expectAllowed(allowed(file, "$assisted { $factory }"))
     }
 }
 """
