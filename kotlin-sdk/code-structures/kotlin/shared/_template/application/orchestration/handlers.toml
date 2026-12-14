@@ -112,7 +112,13 @@ throws for an expected failure and rethrows `CancellationException`.
 # ============================================================
 [imports]
 kotlin = []
-kotlinx = []
+kotlinx = [
+    "kotlinx.coroutines.NonCancellable",
+    "kotlinx.coroutines.currentCoroutineContext",
+    "kotlinx.coroutines.ensureActive",
+    "kotlinx.coroutines.sync.withLock",
+    "kotlinx.coroutines.withContext",
+]
 android = []
 first_party = [
     "{project_package}.sdk.{module}.application.dtos.{Dto}",
@@ -365,52 +371,113 @@ public class StartRunHandler(
 
 [capture_handlers]
 note = """
-Constructor excerpts, one file per handler. Each handle validates its command and invokes the
-injected capture contract once. A refusal stops the chain. A successful start makes one
-startRecording call. Stops use the same capture instance. No lending code looks up kiosk.
+One file per handler. After command validation use the matching body below, with the
+operation's RecordingKind and DTO mapper. CirculationFactory supplies one captureLock
+for all four handlers so a competing stop or replacement cannot interleave with rollback.
+CaptureService owns partial opens. Only Ok(null) transfers cleanup to the start handler.
+A committed capture lives in the SDK scope until stop, the bound or shutdown.
 """
 example = """
 package {project_package}.sdk.lending.application.orchestration.handlers
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.types.results.map
+import {project_package}.sdk.kernel.models.types.results.mapErr
+import {project_package}.sdk.lending.application.errors.ApplicationError
+import {project_package}.sdk.lending.application.errors.GateReason
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract
+import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract.CaptureRefusal
 
 // StartVoiceNoteHandler.kt
-/** Start voice-note capture through the shared capture contract. */
+/** Start capture and call startRecording with the voice-note kind. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class StartVoiceNoteHandler(
     private val core: CirculationCoreContract,
     private val captureControl: CaptureControlContract,
+    private val captureLock: kotlinx.coroutines.sync.Mutex,
 ) { ... }
 
 // StopVoiceNoteHandler.kt
-/** Stop voice-note capture through the shared capture contract. */
+/** Stop voice-note capture before calling stopRecording. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class StopVoiceNoteHandler(
     private val core: CirculationCoreContract,
     private val captureControl: CaptureControlContract,
+    private val captureLock: kotlinx.coroutines.sync.Mutex,
 ) { ... }
 
 // StartRecordingHandler.kt
-/** Start recording through the shared capture contract. */
+/** Start capture and call startRecording with the recording kind. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class StartRecordingHandler(
     private val core: CirculationCoreContract,
     private val captureControl: CaptureControlContract,
+    private val captureLock: kotlinx.coroutines.sync.Mutex,
 ) { ... }
 
 // StopRecordingHandler.kt
-/** Stop recording through the shared capture contract. */
+/** Stop recording capture before calling stopRecording. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class StopRecordingHandler(
     private val core: CirculationCoreContract,
     private val captureControl: CaptureControlContract,
+    private val captureLock: kotlinx.coroutines.sync.Mutex,
 ) { ... }
+"""
+
+[capture_handlers.start_body]
+code = """
+// StartVoiceNoteHandler and StartRecordingHandler, after validation.
+return captureLock.withLock {
+    val refusal = when (val opened = captureControl.start(kind)) {
+        is Outcome.Err -> return@withLock Outcome.Err(ApplicationError.from(opened.error))
+        is Outcome.Ok -> opened.value
+    }
+    val reason = when (refusal) {
+        is CaptureRefusal.PermissionMissing -> GateReason.MissingPermission(refusal.kind)
+        is CaptureRefusal.ConsentRequired -> GateReason.MissingConsent(refusal.purposes)
+        null -> null
+    }
+    if (reason != null) return@withLock Outcome.Err(ApplicationError.GateRefused(reason))
+
+    var committed = false
+    try {
+        currentCoroutineContext().ensureActive()
+        val result = core.startRecording(kind).mapErr(ApplicationError::from).map(mapper::toDto)
+        currentCoroutineContext().ensureActive()
+        if (result is Outcome.Ok) {
+            captureControl.commit()
+            committed = true
+        }
+        result
+    } finally {
+        // A cleanup PortError cannot replace the original error or cancellation.
+        if (!committed) withContext(NonCancellable) { captureControl.stop() }
+    }
+}
+"""
+
+[capture_handlers.stop_body]
+code = """
+// StopVoiceNoteHandler and StopRecordingHandler, after validation. No new grant is needed.
+return captureLock.withLock {
+    when (val stopped = captureControl.stop()) {
+        is Outcome.Err -> Outcome.Err(ApplicationError.from(stopped.error))
+        is Outcome.Ok -> core.stopRecording().mapErr(ApplicationError::from).map(mapper::toDto)
+    }
+}
 """
 
 [cancel_task_handler]

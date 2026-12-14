@@ -29,7 +29,7 @@ must_read = [
 [rules]
 naming = "Every component is {Project}{Kind}Service ({Project}AccessibilityService, {Project}NotificationListenerService, {Project}CallScreeningService, {Project}ForegroundService), a derived identifier of project-identity.toml [enforcement] positions."
 internal = "A component is internal: Android instantiates it by manifest name, and internal compiles to a public JVM class that stays out of the ABI dump. A public component leaks a platform type into the API."
-registry_attach = "onCreate/onServiceConnected attaches the component to the module's {Module}ComponentRegistry; onDestroy/onUnbind detaches it. A component that starts before the graph is filled disables itself and reports through the registry; it never throws and never calls requireGraph()."
+registry_attach = "Accessibility, listener and foreground components follow the registration and empty-slot rules in android/services.toml. Screening only reads the registry for incoming calls. It never attaches, detaches or writes listener state. No component calls requireGraph()."
 delegates = "A component contains lifecycle plumbing only: it builds the platform request, hands it to the registry's service and applies the answer. The relay service owns the call; the component owns the Android callback."
 always_answer_calls = "Check callDirection before reading caller fields or the registry. Ignore outgoing and unknown directions without responding. CallScreeningService answers every incoming call once: it applies the CallVerdict the core returned in time and responds ALLOW when consent is missing, the SDK is not ready, the core has not answered by the platform deadline or the relay failed. A real call is never dropped."
 foreground_type = "The foreground service type follows the API range and the shared cross-cutting rule (microphone while capturing below 34, specialUse with FOREGROUND_SERVICE_SPECIAL_USE and its subtype property on 34+ plus microphone while capturing). The value is cited from ../_cross_cutting/android/services.toml, never re-derived here."
@@ -39,7 +39,7 @@ test = "A Robolectric test drives onServiceConnected, the detach path and the no
 
 [api_level]
 min_sdk = "cited from ../_cross_cutting/android/min-sdk-and-api-levels.toml (L-15); a component exists on every supported level"
-call_screening = "the call-screening role and CallScreeningService are available from the minSdk floor (29+)"
+call_screening = "The screening role is available from API 29, below minSdk 30. No annotation or guard is required."
 foreground = "typed foreground service from 29+; specialUse from 34+, microphone type where the API range allows it"
 notifications = "POST_NOTIFICATIONS is a 33+ runtime permission; below 33 the notification is posted without it"
 screenshot = "takeScreenshot is available from the floor; takeScreenshotOfWindow is 34+"
@@ -48,7 +48,8 @@ screenshot = "takeScreenshot is available from the floor; takeScreenshotOfWindow
 main = "every Android lifecycle callback arrives on main; a component starts no thread"
 callback_hop = "onAccessibilityEvent, onNotificationPosted and incoming onScreenCall callbacks hand their payload to the SDK scope at once and return, so the platform is never blocked"
 deadline = "Start one monotonic deadline at callback entry. Dispatch, consent, native admission and main delivery share the remaining budget. The main fallback cancels queued work and answers ALLOW without waiting for admitted native work. Only main may respond."
-scope = "the component is a child of the SDK scope; shutdown() detaches it, it does not close the process"
+response = "Only a one-shot reply may capture Call.Details and the Android service, including member conversions. Clear it on either delivery path. Fallback disposes the completion handler before cancelling the worker. A queued delivery sees an empty reply. Admitted native work drains independently."
+scope = "The SDK scope owns the work. Shutdown cancels it and detaches registered components."
 
 [platform_policy]
 manifest = "Each component is declared in its module's manifest fragment with the permission the system binds it by (BIND_ACCESSIBILITY_SERVICE, BIND_NOTIFICATION_LISTENER_SERVICE, BIND_SCREENING_SERVICE), and no banned permission."
@@ -60,7 +61,7 @@ role = "The call-screening role is requested through RoleManager.createRequestRo
 [quick_check]
 check = """
 ✅ {Project}{Kind}Service, internal, declared in the module manifest?
-✅ Registry attach/detach, no requireGraph() and no throw on a missing graph?
+✅ Only registered components attach and detach, with safe defaults on a missing graph?
 ✅ The component delegates to a relay service and holds no policy?
 ✅ Only incoming calls mapped and answered, with ALLOW when the core is late or absent?
 ✅ Foreground type per API range from the cited rule?
@@ -73,9 +74,9 @@ code = """
 // infrastructure/components/{Project}CallScreeningService.kt
 package {project_package}.sdk.kiosk.infrastructure.components
 
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.milliseconds
 
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -89,7 +90,6 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.models.types.primitives.PhoneNumber
 import {project_package}.sdk.kernel.models.types.primitives.Timestamp
 import {project_package}.sdk.kernel.models.types.results.Outcome
-import {project_package}.sdk.kiosk.application.orchestration.services.DeviceComponentService
 import {project_package}.sdk.kiosk.infrastructure.constants.DeviceInfrastructureConstants
 import {project_package}.sdk.shared.core.domain.models.types.enums.CallVerdict
 import {project_package}.sdk.shared.core.domain.models.types.enums.CallerVerification
@@ -128,13 +128,10 @@ internal class {Project}CallScreeningService : CallScreeningService() {
         }
 
         val main = Handler(Looper.getMainLooper())
-        var answered = false
-        fun answerOnce(response: CallResponse) {
-            if (answered) return
-            answered = true
-            respondToCall(call, response)
-        }
-
+        // Only this removable function captures the Android service and details.
+        val reply = AtomicReference<((CallVerdict) -> Unit)?>({ answer ->
+            respondToCall(call, answer.toCallResponse())
+        })
         val incoming = call.toIncomingCall()
         var verdict = CallVerdict.ALLOW
         val worker = scope.launch(start = CoroutineStart.LAZY) {
@@ -145,22 +142,29 @@ internal class {Project}CallScreeningService : CallScreeningService() {
                 } ?: CallVerdict.ALLOW
             }
         }
-        // Arm the fallback before dispatch. Cancellation never releases a native admission.
+        // Both deliveries run on main. Registration finishes before the looper can run them.
+        lateinit var completion: kotlinx.coroutines.DisposableHandle
         val fallback = Runnable {
-            worker.cancel()
-            answerOnce(allow)
+            completion.dispose()
+            try {
+                reply.getAndSet(null)?.invoke(CallVerdict.ALLOW)
+            } finally {
+                // Native admission remains held until the guarded work drains.
+                worker.cancel()
+            }
         }
-        main.postDelayed(fallback, deadline.remaining().inWholeMilliseconds.coerceAtLeast(0L))
-        worker.invokeOnCompletion { failure ->
+        completion = worker.invokeOnCompletion { failure ->
             main.post {
                 main.removeCallbacks(fallback)
+                val send = reply.getAndSet(null) ?: return@post
                 if (failure == null && service.isReady && !deadline.hasPassedNow()) {
-                    answerOnce(verdict.toCallResponse())
+                    send(verdict)
                 } else {
-                    answerOnce(allow)
+                    send(CallVerdict.ALLOW)
                 }
             }
         }
+        main.postDelayed(fallback, deadline.remaining().inWholeMilliseconds.coerceAtLeast(0L))
         worker.start()
     }
 
@@ -200,6 +204,6 @@ internal class {Project}CallScreeningService : CallScreeningService() {
 """
 
 [agent_instructions]
-write = "Write the component, its manifest entry, the registry slot and the Robolectric test of the not-ready path."
+write = "Write the component, its manifest entry, the applicable registry access and the Robolectric test of the not-ready path."
 never = "Never put a policy decision, a network call, an Activity reference or a banned permission in a component."
 cite = "The lifecycle table is android/services.toml's; the Play declarations are android/play-policy.toml's."

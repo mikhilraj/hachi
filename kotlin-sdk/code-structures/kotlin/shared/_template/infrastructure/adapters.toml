@@ -46,7 +46,7 @@ internal class {Name}Adapter(
 """
 # One adapter per contract: adapters/{name}_adapter.kt. An adapter is `internal`: it is wired by
 # the module's own wiring, never named by another project. A component-backed adapter (the
-# notification listener, the call-screening service) reaches the live platform object through its
+# notification listener or accessibility service) reaches the live platform object through its
 # module's `{Module}ComponentRegistry`, never by storing the component.
 notes = """
 Every platform exception is caught at this boundary and mapped to `PortError`; no `android.*` type
@@ -85,12 +85,11 @@ default_visibility = "private"
 val_only = true
 constructor_properties = true
 mutable_state = [
-    "a single-thread dispatcher the adapter owns",
     "a listener registration the adapter cancels in close()",
 ]
 notes = """
-The platform handle and the injected dispatchers are `private val`. An adapter that registers a
-callback keeps only the registration token, and closes it when the SDK shuts down. No adapter
+Only ScopePhase creates dispatchers. The adapter holds the injected ones as `private val`.
+An adapter keeps only its callback registration token and closes it at shutdown. No adapter
 stores a `Context` beyond the `applicationContext` it is given, no `Activity` and no `View` that
 outlives a call.
 """
@@ -139,6 +138,7 @@ android = [
     "android.app.PendingIntent",
     "android.content.Context",
     "android.content.Intent",
+    "android.media.AudioRecord",
     "android.os.Build",
 ]
 first_party = [
@@ -197,15 +197,34 @@ component_ports = """
 package {project_package}.sdk.kiosk.infrastructure.adapters
 
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+import android.media.AudioRecord
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.AudioCaptureContract
 
-/** Open AudioRecord on io only after CaptureService grants admission. */
+/**
+ * Threading: Open AudioRecord under withContext(io) only after both gates pass.
+ * The port calls readBuffer for each read and maps negative results to PortError.
+ * The SDK producer resumes on its own dispatcher with the filled buffer.
+ * Stop must be able to unblock a read without queuing behind it on audio.
+ */
 @OptIn({Project}InternalApi::class)
 internal class AudioRecordAdapter(
     private val io: CoroutineDispatcher,
-) : AudioCaptureContract { ... }
+    private val audio: CoroutineDispatcher,
+) : AudioCaptureContract {
+    /** Check cancellation on the dedicated thread immediately before each platform read. */
+    private suspend fun readBuffer(recorder: AudioRecord, buffer: ShortArray): Int =
+        withContext(audio) {
+            ensureActive()
+            recorder.read(buffer, 0, buffer.size)
+        }
+
+    ...
+}
 
 // lending/infrastructure/adapters/ForegroundKeepAliveAdapter.kt
 package {project_package}.sdk.lending.infrastructure.adapters

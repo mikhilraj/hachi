@@ -16,16 +16,15 @@ applies_to = ["infrastructure", "composition_root"]
 version = "1.0.0"
 
 [rule]
-name = "Components attach to a registry, never throw, and answer every incoming call"
+name = "Components use their registry safely and answer every incoming call"
 description = """
 `{Project}AccessibilityService`, `{Project}NotificationListenerService`,
 `{Project}CallScreeningService` and `{Project}ForegroundService` are `internal`, declared in
 the manifest of the `{module}:infrastructure` project that owns them, and instantiated by the
-system. Each calls its module's `{Module}ComponentRegistry` in `onServiceConnected`,
-`onCreate`, `onListenerConnected` or `onScreenCall`. When the slot is empty (the SDK is not
-initialised) the component logs through `SdkLog`, reports `ServiceState.NotInitialised`, and
-calls `disableSelf()` (accessibility), `requestUnbind()` (listener) or `stopSelf()` (foreground
-service); screening answers incoming calls with ALLOW. A component
+system. The registry accepts accessibility, listener and foreground attachments only while
+installed. On refusal log COMPONENT_NOT_INITIALISED and disable, unbind or stop respectively.
+Only the listener publishes ServiceState.NotInitialised. Screening reads the registry per
+incoming call without attaching. On an empty slot it logs the event and answers ALLOW. A component
 never throws to the system and never blocks its callback thread.
 """
 
@@ -39,7 +38,7 @@ project = ":sdk:{device_module}:infrastructure"
 extends = "android.accessibilityservice.AccessibilityService"
 attach_callback = "onServiceConnected"
 detach = "onUnbind / onDestroy -> registry.detach(this)"
-empty_slot = "log, ServiceState.NotInitialised, disableSelf()"
+empty_slot = "log and disableSelf() when registry.attach(this) returns false"
 events = "onAccessibilityEvent only for TYPE_WINDOW_STATE_CHANGED and TYPE_WINDOW_CONTENT_CHANGED"
 interrupt = "onInterrupt -> cancel the in-flight gesture and report PortError.Interrupted"
 permissions = "BIND_ACCESSIBILITY_SERVICE, declared with the config XML"
@@ -50,7 +49,7 @@ name = "{Project}NotificationListenerService"
 project = ":sdk:{device_module}:infrastructure"
 extends = "android.service.notification.NotificationListenerService"
 attach_callback = "onListenerConnected"
-detach = "onListenerDisconnected / onDestroy -> registry.detach(this)"
+detach = "onListenerDisconnected / onDestroy -> registry.disconnectListener(posted)"
 empty_slot = "log, ServiceState.NotInitialised, requestUnbind()"
 events = "onNotificationPosted / onNotificationRemoved -> a NotificationSnapshot -> NotificationRelayService"
 permissions = "BIND_NOTIFICATION_LISTENER_SERVICE"
@@ -60,9 +59,8 @@ platform_policy = "notification access is the system screen; SMS content arrives
 name = "{Project}CallScreeningService"
 project = ":sdk:{device_module}:infrastructure"
 extends = "android.telecom.CallScreeningService"
-attach_callback = "onScreenCall for DIRECTION_INCOMING only"
-detach = "onDestroy -> registry.detach(this)"
-empty_slot = "log, ServiceState.NotInitialised, respond with the allow response"
+callback = "onScreenCall for DIRECTION_INCOMING only, stateless registry lookup"
+empty_slot = "log COMPONENT_NOT_INITIALISED and answer ALLOW without changing listener state"
 events = "incoming onScreenCall -> DeviceComponentService -> ready CallScreeningRelayService -> current consent -> guarded CirculationCoreContract.screenCall"
 permissions = "BIND_SCREENING_SERVICE; ROLE_CALL_SCREENING is requested through RoleManager (permissions-and-consent.toml)"
 platform_policy = "Check Call.Details.callDirection before registry or caller access. Ignore outgoing and unknown directions without respondToCall. Answer each incoming call once, ALLOW on doubt (D31). Dispatch, consent, screening and delivery share one monotonic deadline from entry."
@@ -73,7 +71,7 @@ project = ":sdk:{surface_module}:infrastructure"
 extends = "android.app.Service"
 attach_callback = "onCreate"
 detach = "onDestroy -> registry.detach(this)"
-empty_slot = "log, ServiceState.NotInitialised, stopSelf()"
+empty_slot = "log and stopSelf()"
 events = "onStartCommand starts the run-alive notification; the SDK scope keeps the run"
 permissions = "FOREGROUND_SERVICE, plus FOREGROUND_SERVICE_MICROPHONE while capturing and FOREGROUND_SERVICE_SPECIAL_USE on 34+"
 platform_policy = "the type per API range (D12); a start failure is PortError.Denied"
@@ -86,6 +84,7 @@ never = "a phone component declared by the watch, a device-control call that sil
 
 [registers]
 shape = "Each module owns an internal registry. DeviceComponentRegistry holds the kiosk service and scope. AgentComponentRegistry publishes one foreground binding containing AgentComponentService and scope."
+accessibility = "Under the same lifecycleLock as install and reset, check service and scope and publish the accessibility instance or return false. Detach by identity under that lock. Never rely on a separate service read."
 setter = "ComponentsPhase installs both through DeviceFactory.installComponents (including listener rebind) then CirculationFactory.installComponents (using the notification channels and same SDK scope) before initialize returns."
 reset = "On shutdown or any failed start including partial installation, cancel the scope, then call CirculationFactory.detachComponents and DeviceFactory.detachComponents in try/finally. Each idempotent reset clears its service, scope and live component references, even before attach. Always attempt both before signalling core close."
 why = "a component the system binds at boot must never find an empty slot while the core is still starting"
@@ -93,10 +92,10 @@ never = "no {Kind}HostContract interface; the adapter reaches the live component
 edge = "runtime -> infrastructure is allowed; infrastructure never imports the composition root"
 
 [lifecycle]
-started_before_sdk = "an empty slot path: log, state NotInitialised, disableSelf/requestUnbind/stopSelf; incoming call screening answers allow"
-started_after_sdk = "attach, then dispatch eligible callbacks to the SDK scope"
+started_before_sdk = "Log and take the component-specific empty_slot path above."
+started_after_sdk = "Dispatch eligible callbacks to the SDK scope. Screening never attaches or detaches."
 process_death = "the registry is rebuilt by ComponentsPhase on the next process start; no state is persisted in the component"
-sdk_shutdown = "shutdown() detaches every component before closing the core"
+sdk_shutdown = "shutdown() terminates the foreground service and resets both registries before closing the core"
 reconnect = "a reconnect re-attaches the same instance; the registry replaces, never accumulates"
 
 # ============================================================
@@ -109,6 +108,13 @@ api_34_plus = "specialUse with FOREGROUND_SERVICE_SPECIAL_USE and a <property an
 start = "startForegroundService only while a run is alive; the host is visible or the start comes from an overlay gesture (while-in-use limits)"
 failure = "ForegroundServiceStartNotAllowedException or SecurityException -> PortError.Denied, with a PermissionSnapshot reason for the host"
 notification = "one ongoing notification while a run is alive; channel CHANNEL_RUN_STATUS"
+termination = """
+On shutdown and failed startup, clear the binding and take the attached foreground instance
+under the registry monitor. Outside it, terminate that instance once. Serialize termination
+with promotion so no late start can restore the notification. Call stopForeground with
+STOP_FOREGROUND_REMOVE and stopSelf directly. Isolate each platform failure independently
+and always attempt kiosk reset and core-close signalling. Never wait for another callback.
+"""
 never = "a type the manifest did not declare, and a start with no notification"
 
 # ============================================================
@@ -150,7 +156,7 @@ id = "empty-slot-handling"
 pattern = '[Rr]egistry\.service[[:space:]]*!!|requireNotNull\(.*[Rr]egistry'
 scope = "android/sdk/**/components/**"
 command = "grep -rnE '[Rr]egistry\\.service[[:space:]]*!!|requireNotNull\\(.*[Rr]egistry' android/sdk --include='*.kt'"
-expectation = "no throw on an empty slot: a component logs, reports NotInitialised and disables itself"
+expectation = "no throw on an empty slot: log and take the component-specific empty_slot path"
 
 [[scan_greps]]
 id = "call-screening-answers"
@@ -193,14 +199,11 @@ bad = """
 good = """
 ✅ internal class {Project}AccessibilityService : AccessibilityService() {
 ✅     override fun onServiceConnected() {
-✅         val service = registry.service
-✅         if (service == null) {
-✅             SdkLog.info(LogEvent.COMPONENT_NOT_INITIALISED)
+✅         if (!registry.attach(this)) {
+✅             SdkLog.warn(LogEvent.COMPONENT_NOT_INITIALISED)
 ✅             disableSelf()
 ✅             return
 ✅         }
-✅         registry.attach(this)
-✅         service.onConnected()
 ✅     }
 ✅     override fun onInterrupt() { registry.service?.onInterrupted() }
 ✅ }

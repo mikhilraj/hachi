@@ -7,8 +7,8 @@ layer = "infrastructure"
 description = """
 An Android component the system instantiates by name: `internal class {Project}{Kind}Service`,
 one per accessibility service, notification listener, call-screening service and foreground
-service. It extends the platform class, does the minimum in the system callback, hands the live
-object to `{Module}ComponentRegistry`, and answers safely when the SDK is not ready. It is
+service. It extends the platform class, does the minimum in the system callback, uses its
+module registry and answers safely when the SDK is not ready. It is
 `internal` because Android needs a public JVM class but the SDK's API does not name it.
 """
 kotlin_type = "internal class"
@@ -44,32 +44,28 @@ internal class {Project}{Kind}Service : {PlatformService}() {
         service.{method}({args})
     }
 
-    override fun onDestroy() {
-        {Module}ComponentRegistry.detach(this)
-        super.onDestroy()
-    }
+    // Only registered components override onDestroy to detach by identity before super.
 }
 """
 # One file per component: components/{Project}{Kind}Service.kt. The compiler emits a public JVM
 # class for an `internal` Kotlin class, which is what the manifest's `android:name` needs; the
 # class is absent from every ABI dump.
 notes = """
-The callback does three things at most: read the platform argument, hand it to the module's
-`{Module}ComponentService` through the registry, and return. A long operation is posted to the SDK
-scope, never run on the system callback's thread. When the registry slot is empty the component
-never throws: it logs through `SdkLog`, surfaces `ServiceState.NotInitialised` and calls
-`disableSelf()`, `requestUnbind()` or `stopSelf()`. Incoming calls get `ALLOW` (§10 D31).
-Ignore all other directions before registry access, payload extraction or response.
+Use the component-specific lifecycle in android/services.toml. Accessibility calls
+DeviceComponentRegistry.attach(this) directly and logs and calls disableSelf() on false.
+Only the listener reports ServiceState.NotInitialised before requestUnbind().
+Screening uses the stateless example below instead of the generic callback. Check direction
+before registry access, payload extraction or response. On an empty slot log
+COMPONENT_NOT_INITIALISED and answer incoming calls with ALLOW.
 For foreground callbacks read AgentComponentRegistry.binding once for both service and scope.
-Never cache either between callbacks. On a refused attach or empty binding, log, report
-ServiceState.NotInitialised and stopSelf().
+Never cache either between callbacks. Log and stopSelf() on refused attach or empty binding.
 """
 
 # ============================================================
 # ANNOTATIONS
 # ============================================================
 [annotations]
-standard = ["@RequiresApi(Build.VERSION_CODES.Q) on a call-screening service (API 29+)"]
+standard = []
 opt_in = []
 notes = """
 `@RequiresApi` sits on the class when the platform base class itself needs a level above the
@@ -100,8 +96,8 @@ no `Application` reference beyond `applicationContext` when it needs one.
 # ============================================================
 [methods]
 notes = """
-The platform callback(s) are `override`; `onDestroy` always detaches from the registry and calls
-`super`. A component adds no public method beyond the platform's. The callback's `Threading:` note
+Registered components detach in `onDestroy` before calling `super`. Stateless screening has
+no registration or teardown override. The callback's `Threading:` note
 says which thread the system calls it on and where the work hops.
 """
 
@@ -118,13 +114,13 @@ registry slot, and either hands the work to the module service or takes the safe
 name = "onDestroy"
 signature = "public override fun onDestroy()"
 returns = "Unit"
-description = "Detaches from `{Module}ComponentRegistry` and calls `super.onDestroy()`."
+description = "Only for registered components. Detach by identity and call `super.onDestroy()`."
 
 # ============================================================
 # IMPORTS
 # ============================================================
 [imports]
-kotlin = ["kotlin.time.Duration.Companion.milliseconds"]
+kotlin = ["java.util.concurrent.atomic.AtomicReference", "kotlin.time.Duration.Companion.milliseconds"]
 kotlinx = [
     "kotlinx.coroutines.CoroutineScope",
     "kotlinx.coroutines.CoroutineStart",
@@ -134,6 +130,7 @@ kotlinx = [
 android = [
     "android.accessibilityservice.AccessibilityService",
     "android.app.Notification",
+    "android.app.Service",
     "android.os.Build",
     "android.os.Handler",
     "android.os.Looper",
@@ -232,9 +229,9 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.kiosk.infrastructure.components
 
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.milliseconds
 
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -248,7 +245,6 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.models.types.primitives.PhoneNumber
 import {project_package}.sdk.kernel.models.types.primitives.Timestamp
 import {project_package}.sdk.kernel.models.types.results.Outcome
-import {project_package}.sdk.kiosk.application.orchestration.services.DeviceComponentService
 import {project_package}.sdk.kiosk.infrastructure.constants.DeviceInfrastructureConstants
 import {project_package}.sdk.shared.core.domain.models.types.enums.CallVerdict
 import {project_package}.sdk.shared.core.domain.models.types.enums.CallerVerification
@@ -269,8 +265,6 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  * Implements:
  * - android.telecom.CallScreeningService: onScreenCall answers each incoming call exactly once
  *   through respondToCall
- * - onDestroy detaches the component from DeviceComponentRegistry before the base class tears the
- *   service down
  *
  * Responsibilities:
  * - Map the platform Call.Details to IncomingCall: a tel handle parsed to PhoneNumber, the display
@@ -309,9 +303,9 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  * - The answer is ALLOW when the SDK cannot decide, never a silent hang
  * - No caller number reaches a log line
  *
- * Lifecycle: The system creates the service when it binds the screening role and destroys it when
- * it unbinds; it keeps no state between calls and onDestroy detaches it from the registry so no
- * work reaches a dead instance.
+ * Lifecycle: Read the registry per incoming call without attaching or changing listener state.
+ * Only the one-shot reply holds this service and Call.Details. Clear it on main before responding,
+ * even when an admitted native operation is still draining.
  *
  * Performance Characteristics: Dispatch, consent, admission and delivery share one monotonic
  * deadline. The main fallback cancels the worker without waiting for native work to drain.
@@ -319,6 +313,8 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  * Testing Support: Drive incoming, outgoing and unknown directions separately. Delay dispatch,
  * consent, native completion and main delivery independently. Expired work cannot enter native
  * screening and only a timely verdict while Ready can replace ALLOW for an incoming call.
+ * While native work remains incomplete after fallback, assert the reply is empty and its
+ * completion handler disposed. Late delivery cannot answer again.
  *
  * Usage Context:
  * - Declared in the kiosk manifest fragment and bound by the system for the call-screening role the
@@ -383,13 +379,10 @@ internal class {Project}CallScreeningService : CallScreeningService() {
         }
 
         val main = Handler(Looper.getMainLooper())
-        var answered = false
-        fun answerOnce(response: CallResponse) {
-            if (answered) return
-            answered = true
-            respondToCall(call, response)
-        }
-
+        // Only this removable function captures the Android service and details.
+        val reply = AtomicReference<((CallVerdict) -> Unit)?>({ answer ->
+            respondToCall(call, answer.toCallResponse())
+        })
         val incoming = call.toIncomingCall()
         var verdict = CallVerdict.ALLOW
         val worker = scope.launch(start = CoroutineStart.LAZY) {
@@ -400,44 +393,30 @@ internal class {Project}CallScreeningService : CallScreeningService() {
                 } ?: CallVerdict.ALLOW
             }
         }
-        // Arm the fallback before dispatch. Cancellation never releases a native admission.
+        // Both deliveries run on main. Registration finishes before the looper can run them.
+        lateinit var completion: kotlinx.coroutines.DisposableHandle
         val fallback = Runnable {
-            worker.cancel()
-            answerOnce(allow)
+            completion.dispose()
+            try {
+                reply.getAndSet(null)?.invoke(CallVerdict.ALLOW)
+            } finally {
+                // Native admission remains held until the guarded work drains.
+                worker.cancel()
+            }
         }
-        main.postDelayed(fallback, deadline.remaining().inWholeMilliseconds.coerceAtLeast(0L))
-        worker.invokeOnCompletion { failure ->
+        completion = worker.invokeOnCompletion { failure ->
             main.post {
                 main.removeCallbacks(fallback)
+                val send = reply.getAndSet(null) ?: return@post
                 if (failure == null && service.isReady && !deadline.hasPassedNow()) {
-                    answerOnce(verdict.toCallResponse())
+                    send(verdict)
                 } else {
-                    answerOnce(allow)
+                    send(CallVerdict.ALLOW)
                 }
             }
         }
+        main.postDelayed(fallback, deadline.remaining().inWholeMilliseconds.coerceAtLeast(0L))
         worker.start()
-    }
-
-    /**
-     * Detaches the component from the module registry.
-     *
-     * Purpose: Keeps a destroyed component out of the registry, so the next callback does not hand
-     * work to a dead service. It runs on the main thread and never touches the SDK scope. A later
-     * instance attaches itself again.
-     *
-     * Created_on: 22nd-Oct-2026
-     * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
-     * Reviewed_by: Tech Lead
-     * Review_date: N/A
-     * Domain_expert: Product Owner
-     * Related_tickets: N/A
-     */
-    public override fun onDestroy() {
-        DeviceComponentRegistry.detach(this)
-        super.onDestroy()
     }
 
     // The typed phone boundary: a withheld, non-telephone or non-E.164 handle is no number, and
@@ -524,6 +503,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.service.notification.StatusBarNotification
 
@@ -566,7 +546,7 @@ import {project_package}.sdk.kiosk.domain.models.types.enums.ServiceState
  *
  * Threading: `service`, `scope`, `accessibility`, `postedProvider` and `listener` are `@Volatile`
  * for lock-free reads; the connect and disconnect callbacks run on the main thread and `install`
- * and `reset` on the caller's thread during `initialize` and `shutdown`, so every check and write
+ * and `reset` may also race a callback on asynchronous failure. Every check and write
  * of the slots and the listener state happens under one lifecycle lock, and a rebind request is
  * made after the lock is released. The observer set is guarded by its own monitor.
  *
@@ -627,7 +607,7 @@ internal object DeviceComponentRegistry {
 
     /** The live accessibility service, or null. */
     @Volatile
-    private var accessibility: Any? = null
+    private var accessibility: AccessibilityService? = null
 
     /** The attached listener's posted-notifications provider. */
     @Volatile
@@ -653,14 +633,18 @@ internal object DeviceComponentRegistry {
      */
     public val listenerState: StateFlow<ServiceState> = listenerStateFlow.asStateFlow()
 
-    /** Records the live accessibility service a component connected. */
-    public fun attach(component: Any) {
+    /** Validate installation and publish accessibility in the same critical section as reset. */
+    public fun attach(component: AccessibilityService): Boolean = synchronized(lifecycleLock) {
+        if (service == null || scope == null) return@synchronized false
         accessibility = component
+        true
     }
 
-    /** Forgets the component if it is the one attached. */
-    public fun detach(component: Any) {
-        if (accessibility === component) accessibility = null
+    /** A stale disconnect cannot clear a replacement. */
+    public fun detach(component: AccessibilityService) {
+        synchronized(lifecycleLock) {
+            if (accessibility === component) accessibility = null
+        }
     }
 
     /**
@@ -674,7 +658,7 @@ internal object DeviceComponentRegistry {
      * Parameters:
      * - None: it reads the slot the component's attach callback filled
      *
-     * Returns: The attached component as Any, or null before its first connect or after reset.
+     * Returns: The attached accessibility service, or null before its first connect or after reset.
      *
      * Exceptions:
      * - None: a volatile read cannot fail and nothing is thrown
@@ -708,8 +692,9 @@ internal object DeviceComponentRegistry {
      * Usage Context:
      * - DeviceFactory.accessibilityService, the provider every adapter reads
      *
-     * Testing Support: Robolectric attaches a test service and asserts the same instance comes
-     * back.
+     * Testing Support: Attach after install and check identity. Pause onServiceConnected
+     * before attach, run failAsync through reset on a worker, then resume. Expect false,
+     * disableSelf and an empty slot. If attach wins, reset must clear it.
      *
      * Related:
      * - attach and detach, which fill and clear the slot
@@ -717,7 +702,7 @@ internal object DeviceComponentRegistry {
      *
      * Examples:
      * val live: AccessibilityService? =
-     *     DeviceComponentRegistry.attached() as? AccessibilityService
+     *     DeviceComponentRegistry.attached()
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -728,7 +713,7 @@ internal object DeviceComponentRegistry {
      * Domain_expert: Product Owner
      * Related_tickets: N/A
      */
-    public fun attached(): Any? = accessibility
+    public fun attached(): AccessibilityService? = accessibility
 
     /**
      * Attaches a connected listener's provider and reports `Attached`; while the service slot is
@@ -1445,11 +1430,50 @@ internal object AgentComponentRegistry {
         if (foreground === component) foreground = null
     }
 
-    /** Drop both references even if initialization stopped before attach. */
-    @Synchronized
+    /** Withdraw both slots before any platform call, even during partial startup. */
     internal fun reset() {
-        binding = null
-        foreground = null
+        val attached = synchronized(this) {
+            binding = null
+            val current = foreground
+            foreground = null
+            current
+        }
+        attached?.terminate()
     }
+}
+
+// {Project}ForegroundService.kt (lifecycle excerpt)
+package {project_package}.sdk.lending.infrastructure.components
+
+import android.app.Service
+
+/**
+ * Threading: Serialize foreground promotion in onStartCommand with terminate on this instance.
+ * Recheck the binding and terminated flag inside that monitor before calling startForeground.
+ * A refused attach or absent binding logs COMPONENT_NOT_INITIALISED and stops the service.
+ * onDestroy detaches by identity. Reset can run on the startup worker or main.
+ */
+internal class {Project}ForegroundService : Service() {
+    /** Prevent late promotion or repeated termination of this instance. */
+    private var terminated = false
+
+    /** Stop directly even if Android never delivers another callback. */
+    @Synchronized
+    internal fun terminate() {
+        if (terminated) return
+        terminated = true
+        try {
+            stopForeground(Service.STOP_FOREGROUND_REMOVE)
+        } catch (_: RuntimeException) {
+            // A platform refusal must still allow stopSelf.
+        }
+        try {
+            stopSelf()
+        } catch (_: RuntimeException) {
+            // Registry cleanup must continue even if Android refuses to stop the service.
+        }
+    }
+
+    ...
 }
 """

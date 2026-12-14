@@ -445,14 +445,21 @@ import kotlinx.coroutines.CoroutineScope
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
+import {project_package}.sdk.kernel.models.types.enums.PermissionKind
+import {project_package}.sdk.kernel.models.types.enums.RecordingKind
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.AudioCaptureContract
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.ConsentGateContract
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract
 import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract
+import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract.CaptureRefusal
 
-/** Own one capture for the SDK scope. Release the audio port on stop or cancellation. */
+/**
+ * Own at most one pending or committed capture. Generate requiredPurposes(kind) from
+ * the product's capture mappings. Read both gates afresh for each start.
+ * Threading: The SDK scope owns the producer. The audio adapter owns recorder dispatch.
+ */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class CaptureService(
@@ -462,10 +469,34 @@ public class CaptureService(
     private val consentGate: ConsentGateContract,
     private val audio: AudioCaptureContract,
 ) : CaptureControlContract {
-    /** Check both gates before collecting audio frames and pushing them to the guarded core. */
-    public override suspend fun start(): Outcome<Unit, PortError> { ... }
+    /** Cancellation: openPending releases audio if cancellation prevents the handoff. */
+    public override suspend fun start(kind: RecordingKind): Outcome<CaptureRefusal?, PortError> {
+        val mic = PermissionKind.MICROPHONE
+        when (val probe = permissionGate.check(setOf(mic))) {
+            is Outcome.Err -> return probe
+            is Outcome.Ok -> if (!probe.value.isGranted(mic)) {
+                return Outcome.Ok(CaptureRefusal.PermissionMissing(mic))
+            }
+        }
+        when (val consent = consentGate.check(requiredPurposes(kind))) {
+            is Outcome.Err -> return consent
+            is Outcome.Ok -> if (consent.value.isNotEmpty()) {
+                return Outcome.Ok(CaptureRefusal.ConsentRequired(consent.value))
+            }
+        }
+        // Reject overlap without replacing the active capture. Only a new open returns Ok(null).
+        return openPending()
+    }
 
-    /** End frame delivery and release the capture even when its scope has been cancelled. */
+    /** Allow the pending producer to push frames to the guarded core until stop or the bound. */
+    public override fun commit() { ... }
+
+    /**
+     * Cancellation: Share one idempotent cleanup with open failure, the bound and SDK
+     * cancellation. External stop cancels the producer, unblocks reads and awaits completion.
+     * The producer releases audio in its NonCancellable finally, including on port failure.
+     * Never join the producer from itself or launch cleanup on a cancelled scope.
+     */
     public override suspend fun stop(): Outcome<Unit, PortError> { ... }
 }
 
