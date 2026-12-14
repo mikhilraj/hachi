@@ -717,6 +717,68 @@ class DeclarationVisibilityTests(unittest.TestCase):
                 findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
                 self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "Item")])
 
+    def test_typescript_arrow_expression_boundaries(self):
+        for body in ("flag ? { data: x } : (x as Item)", "flag ? ({ data: x }) : (x as Item)",
+                     "[x].map((a: Item) => a)", "[x]\n    .map((a: Item) => a)",
+                     "[x]\n    ?.map((a: Item) => a)", "{ return x as Item; }"):
+            with self.subTest(body=body):
+                params = "x: Item, flag: boolean" if "flag" in body else "x: Item"
+                code = f"const pick = <Item>({params}) =>\n    {body}\nlet outside: Item;"
+                findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+                self.assertEqual([(f["kind"], f["name"], f["line"]) for f in findings],
+                                 [("K1", "Item", 2 + code.count("\n"))])
+
+    def test_typescript_initializer_calls_do_not_declare_methods(self):
+        for prefix in ("1 + ", "1 +\n", "1 -\n", "1 *\n", "1 /\n", "1 %\n", "1 &\n", "1 |\n",
+                       "1 ^\n", "1 ??\n", "1 &&\n", "1 ||\n", "flag ?\n", "flag ? x :\n",
+                       "1,\n", "\n", "1 **\n", "1 <<\n", "1 >\n", "1 >>\n", "x +\n\n"):
+            with self.subTest(prefix=prefix):
+                suffix = " : fallback" if prefix == "flag ?\n" else ""
+                code = ("interface Reader { read(): void; }\n"
+                        f"class Foo {{ value = {prefix} MissingCall<MissingArg>(){suffix}; }}\n"
+                        f"class Bad implements Reader {{ value = {prefix} read(){suffix}; }}")
+                findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+                self.assertCountEqual([(f["kind"], f["name"]) for f in findings],
+                                      [("K1", "MissingCall"), ("K1", "MissingArg"), ("K2", "read")])
+        code = ("interface Reader { open(): void\n read(): void }\n"
+                "class Bad implements Reader { value = count++\n open() {} }\n"
+                "class Good implements Reader { value: Array<string>\n open() {}\n read() {} }")
+        findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+        self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K2", "read")])
+
+    def test_typescript_anonymous_class_heritage(self):
+        declarations = "class Base {} interface Reader { read(): void; }"
+        for head in ("class Named", "export default class", "const obj = class",
+                     "export default class extends Base", "const obj = class extends Base"):
+            with self.subTest(head=head):
+                code = f"{head} implements MissingType {{}}"
+                findings, _ = self.scan_targets("typescript", "source", (), (declarations, code), "")
+                self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "MissingType")])
+                code = f"{head} implements Reader {{}}"
+                findings, _ = self.scan_targets("typescript", "source", (), (declarations, code), "")
+                self.assertEqual([f["kind"] for f in findings], ["K2"])
+        classes = ("const first = class implements Reader { read() {} };\n"
+                   "const second = class implements Reader {};")
+        findings, _ = self.scan_targets("typescript", "source", (), (declarations, classes, classes), "")
+        self.assertEqual([f["kind"] for f in findings], ["K2", "K2"])
+        code = "interface Box<T> { get(): T } export default class<Item> implements Box<Item> { get(): Item {} }"
+        findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+        self.assertEqual(findings, [])
+
+    def test_typescript_object_method_names_are_not_calls(self):
+        for name in ("Handle", "handle", "Read", "read"):
+            with self.subTest(name=name):
+                signature = f"{name}<Item>(x: Item): Item"
+                code = (f"interface Reader {{ {signature}; }}\n"
+                        f"type Handler = {{ {signature}; }};\n"
+                        f"const obj = {{ {signature} {{ return x; }} }};")
+                findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+                self.assertEqual(findings, [])
+        code = "const obj = { value: Make<MissingArg>(),\n Run<Item>(x: Item) { Make<Item>(); } };"
+        findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+        self.assertCountEqual([(f["kind"], f["name"]) for f in findings],
+                              [("K1", "Make"), ("K1", "MissingArg"), ("K1", "Make")])
+
     def test_typescript_generic_method_names_are_not_calls(self):
         for name in ("Read", "$Read", "read"):
             with self.subTest(name=name):
@@ -752,7 +814,11 @@ class DeclarationVisibilityTests(unittest.TestCase):
     def test_typescript_imports_validate_each_binding(self):
         for clause, missing in (
             ("{ MissingType }", ["MissingType"]),
+            ("{MissingType}", ["MissingType"]),
+            ("type {MissingType}", ["MissingType"]),
             ("Local, { MissingType }", ["MissingType"]),
+            ("Local, {MissingType}", ["MissingType"]),
+            ("Local, {MissingType, MissingOther}", ["MissingType", "MissingOther"]),
             ("MissingDefault, { Reader }", ["MissingDefault"]),
             ("MissingDefault, { Reader,\n type MissingType as Local$Name, OtherType, }",
              ["MissingDefault", "MissingType", "OtherType"]),
@@ -763,10 +829,74 @@ class DeclarationVisibilityTests(unittest.TestCase):
                 code = f"import {clause} from './reader';"
                 if "Namespace" in clause:
                     code += "\nNamespace.make<Array<string>>();"
-                findings, _ = self.scan_targets("typescript", "source", (),
-                                                ("class Local {} interface Reader {}", code), "")
+                findings, stats = self.scan_targets("typescript", "source", (),
+                                                    ("class Local {} interface Reader {}", code), "")
+                self.assertEqual(stats["placeholders"], 0)
                 self.assertCountEqual([(f["kind"], f["name"]) for f in findings],
                                       [("K1", name) for name in missing])
+
+    def test_typescript_single_line_import_keeps_only_real_placeholders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "example.toml"
+            path.write_text("""declaration = "import {MissingType} from './{module}';"\n""", encoding="utf-8")
+            snippet, = check_config._decl_snippets(path, path.name, "source", ["typescript"])
+            self.assertEqual(snippet.placeholders, 1)
+            self.assertEqual(snippet.text, "import {MissingType} from './Placeholder';")
+            self.assertEqual(check_config._decl_type_uses(snippet.text, "typescript"),
+                             [("MissingType", 0, "import")])
+
+    def test_typescript_namespace_heritage_resolves_the_interface(self):
+        reader = "export interface Reader { read(): void; }"
+        unrelated = "interface Lib { other(): void; }"
+        for clause in ("type * as Lib", "* as Lib"):
+            with self.subTest(clause=clause):
+                code = (f"import {clause} from './reader';\n"
+                        "class Bad implements Lib.Reader {}\n"
+                        "class Good implements Lib.Reader { read() {} }\n"
+                        "interface Child extends Lib.Reader {}\nclass Indirect implements Child {}")
+                for declarations in ((reader,), (reader, unrelated)):
+                    findings, _ = self.scan_targets("typescript", "source", (), (*declarations, code), "")
+                    self.assertCountEqual([(f["kind"], f["context"]) for f in findings],
+                                          [("K2", "Bad conforms to Reader"), ("K2", "Indirect conforms to Reader")])
+
+    def test_typescript_interface_alias_chains_and_cycles(self):
+        code = """interface Reader { read(): void; }
+type LocalReader = Reader;
+type Indirect = LocalReader;
+type First = Second;
+type Second = First;
+class Direct implements Reader {}
+class Bad implements LocalReader {}
+class Nested implements Indirect {}
+class Good implements LocalReader { read() {} }
+class Cycle implements First {}"""
+        findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+        self.assertCountEqual([(f["kind"], f["context"]) for f in findings],
+                              [("K2", f"{name} conforms to Reader") for name in ("Direct", "Bad", "Nested")])
+
+    def test_typescript_function_expression_implements_method(self):
+        for member in ("read(): void {}", "read = () => {};", "read = function () {};",
+                       "read = async function () {};", "read = function named() {};"):
+            with self.subTest(member=member):
+                code = f"interface Spec {{ read(): void; }} class Good implements Spec {{ {member} }}"
+                findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+                self.assertEqual(findings, [])
+        for value in ("1", "functionReturningNumber()"):
+            with self.subTest(value=value):
+                code = f"interface Spec {{ read(): void; }} class Bad implements Spec {{ read = {value}; }}"
+                findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+                self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K2", "read")])
+
+    def test_kotlin_static_calls_skip_balanced_type_arguments(self):
+        for arg in ("String", "Container<String>", "Container<Container<String>>"):
+            with self.subTest(arg=arg):
+                code = f"MissingType.make<{arg}>()"
+                declarations = ("class Container<T>",)
+                findings, _ = self.scan_targets("kotlin", "source", (), (*declarations, code), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "MissingType", "receiver")])
+                findings, _ = self.scan_targets("kotlin", "source", (), (*declarations, "object MissingType", code), "")
+                self.assertEqual(findings, [])
 
     def test_typescript_conditional_arguments_do_not_add_bases(self):
         declarations = "interface Reader { read(): void; } interface Wrapper<T> {}"
@@ -2915,12 +3045,68 @@ class ManifestCoverageTests(unittest.TestCase):
             ctx = check_config.Context(app, stack_root=stack)
             failures = check_config.check_ledger(ctx).failures
             self.assertCountEqual(failures, [
-                f"{folder}/: 3 citation(s) name {unknown}, which is a row of neither ledger"
-                for folder in ("product", "templates/product")
+                f"product/: 3 citation(s) name {unknown}, which is a row of neither ledger",
+                f"3 citation(s) under the stack name a row of neither ledger: {unknown} 3",
             ])
             failures = check_config.check_confirm_markers(ctx).failures
             self.assertCountEqual([line.split(":")[0] for line in failures], expected)
             self.assertTrue(all("L-38, a deferred row" in line for line in failures))
+
+    def test_reusable_templates_only_cite_stack_rows(self):
+        marker = "confirm"
+        product, moved = "P-" + "1", "L-" + "77"
+        for directory in ("templates/product", "templates/config"):
+            for has_rows in (True, False):
+                with self.subTest(directory=directory, has_rows=has_rows), tempfile.TemporaryDirectory() as tmp:
+                    app, stack = self.confirmation_fixture(Path(tmp))
+                    ledger = "".join(f"| {rid} | x | x | x | confirm-later |\n" for rid in (product, moved))
+                    (app / "product/DECISIONS.md").write_text(ledger if has_rows else "", encoding="utf-8")
+                    template = stack / directory / "nested/notes.md"
+                    template.parent.mkdir(parents=True)
+                    text = f"Policy per {product}\n[{marker}] ({moved})\n[{marker}] {product}\n[{marker}] L-125"
+                    template.write_text(text, encoding="utf-8")
+                    if has_rows:
+                        (app / "product/notes.md").write_text(text, encoding="utf-8")
+                    ctx = check_config.Context(app, stack_root=stack)
+                    failures = check_config.check_ledger(ctx).failures
+                    self.assertEqual(len(failures), 1, failures)
+                    self.assertIn("3 citation(s) under the stack", failures[0])
+                    for rid in (product, moved):
+                        self.assertIn(rid, failures[0])
+                    failures = check_config.check_confirm_markers(ctx).failures
+                    self.assertEqual([f.split(":")[:2] for f in failures],
+                                     [[f"{directory}/nested/notes.md", n] for n in ("2", "3")])
+                    template.write_text(f"[{marker}] (L-125)", encoding="utf-8")
+                    self.assertEqual(check_config.check_ledger(ctx).failures, [])
+                    self.assertEqual(check_config.check_confirm_markers(ctx).failures, [])
+
+    def test_confirmation_connected_groups_and_identifiers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = self.confirmation_fixture(Path(tmp))
+            marker = "confirm"
+            rows = [left + join + right for left in ("L-125", "(L-125)")
+                    for join in (", ", "; ", " and ", " & ", "/", " + ", " or ")
+                    for right in ("L-38", "(L-38)")]
+            rows.extend(("(L-125) and L-125, (see (L-38))", "L-125, (L-125) & L-38",
+                         f"(L-125) and (L-38) followed by [{marker}]"))
+            controls = ("L-125 (see L-38)", "(L-125) followed by (L-38)", "(L-125) + L-125")
+            (app / "product/notes.md").write_text(
+                "\n".join(f"[{marker}] {row}" for row in (*rows, *controls)), encoding="utf-8")
+            failures = check_config.check_confirm_markers(check_config.Context(app, stack_root=stack)).failures
+            self.assertEqual([(int(line.split(":")[1]), line.split("cites ")[1]) for line in failures],
+                             [(line, "L-38, a deferred row") for line in range(1, len(rows) + 1)] +
+                             [(len(rows), "no ledger row")])
+
+    def test_confirmation_markdown_preserves_direct_citations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = self.confirmation_fixture(Path(tmp))
+            marker = "confirm"
+            rows = [f"{style}[{marker}]{style} {cite}" for style in ("", "**", "__", "*", "_", "`")
+                    for cite in ("L-125", "(L-125)", "L-38 (see L-125)")]
+            (app / "product/.meta.json").write_text("\n".join(rows), encoding="utf-8")
+            failures = check_config.check_confirm_markers(check_config.Context(app, stack_root=stack)).failures
+            self.assertEqual([(int(line.split(":")[1]), line.split("cites ")[1]) for line in failures],
+                             [(line, "L-38, a deferred row") for line in range(3, len(rows) + 1, 3)])
 
     def test_confirmation_nested_groups_and_direct_lists(self):
         with tempfile.TemporaryDirectory() as tmp:
