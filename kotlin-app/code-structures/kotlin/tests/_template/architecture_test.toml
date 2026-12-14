@@ -422,7 +422,7 @@ internal class SdkAccessTest {
                     return imported + name.removePrefix(first)
                 }
             }
-            val local = "${file.packageFqName}.$name"
+            val local = if (file.packageFqName.isRoot) name else "${file.packageFqName}.$name"
             if (known(local)) return local
             for (directive in file.importDirectives.filter { it.isAllUnder }) {
                 val imported = "${directive.importedFqName}.$name"
@@ -447,6 +447,19 @@ internal class SdkAccessTest {
         }
 
         fun resolve(type: org.jetbrains.kotlin.psi.KtUserType) = resolve(type, path(type))
+
+        // Alias expansion can change T. Check the wrapper as written, before resolving aliases.
+        fun directFlow(type: org.jetbrains.kotlin.psi.KtUserType, expected: String): Boolean {
+            val target = "kotlinx.coroutines.flow.$expected"
+            val name = path(type)
+            if (target in aliases) return false
+            if (name == target) return true
+            return name == expected && qualifiedName(type, name) == target &&
+                type.containingKtFile.importDirectives.any {
+                    it.aliasName == null && !it.isAllUnder &&
+                        it.importedFqName?.asString() == target
+                }
+        }
 
         fun concrete(type: org.jetbrains.kotlin.psi.KtUserType, expected: String): Boolean {
             val key = qualifiedName(type, path(type))
@@ -487,9 +500,6 @@ internal class SdkAccessTest {
             return names
         }
 
-        fun mentions(element: org.jetbrains.kotlin.psi.KtElement, model: String) =
-            references(element).any { it.substringAfterLast('.') == model }
-
         private val bases = classes.associateWith { owner ->
             owner.superTypeListEntries.mapNotNull {
                 val type = it.typeReference?.typeElement as? org.jetbrains.kotlin.psi.KtUserType
@@ -528,25 +538,42 @@ internal class SdkAccessTest {
             contract(owner.name) || bases[owner].orEmpty().any(::contract)
         })
 
+        // A standalone collector has no type evidence to distinguish Lazy.value from
+        // an ordinary field. Permit that read only for an unambiguous data contract.
+        fun dataEffect(model: String): Boolean {
+            val name = model.removeSuffix("ViewModel") + "UiEffect"
+            val effect = contracts.singleOrNull { it.name == name } ?: return false
+            return validValue(effect)
+        }
+
         fun constructsValue(call: org.jetbrains.kotlin.psi.KtCallExpression): Boolean {
             val key = constructorName(call) ?: return false
             return declarations[key] in contracts || key.split('.').any(::contract)
         }
 
-        private val functionType = Regex("(Suspend)?Function[0-9]*")
+        private val functionType = Regex("K?(Suspend)?Function[0-9]*|K(Mutable)?Property[0-9]*")
+        private val nonValues = setOf(
+            "Any", "Lazy", "Job", "CompletableJob", "Deferred", "CompletableDeferred",
+            "Channel", "ReceiveChannel", "SendChannel", "Flow", "StateFlow", "SharedFlow",
+            "MutableStateFlow", "MutableSharedFlow", "Sequence", "Runnable", "Callable",
+            "Supplier", "Consumer", "Continuation", "CoroutineScope",
+        )
 
-        private fun directCallback(
+        private fun carriesBehavior(
             element: org.jetbrains.kotlin.psi.KtElement,
             names: Set<String>,
         ): Boolean =
             element.anyDescendantOfType<org.jetbrains.kotlin.psi.KtLambdaExpression>() ||
                 element
                     .anyDescendantOfType<org.jetbrains.kotlin.psi.KtCallableReferenceExpression>() ||
-                names.any { it.substringAfterLast('.').matches(functionType) }
+                names.any {
+                    val name = it.substringAfterLast('.')
+                    name in nonValues || name.endsWith("ViewModel") || name.matches(functionType)
+                }
 
-        fun hasCallback(element: org.jetbrains.kotlin.psi.KtElement): Boolean {
+        fun unsafeInput(element: org.jetbrains.kotlin.psi.KtElement): Boolean {
             val names = references(element)
-            return directCallback(element, names) ||
+            return carriesBehavior(element, names) ||
                 names.mapNotNull { declarations[it] }.any { !validValue(it) }
         }
 
@@ -558,7 +585,7 @@ internal class SdkAccessTest {
 
         fun validValue(owner: org.jetbrains.kotlin.psi.KtClassOrObject): Boolean =
             reachable(listOf(owner)).none { value ->
-                directCallback(value, payloadTypes(value)) ||
+                carriesBehavior(value, payloadTypes(value)) ||
                     value.anyDescendantOfType<org.jetbrains.kotlin.psi.KtNamedFunction>() ||
                     value.primaryConstructorParameters.any { it.isMutable } ||
                     value.declarations.any {
@@ -594,7 +621,10 @@ internal class SdkAccessTest {
         if (!test && path.startsWith("feature/")) {
             for (alias in tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtTypeAlias>()) {
                 val name = alias.name ?: continue
-                if (types.contract(name) || types.resolve(alias, name).endsWith("ViewModel")) {
+                val target = types.resolve(alias, name).substringAfterLast('.')
+                if (types.contract(name) || target.endsWith("ViewModel") ||
+                    name in setOf("Flow", "StateFlow") || target in setOf("Flow", "StateFlow")
+                ) {
                     return false
                 }
             }
@@ -698,10 +728,15 @@ internal class SdkAccessTest {
                     (receiver == null && it.callableReference.getReferencedName() in methods)
             }
         if (bindsSelf) return false
-        // A lambda nested in a payload constructor can export the same handler as ::reply.
+        // Eager transformations such as items.map { it.id } produce data. A lazy initializer
+        // escapes with the payload even when another call sits between it and the constructor.
         if (model.anyDescendantOfType<org.jetbrains.kotlin.psi.KtLambdaExpression> {
                 val calls = it.parents.filterIsInstance<org.jetbrains.kotlin.psi.KtCallExpression>()
-                calls.takeWhile { call ->
+                val nearest = calls.firstOrNull()
+                val deferred = nearest?.calleeExpression?.let { callee ->
+                    types.resolve(callee, callee.text).substringAfterLast('.') == "lazy"
+                } == true
+                if (deferred) calls.any(types::constructsValue) else calls.takeWhile { call ->
                     call.calleeExpression?.text?.firstOrNull()?.isUpperCase() == true
                 }.any(types::constructsValue)
             }
@@ -711,6 +746,7 @@ internal class SdkAccessTest {
         for (member in model.declarations + properties) {
             if (member.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.PRIVATE_KEYWORD)) continue
             when (member) {
+                is org.jetbrains.kotlin.psi.KtTypeAlias -> return false
                 is org.jetbrains.kotlin.psi.KtClassOrObject -> {
                     if (!validNestedApi(member, name, types)) return false
                 }
@@ -762,8 +798,7 @@ internal class SdkAccessTest {
         ) return false
         val type = member.typeReference?.typeElement
             as? org.jetbrains.kotlin.psi.KtUserType ?: return false
-        if (type.referencedName != expected) return false
-        if (types.resolve(type) != "kotlinx.coroutines.flow.$expected") return false
+        if (!types.directFlow(type, expected)) return false
         // A single concrete screen type excludes functions, projections and generic wrappers.
         val argument = type.typeArguments.singleOrNull() ?: return false
         if (argument.projectionKind != org.jetbrains.kotlin.psi.KtProjectionKind.NONE) return false
@@ -775,6 +810,12 @@ internal class SdkAccessTest {
         return owner.typeParameters.none { it.name == payload || it.name == expected }
     }
 
+    // Indexing and operators can call user code without a KtCallExpression.
+    private fun runsCode(element: org.jetbrains.kotlin.psi.KtElement) =
+        element.anyDescendantOfType<org.jetbrains.kotlin.psi.KtCallExpression>() ||
+            element.anyDescendantOfType<org.jetbrains.kotlin.psi.KtArrayAccessExpression>() ||
+            element.anyDescendantOfType<org.jetbrains.kotlin.psi.KtOperationExpression>()
+
     private fun validNestedApi(
         owner: org.jetbrains.kotlin.psi.KtClassOrObject,
         model: String,
@@ -782,62 +823,59 @@ internal class SdkAccessTest {
     ): Boolean {
         val klass = owner as? org.jetbrains.kotlin.psi.KtClass
         if (klass?.isInner() == true || owner.secondaryConstructors.isNotEmpty()) return false
-        val factory = klass?.isInterface() == true &&
+        if (owner is org.jetbrains.kotlin.psi.KtObjectDeclaration && owner.isCompanion()) {
+            return owner.superTypeListEntries.isEmpty() && owner.declarations.all {
+                it is org.jetbrains.kotlin.psi.KtProperty &&
+                    it.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.CONST_KEYWORD) &&
+                    !it.isVar && it.hasInitializer() && !it.hasDelegate() && it.accessors.isEmpty()
+            }
+        }
+        if (klass?.isInterface() == true &&
             owner.annotationEntries.any { it.shortName?.asString() == "AssistedFactory" }
-        if (klass?.isInterface() == true && !factory && !klass.isSealed()) return false
-        if (owner.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.OPEN_KEYWORD) ||
-            owner.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.ABSTRACT_KEYWORD)
+        ) {
+            val create = owner.declarations.singleOrNull()
+                as? org.jetbrains.kotlin.psi.KtNamedFunction ?: return false
+            val result = create.typeReference?.typeElement
+                as? org.jetbrains.kotlin.psi.KtUserType ?: return false
+            return owner.superTypeListEntries.isEmpty() && create.name == "create" &&
+                !create.hasBody() && create.receiverTypeReference == null &&
+                create.contextParameters.isEmpty() && create.typeParameters.isEmpty() &&
+                types.concrete(result, model) && create.valueParameters.none {
+                    it.hasDefaultValue() || types.unsafeInput(it)
+                }
+        }
+        val sealedInterface = klass?.isInterface() == true && klass.isSealed()
+        if (!owner.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.DATA_KEYWORD) &&
+            !sealedInterface && klass?.isEnum() != true
         ) return false
-        // Only a known sealed base can contribute to a nested value hierarchy.
         for (entry in owner.superTypeListEntries) {
-            if (entry is org.jetbrains.kotlin.psi.KtDelegatedSuperTypeEntry) return false
-            if (entry is org.jetbrains.kotlin.psi.KtSuperTypeCallEntry &&
-                entry.valueArguments.isNotEmpty()
-            ) return false
+            if (entry !is org.jetbrains.kotlin.psi.KtSuperTypeEntry) return false
             val base = entry.typeReference?.typeElement
                 as? org.jetbrains.kotlin.psi.KtUserType ?: return false
-            if (!types.sealedBase(base) || types.hasCallback(entry)) return false
-            if (types.mentions(entry, model)) return false
+            if (!types.sealedBase(base) || types.unsafeInput(entry)) return false
         }
-        // A constructor input and a property it declares can have different visibility.
-        val members = owner.declarations + listOfNotNull(owner.primaryConstructor) +
-            owner.primaryConstructorParameters.filter { it.hasValOrVar() }
-        for (member in members) {
-            // Construction runs defaults and property initializers regardless of visibility.
-            // Delegation can execute getValue/provideDelegate without an explicit call.
-            if (member is org.jetbrains.kotlin.psi.KtClassInitializer) return false
-            if (member is org.jetbrains.kotlin.psi.KtProperty && member.hasDelegate()) return false
-            if (member is org.jetbrains.kotlin.psi.KtProperty ||
-                member is org.jetbrains.kotlin.psi.KtPrimaryConstructor
-            ) {
-                if (member.anyDescendantOfType<org.jetbrains.kotlin.psi.KtCallExpression>() ||
-                    types.hasCallback(member) || types.mentions(member, model)
-                ) return false
+        if (owner.typeParameters.any(types::unsafeInput)) return false
+        if (owner.primaryConstructorParameters.any {
+                it.isMutable || types.unsafeInput(it) || runsCode(it)
             }
-            if (member.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.PRIVATE_KEYWORD) &&
-                member !is org.jetbrains.kotlin.psi.KtPrimaryConstructor
-            ) continue
-            if (member is org.jetbrains.kotlin.psi.KtClassOrObject) {
-                if (!validNestedApi(member, model, types)) return false
-                continue
+        ) return false
+        // Even private helpers run during initialization. Only abstract data fields,
+        // plain enum entries and recursively checked nested values belong in the body.
+        return owner.declarations.all { member ->
+            when (member) {
+                is org.jetbrains.kotlin.psi.KtEnumEntry ->
+                    member.declarations.isEmpty() && !runsCode(member) && !types.unsafeInput(member)
+                is org.jetbrains.kotlin.psi.KtClassOrObject ->
+                    member.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.PRIVATE_KEYWORD) ||
+                        validNestedApi(member, model, types)
+                is org.jetbrains.kotlin.psi.KtProperty ->
+                    sealedInterface && !member.isVar && member.typeReference != null &&
+                        member.receiverTypeReference == null && !member.hasInitializer() &&
+                        !member.hasDelegate() && member.accessors.isEmpty() &&
+                        !types.unsafeInput(member)
+                else -> false
             }
-            if (member is org.jetbrains.kotlin.psi.KtNamedFunction) {
-                val result = member.typeReference?.typeElement
-                    as? org.jetbrains.kotlin.psi.KtUserType ?: return false
-                if (!factory || member.name != "create" || member.hasBody() ||
-                    types.resolve(result).substringAfterLast('.') != model
-                ) return false
-                val inputs = member.valueParameters + member.contextParameters +
-                    listOfNotNull(member.receiverTypeReference)
-                if (inputs.any { types.hasCallback(it) || types.mentions(it, model) }) return false
-            }
-            if (member is org.jetbrains.kotlin.psi.KtProperty && member.isVar) return false
-            if (member is org.jetbrains.kotlin.psi.KtParameter && member.isMutable) return false
-            if (member !is org.jetbrains.kotlin.psi.KtCallableDeclaration) continue
-            if (member is org.jetbrains.kotlin.psi.KtConstructor<*>) continue
-            if (member.typeReference == null) return false
         }
-        return true
     }
 
     private fun forwardsModel(
@@ -851,7 +889,7 @@ internal class SdkAccessTest {
             parent.calleeExpression == ref && ref.getReceiverExpression() == null
         ) {
             val path = types.resolve(ref, selector).split('.').dropLast(1)
-            return path.any { it.endsWith("ViewModel") && passesModel(parent, it, types) }
+            return path.any { it.endsWith("ViewModel") } && passesModel(parent, types)
         }
         val receiver = when (parent) {
             is org.jetbrains.kotlin.psi.KtCallableReferenceExpression ->
@@ -885,7 +923,7 @@ internal class SdkAccessTest {
                 if (selector.firstOrNull()?.isUpperCase() != true) return true
                 if (parent is org.jetbrains.kotlin.psi.KtDotQualifiedExpression) return false
                 if (parent !is org.jetbrains.kotlin.psi.KtCallExpression) return true
-                if (passesModel(parent, type, types)) return true
+                if (passesModel(parent, types)) return true
                 var value = parent.parent
                 while (true) {
                     val use = value.parent
@@ -917,17 +955,18 @@ internal class SdkAccessTest {
         return when (selector) {
             "onEvent" -> false
             "uiState", "state", "effects" ->
-                parent is org.jetbrains.kotlin.psi.KtCallExpression || flowValueInvoked(parent)
+                parent is org.jetbrains.kotlin.psi.KtCallExpression ||
+                    flowValueInvoked(parent, type.takeIf { selector == "effects" }, types)
             else -> true
         }
     }
 
     private fun passesModel(
         call: org.jetbrains.kotlin.psi.KtCallExpression,
-        model: String,
         types: FeatureTypes,
     ) = call.valueArguments.any { argument ->
-        argument.getArgumentExpression()?.let { expressionType(it, types) } == model
+        val type = argument.getArgumentExpression()?.let { expressionType(it, types) }
+        type == "Any" || type?.endsWith("ViewModel") == true
     }
 
     private fun expressionType(
@@ -950,6 +989,8 @@ internal class SdkAccessTest {
 
     private fun flowValueInvoked(
         property: org.jetbrains.kotlin.com.intellij.psi.PsiElement,
+        effectModel: String?,
+        types: FeatureTypes,
     ): Boolean {
         fun invoked(value: org.jetbrains.kotlin.psi.KtExpression): Boolean {
             val use = value.parent
@@ -975,9 +1016,11 @@ internal class SdkAccessTest {
             ) return false
             // Follow only the receiver path. In navigate(effect.target.id) the data
             // is an argument, whereas effect.target.post(...) invokes a payload member.
-            return when (use.selectorExpression) {
+            return when (val selector = use.selectorExpression) {
                 is org.jetbrains.kotlin.psi.KtCallExpression -> true
-                is org.jetbrains.kotlin.psi.KtNameReferenceExpression -> invoked(use)
+                is org.jetbrains.kotlin.psi.KtNameReferenceExpression ->
+                    (effectModel != null && selector.getReferencedName() == "value" &&
+                        !types.dataEffect(effectModel)) || invoked(use)
                 else -> false
             }
         }
@@ -985,11 +1028,12 @@ internal class SdkAccessTest {
         fun invokedParameter(call: org.jetbrains.kotlin.psi.KtCallExpression): Boolean {
             val lambda = call.valueArguments.lastOrNull()?.getArgumentExpression()
                 as? org.jetbrains.kotlin.psi.KtLambdaExpression ?: return false
-            val parameter = lambda.valueParameters.singleOrNull()
-            val name = parameter?.name ?: "it"
+            val literal = lambda.functionLiteral
+            val parameters = if (literal.hasParameterSpecification()) {
+                lambda.valueParameters.flatMap(::bindings)
+            } else listOf(literal)
             return lambda.anyDescendantOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression> {
-                it.getReferencedName() == name && it.getReceiverExpression() == null &&
-                    bindingOf(it) == (parameter ?: lambda.functionLiteral) && invoked(it)
+                it.getReceiverExpression() == null && bindingOf(it) in parameters && invoked(it)
             }
         }
 
@@ -1048,6 +1092,11 @@ internal class SdkAccessTest {
         return constructedType(call, types)
     }
 
+    private fun bindings(
+        parameter: org.jetbrains.kotlin.psi.KtParameter,
+    ): List<org.jetbrains.kotlin.psi.KtCallableDeclaration> =
+        parameter.destructuringDeclaration?.entries ?: listOf(parameter)
+
     private fun bindingOf(
         ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
     ): org.jetbrains.kotlin.psi.KtCallableDeclaration? {
@@ -1058,12 +1107,18 @@ internal class SdkAccessTest {
                     if (scope is org.jetbrains.kotlin.psi.KtFunctionLiteral &&
                         !scope.hasParameterSpecification() && name == "it"
                     ) return scope
-                    scope.valueParameters
+                    scope.valueParameters.flatMap(::bindings)
                 }
                 is org.jetbrains.kotlin.psi.KtBlockExpression ->
-                    scope.statements.filterIsInstance<org.jetbrains.kotlin.psi.KtProperty>()
-                        .filter { it.name == name && it.textRange.endOffset <= ref.textOffset }
-                        .asReversed()
+                    scope.statements.asReversed()
+                        .filter { it.textRange.endOffset <= ref.textOffset }
+                        .flatMap {
+                            when (it) {
+                                is org.jetbrains.kotlin.psi.KtProperty -> listOf(it)
+                                is org.jetbrains.kotlin.psi.KtDestructuringDeclaration -> it.entries
+                                else -> emptyList()
+                            }
+                        }
                 is org.jetbrains.kotlin.psi.KtClassOrObject ->
                     scope.primaryConstructorParameters + scope.declarations
                 is org.jetbrains.kotlin.psi.KtFile -> scope.declarations
@@ -1111,8 +1166,7 @@ internal class SdkAccessTest {
         name: String,
     ): Boolean {
         fun bindsName(parameter: org.jetbrains.kotlin.psi.KtParameter) =
-            parameter.name == name ||
-                parameter.destructuringDeclaration?.entries?.any { it.name == name } == true
+            bindings(parameter).any { it.name == name }
 
         // Only enclosing scopes and preceding statements can introduce a local receiver.
         var child: org.jetbrains.kotlin.com.intellij.psi.PsiElement = receiver
@@ -1369,7 +1423,7 @@ internal class SdkAccessTest {
         val privateBridge = "companion object { private suspend fun act(" +
             "vm: RenewalDetailViewModel) { vm.submitApproval() } }"
         val inside = "private suspend fun invoke() = RenewalDetailViewModel.act(this)"
-        expectAllowed(allowed(file, "$model { $handler $privateBridge $inside }"))
+        assertFalse(allowed(file, "$model { $handler $privateBridge $inside }"))
     }
 
     @Test
@@ -1416,7 +1470,8 @@ internal class SdkAccessTest {
         assertFalse(allowed(file, "$model $actions }"))
         assertFalse(allowed(file, "$model class Value { private constructor() } }"))
         assertFalse(allowed(file, "$model class Value(val id: Int) { constructor() : this(0) } }"))
-        expectAllowed(allowed(file, "$model sealed class Base { data object Ready : Base() } }"))
+        assertFalse(allowed(file, "$model sealed class Base { data object Ready : Base() } }"))
+        expectAllowed(allowed(file, "$model sealed interface Base { data object Ready : Base } }"))
     }
 
     @Test
@@ -1446,7 +1501,7 @@ internal class SdkAccessTest {
         // Neither a private initializer nor a guarded operation is needed to fail this input.
         for (input in listOf("Owner", "shared.Holder", "shared.Owners", "List<Owner?>")) {
             val plain = parser.createFile("Plain.kt", header +
-                "$model { class Actions(target: $input) }")
+                "$model { data class Actions(val target: $input) }")
             val index = FeatureTypes(listOf(plain, alias, chain))
             assertFalse(allowed(file, plain, false, index), input)
         }
@@ -1472,11 +1527,60 @@ internal class SdkAccessTest {
             "private val pending: Job get() = service.start()",
             "val pending: Job get() = service.start()",
         )) {
-            assertFalse(allowed(file, "class HelpViewModel { class Actions { $body } }"), body)
+            assertFalse(allowed(file, "class HelpViewModel { data object Actions { $body } }"), body)
         }
-        assertFalse(allowed(file, "class HelpViewModel { class Actions(id: Int = next()) }"))
-        expectAllowed(allowed(file, "class HelpViewModel { class Label(val text: String) { " +
+        for (default in listOf("next()", "items[index]", "left + right", "-source")) {
+            val type = "data class Actions(val id: Int = $default)"
+            assertFalse(allowed(file, "class HelpViewModel { $type }"), default)
+        }
+        assertFalse(allowed(file, "class HelpViewModel { class Label(val text: String) { " +
             "private val copy = text; val title: String get() = copy } }"))
+    }
+
+    @Test
+    fun `given a widened model when nested construction could trigger approval then it fails`() {
+        val root = "feature/renewals/src/main/kotlin/presentation"
+        val file = "$root/viewmodels/RenewalDetailViewModel.kt"
+        val model = "class RenewalDetailViewModel"
+        val handler = "private fun submitApproval() = viewModelScope.launch { " +
+            "agent.approveStep(approvalId) }"
+        val header = "import {project_package}.sdk.lending.api.surface.Circulation" + Char(10) +
+            "@HiltViewModel $model @Inject constructor(private val agent: Circulation, " +
+            "private val approvalId: ApprovalId) : ViewModel() { $handler; "
+        val get = "private operator fun get(owner: ViewModel): Job = " +
+            "(owner as RenewalDetailViewModel).submitApproval()"
+        val pending = "private val pending: Job = this[owner]"
+        expectAllowed(allowed(file, "$header }"))
+        assertFalse(allowed(file, "$header class Actions(owner: ViewModel) { $pending; $get } }"))
+        for (body in listOf(
+            get, pending, "private fun act() {}", "private operator fun invoke() {}",
+            "private val label = 1", "val label: Int get() = 1", "init { act() }",
+            "private constructor() : this(0)",
+        )) {
+            assertFalse(allowed(file, "$model { data class Value(val id: Int) { $body } }"), body)
+        }
+        val other = "$root/screens/Other.kt"
+        for (type in listOf("ViewModel", "AndroidViewModel", "OtherViewModel", "Any")) {
+            val aliases = "typealias Owner = $type" + Char(10)
+            val nested = "data class Actions(val owner: $type)"
+            assertFalse(allowed(file, "$model { $nested }"), type)
+            val tree = parser.createFile("Model.kt", "$model { data class Value(val id: Owner?) }")
+            val alias = parser.createFile("Owner.kt", aliases)
+            assertFalse(allowed(file, tree, false, FeatureTypes(listOf(tree, alias))), type)
+            val caller = "fun approve(model: RenewalDetailViewModel) { val owner: $type = model; "
+            assertFalse(allowed(other, "$caller RenewalDetailViewModel.Actions(owner) }"), type)
+            val imported = "import renewals.RenewalDetailViewModel.Actions" + Char(10)
+            assertFalse(allowed(other, "$imported$caller Actions(owner) }"), type)
+        }
+        val values = "sealed interface Item { val id: Int; data class Row(" +
+            "override val id: Int = 0) : Item }"
+        expectAllowed(allowed(file, "$model { $values companion object { const val SIZE = 2 } }"))
+        assertFalse(allowed(file, "$model { companion object { val SIZE = 2 } }"))
+        assertFalse(allowed(file, "$model { typealias Action = String }"))
+        assertFalse(allowed(file, "$model { data object Value { private fun run() {} } }"))
+        assertFalse(allowed(file, "$model { sealed interface Item { fun run() } }"))
+        expectAllowed(allowed(file, "$model { enum class Kind(val id: Int) { A(1), B(2) } }"))
+        assertFalse(allowed(file, "$model { enum class Kind(val id: Int) { A(ids[0]) } }"))
     }
 
     @Test
@@ -1674,9 +1778,46 @@ internal class SdkAccessTest {
             val index = FeatureTypes(listOf(payload, effect, bound))
             assertFalse(allowed(file, bound, false, index))
             val args = if (reply) "text, loanId" else "questionId, text"
+            val deferred = "data class $variant(val action: Lazy<Job>) : NoticesUiEffect"
+            assertFalse(allowed("$root/state/NoticesUiEffect.kt",
+                "sealed interface NoticesUiEffect { $deferred }"), variant)
+            val operation = if (reply) "reply($args)" else "respond($args)"
+            val lazyAction = "lazy { viewModelScope.launch { $operation } }"
+            val send = "events.trySend(NoticesUiEffect.$variant($lazyAction))"
+            assertFalse(allowed(file, "$model init { $send } }"), variant)
             val caller = "suspend fun show(model: NoticesViewModel) { model.effects.collect " +
-                "{ effect -> if (effect is NoticesUiEffect.$variant) effect.action.post($args) } }"
-            assertFalse(allowed("$root/screens/Other.kt", caller), variant)
+                "{ effect -> if (effect is NoticesUiEffect.$variant) "
+            val other = "$root/screens/Other.kt"
+            assertFalse(allowed(other, "$caller effect.action.post($args) } }"), variant)
+            assertFalse(allowed(other, "$caller effect.action.value } }"), variant)
+            expectAllowed(allowed(other, "$caller navigate(effect.target.id) } }"), variant)
+        }
+    }
+
+    @Test
+    fun `given screen data when a wrapper can hide behavior then every contract rejects it`() {
+        val file = "feature/notices/src/main/kotlin/presentation/state/Values.kt"
+        val header = "package notices" + Char(10)
+        val alias = parser.createFile("Alias.kt", header + "import kotlin.Lazy as Later" +
+            Char(10) + "typealias Payload = List<Later<String>?>")
+        val payload = parser.createFile("Item.kt", header + "data class Item(val body: Payload)")
+        for (suffix in listOf("UiState", "UiEffect", "UiEvent")) {
+            val value = "data class Notices$suffix(val field: "
+            for (type in listOf(
+                "Lazy<String>", "kotlin.Lazy<String>", "kotlinx.coroutines.Job",
+                "Deferred<Int>", "CompletableDeferred<Int>", "Channel<Int>",
+                "ReceiveChannel<Int>", "SendChannel<Int>", "Flow<Int>", "StateFlow<Int>",
+                "SharedFlow<Int>", "Sequence<Int>", "Runnable", "Callable<Int>",
+                "Supplier<Int>", "Consumer<Int>", "Function<Unit>", "KFunction<Unit>",
+                "KProperty<Int>", "kotlin.reflect.KProperty0<Int>", "Continuation<Unit>",
+                "CoroutineScope", "ViewModel", "AndroidViewModel", "Any", "kotlin.Any?",
+            )) {
+                assertFalse(allowed(file, "$value$type)"), type)
+            }
+            val owner = parser.createFile("Values.kt", "$header${value}Item)")
+            val index = FeatureTypes(listOf(alias, payload, owner))
+            assertFalse(allowed(file, owner, false, index), suffix)
+            assertFalse(allowed(file, payload, false, index), suffix)
         }
     }
 
@@ -1720,12 +1861,20 @@ internal class SdkAccessTest {
         val caller = "suspend fun show(model: NoticesViewModel) { model.effects.collect "
         val reply = "effect -> if (effect is NoticesUiEffect.Reply)"
         val answer = "effect -> if (effect is NoticesUiEffect.Answer)"
+        assertFalse(allowed(file, "$caller { (_, post) -> post(text, loanId) } }"))
+        assertFalse(allowed(file, "$caller { (post, _) -> val f = post; f.invoke(id) } }"))
+        expectAllowed(allowed(file, "$caller { (_, id) -> navigate(id) } }"))
+        expectAllowed(allowed(file, "$caller { (_, post) -> queue.let { post -> post() } } }"))
+        expectAllowed(allowed(file, "$caller { (_, post) -> val (post, _) = queue; post() } }"))
         assertFalse(allowed(file, "$caller { $reply effect(text, loanId) } }"))
         assertFalse(allowed(file, "$caller { $answer effect(questionId, text) } }"))
         assertFalse(allowed(file, "$caller { $answer effect.invoke(questionId, text) } }"))
         assertFalse(allowed(file, "$caller { it(text, loanId) } }"))
         assertFalse(allowed(file, "$caller { effect -> val post = effect; post(text, loanId) } }"))
         val observe = "fun show(model: NoticesViewModel) = ObserveEffects(model.effects)"
+        assertFalse(allowed(file, "$observe { (_, post) -> post(text, loanId) }"))
+        assertFalse(allowed(file, "$observe { val action = it.action; action?.value }"))
+        expectAllowed(allowed(file, "$observe { navigate(it.target.id, other.value) }"))
         assertFalse(allowed(file, "$observe { effect -> effect(text, loanId) }"))
         assertFalse(allowed(file, "$observe { it.envelope.action.post(text, loanId) }"))
         assertFalse(allowed(file, "$caller { val a = it.body?.action; a?.post?.invoke(id) } }"))
@@ -1740,6 +1889,48 @@ internal class SdkAccessTest {
             "is NoticesUiEffect.Navigate -> navigate(effect.id) } } }"))
         expectAllowed(allowed(file, "$caller { effect -> queue.let { effect -> effect() } } }"))
         expectAllowed(allowed(file, "$caller { queue.let { it() } } }"))
+    }
+
+    @Test
+    fun `given an effect value read when the contract proves it is data then navigation passes`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val consumer = parser.createFile("Other.kt", "fun show(model: NoticesViewModel) = " +
+            "ObserveEffects(model.effects) { navigate(it.target.value) }")
+        fun accepts(type: String): Boolean {
+            val effect = parser.createFile("Effect.kt", "data class Target(val value: String)" +
+                Char(10) + "data class NoticesUiEffect(val target: $type)")
+            return allowed(file, consumer, false, FeatureTypes(listOf(consumer, effect)))
+        }
+        expectAllowed(accepts("Target"))
+        assertFalse(accepts("kotlin.Lazy<String>"))
+        assertFalse(accepts("Lazy<Job>"))
+    }
+
+    @Test
+    fun `given exposed flows when an alias transforms the element then both files fail`() {
+        val file = "feature/notices/src/main/kotlin/presentation/viewmodels/NoticesViewModel.kt"
+        val header = "package notices" + Char(10)
+        for (property in listOf("effects", "uiState", "state")) {
+            val effects = property == "effects"
+            val wrapper = if (effects) "Flow" else "StateFlow"
+            val target = "kotlinx.coroutines.flow.$wrapper"
+            val payload = if (effects) "NoticesUiEffect" else "NoticesUiState"
+            val pair = "Pair<T, suspend (String, LoanId) -> Unit>"
+            val alias = parser.createFile("Types.kt", header +
+                "internal typealias $wrapper<T> = $target<$pair>")
+            fun model(type: String) = "class NoticesViewModel { val $property: $type<$payload>" +
+                " = events.receiveAsFlow() }"
+            val source = parser.createFile("Model.kt", header + model(wrapper))
+            val index = FeatureTypes(listOf(alias, source))
+            assertFalse(allowed(file, alias, false, index), wrapper)
+            assertFalse(allowed(file, source, false, index), property)
+            assertFalse(allowed(file, header + "typealias Stream<T> = $target<T>" +
+                Char(10) + model("Stream")))
+            assertFalse(allowed(file, header + "import kotlinx.coroutines.flow.*" + Char(10) +
+                model(wrapper)))
+            expectAllowed(allowed(file, header + model(target)))
+            expectAllowed(allowed(file, header + "import $target" + Char(10) + model(wrapper)))
+        }
     }
 
     @Test
@@ -2024,9 +2215,9 @@ internal class SdkAccessTest {
         assertFalse(allowed("$root/screens/Other.kt", implicit))
 
         val helper = "internal class Report(val label: String) { val state: String get() = label }"
-        expectAllowed(allowed(file, "$model { $helper }"))
+        assertFalse(allowed(file, "$model { $helper }"))
         val label = "fun label(id: Int) = id.toString()"
-        expectAllowed(allowed(file, "$model { companion object { private $label } }"))
+        assertFalse(allowed(file, "$model { companion object { private $label } }"))
         expectAllowed(allowed(file, "$model { private object Helper { $label } }"))
         val assisted = model.replace(
             "@Inject constructor(",
