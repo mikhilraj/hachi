@@ -406,8 +406,9 @@ internal class SdkAccessTest {
                 } else if (!injectedParameter(ref)) return false
             }
             // A consumer can reach a leaked surface without importing its type.
-            if (path.startsWith("feature/") && name in setOf("approveStep", "denyStep") &&
-                ("Circulation" !in surfaces || !decisionReceiver(ref))
+            val decision = name == "approveStep" || name == "denyStep"
+            if (path.startsWith("feature/") && (decision || (name == "answer" && answerCall(ref))) &&
+                ("Circulation" !in surfaces || !circulationReceiver(ref))
             ) return false
             if (app && !appReference(path, ref, owner?.name)) return false
         }
@@ -425,10 +426,39 @@ internal class SdkAccessTest {
         val model = ctor.parent as? org.jetbrains.kotlin.psi.KtClass ?: return false
         return parameter.typeReference == direct && model.name?.endsWith("ViewModel") == true &&
             model.annotationEntries.any { it.shortName?.asString() == "HiltViewModel" } &&
-            ctor.annotationEntries.any { it.shortName?.asString() in setOf("Inject", "AssistedInject") }
+            ctor.annotationEntries.any {
+                it.shortName?.asString() in setOf("Inject", "AssistedInject")
+            } &&
+            exposesOnlyFlows(model)
     }
 
-    private fun decisionReceiver(ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression): Boolean {
+    private fun exposesOnlyFlows(model: org.jetbrains.kotlin.psi.KtClass): Boolean {
+        // Check direct members only. Inference can hide a surface behind an initializer or getter.
+        val properties = model.declarations.filterIsInstance<org.jetbrains.kotlin.psi.KtProperty>()
+        for (property in properties) {
+            if (property.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.PRIVATE_KEYWORD)) continue
+            if (property.isVar) return false
+            val expected = when (property.name) {
+                "uiState" -> "StateFlow"
+                "effects" -> "Flow"
+                else -> return false
+            }
+            val type = property.typeReference?.typeElement as? org.jetbrains.kotlin.psi.KtUserType
+            if (type?.referencedName != expected) return false
+        }
+        return true
+    }
+
+    private fun answerCall(ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression): Boolean {
+        val call = ref.parent as? org.jetbrains.kotlin.psi.KtCallExpression ?: return false
+        val access = call.parent as? org.jetbrains.kotlin.psi.KtQualifiedExpression ?: return false
+        return call.calleeExpression == ref && access.selectorExpression == call &&
+            call.valueArguments.size == 2
+    }
+
+    private fun circulationReceiver(
+        ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+    ): Boolean {
         val call = ref.parent as? org.jetbrains.kotlin.psi.KtCallExpression ?: return false
         val access = call.parent as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression ?: return false
         if (call.calleeExpression != ref || access.selectorExpression != call) return false
@@ -584,6 +614,7 @@ internal class SdkAccessTest {
             "@HiltViewModel class DetailViewModel @Inject constructor(account: Account)"
         expectAllowed(allowed(file, model))
         assertFalse(allowed(file, "$model { fun leak(): Account = account }"))
+        assertFalse(allowed(file, "$model { internal val exposed = account }"))
         assertFalse(allowed(file, model.replace("@Inject", "")))
         expectAllowed(allowed(file, model.replace("account:", "private val account:")))
         assertFalse(allowed(file, model.replace("account:", "val account:")))
@@ -599,6 +630,7 @@ internal class SdkAccessTest {
             assertFalse(allowed(file, "$header($property agent: Circulation)"))
         }
         val model = "$header(private val agent: Circulation)"
+        assertFalse(allowed(file, "$model { val exposed get() = agent }"))
         for (method in listOf("approveStep", "denyStep")) {
             expectAllowed(allowed(file, "$model { suspend fun decide() = agent.$method(id) }"))
             val consumer = "suspend fun decide(model: RenewalDetailViewModel, id: ApprovalId) = " +
@@ -606,6 +638,40 @@ internal class SdkAccessTest {
             assertFalse(allowed("$root/screens/Other.kt", consumer))
             assertFalse(allowed(file, "$model" + Char(10) + consumer))
         }
+    }
+
+    @Test
+    fun `given an inferred surface when exposed by a property or getter then access fails`() {
+        val root = "feature/renewals/src/main/kotlin/presentation"
+        val file = "$root/viewmodels/DetailViewModel.kt"
+        val header = "import {project_package}.sdk.lending.api.surface.Circulation" + Char(10) +
+            "@HiltViewModel internal class DetailViewModel @Inject constructor"
+        val plain = "$header(agent: Circulation) : ViewModel()"
+        val stored = "$header(private val agent: Circulation) : ViewModel()"
+        for (property in listOf("val", "var", "public val", "internal val", "protected var")) {
+            assertFalse(allowed(file, "$plain { $property exposed = agent }"))
+        }
+        assertFalse(allowed(file, "$stored { val exposed get() = this.agent }"))
+        assertFalse(allowed(file, "$stored { internal val uiState get() = agent }"))
+        assertFalse(allowed(file, "$plain { val effects = agent }"))
+        assertFalse(allowed(file, "$plain { private val copy = agent; val exposed = copy }"))
+        expectAllowed(allowed(file, "$plain { private val pending = agent.pendingApprovals }"))
+        expectAllowed(allowed(file, "$stored { val uiState: StateFlow<DetailUiState> = state; " +
+            "val effects: Flow<DetailUiEffect> get() = events.receiveAsFlow() }"))
+    }
+
+    @Test
+    fun `given another feature file when it answers through a model property then access fails`() {
+        val root = "feature/renewals/src/main/kotlin/presentation"
+        val consumer = "suspend fun answer(model: DetailViewModel, " +
+            "questionId: QuestionId, text: String) = model.exposed.answer(questionId, text)"
+        assertFalse(allowed("$root/screens/Other.kt", consumer))
+        val model = "import {project_package}.sdk.lending.api.surface.Circulation" + Char(10) +
+            "@HiltViewModel class DetailViewModel @Inject constructor(" +
+            "private val agent: Circulation) { " +
+            "suspend fun reply(id: QuestionId, text: String) = agent.answer(id, text) }"
+        expectAllowed(allowed("$root/viewmodels/DetailViewModel.kt", model))
+        expectAllowed(allowed("$root/screens/Other.kt", "fun label(answer: String) = answer"))
     }
 }
 """
