@@ -10786,8 +10786,62 @@ fn socket_write_shutdown_drains_the_project_context_response() {
 
 #[cfg(unix)]
 #[test]
+fn socket_write_shutdown_allows_a_slow_reader_to_drain_large_replies() {
+    use std::time::Duration;
+
+    let tmp = TempDir::new("mcp-socket-drain");
+    let app = tmp.path().join("app");
+    write_legacy_app(&app, &[]);
+    let (mut session, mut client) = mcp_socket(&app);
+    client
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    // The ID is echoed verbatim, so each reply spans many socket buffers.
+    let mut ids = std::collections::HashSet::new();
+    for digit in 0..5 {
+        let id = digit.to_string().repeat(600_000);
+        let call = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"hachi_project_context","arguments":{"repo_path":app}}});
+        writeln!(client, "{call}").unwrap();
+        ids.insert(id);
+    }
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut reader = BufReader::new(client);
+    while !ids.is_empty() {
+        std::thread::sleep(Duration::from_millis(75));
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.ends_with('\n'));
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert!(ids.remove(response["id"].as_str().unwrap()));
+        assert_eq!(tool_payload(&response)["resolution_mode"], "legacy-subtree");
+    }
+    drop(reader);
+    assert_eq!(
+        session.child.take().unwrap().wait().unwrap().code(),
+        Some(0)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn socket_read_shutdown_cancels_a_running_gate_before_and_after_eof() {
+    check_socket_reader_shutdown(0);
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_read_shutdown_with_unread_output_cancels_a_gate_before_and_after_eof() {
+    // A nearly full Darwin socket can hold the whole ping, but the larger
+    // worker reply must wait for the reader to make room.
+    check_socket_reader_shutdown(7_900);
+    check_socket_reader_shutdown(12_000);
+}
+
+#[cfg(unix)]
+fn check_socket_reader_shutdown(unread: usize) {
     use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 
     for eof in [false, true] {
@@ -10799,6 +10853,16 @@ fn socket_read_shutdown_cancels_a_running_gate_before_and_after_eof() {
         );
         run_git(&app, &["init", "--quiet"]);
         let (mut session, mut client) = mcp_socket(&app);
+        if unread != 0 {
+            let id = "x".repeat(unread);
+            let fast = if unread < 8192 {
+                json!({"jsonrpc":"2.0","id":id,"method":"ping"})
+            } else {
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                    "params":{"name":"hachi_project_context","arguments":{"repo_path":app}}})
+            };
+            writeln!(client, "{fast}").unwrap();
+        }
         let gate = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":"hachi_run_gates","arguments":{"repo_path":app,"gate":"boundaries"}}});
         write!(client, "{gate}").unwrap();
@@ -10818,10 +10882,23 @@ fn socket_read_shutdown_cancels_a_running_gate_before_and_after_eof() {
             assert!(Instant::now() < deadline, "gate did not start");
             std::thread::sleep(Duration::from_millis(10));
         };
+        if unread != 0 {
+            let mut byte = 0u8;
+            // SAFETY: the client owns this socket and byte has room for one byte.
+            let received = unsafe {
+                libc::recv(
+                    client.as_raw_fd(),
+                    (&raw mut byte).cast(),
+                    1,
+                    libc::MSG_PEEK,
+                )
+            };
+            assert_eq!(received, 1, "expected unread reply before shutdown");
+        }
         client.shutdown(Shutdown::Read).unwrap();
         assert!(
             wait_until_dead(pid),
-            "gate survived reader shutdown (EOF: {eof})"
+            "gate survived reader shutdown (EOF: {eof}, unread ID bytes: {unread})"
         );
         assert_eq!(
             session.child.take().unwrap().wait().unwrap().code(),
@@ -10832,13 +10909,26 @@ fn socket_read_shutdown_cancels_a_running_gate_before_and_after_eof() {
 
 #[cfg(unix)]
 #[test]
+fn closing_both_stdio_pipes_while_idle_exits_cleanly() {
+    let (mut session, mut stdin, mut reader) = McpChild::spawn(|_| {});
+    mcp_handshake(&mut stdin, &mut reader);
+    drop(stdin);
+    drop(reader);
+    assert_eq!(
+        session.child.take().unwrap().wait().unwrap().code(),
+        Some(0)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn closing_stdout_after_the_final_response_at_eof_exits_cleanly() {
     let tmp = TempDir::new("mcp-final-response");
     let app = tmp.path().join("app");
     write_legacy_app(&app, &[]);
     let (mut session, mut stdin, mut reader) = McpChild::spawn(|_| {});
     mcp_handshake(&mut stdin, &mut reader);
-    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+    let call = json!({"jsonrpc":"2.0","id":"x".repeat(600_000),"method":"tools/call",
         "params":{"name":"hachi_project_context","arguments":{"repo_path":app}}});
     // EOF, rather than a newline, completes the last request.
     write!(stdin, "{call}").unwrap();
