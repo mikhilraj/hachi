@@ -493,8 +493,8 @@ The bundle DeviceFactory.create returns to :sdk:runtime: the kiosk module's Kios
 and OverlayService, typed as application services so the runtime and the api surface factory never
 see an adapter. It lives in :sdk:kiosk:infrastructure because only this project may construct the
 adapters behind those services; the class itself is a plain holder with an internal-API constructor,
-so only the factory creates one and a host can never assemble a graph by hand. It carries no
-behaviour, and the runtime keeps it only while it builds the kiosk surfaces.
+so only the factory creates one and a host can never assemble a graph by hand. The graph keeps
+the bundle until it invokes the main-thread overlay teardown at release.
 
 ## Provides
 - DeviceComponents: the controller and overlay services that DeviceFactory.create builds for the
@@ -530,18 +530,16 @@ import {project_package}.sdk.kiosk.application.orchestration.services.KioskContr
 import {project_package}.sdk.kiosk.application.orchestration.services.OverlayService
 
 /**
- * The bundle the runtime holds; its properties are services, never adapters.
+ * The bundle the runtime holds; two services and the overlay teardown, never adapters.
  *
  * Purpose: The result of DeviceFactory.create: the two application services the kiosk module wiring
  * hands to the api surface factory. Both are typed as application services, so :sdk:runtime and
  * :sdk:kiosk:api never name an adapter, a platform object or the registry, and the constructor is
  * @{Project}InternalApi, so only the factory inside :sdk:kiosk:infrastructure can create one. The
- * class is a final holder with two immutable properties; it adds no behaviour, no lifecycle of its
- * own and no state beyond the two references it was built with.
+ * closeOverlay callback releases the exact hosts those services use.
  *
  * Implements:
- * - No interface: a final holder class; the runtime reads its two properties and never subclasses
- *   it
+ * - No interface: a final holder class
  *
  * Responsibilities:
  * - Carry the controller and the overlay service from the factory to the runtime wiring, typed as
@@ -550,9 +548,10 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
  * Constructor Dependencies:
  * - controller: KioskControllerService, the device-control service the factory built
  * - overlayService: OverlayService, the overlay service over the chosen overlay host
+ * - closeOverlay: main-thread teardown for both strategies, a no-op on watches
  *
  * Properties:
- * - controller and overlayService: immutable references set once by the constructor
+ * - controller, overlayService and closeOverlay: immutable references
  *
  * Threading: Immutable after construction, so any thread may read it; the services it holds
  * document their own threading.
@@ -560,7 +559,7 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
  * Api Level: No API-level branch: a plain Kotlin holder with no platform call.
  *
  * Error Handling:
- * - None: construction only stores two references and cannot fail
+ * - None: construction only stores references and cannot fail
  *
  * Invariants:
  * - Both services come from the same DeviceFactory.create call and share its watch flag
@@ -568,7 +567,7 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
  * Lifecycle: Created once per initialize by DeviceFactory.create and released with the graph on
  * shutdown.
  *
- * Performance Characteristics: Two references; no allocation beyond the holder itself.
+ * Performance Characteristics: Three references; no allocation beyond the holder itself.
  *
  * Testing Support: A test reads the controller and overlay service from a factory call, as the
  * Robolectric kiosk tests do.
@@ -596,6 +595,8 @@ public class DeviceComponents @{Project}InternalApi constructor(
     public val controller: KioskControllerService,
     /** OverlayService, the overlay service over the chosen overlay host. */
     public val overlayService: OverlayService,
+    /** Synchronously releases both window strategies on main, even after scope cancellation. */
+    public val closeOverlay: () -> Unit,
 )
 
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/
@@ -660,6 +661,7 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.models.types.identifiers.RunId
 import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
 import {project_package}.sdk.kiosk.application.orchestration.services.DeviceComponentService
 import {project_package}.sdk.kiosk.application.orchestration.services.KioskControllerService
 import {project_package}.sdk.kiosk.application.orchestration.services.OverlayService
@@ -706,7 +708,7 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
  *
  * Constructor Dependencies:
  * - None: a Kotlin object; create takes the scope, core, context, accessibility provider, watch
- *   flag, overlay config and main dispatcher as parameters
+ *   flag, overlay config and injected dispatchers as parameters
  *
  * Properties:
  * - None: the factory keeps no state; the delegates it builds hold the accessibility provider for
@@ -963,7 +965,7 @@ public object DeviceFactory {
     /**
      * Builds every internal kiosk adapter, the KioskControllerService the core drives and the
      * OverlayService, deciding once whether the device is a watch; the runtime's DeviceWiring is
-     * its only caller, with the main and io dispatchers of the injected SdkDispatchers.
+     * its only caller, with the injected SdkDispatchers.
      */
     public fun create(
         scope: CoroutineScope,
@@ -972,10 +974,10 @@ public object DeviceFactory {
         accessibility: () -> AccessibilityService?,
         isWear: Boolean,
         overlayConfig: OverlayConfig,
-        mainDispatcher: CoroutineDispatcher,
-        ioDispatcher: CoroutineDispatcher,
+        dispatchers: SdkDispatchers,
     ): DeviceComponents {
         val screenReader = NodeTreeReaderAdapter(
+            dispatchers = dispatchers,
             rootProvider = { accessibility()?.rootInActiveWindow },
         )
         val screenshot = ScreenshotAdapter(context)
@@ -983,21 +985,21 @@ public object DeviceFactory {
         // Business rule: one watch flag, computed once, for the controller and the overlay (W2).
         val watch: Boolean = isWear ||
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_WATCH)
-        val overlayHost: OverlayHostContract = if (watch) {
-            WatchOverlay
+        val phoneHost = if (watch) {
+            null
         } else {
             DeferredOverlayHost(
                 accessibility = accessibility,
                 serviceOverlay = AccessibilityOverlayAdapter(
                     accessibility = accessibility,
                     config = overlayConfig,
-                    main = mainDispatcher,
+                    main = dispatchers.main,
                     stopRun = stopRun,
                 ),
                 alertWindow = AlertWindowOverlayAdapter(
                     context = context,
                     config = overlayConfig,
-                    main = mainDispatcher,
+                    main = dispatchers.main,
                     stopRun = stopRun,
                 ),
                 alertWindowAllowed = { alertWindowAllowed(context) },
@@ -1006,19 +1008,20 @@ public object DeviceFactory {
         val controller = KioskControllerService(
             screenReader = screenReader,
             screenshot = screenshot,
-            gestures = GestureAdapter(screenReader, mainDispatcher),
-            textInput = textInput(accessibility, screenReader, mainDispatcher),
+            gestures = GestureAdapter(screenReader, dispatchers.main),
+            textInput = textInput(accessibility, screenReader, dispatchers.main),
             reply = NotificationReplyAdapter(
                 context = context,
                 timeoutMs = DeviceInfrastructureConstants.GESTURE_TIMEOUT_MS,
-                io = ioDispatcher,
+                io = dispatchers.io,
             ),
             textEntryAllowed = TextEntryAllowedSpec(),
             isWear = watch,
         )
         return DeviceComponents(
             controller = controller,
-            overlayService = OverlayService(overlayHost, scope),
+            overlayService = OverlayService(phoneHost ?: WatchOverlay, scope),
+            closeOverlay = { phoneHost?.close() },
         )
     }
 
@@ -1069,9 +1072,9 @@ public object DeviceFactory {
         /** The live accessibility service provider, read on every render. */
         private val accessibility: () -> AccessibilityService?,
         /** The overlay drawn through the accessibility service. */
-        private val serviceOverlay: OverlayHostContract,
+        private val serviceOverlay: AccessibilityOverlayAdapter,
         /** The fallback overlay drawn as a system alert window. */
-        private val alertWindow: OverlayHostContract,
+        private val alertWindow: AlertWindowOverlayAdapter,
         /** Whether the host may draw an alert window right now. */
         private val alertWindowAllowed: () -> Boolean,
     ) : OverlayHostContract {
@@ -1087,6 +1090,15 @@ public object DeviceFactory {
             }
             alertWindow.dismiss()
             return serviceOverlay.render(state)
+        }
+
+        /** End both strategies on main even if the first window is already invalid. */
+        fun close() {
+            try {
+                alertWindow.close()
+            } finally {
+                serviceOverlay.close()
+            }
         }
 
         /** Dismisses whichever overlay is showing. */
@@ -1213,12 +1225,16 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.kiosk.infrastructure.adapters
 
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
 import android.view.accessibility.AccessibilityNodeInfo
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.models.types.primitives.NodeId
 import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
 import {project_package}.sdk.kiosk.domain.constants.DeviceConstants
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.ScreenReaderContract
 import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
@@ -1241,13 +1257,14 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  * - Prove a focused editor is still the approved input target
  *
  * Constructor Dependencies:
+ * - `dispatchers`: main for all platform nodes and screenReader for detached data
  * - `rootProvider`: the live accessibility root, read on every call
  *
  * Properties: `lastTree`, the volatile text-free shape of the last copy, which tap and the input
  * check read.
  *
- * Threading: Runs on the caller's dispatcher: the gesture adapter and the text-input delegate call
- * it on main, where the node tree must be read; `lastTree` is volatile.
+ * Threading: Acquire, traverse, project and release live nodes on main. Build the text-free
+ * shape from detached values on screenReader. Tap and input checks run on main.
  *
  * Api Level: No API-level branch beyond the shared minSdk floor of min-sdk-and-api-levels.toml;
  * every platform call it makes exists there.
@@ -1286,6 +1303,8 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  */
 @OptIn({Project}InternalApi::class)
 internal class NodeTreeReaderAdapter(
+    /** The injected platform and detached-data dispatchers. */
+    private val dispatchers: SdkDispatchers,
     /** The live accessibility root, read on every call. */
     private val rootProvider: () -> AccessibilityNodeInfo?,
 ) : ScreenReaderContract {
@@ -1295,17 +1314,21 @@ internal class NodeTreeReaderAdapter(
 
     /** Copies the active window into a bounded ScreenTree. */
     public override suspend fun readTree(): Outcome<ScreenTree, PortError> {
-        val root = rootProvider() ?: return Outcome.Err(PortError.Unavailable)
-        return try {
-            val tree = TreeCopier.copy(root, DeviceConstants.MAX_NODES, DeviceConstants.MAX_DEPTH)
-            // Retain only the facts needed to reject a stale click on the next screen read.
-            lastTree = ScreenTree(tree.nodes.map {
+        val tree = withContext(dispatchers.main) {
+            val root = rootProvider() ?: return@withContext null
+            try {
+                TreeCopier.copy(root, DeviceConstants.MAX_NODES, DeviceConstants.MAX_DEPTH)
+            } finally {
+                TreeCopier.release(root)
+            }
+        } ?: return Outcome.Err(PortError.Unavailable)
+        lastTree = withContext(dispatchers.screenReader) {
+            ScreenTree(tree.nodes.map {
+                ensureActive()
                 it.copy(text = null, contentDescription = null, children = emptyList())
             })
-            Outcome.Ok(tree)
-        } finally {
-            TreeCopier.release(root)
         }
+        return Outcome.Ok(tree)
     }
 
     /**
@@ -1336,7 +1359,7 @@ internal class NodeTreeReaderAdapter(
      * Interrupted when the node is gone or no longer matches, Unavailable without a root; the
      * caller runs it on main.
      */
-    public fun tap(id: NodeId): Outcome<Unit, PortError> {
+    public suspend fun tap(id: NodeId): Outcome<Unit, PortError> {
         val expected = lastTree?.nodes?.getOrNull(id.value)
             ?: return Outcome.Err(PortError.Interrupted)
         val root = rootProvider() ?: return Outcome.Err(PortError.Unavailable)
@@ -1872,10 +1895,20 @@ internal class AccessibilityOverlayAdapter(
     /** The attached surface, set only after a successful attach. */
     private var attachedSurface: android.view.SurfaceControlViewHost.SurfacePackage? = null
 
+    /** Main-thread guard against a queued render after graph release. */
+    private var closed: Boolean = false
+
+    /** Terminal main-thread cleanup, independent of the cancelled SDK scope. */
+    internal fun close() {
+        closed = true
+        dismissWindow()
+    }
+
     /** Draws the overlay state through the service on main. */
     public override suspend fun render(
         state: OverlayState,
     ): Outcome<Unit, PortError> = withContext(main) {
+        if (closed) return@withContext Outcome.Err(PortError.Unavailable)
         dismissWindow()
         val service = accessibility() ?: return@withContext Outcome.Err(PortError.Unavailable)
         val resources = Configuration(service.resources.configuration).apply {
@@ -2016,8 +2049,11 @@ internal class AccessibilityOverlayAdapter(
         val previous = dialog
         dialog = null
         visible = false
-        previous?.dismiss()
-        releaseSurface()
+        try {
+            previous?.dismiss()
+        } finally {
+            releaseSurface()
+        }
     }
 
     /**
@@ -2037,16 +2073,22 @@ internal class AccessibilityOverlayAdapter(
         surface: android.view.SurfaceControlViewHost.SurfacePackage?,
         host: android.view.SurfaceControlViewHost?,
     ) {
-        if (surface != null) {
-            val control = surface.surfaceControl
-            if (control.isValid) {
-                android.view.SurfaceControl.Transaction().use { transaction ->
-                    transaction.reparent(control, null).apply()
+        try {
+            if (surface != null) {
+                val control = surface.surfaceControl
+                if (control.isValid) {
+                    android.view.SurfaceControl.Transaction().use { transaction ->
+                        transaction.reparent(control, null).apply()
+                    }
                 }
             }
-            surface.release()
+        } finally {
+            try {
+                surface?.release()
+            } finally {
+                host?.release()
+            }
         }
-        host?.release()
     }
 }
 
@@ -2117,7 +2159,7 @@ import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
  * the service connects. It draws the dialog `AccessibilityOverlayAdapter` draws on API 30 to 33,
  * in a `TYPE_APPLICATION_OVERLAY` window. Android 15's StrictMode reports a dialog built on the
  * application context as an incorrect context use, so the dialog is built on a window context of
- * that overlay type for the default display, created on the first render and reused; the strings
+ * that overlay type for the default display, created on each render. The strings
  * still come from a configuration context in the configured locale. The grant is read again before
  * each render, because the user can revoke it in settings: a revoked grant answers
  * `PortError.Denied` and draws nothing.
@@ -2138,7 +2180,7 @@ import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
  *
  * Properties:
  * - visible: whether the last fallback dialog is still showing
- * - dialog and windowContext: the live dialog and the cached window context
+ * - dialog: the live dialog, the only owner of its window context after render
  *
  * Threading: render and dismiss run on the injected main dispatcher, the one thread the dialog and
  * its window context are touched from.
@@ -2200,13 +2242,20 @@ internal class AlertWindowOverlayAdapter(
     /** The live fallback dialog, or null when none is showing. */
     private var dialog: AlertDialog? = null
 
-    /** The default display's overlay window context, created on the first render. */
-    private var windowContext: Context? = null
+    /** Main-thread guard against a queued render after graph release. */
+    private var closed: Boolean = false
+
+    /** Terminal main-thread cleanup, independent of the cancelled SDK scope. */
+    internal fun close() {
+        closed = true
+        dismissWindow()
+    }
 
     /** Draws the overlay state as an alert window on main. */
     public override suspend fun render(
         state: OverlayState,
     ): Outcome<Unit, PortError> = withContext(main) {
+        if (closed) return@withContext Outcome.Err(PortError.Unavailable)
         dismissWindow()
         if (!Settings.canDrawOverlays(context)) {
             return@withContext Outcome.Err(PortError.Denied)
@@ -2264,14 +2313,11 @@ internal class AlertWindowOverlayAdapter(
      * the dialog has a UI context matching its window type; `null` when the display is gone.
      */
     private fun overlayContext(): Context? {
-        windowContext?.let { return it }
         val displays = context.getSystemService(Context.DISPLAY_SERVICE)
             as? android.hardware.display.DisplayManager
         val display: Display = displays?.getDisplay(Display.DEFAULT_DISPLAY) ?: return null
-        val created: Context = context.createDisplayContext(display)
+        return context.createDisplayContext(display)
             .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
-        windowContext = created
-        return created
     }
 
     /** Dismisses the dialog if it is showing and drops it. */

@@ -2122,8 +2122,9 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * Threading: Every suspend member is main-safe and returns on the caller's dispatcher; the flows
  * may be collected on any dispatcher.
  *
- * Cancellation: Cooperative for every suspend member except approveStep and denyStep, which finish
- * once started and only then let the cancellation through.
+ * Cancellation: Readiness waits are cancellable. Once committed, approveStep and denyStep
+ * finish the decision and notify the relay on success despite caller cancellation. Other
+ * suspend members cooperate with cancellation.
  *
  * Error Handling:
  * - Every failure is an SdkError mapped by its registry code
@@ -2340,8 +2341,9 @@ public interface Circulation {
      * Threading: Main-safe; the decision runs in NonCancellable on the caller's dispatcher and
      * returns there.
      *
-     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
-     * application call, and the CancellationException propagates unwrapped.
+     * Cancellation: Waiting for readiness is cancellable. Once the decision starts,
+     * NonCancellable protects the core call and the resolution notification on success.
+     * Caller cancellation cannot interrupt that work.
      *
      * Error Handling: An application failure is mapped by its registry code through
      * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
@@ -2410,8 +2412,9 @@ public interface Circulation {
      * Threading: Main-safe; the decision runs in NonCancellable on the caller's dispatcher and
      * returns there.
      *
-     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
-     * application call, and the CancellationException propagates unwrapped.
+     * Cancellation: Waiting for readiness is cancellable. Once the decision starts,
+     * NonCancellable protects the core call and the resolution notification on success.
+     * Caller cancellation cannot interrupt that work.
      *
      * Error Handling: An application failure is mapped by its registry code through
      * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
@@ -4151,18 +4154,16 @@ collector_arrival_sharing_example = """
 /*
 # CollectorArrivalSharing.kt (internal sharing strategy)
 Declares CollectorArrivalSharing, a SharingStarted strategy in :sdk:lending:api that delegates to an
-inner strategy and calls onArrival whenever the subscription count rises. DefaultCirculation and the
-gate use it, so a screen whose collector arrives while the approvals are still Loading, including a
-quick resubscribe inside a stop timeout, starts a fresh read without a host call. It is public only
-because the gate in :sdk:runtime shares through it; the internal-API marker keeps it from hosts. The
-callback runs on the sharing coroutine, so it must only start work, never block or throw.
+inner strategy and calls onArrival when the subscription count rises. Each gate collector reaches
+DefaultCirculation directly, so a quick resubscribe while Loading requests a fresh read on the
+SDK scope. The callback on the sharing coroutine must only start work, never block or throw.
 
 ## Provides
 - The inner strategy's start and stop commands, passed through unchanged
 - One callback per rise in the collector count, so a loadable state can ask for an answer again
 
 ## Related Files
-- Its users: DefaultCirculation.kt in this package and the runtime's circulation gate
+- Its user: DefaultCirculation.kt in this package
 - The read it triggers: CirculationEventsContract.requestApprovals
 
 ## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
@@ -4189,16 +4190,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
 
-import {project_package}.sdk.kernel.annotations.{Project}InternalApi
-
 /**
  * A `SharingStarted` that starts and stops like `inner` and calls `onArrival` per new collector.
  *
  * Purpose: `Circulation.pendingApprovals` stays `Loading` until a snapshot read succeeds, and a
  * host retries by cancelling its collector and collecting again. A `stateIn` flow hides that from
  * its upstream, so this strategy watches the subscription count `stateIn` hands every strategy
- * and calls `onArrival` whenever the count rises; `DefaultCirculation` and the runtime's
- * `CirculationGate` pass a callback that starts another reconciled read while no answer is
+ * and calls `onArrival` whenever the count rises. `DefaultCirculation` passes a callback
+ * that starts another reconciled read on the relay scope while no answer is
  * published. The count flow buffers every change, so a cancel followed at once by a new collector
  * is still seen. The commands of `inner` pass through unchanged, so eager and while-subscribed
  * sharing keep their timing.
@@ -4235,14 +4234,11 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
  * Performance Characteristics: One counter compare per subscription-count change; no allocation per
  * collector.
  *
- * Testing Support: A coroutine test subscribes, unsubscribes and resubscribes inside a stop timeout
+ * Testing Support: A coroutine test subscribes, unsubscribes and immediately resubscribes
  * and counts the arrival calls.
  *
  * Usage Context:
- * - DefaultCirculation.pendingApprovals and the runtime's circulation gate
- * - The approvals gate in the runtime, for quick resubscribes
- *
- * Since: 1.0.0, part of the SDK's first public release.
+ * - DefaultCirculation.pendingApprovals, including subscriptions through the gate
  *
  * Related Types:
  * - SharingStarted and SharingCommand
@@ -4257,8 +4253,7 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-@{Project}InternalApi
-public class CollectorArrivalSharing(
+internal class CollectorArrivalSharing(
     /** The strategy whose commands are forwarded. */
     private val inner: SharingStarted,
     /** The callback run when a collector arrives. */

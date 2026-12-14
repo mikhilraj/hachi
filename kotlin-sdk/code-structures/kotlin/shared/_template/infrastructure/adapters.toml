@@ -469,6 +469,9 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.kiosk.infrastructure.adapters
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
 import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
 
@@ -485,7 +488,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.UiNode
  *
  * Purpose: The one traversal of platform nodes, bounded by the product's node and depth caps, so
  * the adapter returns a plain value and no platform object crosses the bridge. It lives in
- * `:sdk:kiosk:infrastructure` alongside `NodeTreeReaderAdapter` (S-68), reads on the screen-reader
+ * `:sdk:kiosk:infrastructure` alongside `NodeTreeReaderAdapter` (S-68), reads on the main
  * thread and never caches a node. Each copy is a fresh value: nothing is cached between reads, and
  * the caps are the caller's arguments, so the size of what crosses the bridge is decided in one
  * place. The text of a secret field is never copied.
@@ -514,8 +517,8 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.UiNode
  * Platform Policy: Reads only what the accessibility service already exposes; a password or
  * secret-input field's text and description are never copied.
  *
- * Threading: Runs on the screen-reader thread the caller uses; the object holds no lock and no
- * state, so two calls on different roots never interact.
+ * Threading: All live reads, actions and releases run on main. Only detached values may
+ * leave the main dispatcher. Cancellation never interrupts handle cleanup.
  *
  * Error Handling:
  * - A missing child or a stale node is skipped, and `click` answers false instead of throwing
@@ -560,11 +563,14 @@ internal object TreeCopier {
      * Stops at `maxNodes` and `maxDepth`, leaves out the text of a secret field and releases every
      * child handle it obtained.
      */
-    fun copy(root: AccessibilityNodeInfo, maxNodes: Int, maxDepth: Int): ScreenTree =
+    suspend fun copy(root: AccessibilityNodeInfo, maxNodes: Int, maxDepth: Int): ScreenTree =
         withNodes(root, maxNodes, maxDepth) { nodes, children ->
             val bounds = android.graphics.Rect()
             ScreenTree(
-                nodes.mapIndexed { index, node -> project(node, index, children[index], bounds) },
+                nodes.mapIndexed { index, node ->
+                    currentCoroutineContext().ensureActive()
+                    project(node, index, children[index], bounds)
+                },
             )
         }
 
@@ -573,7 +579,7 @@ internal object TreeCopier {
      *
      * False when no live node matches the copied facts within the caps; every handle is released.
      */
-    fun click(
+    suspend fun click(
         root: AccessibilityNodeInfo,
         expected: UiNode,
         maxNodes: Int,
@@ -595,11 +601,11 @@ internal object TreeCopier {
         }
 
     /** Runs `block` over the nodes it walks, releasing each. */
-    private fun <T> withNodes(
+    private suspend fun <T> withNodes(
         root: AccessibilityNodeInfo,
         maxNodes: Int,
         maxDepth: Int,
-        read: (List<AccessibilityNodeInfo>, List<List<Int>>) -> T,
+        read: suspend (List<AccessibilityNodeInfo>, List<List<Int>>) -> T,
     ): T {
         if (maxNodes <= 0 || maxDepth < 0) return read(emptyList(), emptyList())
         val nodes = mutableListOf(root)
@@ -609,10 +615,12 @@ internal object TreeCopier {
         try {
             var index = 0
             while (index < nodes.size) {
+                currentCoroutineContext().ensureActive()
                 val parent = nodes[index]
                 val indices = mutableListOf<Int>()
                 if (depths[index] < maxDepth) {
                     for (childIndex in 0 until parent.childCount) {
+                        currentCoroutineContext().ensureActive()
                         if (nodes.size == maxNodes) break
                         val child = parent.getChild(childIndex) ?: continue
                         if (seen.add(child)) {
@@ -627,6 +635,7 @@ internal object TreeCopier {
                 children.add(indices)
                 index++
             }
+            currentCoroutineContext().ensureActive()
             return read(nodes, children)
         } finally {
             // The caller owns the root. Every child handle obtained in this traversal is ours.
@@ -658,7 +667,7 @@ internal object TreeCopier {
      *
      * Postconditions: The caller holds no further reference it may use.
      *
-     * Threading: Call it on the thread that used the handle; it neither suspends nor locks.
+     * Threading: Call it on main; it neither suspends nor locks.
      *
      * Api Level: Recycles only below API 33 (`TIRAMISU`); from API 33 it does nothing.
      *

@@ -60,10 +60,7 @@ validated by the kernel and which this member must check; an identifier is never
 String here.
 """
 example = """
-- itemId: DeskItemId, the value class the host received from items(); it is already
-validated, so the member never parses a raw String
-- reply: DraftNotice, the approved draft; the text is redacted by the core before it leaves
-the device
+- itemId: the validated DeskItemId of the item chosen from digest
 """
 
 # Section 3: Returns
@@ -78,9 +75,7 @@ The success value and its meaning, then the failure type and the conditions it c
 suspend member say what the return means once the coroutine resumes.
 """
 example = """
-SdkResult<DeskItem> on success; SdkError.NotInitialised,
-PermissionRequired(MemberCardScan), Rejected or Unavailable on failure. The success
-value carries the correlation id of the core call that produced it.
+SdkResult<DeskItem> with the dismissed item on success, or the mapped SdkError.
 """
 
 # Section 4: Exceptions
@@ -96,9 +91,7 @@ The typed failures this member can return, and the platform exception it may tra
 expected failure is thrown; a CancellationException is rethrown, never wrapped.
 """
 example = """
-- SdkError.NotInitialised when the runtime is not Ready
-- SdkError.PermissionRequired when the listener or POST_NOTIFICATIONS is missing
-- SdkError.Unavailable for a retryable core failure, with RATE_LIMITED among its codes
+- Expected failures are returned. Only CancellationException propagates to the caller.
 """
 
 # Section 5: Side Effects
@@ -114,9 +107,7 @@ What changes beyond the return value: a store write, an event emitted, a notific
 posted, a log line written. Say what is redacted before it is logged.
 """
 example = """
-- A markRead persists the read flag in the encrypted store through the application service
-- A draftNotice starts a LD-10 draft task and emits no notification
-- One SdkLog line with the correlation id, the item id and no notification text
+- The core removes the item from the desk and publishes a new digest
 """
 
 # Section 6: Preconditions
@@ -132,8 +123,8 @@ bound service. The gate refuses the call before the member runs, so this section
 refusal a caller can see.
 """
 example = """
-SdkState.Ready, the MemberCardScan purpose granted and the notification listener bound.
-A failed precondition returns the typed refusal before the application service is called.
+Call initialize first. The gate waits for Ready during startup and returns a typed refusal
+if the SDK fails to start or has already shut down.
 """
 
 # Section 7: Postconditions
@@ -148,8 +139,7 @@ What is guaranteed once the member returns successfully, and what is left untouc
 failure. State the correlation id and the state transition, if any.
 """
 example = """
-On success the store is updated and state reflects it before the member returns. On failure
-nothing is persisted and the correlation id is not returned.
+The next digest omits the dismissed item. A failed action leaves the digest unchanged.
 """
 
 # Section 8: Threading
@@ -182,9 +172,8 @@ What cancellation interrupts, which callback is unregistered and what the core d
 request already handed across the FFI. N/A for a non-suspend member.
 """
 example = """
-Cancelling the member stops the pending call at the next suspension point. A request already
-handed to the core is cancelled by correlation id; the member rethrows CancellationException
-and does not map it to SdkError.
+A cancelled caller stops at the next suspension point in the application call and the
+CancellationException propagates unwrapped.
 """
 
 # Section 10: Error Handling
@@ -216,9 +205,7 @@ The cost of one call: platform binder round-trips, allocations, hops, and the ty
 worst case the member is designed for.
 """
 example = """
-One binder-free call plus one store read for markRead; the state flow updates once. Typical
-latency is a few milliseconds on the fixture; the dominant cost is the encrypted store
-write, not the Kotlin layer.
+One core call and one mapping to the public model.
 """
 
 # Section 12: Visibility
@@ -233,7 +220,7 @@ The member's visibility and why. A surface member is public; a Default implement
 internal; an override is as visible as the contract requires. State the caller set.
 """
 example = """
-Public on the interface; internal on the Default override. The caller set is the host app
+Public on the interface. The Default class is internal. The caller set is the host app
 and :sdk:fixture, never another sdk module.
 """
 
@@ -249,8 +236,8 @@ Whether the member may run concurrently with itself or with another member on th
 instance, and what serialises it. Coroutines on one scope still need this answer.
 """
 example = """
-May run concurrently with itself for different item ids; the store serialises writes. Two
-markRead calls for the same item are idempotent, so the last writer wins without a conflict.
+Concurrent dismissals of the same item are idempotent. A stale screen may dismiss an item
+that has already left the desk.
 """
 
 # Section 14: Usage Context
@@ -266,7 +253,7 @@ The callers, named by Gradle project and entry point, and the sequence they call
 in.
 """
 example = """
-- :feature:desk calls markRead when the user opens an item
+- :feature:desk calls dismiss when the user swipes an item
 - Desk.draftNotice starts a reply draft the user then approves
 - :sdk:fixture calls every member once in an instrumented smoke test
 """
@@ -283,9 +270,8 @@ How the member is driven through its contract with a fake, and what an instrumen
 adds on a device.
 """
 example = """
-Driven through the contract with FakeDesk: a success, a typed failure and a cancellation.
-The test asserts that no store write happens on the failure branch and that
-CancellationException propagates unwrapped.
+Use FakeDesk.dismissed to verify the item id and failNextWith to exercise a typed failure.
+Drive success and cancellation through the implementation with a controllable core.
 """
 
 # Section 16: Related
@@ -302,7 +288,7 @@ The types this member reads or returns, with their files and inline templates.
 example = """
 - DeskItem and DeskItemId: the model and identifier
 - SdkError: the return failure type
-- CirculationService: the delegate
+- DeskDigest: the state published after dismissal
 """
 
 # Section 17: Since
@@ -333,7 +319,7 @@ A short Kotlin example of the call, the value it returns and the failure branch 
 Use this product's vocabulary, never a provider or a source-model entity.
 """
 example = """
-val result = desk.markRead(itemId)
+val result = desk.dismiss(itemId)
 when (result) {
     is Outcome.Ok -> render(result.value)
     is Outcome.Err -> showError(result.error.code)
@@ -348,73 +334,69 @@ path = ".code-generation-config/stack/_cross_target/comment-structures/_stakehol
 [examples]
 complete = """
 /**
- * Purpose: Marks one desk item read and returns the updated item. It reads the gate, delegates to
- * CirculationService, maps ApplicationError to SdkError and logs one redacted line. A suspend
- * member of a public surface. The member carries the public Threading and Cancellation promise for
- * that call; the Default implementation's override inherits them and adds no second thread section.
+ * Purpose: Removes the selected item from the desk. The gate checks readiness before the
+ * application service asks the core to dismiss it. The next digest no longer counts the item.
+ * Calling dismiss again from a stale screen is safe and the core preserves the item's history.
  *
  * Parameters:
- * - itemId: the DeskItemId the host received from items(); already validated
+ * - itemId: the validated DeskItemId of the item chosen from digest
  *
  * Returns:
- * - the updated item with the correlation id of the core call
+ * SdkResult<DeskItem> with the dismissed item on success, or the mapped SdkError.
  *
  * Exceptions:
- * - SdkError.NotInitialised when the runtime is not Ready
- * - SdkError.PermissionRequired when the listener or POST_NOTIFICATIONS is missing
- * - SdkError.Unavailable for a retryable core failure, with RATE_LIMITED among its codes
+ * - Expected failures are returned. Only CancellationException propagates to the caller.
  *
  * Side Effects:
- * - A markRead persists the read flag in the encrypted store through the application service
- * - A draftNotice starts a LD-10 draft task and emits no notification
- * - One SdkLog line with the correlation id, the item id and no notification text
+ * - The core removes the item from the desk and publishes a new digest
  *
- * Preconditions: SdkState.Ready, the MemberCardScan purpose granted and the notification listener
- * bound. A failed precondition returns the typed refusal before the application service is called.
+ * Preconditions:
+ * Call initialize first. The gate waits for Ready during startup and returns a typed refusal
+ * if the SDK fails to start or has already shut down.
  *
- * Postconditions: On success the store is updated and state reflects it before the member returns.
- * On failure nothing is persisted and the correlation id is not returned.
+ * Postconditions:
+ * The next digest omits the dismissed item. A failed action leaves the digest unchanged.
  *
  * Threading:
  * Main-safe; suspends on the caller's dispatcher and returns on it.
  *
  * Cancellation:
- * A cancelled call stops at the next suspension point and discards the core result by id.
+ * A cancelled caller stops at the next suspension point in the application call and the
+ * CancellationException propagates unwrapped.
  *
  * Error Handling: The application service returns Outcome<T, ApplicationError>; the member maps the
  * error by its registry code through ApplicationError.toSdkError and logs the technical cause
  * through SdkLog with the redactor applied.
  *
- * Performance: One binder-free call plus one store read for markRead; the state flow updates once.
- * Typical latency is a few milliseconds on the fixture; the dominant cost is the encrypted store
- * write, not the Kotlin layer.
+ * Performance:
+ * One core call and one mapping to the public model.
  *
- * Visibility: Public on the interface; internal on the Default override. The caller set is the host
+ * Visibility: Public on the interface. The Default class is internal. The caller set is the host
  * app and :sdk:fixture, never another sdk module.
  *
- * Concurrency: May run concurrently with itself for different item ids; the store serialises
- * writes. Two markRead calls for the same item are idempotent, so the last writer wins without a
- * conflict.
+ * Concurrency:
+ * Concurrent dismissals of the same item are idempotent. A stale screen may dismiss an item
+ * that has already left the desk.
  *
  * Usage Context:
- * - :feature:desk calls markRead when the user opens an item
+ * - :feature:desk calls dismiss when the user swipes an item
  * - Desk.draftNotice starts a reply draft the user then approves
  * - :sdk:fixture calls every member once in an instrumented smoke test
  *
- * Testing Support: Driven through the contract with FakeDesk: a success, a typed failure and a
- * cancellation. The test asserts that no store write happens on the failure branch and that
- * CancellationException propagates unwrapped.
+ * Testing Support: Use FakeDesk.dismissed to verify the item id and failNextWith to exercise a
+ * typed failure. Drive success and cancellation through the implementation with a controllable
+ * core.
  *
  * Related:
  * - DeskItem and DeskItemId: the model and identifier
  * - SdkError: the return failure type
- * - CirculationService: the delegate
+ * - DeskDigest: the state published after dismissal
  *
  * Since: 1.0.0. A new default member is additive; an override inherits the contract's since
  * line.
  *
  * Examples:
- * val result = desk.markRead(itemId)
+ * val result = desk.dismiss(itemId)
  * when (result) {
  *     is Outcome.Ok -> render(result.value)
  *     is Outcome.Err -> showError(result.error.code)
@@ -429,7 +411,7 @@ complete = """
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-public suspend fun markRead(itemId: DeskItemId): SdkResult<DeskItem>
+public suspend fun dismiss(itemId: DeskItemId): SdkResult<DeskItem>
 """
 
 [quick_check]

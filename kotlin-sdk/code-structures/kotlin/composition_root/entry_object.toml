@@ -76,11 +76,10 @@ after `initialize` but before `Ready` waits, cancellably, for `Ready` or `Failed
 `SdkError.ShutDown`, always through the surface's normal result type and never by throwing. A
 non-suspend member answers at once. A host that cached a surface before
 `initialize` therefore sees it work once the SDK is `Ready`. Each gate flow is a declared-once
-`flatMapLatest` over `Bootstrap.state`; a `StateFlow` materialises on the process-lifetime
-`gateScope` with `WhileSubscribed(5_000, replayExpirationMillis = 0)` and a typed idle value (a
-`Loadable.Loading` for a read that may not have answered yet, never `null`), and a plain `Flow`
-is the same switch without `stateIn`. The zero replay expiration drops the cached value after
-the stop timeout, so a later collector never sees a value from a released graph. A non-flow,
+`flatMapLatest` over `Bootstrap.state`; a switched `StateFlow` uses `gateState`, a collector-scoped
+view whose value and replay read the current graph or the typed idle value synchronously
+(`Loadable.Loading` for an unanswered read). `Account.language` uses `Bootstrap.language`.
+A non-flow,
 non-result member returns a declared safe value or is turned into a result. No reflection and no
 dynamic proxy are used. `initialize` must run in `Application.onCreate`.
 """
@@ -123,8 +122,8 @@ matching `SdkError`. Each surface property returns the same gate instance on eve
 notes = """
 `initialize` and `shutdown` are the only lifecycle methods; the rest are the surface properties.
 `initialize` is not `suspend` (it must be callable from `Application.onCreate` and never blocks on
-the core); `shutdown` is not `suspend` either, it cancels the scope and closes the core on it. A
-second `initialize` answers `SdkError.Conflict`.
+the core). Synchronous `shutdown` runs on main, cancels the scope, closes the overlays, detaches
+components and closes the core. A second `initialize` answers `SdkError.Conflict`.
 """
 
 [[methods.common]]
@@ -141,7 +140,8 @@ name = "shutdown"
 signature = "public fun shutdown()"
 returns = "Unit"
 description = """
-Cancels the SDK scope, detaches the components, closes the core and sets `state` to
+On main, cancels the scope, closes overlays, detaches components, closes the core and sets
+`state` to
 `SdkState.Failed(SdkError.ShutDown)`. Idempotent. Every gate answers `SdkError.ShutDown` from then
 on, through the surface's normal result type.
 """
@@ -402,8 +402,7 @@ public object {Project}Sdk {
      *
      * Purpose: Cancels the SDK scope, detaches every component, closes the core and reports
      * `Failed(ShutDown)` to any later surface call. Idempotent: a second call does nothing. It
-     * delegates to `Bootstrap.shutdown` on the caller's thread and never suspends, so a host may
-     * call it from a test's teardown or its own shutdown path.
+     * delegates to `Bootstrap.shutdown` on main and never suspends.
      *
      * Parameters:
      * - None: it shuts down the one SDK instance of this process
@@ -416,14 +415,14 @@ public object {Project}Sdk {
      *
      * Workflow Orchestration: Delegates to `Bootstrap.shutdown`, which publishes
      * `Failed(ShutDown)`, restores the configured language and then stops the event fan-out,
-     * cancels the SDK scope, detaches every component registry and closes the core, each step in
+     * cancels the scope, closes overlays, detaches registries and closes the core, each step in
      * the previous one's `finally`.
      *
      * Error Handling: Each release step runs even when an earlier one throws, and the terminal
      * state is published first, so a failing step never leaves a readable graph behind.
      *
-     * Threading: Runs on the caller's thread under `Bootstrap`'s monitor and never suspends, so a
-     * host may call it from a test's teardown or its own shutdown path.
+     * Threading: Call on main, including in test teardown. Both window strategies close
+     * synchronously before this method returns. Off-main teardown fails with IllegalStateException.
      *
      * Cancellation: Not suspending; it is the call that cancels the SDK scope, and nothing cancels
      * it.

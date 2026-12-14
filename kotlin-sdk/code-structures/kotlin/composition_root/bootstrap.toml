@@ -118,7 +118,7 @@ with the SDK scope and injected kernel clock before create. The bridge factory a
 the component controller and the log sink to the three Rust callbacks. Pass that same relay to
 SdkGraph.build after create succeeds so surfaces and runtime services observe native events.
 CorePhase passes the scope components and bootstrap config to SdkGraph.build. The graph supplies
-config.overlay and the injected main dispatcher to the kiosk factory through DeviceWiring. Nothing
+config.overlay and the injected dispatchers to the kiosk factory through DeviceWiring. Nothing
 else in the SDK writes these fields.
 """
 
@@ -130,7 +130,8 @@ notes = """
 `start` and `shutdown` are the only entry points; each phase declares one `run` (or `suspend fun
 run`) returning `BootstrapOutcome<T>` for its own result type. `start` is not `suspend`, because it
 must be callable from `Application.onCreate`; it launches the asynchronous phases on the scope it
-just created. `shutdown` is not `suspend`; it stops events, cancels the scope and closes the core.
+just created. Synchronous `shutdown` stops events, cancels the scope, closes overlays on main
+and closes the core.
 Scope shutdown is safe before scope creation and after cancellation. Component detachment clears any
 registered services and is idempotent even after partial registration.
 """
@@ -168,6 +169,7 @@ kotlin = [
 ]
 kotlinx = [
     "kotlinx.coroutines.CoroutineScope",
+    "kotlinx.coroutines.NonCancellable",
     "kotlinx.coroutines.SupervisorJob",
     "kotlinx.coroutines.flow.MutableStateFlow",
     "kotlinx.coroutines.flow.StateFlow",
@@ -175,6 +177,7 @@ kotlinx = [
 ]
 android = [
     "android.content.Context",
+    "android.os.Looper",
 ]
 first_party = [
     "{project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig",
@@ -247,9 +250,9 @@ synchronous phases on the caller's thread without any disk I/O, so a component t
 boot never finds an empty registry, then launches the data-directory step on the io dispatcher and
 the keystore, native-library and core phases on the SDK scope; the graph is published and Ready set
 only once the core exists. shutdown stops the event fan-out,
-cancels the scope, clears the component registries and closes the core, each step in its own
-finally. The file owns no business rule, never blocks the caller, and maps every phase failure
-through BootstrapError.toSdkError, the one place a start-up failure becomes a public error.
+cancels the scope, closes both overlay hosts on main, clears the component registries and closes
+the core, each step in its own finally. The file owns no business rule and maps every phase
+failure through BootstrapError.toSdkError.
 
 ## Provides
 - The four synchronous phases run before initialize returns
@@ -286,6 +289,7 @@ package {project_package}.sdk.bootstrap
 import java.util.concurrent.atomic.AtomicReference
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -293,6 +297,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 import android.content.Context
+import android.os.Looper
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.generated.ErrorCodes
@@ -349,7 +354,8 @@ import {project_package}.sdk.wiring.SdkGraph
  *
  * Threading: `start` runs on the caller's (main) thread and does no disk I/O and no blocking work;
  * the launched phases run on the SDK scope's default dispatcher, and the data-directory step and
- * the keystore read on its io dispatcher. Every state change happens under this object's monitor,
+ * the keystore read on io. Publication and graph teardown run on main after the off-main
+ * version read. State changes take this object's monitor,
  * so `start`, `shutdown`, a failure and the publication never interleave.
  *
  * Lifecycle: A process-lifetime object: `start` runs once per process, and a second call answers
@@ -550,7 +556,7 @@ internal object Bootstrap {
      *
      * Purpose: Cancels the scope and closes the core; idempotent. After it, every surface answers
      * `SdkError.ShutDown` and the graph is no longer readable. It stops the event fan-out first,
-     * then cancels the scope, clears every component registry and closes the core last, each step
+     * then cancels the scope, closes overlays, clears registries and closes the core, each step
      * in its own `finally`, so a failing step never skips the next and a late start-up answer
      * cannot publish a released graph.
      *
@@ -566,7 +572,7 @@ internal object Bootstrap {
      * Workflow Orchestration: Returns at once when `state` already holds `Failed(ShutDown)`;
      * otherwise marks the SDK started and uninitialised, clears the core version, takes the graph
      * out, publishes `Failed(ShutDown)`, restores the configured language and then releases the old
-     * graph: stop the event fan-out, cancel the SDK scope, detach the component registries and
+     * graph: stop events, cancel the SDK scope, close overlays on main, detach registries and
      * close the core.
      *
      * Error Handling: Each release step runs in the previous step's `finally`, so a throwing step
@@ -575,7 +581,7 @@ internal object Bootstrap {
      *
      * Side Effects: Cancels every coroutine of the SDK scope and closes the native core.
      *
-     * Threading: Runs under this object's monitor on the caller's thread and never suspends; a
+     * Threading: Runs under this object's monitor on main and never suspends. A
      * start-up publication racing it waits for the monitor, sees the terminal state and closes its
      * own core instead.
      *
@@ -600,6 +606,7 @@ internal object Bootstrap {
     @Synchronized
     public fun shutdown() {
         if ((stateFlow.value as? SdkState.Failed)?.error == SdkError.ShutDown) return
+        check(Looper.myLooper() == Looper.getMainLooper())
         started = true
         initialized = false
         coreVersionValue = ""
@@ -660,7 +667,7 @@ internal object Bootstrap {
         if (stateFlow.value == SdkState.Ready) languageState.value = tag
     }
 
-    /** Stops the events, cancels the scope, clears the registries, closes. */
+    /** Release on main for every graph. Earlier phase failures have no windows to close. */
     private fun release(current: SdkGraph?) {
         try {
             current?.events?.stop()
@@ -669,9 +676,13 @@ internal object Bootstrap {
                 ScopePhase.shutdown()
             } finally {
                 try {
-                    ComponentsPhase.detachAll()
+                    current?.kiosk?.closeOverlay()
                 } finally {
-                    current?.core?.close()
+                    try {
+                        ComponentsPhase.detachAll()
+                    } finally {
+                        current?.core?.close()
+                    }
                 }
             }
         }
@@ -694,7 +705,7 @@ internal object Bootstrap {
 
     /** Publishes the graph and Ready, or closes it when shutdown won. */
     @Synchronized
-    private fun publish(candidate: SdkGraph) {
+    private fun publish(candidate: SdkGraph, version: String?) {
         if (stateFlow.value != SdkState.Starting) {
             // A shutdown already won: this core was never published, so it is closed here.
             candidate.core.close()
@@ -702,7 +713,8 @@ internal object Bootstrap {
         }
         var published = false
         try {
-            coreVersionValue = candidate.core.coreVersion()
+            if (version == null) return // The finally block releases the failed candidate.
+            coreVersionValue = version
             candidate.events.start()
             graph = candidate
             // Business rule: the real account's language replaces the configured tag before
@@ -744,24 +756,38 @@ internal object Bootstrap {
                 is Outcome.Ok -> result.value
                 is Outcome.Err -> return failAsync(result.error)
             }
-            // Business rule: the Keystore unwrap and the blob read block, so KeystorePhase reads
-            // the key on the injected io dispatcher, never on default (threading.toml).
-            val databaseKey: ByteArray = when (
-                val result = KeystorePhase.run(config, components.dispatchers.io, keyHolder)
-            ) {
-                is Outcome.Ok -> result.value
-                is Outcome.Err -> return failAsync(result.error)
+            val built = try {
+                // The Keystore unwrap and blob read block, so run them on io (threading.toml).
+                val databaseKey: ByteArray = when (
+                    val result = KeystorePhase.run(config, components.dispatchers.io, keyHolder)
+                ) {
+                    is Outcome.Ok -> result.value
+                    is Outcome.Err -> return failAsync(result.error)
+                }
+                when (val result = NativeLibraryPhase.run()) {
+                    is Outcome.Ok -> Unit
+                    is Outcome.Err -> return failAsync(result.error)
+                }
+                CorePhase.run(components, bootstrapConfig, coreConfig, databaseKey, context)
+            } finally {
+                // Clear every reference to the borrowed key before handing the graph to main.
+                keyHolder.get()?.fill(0)
             }
-            when (val result = NativeLibraryPhase.run()) {
-                is Outcome.Ok -> Unit
-                is Outcome.Err -> return failAsync(result.error)
-            }
-            when (
-                val result =
-                    CorePhase.run(components, bootstrapConfig, coreConfig, databaseKey, context)
-            ) {
-                is Outcome.Ok -> publish(result.value)
-                is Outcome.Err -> failAsync(result.error)
+            when (built) {
+                is Outcome.Ok -> {
+                    val candidate = built.value
+                    var version: String? = null
+                    try {
+                        version = candidate.core.coreVersion()
+                    } finally {
+                        // Hand ownership to main even if shutdown raced the off-main read.
+                        // A missing version takes the same failure path as a failed event start.
+                        withContext(NonCancellable + components.dispatchers.main) {
+                            publish(candidate, version)
+                        }
+                    }
+                }
+                is Outcome.Err -> failAsync(built.error)
             }
         } catch (cancelled: CancellationException) {
             // shutdown() cancelled the scope and has already set the state; never a failure here.
@@ -769,9 +795,6 @@ internal object Bootstrap {
         } catch (_: Exception) {
             // An unexpected phase exception still ends Starting, once, under the monitor.
             failAsync(BootstrapError.CoreStartFailed(ErrorCodes.INTERNAL))
-        } finally {
-            // CoreConfig borrowed the buffer, so this one fill(0) clears every reference to it.
-            keyHolder.get()?.fill(0)
         }
     }
 }
@@ -852,8 +875,8 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEnvironm
  * that start; it is never persisted and never rebuilt, because `start` runs once.
  *
  * Error Handling: It cannot fail: `ConfigPhase` validates every field before it builds one, and an
- * invalid config returns `InvalidConfig` instead of a partial bundle. Its `toString` is the data
- * class's, so it is never logged: `deviceToken` is a secret that passes through once.
+ * invalid config returns `InvalidConfig` instead of a partial bundle. Its `toString` redacts the
+ * entire bundle, including the optional device token.
  *
  * Usage Context:
  * - `Bootstrap.start`, which passes `channels` to `ComponentsPhase` and the bundle to `runAsync`
@@ -885,7 +908,10 @@ internal data class BootstrapConfig(
     val overlay: OverlayConfig,
     /** The host's watch flag. */
     val isWear: Boolean,
-)
+) {
+    /** Never expose the device token or nested configuration. */
+    override fun toString(): String = "BootstrapConfig(<redacted>)"
+}
 
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/ScopeComponents.kt
 /*

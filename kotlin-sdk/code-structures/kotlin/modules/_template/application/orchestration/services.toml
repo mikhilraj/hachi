@@ -995,8 +995,8 @@ public interface CirculationEventsContract {
      *
      * Returns: The read's own Outcome, after the answer, if any, has been published.
      *
-     * Exceptions: None thrown by the window; a cancellation during the read propagates after the
-     * end marker is queued.
+     * Exceptions: A closed relay refuses the read with CancellationException. Cancellation
+     * during an accepted read propagates after the end marker is acknowledged.
      *
      * Workflow Orchestration: Take the window mutex, queue the start marker, run read, queue the
      * end marker with the answer, then wait without being cancellable for the drain's
@@ -1189,11 +1189,14 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.lending.application.orchestration.services
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1247,8 +1250,9 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * - clock: the Clock that stamps a requested approval
  *
  * Workflow Description: The drain waits for startDelivery, then takes inputs in order: events are
- * emitted and recorded, start markers open a change log, end markers publish the answer with the
- * logged changes applied and complete the window's acknowledgement.
+ * recorded then queued in order for a separate emitter. Only that child can suspend on a slow
+ * collector. Start markers open a change log, end markers publish the reconciled answer and
+ * acknowledge the window even when an event collector is itself awaiting a read.
  *
  * Error Handling: A failed read publishes nothing; an undelivered end marker completes its
  * acknowledgement through onUndeliveredElement, and every input after shutdown is refused quietly.
@@ -1263,7 +1267,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * Threading: onEvent and onApprovalResolved run on the caller's thread and only queue; the drain
  * runs on the SDK scope and is the only writer of the state and the change logs.
  *
- * Cancellation: Cancelling the SDK scope stops the drain, cancels the inbox and completes every
+ * Cancellation: Cancelling the SDK scope stops both jobs, cancels both queues and completes every
  * pending acknowledgement, so no read window outlives the scope.
  *
  * Testing Support: Coroutine tests drive it with a held dispatcher and real scheduling: initial and
@@ -1341,6 +1345,9 @@ public class CoreEventRelayService(
     /** Completed by startDelivery once the mandatory subscriber is registered. */
     private val delivery: CompletableDeferred<Unit> = CompletableDeferred()
 
+    /** The sole drain hands events to the sole emitter without waiting for collectors. */
+    private val outbox: Channel<CoreEvent> = Channel(Channel.UNLIMITED)
+
     /** The changes drained since each in-flight read started; touched by the drain only. */
     private val openReads: MutableMap<Any, MutableList<Change>> = HashMap()
 
@@ -1375,8 +1382,10 @@ public class CoreEventRelayService(
 
     init {
         scope.launch {
+            launch { emitEvents() }
             delivery.await()
             for (input in inbox) {
+                ensureActive()
                 when (input) {
                     is Input.ReadStarted -> openReads[input.token] = mutableListOf()
                     is Input.ReadFinished -> {
@@ -1396,11 +1405,22 @@ public class CoreEventRelayService(
                             val item = CirculationEventMapper.toPending(event, clock.now())
                             record(Change.Requested(item))
                         }
-                        _coreEvents.emit(event)
+                        outbox.trySend(event).getOrThrow()
                     }
                 }
             }
-        }.invokeOnCompletion { inbox.cancel() }
+        }.invokeOnCompletion {
+            inbox.cancel()
+            outbox.cancel()
+        }
+    }
+
+    /** The only job that may suspend while delivering an event to a slow subscriber. */
+    private suspend fun emitEvents() {
+        for (event in outbox) {
+            currentCoroutineContext().ensureActive()
+            _coreEvents.emit(event)
+        }
     }
 
     /**
@@ -1491,9 +1511,13 @@ public class CoreEventRelayService(
     ): Outcome<List<PendingApprovalDto>, E> {
         val token = Any()
         val published: CompletableDeferred<Unit> = CompletableDeferred()
-        inbox.trySend(Input.ReadStarted(token))
+        scope.ensureActive()
+        if (inbox.trySend(Input.ReadStarted(token)).isFailure) {
+            throw CancellationException()
+        }
         var answer: List<PendingApprovalDto>? = null
         try {
+            scope.ensureActive()
             return read().also { outcome ->
                 if (outcome is Outcome.Ok) answer = outcome.value.toList()
             }
@@ -1518,7 +1542,7 @@ public class CoreEventRelayService(
     /** Queues `event` without blocking the core's worker; refused after shutdown. */
     public override fun onEvent(event: CoreEvent) {
         // Never blocks the core's runtime worker: the unlimited inbox takes the event at once and
-        // SUSPEND back-pressure falls on the single SDK-scope consumer. Refused after shutdown.
+        // only the separate emitter can suspend on a slow collector. Refused after shutdown.
         inbox.trySend(Input.Event(event))
     }
 

@@ -61,7 +61,7 @@ The promises the contract makes to a caller: thread, cancellation, error type, o
 idempotency. A promise a caller may rely on belongs here; an implementation detail does not.
 """
 example = """
-- Every member is main-safe and returns Outcome<T, SdkError>; no member exposes a Throwable
+- Every call is main-safe and returns SdkResult; no member exposes a Throwable
 - State is exposed as a StateFlow, hot and conflated, never as a callback
 - A member reads the gate before any side effect and returns the typed refusal it produces
 - Cancellation is honoured at every suspension point and the collector's scope owns the flow
@@ -80,10 +80,8 @@ Every member in declaration order, with its signature and one line on what it do
 suspend member says so; a member returning a Flow says whether the flow is cold or hot.
 """
 example = """
-- fun items(): SdkResult<List<DeskItem>> - the current feed, newest first
-- suspend fun markRead(itemId: DeskItemId): SdkResult<Unit> - idempotent
-- suspend fun draftNotice(itemId: DeskItemId): SdkResult<DraftNotice> - starts a LD-10 draft
-- val state: StateFlow<DeskState> - the seeded state the host collects
+- suspend fun draftNotice(itemId: DeskItemId): SdkResult<DeskItem> - start a draft
+- suspend fun dismiss(itemId: DeskItemId): SdkResult<DeskItem> - dismiss idempotently
 """
 
 # Section 4: Properties
@@ -99,8 +97,7 @@ The Flow and StateFlow properties the contract exposes, their element type and t
 or buffering policy. A property that is not a flow is a computed value and says so.
 """
 example = """
-- state: StateFlow<DeskState>, replay 1, conflated; collector-scoped cancellation
-- pendingCount: StateFlow<Int>, derived and conflated; no separate source of truth
+- digest: StateFlow<DeskDigest>, replay 1, conflated with collector-scoped cancellation
 """
 
 # Section 5: Threading
@@ -117,7 +114,7 @@ threading here; an implementation restates it nowhere.
 """
 example = """
 Each suspend member runs on the caller's dispatcher and is main-safe: the implementation
-hops internally and returns on the caller's context. state emits on the runtime scope, so a
+hops internally and returns on the caller's context. The digest emits on the runtime scope, so a
 main-thread collector is never blocked and a background collector never forces a dispatch.
 """
 
@@ -135,10 +132,9 @@ collector-scoped; a suspend call that has already crossed the FFI says what the 
 with the cancelled request.
 """
 example = """
-Cancelling a member at a suspension point stops the pending application call; a call already
-handed to the core is cancelled by correlation id and its result is discarded. Collecting
-state is collector-scoped: cancelling the collector stops only that collector, never the
-runtime.
+A cancelled Desk call stops at the next suspension point and rethrows CancellationException.
+Cancelling a digest collector stops only that collector. The SDK keeps the digest available
+to other screens.
 """
 
 # Section 7: Error Handling
@@ -154,9 +150,8 @@ The error type each member returns and the conditions it covers. No member throw
 expected failure and no member exposes a Throwable in its signature.
 """
 example = """
-- SdkError.NotInitialised before {Project}Sdk.initialize returns Ready
-- SdkError.PermissionRequired(MemberCardScan) when the listener is not bound
-- SdkError.Unavailable for a retryable core failure; SdkError.Conflict for a refusal
+- Before initialize the gate returns SdkError.NotInitialised and after shutdown SdkError.ShutDown
+- A failed action returns the mapped SdkError and leaves digest unchanged
 """
 
 # Section 8: Preconditions
@@ -173,9 +168,7 @@ bound service or a live host. The composition root and the gate enforce these be
 call reaches the implementation.
 """
 example = """
-- {Project}Sdk.state is SdkState.Ready
-- The consent purpose that gates the capability is granted
-- On Android 13+, POST_NOTIFICATIONS is granted before the SDK posts an alert
+- Both suspend members wait for Ready while the SDK starts
 """
 
 # Section 9: Postconditions
@@ -191,9 +184,8 @@ What is guaranteed after a member returns, including what was persisted, what ev
 emitted and what the returned correlation id identifies.
 """
 example = """
-- The returned correlation id identifies the core operation that produced the value
-- A successful markRead leaves the feed consistent with the store
-- state reflects the new value before the member returns
+- The next digest after a successful dismissal omits the item
+- A successful draftNotice returns the item with its draft state
 """
 
 # Section 10: Implementors
@@ -210,8 +202,8 @@ projects. An interface with one implementation still names both so a test author
 seam.
 """
 example = """
-- DefaultDesk (:sdk:lending), internal, wired by the composition root
-- FakeDesk (:sdk:testing-android), MutableStateFlow-backed, scripted, receipt
+- DefaultDesk (:sdk:lending:api), internal, wired by the composition root
+- FakeDesk (:sdk:testing-android), scripted errors and a read-only digest
 """
 
 # Section 11: Since
@@ -243,9 +235,8 @@ description = """
 The surfaces, screens and tests that call the contract, named by Gradle project.
 """
 example = """
-- :feature:desk collects Desk.state and calls items() and markRead()
-- :feature:holds observes Holds.state for a held loan
-- :sdk:fixture exercises the contract on the fixture app
+- :feature:desk collects Desk.digest and calls dismiss on a swipe
+- The item detail screen calls draftNotice to start a draft
 """
 
 # Section 13: Testing Support
@@ -260,9 +251,8 @@ How the contract is faked without the Rust core or a device: the fake's name, wh
 scripts and what it records. Fakes implement contracts exactly as adapters do.
 """
 example = """
-FakeDesk implements the same contract the Default does, so a test never mocks the
-interface. The fake scripts a success, a typed failure and a slow response, records every
-call and exposes failNextWith(SdkError) for the error branch.
+FakeDesk publishes a digest through emit, records item ids passed to dismiss and supports
+one-shot failures through failNextWith. Test the real implementation with a controllable core.
 """
 
 # The eight stakeholder lines are included here, never re-declared:
@@ -273,7 +263,7 @@ path = ".code-generation-config/stack/_cross_target/comment-structures/_stakehol
 [examples]
 complete = """
 /**
- * Purpose: The public Desk surface. A host collects state and calls the suspend members; the
+ * Purpose: The public Desk surface. A host collects digest and calls the suspend members; the
  * Default implementation translates each call into one application-service call and returns
  * SdkError for an expected failure. The interface states thread, cancellation and error guarantees.
  * The Default implementation and the fake in :sdk:testing-android both satisfy it, so the contract
@@ -283,60 +273,52 @@ complete = """
  * Context.
  *
  * Contract:
- * - Every member is main-safe and returns Outcome<T, SdkError>; no member exposes a Throwable
+ * - Every call is main-safe and returns SdkResult; no member exposes a Throwable
  * - State is exposed as a StateFlow, hot and conflated, never as a callback
  * - A member reads the gate before any side effect and returns the typed refusal it produces
  * - Cancellation is honoured at every suspension point and the collector's scope owns the flow
  *
  * Methods:
- * - fun items(): SdkResult<List<DeskItem>> - the current feed, newest first
- * - suspend fun markRead(itemId: DeskItemId): SdkResult<Unit> - idempotent
- * - suspend fun draftNotice(itemId: DeskItemId): SdkResult<DraftNotice> - starts a LD-10 draft
- * - val state: StateFlow<DeskState> - the seeded state the host collects
+ * - suspend fun draftNotice(itemId: DeskItemId): SdkResult<DeskItem> - start a draft
+ * - suspend fun dismiss(itemId: DeskItemId): SdkResult<DeskItem> - dismiss idempotently
  *
  * Properties:
- * - state: StateFlow<DeskState>, replay 1, conflated; collector-scoped cancellation
- * - pendingCount: StateFlow<Int>, derived and conflated; no separate source of truth
+ * - digest: StateFlow<DeskDigest>, replay 1, conflated with collector-scoped cancellation
  *
  * Threading: Main-safe. The implementation hops internally and returns on the caller's dispatcher.
  * Each suspend member runs on the caller's dispatcher and is main-safe: the implementation hops
- * internally and returns on the caller's context. state emits on the runtime scope, so a
+ * internally and returns on the caller's context. The digest emits on the runtime scope, so a
  * main-thread collector is never blocked and a background collector never forces a dispatch.
  *
  * Cancellation:
- * Collector-scoped for state; a cancelled call discards the core result by correlation id.
+ * Digest collection is collector-scoped. Suspend calls propagate cancellation cooperatively.
  *
  * Error Handling:
- * - SdkError.NotInitialised before {Project}Sdk.initialize returns Ready
- * - SdkError.PermissionRequired(MemberCardScan) when the listener is not bound
- * - SdkError.Unavailable for a retryable core failure; SdkError.Conflict for a refusal
+ * - Before initialize the gate returns SdkError.NotInitialised and after shutdown SdkError.ShutDown
+ * - A failed action returns the mapped SdkError and leaves digest unchanged
  *
  * Preconditions:
- * - {Project}Sdk.state is SdkState.Ready
- * - The consent purpose that gates the capability is granted
- * - On Android 13+, POST_NOTIFICATIONS is granted before the SDK posts an alert
+ * - Both suspend members wait for Ready while the SDK starts
  *
  * Postconditions:
- * - The returned correlation id identifies the core operation that produced the value
- * - A successful markRead leaves the feed consistent with the store
- * - state reflects the new value before the member returns
+ * - The next digest after a successful dismissal omits the item
+ * - A successful draftNotice returns the item with its draft state
  *
  * Implementors:
- * - DefaultDesk (:sdk:lending), internal, wired by the composition root
- * - FakeDesk (:sdk:testing-android), MutableStateFlow-backed, scripted, receipt
+ * - DefaultDesk (:sdk:lending:api), internal, wired by the composition root
+ * - FakeDesk (:sdk:testing-android), scripted errors and a read-only digest
  *
  * Since: 1.0.0. The interface is additive inside a major line: a new member gets a default
  * implementation that returns SdkError.Unavailable so a host compiled against an older version
  * still links.
  *
  * Usage Context:
- * - :feature:desk collects Desk.state and calls items() and markRead()
- * - :feature:holds observes Holds.state for a held loan
- * - :sdk:fixture exercises the contract on the fixture app
+ * - :feature:desk collects Desk.digest and calls dismiss on a swipe
+ * - The item detail screen calls draftNotice to start a draft
  *
- * Testing Support: FakeDesk implements the same contract the Default does, so a test never mocks
- * the interface. The fake scripts a success, a typed failure and a slow response, records every
- * call and exposes failNextWith(SdkError) for the error branch.
+ * Testing Support: FakeDesk publishes a digest through emit, records item ids passed to dismiss
+ * and supports one-shot failures through failNextWith. Test the implementation with a controllable
+ * core.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: {developer.name}

@@ -28,7 +28,7 @@ must_read = [
 [rules]
 scope_lifetime = "A service lives for the SDK scope and is created once by its module's infrastructure factory, which the runtime's wiring calls. It takes the SDK CoroutineScope and the kernel SdkDispatchers by constructor and starts no scope of its own; the facade's shutdown() cancels it."
 one_use_case_per_method = "Each public method is one use case. A service that accumulates unrelated operations becomes two services; the module's set is the one the blueprint lists (KioskControllerService, CaptureService, NotificationRelayService, NotificationReplyService, CallScreeningRelayService, UsageRelayService, ConnectivityRelayService, OverlayService, DeviceComponentService, CoreEventRelayService, NotificationService, DiagnosticsService, AgentComponentService, PermissionWatchService, ConsentService, SessionService)."
-lossless_events = "CoreEventRelayService receives the core's callback on the core's runtime worker and enqueues it with a non-blocking trySend into an unlimited FIFO channel (Channel.UNLIMITED) shared with approval snapshots, so onEvent returns at once and never blocks that worker (_cross_target uniffi-contract.toml [callback_interfaces] report_only). A single coroutine on the SDK scope drains it sequentially into MutableSharedFlow(extraBufferCapacity = EVENT_BUFFER, onBufferOverflow = SUSPEND), so SUSPEND back-pressure falls on that consumer, never on the core. After shutdown cancels the inbox, trySend refuses the event instead of queueing it. The sender never re-enters a core export. The single consumer preserves event order and maintains the approval snapshot before broadcasting the event. The consumer drains only after startDelivery(), which EventsWiring calls from its collector's onSubscription: the inbox accepts every callback from the moment the core exists, so an event raised while the graph is built reaches the mandatory subscribers, and a host collector that subscribes later sees only later events (replay 0). DROP_OLDEST is only for a telemetry flow named in Threading:."
+lossless_events = "CoreEventRelayService receives the core's callback on the core's runtime worker and enqueues it with a non-blocking trySend into an unlimited FIFO channel (Channel.UNLIMITED) shared with approval snapshots, so onEvent returns at once and never blocks that worker (_cross_target uniffi-contract.toml [callback_interfaces] report_only). The SDK-scope drain records approval changes and hands events to an unlimited FIFO outbox with trySend. A single child emits them in order into MutableSharedFlow(extraBufferCapacity = EVENT_BUFFER, onBufferOverflow = SUSPEND). Back-pressure never delays reconciliation or its acknowledgements. After shutdown cancels the inbox, trySend refuses the event instead of queueing it. The sender never re-enters a core export. The consumer drains only after startDelivery(), which EventsWiring calls from its collector's onSubscription: the inbox accepts every callback from the moment the core exists, so an event raised while the graph is built reaches the mandatory subscribers, and a host collector that subscribes later sees only later events (replay 0). DROP_OLDEST is only for a telemetry flow named in Threading:."
 gate_contracts = "A service may implement a shared/gate contract exactly as declared: PermissionWatchService implements PermissionGateContract, ConsentService implements ConsentGateContract, CaptureService implements CaptureControlContract. The implementation calls the contract's collaborators and holds no policy."
 cross_project = "A service the api project or :sdk:runtime calls is public with @{Project}InternalApi. It is not host API: no Since:, no ABI dump."
 no_api_types = "A service returns application DTOs and domain values. It never names a public model, SdkError, SdkResult or an api surface, and the root's wiring maps nothing at this layer."
@@ -47,17 +47,14 @@ nothing: the state stays `null`, and only the reads in flight record the change.
 to `Loadable.Loaded(mapped)`, and `CirculationGate` delegates that flow as it is. No code path
 publishes `Loaded(emptyList())` or a partial list before that first real answer. The list is
 newest first: a request removes its earlier occurrence and is prepended.
-A list read is bracketed in the same inbox: `syncApprovals` enqueues a start marker, calls the
-core, then enqueues the answer, and the consumer sorts that answer newest first by `requestedAt`
-and applies again over it every approval request or resolution it drained between the two
-markers, so a late answer never resurrects a resolved approval or erases a newer one. A coroutine
-`Mutex` held across the start marker, the read, the end marker and the wait for the drain's
-acknowledgement that it applied the end marker serialises the read windows, so an older read can
-never publish after a newer one and a second read starts only after the first has published;
-`onEvent` never takes it. The wait runs in `withContext(NonCancellable)`, so cancelling the caller
-after its read returned cannot release the mutex before the drain has acknowledged the end
-marker. The acknowledgement is completed by the drain, or by the refused or undelivered marker
-once the drain has stopped, so a window never outlives the SDK scope.
+A list read uses the same inbox. Under the window `Mutex`, `syncApprovals` checks the SDK
+scope and enqueues a start marker. An inactive scope or refused start cancels the window
+without calling the core. The drain sorts an answer newest first by `requestedAt` and reapplies
+all requests and resolutions between markers. A late answer cannot erase a new request or
+resurrect a resolved approval. In `finally`, even on failure or cancellation, enqueue the end
+marker and await acknowledgement under `withContext(NonCancellable)` before unlocking.
+The drain acknowledges publication. A refused or undelivered marker also completes the wait
+at shutdown. Neither the callback nor the event emitter takes the mutex.
 `requestApprovals` runs the same window on the relay's scope only while nothing is published:
 `DefaultCirculation` calls it when the Ready graph builds the surface and whenever a collector
 arrives while the state is still `null`, so `Loadable.Loading` ends without a host call and a
@@ -70,6 +67,7 @@ check = """
 ✅ Created once for the SDK scope, scope and dispatchers injected, no own scope?
 ✅ One use case per method and the blueprint's service set, no extra service?
 ✅ Core events emitted on the SDK scope through a SUSPEND buffer, never from the callback thread?
+✅ Can a collector call listApprovals with a full event buffer and still receive its answer?
 ✅ Does onEvent only trySend into the unlimited inbox and return, never blocking the core's worker?
 ✅ Gate contracts implemented as declared, no policy in the service?
 ✅ No api type; notifications posted only through LocalNotificationContract?
@@ -87,11 +85,14 @@ code = """
 // orchestration/services/CoreEventRelayService.kt
 package {project_package}.sdk.lending.application.orchestration.services
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -164,6 +165,9 @@ public class CoreEventRelayService(
 
     private val delivery: CompletableDeferred<Unit> = CompletableDeferred()
 
+    /** The sole drain hands events to the sole emitter without waiting for collectors. */
+    private val outbox: Channel<CoreEvent> = Channel(Channel.UNLIMITED)
+
     /** The changes drained since each in-flight read started; touched by the drain only. */
     private val openReads: MutableMap<Any, MutableList<Change>> = HashMap()
 
@@ -195,8 +199,10 @@ public class CoreEventRelayService(
 
     init {
         scope.launch {
+            launch { emitEvents() }
             delivery.await()
             for (input in inbox) {
+                ensureActive()
                 when (input) {
                     is Input.ReadStarted -> openReads[input.token] = mutableListOf()
                     is Input.ReadFinished -> {
@@ -216,11 +222,22 @@ public class CoreEventRelayService(
                             val item = CirculationEventMapper.toPending(event, clock.now())
                             record(Change.Requested(item))
                         }
-                        _coreEvents.emit(event)
+                        outbox.trySend(event).getOrThrow()
                     }
                 }
             }
-        }.invokeOnCompletion { inbox.cancel() }
+        }.invokeOnCompletion {
+            inbox.cancel()
+            outbox.cancel()
+        }
+    }
+
+    /** The only job that may suspend while delivering an event to a slow subscriber. */
+    private suspend fun emitEvents() {
+        for (event in outbox) {
+            currentCoroutineContext().ensureActive()
+            _coreEvents.emit(event)
+        }
     }
 
     /**
@@ -267,20 +284,26 @@ public class CoreEventRelayService(
     ): Outcome<List<PendingApprovalDto>, E> {
         val token = Any()
         val published: CompletableDeferred<Unit> = CompletableDeferred()
-        inbox.trySend(Input.ReadStarted(token))
+        scope.ensureActive()
+        if (inbox.trySend(Input.ReadStarted(token)).isFailure) {
+            throw CancellationException()
+        }
         var answer: List<PendingApprovalDto>? = null
-        val result: Outcome<List<PendingApprovalDto>, E> = try {
-            read().also { outcome -> if (outcome is Outcome.Ok) answer = outcome.value.toList() }
+        try {
+            scope.ensureActive()
+            return read().also { outcome ->
+                if (outcome is Outcome.Ok) answer = outcome.value.toList()
+            }
         } finally {
             // Closes the read on every path, cancellation included, so no change log outlives it.
             if (inbox.trySend(Input.ReadFinished(token, answer, published)).isFailure) {
                 published.complete(Unit)
             }
+            // Invariant: a failed or cancelled read still holds the window until the drain
+            // acknowledges its end marker, so the next reader never enters before the answer is
+            // published; the drain, or the inbox's cancellation on shutdown, always completes it.
+            withContext(NonCancellable) { published.await() }
         }
-        // Invariant: a cancelled caller still holds the window until the drain acknowledges the
-        // end marker; the drain, or the inbox's cancellation on shutdown, always completes it.
-        withContext(NonCancellable) { published.await() }
-        return result
     }
 
     public override fun onApprovalResolved(id: ApprovalId) {
@@ -290,7 +313,7 @@ public class CoreEventRelayService(
 
     public override fun onEvent(event: CoreEvent) {
         // Never blocks the core's runtime worker: the unlimited inbox takes the event at once and
-        // SUSPEND back-pressure falls on the single SDK-scope consumer. Refused after shutdown.
+        // only the separate emitter can suspend on a slow collector. Refused after shutdown.
         inbox.trySend(Input.Event(event))
     }
 

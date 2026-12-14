@@ -27,11 +27,9 @@ answer carries that distinction inside its one value as `Loadable<T>` (`Loading`
 emitted on the SDK scope: an `ApprovalRequested` must never be dropped.
 `onBufferOverflow = DROP_OLDEST` is reserved for high-rate telemetry flows (screen-change
 ticks, audio levels), and the flow's `Threading:` section must say so. Every flow is cold or
-collector-scoped, except the gate's one declared flow: it follows `Bootstrap.state` with
-`flatMapLatest` on the process-lifetime `gateScope` so a host that cached it before `Ready`
-receives the real values afterwards. `WhileSubscribed` stops its upstream when no host collects;
-the gate passes `replayExpirationMillis = 0` so no stale value replays after an unsubscribe
-after shutdown. `Account.language` is the one gate state outside that switch: it is `Bootstrap`'s
+collector-scoped. A stable gate flow switches upstream with `flatMapLatest` over
+`Bootstrap.state` in each collector's scope. A switched StateFlow reads the current graph
+synchronously without caching its value. `Account.language` instead uses `Bootstrap`'s
 stable state, written synchronously ([api_surface].language_gate). The SDK starts no other
 collector on the host's behalf.
 """
@@ -59,7 +57,7 @@ derived_view = "a value read per key from one state (Account.isEnabled(flag) ove
 use_for = ["Circulation.events (the one event stream)", "Notices.messages"]
 shape = "MutableSharedFlow<T>(replay = 0, extraBufferCapacity = EVENT_BUFFER, onBufferOverflow = BufferOverflow.SUSPEND)"
 lossless = "SUSPEND: a slow collector slows the producer instead of losing an approval"
-emitter = "The native producer runs on the core's runtime worker and enqueues with a non-blocking trySend into an unlimited channel (Channel.UNLIMITED), so on_event returns at once and never blocks (_cross_target uniffi-contract.toml [callback_interfaces] report_only). It never calls a core export on the callback stack. A single SDK-scope coroutine updates approval state and emits the ordered coreEvents stream, so SUSPEND back-pressure falls on that coroutine, never on the core. Completion cancels the inbox, so a send after shutdown is refused, not queued."
+emitter = "The native producer runs on the core's runtime worker and enqueues with a non-blocking trySend into an unlimited channel (Channel.UNLIMITED), so on_event returns at once and never blocks (_cross_target uniffi-contract.toml [callback_interfaces] report_only). It never calls a core export on the callback stack. One SDK-scope drain reconciles approvals and queues events in an unlimited FIFO outbox. A single child emits coreEvents in order, so SUSPEND back-pressure never blocks read acknowledgements. Shutdown cancels both queues."
 collector = "collector-scoped: a host collects while its screen is alive; no subscriber is retained"
 plan_updates = "Circulation.planUpdates(loanId) is a cold, filtered view of Circulation.events: filter by loan id, map PlanUpdated to PlanProgress and complete with the caller's scope. It is not a StateFlow (a plan revision is a fact, and a late collector must not replay an old one) and it never polls the core or starts a second relay subscription"
 
@@ -94,8 +92,8 @@ a read whose empty value could mean "not answered yet" exposes one `StateFlow<Lo
 never a list plus a loaded Boolean. `Loadable.Loading` is the idle state and
 `Loadable.Loaded(value)` is a real answer, including an empty list; `DefaultCirculation` never
 re-wraps a plain list, and `Loaded(emptyList())` appears only after the core's first answer. The
-gate's `stateIn` adds `replayExpirationMillis = 0` so a stale `Loaded` from a released graph never
-replays.
+gate reads the current graph on every value and replay access. After shutdown a fresh
+subscription sees Loading immediately, even before any queued coroutine has run.
 """
 buffer = "EVENT_BUFFER is the application constant, not a literal"
 
@@ -117,11 +115,10 @@ val events: Flow<AgentEvent>, val pendingApprovals:
 StateFlow<Loadable<List<PendingApproval>>>, val language: StateFlow<LanguageTag>
 """
 gate = """
-SurfaceGates builds each surface flow once with flatMapLatest over Bootstrap.state; a StateFlow
-materialises on gateScope with
-`WhileSubscribed(5_000, replayExpirationMillis = 0)`, a Flow is the same switch without stateIn.
-The zero replay expiration drops the cached value after the stop timeout, so a subscriber that
-returns after shutdown sees the terminal fallback and never data from the disposed graph.
+SurfaceGates builds stable views over Bootstrap.state. gateState switches each collector
+directly to the real StateFlow, re-reading the current value on each signal. Only the real
+surface requests approval snapshots, on the SDK scope. Verify value, replayCache and a new
+subscription immediately after shutdown for approvals, handshake, languages and flags.
 """
 language_gate = """
 Account.language is the one gate state that is not switched: AccountGate returns
@@ -150,18 +147,7 @@ bad = """
 good = """
 ✅ // one flow, one Loadable: Loading before Ready, Loaded for a real answer
 ✅ val pendingApprovals: StateFlow<Loadable<List<PendingApproval>>> =
-✅     Bootstrap.state.flatMapLatest { state ->
-✅         if (state is SdkState.Ready) {
-✅             graph(state)?.lending?.circulation?.pendingApprovals
-✅                 ?: flowOf<Loadable<List<PendingApproval>>>(Loadable.Loading)
-✅         } else {
-✅             flowOf<Loadable<List<PendingApproval>>>(Loadable.Loading)
-✅         }
-✅     }.stateIn(
-✅         gateScope,
-✅         SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
-✅         Loadable.Loading,
-✅     )
+✅     gateState(Loadable.Loading) { it.lending.circulation.pendingApprovals }
 ✅ private val _events = MutableSharedFlow<AgentEvent>(
 ✅     replay = 0,
 ✅     extraBufferCapacity = CirculationApplicationConstants.EVENT_BUFFER,
@@ -178,35 +164,17 @@ good = """
 
 [examples.relay]
 code = """
-// lending application: CoreEventRelayService enqueues into an unlimited FIFO channel without
-// blocking the core's runtime worker and drains it sequentially into the shared coreEvents
-// stream once EventsWiring's collector has subscribed (startDelivery), so an event raised during
-// start-up is not lost to the replay-zero flow; a later host collector sees later events only.
-// DefaultCirculation in :sdk:lending:api maps CirculationEventDto -> AgentEvent.
-@OptIn({Project}InternalApi::class)
-@{Project}InternalApi
-public class CoreEventRelayService(
-    private val scope: CoroutineScope,
-    private val coreEvents: MutableSharedFlow<CoreEvent>,
-) : AgentEventSinkContract {
-    private val inbox: Channel<CoreEvent> = Channel(Channel.UNLIMITED)
-    private val delivery: CompletableDeferred<Unit> = CompletableDeferred()
+// CoreEventRelayService (application/orchestration/services.toml [example]).
+// The inbox drain records each change before passing the event to this single child.
+// Only the emitter can suspend on a slow collector. The parent cancels both queues on exit.
+private val outbox: Channel<CoreEvent> = Channel(Channel.UNLIMITED)
 
-    init {
-        scope.launch {
-            delivery.await()
-            for (event in inbox) {
-                coreEvents.emit(event)
-            }
-        }.invokeOnCompletion { inbox.cancel() }
-    }
-
-    public fun startDelivery() {
-        delivery.complete(Unit)
-    }
-
-    public override fun onEvent(event: CoreEvent) {
-        inbox.trySend(event)   // never blocks the core's runtime worker; refused after shutdown
+// The inbox drain starts this child with launch { emitEvents() } before delivery.await().
+/** The only job that may suspend while delivering an event to a slow subscriber. */
+private suspend fun emitEvents() {
+    for (event in outbox) {
+        currentCoroutineContext().ensureActive()
+        _coreEvents.emit(event)
     }
 }
 """

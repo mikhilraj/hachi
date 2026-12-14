@@ -17,12 +17,11 @@ version = "1.0.0"
 name = "Injected dispatchers, stated threads, no unnamed hop"
 description = """
 `SdkDispatchers(main, default, io, screenReader, audio, callback)` is a kernel value built once
-by `ScopePhase` and injected. `Dispatchers.*` is written only in `ScopePhase`, in the one
-process-lifetime `gateScope` declaration of `wiring/SurfaceGates.kt`, and in tests.
+by `ScopePhase` and injected. `Dispatchers.*` is written only in `ScopePhase` and in tests.
 Every infrastructure class and every `suspend` member of a surface carries a `Threading:`
 section: which thread runs the body, where it hops, and what may block (only the one callback
 adapter). The Android main thread is for the node tree, gestures, the overlay and the service
-callbacks; the `screenReader` single-thread dispatcher is for tree copying and screenshot
+callbacks; `screenReader` is for detached tree processing and screenshot
 conversion; `audio` is the `AudioRecord.read` thread; `callback` runs the sanctioned
 `runBlocking` body.
 """
@@ -37,11 +36,11 @@ built_by = ":sdk:runtime bootstrap/ScopePhase.kt, once per process"
 main = "Dispatchers.Main.immediate (the Android main thread); node tree reads, gestures, text entry, overlay windows, screenshots' platform calls"
 default = "Dispatchers.Default; CPU work, mapping, the event relay"
 io = "Dispatchers.IO; a file read or write the SDK owns (keystore.bin through the keystore owner, and the data directory ConfigPhase.coreConfig resolves and creates at start-up) and the one blocking listener lookup of NotificationReplyAdapter, so neither the caller of initialize nor the reply caller blocks on it"
-screenReader = "a single-thread dispatcher with a named thread; AccessibilityNodeInfo copying, bitmap conversion and downscaling"
+screenReader = "a single-thread dispatcher with a named thread; detached tree processing, bitmap conversion and downscaling"
 audio = "a single-thread dispatcher with a named thread; AudioRecord.read"
 callback = "the dispatcher the sanctioned runBlocking body runs on; it exists for UniffiDeviceControllerAdapter only"
 rule = """
-Dispatchers.* is written only in ScopePhase, in the one gateScope declaration and in tests;
+Dispatchers.* is written only in ScopePhase and in tests;
 a class takes SdkDispatchers and names the one it uses.
 """
 test = "a test builds SdkDispatchers from one test dispatcher (runTest), so no test waits on a real thread"
@@ -62,7 +61,7 @@ override = "an override's thread is its class's Threading: section; the interfac
 flow = "a flow property's one-line KDoc may say `Cancellation: collector-scoped`"
 
 [main_thread_obligations]
-node_tree = "reading AccessibilityNodeInfo and recycling it: main thread only"
+node_tree = "acquire, traverse, project and recycle AccessibilityNodeInfo on main only, checking cancellation throughout traversal and releasing all handles in finally"
 gesture = "dispatchGesture and the gesture completion callback: main thread only"
 text_entry = "getInputMethod() and ACTION_SET_TEXT: main thread only"
 overlay = "adding, updating and removing a window: main thread only"
@@ -72,7 +71,7 @@ never = "no disk I/O, no network, no core call and no lock wait on the main thre
 
 [background_obligations]
 audio = "AudioRecord.read on the audio thread, never main; the frames go to the core through pushFrames"
-screen_reader = "tree copying and bitmap conversion on the screenReader thread; a single thread because the node pool is not thread-safe"
+screen_reader = "build the text-free shape from detached UiNode values and convert bitmaps on screenReader. Never pass a live node across dispatchers"
 callback = "the core's spawn_blocking thread enters the adapter, which hops to main and returns inside the budget"
 keystore = "the AES-GCM unwrap runs on io, once per process, during KeystorePhase"
 
@@ -90,25 +89,20 @@ fun onAccessibilityEvent(event: AccessibilityEvent) { core.pushNotification(snap
 """
 
 good = """
-✅ /**
-✅  * Reads the accessibility tree into the SDK's flat record.
-✅  *
-✅  * Threading:
-✅  * Main thread for the platform read; the copy and the cap check run on the screenReader
-✅  * dispatcher. Non-blocking; the core's callback timeout covers the hop.
-✅  * ...
-✅  */
-✅ internal class NodeTreeReaderAdapter(
-✅     private val dispatchers: SdkDispatchers,
-✅ ) : ScreenReaderContract {
-✅     override suspend fun readTree(): Outcome<ScreenTree, PortError> {
-✅         val root = withContext(dispatchers.main) { service.rootInActiveWindow }
-✅             ?: return Outcome.Err(PortError.Unavailable)
-✅         return withContext(dispatchers.screenReader) {
-✅             ensureActive()
-✅             copyTree(root)
-✅         }
+✅ // NodeTreeReaderAdapter.readTree (infrastructure/adapters.toml [example])
+✅ val tree = withContext(dispatchers.main) {
+✅     val root = rootProvider() ?: return@withContext null
+✅     try {
+✅         TreeCopier.copy(root, DeviceConstants.MAX_NODES, DeviceConstants.MAX_DEPTH)
+✅     } finally {
+✅         TreeCopier.release(root)
 ✅     }
+✅ } ?: return Outcome.Err(PortError.Unavailable)
+✅ lastTree = withContext(dispatchers.screenReader) {
+✅     ScreenTree(tree.nodes.map {
+✅         ensureActive()
+✅         it.copy(text = null, contentDescription = null, children = emptyList())
+✅     })
 ✅ }
 """
 
@@ -129,12 +123,11 @@ override fun onNotificationPosted(sbn: StatusBarNotification) {
 
 [quick_check]
 check = """
-✅ Is every dispatcher injected through SdkDispatchers, with Dispatchers.* only in ScopePhase,
-   the gateScope and tests?
+✅ Is every dispatcher injected through SdkDispatchers, with Dispatchers.* only in ScopePhase and tests?
 ✅ Does every infrastructure class carry a Threading: section?
 ✅ Does every suspend surface member state which thread runs it and where it hops?
 ✅ Is the node tree, gesture, text-entry, overlay and screenshot platform call on main?
-✅ Is AudioRecord.read on the audio thread and the tree copy on screenReader?
+✅ Is AudioRecord.read on the audio thread and detached tree processing on screenReader?
 ✅ Is nothing blocking on the main thread, and is the one runBlocking in the callback adapter?
 ✅ Does a service callback hop to the SDK scope immediately?
 """

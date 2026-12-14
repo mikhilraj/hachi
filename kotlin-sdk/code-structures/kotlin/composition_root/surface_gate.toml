@@ -11,10 +11,9 @@ waits (cancellably) in a suspend member while a started SDK is `Starting`, and a
 `SdkError.NotInitialised` before `initialize` and `SdkError.ShutDown` after `shutdown` through
 the surface's own result type. Its flows are stable objects created once: each one follows
 `Bootstrap.state` with `flatMapLatest` and switches to the real surface's flow on `Ready`, so a
-host that cached it before `Ready` receives the real values afterwards. A `StateFlow` materialises
-on the process-lifetime `gateScope` with
-`SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0)` and a typed idle value; a
-plain `Flow` is the same switch without `stateIn`. A non-flow, non-result member returns a
+host that cached it before `Ready` receives the real values afterwards. A `StateFlow` is a
+read-only view with a typed idle value and no retained graph or replay buffer.
+A non-flow, non-result member returns a
 declared safe value. No reflection and no dynamic proxy are used.
 """
 kotlin_type = "internal object (SurfaceGates.kt) + one internal class per {Noun}Gate.kt"
@@ -54,15 +53,7 @@ internal class {Noun}Gate : {Noun} {
     )
 
     public override val {stream}: StateFlow<{Model}> =
-        Bootstrap.state
-            .flatMapLatest { state ->
-                graph(state)?.{module}?.{surface}?.{stream} ?: flowOf({idle})
-            }
-            .stateIn(
-                gateScope,
-                SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
-                {idle},
-            )
+        gateState({idle}) { it.{module}.{surface}.{stream} }
 
     public override val {flow}: Flow<{Model}> =
         Bootstrap.state.flatMapLatest { state ->
@@ -74,14 +65,12 @@ internal class {Noun}Gate : {Noun} {
 }
 """
 # One file per top-level non-private type (L-148): `wiring/SurfaceGates.kt` holds `SurfaceGates`,
-# `gateScope` and `graph(state)`, and each `{Noun}Gate` lives in its own `wiring/{Noun}Gate.kt`
+# `gateState` and `graph(state)`, and each `{Noun}Gate` lives in its own `wiring/{Noun}Gate.kt`
 # file. `SurfaceGates` creates each gate once; the entry object reads the same gate on every read.
 notes = """
 `SurfaceGates` is the one holder of the twelve public surfaces; each `{Noun}Gate` is `internal`,
-created once and never replaced. `gateScope` is the SDK's process-lifetime application scope: a
-`SupervisorJob` on the configured default dispatcher, created once at class initialisation and
-cancelled only at process end, never by `Bootstrap.shutdown` (which cancels the SDK scope, not
-this one). The gate's `real` getter and each flow read `Bootstrap.state` and, while `Ready`, the
+created once and never replaced. The `real` getter and flows read `Bootstrap.state` and,
+while `Ready`, the
 graph through the one `graph(state)` helper, so a gate a host cached before `initialize` starts
 delegating the moment `CorePhase` sets the graph and `state` becomes `Ready`. A suspend result
 member reads the graph through `awaitGraph()`: after `initialize` began (`Bootstrap.hasStarted`)
@@ -93,22 +82,18 @@ and after `shutdown` it answers `Outcome.Err(SdkError.ShutDown)`, read from `Sdk
 An expected failure is never thrown. A flag read (`Account.isEnabled`) returns a read-only view
 per call over `Bootstrap.state` and the real surface's flag: it holds no per-name cache entry and
 starts no sharing job, so a read nobody collects leaves nothing behind and an arbitrary flag name
-can never grow the process's retained state. A `StateFlow`
-member is one declared `flatMapLatest { state -> graph(state)?.surface?.flow ?: flowOf(idle) }`
-materialised with `stateIn(gateScope, SharingStarted.WhileSubscribed(5_000, replayExpirationMillis =
-0), idle)`; a plain `Flow` is the same `flatMapLatest` without `stateIn`. `replayExpirationMillis =
-0` means the cached value expires as soon as the five-second stop timeout passes, so a collector
-that returns after shutdown observes the idle value once the replay expires. `Account.language` is
+can never grow the process's retained state. A `StateFlow` member uses `gateState`. Each
+read and replay checks the current graph synchronously. Each collector switches upstream with
+`flatMapLatest` and rechecks the current value on emission, without a second cache.
+`Account.language` is
 the one `StateFlow` member outside that switch: the gate returns `Bootstrap.language`, the stable
 state `Bootstrap` writes synchronously (flows.toml [api_surface].language_gate), so its value is the
 configured tag from the moment `initialize` returns. A loadable state surface
 (`Circulation.pendingApprovals`) needs no second loaded flag: its one `StateFlow<Loadable<T>>`
 starts `Loadable.Loading`, the gate delegates that flow as it is, and `Loadable.Loaded(value)` is
-the real answer, including an empty list. Its sharing is
-`CollectorArrivalSharing(WhileSubscribed(5_000, replayExpirationMillis = 0)) { ... }`, the same
-timing plus one callback per arriving host collector, which asks the real surface for another
-snapshot while it is still `Loading`; a retry that collects again inside the stop timeout would
-otherwise never reach the real surface's flow. The approval detail screen maps `Loadable.Loading` to
+the real answer, including an empty list. Each subscription reaches the real surface, whose
+`CollectorArrivalSharing` requests a snapshot on the relay scope if still unanswered.
+The approval detail screen maps `Loadable.Loading` to
 `Loading` and only a `Loadable.Loaded` list without the approval to `Expired`, so the gate's idle
 value before `Ready` can never flash it. A non-flow, non-result member returns a declared safe
 value (for example `Overlay.visible = false`) or is turned into a `SdkResult`. There is no
@@ -123,13 +108,10 @@ created once.
 standard = []
 opt_in = [
     "@OptIn(ExperimentalCoroutinesApi::class) on a gate whose flow uses flatMapLatest",
-    "@OptIn({Project}InternalApi::class) on CirculationGate, for CollectorArrivalSharing",
 ]
 notes = """
 The gate is internal to `:sdk:runtime` and the host only ever sees its surface interface. The
-coroutines opt-in is the one compiler opt-in a gate needs for `flatMapLatest`; `CirculationGate`
-also opts in to the SDK's internal marker for `CollectorArrivalSharing`. No public annotation is
-added.
+coroutines opt-in covers `flatMapLatest` in `gateState` or a gate. No public annotation is added.
 """
 
 # ============================================================
@@ -139,18 +121,10 @@ added.
 default_visibility = "public"
 val_only = true
 constructor_properties = false
-mutable_state = [
-    "the one process-lifetime gateScope, declared once for the runtime's gates",
-]
+mutable_state = []
 notes = """
-The gates hold no mutable state of their own. Each flow is a declared-once `val` built from
-`Bootstrap.state` with `flatMapLatest`; a `StateFlow` is materialised with
-`stateIn(gateScope, SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0), idle)`, so
-a host that cached the flow before `initialize` keeps one stable object and sees the real values
-once `state` is `Ready`. The zero replay expiration is deliberate: after the five-second stop
-timeout the cached value is dropped, so a later subscriber cannot see a value from a graph that
-`shutdown` already released. The gate still reads the graph on every member call and never stores
-it.
+Gates hold no mutable state. Declared flows stay stable across startup and shutdown. Only
+the collector owns the subscription. The gate never caches a graph or its last value.
 """
 
 # ============================================================
@@ -193,21 +167,16 @@ cancellable `first` on `Bootstrap.state`.
 [imports]
 kotlin = []
 kotlinx = [
-    "kotlinx.coroutines.CoroutineName",
-    "kotlinx.coroutines.CoroutineScope",
-    "kotlinx.coroutines.Dispatchers",
     "kotlinx.coroutines.ExperimentalCoroutinesApi",
-    "kotlinx.coroutines.SupervisorJob",
+    "kotlinx.coroutines.awaitCancellation",
     "kotlinx.coroutines.flow.Flow",
-    "kotlinx.coroutines.flow.SharingStarted",
     "kotlinx.coroutines.flow.StateFlow",
+    "kotlinx.coroutines.flow.distinctUntilChanged",
     "kotlinx.coroutines.flow.emptyFlow",
     "kotlinx.coroutines.flow.first",
     "kotlinx.coroutines.flow.flatMapLatest",
     "kotlinx.coroutines.flow.flowOf",
     "kotlinx.coroutines.flow.map",
-    "kotlinx.coroutines.flow.stateIn",
-    "kotlinx.coroutines.launch",
 ]
 android = [
     "android.content.Intent",
@@ -222,7 +191,6 @@ first_party = [
     "{project_package}.sdk.lending.api.models.AgentEvent",
     "{project_package}.sdk.lending.api.models.ApprovalOutcome",
     "{project_package}.sdk.lending.api.models.Loadable",
-    "{project_package}.sdk.lending.api.surface.CollectorArrivalSharing",
     "{project_package}.sdk.lending.api.models.PendingApproval",
     "{project_package}.sdk.lending.api.models.RunProgress",
     "{project_package}.sdk.lending.api.models.RunStarted",
@@ -285,7 +253,7 @@ file_header_role = "the `graph` role of comment-structures/composition_root/file
 elements = ["file", "class", "method", "inline-property"]
 notes = """
 `SurfaceGates` takes `class.toml` with `[roles] graph`; each gate `class.toml` with `Implements:`;
-each override `method.toml`; `gateScope` and each declared flow `inline-property.toml`. The file
+each override `method.toml`; each declared flow `inline-property.toml`. The file
 states that the gate never throws for an expected failure and that a cached flow receives the
 real values once the SDK is `Ready`.
 """
@@ -299,15 +267,14 @@ holder_example = """
 /*
 # SurfaceGates
 Declares the runtime's gate plumbing in :sdk:runtime: the SurfaceGates object, which creates one
-stable gate per public surface, twelve in all, and never replaces them; gateScope, the
-process-lifetime SupervisorJob scope on the default dispatcher that every gate StateFlow is shared
-on and that shutdown never cancels; graph(state), the one helper that answers the graph only while
+stable gate per surface, twelve in all, and never replaces them; gateState, the read-only view
+for switched state; graph(state), the one helper that answers the graph only while
 Ready; and awaitGraph, which lets a suspend member called while the SDK is Starting wait for Ready
 or Failed. The entry object hands out these gates, so a host may cache a surface before initialize
 and still reach the real one later.
 
 ## Provides
-- One instance per surface and the process-lifetime scope for gate flows
+- One instance per surface and collector-scoped views of graph state
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -325,11 +292,14 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.wiring
 
-import kotlinx.coroutines.CoroutineName
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 
 import {project_package}.sdk.bootstrap.Bootstrap
 import {project_package}.sdk.entry.api.surface.Access
@@ -347,17 +317,43 @@ import {project_package}.sdk.members.api.surface.Account
 import {project_package}.sdk.shared.common.api.models.SdkState
 
 /**
- * The process-lifetime scope the gates share their StateFlows on.
+ * A stable view of the selected graph state, with no sharing job or cached value.
  *
- * Property Meaning: A supervisor scope on the default dispatcher, named for diagnostics, that every
- * gate's `stateIn` uses, so a shared flow outlives each start and `shutdown`.
+ * Purpose: Let a host cache the flow before initialization without retaining a released graph.
  *
- * Exposure: Internal to `:sdk:runtime`; it is the one place outside `ScopePhase` that names
- * `Dispatchers.*`, as threading.toml allows.
+ * Parameters:
+ * - idle: the fallback outside Ready
+ * - select: the real StateFlow on the published graph
+ *
+ * Returns: A read-only view that follows the graph for the lifetime of each subscription.
+ *
+ * Threading: Reads check readiness synchronously. Each collector owns its upstream and
+ * treats even a buffered signal as a request to read the current value again.
  */
-internal val gateScope: CoroutineScope = CoroutineScope(
-    SupervisorJob() + Dispatchers.Default + CoroutineName("{project}-sdk-gates"),
-)
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun <T : Any> gateState(
+    idle: T,
+    select: (SdkGraph) -> StateFlow<T>,
+): StateFlow<T> = object : StateFlow<T> {
+    /** The current graph's value, or the typed fallback outside Ready. */
+    override val value: T
+        get() = graph(Bootstrap.state.value)?.let(select)?.value ?: idle
+
+    /** Replay only what a fresh read would return. */
+    override val replayCache: List<T> get() = listOf(value)
+
+    /** Follow lifecycle and source changes until the host cancels collection. */
+    override suspend fun collect(
+        collector: kotlinx.coroutines.flow.FlowCollector<T>,
+    ): Nothing {
+        Bootstrap.state
+            .flatMapLatest { state -> graph(state)?.let(select) ?: flowOf(idle) }
+            .map { value }
+            .distinctUntilChanged()
+            .collect(collector)
+        awaitCancellation()
+    }
+}
 
 /**
  * The published graph while `state` is Ready, or null.
@@ -456,8 +452,7 @@ internal suspend fun awaitGraph(): SdkGraph? {
  * Lifecycle: Initialised on the first surface read of the process and kept until the process ends,
  * across every start and `shutdown`.
  *
- * Error Handling: Nothing fails here: building a gate allocates it and starts its shared flows on
- * `gateScope`; a gate's members answer every refusal themselves.
+ * Error Handling: Building a gate launches no work. Its members answer every refusal.
  *
  * Usage Context:
  * - `{Project}Sdk`, whose every surface property returns one of these gates
@@ -533,16 +528,11 @@ package {project_package}.sdk.wiring
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
 
 import {project_package}.sdk.bootstrap.Bootstrap
-import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
 import {project_package}.sdk.kernel.models.types.identifiers.LoanId
@@ -558,7 +548,6 @@ import {project_package}.sdk.lending.api.models.RunProgress
 import {project_package}.sdk.lending.api.models.RunStarted
 import {project_package}.sdk.lending.api.params.RunGoal
 import {project_package}.sdk.lending.api.surface.Circulation
-import {project_package}.sdk.lending.api.surface.CollectorArrivalSharing
 import {project_package}.sdk.shared.common.api.errors.SdkError
 import {project_package}.sdk.shared.common.api.models.SdkResult
 import {project_package}.sdk.shared.common.api.models.SdkState
@@ -572,12 +561,9 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  * member answers `SdkError.NotInitialised`, and after `shutdown` it answers `SdkError.ShutDown`.
  * The pending-approval `StateFlow` and the event `Flow` are declared once and follow
  * `Bootstrap.state` with `flatMapLatest`, so a host may cache either before `initialize` and still
- * receive the real values once the graph exists. The pending-approval flow materialises on the
- * process-lifetime `gateScope` with `Loadable.Loading` as its idle value and
- * `WhileSubscribed(5_000, replayExpirationMillis = 0)`, so no value from a released graph replays
- * to a later collector; its `CollectorArrivalSharing` wrapper asks the real surface for another
- * snapshot whenever a host collector arrives while it is still `Loading`, because a quick
- * re-collect inside the five-second window never reaches the real surface's own flow. The object
+ * receive the real values once the graph exists. Every approval collector reaches
+ * the real surface while Ready, including quick retries. The surface requests an unanswered
+ * snapshot on the SDK scope. The gate never retains a snapshot across shutdown. The object
  * is created once by `SurfaceGates` and is never replaced.
  *
  * Implements: `Circulation`, the lending module's public run, approval, question and plan surface,
@@ -592,10 +578,9 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  *
  * Properties:
  * - `events`: the event flow switched over `Bootstrap.state`, empty until `Ready`
- * - `pendingApprovals`: the `Loadable` state shared on `gateScope`, `Loading` until the real answer
+ * - `pendingApprovals`: the current graph's `Loadable` state, `Loading` until the real answer
  *
- * Threading: Safe from any thread: the gate holds no mutable state of its own, its shared flow runs
- * on `gateScope`'s default dispatcher, and a suspend member waits by suspending, never by blocking.
+ * Threading: Any thread. Collection runs in the caller's scope. Readiness waits suspend.
  *
  * Lifecycle: Created once by `SurfaceGates` at first use and never replaced; it outlives every
  * start and `shutdown`, because it reads `Bootstrap.state` on every call instead of caching a
@@ -618,7 +603,7 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-@OptIn(ExperimentalCoroutinesApi::class, {Project}InternalApi::class)
+@OptIn(ExperimentalCoroutinesApi::class)
 internal class CirculationGate : Circulation {
     /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Circulation? get() = graph(Bootstrap.state.value)?.lending?.circulation
@@ -632,36 +617,9 @@ internal class CirculationGate : Circulation {
             graph(state)?.lending?.circulation?.events ?: emptyFlow()
         }
 
-    /** The `Loadable` state shared on `gateScope`, `Loading` until Ready. */
+    /** Each subscription reaches the real surface while Ready. */
     public override val pendingApprovals: StateFlow<Loadable<List<PendingApproval>>> =
-        Bootstrap.state
-            .flatMapLatest { state ->
-                if (state is SdkState.Ready) {
-                    graph(state)?.lending?.circulation?.pendingApprovals
-                        ?: flowOf<Loadable<List<PendingApproval>>>(Loadable.Loading)
-                } else {
-                    flowOf<Loadable<List<PendingApproval>>>(Loadable.Loading)
-                }
-            }
-            .stateIn(
-                gateScope,
-                CollectorArrivalSharing(
-                    SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
-                    ::requestSnapshot,
-                ),
-                Loadable.Loading,
-            )
-
-    /**
-     * A host collector arrived: while the real surface has no snapshot it reads again, so a retry
-     * within the gate's five-second window is not left on `Loading` after a failed read.
-     */
-    private fun requestSnapshot() {
-        val surface: Circulation = real ?: return
-        if (surface.pendingApprovals.value == Loadable.Loading) {
-            gateScope.launch { surface.listApprovals() }
-        }
-    }
+        gateState(Loadable.Loading) { it.lending.circulation.pendingApprovals }
 
     /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun startRun(
@@ -859,14 +817,7 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.wiring
 
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.stateIn
 
 import {project_package}.sdk.bootstrap.Bootstrap
 import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
@@ -914,16 +865,13 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  *
  * Properties:
  * - `language`: `Bootstrap.language`, current without a collector
- * - `handshake` and `supportedLanguages`: shared on `gateScope`, idle at `Handshake.NotReceived`
+ * - `handshake` and `supportedLanguages`: current views, idle at `Handshake.NotReceived`
  *   and an empty list
  * - No per-flag property: each `isEnabled` view is built per call and kept only by its caller
  *
- * Threading: Safe from any thread: the gate keeps no per-flag state, the shared flows run on
- * `gateScope`'s default dispatcher, a flag view runs in its collector's coroutine, and a suspend
- * member waits by suspending, never by blocking.
+ * Threading: Any thread. Each collector owns its subscription. Readiness waits suspend.
  *
- * Lifecycle: Created once by `SurfaceGates` at first use and never replaced; its flows live on
- * `gateScope` for the process, each stopping five seconds after its last collector leaves.
+ * Lifecycle: Created once by `SurfaceGates` and never replaced. No graph value is cached.
  *
  * Error Handling: An expected failure is never thrown: before `initialize` a call answers
  * `NotInitialised`, after a failed start the failure's `SdkError`, after `shutdown` `ShutDown`; a
@@ -942,7 +890,6 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-@OptIn(ExperimentalCoroutinesApi::class)
 internal class AccountGate : Account {
     /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): Account? = awaitGraph()?.members?.account
@@ -950,67 +897,17 @@ internal class AccountGate : Account {
     /** The stable language state; current without a collector (Bootstrap.language). */
     public override val language: StateFlow<LanguageTag> = Bootstrap.language
 
-    /** Shared on `gateScope`, idle at `Handshake.NotReceived` until Ready. */
+    /** Idle at Handshake.NotReceived outside Ready. */
     public override val handshake: StateFlow<Handshake> =
-        Bootstrap.state
-            .flatMapLatest { state ->
-                graph(state)?.members?.account?.handshake
-                    ?: flowOf<Handshake>(Handshake.NotReceived)
-            }
-            .stateIn(
-                gateScope,
-                SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
-                Handshake.NotReceived,
-            )
+        gateState(Handshake.NotReceived) { it.members.account.handshake }
 
-    /** Shared on `gateScope`, idle at an empty list until Ready. */
+    /** Idle at an empty list outside Ready. */
     public override val supportedLanguages: StateFlow<List<LanguageTag>> =
-        Bootstrap.state
-            .flatMapLatest { state ->
-                graph(state)?.members?.account?.supportedLanguages
-                    ?: flowOf<List<LanguageTag>>(emptyList())
-            }
-            .stateIn(
-                gateScope,
-                SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
-                emptyList(),
-            )
+        gateState(emptyList()) { it.members.account.supportedLanguages }
 
-    /**
-     * The gate view of one flag, built per call and kept by nobody, so it leaves no entry and no
-     * job; false until the real surface answers, and an unknown flag stays false.
-     */
-    public override fun isEnabled(flag: String): StateFlow<Boolean> = FlagGate(flag)
-
-    /**
-     * A read-only flag view over `Bootstrap.state`: `value` asks the real surface on every read and
-     * a collector follows `Ready` and every later flip, with no cache and no `gateScope` job.
-     */
-    private class FlagGate(
-        /** The flag name this view answers for. */
-        private val flag: String,
-    ) : StateFlow<Boolean> {
-        /** The real surface's current answer; false before `Ready` and after `shutdown`. */
-        public override val value: Boolean
-            get() = graph(Bootstrap.state.value)?.members?.account?.isEnabled(flag)?.value ?: false
-
-        /** The one current value, as a `StateFlow` replays it. */
-        public override val replayCache: List<Boolean>
-            get() = listOf(value)
-
-        /** Follows the real surface's flag while `Ready` and false otherwise, until cancelled. */
-        public override suspend fun collect(
-            collector: kotlinx.coroutines.flow.FlowCollector<Boolean>,
-        ): Nothing {
-            Bootstrap.state
-                .flatMapLatest { state ->
-                    graph(state)?.members?.account?.isEnabled(flag) ?: flowOf(false)
-                }
-                .distinctUntilChanged()
-                .collect(collector)
-            awaitCancellation()
-        }
-    }
+    /** Per-call view, with no retained entry or job for an uncollected flag. */
+    public override fun isEnabled(flag: String): StateFlow<Boolean> =
+        gateState(false) { it.members.account.isEnabled(flag) }
 
     /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun signIn(phone: PhoneNumber): SdkResult<OtpChallenge> =

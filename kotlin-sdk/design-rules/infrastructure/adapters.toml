@@ -28,7 +28,7 @@ must_read = [
 
 [rules]
 one_contract = "An adapter is an internal class named {Name}Adapter that implements exactly one domain or shared technical contract. It does not implement two contracts, expose a second public method or extend a platform class that the contract does not need. Each module infrastructure project exposes exactly one `public @{Project}InternalApi` factory that constructs its internal adapters and the application services they feed; `:sdk:runtime` calls that factory, never an adapter constructor."
-platform_to_domain = "The adapter converts the platform type to the domain record at the boundary: AccessibilityNodeInfo -> UiNode, HardwareBuffer/Bitmap -> ScreenCapture, AudioRecord.read -> AudioFrame, a posted notification -> NotificationSnapshot, UsageEvents -> UsageEvent. The platform object is recycled and never stored."
+platform_to_domain = "The adapter converts the platform type to the domain record at the boundary: AccessibilityNodeInfo -> UiNode, HardwareBuffer/Bitmap -> ScreenCapture, AudioRecord.read -> AudioFrame, a posted notification -> NotificationSnapshot, UsageEvents -> UsageEvent. Release the source object after conversion. Only live overlay resources may be held as specified in [platform_policy].overlay."
 port_error = """
 A caught platform exception becomes the kernel PortError (Denied, Unsupported, Interrupted,
 TimedOut, Unavailable, NotFound(code), Conflict(code)). NotFound and Conflict carry the registry
@@ -40,7 +40,7 @@ registry code yet` note. The technical text is logged through SdkLog once, with 
 the call has one, and never put in the variant or in a domain record.
 """
 no_business_policy = "An adapter applies only the cap or guard the contract names: the node and text caps, the screenshot long edge, the password/PIN guard in TextEntryAllowedSpec. It never chooses an action, a verdict, a limit or a budget."
-threading = "The KDoc Threading: section names the dispatcher. Node-tree copying and screenshot conversion run on the screenReader single-thread dispatcher off main; AudioRecord.read runs on the audio thread; gestures and the overlay run on main; the call-screening and listener callbacks hop to the SDK scope at once."
+threading = "The KDoc Threading: section names the dispatcher. Live nodes stay on main through release. Detached tree processing and screenshot conversion run on the screenReader single-thread dispatcher off main; AudioRecord.read runs on the audio thread; gestures and the overlay run on main; the call-screening and listener callbacks hop to the SDK scope at once."
 timeouts = "A platform call that can hang (dispatchGesture, takeScreenshot, a keystore unwrap) is wrapped in withTimeout and maps TimeoutCancellationException to PortError.TimedOut. A bare platform call with no guard is a violation."
 generated_types = "The FFI owner and the Uniffi*Adapters in :sdk:shared:core:infrastructure may import generated types and com.sun.jna.*. No module adapter imports the bindings, and :sdk:shared:ffi:infrastructure is reachable from that one project only."
 no_playback = "There is no AudioTrackAdapter and no speech playback: agent speech plays only on calls, server-side. The SDK records and pushes frames; it never synthesises a voice."
@@ -56,7 +56,7 @@ restricted_settings = "33+: the restricted-settings probe; below 33 the spec is 
 
 [threading]
 main = "node reading, gestures, the overlay and every call the platform requires on the main thread"
-screen_reader = "one single-thread dispatcher for tree copying and screenshot conversion, so a screen read never blocks main"
+screen_reader = "one single-thread dispatcher for processing detached tree values and converting screenshots"
 audio = "the audio thread for AudioRecord.read; frames are handed to the SDK scope after the buffer is filled"
 callback = "the sanctioned callback adapter's body only; the call-screening and listener callbacks hop to the SDK scope at once"
 cancellation = "loops call ensureActive(); a cancelled read abandons the call, never the run"
@@ -65,7 +65,7 @@ cancellation = "loops call ensureActive(); a cancelled read abandons the call, n
 permissions = "An adapter uses only the access the host granted and the component declared. No READ_SMS, RECEIVE_SMS, SEND_SMS, RECEIVE_MMS, READ_CALL_LOG, WRITE_CALL_LOG or PROCESS_OUTGOING_CALLS exists in an SDK manifest, and no media permission is requested at launch."
 notification_text = "SMS content arrives only through the SMS app's notifications; a reply leaves only through the notification's own reply action. OTPs and card numbers stay on the device and are never logged."
 clipboard = "The SDK never writes the clipboard: ACTION_PASTE is not used. Text entry is ACTION_SET_TEXT below 33 and the accessibility InputMethod on 33+."
-overlay = "The overlay is the accessibility host's own: on API 34+ a SurfaceControlViewHost surface attached with attachAccessibilityOverlayToDisplay and released on dismissal, on API 30-33 the service-owned TYPE_ACCESSIBILITY_OVERLAY dialog. The alert-window fallback exists only while the service is disabled and only when the host declared SYSTEM_ALERT_WINDOW; DeviceFactory rechecks the live service on every render, so a service that connects later dismisses the fallback and takes over. The fallback dialog is built on the default display's TYPE_APPLICATION_OVERLAY window context, never on the application context. On a watch (isWear or FEATURE_WATCH, one flag for the controller and the overlay) no overlay window is drawn."
+overlay = "The overlay is the accessibility host's own: on API 34+ a SurfaceControlViewHost surface attached with attachAccessibilityOverlayToDisplay and released on dismissal, on API 30-33 the service-owned TYPE_ACCESSIBILITY_OVERLAY dialog. The alert-window fallback exists only while the service is disabled and only when the host declared SYSTEM_ALERT_WINDOW; DeviceFactory rechecks the live service on every render, so a service that connects later dismisses the fallback and takes over. The fallback dialog is built on the default display's TYPE_APPLICATION_OVERLAY window context, never on the application context. Only active windows own UI resources. Close both strategies synchronously on main at graph release (context-and-lifecycle.toml [context].overlay). On a watch (isWear or FEATURE_WATCH, one flag for the controller and the overlay) no overlay window is drawn."
 
 [quick_check]
 check = """
@@ -85,37 +85,57 @@ code = """
 // infrastructure/adapters/NodeTreeReaderAdapter.kt
 package {project_package}.sdk.kiosk.infrastructure.adapters
 
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
 import android.view.accessibility.AccessibilityNodeInfo
 
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
-import {project_package}.sdk.kernel.generated.ErrorCodes
+import {project_package}.sdk.kernel.models.types.primitives.NodeId
 import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
 import {project_package}.sdk.kiosk.domain.constants.DeviceConstants
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.ScreenReaderContract
 import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
 
 /**
- * Purpose: Copies the live node tree into the flat ScreenTree the core consumes.
- * Threading: screenReader (single thread); the root node is read on main and copied off it.
- * ...
+ * Purpose: Detach the bounded tree and retain only a text-free shape for target checks.
+ * Threading: All live node access and release on main, detached processing on screenReader.
  */
+@OptIn({Project}InternalApi::class)
 internal class NodeTreeReaderAdapter(
+    /** The injected platform and detached-data dispatchers. */
+    private val dispatchers: SdkDispatchers,
+    /** The live accessibility root, read on every call. */
     private val rootProvider: () -> AccessibilityNodeInfo?,
 ) : ScreenReaderContract {
-    override suspend fun readTree(): Outcome<ScreenTree, PortError> {
-        val root = rootProvider()
-            ?: return Outcome.Err(PortError.NotFound(ErrorCodes.RUN_NOT_FOUND))
-        return try {
-            val tree = TreeCopier.copy(root, DeviceConstants.MAX_NODES, DeviceConstants.MAX_DEPTH)
-            Outcome.Ok(tree)
-        } finally {
-            root.recycle()
+    /** The text-free shape of the last copy, read by tap and the input check. */
+    @Volatile
+    private var lastTree: ScreenTree? = null
+
+    /** Copies the active window into a bounded ScreenTree. */
+    public override suspend fun readTree(): Outcome<ScreenTree, PortError> {
+        val tree = withContext(dispatchers.main) {
+            val root = rootProvider() ?: return@withContext null
+            try {
+                TreeCopier.copy(root, DeviceConstants.MAX_NODES, DeviceConstants.MAX_DEPTH)
+            } finally {
+                TreeCopier.release(root)
+            }
+        } ?: return Outcome.Err(PortError.Unavailable)
+        lastTree = withContext(dispatchers.screenReader) {
+            ScreenTree(tree.nodes.map {
+                ensureActive()
+                it.copy(text = null, contentDescription = null, children = emptyList())
+            })
         }
+        return Outcome.Ok(tree)
     }
 }
 """
 
 [agent_instructions]
 write = "Write the adapter, its Robolectric or mapping test, its Threading: line and its manifest entry when it is a component."
-never = "Never put a policy decision, a network call, a generated type, a stored platform object or a banned permission in an adapter."
+never = "Never put a policy decision, a network call, a generated type, a stored platform object outside the active overlay or a banned permission in an adapter."
 cite = "The service config and caps are the product's accessibility-service override's (under product/overrides/<target>/, see stack/STACK.md) and performance-budgets.toml's; the bans are security-privacy.toml's."
