@@ -44,6 +44,7 @@ effects = "Assert each UiEffect once and in order; a Channel's buffered effect i
 errors = "Collect uiState and await content before review and confirmation. Deliver a stale review after a displayed field changes for the same id and assert the gate stays closed with no approval call. A retryable refusal keeps reviewed content and emits one ShowMessage. A permanent refusal sets Failed without retry. Use the fake helpers, never an internal SDK opt-in."
 stale_decisions = "Capture DenyClicked or HoldConfirmed for A, publish changed fields B under the same id and await B in uiState. For confirmation review A before capture and B before delivery. Deliver the stale event and require no guard admission, SDK calls, effects or failure logs and submitting=false. A fresh event for B must dispatch once and navigate once."
 admission = "Pause guard admission after confirmation. For changed fields on the same id await reviewed=false before release. Repeat with a fresh review of changed fields, removal, restoration without review and unchanged content. Only unchanged reviewed content dispatches once and navigates once. Stale decisions produce no SDK calls, effects or failure logs. Verify guard release and submitting=false, restoring removed content to observe it. Denial also requires unchanged fields but no review."
+decision_results = "Suspend approveStep and denyStep separately after dispatch. Replace the session before releasing success, retryable failure or permanent failure. Require unchanged content, no effect and no failure log. In the original epoch require one navigation on success, one message with content retained on retryable failure or Failed without retry on permanent failure. Log each current failure once. Verify guard release and submitting=false in every case."
 saved_state = "A SavedStateHandle test restores an id and asserts the ViewModel re-reads the model from the fake surface, not that it restored the old copy"
 
 [ui_rules]
@@ -83,9 +84,12 @@ internal class RenewalDetailViewModelTest {
     private val savedState =
         SavedStateHandle(mapOf(ARG_RENEWAL_ID to WearFixtures.APPROVAL_ID.value))
 
-    private fun viewModel(session: FakeWearSession = FakeWearSession()) =
+    private fun viewModel(
+        session: FakeWearSession = FakeWearSession(),
+        surface: Circulation = agent,
+    ) =
         RenewalDetailViewModel(
-            agent = agent,
+            agent = surface,
             session = session,
             mapper = mapper,
             errorMessages = errorMessages,
@@ -336,6 +340,141 @@ internal class RenewalDetailViewModelTest {
     @Test
     fun `given denial when unchanged during admission then deny without review`() =
         checkAdmission(Update.UNCHANGED, approve = false)
+
+    private enum class Reply { SUCCESS, RETRYABLE, PERMANENT }
+
+    private fun checkDecisionResult(approve: Boolean, reply: Reply, replace: Boolean) = runTest {
+        val session = FakeWearSession()
+        val started = checkNotNull(session.featureEpoch())
+        val release = CompletableDeferred<Unit>()
+        // Keep the observed list stable when the decision fake removes a resolved approval.
+        val decisions = FakeCirculation()
+        val approvals = listOf(WearFixtures.pendingApproval())
+        agent.emitApprovals(approvals)
+        decisions.emitApprovals(approvals)
+        when (reply) {
+            Reply.SUCCESS -> Unit
+            Reply.RETRYABLE -> decisions.failNextWithUnavailable(ErrorCodes.OFFLINE)
+            Reply.PERMANENT -> decisions.failNextWithNotFound(ErrorCodes.RENEWAL_REQUEST_NOT_FOUND)
+        }
+        val surface = object : Circulation by agent {
+            override suspend fun approveStep(approvalId: ApprovalId) =
+                decisions.approveStep(approvalId).also { release.await() }
+
+            override suspend fun denyStep(approvalId: ApprovalId) =
+                decisions.denyStep(approvalId).also { release.await() }
+        }
+        val viewModel = viewModel(session, surface)
+        viewModel.uiState.test {
+            val displayed = awaitContent { awaitItem() }
+            val ready = if (approve) {
+                viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
+                awaitContent { awaitItem() }
+            } else {
+                displayed
+            }
+            assertEquals(approve, ready.reviewed)
+            assertFalse(ready.submitting)
+            if (approve) {
+                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(ready))
+            } else {
+                viewModel.onEvent(RenewalDetailUiEvent.DenyClicked(ready))
+            }
+            runCurrent()
+            assertEquals(ready.copy(submitting = true), awaitItem())
+            val expected = listOf(WearFixtures.APPROVAL_ID)
+            assertEquals(if (approve) expected else emptyList(), decisions.approveCalls)
+            assertEquals(if (approve) emptyList() else expected, decisions.denyCalls)
+            assertEquals(1, session.activeGuards)
+            if (replace) {
+                session.signedOut()
+                session.signedIn()
+                assertTrue(checkNotNull(session.featureEpoch()) != started)
+            }
+            viewModel.effects.test {
+                expectNoEvents()
+                release.complete(Unit)
+                runCurrent()
+                if (!replace) {
+                    when (reply) {
+                        Reply.SUCCESS ->
+                            assertEquals(RenewalDetailUiEffect.NavigateBack, awaitItem())
+                        Reply.RETRYABLE -> {
+                            val message = errorMessages.map(ErrorCodes.OFFLINE)
+                            assertEquals(RenewalDetailUiEffect.ShowMessage(message), awaitItem())
+                        }
+                        Reply.PERMANENT -> Unit
+                    }
+                }
+                expectNoEvents()
+            }
+            assertEquals(0, session.activeGuards)
+            assertEquals(
+                if (replace || reply == Reply.SUCCESS) 0 else 1,
+                logger.lines.count { it.event == LogEvents.APPROVAL_DECISION_FAILED },
+            )
+            if (!replace && reply == Reply.PERMANENT) {
+                assertFalse((viewModel.uiState.value as RenewalDetailUiState.Failed).retryable)
+                // Failed has no submitting flag. Restore content to check cleanup.
+                agent.emitApprovals(listOf(approvals.single().copy(kind = ApprovalKind.WAIVE_FINE)))
+                runCurrent()
+                assertFalse((viewModel.uiState.value as RenewalDetailUiState.Content).submitting)
+            } else {
+                assertEquals(ready, awaitItem())
+                expectNoEvents()
+                assertEquals(ready, viewModel.uiState.value)
+            }
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `given a new session when approval succeeds then ignore the result`() =
+        checkDecisionResult(approve = true, reply = Reply.SUCCESS, replace = true)
+
+    @Test
+    fun `given a new session when approval fails offline then ignore the result`() =
+        checkDecisionResult(approve = true, reply = Reply.RETRYABLE, replace = true)
+
+    @Test
+    fun `given a new session when approval is refused then ignore the result`() =
+        checkDecisionResult(approve = true, reply = Reply.PERMANENT, replace = true)
+
+    @Test
+    fun `given a new session when denial succeeds then ignore the result`() =
+        checkDecisionResult(approve = false, reply = Reply.SUCCESS, replace = true)
+
+    @Test
+    fun `given a new session when denial fails offline then ignore the result`() =
+        checkDecisionResult(approve = false, reply = Reply.RETRYABLE, replace = true)
+
+    @Test
+    fun `given a new session when denial is refused then ignore the result`() =
+        checkDecisionResult(approve = false, reply = Reply.PERMANENT, replace = true)
+
+    @Test
+    fun `given the same session when approval succeeds then navigate once`() =
+        checkDecisionResult(approve = true, reply = Reply.SUCCESS, replace = false)
+
+    @Test
+    fun `given the same session when approval fails offline then show one message`() =
+        checkDecisionResult(approve = true, reply = Reply.RETRYABLE, replace = false)
+
+    @Test
+    fun `given the same session when approval is refused then fail without retry`() =
+        checkDecisionResult(approve = true, reply = Reply.PERMANENT, replace = false)
+
+    @Test
+    fun `given the same session when denial succeeds then navigate once`() =
+        checkDecisionResult(approve = false, reply = Reply.SUCCESS, replace = false)
+
+    @Test
+    fun `given the same session when denial fails offline then show one message`() =
+        checkDecisionResult(approve = false, reply = Reply.RETRYABLE, replace = false)
+
+    @Test
+    fun `given the same session when denial is refused then fail without retry`() =
+        checkDecisionResult(approve = false, reply = Reply.PERMANENT, replace = false)
 
     @Test
     fun `given a review when offline then keep content and show one message`() = runTest {
