@@ -378,9 +378,18 @@ internal class SdkAccessTest {
             }
         }
         val app = path.startsWith("app/src/")
+        val feature = path.startsWith("feature/")
         if (surfaces.isNotEmpty() && !app && !test &&
-            (!path.startsWith("feature/") || "/presentation/viewmodels/" !in path)
+            (!feature || "/presentation/viewmodels/" !in path)
         ) return false
+        if (feature && !test) {
+            // Check once per model, including models with no SDK surface imports.
+            for (model in tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtClass>()) {
+                val viewModel = model.name?.endsWith("ViewModel") == true ||
+                    model.annotationEntries.any { it.shortName?.asString() == "HiltViewModel" }
+                if (viewModel && !validViewModelApi(model)) return false
+            }
+        }
         if (app && !test) {
             val declarations = tree.declarations.filterIsInstance<org.jetbrains.kotlin.psi.KtClass>()
                 .map { it.name }
@@ -406,10 +415,17 @@ internal class SdkAccessTest {
                 } else if (!injectedParameter(ref)) return false
             }
             // A consumer can reach a leaked surface without importing its type.
-            val decision = name == "approveStep" || name == "denyStep"
-            if (path.startsWith("feature/") && (decision || (name == "answer" && answerCall(ref))) &&
-                ("Circulation" !in surfaces || !circulationReceiver(ref))
-            ) return false
+            if (feature) {
+                val required = when (name) {
+                    "approveStep", "denyStep" -> "Circulation"
+                    "answer" -> if (qualifiedTwoArgumentCall(ref)) "Circulation" else null
+                    "send" -> if (qualifiedTwoArgumentCall(ref)) "Notices" else null
+                    else -> null
+                }
+                if (required != null &&
+                    (required !in surfaces || !injectedReceiver(ref, required))
+                ) return false
+            }
             if (app && !appReference(path, ref, owner?.name)) return false
         }
         return true
@@ -428,36 +444,56 @@ internal class SdkAccessTest {
             model.annotationEntries.any { it.shortName?.asString() == "HiltViewModel" } &&
             ctor.annotationEntries.any {
                 it.shortName?.asString() in setOf("Inject", "AssistedInject")
-            } &&
-            exposesOnlyFlows(model)
+            }
     }
 
-    private fun exposesOnlyFlows(model: org.jetbrains.kotlin.psi.KtClass): Boolean {
-        // Check direct members only. Inference can hide a surface behind an initializer or getter.
-        val properties = model.declarations.filterIsInstance<org.jetbrains.kotlin.psi.KtProperty>()
-        for (property in properties) {
-            if (property.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.PRIVATE_KEYWORD)) continue
-            if (property.isVar) return false
-            val expected = when (property.name) {
-                "uiState" -> "StateFlow"
-                "effects" -> "Flow"
-                else -> return false
+    private fun validViewModelApi(model: org.jetbrains.kotlin.psi.KtClass): Boolean {
+        // Direct members only. The assisted factory declares its own create method.
+        for (member in model.declarations) {
+            if (member.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.PRIVATE_KEYWORD)) continue
+            when (member) {
+                is org.jetbrains.kotlin.psi.KtProperty -> {
+                    if (member.isVar) return false
+                    val expected = when (member.name) {
+                        "uiState" -> "StateFlow"
+                        "effects" -> "Flow"
+                        else -> return false
+                    }
+                    val type = member.typeReference?.typeElement
+                        as? org.jetbrains.kotlin.psi.KtUserType
+                    if (type?.referencedName != expected) return false
+                }
+                is org.jetbrains.kotlin.psi.KtNamedFunction -> {
+                    if (member.name != "onEvent") return false
+                    if (member.receiverTypeReference != null) return false
+                    val event = member.valueParameters.singleOrNull()?.typeReference?.typeElement
+                        as? org.jetbrains.kotlin.psi.KtUserType ?: return false
+                    val screen = model.name?.removeSuffix("ViewModel")
+                    if (event.referencedName != "${screen}UiEvent") return false
+                    // A block defaults to Unit. An expression can infer a surface even on onEvent.
+                    when (member.typeReference?.text) {
+                        null -> if (!member.hasBlockBody()) return false
+                        "Unit", "kotlin.Unit" -> Unit
+                        else -> return false
+                    }
+                }
             }
-            val type = property.typeReference?.typeElement as? org.jetbrains.kotlin.psi.KtUserType
-            if (type?.referencedName != expected) return false
         }
         return true
     }
 
-    private fun answerCall(ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression): Boolean {
+    private fun qualifiedTwoArgumentCall(
+        ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+    ): Boolean {
         val call = ref.parent as? org.jetbrains.kotlin.psi.KtCallExpression ?: return false
         val access = call.parent as? org.jetbrains.kotlin.psi.KtQualifiedExpression ?: return false
         return call.calleeExpression == ref && access.selectorExpression == call &&
             call.valueArguments.size == 2
     }
 
-    private fun circulationReceiver(
+    private fun injectedReceiver(
         ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+        surface: String,
     ): Boolean {
         val call = ref.parent as? org.jetbrains.kotlin.psi.KtCallExpression ?: return false
         val access = call.parent as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression ?: return false
@@ -465,7 +501,7 @@ internal class SdkAccessTest {
         val model = ref.getParentOfType<org.jetbrains.kotlin.psi.KtClass>(true) ?: return false
         // The surface type check above validates injection and visibility for this parameter.
         return model.primaryConstructorParameters.any {
-            it.typeReference?.text == "Circulation" && it.name == access.receiverExpression.text
+            it.typeReference?.text == surface && it.name == access.receiverExpression.text
         }
     }
 
@@ -613,10 +649,11 @@ internal class SdkAccessTest {
         val model = "import {project_package}.sdk.members.api.surface.Account" + Char(10) +
             "@HiltViewModel class DetailViewModel @Inject constructor(account: Account)"
         expectAllowed(allowed(file, model))
-        assertFalse(allowed(file, "$model { fun leak(): Account = account }"))
+        val stored = model.replace("account:", "private val account:")
+        expectAllowed(allowed(file, stored))
+        assertFalse(allowed(file, "$stored { fun leak(): Account = account }"))
         assertFalse(allowed(file, "$model { internal val exposed = account }"))
         assertFalse(allowed(file, model.replace("@Inject", "")))
-        expectAllowed(allowed(file, model.replace("account:", "private val account:")))
         assertFalse(allowed(file, model.replace("account:", "val account:")))
     }
 
@@ -632,7 +669,8 @@ internal class SdkAccessTest {
         val model = "$header(private val agent: Circulation)"
         assertFalse(allowed(file, "$model { val exposed get() = agent }"))
         for (method in listOf("approveStep", "denyStep")) {
-            expectAllowed(allowed(file, "$model { suspend fun decide() = agent.$method(id) }"))
+            val decide = "private suspend fun decide() = agent.$method(id)"
+            expectAllowed(allowed(file, "$model { $decide }"))
             val consumer = "suspend fun decide(model: RenewalDetailViewModel, id: ApprovalId) = " +
                 "model.agent.$method(id)"
             assertFalse(allowed("$root/screens/Other.kt", consumer))
@@ -669,9 +707,45 @@ internal class SdkAccessTest {
         val model = "import {project_package}.sdk.lending.api.surface.Circulation" + Char(10) +
             "@HiltViewModel class DetailViewModel @Inject constructor(" +
             "private val agent: Circulation) { " +
-            "suspend fun reply(id: QuestionId, text: String) = agent.answer(id, text) }"
+            "private suspend fun reply(id: QuestionId, text: String) = agent.answer(id, text) }"
         expectAllowed(allowed("$root/viewmodels/DetailViewModel.kt", model))
         expectAllowed(allowed("$root/screens/Other.kt", "fun label(answer: String) = answer"))
+    }
+
+    @Test
+    fun `given no SDK surfaces when a model exposes extra or inferred properties then it fails`() {
+        val file = "feature/help/src/main/kotlin/presentation/viewmodels/HelpViewModel.kt"
+        val model = "@HiltViewModel class HelpViewModel @Inject constructor() : ViewModel()"
+        assertFalse(allowed(file, "$model { internal val extra: String = title }"))
+        assertFalse(allowed(file, "$model { val uiState get() = state }"))
+        expectAllowed(allowed(file, "$model { val uiState: StateFlow<HelpUiState> = state }"))
+    }
+
+    @Test
+    fun `given notices when a method leaks them or another file sends a reply then it fails`() {
+        val root = "feature/notices/src/main/kotlin/presentation"
+        val file = "$root/viewmodels/NoticesViewModel.kt"
+        val model = "import {project_package}.sdk.lending.api.surface.Notices" + Char(10) +
+            "@HiltViewModel internal class NoticesViewModel @Inject constructor(" +
+            "private val notices: Notices) : ViewModel()"
+        for (visibility in listOf("", "public", "internal", "protected")) {
+            assertFalse(allowed(file, "$model { $visibility fun replies() = notices }"))
+        }
+        val event = "fun onEvent(event: NoticesUiEvent)"
+        assertFalse(allowed(file, "$model { $event = notices }"))
+        assertFalse(allowed(file, "$model { $event: Any { return notices } }"))
+        expectAllowed(allowed(file, "$model { private fun replies() = notices; $event {} }"))
+        expectAllowed(allowed(file, "$model { $event: Unit = handle(event) }"))
+
+        val consumer = "internal suspend fun reply(model: NoticesViewModel, text: String, " +
+            "loanId: LoanId) = model.replies().send(text, loanId)"
+        assertFalse(allowed("$root/screens/Other.kt", consumer))
+        assertFalse(allowed(file, "$model" + Char(10) + consumer))
+        val reply = "private suspend fun reply(text: String, loanId: LoanId) = "
+        expectAllowed(allowed(file, "$model { ${reply}notices.send(text, loanId) }"))
+        assertFalse(allowed(file, "$model { ${reply}other.send(text, loanId) }"))
+        val emit = "private suspend fun emit() = _effects.send(effect)"
+        expectAllowed(allowed(file, "$model { $emit }"))
     }
 }
 """
