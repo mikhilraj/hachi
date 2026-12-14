@@ -94,10 +94,81 @@ pub struct RuleListResponse {
     pub active_targets: Vec<String>,
     pub filter_target: Option<String>,
     pub filter_category: Option<String>,
+    /// The case-insensitive search string the listing was narrowed to, when one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_query: Option<String>,
+    /// Number of rules matching every filter, before `offset` and `limit` are applied.
     pub total: usize,
+    /// Number of rules in this page (`rules.len()`).
+    pub returned: usize,
+    /// Whether rules after this page match the same filters (the caller can page on with
+    /// `offset + returned`).
+    pub has_more: bool,
     pub rules: Vec<RuleSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// What narrows and pages a `hachi_list_rules` listing.
+///
+/// `category` is the folder/category substring filter `list_rules` has always applied; `query` is
+/// a case-insensitive substring searched across every listed field and the rule file's raw TOML
+/// text; `offset` and `limit` page the matching rules.
+#[derive(Debug, Clone, Default)]
+pub struct RuleListFilter<'a> {
+    pub category: Option<&'a str>,
+    pub query: Option<&'a str>,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+/// The longest `query` a listing searches for, so one call never lowercases more than this.
+const MAX_RULE_QUERY_BYTES: usize = 1024;
+
+/// The validated search and paging part of a [`RuleListFilter`].
+struct RulePageQuery {
+    needle: Option<String>,
+    offset: usize,
+    limit: Option<usize>,
+}
+
+impl RulePageQuery {
+    fn from_filter(filter: &RuleListFilter<'_>) -> Result<Self> {
+        let needle = filter
+            .query
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
+            .map(|query| {
+                if query.len() > MAX_RULE_QUERY_BYTES {
+                    return Err(HachiError::InvalidArgument(format!(
+                        "query is longer than the {MAX_RULE_QUERY_BYTES}-byte search limit"
+                    )));
+                }
+                Ok(query.to_ascii_lowercase())
+            })
+            .transpose()?;
+        let offset = filter.offset.unwrap_or(0);
+        if let Some(limit) = filter.limit
+            && limit == 0
+        {
+            return Err(HachiError::InvalidArgument(
+                "limit must be at least 1; omit it to return every matching rule".to_string(),
+            ));
+        }
+        Ok(Self {
+            needle,
+            offset,
+            limit: filter.limit,
+        })
+    }
+
+    /// Whether `text`, matched case-insensitively, holds the query.
+    fn matches(&self, text: &str) -> bool {
+        match &self.needle {
+            Some(needle) => text.to_ascii_lowercase().contains(needle),
+            None => true,
+        }
+    }
 }
 
 /// Cross-target precedence note attached to `hachi_get_rule`.
@@ -182,7 +253,26 @@ pub struct ComplianceDoc {
 pub struct ComplianceChecklistResponse {
     pub pinned_version: String,
     pub target: String,
+    /// The category filter the documents were narrowed to, when one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_category: Option<String>,
+    /// The search string the documents were narrowed to, when one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_query: Option<String>,
     pub documents: Vec<ComplianceDoc>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// What narrows a `hachi_get_compliance_checklist` result.
+///
+/// `category` keeps only the markdown sections whose heading or text holds it; `query` keeps only
+/// the markdown table rows that hold it (with their header and separator row). Both are
+/// case-insensitive substrings; when neither is given the whole documents are returned.
+#[derive(Debug, Clone, Default)]
+pub struct ComplianceFilter<'a> {
+    pub category: Option<&'a str>,
+    pub query: Option<&'a str>,
 }
 
 /// The running size of what one tool call gathers, refused once it passes
@@ -1350,13 +1440,14 @@ pub fn project_context(repo_path: &Path, offline: bool) -> Result<ProjectContext
     })
 }
 
-/// Tool 2: `hachi_list_rules(repo_path, target?, category?)`
+/// Tool 2: `hachi_list_rules(repo_path, target?, category?, query?, offset?, limit?)`
 pub fn list_rules(
     repo_path: &Path,
     target: Option<&str>,
-    category: Option<&str>,
+    filter: &RuleListFilter<'_>,
     offline: bool,
 ) -> Result<RuleListResponse> {
+    let page = RulePageQuery::from_filter(filter)?;
     let ctx = open_query(repo_path, offline)?;
     let mut budget = ResponseBudget::new();
     let scope = load_product_scope(&ctx, false, &mut budget)?;
@@ -1371,7 +1462,8 @@ pub fn list_rules(
         None => active_targets.clone(),
     };
 
-    let cat_filter = category
+    let cat_filter = filter
+        .category
         .map(|c| c.trim().to_ascii_lowercase())
         .filter(|c| !c.is_empty());
     let active_set: BTreeSet<&str> = active_targets.iter().map(String::as_str).collect();
@@ -1392,11 +1484,19 @@ pub fn list_rules(
                 continue;
             }
             let rel_under_target = rel_below(&rel, t).to_string();
-            let Ok(text) = ctx.stack.read(&rel) else {
-                continue;
+            let text = match ctx.stack.read(&rel) {
+                Ok(text) => text,
+                Err(err) => {
+                    warnings.push(&mut budget, unreadable_rule_warning(&rel, &err.to_string()))?;
+                    continue;
+                }
             };
-            let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
-                continue;
+            let parsed = match toml::from_str::<toml::Value>(&text) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    warnings.push(&mut budget, malformed_rule_warning(&rel, &text, &err))?;
+                    continue;
+                }
             };
             let stem = file_stem_string(&rel);
             let (_, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
@@ -1415,6 +1515,8 @@ pub fn list_rules(
                 &rel,
                 &active_set,
                 cat_filter.as_deref(),
+                &page,
+                &text,
                 overridden,
             ) {
                 charge_rule_summary(&mut budget, &summary)?;
@@ -1435,11 +1537,19 @@ pub fn list_rules(
                 continue;
             }
             let rel_under_target = rel_below(&rel, &override_target_dir).to_string();
-            let Ok(text) = app.read(&rel) else {
-                continue;
+            let text = match app.read(&rel) {
+                Ok(text) => text,
+                Err(err) => {
+                    warnings.push(&mut budget, unreadable_rule_warning(&rel, &err.to_string()))?;
+                    continue;
+                }
             };
-            let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
-                continue;
+            let parsed = match toml::from_str::<toml::Value>(&text) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    warnings.push(&mut budget, malformed_rule_warning(&rel, &text, &err))?;
+                    continue;
+                }
             };
             let stem = file_stem_string(&rel);
             let (_, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
@@ -1469,6 +1579,8 @@ pub fn list_rules(
                 &rel,
                 &active_set,
                 cat_filter.as_deref(),
+                &page,
+                &text,
                 true,
             ) {
                 charge_rule_summary(&mut budget, &summary)?;
@@ -1477,17 +1589,42 @@ pub fn list_rules(
         }
     }
 
+    // Listings are deterministic (stack then override files, in name order), so a page is a
+    // stable slice of the matches: the total counts every match before the slice.
     let total = rules.len();
+    let page_rules: Vec<RuleSummary> = rules
+        .into_iter()
+        .skip(page.offset)
+        .take(page.limit.unwrap_or(usize::MAX))
+        .collect();
+    let returned = page_rules.len();
+    let has_more = page.offset.saturating_add(returned) < total;
     warnings.list.extend(scope.warnings);
     Ok(RuleListResponse {
         pinned_version: ctx.resolved.version,
         active_targets: scope.active_targets,
         filter_target: target_trimmed.map(ToString::to_string),
-        filter_category: category.map(|c| c.trim().to_string()),
+        filter_category: filter.category.map(|c| c.trim().to_string()),
+        filter_query: filter.query.map(|query| query.trim().to_string()),
         total,
-        rules,
+        returned,
+        has_more,
+        rules: page_rules,
         warnings: warnings.list,
     })
+}
+
+/// The warning for a rule TOML file whose text could not be read while listing it.
+fn unreadable_rule_warning(rel: &str, error: &str) -> String {
+    format!("rule file '{rel}' could not be read and was skipped: {error}")
+}
+
+/// The warning for a rule TOML file that is not valid TOML, naming where the parser stopped.
+fn malformed_rule_warning(rel: &str, text: &str, error: &toml::de::Error) -> String {
+    format!(
+        "rule file '{rel}' is not valid TOML and was skipped: {error}{}",
+        toml_error_position(text, error)
+    )
 }
 
 fn charge_rule_summary(budget: &mut ResponseBudget, summary: &RuleSummary) -> Result<()> {
@@ -1520,6 +1657,8 @@ fn build_rule_summary(
     display_path: &str,
     active_set: &BTreeSet<&str>,
     cat_filter: Option<&str>,
+    page: &RulePageQuery,
+    content: &str,
     has_product_override: bool,
 ) -> Option<RuleSummary> {
     let meta = parsed.get("metadata").and_then(|v| v.as_table());
@@ -1572,6 +1711,23 @@ fn build_rule_summary(
         if !cat_lower.contains(filter) && !path_lower.contains(filter) {
             return None;
         }
+    }
+
+    // A search looks through every listed field and the file's raw TOML text, so a term a rule
+    // only carries inside its specification (a key such as `event_id`, a description) matches.
+    if page.needle.is_some()
+        && ![
+            rule_id.as_str(),
+            name.as_str(),
+            meta_category.as_str(),
+            rel_under_target,
+            display_path,
+            content,
+        ]
+        .into_iter()
+        .any(|text| page.matches(text))
+    {
+        return None;
     }
 
     Some(RuleSummary {
@@ -1768,6 +1924,25 @@ pub fn get_rule(
     })
 }
 
+/// A rule file that could not be read or parsed while a lookup gathered its candidates, so it
+/// never became one (see [`select_rule`]); named when the lookup finds no matching rule, so a
+/// broken file is reported as such instead of as a missing rule.
+struct UnusableRuleFile {
+    source: &'static str,
+    /// Path of the file under its query root (stack or app).
+    rel: String,
+    /// The listing's spelling of the file: `<target>/...` for a stack rule, the
+    /// `product/overrides/<target>/...` path for an override.
+    display_path: String,
+    /// The file stem, the last spelling a lookup accepts for it.
+    stem: String,
+    /// Why the file was skipped: its parse error, or none when it could not be read.
+    parse_error: Option<String>,
+    /// Where in the file the parse error was, as [`toml_error_position`] reads it (empty for a
+    /// file that could not be read).
+    error_position: String,
+}
+
 /// Gather the rule files of `target` (stack rules and Check-15 product overrides) and select the
 /// one `query_id` names, charging every candidate's strings to `budget` as it is gathered.
 ///
@@ -1787,6 +1962,7 @@ fn select_rule(
 ) -> Result<RuleCandidate> {
     let app = ctx.app.as_ref();
     let mut candidates = Vec::new();
+    let mut unusable: Vec<UnusableRuleFile> = Vec::new();
     let mut stack_rule_ids_by_rel: BTreeMap<String, String> = BTreeMap::new();
 
     // 1. Gather stack rules for this target.
@@ -1795,14 +1971,37 @@ fn select_rule(
         if !is_toml(&rel) {
             continue;
         }
-        let Ok(content) = ctx.stack.read(&rel) else {
-            continue;
-        };
-        let Ok(parsed) = toml::from_str::<toml::Value>(&content) else {
-            continue;
-        };
         let rel_under_target = rel_below(&rel, target).to_string();
+        let display_path = format!("{target}/{rel_under_target}");
         let stem = file_stem_string(&rel);
+        let content = match ctx.stack.read(&rel) {
+            Ok(content) => content,
+            Err(_) => {
+                unusable.push(UnusableRuleFile {
+                    source: "stack",
+                    rel,
+                    display_path,
+                    stem,
+                    parse_error: None,
+                    error_position: String::new(),
+                });
+                continue;
+            }
+        };
+        let parsed = match toml::from_str::<toml::Value>(&content) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                unusable.push(UnusableRuleFile {
+                    source: "stack",
+                    rel,
+                    display_path,
+                    stem,
+                    error_position: toml_error_position(&content, &err),
+                    parse_error: Some(err.to_string()),
+                });
+                continue;
+            }
+        };
         let (meta_id, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
         budget.charge(rel_under_target.len().saturating_add(effective_id.len()))?;
         stack_rule_ids_by_rel.insert(rel_under_target.clone(), effective_id);
@@ -1812,7 +2011,7 @@ fn select_rule(
         budget.charge_all(binds.iter().map(String::as_str))?;
         let candidate = RuleCandidate {
             source: "stack",
-            display_path: format!("{target}/{rel_under_target}"),
+            display_path,
             rel_under_rules: rel_below(&rel, &rules_dir).to_string(),
             rel_under_target,
             read_rel: rel,
@@ -1833,14 +2032,36 @@ fn select_rule(
         if !is_toml(&rel) {
             continue;
         }
-        let Ok(content) = app.read(&rel) else {
-            continue;
-        };
-        let Ok(parsed) = toml::from_str::<toml::Value>(&content) else {
-            continue;
-        };
         let rel_under_target = rel_below(&rel, &override_target_dir).to_string();
         let stem = file_stem_string(&rel);
+        let content = match app.read(&rel) {
+            Ok(content) => content,
+            Err(_) => {
+                unusable.push(UnusableRuleFile {
+                    source: "product-override",
+                    display_path: rel.clone(),
+                    rel,
+                    stem,
+                    parse_error: None,
+                    error_position: String::new(),
+                });
+                continue;
+            }
+        };
+        let parsed = match toml::from_str::<toml::Value>(&content) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                unusable.push(UnusableRuleFile {
+                    source: "product-override",
+                    display_path: rel.clone(),
+                    rel,
+                    stem,
+                    error_position: toml_error_position(&content, &err),
+                    parse_error: Some(err.to_string()),
+                });
+                continue;
+            }
+        };
         let (meta_id, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
 
         // Deduplicate only when the override matches the stack rule's `rule_id` and active bindings.
@@ -1960,6 +2181,35 @@ fn select_rule(
             remediation: inactive_rule_remediation(&candidate.binds, scope),
         });
     }
+
+    // A file the lookup names but could not use is reported as broken, never as a missing rule.
+    let target_spelling = format!("{target}/{query_id}");
+    let broken: Vec<&UnusableRuleFile> = unusable
+        .iter()
+        .filter(|file| {
+            file.stem == query_id
+                || file.rel == query_id
+                || file.display_path == query_id
+                || file.display_path == target_spelling
+        })
+        .collect();
+    if !broken.is_empty() {
+        let shown = broken
+            .iter()
+            .map(|file| {
+                let reason = file.parse_error.as_deref().map_or_else(
+                    || "it could not be read".to_string(),
+                    |error| format!("it is not valid TOML: {error}{}", file.error_position),
+                );
+                format!("'{}' ({}, {reason})", file.display_path, file.source)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(HachiError::InvalidManifest(format!(
+            "rule '{query_id}' under active target '{target}' exists but was skipped: {shown}; fix that rule file, then retry (call hachi_list_rules for the rules that do parse)"
+        )));
+    }
+
     Err(HachiError::NotFound(format!(
         "rule '{query_id}' not found under active target '{target}'; call hachi_list_rules to see available rule_ids"
     )))
@@ -2278,6 +2528,22 @@ fn matches_category_filter(rel: &str, rel_under_fs: &str, filter: Option<&str>) 
     stem == filter || path_lower.contains(filter)
 }
 
+/// `normalized` with the target (or product-override) prefix a `resolved_path` starts with
+/// removed, validated again so the remainder is as safe as a caller-supplied path.
+///
+/// `/`-separated prefixes are matched exactly: `<target>/...` and
+/// `product/overrides/<target>/...` are the two spellings this tool returns as `resolved_path`.
+fn strip_template_root_prefix(target: &str, normalized: &str) -> Result<String> {
+    let override_prefix = format!("product/overrides/{target}/");
+    if let Some(rest) = normalized.strip_prefix(&override_prefix) {
+        return normalize_relative_input(rest);
+    }
+    match normalized.strip_prefix(&format!("{target}/")) {
+        Some(rest) => normalize_relative_input(rest),
+        None => Ok(normalized.to_string()),
+    }
+}
+
 /// Tool 5: `hachi_get_template(repo_path, target, path)`
 pub fn get_template(
     repo_path: &Path,
@@ -2295,6 +2561,12 @@ pub fn get_template(
     // or backslash traversal always fail with PathEscape. The path keeps its exact
     // spelling: `normal ` names a different file than `normal`.
     let normalized = normalize_relative_input(rel_path)?;
+    // A `resolved_path` this tool returned must read back as `path`: it carries the target (and,
+    // for a product override, the product directory) already passed alongside it, so that prefix
+    // is stripped once, before the template directories are searched. The remainder is validated
+    // again, so nothing a strip exposes can escape, and any other target's prefix, a path with
+    // `..`, an absolute spelling or a symlink is still refused.
+    let normalized = strip_template_root_prefix(target, &normalized)?;
     let parts = path_components(&normalized);
     // A write can stop before its staging file is journaled. Exclude it from
     // override reads and directory requests, even beside a real stack template.
@@ -2460,10 +2732,11 @@ fn list_target_templates(
     Ok(listing.into_iter().collect())
 }
 
-/// Tool 6: `hachi_get_compliance_checklist(repo_path, target)`
+/// Tool 6: `hachi_get_compliance_checklist(repo_path, target, category?, query?)`
 pub fn get_compliance_checklist(
     repo_path: &Path,
     target: &str,
+    filter: &ComplianceFilter<'_>,
     offline: bool,
 ) -> Result<ComplianceChecklistResponse> {
     let ctx = open_query(repo_path, offline)?;
@@ -2478,7 +2751,6 @@ pub fn get_compliance_checklist(
         &mut budget,
     )? {
         let content = ctx.stack.read(&rel)?;
-        budget.charge(content.len())?;
         documents.push(ComplianceDoc {
             source: "stack".to_string(),
             path: rel,
@@ -2492,7 +2764,6 @@ pub fn get_compliance_checklist(
     if let Some(app) = ctx.app.as_ref()
         && let Some(content) = app.read_optional(&prod_comp_rel)?
     {
-        budget.charge(content.len())?;
         documents.push(ComplianceDoc {
             source: "product".to_string(),
             path: prod_comp_rel,
@@ -2506,11 +2777,227 @@ pub fn get_compliance_checklist(
         )));
     }
 
+    let cat_filter = filter
+        .category
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty());
+    let query_filter = filter
+        .query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_ascii_lowercase);
+    let (documents, warnings) =
+        narrow_compliance_documents(documents, cat_filter.as_deref(), query_filter.as_deref());
+    if documents.is_empty() {
+        let mut asked = Vec::new();
+        if let Some(cat) = &cat_filter {
+            asked.push(format!("category '{cat}'"));
+        }
+        if let Some(query) = &query_filter {
+            asked.push(format!("query '{query}'"));
+        }
+        return Err(HachiError::NotFound(format!(
+            "no compliance prompts for target '{target}' match {}",
+            asked.join(" and ")
+        )));
+    }
+
+    // Only what this call returns is charged: a filtered-out document is never serialized.
+    budget.charge_all(
+        documents
+            .iter()
+            .flat_map(|doc| [doc.source.as_str(), &doc.path, &doc.content]),
+    )?;
+    budget.charge_all(warnings.iter().map(String::as_str))?;
+
     Ok(ComplianceChecklistResponse {
         pinned_version: ctx.resolved.version,
         target: target.to_string(),
+        filter_category: filter.category.map(|c| c.trim().to_string()),
+        filter_query: filter.query.map(|q| q.trim().to_string()),
         documents,
+        warnings,
     })
+}
+
+/// Narrow compliance documents to the sections matching `category` and the table rows matching
+/// `query` (both lowercase substrings), returning the kept documents and a warning for each that
+/// lost its whole content.
+///
+/// With neither filter set the documents are returned unchanged. A `category` keeps a markdown
+/// section (its heading and body) when either holds the category, and a document with no headings
+/// is read as one section whose body is the whole text. A `query` then keeps only the table rows
+/// holding it, and always with their header and separator row, so what is returned still renders
+/// as the table it came from; text that is not part of a matching row is dropped. A section
+/// narrowed to nothing is dropped, and a warning names it, so an empty answer is never explained
+/// away as "no match".
+fn narrow_compliance_documents(
+    documents: Vec<ComplianceDoc>,
+    category: Option<&str>,
+    query: Option<&str>,
+) -> (Vec<ComplianceDoc>, Vec<String>) {
+    let Some(category) = category else {
+        // A query alone narrows tables across every section; the section/prose filtering is the
+        // category's job, so a query-only call keeps the document's prose.
+        if query.is_none() {
+            return (documents, Vec::new());
+        }
+        let narrowed = documents
+            .into_iter()
+            .filter_map(|doc| {
+                narrow_markdown_tables(&doc.content, query)
+                    .map(|content| ComplianceDoc { content, ..doc })
+            })
+            .collect();
+        return (narrowed, Vec::new());
+    };
+
+    let mut kept = Vec::new();
+    let mut warnings = Vec::new();
+    for doc in documents {
+        let (content, matched_sections) = narrow_markdown_sections(&doc.content, category, query);
+        if matched_sections > 0
+            && let Some(content) = content
+        {
+            kept.push(ComplianceDoc { content, ..doc });
+            continue;
+        }
+        let mut asked = format!("category '{category}'");
+        if let Some(query) = query {
+            asked.push_str(&format!(" and query '{query}'"));
+        }
+        warnings.push(format!(
+            "compliance document '{}' has no section or table row matching {asked}",
+            doc.path
+        ));
+    }
+    (kept, warnings)
+}
+
+/// Split markdown into sections at its headings, the text before the first heading included when
+/// it holds anything but whitespace, and keep the sections matching `category` (in heading or
+/// body) with their tables narrowed to the `query` rows when one is given.
+///
+/// Returns the narrowed text (none when no section matched) and how many sections matched.
+fn narrow_markdown_sections(
+    content: &str,
+    category: &str,
+    query: Option<&str>,
+) -> (Option<String>, usize) {
+    struct Section<'a> {
+        heading: Option<&'a str>,
+        body: Vec<&'a str>,
+    }
+    let mut sections: Vec<Section<'_>> = Vec::new();
+    let mut current = Section {
+        heading: None,
+        body: Vec::new(),
+    };
+    for line in content.lines() {
+        if line.trim_start().starts_with('#') {
+            sections.push(current);
+            current = Section {
+                heading: Some(line),
+                body: Vec::new(),
+            };
+        } else {
+            current.body.push(line);
+        }
+    }
+    sections.push(current);
+
+    let mut out = String::new();
+    let mut matched = 0usize;
+    for section in sections {
+        let body = section.body.join("\n");
+        let holds_category = section
+            .heading
+            .is_some_and(|heading| heading.to_ascii_lowercase().contains(category))
+            || body.to_ascii_lowercase().contains(category);
+        // The text before the first heading is an introduction: it only matches by its body.
+        if !holds_category {
+            continue;
+        }
+        matched += 1;
+        let narrowed_body = narrow_markdown_tables(&body, query);
+        if let Some(heading) = section.heading {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(heading);
+            out.push('\n');
+        }
+        if let Some(narrowed_body) = narrowed_body {
+            out.push_str(&narrowed_body);
+            out.push('\n');
+        }
+    }
+    let kept = !out.trim().is_empty();
+    (kept.then_some(out.trim_end().to_string()), matched)
+}
+
+/// Keep the markdown table rows of `body` matching `query` (a lowercase substring), each with the
+/// header and separator row of its table, and drop every other table row. `body` is returned
+/// unchanged when no query is given, and `None` when a query is given and no row matches.
+fn narrow_markdown_tables(body: &str, query: Option<&str>) -> Option<String> {
+    let Some(query) = query else {
+        return Some(body.to_string());
+    };
+    /// The rows of the table being read: its header and separator when it has them, and its rows
+    /// that matched.
+    #[derive(Default)]
+    struct Table<'a> {
+        header: Option<&'a str>,
+        separator: Option<&'a str>,
+        rows: Vec<&'a str>,
+    }
+    impl Table<'_> {
+        fn write(&self, out: &mut String) {
+            if self.rows.is_empty() {
+                return;
+            }
+            for line in self.header.iter().chain(&self.separator).chain(&self.rows) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+
+    let mut out = String::new();
+    let mut table = Table::default();
+    let mut in_table = false;
+    for line in body.lines() {
+        if !line.trim().starts_with('|') {
+            table.write(&mut out);
+            table = Table::default();
+            in_table = false;
+            continue;
+        }
+        if !in_table {
+            in_table = true;
+            table.header = Some(line);
+            continue;
+        }
+        if table.separator.is_none() && is_markdown_separator_row(line.trim()) {
+            table.separator = Some(line);
+            continue;
+        }
+        if line.to_ascii_lowercase().contains(query) {
+            table.rows.push(line);
+        }
+    }
+    table.write(&mut out);
+    (!out.trim().is_empty()).then_some(out)
+}
+
+/// Whether `row` (a `|`-led table line, trimmed) is the `|---|---|` separator under a header.
+fn is_markdown_separator_row(row: &str) -> bool {
+    row.starts_with('|')
+        && row.ends_with('|')
+        && row
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+        && row.contains('-')
 }
 
 /// Tool 7: `hachi_run_gates(repo_path, gate)`, where `gate` is exactly one of the gate names
@@ -3036,7 +3523,8 @@ mod tests {
                 ),
             ],
         );
-        let listed = list_rules(&repo, None, None, true).expect("unfiltered list");
+        let listed =
+            list_rules(&repo, None, &RuleListFilter::default(), true).expect("unfiltered list");
         assert_eq!(listed.active_targets, [ARBITER]);
         assert_eq!(listed.total, 1);
         assert_eq!(listed.rules[0].rule_id, "global");
@@ -3047,7 +3535,8 @@ mod tests {
                 })
             );
             for err in [
-                list_rules(&repo, Some(alias), None, true).expect_err("alias filter"),
+                list_rules(&repo, Some(alias), &RuleListFilter::default(), true)
+                    .expect_err("alias filter"),
                 get_rule(&repo, alias, "inactive", true).expect_err("alias lookup"),
             ] {
                 assert!(matches!(
@@ -3116,7 +3605,8 @@ mod tests {
                 ),
             ],
         );
-        let listed = list_rules(&repo, Some(ARBITER), None, true).expect("list");
+        let listed =
+            list_rules(&repo, Some(ARBITER), &RuleListFilter::default(), true).expect("list");
         assert_eq!(listed.total, 1);
         assert_eq!(listed.rules[0].rule_id, "global");
         assert_eq!(listed.rules[0].binds_active_targets, None);
@@ -3165,7 +3655,7 @@ mod tests {
             "[[metadata]]\nbinds = []\n",
         );
 
-        let listed = list_rules(&repo, None, None, true).expect("list");
+        let listed = list_rules(&repo, None, &RuleListFilter::default(), true).expect("list");
         assert_eq!(listed.total, 1);
         assert_eq!(listed.rules[0].path, shared);
         assert!(!listed.rules[0].has_product_override);
@@ -3211,7 +3701,13 @@ mod tests {
             &repo.join(".code-generation-config").join(&override_path),
             "[metadata]\nbinds = []\n",
         );
-        let listed = list_rules(&repo, Some("rust-backend"), None, true).expect("list");
+        let listed = list_rules(
+            &repo,
+            Some("rust-backend"),
+            &RuleListFilter::default(),
+            true,
+        )
+        .expect("list");
         assert_eq!(listed.total, 1);
         assert_eq!(listed.rules[0].path, shared);
         assert_eq!(listed.rules[0].binds_active_targets, None);
@@ -3253,7 +3749,7 @@ mod tests {
             &repo.join(".code-generation-config").join(path),
             "[metadata]\nrule_id = \"shared\"\nbinds = \"ui\"\n",
         );
-        let listed = list_rules(&repo, None, None, true).expect("list");
+        let listed = list_rules(&repo, None, &RuleListFilter::default(), true).expect("list");
         assert_eq!(listed.total, 1);
         assert_eq!(listed.rules[0].source, "stack");
         assert!(!listed.rules[0].has_product_override);
@@ -3309,7 +3805,8 @@ mod tests {
         );
 
         // The listing shows the active stem rule and hides the inactive metadata match.
-        let listed = list_rules(&repo, Some(ARBITER), None, true).expect("list");
+        let listed =
+            list_rules(&repo, Some(ARBITER), &RuleListFilter::default(), true).expect("list");
         let paths: Vec<&str> = listed.rules.iter().map(|rule| rule.path.as_str()).collect();
         assert!(
             paths.contains(&"_cross_target/design-rules/security/scope.toml"),
@@ -3451,7 +3948,7 @@ mod tests {
             &[],
         );
         let ctx = project_context(&repo, true).expect("context");
-        let listed = list_rules(&repo, None, None, true).expect("list");
+        let listed = list_rules(&repo, None, &RuleListFilter::default(), true).expect("list");
         assert_eq!(ctx.active_targets, [ARBITER, "rust-backend"]);
         assert_eq!(listed.active_targets, ctx.active_targets);
         assert_eq!(
@@ -3478,7 +3975,8 @@ mod tests {
         let ctx = project_context(&repo, true).expect("context");
         assert_eq!(ctx.active_targets, [ARBITER, "rust-backend"]);
         assert!(ctx.modules.is_empty());
-        let listed = list_rules(&repo, None, None, true).expect("unfiltered list");
+        let listed =
+            list_rules(&repo, None, &RuleListFilter::default(), true).expect("unfiltered list");
         assert_eq!(listed.active_targets, ctx.active_targets);
         assert_eq!(listed.total, 1);
         assert_eq!(listed.rules[0].rule_id, "visible");
@@ -3491,7 +3989,8 @@ mod tests {
                 );
             }
             for err in [
-                list_rules(&repo, Some(id), None, true).expect_err("invalid filter"),
+                list_rules(&repo, Some(id), &RuleListFilter::default(), true)
+                    .expect_err("invalid filter"),
                 get_rule(&repo, id, "hidden", true).expect_err("invalid lookup"),
             ] {
                 assert!(matches!(err, HachiError::PathEscape(_)), "{err}");
@@ -3573,7 +4072,8 @@ mod tests {
         // The target is already in the product activation list: every tool that refuses it
         // must name its malformed registry entry, never the list it is already on.
         for err in [
-            list_rules(&repo, Some("graphics"), None, true).expect_err("listed but inactive"),
+            list_rules(&repo, Some("graphics"), &RuleListFilter::default(), true)
+                .expect_err("listed but inactive"),
             get_rule(&repo, "graphics", "anything", true).expect_err("listed but inactive"),
         ] {
             assert!(matches!(err, HachiError::InactiveTarget { .. }), "{err}");
@@ -3708,6 +4208,591 @@ mod tests {
             "{:?}",
             scope.warnings
         );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    /// A legacy-subtree repository over the shared [`REGISTRY`]/[`ACTIVE_PRODUCT`] pair whose
+    /// vendored stack ships six parseable rules of two categories plus one `_cross_target` rule.
+    fn listing_query_app(base: &Path) -> PathBuf {
+        legacy_query_app(
+            base,
+            REGISTRY,
+            ACTIVE_PRODUCT,
+            &[
+                (
+                    "rust-backend/design-rules/contracts/domain-events.toml",
+                    "[metadata]\nrule_id = \"domain-events\"\ncategory = \"contracts\"\nseverity = \"error\"\nversion = \"1.0.0\"\n[rule]\nname = \"Domain events carry event_id\"\npayload = \"every emitted event carries an event_id field\"\n",
+                ),
+                (
+                    "rust-backend/design-rules/organization/layers.toml",
+                    "[metadata]\nrule_id = \"backend-layers\"\ncategory = \"organization\"\nseverity = \"error\"\nversion = \"1.0.0\"\n[rule]\nname = \"Backend four layers\"\n",
+                ),
+                (
+                    "rust-backend/design-rules/organization/naming/casing.toml",
+                    "[metadata]\nrule_id = \"rust-casing\"\ncategory = \"organization\"\nseverity = \"error\"\nversion = \"1.0.0\"\n[rule]\nname = \"Rust naming\"\nmotif = \"snake_case identifiers\"\n",
+                ),
+                (
+                    "rust-backend/design-rules/security/secrets.toml",
+                    "[metadata]\nrule_id = \"no-secrets\"\ncategory = \"security\"\nseverity = \"error\"\nversion = \"1.0.0\"\n[rule]\nname = \"No secrets in source\"\n",
+                ),
+                (
+                    "rust-backend/design-rules/security/audit.toml",
+                    "[metadata]\nrule_id = \"audit-log\"\ncategory = \"security\"\nseverity = \"warning\"\nversion = \"1.0.0\"\n[rule]\nname = \"Audit log\"\n",
+                ),
+                (
+                    "_cross_target/design-rules/organization/monorepo-layout.toml",
+                    "[metadata]\nrule_id = \"monorepo-layout\"\ncategory = \"cross-target\"\nseverity = \"error\"\nversion = \"1.0.0\"\n[rule]\nname = \"Monorepo layout\"\n",
+                ),
+            ],
+        )
+    }
+
+    fn listed_ids(response: &RuleListResponse) -> Vec<String> {
+        response
+            .rules
+            .iter()
+            .map(|rule| rule.rule_id.clone())
+            .collect()
+    }
+
+    fn search(query: &str) -> RuleListFilter<'_> {
+        RuleListFilter {
+            query: Some(query),
+            ..RuleListFilter::default()
+        }
+    }
+
+    #[test]
+    fn a_query_searches_every_listed_field_and_the_raw_rule_text() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let base = scratch("list-query");
+        let repo = listing_query_app(&base);
+
+        // By rule_id.
+        let by_id = list_rules(&repo, None, &search("domain-events"), true).expect("by rule_id");
+        assert_eq!(listed_ids(&by_id), ["domain-events"]);
+        assert_eq!(by_id.filter_query.as_deref(), Some("domain-events"));
+
+        // By raw rule text only the specification carries (`payload` is absent from every field
+        // but the TOML itself).
+        let by_content =
+            list_rules(&repo, None, &search("EVENT_ID"), true).expect("by raw content");
+        assert_eq!(listed_ids(&by_content), ["domain-events"]);
+        assert_eq!(by_content.total, 1);
+
+        // By name, case-insensitively.
+        let by_name = list_rules(&repo, None, &search("audit LOG"), true).expect("by name");
+        assert_eq!(listed_ids(&by_name), ["audit-log"]);
+
+        // By the rule file path a listing shows.
+        let by_path = list_rules(&repo, None, &search("naming/casing"), true).expect("by path");
+        assert_eq!(listed_ids(&by_path), ["rust-casing"]);
+
+        // A query and a category filter combine: both must match.
+        let combined = list_rules(
+            &repo,
+            None,
+            &RuleListFilter {
+                category: Some("security"),
+                query: Some("event_id"),
+                ..RuleListFilter::default()
+            },
+            true,
+        )
+        .expect("combined filters");
+        assert_eq!(combined.total, 0, "{:?}", listed_ids(&combined));
+
+        // Across targets, the _cross_target rule is searched too.
+        let arbiter = list_rules(&repo, None, &search("monorepo"), true).expect("arbiter rule");
+        assert_eq!(listed_ids(&arbiter), ["monorepo-layout"]);
+
+        // A blank query is no filter at all.
+        let blank = RuleListFilter {
+            query: Some("  "),
+            category: None,
+            offset: None,
+            limit: None,
+        };
+        let all = list_rules(&repo, None, &blank, true).expect("blank query");
+        assert_eq!(all.total, 6, "a blank query narrows nothing");
+        assert_eq!(all.filter_query.as_deref(), Some(""));
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_listing_is_paged_with_offset_and_limit_and_says_whether_more_follow() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let base = scratch("list-pages");
+        let repo = listing_query_app(&base);
+        let all = list_rules(&repo, None, &RuleListFilter::default(), true).expect("full listing");
+        assert_eq!(all.total, 6);
+        assert_eq!(all.returned, 6);
+        assert!(!all.has_more);
+        assert_eq!(all.rules.len(), all.returned);
+
+        let first = list_rules(
+            &repo,
+            None,
+            &RuleListFilter {
+                limit: Some(2),
+                ..RuleListFilter::default()
+            },
+            true,
+        )
+        .expect("first page");
+        assert_eq!((first.total, first.returned), (6, 2));
+        assert!(first.has_more);
+        assert_eq!(first.rules.len(), 2);
+
+        let last = list_rules(
+            &repo,
+            None,
+            &RuleListFilter {
+                offset: Some(4),
+                limit: Some(2),
+                ..RuleListFilter::default()
+            },
+            true,
+        )
+        .expect("last page");
+        assert_eq!((last.total, last.returned), (6, 2));
+        assert!(!last.has_more);
+
+        // Pages partition the full listing in its order, with no rule repeated or dropped.
+        let mut paged = Vec::new();
+        for offset in [0, 2, 4] {
+            let page = list_rules(
+                &repo,
+                None,
+                &RuleListFilter {
+                    offset: Some(offset),
+                    limit: Some(2),
+                    ..RuleListFilter::default()
+                },
+                true,
+            )
+            .expect("page");
+            paged.extend(listed_ids(&page));
+        }
+        let mut whole = listed_ids(&all);
+        whole.sort();
+        paged.sort();
+        assert_eq!(paged, whole);
+
+        // An offset past the end is an empty page that still reports the total and no more.
+        let beyond = list_rules(
+            &repo,
+            None,
+            &RuleListFilter {
+                offset: Some(99),
+                ..RuleListFilter::default()
+            },
+            true,
+        )
+        .expect("beyond the end");
+        assert_eq!((beyond.total, beyond.returned), (6, 0));
+        assert!(!beyond.has_more);
+
+        // Paging applies to the searched set, and a page stays within it.
+        let searched = list_rules(
+            &repo,
+            None,
+            &RuleListFilter {
+                query: Some("organization"),
+                limit: Some(1),
+                ..RuleListFilter::default()
+            },
+            true,
+        )
+        .expect("paged search");
+        assert_eq!(searched.total, 3, "the three organization rules");
+        assert_eq!(searched.returned, 1);
+        assert!(searched.has_more);
+
+        // A zero limit is refused with a fix, never treated as "no limit".
+        let err = list_rules(
+            &repo,
+            None,
+            &RuleListFilter {
+                limit: Some(0),
+                ..RuleListFilter::default()
+            },
+            true,
+        )
+        .expect_err("zero limit");
+        assert!(
+            matches!(err, HachiError::InvalidArgument(ref msg) if msg.contains("limit")),
+            "{err}"
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn the_unsearched_unpaged_listing_keeps_its_answer_shape() {
+        let base = scratch("list-shape");
+        let repo = listing_query_app(&base);
+        let response = list_rules(&repo, None, &RuleListFilter::default(), true).expect("listing");
+        let json = serde_json::to_value(&response).expect("serialize");
+        // Backward compatible: the fields a caller already read are unchanged...
+        for key in ["pinned_version", "active_targets", "total", "rules"] {
+            assert!(json.get(key).is_some(), "missing {key}: {json}");
+        }
+        assert!(json.get("filter_query").is_none(), "{json}");
+        // ...the paging fields say exactly what an unpaged answer means...
+        assert_eq!(json["returned"], json["rules"].as_array().unwrap().len());
+        assert_eq!(json["has_more"], false);
+        // ...and no warning field is written when there is no warning.
+        assert!(json.get("warnings").is_none(), "{json}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_malformed_rule_file_is_warned_about_at_listing_and_reported_at_lookup() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let base = scratch("list-malformed");
+        let repo = listing_query_app(&base);
+        let stack = repo.join(".code-generation-config/stack");
+        write(
+            &stack.join("rust-backend/design-rules/contracts/broken.toml"),
+            "[metadata]\nrule_id = \"broken\n",
+        );
+        write(
+            &stack.join("rust-backend/design-rules/contracts/wrong.toml"),
+            "[metadata\nrule_id = \"wrong\"\n",
+        );
+        write(
+            &repo.join(".code-generation-config/product/overrides/rust-backend/design-rules/organization/over-broken.toml"),
+            "metadata = [\n",
+        );
+
+        let listed = list_rules(
+            &repo,
+            Some("rust-backend"),
+            &RuleListFilter::default(),
+            true,
+        )
+        .expect("listing");
+        // The parseable rules still list; the broken files are named, with their parse errors.
+        assert_eq!(listed.total, 5, "{:?}", listed_ids(&listed));
+        let warnings = listed.warnings.join("\n");
+        assert!(warnings.contains("contracts/broken.toml"), "{warnings}");
+        assert!(warnings.contains("contracts/wrong.toml"), "{warnings}");
+        assert!(warnings.contains("over-broken.toml"), "{warnings}");
+        assert!(warnings.contains("line 2, column 1"), "{warnings}");
+        assert!(warnings.contains("not valid TOML"), "{warnings}");
+        assert!(
+            listed
+                .warnings
+                .iter()
+                .all(|warning| warning.contains("was skipped")),
+            "{warnings}"
+        );
+
+        // A lookup naming the broken file reports the parse error, never a missing rule...
+        let err = get_rule(&repo, "rust-backend", "broken", true).expect_err("broken rule");
+        let message = err.to_string();
+        assert!(matches!(err, HachiError::InvalidManifest(_)), "{message}");
+        assert!(
+            message.contains("contracts/broken.toml")
+                && message.contains("not valid TOML")
+                && message.contains("line 2"),
+            "{message}"
+        );
+        // ...and so does one naming the broken product override by its path.
+        let err = get_rule(&repo, "rust-backend", "organization/over-broken.toml", true)
+            .expect_err("broken override");
+        assert!(err.to_string().contains("over-broken.toml"), "{err}");
+
+        // A rule that is missing everywhere keeps the plain not-found answer.
+        let err = get_rule(&repo, "rust-backend", "no-such-rule", true).expect_err("missing");
+        assert!(matches!(err, HachiError::NotFound(_)), "{err}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_malformed_warning_is_reported_once_when_the_same_file_is_listed_twice() {
+        let base = scratch("list-malformed-once");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            "[targets]\nactive = [\"_cross_target\", \"rust-backend\", \"graphics\"]\n",
+            &[(
+                "rust-backend/design-rules/contracts/broken.toml",
+                "[metadata\n",
+            )],
+        );
+        let listed = list_rules(
+            &repo,
+            Some("rust-backend"),
+            &RuleListFilter::default(),
+            true,
+        )
+        .expect("listing");
+        let broken = listed
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains("broken.toml"))
+            .count();
+        assert_eq!(broken, 1, "{:?}", listed.warnings);
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    /// A legacy-subtree repository whose target ships one compliance checklist and whose product
+    /// adds a second compliance document, both markdown with headings and rule tables.
+    fn compliance_query_app(base: &Path) -> PathBuf {
+        let repo = legacy_query_app(base, REGISTRY, ACTIVE_PRODUCT, &[]);
+        let config = repo.join(".code-generation-config");
+        write(
+            &config.join("stack/rust-backend/compliance-test-prompts-for-llm-agent/design-rules-compliance-prompts.md"),
+            "# Design Rules Compliance Checks\n\nUse these prompts to check the workspace.\n\n## Organization\n\nLayout guidance for every crate.\n\n| Rule ID | Description |\n|---|---|\n| backend-layers | Backend four layers |\n| rust-casing | Snake case identifiers |\n\n## Security\n\nSecret handling.\n\n| Rule ID | Description |\n|---|---|\n| no-secrets | No secrets in source |\n| audit-log | Audit log entries |\n",
+        );
+        write(
+            &config.join("product/compliance/rust-backend.md"),
+            "# Product rust-backend compliance\n\n| Rule ID | Description |\n|---|---|\n| product-audit-log | Product audit logging policy |\n",
+        );
+        repo
+    }
+
+    fn compliance_contents(response: &ComplianceChecklistResponse) -> String {
+        response
+            .documents
+            .iter()
+            .map(|doc| format!("## {}\n{}", doc.path, doc.content))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_unfiltered_compliance_checklist_returns_every_document_whole() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let base = scratch("compliance-whole");
+        let repo = compliance_query_app(&base);
+        let response =
+            get_compliance_checklist(&repo, "rust-backend", &ComplianceFilter::default(), true)
+                .expect("whole checklist");
+        assert_eq!(response.documents.len(), 2);
+        let stack_doc = &response.documents[0];
+        assert!(stack_doc.content.contains("## Security"));
+        assert!(!stack_doc.content.contains("| product-audit-log"));
+        assert!(
+            response
+                .documents
+                .iter()
+                .any(|doc| doc.source == "product" && doc.content.contains("product-audit-log"))
+        );
+        let json = serde_json::to_value(&response).expect("serialize");
+        assert!(json.get("filter_category").is_none(), "{json}");
+        assert!(json.get("filter_query").is_none(), "{json}");
+        assert!(json.get("warnings").is_none(), "{json}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_category_keeps_the_matching_sections_with_their_tables_whole() {
+        let base = scratch("compliance-category");
+        let repo = compliance_query_app(&base);
+        let response = get_compliance_checklist(
+            &repo,
+            "rust-backend",
+            &ComplianceFilter {
+                category: Some("organization"),
+                query: None,
+            },
+            true,
+        )
+        .expect("category filter");
+        let text = compliance_contents(&response);
+        assert!(text.contains("## Organization"), "{text}");
+        assert!(text.contains("backend-layers"), "{text}");
+        assert!(text.contains("rust-casing"), "{text}");
+        assert!(!text.contains("| no-secrets |"), "{text}");
+        assert!(!text.contains("## Security"), "{text}");
+        // The first line of the document (its title heading) matched too and stays; the
+        // product document holds no 'organization' section at all.
+        assert!(!text.contains("product-audit-log"), "{text}");
+        assert!(
+            response.warnings.iter().any(|warning| warning
+                .contains("product/compliance/rust-backend.md")
+                && warning.contains("category 'organization'")),
+            "{:?}",
+            response.warnings
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_query_keeps_only_matching_table_rows_with_their_header() {
+        let base = scratch("compliance-query");
+        let repo = compliance_query_app(&base);
+        let response = get_compliance_checklist(
+            &repo,
+            "rust-backend",
+            &ComplianceFilter {
+                category: None,
+                query: Some("AUDIT-LOG"),
+            },
+            true,
+        )
+        .expect("query filter");
+        let text = compliance_contents(&response);
+        assert!(text.contains("| Rule ID | Description |"), "{text}");
+        assert!(text.contains("|---|---|"), "{text}");
+        assert!(text.contains("| audit-log | Audit log entries |"), "{text}");
+        assert!(!text.contains("| no-secrets |"), "{text}");
+        assert!(!text.contains("| backend-layers |"), "{text}");
+        // Both tables in the stack document now hold a matching row, and the tables still carry
+        // their header rows.
+        assert_eq!(
+            text.matches("| Rule ID | Description |").count(),
+            2,
+            "{text}"
+        );
+        // A query searches every document: the product row matches as well.
+        assert!(text.contains("product-audit-log"), "{text}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_category_and_a_query_narrow_together() {
+        let base = scratch("compliance-both");
+        let repo = compliance_query_app(&base);
+        let response = get_compliance_checklist(
+            &repo,
+            "rust-backend",
+            &ComplianceFilter {
+                category: Some("security"),
+                query: Some("audit-log"),
+            },
+            true,
+        )
+        .expect("both filters");
+        let text = compliance_contents(&response);
+        assert!(text.contains("## Security"), "{text}");
+        assert!(text.contains("| audit-log |"), "{text}");
+        assert!(!text.contains("| no-secrets |"), "{text}");
+        assert!(!text.contains("## Organization"), "{text}");
+        assert!(!text.contains("backend-layers"), "{text}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_filter_matching_nothing_is_a_not_found_naming_the_filter() {
+        let base = scratch("compliance-none");
+        let repo = compliance_query_app(&base);
+        let err = get_compliance_checklist(
+            &repo,
+            "rust-backend",
+            &ComplianceFilter {
+                category: Some("no-such-section"),
+                query: None,
+            },
+            true,
+        )
+        .expect_err("no section");
+        assert!(matches!(err, HachiError::NotFound(_)), "{err}");
+        assert!(
+            err.to_string().contains("category 'no-such-section'"),
+            "{err}"
+        );
+
+        let err = get_compliance_checklist(
+            &repo,
+            "rust-backend",
+            &ComplianceFilter {
+                category: None,
+                query: Some("no-such-row"),
+            },
+            true,
+        )
+        .expect_err("no row");
+        assert!(matches!(err, HachiError::NotFound(_)), "{err}");
+        assert!(err.to_string().contains("query 'no-such-row'"), "{err}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_template_resolved_path_reads_back_as_the_path() {
+        let base = scratch("template-roundtrip");
+        let repo = legacy_query_app(&base, REGISTRY, ACTIVE_PRODUCT, &[]);
+        let config = repo.join(".code-generation-config");
+        let template_rel = "rust-backend/code-structures/rust/modules/domain/events.toml";
+        write(
+            &config.join("stack").join(template_rel),
+            "schema_version = 2\n[template]\nname = \"domain events\"\n",
+        );
+        write(
+            &config
+                .join("product/overrides/rust-backend/code-structures/comment-structures/doc.txt"),
+            "product-only comment template",
+        );
+
+        let first = get_template(
+            &repo,
+            "rust-backend",
+            "code-structures/rust/modules/domain/events.toml",
+            true,
+        )
+        .expect("first fetch");
+        let resolved = first.resolved_path.clone().expect("resolved path");
+        assert_eq!(resolved, template_rel);
+
+        // The resolved path, passed back as `path`, reads the same template.
+        let round_trip = get_template(&repo, "rust-backend", &resolved, true).expect("round trip");
+        assert_eq!(round_trip.content, first.content);
+        assert_eq!(round_trip.resolved_path.as_deref(), Some(template_rel));
+
+        // A product override's resolved path round-trips too.
+        let override_rel =
+            "product/overrides/rust-backend/code-structures/comment-structures/doc.txt";
+        let product = get_template(&repo, "rust-backend", override_rel, true)
+            .expect("product template by its resolved path");
+        assert_eq!(product.source.as_deref(), Some("product-override"));
+        assert_eq!(
+            product.content.as_deref(),
+            Some("product-only comment template")
+        );
+
+        // The strip is the caller's own target only: another target's prefix is not a template
+        // path, and traversal stays refused however it is spelled.
+        let err = get_template(
+            &repo,
+            "rust-backend",
+            "kotlin-app/code-structures/x.toml",
+            true,
+        )
+        .expect_err("another target's prefix");
+        assert!(matches!(err, HachiError::NotFound(_)), "{err}");
+        for escape in [
+            "rust-backend/../../etc/passwd",
+            "rust-backend//etc/passwd",
+            "./rust-backend/../secret",
+        ] {
+            assert!(
+                get_template(&repo, "rust-backend", escape, true).is_err(),
+                "escape '{escape}' was served"
+            );
+        }
+        // A caller-supplied paths keeps working exactly as before.
+        let plain = get_template(
+            &repo,
+            "rust-backend",
+            "code-structures/rust/modules/domain/events.toml",
+            true,
+        )
+        .expect("plain path");
+        assert_eq!(plain.resolved_path.as_deref(), Some(template_rel));
         fs::remove_dir_all(&base).expect("cleanup");
     }
 }

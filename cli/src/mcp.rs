@@ -467,6 +467,27 @@ impl McpServer {
                 ))),
             }
         };
+        // An optional whole-number argument at least `min`; the schemas advertise no `null`.
+        let opt_uint = |key: &str, min: u64| -> std::result::Result<Option<usize>, ToolCallError> {
+            match args.get(key) {
+                None => Ok(None),
+                Some(Value::Number(n)) => match n.as_u64() {
+                    Some(value) if value >= min => {
+                        Ok(Some(usize::try_from(value).map_err(|_| {
+                            ToolCallError::InvalidParams(format!(
+                                "argument '{key}' for tool '{name}' is too large"
+                            ))
+                        })?))
+                    }
+                    _ => Err(ToolCallError::InvalidParams(format!(
+                        "argument '{key}' for tool '{name}' must be an integer at least {min} when present"
+                    ))),
+                },
+                Some(_) => Err(ToolCallError::InvalidParams(format!(
+                    "argument '{key}' for tool '{name}' must be an integer when present"
+                ))),
+            }
+        };
 
         let offline = self.offline;
 
@@ -482,8 +503,13 @@ impl McpServer {
                 } else {
                     None
                 };
-                let category = opt_str("category")?;
-                let res = query::list_rules(repo_path()?, target, category, offline)
+                let filter = query::RuleListFilter {
+                    category: opt_str("category")?,
+                    query: opt_str("query")?,
+                    offset: opt_uint("offset", 0)?,
+                    limit: opt_uint("limit", 1)?,
+                };
+                let res = query::list_rules(repo_path()?, target, &filter, offline)
                     .map_err(ToolCallError::ToolError)?;
                 to_pretty_json(&res)
             }
@@ -520,7 +546,11 @@ impl McpServer {
             }
             "hachi_get_compliance_checklist" => {
                 let target = req_str("target")?;
-                let res = query::get_compliance_checklist(repo_path()?, target, offline)
+                let filter = query::ComplianceFilter {
+                    category: opt_str("category")?,
+                    query: opt_str("query")?,
+                };
+                let res = query::get_compliance_checklist(repo_path()?, target, &filter, offline)
                     .map_err(ToolCallError::ToolError)?;
                 to_pretty_json(&res)
             }
@@ -858,11 +888,18 @@ pub fn handle_message(msg: &Value, offline: bool) -> Option<Value> {
 fn allowed_keys_for_tool(name: &str) -> Option<&'static [&'static str]> {
     match name {
         "hachi_project_context" => Some(&["repo_path"]),
-        "hachi_list_rules" => Some(&["repo_path", "target", "category"]),
+        "hachi_list_rules" => Some(&[
+            "repo_path",
+            "target",
+            "category",
+            "query",
+            "limit",
+            "offset",
+        ]),
         "hachi_get_rule" => Some(&["repo_path", "target", "rule_id"]),
         "hachi_get_folder_structure" => Some(&["repo_path", "target", "category"]),
         "hachi_get_template" => Some(&["repo_path", "target", "path"]),
-        "hachi_get_compliance_checklist" => Some(&["repo_path", "target"]),
+        "hachi_get_compliance_checklist" => Some(&["repo_path", "target", "category", "query"]),
         "hachi_run_gates" => Some(&["repo_path", "gate"]),
         _ => None,
     }
@@ -910,7 +947,7 @@ pub fn tool_definitions(offline: bool) -> Value {
         },
         {
             "name": "hachi_list_rules",
-            "description": "List design rules (including product/overrides/<target>/ rules) scoped strictly to the repository's active targets (plus _cross_target), optionally filtered by target and/or category.",
+            "description": "List design rules (including product/overrides/<target>/ rules) scoped strictly to the repository's active targets (plus _cross_target), optionally filtered by target, category and free-text query, and paged with limit/offset. The answer carries total (every match), returned (this page's count) and has_more, so a client can page through large listings with offset += returned instead of ingesting every rule at once.",
             "annotations": query,
             "inputSchema": {
                 "type": "object",
@@ -926,6 +963,20 @@ pub fn tool_definitions(offline: bool) -> Value {
                     "category": {
                         "type": "string",
                         "description": "Optional category or folder substring filter (e.g. 'organization', 'contracts', 'security', 'naming')."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring searched across each rule's rule_id, name, category, path and raw TOML text (e.g. 'domain-events', 'event_id')."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional maximum number of rules to return (at least 1; omit to return every matching rule)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional number of matching rules to skip before the page (at least 0; defaults to 0). Page on with offset += returned while has_more is true."
                     }
                 },
                 "required": ["repo_path"],
@@ -1006,7 +1057,7 @@ pub fn tool_definitions(offline: bool) -> Value {
         },
         {
             "name": "hachi_get_compliance_checklist",
-            "description": "Return the LLM compliance prompt checklists for an active target plus any product/compliance/<target>.md rows.",
+            "description": "Return the LLM compliance prompt checklists for an active target plus any product/compliance/<target>.md rows. Pass category and/or query to narrow a large checklist to the matching markdown sections and table rows instead of ingesting it whole.",
             "annotations": query,
             "inputSchema": {
                 "type": "object",
@@ -1018,6 +1069,14 @@ pub fn tool_definitions(offline: bool) -> Value {
                     "target": {
                         "type": "string",
                         "description": "Active target ID."
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring: keep only markdown sections whose heading or text holds it (e.g. 'organization', 'Scan Roots')."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring: keep only markdown table rows that hold it, with their table header and separator row (e.g. a rule_id such as 'domain-events')."
                     }
                 },
                 "required": ["repo_path", "target"],

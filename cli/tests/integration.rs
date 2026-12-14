@@ -10069,3 +10069,481 @@ fn init_copies_many_directories_under_a_small_descriptor_limit() {
     assert!(cfg.join("hachi.toml").is_file());
     assert!(!cfg.join(".hachi-init-incomplete").exists());
 }
+
+/// A legacy-subtree consumer holding the six design rules and two compliance documents the
+/// query UX tests list, search, page and filter.
+fn write_query_ux_app(app: &Path) {
+    write_legacy_app(app, &[]);
+    let config = app.join(".code-generation-config");
+    let stack = config.join("stack");
+    for (rel, body) in [
+        (
+            "rust-backend/design-rules/contracts/domain-events.toml",
+            "[metadata]\nrule_id = \"domain-events\"\ncategory = \"contracts\"\nseverity = \"error\"\nversion = \"1.0.0\"\n[rule]\nname = \"Domain events carry event_id\"\npayload = \"every emitted event carries an event_id field\"\n",
+        ),
+        (
+            "rust-backend/design-rules/organization/layers.toml",
+            "[metadata]\nrule_id = \"backend-layers\"\ncategory = \"organization\"\nseverity = \"error\"\nversion = \"1.0.0\"\n[rule]\nname = \"Backend four layers\"\n",
+        ),
+        (
+            "rust-backend/design-rules/organization/naming/casing.toml",
+            "[metadata]\nrule_id = \"rust-casing\"\ncategory = \"organization\"\nseverity = \"error\"\nversion = \"1.0.0\"\n[rule]\nname = \"Rust naming\"\n",
+        ),
+        (
+            "rust-backend/design-rules/security/secrets.toml",
+            "[metadata]\nrule_id = \"no-secrets\"\ncategory = \"security\"\nseverity = \"error\"\nversion = \"1.0.0\"\n[rule]\nname = \"No secrets in source\"\n",
+        ),
+        (
+            "rust-backend/design-rules/security/audit.toml",
+            "[metadata]\nrule_id = \"audit-log\"\ncategory = \"security\"\nseverity = \"warning\"\nversion = \"1.0.0\"\n[rule]\nname = \"Audit log\"\n",
+        ),
+        (
+            "_cross_target/design-rules/organization/monorepo-layout.toml",
+            "[metadata]\nrule_id = \"monorepo-layout\"\ncategory = \"cross-target\"\nseverity = \"error\"\nversion = \"1.0.0\"\n[rule]\nname = \"Monorepo layout\"\n",
+        ),
+    ] {
+        write_file(&stack.join(rel), body);
+    }
+    write_file(
+        &stack.join(
+            "rust-backend/compliance-test-prompts-for-llm-agent/design-rules-compliance-prompts.md",
+        ),
+        "# Design Rules Compliance Checks\n\nUse these prompts to check the workspace.\n\n## Organization\n\nLayout guidance for every crate.\n\n| Rule ID | Description |\n|---|---|\n| backend-layers | Backend four layers |\n| rust-casing | Snake case identifiers |\n\n## Security\n\nSecret handling.\n\n| Rule ID | Description |\n|---|---|\n| no-secrets | No secrets in source |\n| audit-log | Audit log entries |\n",
+    );
+    write_file(
+        &config.join("product/compliance/rust-backend.md"),
+        "# Product rust-backend compliance\n\n| Rule ID | Description |\n|---|---|\n| product-audit-log | Product audit logging policy |\n",
+    );
+    write_file(
+        &stack.join("rust-backend/code-structures/rust/modules/domain/events.toml"),
+        "schema_version = 2\n[template]\nname = \"domain events\"\n",
+    );
+}
+
+#[test]
+fn mcp_list_rules_searches_pages_and_validates_its_new_arguments() {
+    let tmp = TempDir::new("mcp-query-ux-list");
+    let app = tmp.path().join("app");
+    write_query_ux_app(&app);
+    let repo = app.display().to_string();
+    let mut session = McpSession::spawn(|_| {});
+    let call = |session: &mut McpSession, mut args: serde_json::Map<String, Value>| {
+        args.insert("repo_path".to_string(), json!(repo));
+        tool_payload(&session.call("hachi_list_rules", Value::Object(args)))
+    };
+    let search = |session: &mut McpSession, query: &str| {
+        let mut args = serde_json::Map::new();
+        args.insert("target".to_string(), json!("rust-backend"));
+        args.insert("query".to_string(), json!(query));
+        call(session, args)
+    };
+
+    // A `query` searches rule_id, name, category, path and the raw TOML text.
+    for (query, expected) in [
+        ("domain-events", "domain-events"),
+        ("EVENT_ID", "domain-events"),
+        ("audit LOG", "audit-log"),
+        ("naming/casing", "rust-casing"),
+        ("event_id", "domain-events"),
+    ] {
+        let listed = search(&mut session, query);
+        let ids: Vec<&str> = listed["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .filter_map(|rule| rule["rule_id"].as_str())
+            .collect();
+        assert_eq!(ids, [expected], "query '{query}': {listed}");
+        assert_eq!(listed["total"], 1, "{listed}");
+        assert_eq!(listed["returned"], 1, "{listed}");
+        assert_eq!(listed["has_more"], false, "{listed}");
+        assert_eq!(listed["filter_query"], query, "{listed}");
+    }
+    // With no target filter the search spans every active target, the arbiter included.
+    let cross = tool_payload(&session.call(
+        "hachi_list_rules",
+        json!({ "repo_path": repo, "query": "monorepo" }),
+    ));
+    assert_eq!(cross["rules"][0]["rule_id"], "monorepo-layout", "{cross}");
+    assert_eq!(cross["total"], 1, "{cross}");
+
+    // `limit`/`offset` page the searched set and say whether more follow.
+    let mut paged = Vec::new();
+    for offset in [0, 2, 4] {
+        let mut args = serde_json::Map::new();
+        args.insert("target".to_string(), json!("rust-backend"));
+        args.insert("limit".to_string(), json!(2));
+        args.insert("offset".to_string(), json!(offset));
+        let page = call(&mut session, args);
+        let expected = (5 - offset).min(2);
+        assert_eq!(page["returned"], expected, "offset {offset}: {page}");
+        assert_eq!(page["total"], 5, "offset {offset}: {page}");
+        assert_eq!(
+            page["has_more"],
+            offset + expected < 5,
+            "offset {offset}: {page}"
+        );
+        assert_eq!(
+            page["rules"].as_array().expect("rules").len(),
+            expected,
+            "offset {offset}: {page}"
+        );
+        paged.extend(
+            page["rules"]
+                .as_array()
+                .expect("rules")
+                .iter()
+                .map(|rule| rule["rule_id"].as_str().unwrap().to_string()),
+        );
+    }
+    // The target-scoped listing holds the five rust-backend rules only (the _cross_target rule
+    // is outside the target), and the pages partition them with no repeats.
+    let mut sorted = paged.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        paged.len(),
+        "a page repeated a rule: {paged:?}"
+    );
+    assert_eq!(paged.len(), 5, "{paged:?}");
+    assert!(!paged.contains(&"monorepo-layout".to_string()), "{paged:?}");
+
+    // A query and paging compose, and the page is drawn from the searched set.
+    let mut args = serde_json::Map::new();
+    args.insert("target".to_string(), json!("rust-backend"));
+    args.insert("query".to_string(), json!("organization"));
+    args.insert("limit".to_string(), json!(1));
+    let page = call(&mut session, args);
+    assert_eq!(page["total"], 2, "{page}");
+    assert_eq!(page["returned"], 1, "{page}");
+    assert_eq!(page["has_more"], true, "{page}");
+
+    // The unpaged answer keeps its old shape: total and rules, with returned/has_more added.
+    let mut args = serde_json::Map::new();
+    args.insert("target".to_string(), json!("rust-backend"));
+    let whole = call(&mut session, args);
+    assert_eq!(whole["total"], 5, "{whole}");
+    assert_eq!(whole["returned"], 5, "{whole}");
+    assert_eq!(whole["has_more"], false, "{whole}");
+    assert!(whole.get("filter_query").is_none(), "{whole}");
+
+    // Invalid numeric arguments are refused, never silently treated as no page.
+    for (key, value) in [
+        ("limit", json!(0)),
+        ("limit", json!(-1)),
+        ("limit", json!(1.5)),
+        ("limit", json!("2")),
+        ("limit", Value::Null),
+        ("offset", json!(-2)),
+        ("offset", json!(0.5)),
+        ("offset", json!("0")),
+        ("offset", Value::Null),
+    ] {
+        let mut args = serde_json::Map::new();
+        args.insert("target".to_string(), json!("rust-backend"));
+        args.insert(key.to_string(), value.clone());
+        let refused = session.call(
+            "hachi_list_rules",
+            Value::Object({
+                let mut obj = args;
+                obj.insert("repo_path".to_string(), json!(repo));
+                obj
+            }),
+        );
+        assert_eq!(
+            refused["result"]["isError"], true,
+            "accepted {key}={value}: {refused}"
+        );
+        assert!(
+            tool_text(&refused).contains(key),
+            "{key}={value}: {refused}"
+        );
+    }
+    let typo = session.call(
+        "hachi_list_rules",
+        json!({ "repo_path": repo, "queryy": "x" }),
+    );
+    assert_eq!(typo["result"]["isError"], true, "{typo}");
+
+    // The tool's schema and description advertise the new arguments.
+    let tools = session.request(json!({ "jsonrpc": "2.0", "id": 99, "method": "tools/list" }));
+    let list_schema = tools["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["name"] == "hachi_list_rules")
+        .expect("hachi_list_rules");
+    let properties = list_schema["inputSchema"]["properties"]
+        .as_object()
+        .expect("properties");
+    for key in ["query", "limit", "offset"] {
+        assert!(properties.contains_key(key), "missing {key}: {list_schema}");
+    }
+    assert_eq!(properties["limit"]["minimum"], 1, "{list_schema}");
+    assert_eq!(properties["offset"]["minimum"], 0, "{list_schema}");
+    assert!(
+        list_schema["description"]
+            .as_str()
+            .unwrap()
+            .contains("has_more"),
+        "{list_schema}"
+    );
+    session.finish();
+}
+
+#[test]
+fn mcp_list_rules_warns_about_a_malformed_rule_and_lookup_reports_it() {
+    let tmp = TempDir::new("mcp-query-ux-malformed");
+    let app = tmp.path().join("app");
+    write_query_ux_app(&app);
+    let rules = app.join(".code-generation-config/stack/rust-backend/design-rules");
+    write_file(
+        &rules.join("contracts/broken.toml"),
+        "[metadata]\nrule_id = \"broken\n",
+    );
+    let repo = app.display().to_string();
+    let mut session = McpSession::spawn(|_| {});
+
+    let listed = tool_payload(&session.call(
+        "hachi_list_rules",
+        json!({ "repo_path": repo, "target": "rust-backend" }),
+    ));
+    assert_eq!(listed["total"], 5, "{listed}");
+    let warnings = listed["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|warning| {
+            warning.as_str().unwrap().contains("contracts/broken.toml")
+                && warning.as_str().unwrap().contains("not valid TOML")
+        }),
+        "{warnings:?}"
+    );
+
+    let lookup = session.call(
+        "hachi_get_rule",
+        json!({ "repo_path": repo, "target": "rust-backend", "rule_id": "broken" }),
+    );
+    assert_eq!(lookup["result"]["isError"], true, "{lookup}");
+    assert!(
+        tool_text(&lookup).contains("contracts/broken.toml")
+            && tool_text(&lookup).contains("not valid TOML"),
+        "{lookup}"
+    );
+    // A missing rule still says it is missing.
+    let missing = session.call(
+        "hachi_get_rule",
+        json!({ "repo_path": repo, "target": "rust-backend", "rule_id": "absent" }),
+    );
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    assert!(tool_text(&missing).contains("not found"), "{missing}");
+    session.finish();
+}
+
+#[test]
+fn mcp_compliance_checklist_narrows_sections_and_rows() {
+    let tmp = TempDir::new("mcp-query-ux-compliance");
+    let app = tmp.path().join("app");
+    write_query_ux_app(&app);
+    let repo = app.display().to_string();
+    let mut session = McpSession::spawn(|_| {});
+
+    // The whole checklist (and its old answer shape) without filters.
+    let whole = tool_payload(&session.call(
+        "hachi_get_compliance_checklist",
+        json!({ "repo_path": repo, "target": "rust-backend" }),
+    ));
+    assert_eq!(whole["documents"].as_array().unwrap().len(), 2, "{whole}");
+    assert!(whole.get("filter_category").is_none(), "{whole}");
+    assert!(whole.get("filter_query").is_none(), "{whole}");
+    let full_content = whole["documents"][0]["content"].as_str().unwrap();
+    assert!(full_content.contains("## Security"), "{whole}");
+    assert!(full_content.contains("| no-secrets |"), "{whole}");
+
+    // A category keeps only the matching markdown sections.
+    let by_category = tool_payload(&session.call(
+        "hachi_get_compliance_checklist",
+        json!({ "repo_path": repo, "target": "rust-backend", "category": "Organization" }),
+    ));
+    assert_eq!(
+        by_category["filter_category"], "Organization",
+        "{by_category}"
+    );
+    let content = by_category["documents"][0]["content"].as_str().unwrap();
+    assert!(content.contains("## Organization"), "{content}");
+    assert!(content.contains("| backend-layers |"), "{content}");
+    assert!(!content.contains("## Security"), "{content}");
+    assert!(!content.contains("| no-secrets |"), "{content}");
+
+    // A query keeps only the matching rows with their header and separator.
+    let by_query = tool_payload(&session.call(
+        "hachi_get_compliance_checklist",
+        json!({ "repo_path": repo, "target": "rust-backend", "query": "AUDIT" }),
+    ));
+    let content = by_query["documents"][0]["content"].as_str().unwrap();
+    assert!(content.contains("| Rule ID | Description |"), "{content}");
+    assert!(content.contains("|---|---|"), "{content}");
+    assert!(content.contains("| audit-log |"), "{content}");
+    assert!(!content.contains("| no-secrets |"), "{content}");
+    assert!(!content.contains("| backend-layers |"), "{content}");
+    // The product document's row matched too.
+    assert!(
+        by_query["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|doc| doc["source"] == "product"),
+        "{by_query}"
+    );
+
+    // Both fields compose, and a filter matching nothing is a tool error naming it.
+    let both = tool_payload(&session.call(
+        "hachi_get_compliance_checklist",
+        json!({ "repo_path": repo, "target": "rust-backend", "category": "security", "query": "audit-log" }),
+    ));
+    let content = both["documents"][0]["content"].as_str().unwrap();
+    assert!(content.contains("## Security"), "{content}");
+    assert!(!content.contains("| no-secrets |"), "{content}");
+    let none = session.call(
+        "hachi_get_compliance_checklist",
+        json!({ "repo_path": repo, "target": "rust-backend", "category": "no-such-section" }),
+    );
+    assert_eq!(none["result"]["isError"], true, "{none}");
+    assert!(
+        tool_text(&none).contains("category 'no-such-section'"),
+        "{none}"
+    );
+
+    // The schema advertises both filters.
+    let tools = session.request(json!({ "jsonrpc": "2.0", "id": 99, "method": "tools/list" }));
+    let schema = tools["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["name"] == "hachi_get_compliance_checklist")
+        .expect("hachi_get_compliance_checklist");
+    let properties = schema["inputSchema"]["properties"]
+        .as_object()
+        .expect("properties");
+    assert!(properties.contains_key("category"), "{schema}");
+    assert!(properties.contains_key("query"), "{schema}");
+    session.finish();
+}
+
+#[test]
+fn mcp_get_template_round_trips_its_resolved_path() {
+    let tmp = TempDir::new("mcp-query-ux-template");
+    let app = tmp.path().join("app");
+    write_query_ux_app(&app);
+    let repo = app.display().to_string();
+    let mut session = McpSession::spawn(|_| {});
+
+    let first = tool_payload(&session.call(
+        "hachi_get_template",
+        json!({ "repo_path": repo, "target": "rust-backend", "path": "code-structures/rust/modules/domain/events.toml" }),
+    ));
+    let resolved = first["resolved_path"]
+        .as_str()
+        .expect("resolved path")
+        .to_string();
+    assert_eq!(
+        resolved,
+        "rust-backend/code-structures/rust/modules/domain/events.toml"
+    );
+    let again = tool_payload(&session.call(
+        "hachi_get_template",
+        json!({ "repo_path": repo, "target": "rust-backend", "path": resolved }),
+    ));
+    assert_eq!(again["content"], first["content"], "{again}");
+    assert_eq!(again["resolved_path"], first["resolved_path"], "{again}");
+
+    // Another target's prefix and any traversal are still refused.
+    let other = session.call(
+        "hachi_get_template",
+        json!({ "repo_path": repo, "target": "rust-backend", "path": "kotlin-app/code-structures/x.toml" }),
+    );
+    assert_eq!(other["result"]["isError"], true, "{other}");
+    let escape = session.call(
+        "hachi_get_template",
+        json!({ "repo_path": repo, "target": "rust-backend", "path": "rust-backend/../../etc/passwd" }),
+    );
+    assert_eq!(escape["result"]["isError"], true, "{escape}");
+    assert!(tool_text(&escape).contains("traversal"), "{escape}");
+    session.finish();
+}
+
+#[test]
+fn mcp_help_states_the_command_reads_no_repository_and_commands_keep_repo_dir() {
+    let help = Command::new(hachi_bin())
+        .args(["mcp", "--help"])
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run hachi mcp --help");
+    assert!(help.status.success());
+    let text = String::from_utf8_lossy(&help.stdout);
+    // No repository option is offered on `mcp`, in either spelling.
+    assert!(!text.contains("--repo-dir"), "{text}");
+    assert!(!text.contains("--offline"), "{text}");
+    assert!(text.contains("repo_path"), "{text}");
+
+    // The commands that read a repository still document --repo-dir, and its old placement
+    // before the subcommand is still accepted (with no other argument this is a usage error,
+    // which proves the flag parsed and the command was reached).
+    for command in ["init", "fetch", "check", "boundaries", "rename"] {
+        let out = Command::new(hachi_bin())
+            .args([command, "--help"])
+            .output()
+            .expect("run command --help");
+        assert!(out.status.success(), "{command} --help failed");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("--repo-dir"), "{command}: {text}");
+    }
+    let tmp = TempDir::new("cli-repo-dir-placement");
+    let plain = tmp.path().join("plain");
+    fs::create_dir_all(&plain).expect("mkdir plain");
+    let before = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&plain)
+        .arg("boundaries")
+        .env_remove("HACHI_LOCAL_PATH")
+        .env_remove("HACHI_OFFLINE")
+        .output()
+        .expect("run --repo-dir before");
+    let after = Command::new(hachi_bin())
+        .arg("boundaries")
+        .args(["--repo-dir"])
+        .arg(&plain)
+        .env_remove("HACHI_LOCAL_PATH")
+        .env_remove("HACHI_OFFLINE")
+        .output()
+        .expect("run --repo-dir after");
+    assert_eq!(
+        before.status.success(),
+        after.status.success(),
+        "before: {} after: {}",
+        String::from_utf8_lossy(&before.stderr),
+        String::from_utf8_lossy(&after.stderr)
+    );
+    // Both placements reached the same repository: neither is a usage error.
+    for out in [&before, &after] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("unexpected argument"), "{stderr}");
+    }
+
+    // `mcp` accepts the global --repo-dir for compatibility, and its own help never lists it.
+    for args in [
+        vec!["--repo-dir", "/tmp", "mcp", "--help"],
+        vec!["mcp", "--repo-dir", "/tmp", "--help"],
+    ] {
+        let out = Command::new(hachi_bin())
+            .args(&args)
+            .env_remove("HACHI_LOCAL_PATH")
+            .output()
+            .expect("run mcp --help with --repo-dir");
+        assert!(out.status.success(), "{args:?} failed");
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("--repo-dir"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
