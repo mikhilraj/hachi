@@ -17,7 +17,7 @@ The test-support library in the desktop/tests package. FakeCore implements CoreP
 it returns a recorded outcome or a CoreError, records every call in order and can emit an event
 through the sink; its first shutdown drains every tracked pending id, emitting one SHUT_DOWN
 OperationFailed per id after releasing its lock, and every later operational call answers SHUT_DOWN.
-FakeKeyStore returns a fixed 32-byte key or KeyringUnavailable; FakeNotifier records title, body
+FakeKeyStore models an empty, seeded or unavailable store. FakeNotifier records title, body
 and route, can answer NotificationRefused and hands out queued activation routes once each, in
 order; FakeStartup starts disabled and records the three calls; FakeSingleInstance reports the
 first or second role, queues forwarded launches and records release; TempDirs claims a fresh root
@@ -100,9 +100,9 @@ type = "Mutex<VecDeque<String>>"
 description = "FakeNotifier's queued activation routes; on_activated pops the oldest, so each route is returned once and an empty queue answers None"
 
 [[fields.common]]
-name = "key"
-type = "[u8; 32]"
-description = "FakeKeyStore's fixed key; the test asserts the caller zeroizes and never logs it"
+name = "state"
+type = "Mutex<KeyState>"
+description = "FakeKeyStore records calls and updates the optional synthetic key under one lock. Store availability is independent of the entry."
 
 [[fields.common]]
 name = "next"
@@ -787,9 +787,8 @@ impl CorePort for FakeCore {
 }
 
 /*
-Purpose: FakeKeyStore is the one KeyStore double. It returns a fixed 32-byte key or
-KeyringUnavailable, records read, generate and delete, and never writes a file. A test asserts the
-caller zeroizes the key and never logs it.
+Purpose: FakeKeyStore models one in-memory credential. An available store can be empty or
+seeded. An unavailable store rejects every operation. Record only operation names, never bytes.
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -801,84 +800,95 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 pub struct FakeKeyStore {
-    /// The fixed key every read returns.
-    key: [u8; 32],
+    /// Independent of whether the entry exists.
+    available: bool,
 
-    /// Whether the fake reports a missing keyring.
-    unavailable: bool,
+    /// Keep entry changes and recorded calls in the same order.
+    state: Mutex<KeyState>,
+}
 
-    /// The recorded operations, in order.
-    calls: Mutex<Vec<String>>,
+/// Synthetic credential and call history for one test.
+struct KeyState {
+    key: Option<[u8; 32]>,
+    generation: u8,
+    calls: Vec<String>,
+}
+
+impl KeyState {
+    /// A competing creator keeps the entry it stored first.
+    fn generate_if_empty(&mut self) -> [u8; 32] {
+        if let Some(key) = self.key {
+            return key;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let key = [self.generation; 32];
+        self.key = Some(key);
+        key
+    }
 }
 
 impl FakeKeyStore {
-    /// A working store with a fixed, obviously synthetic key.
+    /// An accessible keyring before the first launch.
+    pub fn empty() -> Arc<Self> {
+        Self::new(true, None)
+    }
+
+    /// A working store with one synthetic key.
     pub fn with_key(key: [u8; 32]) -> Arc<Self> {
+        Self::new(true, Some(key))
+    }
+
+    /// A missing, locked or denied keyring.
+    pub fn unavailable() -> Arc<Self> {
+        Self::new(false, None)
+    }
+
+    fn new(available: bool, key: Option<[u8; 32]>) -> Arc<Self> {
         Arc::new(Self {
-            key,
-            unavailable: false,
-            calls: Mutex::new(Vec::new()),
+            available,
+            state: Mutex::new(KeyState {
+                key,
+                generation: key.map_or(0, |bytes| bytes[0]),
+                calls: Vec::new(),
+            }),
         })
     }
 
-    /// A store that reports PlatformError::KeyringUnavailable.
-    pub fn unavailable() -> Arc<Self> {
-        Arc::new(Self {
-            key: [0u8; 32],
-            unavailable: true,
-            calls: Mutex::new(Vec::new()),
-        })
+    /// Record even failed attempts. No operation can turn an outage into an empty entry.
+    fn record(&self, call: &str) -> Result<std::sync::MutexGuard<'_, KeyState>, PlatformError> {
+        let mut state = self.state.lock().expect("fake keyring");
+        state.calls.push(call.to_owned());
+        if !self.available {
+            return Err(PlatformError::KeyringUnavailable);
+        }
+        Ok(state)
     }
 
     /// Returns the recorded keyring calls in order.
     pub fn calls(&self) -> Vec<String> {
-        self.calls.lock().expect("fake keyring calls").clone()
+        self.state.lock().expect("fake keyring").calls.clone()
     }
 }
 
 impl KeyStore for FakeKeyStore {
-    /// Returns the fixed key, or KeyringUnavailable when the fake was built that way.
     fn read_or_generate(&self, _service: &str, _account: &str) -> Result<[u8; 32], PlatformError> {
-        self.calls
-            .lock()
-            .expect("fake keyring calls")
-            .push("read_or_generate".to_owned());
-        if self.unavailable {
-            return Err(PlatformError::KeyringUnavailable);
+        let mut state = self.record("read_or_generate")?;
+        if state.key.is_none() {
+            state.calls.push("generate".to_owned());
         }
-        Ok(self.key)
+        Ok(state.generate_if_empty())
     }
 
-    /// Reads the fixed key; a missing entry is modeled by the unavailable fake.
     fn read(&self, _service: &str, _account: &str) -> Result<Option<[u8; 32]>, PlatformError> {
-        self.calls
-            .lock()
-            .expect("fake keyring calls")
-            .push("read".to_owned());
-        if self.unavailable {
-            return Ok(None);
-        }
-        Ok(Some(self.key))
+        Ok(self.record("read")?.key)
     }
 
-    /// Generates the fixed key; no file and no OS CSPRNG is touched.
     fn generate(&self, _service: &str, _account: &str) -> Result<[u8; 32], PlatformError> {
-        self.calls
-            .lock()
-            .expect("fake keyring calls")
-            .push("generate".to_owned());
-        if self.unavailable {
-            return Err(PlatformError::KeyringUnavailable);
-        }
-        Ok(self.key)
+        Ok(self.record("generate")?.generate_if_empty())
     }
 
-    /// Records the delete; it never touches a real credential.
     fn delete(&self, _service: &str, _account: &str) -> Result<(), PlatformError> {
-        self.calls
-            .lock()
-            .expect("fake keyring calls")
-            .push("delete".to_owned());
+        self.record("delete")?.key = None;
         Ok(())
     }
 }
@@ -1258,7 +1268,7 @@ check = """
 - Does FakeNotifier return each queued activation route once, in order, then None?
 - Does TempDirs::new claim its root with create_dir (retrying on AlreadyExists) before it builds the cleanup guard, create the four directories and return a creation failure?
 - Can the test emit a completion through the installed EventSink?
-- Does FakeKeyStore return a fixed key or KeyringUnavailable, with no file?
+- Does FakeKeyStore generate once on first use, preserve the entry until reset and reject every operation on an unavailable store?
 - Does FakeStartup start disabled and record the three calls?
 - Does FakeSingleInstance report the role and record release without an OS primitive?
 - Does any test touch the real keyring, a real notification or a real autostart entry?

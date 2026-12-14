@@ -19,7 +19,7 @@ SingleInstance and Paths, registers AppState and the generate_handler! list of a
 commands, configures Tauri.toml's tray and main window in the setup hook and only then starts the
 single-instance and notification-activation listeners (each logs a failed poll and retries), enters
 the RunEvent loop and owns shutdown. It calls state.shutdown_core(), bounds the wait for retained
-native notices, reports evictions and expiries through try_log and flushes the log. After either
+native notices, uses try_log for losses and bounds the final flush. After either
 deadline the flush runs off the exit thread after the last notice attempt. The exit thread removes
 the tray, drops ProcessGuards and detaches the UiChannel. The last CoreHandle drop runs _free.
 Its UiChannel keeps the latest update requirement and a FIFO of all other events until the
@@ -170,13 +170,13 @@ description = "ExitRequested { code: None, .. } puts the window away through win
 name = "shutdown"
 visibility = "private"
 signature = "fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiChannel)"
-description = "Calls state.shutdown_core(), then UiChannel::finish_native. Native admission closes immediately on shutdown_core returning Drained or after the bounded wait on DeadlineExpired. NativeDrain reports the eviction count independently of unfinished work. Evictions and both deadline expiries use try_log. With no expiry, flush_log runs here. On either expiry, defer_flush hands it to the notice worker at exit or schedules it off-thread if the worker already finished. The pump keeps its own flush behind its last line. Remove the tray, drop ProcessGuards and detach the UiChannel on exit. The last CoreHandle drop runs _free"
+description = "Calls state.shutdown_core(), then UiChannel::finish_native. Native admission closes immediately on shutdown_core returning Drained or after the bounded wait on DeadlineExpired. NativeDrain reports the eviction count independently of unfinished work. Evictions and both deadline expiries use try_log. With no expiry, flush_log runs here with no capacity wait and at most two bounded reply waits. On either expiry, defer_flush hands it to the notice worker at exit or schedules it off-thread if the worker already finished. The pump keeps its own flush behind its last line. Remove the tray, drop ProcessGuards and detach the UiChannel on exit. The last CoreHandle drop runs _free"
 
 [[methods.common]]
 name = "flush_log"
 visibility = "private"
 signature = "fn flush_log(log: &dyn ShellLog)"
-description = "Flushes the one log after a drained shutdown, and behind the pump's last line through ShellLogSink::flush; on LogFlushError it records one best-effort diagnostic line (the writer thread has reported that flush by then) and flushes once more, so the pump's failed final flush is recorded even when the composition root's flush later succeeds or never runs; the process exits either way"
+description = "The pump calls flush_log after its last line. Shutdown calls it after the last notice diagnostic. On LogFlushError each offers one best-effort diagnostic through try_log and retries the bounded flush once."
 
 [[methods.common]]
 name = "log_lifecycle"
@@ -1469,11 +1469,11 @@ fn forward_second_launch() -> Result<(), Box<dyn Error>> {
     platform::single_instance::forward(&launch).map_err(Into::into)
 }
 
-/// Flushes the one log at shutdown. A failed flush is recorded once as a best-effort line, after
-/// the writer thread has reported that flush, and flushed once more; the process exits either way.
+/// Each attempt only tries to enqueue and waits at most LOG_FLUSH_TIMEOUT for a reply.
+/// Offer one diagnostic before the single retry, even if the channel is full.
 fn flush_log(log: &dyn ShellLog) {
     if log.flush().is_err() {
-        log.log(ShellLogLine {
+        log.try_log(ShellLogLine {
             level: LogLevel::Error,
             action_kind: Some("log_flush".to_owned()),
             status: Some("failed".to_owned()),
@@ -1839,7 +1839,8 @@ NOTICE_DRAIN_TIMEOUT for retained notices and closes native admission before its
 It reports the number evicted independently of any unfinished work. Overflow and deadline
 diagnostics use try_log, which drops and counts a line if the writer channel is full.
 
-With both waits complete, shutdown flushes synchronously. After either expiry it hands the
+When both drains succeed, flush_log waits only for bounded replies after the last notice
+diagnostic, never for writer capacity. After either drain expiry shutdown hands the
 final flush to the notice worker or, if that worker already exited, to a blocking task. This
 orders flush_log after the last show_notice diagnostic without delaying tray removal or guard
 release. Only explicit shutdown owns this final flush. Releasing the last log reference never
@@ -1913,13 +1914,13 @@ check = """
 - Do notices, routes and later progress leave in one FIFO order with independent quotas, emitted by one thread at a time with no lock held across the IPC emit, is a failed emit retried with backoff while the document listens, with every later arrival waiting behind it until the retry succeeds, and within quota does only the current document's DELIVERY_ACK_NAME release a notice or a route?
 - Does a document that starts loading clear the listener report, so a notice or a route during a reload reaches the next document?
 - Do both listeners log a failed poll and retry it after the stop-aware wait, exiting only on shutdown or a closed adapter?
-- Is the shutdown order state.shutdown_core() -> finish_native (bounded; native admission closes at once when shutdown_core returned Drained and at the end of the bound otherwise, always before the verdict) -> state.log().flush() (when both drained; deferred until the last notice attempt returns after either expiry) -> remove tray -> drop ProcessGuards -> detach the UiChannel (never waiting on an emit in flight) -> _free on the last CoreHandle drop?
+- Is the shutdown order state.shutdown_core() -> finish_native (bounded; native admission closes at once when shutdown_core returned Drained and at the end of the bound otherwise, always before the verdict) -> bounded flush_log (when both drained; deferred until the last notice attempt returns after either expiry) -> remove tray -> drop ProcessGuards -> detach the UiChannel (never waiting on an emit in flight) -> _free on the last CoreHandle drop?
 - Does run() hand APP_VERSION, the binary's own CARGO_PKG_VERSION, to CabiConfig, AppState and the first hello, so no library crate's version reaches the UI or the SDK?
 - Is a second core refused with CORE_ALREADY_CREATED before a window exists?
 - Does a second launch forward args_os losslessly and return the forward error, never Ok(()) on a failed forward?
 - Is the single-instance listener started only by setup(), after the main window is ready?
 - Does try_log record startup, the checked core ABI version and each shutdown step through the flush decision?
-- Does flush_log record each failed flush once, including the pump's own failure?
+- Does flush_log use try_log once on failure and retry just once, including for the pump?
 - Are evictions counted even after the native queue empties, and are both drain expiries reported through try_log without delaying tray removal or guard release?
 - Does composition_root name no {c_prefix}_* symbol and no business rule?
 """
