@@ -10315,6 +10315,10 @@ fn mcp_list_rules_warns_about_a_malformed_rule_and_lookup_reports_it() {
         &rules.join("contracts/broken.toml"),
         &format!("private_value = \"hidden-{}\n", "x".repeat(1_900_000)),
     );
+    write_file(
+        &rules.join("contracts/duplicate.toml"),
+        "[private_marker]\n[private_marker]\n",
+    );
     let repo = app.display().to_string();
     let mut session = McpSession::spawn(|_| {});
 
@@ -10326,6 +10330,19 @@ fn mcp_list_rules_warns_about_a_malformed_rule_and_lookup_reports_it() {
     assert!(!listed.to_string().contains("hidden-"));
     assert!(listed.to_string().len() < 10_000);
     let warnings = listed["warnings"].as_array().expect("warnings");
+    assert!(!listed.to_string().contains("private_marker"));
+    assert!(warnings.iter().any(|warning| {
+        let message = warning.as_str().unwrap();
+        message.contains("contracts/duplicate.toml")
+            && message.contains("TOML syntax error at line 2")
+    }));
+    let duplicate = session.call(
+        "hachi_get_rule",
+        json!({ "repo_path": repo, "target": "rust-backend", "rule_id": "contracts/duplicate.toml" }),
+    );
+    assert_eq!(duplicate["result"]["isError"], true);
+    assert!(tool_text(&duplicate).contains("TOML syntax error at line 2"));
+    assert!(!duplicate.to_string().contains("private_marker"));
     assert!(
         warnings.iter().any(|warning| {
             warning.as_str().unwrap().contains("contracts/broken.toml")
@@ -10889,6 +10906,59 @@ fn cancelling_a_gate_kills_its_process_group_and_skips_the_response() {
     drop(stdin);
     let mut child = session.child.take().expect("child");
     assert!(child.wait().expect("wait mcp").success());
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_stack_resolution_stops_git_clone_and_fetch() {
+    use std::time::{Duration, Instant};
+
+    for version in ["main", "0123456789abcdef0123456789abcdef01234567"] {
+        let tmp = TempDir::new("cancel-fetch");
+        let app = tmp.path().join("app");
+        let cache = tmp.path().join("cache");
+        let marker = tmp.path().join("pid");
+        let transport = tmp.path().join("transport");
+        write_pin(&app, "ssh://example.invalid/stack.git", version);
+        // Exercise real Git with a local transport that never contacts a server.
+        write_file(&transport, "echo $$ > \"$TRANSPORT_PID\"\nexec sleep 30\n");
+        let (mut session, mut stdin, mut reader) = McpChild::spawn(|cmd| {
+            cmd.env("HACHI_CACHE_DIR", &cache)
+                .env("GIT_SSH_VARIANT", "ssh")
+                .env("GIT_SSH_COMMAND", "sh \"$TEST_TRANSPORT\"")
+                .env("TEST_TRANSPORT", &transport)
+                .env("TRANSPORT_PID", &marker);
+        });
+        mcp_handshake(&mut stdin, &mut reader);
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"hachi_run_gates","arguments":{"repo_path":app,"gate":"check"}}});
+        writeln!(stdin, "{call}").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(&marker)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Git transport did not start for {version}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let cancel =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+        writeln!(stdin, "{cancel}").unwrap();
+        assert!(
+            wait_until_dead(pid),
+            "Git transport survived cancellation for {version}"
+        );
+        drop(stdin);
+        assert!(session.child.take().unwrap().wait().unwrap().success());
+        assert!(read_mcp_line(&mut reader, Duration::ZERO).is_none());
+        assert_eq!(fs::read_dir(cache.join(".staging")).unwrap().count(), 0);
+    }
 }
 
 #[cfg(unix)]

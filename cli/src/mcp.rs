@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::error::{HachiError, Result};
-use crate::gates::CancelScope;
+use crate::proc::CancelScope;
 use crate::query;
 
 /// Most tool calls that may run at once. One more is refused with a JSON-RPC error instead of
@@ -310,7 +310,9 @@ impl McpServer {
         let hub = InFlight::default();
         let guard = match self.admit(msg, &hub) {
             Ok(guard) => guard,
-            Err(err) => return Some(err),
+            Err(err) => {
+                return serde_json::from_slice(&encode_response(&err, MAX_RESPONSE_BYTES)).ok();
+            }
         };
         let empty = CancelFlags::new();
         let flags = guard.as_ref().map_or(&empty, |guard| &guard.flags);
@@ -355,41 +357,9 @@ impl McpServer {
         in_batch: bool,
         flag: Option<&Arc<AtomicBool>>,
     ) -> Option<Value> {
-        let Some(obj) = msg.as_object() else {
-            return Some(jsonrpc_error(
-                Value::Null,
-                -32600,
-                "invalid request: JSON-RPC message must be a JSON object",
-            ));
-        };
-
-        let raw_id = obj.get("id");
-        if let Some(id_val) = raw_id
-            && !is_valid_request_id(id_val)
-        {
-            return Some(jsonrpc_error(
-                Value::Null,
-                -32600,
-                "invalid request: 'id' must be a string or integer",
-            ));
-        }
-
-        let err_id = raw_id.cloned().unwrap_or(Value::Null);
-
-        if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
-            return Some(jsonrpc_error(
-                err_id,
-                -32600,
-                "invalid request: 'jsonrpc' must be \"2.0\"",
-            ));
-        }
-
-        let Some(method) = obj.get("method").and_then(|v| v.as_str()) else {
-            return Some(jsonrpc_error(
-                err_id,
-                -32600,
-                "invalid request: 'method' must be a string",
-            ));
+        let (method, raw_id) = match request_parts(msg, in_batch) {
+            Ok(parts) => parts,
+            Err(err) => return Some(err),
         };
 
         // Per JSON-RPC 2.0, notifications omit `id` and never receive a response.
@@ -407,13 +377,6 @@ impl McpServer {
 
         match method {
             "initialize" => {
-                if in_batch {
-                    return Some(jsonrpc_error(
-                        id,
-                        -32600,
-                        "invalid request: 'initialize' must not be part of a JSON-RPC batch",
-                    ));
-                }
                 // The negotiated revision holds for the whole session.
                 if let Some(negotiated) = self.protocol_version {
                     return Some(jsonrpc_error(
@@ -424,7 +387,7 @@ impl McpServer {
                         ),
                     ));
                 }
-                let requested_version = match extract_object_params(obj.get("params"))
+                let requested_version = match extract_object_params(msg.get("params"))
                     .and_then(validate_initialize_params)
                 {
                     Ok(version) => version,
@@ -454,13 +417,13 @@ impl McpServer {
                 ))
             }
             "ping" => {
-                if let Err(msg) = extract_object_params(obj.get("params")) {
+                if let Err(msg) = extract_object_params(msg.get("params")) {
                     return Some(jsonrpc_error(id, -32602, msg));
                 }
                 Some(jsonrpc_ok(id, json!({})))
             }
             "tools/list" => {
-                let params = match extract_object_params(obj.get("params")) {
+                let params = match extract_object_params(msg.get("params")) {
                     Ok(params) => params,
                     Err(msg) => return Some(jsonrpc_error(id, -32602, msg)),
                 };
@@ -479,7 +442,7 @@ impl McpServer {
                 ))
             }
             "tools/call" => {
-                let params_obj = match extract_object_params(obj.get("params")) {
+                let params_obj = match extract_object_params(msg.get("params")) {
                     Ok(m) => m,
                     Err(msg) => return Some(jsonrpc_error(id, -32602, msg)),
                 };
@@ -851,6 +814,58 @@ fn empty_tool_args() -> &'static Map<String, Value> {
     EMPTY.get_or_init(Map::new)
 }
 
+/// Validate the envelope before deciding whether to answer, run a tool, or report saturation.
+fn request_parts(
+    msg: &Value,
+    in_batch: bool,
+) -> std::result::Result<(&str, Option<&Value>), Value> {
+    let Some(obj) = msg.as_object() else {
+        return Err(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "invalid request: JSON-RPC message must be a JSON object",
+        ));
+    };
+
+    let raw_id = obj.get("id");
+    if let Some(id_val) = raw_id
+        && !is_valid_request_id(id_val)
+    {
+        return Err(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "invalid request: 'id' must be a string or integer",
+        ));
+    }
+
+    let err_id = || raw_id.cloned().unwrap_or(Value::Null);
+
+    if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return Err(jsonrpc_error(
+            err_id(),
+            -32600,
+            "invalid request: 'jsonrpc' must be \"2.0\"",
+        ));
+    }
+
+    let Some(method) = obj.get("method").and_then(|v| v.as_str()) else {
+        return Err(jsonrpc_error(
+            err_id(),
+            -32600,
+            "invalid request: 'method' must be a string",
+        ));
+    };
+
+    if in_batch && method == "initialize" && raw_id.is_some() {
+        return Err(jsonrpc_error(
+            err_id(),
+            -32600,
+            "invalid request: 'initialize' must not be part of a JSON-RPC batch",
+        ));
+    }
+    Ok((method, raw_id))
+}
+
 fn is_valid_request_id(id: &Value) -> bool {
     match id {
         Value::String(_) => true,
@@ -1219,8 +1234,16 @@ fn note_cancellations(hub: &InFlight, msg: &Value) {
 
 fn busy_response(msg: &Value) -> Value {
     let busy = |id| jsonrpc_error(id, SERVER_BUSY, "too many in-flight requests");
-    if msg.is_array() {
-        Value::Array(request_ids(msg).cloned().map(busy).collect())
+    if let Value::Array(items) = msg {
+        Value::Array(
+            items
+                .iter()
+                .filter_map(|item| match request_parts(item, true) {
+                    Ok((_, id)) => id.cloned().map(busy),
+                    Err(err) => Some(err),
+                })
+                .collect(),
+        )
     } else {
         busy(reply_id(msg))
     }
@@ -1672,6 +1695,44 @@ mod tests {
     }
 
     #[test]
+    fn saturated_batches_still_report_invalid_members_and_skip_notifications() {
+        let server = batch_server();
+        let hub = InFlight::default();
+        let _guards: Vec<_> = (0..MAX_IN_FLIGHT)
+            .map(|id| server.admit(&tool(id), &hub).unwrap().unwrap())
+            .collect();
+        let batch = json!([
+            17,
+            tool(42),
+            {"jsonrpc":"2.0","method":"notifications/initialized"},
+            {"jsonrpc":"2.0","method":"ping","id":false},
+            {"jsonrpc":"2.0","id":43},
+            {"jsonrpc":"1.0","method":"ping","id":"wrong-version"},
+            {"jsonrpc":"2.0","method":"initialize","id":44},
+            {"jsonrpc":"2.0","method":"ping","id":"next"}
+        ]);
+        let response = server.admit(&batch, &hub).err().unwrap();
+        let replies: Vec<_> = response
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|member| json!([member["id"], member["error"]["code"]]))
+            .collect();
+        assert_eq!(
+            Value::Array(replies),
+            json!([
+                [null, -32600],
+                [42, SERVER_BUSY],
+                [null, -32600],
+                [43, -32600],
+                ["wrong-version", -32600],
+                [44, -32600],
+                ["next", SERVER_BUSY]
+            ])
+        );
+    }
+
+    #[test]
     fn cancellation_after_encoding_suppresses_single_and_batch_replies() {
         let mut server = batch_server();
         let hub = InFlight::default();
@@ -1822,6 +1883,16 @@ mod tests {
             Value::Null
         );
         assert_eq!(reply_id(&json!([1])), Value::Null);
+    }
+
+    #[test]
+    fn in_process_duplicate_id_rejections_have_the_stdio_size_limit() {
+        let ping = json!({"jsonrpc":"2.0","id":"x".repeat(MAX_RESPONSE_BYTES),"method":"ping"});
+        let batch = Value::Array(vec![ping.clone(), ping]);
+        let answer = batch_server().handle_message(&batch).unwrap();
+        assert!(serialized_len(&answer) <= MAX_RESPONSE_BYTES);
+        assert_eq!(answer["id"], Value::Null);
+        assert!(answer["error"].is_object());
     }
 
     #[test]

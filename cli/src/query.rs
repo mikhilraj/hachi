@@ -122,7 +122,7 @@ pub struct RuleListFilter<'a> {
     pub limit: Option<usize>,
 }
 
-/// The longest `query` a listing searches for, so one call never lowercases more than this.
+/// The longest `query` a listing searches for, measured before case folding.
 const MAX_RULE_QUERY_BYTES: usize = 1024;
 
 fn nonblank(value: Option<&str>) -> Option<&str> {
@@ -145,7 +145,7 @@ impl RulePageQuery {
                         "query is longer than the {MAX_RULE_QUERY_BYTES}-byte search limit"
                     )));
                 }
-                Ok(query.to_lowercase())
+                Ok(case_fold(query))
             })
             .transpose()?;
         let offset = filter.offset.unwrap_or(0);
@@ -166,7 +166,7 @@ impl RulePageQuery {
     /// Whether `text`, matched case-insensitively, holds the query.
     fn matches(&self, text: &str) -> bool {
         match &self.needle {
-            Some(needle) => text.to_lowercase().contains(needle),
+            Some(needle) => case_fold(text).contains(needle),
             None => true,
         }
     }
@@ -613,6 +613,7 @@ pub fn safe_join_under(root: &Path, rel: &str) -> Result<PathBuf> {
 }
 
 fn resolve_repo_and_stack(repo_path: &Path, offline: bool) -> Result<ResolvedStack> {
+    crate::proc::check_cancelled()?;
     if !repo_path.exists() {
         return Err(HachiError::NotFound(format!(
             "repo_path '{}' does not exist",
@@ -620,7 +621,9 @@ fn resolve_repo_and_stack(repo_path: &Path, offline: bool) -> Result<ResolvedSta
         )));
     }
     let repo_root = discover_repo_root(repo_path)?;
-    resolve_stack(&repo_root, offline)
+    let resolved = resolve_stack(&repo_root, offline)?;
+    crate::proc::check_cancelled()?;
+    Ok(resolved)
 }
 
 /// The resolved stack of a query with its two roots opened.
@@ -1477,7 +1480,7 @@ pub fn list_rules(
         None => active_targets.clone(),
     };
 
-    let cat_filter = nonblank(filter.category).map(str::to_lowercase);
+    let cat_filter = nonblank(filter.category).map(case_fold);
     let active_set: BTreeSet<&str> = active_targets.iter().map(String::as_str).collect();
     let mut rules = Vec::new();
     let mut warnings = Warnings::new();
@@ -1641,19 +1644,9 @@ fn unreadable_rule_warning(rel: &str, error: &str) -> String {
     format!("rule file '{rel}' could not be read and was skipped: {error}")
 }
 
-/// Display includes the entire source line. Use only the parser message and position,
-/// falling back to a generic description for unbounded or quoted key names.
+/// Both the source line and the parser message can contain private keys or values.
 fn rule_parse_error(text: &str, error: &toml::de::Error) -> String {
-    let message = error.message();
-    let description = if message.len() > 256
-        || message.starts_with("duplicate key")
-        || message.starts_with("dotted key")
-    {
-        "TOML syntax error"
-    } else {
-        message
-    };
-    format!("{description}{}", toml_error_position(text, error))
+    format!("TOML syntax error{}", toml_error_position(text, error))
 }
 
 /// The warning for a rule TOML file that is not valid TOML, naming where the parser stopped.
@@ -1742,12 +1735,11 @@ fn build_rule_summary(
         Some(active_binds)
     };
 
-    if let Some(filter) = cat_filter {
-        let path_lower = rel_under_target.to_lowercase();
-        let cat_lower = meta_category.to_lowercase();
-        if !cat_lower.contains(filter) && !path_lower.contains(filter) {
-            return None;
-        }
+    if let Some(filter) = cat_filter
+        && !case_fold(&meta_category).contains(filter)
+        && !case_fold(rel_under_target).contains(filter)
+    {
+        return None;
     }
 
     // A search looks through every listed field and the file's raw TOML text, so a term a rule
@@ -2430,9 +2422,7 @@ pub fn get_folder_structure(
     }
     let available_files: Vec<String> = available_set.into_iter().collect();
 
-    let cat_filter = category
-        .map(|c| c.trim().to_lowercase())
-        .filter(|c| !c.is_empty());
+    let cat_filter = nonblank(category).map(case_fold);
 
     let mut documents = Vec::new();
     let mut seen_rels: BTreeSet<String> = BTreeSet::new();
@@ -2544,27 +2534,23 @@ fn matches_category_filter(rel: &str, rel_under_fs: &str, filter: Option<&str>) 
     let Some(filter) = filter else {
         return true;
     };
-    let stem = file_stem_string(rel).to_lowercase();
-    let path_lower = rel_under_fs.to_lowercase();
-    stem == filter || path_lower.contains(filter)
+    case_fold(&file_stem_string(rel)) == filter || case_fold(rel_under_fs).contains(filter)
 }
 
-/// `normalized` with the target (or product-override) prefix a `resolved_path` starts with
-/// removed, validated again so the remainder is as safe as a caller-supplied path.
-///
-/// `/`-separated prefixes are matched exactly: a target followed by a template root, and
-/// `product/overrides/<target>/...` are the two spellings this tool returns as `resolved_path`.
+fn is_template_root_path(path: &str) -> bool {
+    matches!(
+        path.split('/').next(),
+        Some("code-structures" | "comment-structures")
+    )
+}
+
+/// Strip only prefixes emitted in a resolved path. Other prefixes can name real subdirectories.
 fn strip_template_root_prefix(target: &str, normalized: &str) -> Result<String> {
-    let override_prefix = format!("product/overrides/{target}/");
-    if let Some(rest) = normalized.strip_prefix(&override_prefix) {
-        return normalize_relative_input(rest);
-    }
-    match normalized.strip_prefix(&format!("{target}/")) {
-        Some(rest)
-            if rest.starts_with("code-structures/") || rest.starts_with("comment-structures/") =>
-        {
-            normalize_relative_input(rest)
-        }
+    let rest = normalized
+        .strip_prefix(&format!("product/overrides/{target}/"))
+        .or_else(|| normalized.strip_prefix(&format!("{target}/")));
+    match rest {
+        Some(path) if is_template_root_path(path) => normalize_relative_input(path),
         _ => Ok(normalized.to_string()),
     }
 }
@@ -2618,11 +2604,7 @@ pub fn get_template(
         });
     }
 
-    let candidate_paths: Vec<String> = if trimmed.starts_with("code-structures/")
-        || trimmed.starts_with("comment-structures/")
-        || trimmed == "code-structures"
-        || trimmed == "comment-structures"
-    {
+    let candidate_paths: Vec<String> = if is_template_root_path(trimmed) {
         vec![trimmed.to_string()]
     } else {
         vec![
@@ -2804,8 +2786,8 @@ pub fn get_compliance_checklist(
         )));
     }
 
-    let cat_filter = nonblank(filter.category).map(str::to_lowercase);
-    let query_filter = nonblank(filter.query).map(str::to_lowercase);
+    let cat_filter = nonblank(filter.category).map(case_fold);
+    let query_filter = nonblank(filter.query).map(case_fold);
     let (documents, warnings) = narrow_compliance_documents(
         documents,
         cat_filter.as_deref(),
@@ -2837,7 +2819,7 @@ pub fn get_compliance_checklist(
 }
 
 /// Narrow compliance documents to the sections matching `category` and the table rows matching
-/// `query` (both lowercase substrings), returning the kept documents and a warning for each that
+/// `query` (both case-folded substrings), returning the kept documents and a warning for each that
 /// lost its whole content.
 ///
 /// With neither filter set the documents are returned unchanged. A `category` keeps a markdown
@@ -2892,6 +2874,26 @@ fn narrow_compliance_documents(
     Ok((kept, warnings))
 }
 
+/// Consume one Markdown line, treating both delimiters as part of the fenced block.
+fn in_markdown_fence(active: &mut Option<(u8, usize)>, line: &str) -> bool {
+    let line = line.trim_start();
+    let Some(marker @ (b'`' | b'~')) = line.as_bytes().first().copied() else {
+        return active.is_some();
+    };
+    let len = line.bytes().take_while(|&b| b == marker).count();
+    if let Some((opener, minimum)) = *active {
+        if marker == opener && len >= minimum && line[len..].trim().is_empty() {
+            *active = None;
+        }
+        true
+    } else if len >= 3 {
+        *active = Some((marker, len));
+        true
+    } else {
+        false
+    }
+}
+
 /// Split markdown into sections at its headings, the text before the first heading included when
 /// it holds anything but whitespace, and keep the sections matching `category` (in heading or
 /// body) with their tables narrowed to the `query` rows when one is given.
@@ -2911,12 +2913,9 @@ fn narrow_markdown_sections(
         heading: None,
         body: Vec::new(),
     };
-    let mut fenced = false;
+    let mut fence = None;
     for line in content.lines() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-        }
-        if !fenced && line.trim_start().starts_with('#') {
+        if !in_markdown_fence(&mut fence, line) && line.trim_start().starts_with('#') {
             sections.push(current);
             current = Section {
                 heading: Some(line),
@@ -2934,8 +2933,8 @@ fn narrow_markdown_sections(
         let body = section.body.join("\n");
         let holds_category = section
             .heading
-            .is_some_and(|heading| heading.to_lowercase().contains(category))
-            || body.to_lowercase().contains(category);
+            .is_some_and(|heading| case_fold(heading).contains(category))
+            || case_fold(&body).contains(category);
         // The text before the first heading is an introduction: it only matches by its body.
         if !holds_category {
             continue;
@@ -2958,7 +2957,7 @@ fn narrow_markdown_sections(
     (kept.then_some(out.trim_end().to_string()), matched)
 }
 
-/// Keep the markdown table rows of `body` matching `query` (a lowercase substring), each with the
+/// Keep the markdown table rows of `body` matching `query` (a case-folded substring), each with the
 /// header and separator row of its table, and drop every other table row. `body` is returned
 /// unchanged when no query is given, and `None` when a query is given and no row matches.
 fn narrow_markdown_tables(body: &str, query: Option<&str>) -> Option<String> {
@@ -2991,8 +2990,9 @@ fn narrow_markdown_tables(body: &str, query: Option<&str>) -> Option<String> {
     let mut out = String::new();
     let mut table = Table::default();
     let mut in_table = false;
+    let mut fence = None;
     for line in body.lines() {
-        if !line.trim().starts_with('|') {
+        if in_markdown_fence(&mut fence, line) || !line.trim().starts_with('|') {
             table.write(&mut out);
             table = Table::default();
             in_table = false;
@@ -3007,7 +3007,7 @@ fn narrow_markdown_tables(body: &str, query: Option<&str>) -> Option<String> {
             table.separator = Some(line);
             continue;
         }
-        if line.to_lowercase().contains(query) {
+        if case_fold(line).contains(query) {
             table.rows.push(line);
         }
     }
@@ -3028,9 +3028,7 @@ fn is_markdown_separator_row(row: &str) -> bool {
 /// Tool 7: `hachi_run_gates(repo_path, gate)`, where `gate` is exactly one of the gate names
 /// [`run_named_gate`] dispatches.
 pub fn run_gates(repo_path: &Path, gate: &str, offline: bool) -> Result<GateOutput> {
-    crate::gates::check_cancelled()?;
     let resolved = resolve_repo_and_stack(repo_path, offline)?;
-    crate::gates::check_cancelled()?;
     run_named_gate(&resolved, gate, offline)
 }
 
@@ -4293,6 +4291,45 @@ mod tests {
     }
 
     #[test]
+    fn rule_folder_and_compliance_filters_use_full_case_folding() {
+        let base = scratch("case-fold");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            ACTIVE_PRODUCT,
+            &[
+                (
+                    "rust-backend/design-rules/example.toml",
+                    "[metadata]\ncategory = 'Straße'\n[rule]\nname = 'ΟΣΑ'\n",
+                ),
+                (
+                    "rust-backend/folder-structures/Straße.toml",
+                    "name = 'example'\n",
+                ),
+                (
+                    "rust-backend/compliance-test-prompts-for-llm-agent/check.md",
+                    "# ΟΣΑ\n| Rule |\n|---|\n| Straße |\n",
+                ),
+            ],
+        );
+        let filter = RuleListFilter {
+            category: Some("STRASSE"),
+            ..search("ΟΣ")
+        };
+        let rules = list_rules(&repo, Some("rust-backend"), &filter, true).unwrap();
+        assert_eq!(listed_ids(&rules), ["example"]);
+        let folders = get_folder_structure(&repo, "rust-backend", Some("STRASSE"), true).unwrap();
+        assert_eq!(folders.documents.len(), 1);
+        let filter = ComplianceFilter {
+            category: Some("ΟΣ"),
+            query: Some("STRASSE"),
+        };
+        let compliance = get_compliance_checklist(&repo, "rust-backend", &filter, true).unwrap();
+        assert!(compliance.documents[0].content.contains("| Straße |"));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn a_query_searches_every_listed_field_and_the_raw_rule_text() {
         assert!(
             std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
@@ -4681,6 +4718,29 @@ mod tests {
     }
 
     #[test]
+    fn fenced_examples_neither_split_sections_nor_supply_table_rows() {
+        for (opening, closing) in [("~~~md", "~~~~  "), ("````md", "````")] {
+            let section = format!(
+                "# Rules\n{opening}\n```\n# Example\n~~~~ text\n```` text\n| Fake |\n|---|\n| match |\n{closing}\n| Real |\n|---|\n| match |"
+            );
+            let doc = format!("{section}\n# Other\nend");
+            assert_eq!(
+                narrow_markdown_sections(&doc, "rules", None),
+                (Some(section), 1)
+            );
+            let table = "| Real |\n|---|\n| match |";
+            assert_eq!(
+                narrow_markdown_tables(&doc, Some("match")),
+                Some(format!("{table}\n"))
+            );
+            assert_eq!(
+                narrow_markdown_sections(&doc, "rules", Some("match")),
+                (Some(format!("# Rules\n{table}")), 1)
+            );
+        }
+    }
+
+    #[test]
     fn markdown_filters_keep_fenced_headings_and_separate_tables() {
         let doc = "# Équipe\n```sh\n# comment\n```\n| A |\n|---|\n| ÉTÉ |\n\n| B |\n|---|\n| été |\n# Équipe two\nno row";
         let (whole, _) = narrow_markdown_sections(doc, "équipe", None);
@@ -4899,6 +4959,45 @@ mod tests {
         assert!(matches!(err, HachiError::NotFound(_)), "{err}");
         assert!(err.to_string().contains("query 'no-such-row'"), "{err}");
         fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn template_roots_round_trip_and_other_prefixes_remain_literal() {
+        let base = scratch("template-prefix");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            ACTIVE_PRODUCT,
+            &[
+                ("rust-backend/code-structures/top.rs", "top"),
+                (
+                    "rust-backend/code-structures/product/overrides/rust-backend/top.rs",
+                    "nested",
+                ),
+            ],
+        );
+        write(
+            &repo.join(
+                ".code-generation-config/product/overrides/rust-backend/comment-structures/doc.txt",
+            ),
+            "doc",
+        );
+        for root in ["code-structures", "comment-structures"] {
+            let first = get_template(&repo, "rust-backend", root, true).unwrap();
+            let path = first.resolved_path.as_deref().unwrap();
+            let again = get_template(&repo, "rust-backend", path, true).unwrap();
+            assert_eq!(again.resolved_path, first.resolved_path);
+            assert_eq!(again.available_templates, first.available_templates);
+        }
+        let literal = get_template(
+            &repo,
+            "rust-backend",
+            "product/overrides/rust-backend/top.rs",
+            true,
+        )
+        .unwrap();
+        assert_eq!(literal.content.as_deref(), Some("nested"));
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -1,11 +1,9 @@
-use std::cell::Cell;
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -15,8 +13,9 @@ use crate::dir::Dir;
 use crate::error::{HachiError, Result};
 use crate::pin::{self, ResolutionMode, ResolvedStack};
 use crate::proc::{
-    self, BoundedOutput, DEFAULT_TIMEOUT_SECS, ENV_GATE_TIMEOUT_SECS, ENV_GIT_TIMEOUT_SECS,
-    MAX_OUTPUT_BYTES, clear_git_repo_env, hold_termination, run_command_bounded, timeout_from_env,
+    CancelScope, DEFAULT_TIMEOUT_SECS, ENV_GATE_TIMEOUT_SECS, ENV_GIT_TIMEOUT_SECS,
+    MAX_OUTPUT_BYTES, check_cancelled, clear_git_repo_env, hold_termination, run_scoped_command,
+    timeout_from_env,
 };
 use crate::python::discover_python_cancellable;
 
@@ -396,79 +395,6 @@ fn isolate_gate_env(cmd: &mut Command) {
     cmd.env("PYTHONDONTWRITEBYTECODE", "1");
 }
 
-thread_local! {
-    /// Cancellation flag for the gate running on this thread, if the caller asked for one.
-    static GATE_CANCEL: Cell<Option<Arc<AtomicBool>>> = const { Cell::new(None) };
-}
-
-/// Install `flag` as the cancellation flag for gates started on this thread.
-///
-/// Dropping the guard restores the previous flag. Gate subprocesses poll it from the same wait
-/// as the gate timeout: when it becomes set, the child and (on Unix) its process group are
-/// killed and the gate returns `HachiError::Cancelled`.
-pub(crate) struct CancelScope {
-    prev: Option<Arc<AtomicBool>>,
-}
-
-impl CancelScope {
-    pub(crate) fn enter(flag: Arc<AtomicBool>) -> Self {
-        let prev = GATE_CANCEL.with(|slot| slot.replace(Some(flag)));
-        Self { prev }
-    }
-}
-
-impl Drop for CancelScope {
-    fn drop(&mut self) {
-        let prev = self.prev.take();
-        GATE_CANCEL.with(|slot| slot.set(prev));
-    }
-}
-
-fn active_gate_cancel() -> Option<Arc<AtomicBool>> {
-    GATE_CANCEL.with(|slot| {
-        let current = slot.take();
-        let cloned = current.clone();
-        slot.set(current);
-        cloned
-    })
-}
-
-pub(crate) fn check_cancelled() -> Result<()> {
-    if active_gate_cancel().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-        Err(HachiError::Cancelled)
-    } else {
-        Ok(())
-    }
-}
-
-/// Outcome of one gate subprocess, distinct from a timeout so a cancelled run is not reported
-/// as a timed-out gate.
-enum GateCommand {
-    Output(BoundedOutput),
-    Cancelled,
-}
-
-/// Run `cmd` with the gate timeout, polling this thread's cancellation flag alongside it.
-fn run_gate_subprocess(cmd: &mut Command, timeout: std::time::Duration) -> io::Result<GateCommand> {
-    let cancel = active_gate_cancel();
-    if cancel
-        .as_ref()
-        .is_some_and(|flag| flag.load(Ordering::SeqCst))
-    {
-        return Ok(GateCommand::Cancelled);
-    }
-    let output = if let Some(flag) = cancel.as_ref() {
-        proc::run_command_bounded_cancellable(cmd, timeout, MAX_OUTPUT_BYTES, flag)?
-    } else {
-        run_command_bounded(cmd, timeout, MAX_OUTPUT_BYTES)?
-    };
-    if output.cancelled {
-        Ok(GateCommand::Cancelled)
-    } else {
-        Ok(GateCommand::Output(output))
-    }
-}
-
 /// Structured result of executing a mechanical stack gate.
 #[derive(Debug, Clone, Serialize)]
 pub struct GateOutput {
@@ -505,7 +431,7 @@ pub fn run_check_config(
     let supports_stack_root = contains(&bytes, b"--stack-root");
     let offline = is_offline(offline_flag);
 
-    let runner = discover_python_cancellable(active_gate_cancel().as_deref())?;
+    let runner = discover_python_cancellable(CancelScope::current().as_deref())?;
     check_cancelled()?;
     let mut cmd = runner.command_for_script(&script.path, offline);
     cmd.current_dir(&resolved.repo_root);
@@ -587,12 +513,9 @@ pub fn run_check_config(
     }
 
     let timeout = timeout_from_env(ENV_GATE_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS);
-    let output = match run_gate_subprocess(&mut cmd, timeout)
-        .map_err(|e| HachiError::io(&script.shown, e))?
-    {
-        GateCommand::Cancelled => return Err(HachiError::Cancelled),
-        GateCommand::Output(output) => output,
-    };
+    let output = run_scoped_command(&mut cmd, timeout, MAX_OUTPUT_BYTES, |e| {
+        HachiError::io(&script.shown, e)
+    })?;
     let gate_name = if todo { "todo" } else { "check" };
     Ok(build_gate_output(
         gate_name,
@@ -626,12 +549,9 @@ pub fn run_repo_script(
     confine_git_discovery(&mut cmd, &top_level, gate_name)?;
 
     let timeout = timeout_from_env(ENV_GATE_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS);
-    let output = match run_gate_subprocess(&mut cmd, timeout)
-        .map_err(|e| HachiError::io(&script.shown, e))?
-    {
-        GateCommand::Cancelled => return Err(HachiError::Cancelled),
-        GateCommand::Output(output) => output,
-    };
+    let output = run_scoped_command(&mut cmd, timeout, MAX_OUTPUT_BYTES, |e| {
+        HachiError::io(&script.shown, e)
+    })?;
     let mut cmd_parts = vec![
         format!("{ENV_STACK_ROOT}={}", resolved.stack_root.display()),
         "bash".to_string(),
@@ -663,14 +583,11 @@ fn ensure_work_tree_is_the_project(resolved: &ResolvedStack, gate_name: &str) ->
         .current_dir(&resolved.repo_root);
     isolate_gate_env(&mut cmd);
     let timeout = timeout_from_env(ENV_GIT_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS);
-    let out = match run_gate_subprocess(&mut cmd, timeout).map_err(|e| {
+    let out = run_scoped_command(&mut cmd, timeout, MAX_OUTPUT_BYTES, |e| {
         HachiError::Git(format!(
             "failed to run git to check the scope of gate '{gate_name}': {e}"
         ))
-    })? {
-        GateCommand::Cancelled => return Err(HachiError::Cancelled),
-        GateCommand::Output(out) => out,
-    };
+    })?;
     if out.timed_out {
         return Err(HachiError::Git(format!(
             "git rev-parse timed out after {}s while checking the scope of gate '{gate_name}'",
@@ -899,6 +816,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         use std::path::Path;
         use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
 
         let root = env::temp_dir().join(format!("hachi-gate-seal-{}", std::process::id()));
         let stack = root.join("stack");

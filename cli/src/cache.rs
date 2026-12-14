@@ -22,8 +22,8 @@ use crate::pin::{
     validate_repo_url, validate_version_ref,
 };
 use crate::proc::{
-    DEFAULT_TIMEOUT_SECS, ENV_GIT_TIMEOUT_SECS, MAX_OUTPUT_BYTES, clear_git_repo_env,
-    run_command_bounded, run_command_with_files, timeout_from_env,
+    CancelScope, DEFAULT_TIMEOUT_SECS, ENV_GIT_TIMEOUT_SECS, MAX_OUTPUT_BYTES, check_cancelled,
+    clear_git_repo_env, run_command_with_files, run_scoped_command, timeout_from_env,
 };
 
 /// Environment variable overriding the shared cache base directory.
@@ -1192,8 +1192,9 @@ fn clone_branch_or_tag(
         repo,
     ])
     .arg(fetch_dir);
-    let out = run_command_bounded(&mut cmd, timeout, MAX_OUTPUT_BYTES)
-        .map_err(|e| HachiError::Git(format!("failed to spawn git: {e}")))?;
+    let out = run_scoped_command(&mut cmd, timeout, MAX_OUTPUT_BYTES, |e| {
+        HachiError::Git(format!("failed to spawn git: {e}"))
+    })?;
     if out.timed_out {
         return Err(HachiError::Git(format!(
             "git clone timed out after {}s",
@@ -1242,8 +1243,9 @@ fn fetch_commit(repo: &str, commit: &str, fetch_dir: &Path, timeout: Duration) -
     fetch_cmd
         .current_dir(fetch_dir)
         .args(["fetch", "--quiet", "--depth", "1", "origin", "--", commit]);
-    let shallow = run_command_bounded(&mut fetch_cmd, timeout, MAX_OUTPUT_BYTES)
-        .map_err(|e| HachiError::Git(format!("failed to spawn git fetch: {e}")))?;
+    let shallow = run_scoped_command(&mut fetch_cmd, timeout, MAX_OUTPUT_BYTES, |e| {
+        HachiError::Git(format!("failed to spawn git fetch: {e}"))
+    })?;
     if shallow.timed_out {
         return Err(HachiError::Git(format!(
             "git fetch timed out after {}s",
@@ -1269,8 +1271,9 @@ fn rev_parse_commit(repo_dir: &Path, rev: &str, timeout: Duration) -> Result<Str
     cmd.current_dir(repo_dir)
         .args(["rev-parse", "--verify", "--quiet"])
         .arg(format!("{rev}^{{commit}}"));
-    let out = run_command_bounded(&mut cmd, timeout, MAX_OUTPUT_BYTES)
-        .map_err(|e| HachiError::Git(format!("failed to run git rev-parse: {e}")))?;
+    let out = run_scoped_command(&mut cmd, timeout, MAX_OUTPUT_BYTES, |e| {
+        HachiError::Git(format!("failed to run git rev-parse: {e}"))
+    })?;
     if out.timed_out {
         return Err(HachiError::Git(format!(
             "git rev-parse timed out after {}s",
@@ -1317,8 +1320,9 @@ fn list_tree_blobs(
     let mut cmd = git_base_command();
     cmd.current_dir(repo_dir)
         .args(["ls-tree", "-r", "-l", "-z", "--full-tree", commit]);
-    let out = run_command_bounded(&mut cmd, timeout, MAX_LS_TREE_BYTES)
-        .map_err(|e| HachiError::Git(format!("failed to run git ls-tree: {e}")))?;
+    let out = run_scoped_command(&mut cmd, timeout, MAX_LS_TREE_BYTES, |e| {
+        HachiError::Git(format!("failed to run git ls-tree: {e}"))
+    })?;
     if out.timed_out {
         return Err(HachiError::Git(format!(
             "git ls-tree timed out after {}s",
@@ -1624,8 +1628,19 @@ fn export_blobs(
             .map_err(|e| HachiError::io(&contents_path, e))?;
         let mut cmd = git_base_command();
         cmd.current_dir(fetch.path()).args(["cat-file", "--batch"]);
-        let out = run_command_with_files(&mut cmd, input, output, timeout, MAX_OUTPUT_BYTES)
-            .map_err(|e| HachiError::Git(format!("failed to run git cat-file: {e}")))?;
+        check_cancelled()?;
+        let out = run_command_with_files(
+            &mut cmd,
+            input,
+            output,
+            timeout,
+            MAX_OUTPUT_BYTES,
+            CancelScope::current().as_deref(),
+        )
+        .map_err(|e| HachiError::Git(format!("failed to run git cat-file: {e}")))?;
+        if out.cancelled {
+            return Err(HachiError::Cancelled);
+        }
         if out.timed_out {
             return Err(HachiError::Git(format!(
                 "git cat-file timed out after {}s",
@@ -1823,8 +1838,9 @@ fn run_git(dir: &Path, repo: &str, args: &[&str], timeout: Duration) -> Result<(
     let shown_args = redact_git_diagnostic(&args.join(" "), repo);
     let mut cmd = git_base_command();
     cmd.current_dir(dir).args(args);
-    let out = run_command_bounded(&mut cmd, timeout, MAX_OUTPUT_BYTES)
-        .map_err(|e| HachiError::Git(format!("failed to spawn git {shown_args}: {e}")))?;
+    let out = run_scoped_command(&mut cmd, timeout, MAX_OUTPUT_BYTES, |e| {
+        HachiError::Git(format!("failed to spawn git {shown_args}: {e}"))
+    })?;
     if out.timed_out {
         return Err(HachiError::Git(format!(
             "git {shown_args} timed out after {}s",
@@ -2146,8 +2162,7 @@ pub(crate) fn lock_file_exclusive(path: &Path) -> Result<OsLockGuard> {
         )));
     }
     let file = open_lock_file(path, true).map_err(|e| HachiError::io(path, e))?;
-    file.lock().map_err(|e| HachiError::io(path, e))?;
-    Ok(OsLockGuard { file })
+    wait_for_lock(file, path, false)
 }
 
 /// The lock file of the cache entry `key` of the cache at `base`: `.locks/<key>.lock`.
@@ -2241,8 +2256,35 @@ fn acquire_shared_lock_with(
             }
         },
     };
-    file.lock_shared()
-        .map_err(|e| HachiError::io(&lock_path, e))?;
+    wait_for_lock(file, &lock_path, true)
+}
+
+/// Only cancellable callers need to poll. Other callers can sleep in the kernel as usual.
+fn wait_for_lock(file: File, path: &Path, shared: bool) -> Result<OsLockGuard> {
+    if let Some(flag) = CancelScope::current() {
+        loop {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(HachiError::Cancelled);
+            }
+            let result = if shared {
+                file.try_lock_shared()
+            } else {
+                file.try_lock()
+            };
+            match result {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+                Err(fs::TryLockError::Error(err)) => return Err(HachiError::io(path, err)),
+            }
+        }
+    } else {
+        if shared {
+            file.lock_shared()
+        } else {
+            file.lock()
+        }
+        .map_err(|e| HachiError::io(path, e))?;
+    }
     Ok(OsLockGuard { file })
 }
 
@@ -2880,6 +2922,38 @@ mod tests {
             .expect("read without the lock");
         assert!(err.to_string().contains(".lock"), "{err}");
         remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn cancellation_interrupts_shared_and_exclusive_cache_lock_waits() {
+        use std::sync::{atomic::AtomicBool, mpsc};
+        let base = scratch("lock-cancel");
+        for shared in [true, false] {
+            let held = acquire_os_lock(&base, "busy").unwrap();
+            let flag = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _scope = CancelScope::enter(flag.clone());
+                    let result = if shared {
+                        acquire_shared_os_lock(&base, "busy")
+                    } else {
+                        acquire_os_lock(&base, "busy")
+                    };
+                    tx.send(result.map(drop)).unwrap();
+                });
+                let waiting = rx.recv_timeout(Duration::from_millis(100));
+                flag.store(true, Ordering::SeqCst);
+                let outcome = rx.recv_timeout(Duration::from_secs(2));
+                drop(held);
+                assert!(matches!(waiting, Err(mpsc::RecvTimeoutError::Timeout)));
+                assert!(
+                    matches!(outcome, Ok(Err(HachiError::Cancelled))),
+                    "{outcome:?}"
+                );
+            });
+        }
+        remove_read_only_tree(&base).unwrap();
     }
 
     #[cfg(unix)]

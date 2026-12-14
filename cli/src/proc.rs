@@ -1,9 +1,50 @@
+use std::cell::RefCell;
 use std::env;
 use std::fs::File;
 use std::io;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use crate::error::HachiError;
+
+thread_local! {
+    // Android's thread_local expansion triggers this lint even with a const initializer.
+    #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Install a request's flag for stack resolution and gate execution on this thread.
+pub(crate) struct CancelScope {
+    prev: Option<Arc<AtomicBool>>,
+}
+
+impl CancelScope {
+    pub(crate) fn enter(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            prev: CANCEL.replace(Some(flag)),
+        }
+    }
+
+    pub(crate) fn current() -> Option<Arc<AtomicBool>> {
+        CANCEL.with_borrow(Clone::clone)
+    }
+}
+
+impl Drop for CancelScope {
+    fn drop(&mut self) {
+        CANCEL.set(self.prev.take());
+    }
+}
+
+pub(crate) fn check_cancelled() -> crate::error::Result<()> {
+    if CANCEL.with_borrow(|flag| cancel_requested(flag.as_deref())) {
+        Err(HachiError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
 
 /// Maximum bytes captured per subprocess output stream (stdout and stderr independently).
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
@@ -122,6 +163,25 @@ pub(crate) fn run_command_bounded_cancellable(
     imp::run(cmd, deadline_after(timeout), max_bytes, Some(cancel))
 }
 
+/// Keep cancellation distinct from a command failure, including before spawning a child.
+pub(crate) fn run_scoped_command(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+    on_error: impl FnOnce(io::Error) -> HachiError,
+) -> crate::error::Result<BoundedOutput> {
+    check_cancelled()?;
+    let out = match CancelScope::current() {
+        Some(flag) => run_command_bounded_cancellable(cmd, timeout, max_bytes, &flag),
+        None => run_command_bounded(cmd, timeout, max_bytes),
+    }
+    .map_err(on_error)?;
+    if out.cancelled {
+        return Err(HachiError::Cancelled);
+    }
+    Ok(out)
+}
+
 fn pipe_command(cmd: &mut Command) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -142,11 +202,12 @@ pub fn run_command_with_files(
     output: File,
     timeout: Duration,
     max_stderr_bytes: usize,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<BoundedOutput> {
     cmd.stdin(Stdio::from(input))
         .stdout(Stdio::from(output))
         .stderr(Stdio::piped());
-    imp::run(cmd, deadline_after(timeout), max_stderr_bytes, None)
+    imp::run(cmd, deadline_after(timeout), max_stderr_bytes, cancel)
 }
 
 /// Make `SIGHUP`, `SIGINT` and `SIGTERM` kill and reap every child process group this process
@@ -1523,8 +1584,9 @@ mod tests {
         let output = fs::File::create(&output_path).expect("create output");
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "cat; printf warn >&2"]);
-        let out = run_command_with_files(&mut cmd, input, output, Duration::from_secs(10), 64)
-            .expect("run");
+        let out =
+            run_command_with_files(&mut cmd, input, output, Duration::from_secs(10), 64, None)
+                .expect("run");
         assert!(out.status.success() && !out.timed_out);
         assert_eq!(out.stderr, b"warn");
         assert!(out.stdout.is_empty());
