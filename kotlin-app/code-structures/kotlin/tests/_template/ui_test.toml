@@ -119,7 +119,7 @@ notes = """
 The Screen test sets the stateless Screen and asserts semantics, so it needs no ViewModel and no
 graph. `FineRowTest` renders the stateless row and asserts its merged Button-role semantics, its
 48 dp height and its duplicate marker.
-The smoke test starts the real `MainActivity` and checks the initial tab. `TestSdkModule` provides
+The smoke test starts the real `MainActivity` and checks selection across all four tabs. `TestSdkModule` provides
 the same types `SdkModule` provides, including the `StateFlow<SdkState>` the shell gate reads.
 `TestPreferencesModule` replaces the preference binding with a seeded in-memory repository. Every
 Robolectric class pins `@Config(sdk = [35])`: an unpinned class runs at the app's target SDK 37,
@@ -202,10 +202,10 @@ signature = "@Test fun `given …, when …, then …`()"
 description = "A Screen test: render one state, assert semantics, click one control"
 
 [[methods.common]]
-name = "shell opens the notices tab"
+name = "shell opens each top-level tab"
 visibility = "public"
-signature = "@Test fun `given a signed-in shell when it starts then the notices tab is selected`()"
-description = "The smoke test: start MainActivity and assert the first destination's label and selection"
+signature = "@Test fun `given a signed-in shell when each tab opens then its selection follows`()"
+description = "The smoke test: start MainActivity and assert the initial selection and each of the four top-level destinations"
 
 [[methods.common]]
 name = "providesTestSdkState"
@@ -259,6 +259,8 @@ first_party = [
     "{project_package}.sdk.lending.api.surface.Diagnostics",
     "{project_package}.sdk.kernel.models.types.identifiers.ApprovalId",
     "{project_package}.sdk.shared.common.api.models.SdkState",
+    "{project_package}.sdk.kernel.generated.FeatureFlags",
+    "{project_package}.sdk.testing.surfaces.FakeAccount",
     "{project_package}.sdk.testing.surfaces.FakeCirculation",
     "{project_package}.sdk.testing.surfaces.FakeDiagnostics",
 ]
@@ -328,7 +330,7 @@ gate opens; the review row is one checkbox named by its acknowledgement, raises 
 when checked and ReviewCleared when unchecked, and is locked while a decision is in flight, when
 both decisions are disabled and the approve control states the in-flight decision; a tap on approve
 decides nothing, while a real hold of CONFIRM_HOLD_MS under any animator scale (0, 0.5, 1 or 10) or
-the accessibility long-press action raises HoldConfirmed once; a 640x360 landscape window still
+the second accessible activation raises HoldConfirmed once; a 640x360 landscape window still
 scrolls to both decisions at full size. The run pins SDK 35, the newest the test runtime runs on
 the Java 17 toolchain; the app's target SDK 37 is above every SDK it knows.
 */
@@ -350,7 +352,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -385,6 +387,22 @@ internal class RenewalDetailScreenTest {
     private val events: MutableList<RenewalDetailUiEvent> = mutableListOf()
 
     @Test
+    fun `given unavailable sign-off then no review or decision controls exist`() {
+        composeRule.setContent {
+            {Project}Theme {
+                RenewalDetailScreen(
+                    uiState = RenewalDetailUiState.Unavailable,
+                    onEvent = { events += it },
+                    onNavigateToLoan = {},
+                )
+            }
+        }
+        composeRule.onNodeWithTag(RenewalsTags.REVIEW_PROMPT).assertDoesNotExist()
+        composeRule.onNodeWithTag(RenewalsTags.APPROVE_BUTTON).assertDoesNotExist()
+        composeRule.onNodeWithTag(RenewalsTags.DENY_BUTTON).assertDoesNotExist()
+    }
+
+    @Test
     fun `given an unreviewed payment then both decisions are disabled`() {
         render(reviewed = false)
 
@@ -415,7 +433,7 @@ internal class RenewalDetailScreenTest {
         render(reviewed = true)
         composeRule.mainClock.autoAdvance = false
 
-        composeRule.onNodeWithTag(RenewalsTags.APPROVE_BUTTON).performClick()
+        composeRule.onNodeWithTag(RenewalsTags.APPROVE_BUTTON).performTouchInput { click() }
         composeRule.mainClock.advanceTimeBy(RenewalsPresentationConstants.CONFIRM_HOLD_MS * 2)
 
         assertEquals(emptyList(), events)
@@ -437,12 +455,20 @@ internal class RenewalDetailScreenTest {
     }
 
     @Test
-    fun `given a reviewed payment when the accessibility long press runs then it is confirmed`() {
+    fun `given accessibility when approve is activated twice then only the second confirms`() {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        android.provider.Settings.Secure.putInt(
+            application.contentResolver,
+            android.provider.Settings.Secure.ACCESSIBILITY_ENABLED,
+            1,
+        )
         render(reviewed = true)
 
-        composeRule
-            .onNodeWithTag(RenewalsTags.APPROVE_BUTTON)
-            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnLongClick)
+        val approve = composeRule.onNodeWithTag(RenewalsTags.APPROVE_BUTTON)
+        approve.performClick()
+        assertTrue(events.isEmpty())
+        approve.assertTextEquals(application.getString(R.string.renewals_detail_confirm_action))
+        approve.performClick()
 
         assertEquals(listOf<RenewalDetailUiEvent>(RenewalDetailUiEvent.HoldConfirmed), events)
     }
@@ -897,7 +923,7 @@ internal object TestPreferencesModule {
 /*
 # Navigation Smoke Test
 Starts the real shell under Hilt with SDK fakes and completed enrolment, then checks that the
-Notices tab is selected. The run pins SDK 35, the newest the test runtime runs on the Java 17
+Notices tab is selected and each other tab can be opened. The run pins SDK 35, the newest the test runtime runs on the Java 17
 toolchain, because the app's target SDK 37 is above every SDK it knows.
 */
 package {project_package}.app.navigation
@@ -906,6 +932,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import dagger.hilt.android.testing.HiltTestApplication
@@ -935,8 +962,11 @@ internal class NavigationSmokeTest {
     }
 
     @Test
-    fun `given a signed-in shell when it starts then the notices tab is selected`() {
+    fun `given a signed-in shell when each tab opens then its selection follows`() {
         composeRule.onNodeWithText("Notices").assertIsSelected()
+        listOf("Loans", "Receipts", "Preferences", "Notices").forEach { label ->
+            composeRule.onNodeWithText(label).performClick().assertIsSelected()
+        }
     }
 }
 // android/app/src/test/kotlin/{project_package_path}/app/navigation/RenewalEntryScopeTest.kt
@@ -951,6 +981,8 @@ package {project_package}.app.navigation
 import android.content.Intent
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -961,8 +993,11 @@ import dagger.hilt.android.testing.HiltTestApplication
 import {project_package}.app.MainActivity
 import {project_package}.core.testing.fixtures.RenewalFixtures
 import {project_package}.sdk.NotificationExtras
+import {project_package}.sdk.kernel.generated.FeatureFlags
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.sdk.members.api.surface.Account
+import {project_package}.sdk.testing.surfaces.FakeAccount
 import {project_package}.sdk.testing.surfaces.FakeCirculation
 import org.junit.Before
 import org.junit.Rule
@@ -989,6 +1024,9 @@ internal class RenewalEntryScopeTest {
     lateinit var agent: Circulation
 
     @Inject
+    lateinit var account: Account
+
+    @Inject
     internal lateinit var intentRouting: IntentRouting
 
     @Before
@@ -997,7 +1035,15 @@ internal class RenewalEntryScopeTest {
     }
 
     @Test
+    fun `given disabled sign-off when a stale renewal opens then loans is selected`() {
+        open(FIRST)
+        composeRule.onNodeWithText("Loans").assertIsSelected()
+        composeRule.onNodeWithTag(REVIEW_TAG).assertDoesNotExist()
+    }
+
+    @Test
     fun `given renewal A then renewal B when B is confirmed then the SDK decides B never A`() {
+        (account as FakeAccount).enableFeature(FeatureFlags.APPROVAL_SIGN_OFF)
         val fake = agent as FakeCirculation
         fake.emitApprovals(listOf(approval(FIRST), approval(SECOND)))
         open(FIRST)
@@ -1143,6 +1189,16 @@ internal class ColdStartRoutingTest {
         assertNull(intentRouting.pending.value)
         assertEquals(LoanListKey, shellState?.backStack?.last())
         assertEquals(TopLevelDestination.LOANS, storedTab())
+    }
+
+    @Test
+    fun `given a failed tab write when navigating then the live tab still changes`() {
+        (preferences as FakePreferencesRepository).failNextWith(java.io.IOException())
+        composeRule.runOnIdle { checkNotNull(shellState).onTopLevelSelected(TopLevelDestination.LOANS) }
+        composeRule.waitForIdle()
+        assertEquals(LoanListKey, shellState?.backStack?.last())
+        assertEquals(TopLevelDestination.LOANS, shellState?.topLevelDestination)
+        assertEquals(TopLevelDestination.NOTICES, storedTab())
     }
 
     // While the SDK starts, the tap stays pending and the stored tab is untouched.
@@ -1391,6 +1447,7 @@ internal class AppStateReentryTest {
             gate = {Project}AppGate.None,
             darkTheme = false,
             onTopLevelSelected = {},
+            canOpenRenewal = { true },
         )
 
     @Test

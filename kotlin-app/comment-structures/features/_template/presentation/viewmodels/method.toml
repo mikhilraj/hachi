@@ -44,7 +44,7 @@ Applies one user intent from the renewal detail screen to the screen state. A Ho
 on a reviewed approval calls `Circulation.approveStep(approvalId)` once and, for a payment or
 purchase the user completes themselves, emits the CheckoutHandoff it returns as OpenCheckout;
 DenyClicked calls `Circulation.denyStep(approvalId)`. The method never decides whether a decision is
-allowed: the SDK does, and an error becomes the next state. It is the only public entry point of the
+allowed: the SDK does, and the outcome determines the next state or effect. It is the only public entry point of the
 ViewModel.
 """
 
@@ -62,8 +62,8 @@ method accepts and the guard that applies to it. A parameter that carries a vali
 says who validated it.
 """
 example = """
-- `event: RenewalDetailUiEvent`: the intent the screen raised (ReviewCompleted, HoldConfirmed,
-  DenyClicked, RetryClicked, PayeeClicked)
+- `event: RenewalDetailUiEvent`: ReviewCompleted, ReviewCleared, HoldConfirmed, DenyClicked
+  or RetryClicked, dispatched by the Route on behalf of the screen
 """
 
 # Section 3: Workflow
@@ -79,16 +79,10 @@ the state is set, where the effect is sent and where an error short-circuits. Th
 of the method, not a repeat of its purpose.
 """
 example = """
-Workflow: (1) dispatch exhaustively on the event; (2) ReviewCompleted sets `reviewed` true when
-every mandatory field of the approval kind is present and emits nothing; (3) HoldConfirmed
-returns early unless `reviewed` and the state is Content, sets Submitting, calls
-`Circulation.approveStep(id)` once and on success emits OpenCheckout when a handoff is present or
-sets
-Terminal otherwise; (4) DenyClicked follows the same path through `Circulation.denyStep(id)` and
-emits
-NavigateBack on success; (5) RetryClicked re-reads the renewal only when the state is
-retryable; (6) PayeeClicked emits OpenLink with the SDK-supplied URL. Any Err becomes a
-Terminal state carrying the mapped UiText and, for a retryable error, its retry flag.
+(1) ReviewCompleted or ReviewCleared updates the active review. (2) HoldConfirmed and
+DenyClicked require enabled sign-off, completed review and an idle nonterminal entry.
+(3) Run one approveStep or denyStep, handle its outcome and clear submitting in finally.
+(4) RetryClicked refreshes a retryable read only and never resubmits a decision.
 """
 
 # Section 4: UI State Updates
@@ -104,10 +98,9 @@ that every update is a whole-value copy on the main dispatcher, that no field is
 place and that the state is never null.
 """
 example = """
-Writes `reviewed` on ReviewCompleted and switches the sealed state to Submitting, Terminal or
-Content on the decision branches. It never mutates a field in place: each update is a
-whole-value copy published on the main dispatcher. The renewal UiModel and the checklist are
-untouched by a failed decision, so the user can retry without a reload.
+Each review change copies the current kind on the main dispatcher. The submitting flag
+survives a new list emission. Expired and AlreadyDecided stop further decisions. Ordinary
+action failures leave the reviewed kind visible and emit a transient message.
 """
 
 # Section 5: Effects Emitted
@@ -123,10 +116,10 @@ One entry per effect this method can send, with the branch that sends it. An eff
 after the state update, never before, so the collector sees a consistent screen.
 """
 example = """
-- `OpenCheckout(handoff)` after a successful approve that returned a hand-off
-- `NavigateBack` after a successful deny or a terminal acknowledgement
-- `ShowMessage(text)` after a retryable failure that keeps the content on screen
-- `OpenLink(url)` on PayeeClicked, with the SDK-supplied URL only
+- `OpenCheckout`: the Route launches the hand-off returned by a successful decision
+- `NavigateBack`: the Route pops the detail after success without a hand-off
+- `SignInRequired`: the Route requests sign-in when the session has ended
+- `ShowMessage`: the shell displays a snackbar while the reviewed content stays visible
 """
 
 # Section 6: Surfaces Used
@@ -142,12 +135,10 @@ One entry per surface call made from this method, with its arguments and how its
 handled. Surfaces are main-safe, so no dispatcher wrapper is named here.
 """
 example = """
-- `Circulation.approveStep(approvalId)`: returns SdkResult<ApprovalOutcome>; its `handoff` is
-  emitted, not
-  opened
-- `Circulation.denyStep(approvalId)`: returns SdkResult<ApprovalOutcome>; success navigates back
-- `Circulation.pendingApprovals`: the StateFlow RetryClicked re-reads
-- `ErrorMessageMapper.toUiText(error)`: turns the typed error into the UiText the state carries
+- `Account.isEnabled`: the live SDK sign-off flag guards both decision calls
+- `Circulation.pendingApprovals`: supplies the current approval through the subscribed flow
+- `Circulation.approveStep` and `denyStep`: receive the typed id and return an outcome
+- `ErrorMessageMapper.toUiText`: provides the inline or transient message for a failure
 """
 
 # Section 7: Error Handling
@@ -163,13 +154,10 @@ retryable, the ones that route to sign-in, and the rule that `CancellationExcept
 rethrown. Say that the backend's text is never shown and the failure is logged once.
 """
 example = """
-An `Err` never escapes the method. The app's expired-approval code and the app's
-already-decided-approval code become a
-terminal state with a back action; OFFLINE and RATE_LIMITED keep the content and set a
-retryable banner whose flag is `error.retryable`; UNAUTHENTICATED and TOKEN_EXPIRED emit the
-sign-in callback, except SdkError.CodeRefused, which shows error_wrong_otp on the OTP entry. A
-CancellationException is rethrown. No backend text is shown and no payee
-name or member card number is logged; one line carries the correlation id and the error code.
+RENEWAL_TIME_BOX_ENDED selects Expired and RENEWAL_REQUEST_ALREADY_DECIDED selects
+AlreadyDecided. CodeRefused stays inline. UNAUTHENTICATED and TOKEN_EXPIRED request sign-in.
+Other decision errors including OFFLINE and RATE_LIMITED emit ShowMessage and preserve
+review. Log the registry code once, never display backend prose and propagate cancellation.
 """
 
 # Section 8: Threading
@@ -184,9 +172,8 @@ The thread and dispatcher contract of the method: which thread it is called on, 
 suspends, and what it uses the injected dispatcher for. Surfaces are main-safe.
 """
 example = """
-Called on the main thread by the Route; it is not `suspend` and launches its work in
-`viewModelScope`. The injected Default dispatcher is used only for the checklist diff, never
-around a surface call, which is main-safe by the SDK contract.
+The Route calls onEvent on the main thread. The SDK surfaces are main-safe and each
+decision runs in viewModelScope without a dispatcher switch.
 """
 
 # Section 9: Return Value
@@ -201,10 +188,8 @@ The Kotlin return type and what a caller may assume after it returns. `Unit` for
 a value-returning helper says what its callers do with it and what state it does not change.
 """
 example = """
-`Unit`. The result arrives as the next `uiState` value and, for a hand-off, as
-RenewalDetailUiEffect.OpenCheckout. A caller must not assume the decision completed when the
-method returns; the state moves to Submitting first and to Content or Terminal when the
-surface answers.
+Unit. A decision finishes asynchronously. The Route observes uiState and collects any
+effect once through ObserveEffects.
 """
 
 # Section 10: Side Effects
@@ -221,9 +206,8 @@ SDK call. Say what the method does not do (no disk write, no navigation, no toas
 allow_none = true
 none_meaning = "No side effect: a pure computation over the current state."
 example = """
-Writes the state, sends at most one effect and logs one correlated line per decision. It does
-not navigate, show a toast or write to disk; navigation happens when the Route collects the
-effect.
+Updates state, sends at most one effect and logs a failed decision once. The Route
+handles navigation and snackbar display.
 """
 
 # Section 11: Performance Characteristics
@@ -240,9 +224,8 @@ absence of loops or blocking work. State 'None' only when the method is trivial 
 allow_none = true
 none_meaning = "No performance consideration beyond one state copy."
 example = """
-One surface round trip per decision and one state copy per update; no loop, no blocking work
-and no allocation of a formatter. The checklist diff runs on the Default dispatcher and is
-bounded by five fields.
+One surface round trip per accepted decision. Review changes update local state only.
+A second event during submission starts no coroutine.
 """
 
 # Section 12: Visibility
@@ -274,8 +257,8 @@ caller observes next.
 """
 example = """
 ```
+onEvent(RenewalDetailUiEvent.ReviewCompleted)
 onEvent(RenewalDetailUiEvent.HoldConfirmed)
-// state -> Submitting, then Content or Terminal; the Route collects OpenCheckout once
 ```
 """
 
@@ -310,46 +293,53 @@ complete = """
  * point of the ViewModel.
  *
  * Parameters:
- * - `event: RenewalDetailUiEvent`: the intent the screen raised (ReviewCompleted,
- *   HoldConfirmed, DenyClicked, RetryClicked, PayeeClicked)
+ * - `event: RenewalDetailUiEvent`: ReviewCompleted, ReviewCleared, HoldConfirmed, DenyClicked
+ *   or RetryClicked, dispatched by the Route on behalf of the screen
  *
  * Workflow:
- * Dispatch exhaustively on the event. ReviewCompleted enables the approve control when the
- * mandatory fields are present; HoldConfirmed returns early unless reviewed, sets Submitting,
- * calls `Circulation.approveStep(id)` once and emits OpenCheckout or Terminal; DenyClicked
- * follows the same path through `Circulation.denyStep(id)`; RetryClicked reloads only a
- * retryable terminal state; PayeeClicked emits OpenLink with the SDK-supplied URL. Any Err
- * becomes a Terminal state.
+ * (1) ReviewCompleted or ReviewCleared updates the active review. (2) HoldConfirmed and
+ * DenyClicked require enabled sign-off, completed review and an idle nonterminal entry.
+ * (3) Run one approveStep or denyStep, handle its outcome and clear submitting in finally.
+ * (4) RetryClicked refreshes a retryable read only and never resubmits a decision.
  *
  * UI State Updates:
- * Writes `reviewed`, then switches the sealed state to Submitting, Terminal or Content. Each
- * update is a whole-value copy on the main dispatcher; no field is mutated in place.
+ * Each review change copies the current kind on the main dispatcher. The submitting flag
+ * survives a new list emission. Expired and AlreadyDecided stop further decisions. Ordinary
+ * action failures leave the reviewed kind visible and emit a transient message.
  *
  * Effects Emitted:
- * - `OpenCheckout(handoff)`, `NavigateBack`, `ShowMessage(text)`, `OpenLink(url)`
+ * - `OpenCheckout`: the Route launches the hand-off returned by a successful decision
+ * - `NavigateBack`: the Route pops the detail after success without a hand-off
+ * - `SignInRequired`: the Route requests sign-in when the session has ended
+ * - `ShowMessage`: the shell displays a snackbar while the reviewed content stays visible
  *
  * Surfaces Used:
- * - `Circulation.approveStep/denyStep/pendingApprovals`, `ErrorMessageMapper.toUiText`
+ * - `Account.isEnabled`: the live SDK sign-off flag guards both decision calls
+ * - `Circulation.pendingApprovals`: supplies the current approval through the subscribed flow
+ * - `Circulation.approveStep` and `denyStep`: receive the typed id and return an outcome
+ * - `ErrorMessageMapper.toUiText`: provides the inline or transient message for a failure
  *
  * Error Handling:
- * The app's expired-approval code and the app's already-decided-approval code are terminal;
- * OFFLINE and RATE_LIMITED are retryable; UNAUTHENTICATED and TOKEN_EXPIRED route to sign-in,
- * except SdkError.CodeRefused, which shows error_wrong_otp on the OTP entry;
- * CancellationException is rethrown. No backend text and no payee name or member card number
- * is logged.
+ * RENEWAL_TIME_BOX_ENDED selects Expired and RENEWAL_REQUEST_ALREADY_DECIDED selects
+ * AlreadyDecided. CodeRefused stays inline. UNAUTHENTICATED and TOKEN_EXPIRED request sign-in.
+ * Other decision errors including OFFLINE and RATE_LIMITED emit ShowMessage and preserve
+ * review. Log the registry code once, never display backend prose and propagate cancellation.
  *
  * Threading:
- * Main thread; launches in `viewModelScope`; surfaces are main-safe; Default is used for the
- * checklist diff only.
+ * The Route calls onEvent on the main thread. The SDK surfaces are main-safe and each
+ * decision runs in viewModelScope without a dispatcher switch.
  *
  * Return Value:
- * `Unit`; the result arrives as the next uiState value and, for a hand-off, as OpenCheckout.
+ * Unit. A decision finishes asynchronously. The Route observes uiState and collects any
+ * effect once through ObserveEffects.
  *
  * Side Effects:
- * Writes the state, sends at most one effect and logs one correlated line per decision.
+ * Updates state, sends at most one effect and logs a failed decision once. The Route
+ * handles navigation and snackbar display.
  *
  * Performance Characteristics:
- * One surface round trip per decision and one state copy per update.
+ * One surface round trip per accepted decision. Review changes update local state only.
+ * A second event during submission starts no coroutine.
  *
  * Visibility:
  * `internal`: the Route and the ViewModel test are the callers.

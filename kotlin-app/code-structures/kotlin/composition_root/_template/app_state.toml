@@ -55,6 +55,7 @@ public class {Project}AppState(
     val gate: {Project}AppGate,
     val darkTheme: Boolean,
     val onTopLevelSelected: (TopLevelDestination) -> Unit,
+    private val canOpenRenewal: () -> Boolean,
 )
 
 public sealed interface {Project}AppGate {
@@ -120,7 +121,7 @@ property, not a parameter list, so a test builds one state.
 # METHODS
 # ============================================================
 [methods]
-constructor = "public class {Project}AppState(backStack, topLevelDestination, enrolmentCompleted, gate, darkTheme, onTopLevelSelected)"
+constructor = "public class {Project}AppState(backStack, topLevelDestination, enrolmentCompleted, gate, darkTheme, onTopLevelSelected, canOpenRenewal)"
 constructor_pattern = "named parameters, all required"
 
 [[methods.common]]
@@ -156,7 +157,8 @@ reads = [
     "PreferencesRepository: enrolmentCompleted, lastTopLevelDestination and themeMode",
     "StateFlow<SdkState> from SdkModule: the CoreIncompatible and update gates",
     "Circulation.events: UpdateRequired and ConnectivityChanged",
-    "Account.isEnabled: the feature flag of each DeskSurface, read after the first terminal SDK state, so a disabled desk route is never pushed and a cold-start tap is not misrouted",
+    "Circulation.status: resolve a run notification to its loan only",
+    "Account.isEnabled: the feature flags of renewal sign-off and each DeskSurface, read after the first terminal SDK state, so a disabled desk route is never pushed and a cold-start tap is not misrouted",
     "IntentRouting: pending destinations received by MainActivity",
     "Logger: the first terminal SDK state is logged once",
 ]
@@ -176,6 +178,8 @@ stdlib = [
     "kotlinx.coroutines.flow.collectLatest",
     "kotlinx.coroutines.flow.filterNotNull",
     "kotlinx.coroutines.flow.first",
+    "kotlinx.coroutines.launch",
+    "java.io.IOException",
 ]
 compose = [
     "androidx.compose.runtime.Composable",
@@ -199,6 +203,7 @@ first_party = [
     "{project_package}.core.preferences.contracts.PreferencesRepository",
     "{project_package}.core.preferences.contracts.ThemeMode",
     "{project_package}.core.preferences.contracts.TopLevelDestination",
+    "{project_package}.sdk.kernel.generated.FeatureFlags",
     "{project_package}.sdk.kernel.models.types.results.Outcome",
     "{project_package}.sdk.lending.api.models.AgentEvent",
     "{project_package}.sdk.lending.api.surface.Circulation",
@@ -215,7 +220,7 @@ external = [
     "androidx.savedstate.serialization.encodeToSavedState",
 ]
 forbidden = [
-    "a surface read beyond Circulation.events, run-to-loan lookup and Account.isEnabled for the desk-surface flags",
+    "a surface read beyond Circulation.events, run-to-loan lookup and Account.isEnabled for desk and renewal routing",
     "an Activity, a Context or a View",
     "a screen's ViewModel",
     "a blocking read of preferences in the composition",
@@ -223,7 +228,7 @@ forbidden = [
 
 [imports.rules]
 sdk_state = "the gate reads the injected StateFlow<SdkState> and Circulation.events; it never reads the object or calls initialize"
-preferences = "the start key reads the preference flow once and the writes are suspend calls in a LaunchedEffect"
+preferences = "the stored tab seeds the stack. A tab selection updates the stack immediately and catches IOException from the launched write, logging TAB_WRITE_FAILED without cancelling navigation"
 navigation = "the shell owns the back stack; a feature gets typed callbacks"
 keys = "every key the shell pushes is the public key of the feature whose entry builder registers it; :app declares no route key"
 restore = "the stack is saved with its layout version APP_BACK_STACK_LAYOUT; a saved value that is not a Bundle, a saved stack of another layout, an unreadable one, or one the enrolment state rejects restarts at the start key"
@@ -315,6 +320,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.io.IOException
 import {project_package}.app.navigation.DeskSurface
 import {project_package}.app.navigation.IntentDestination
 import {project_package}.core.common.logging.AppLogField
@@ -336,6 +342,7 @@ import {project_package}.feature.preferences.presentation.navigation.Preferences
 import {project_package}.feature.readinglog.presentation.navigation.ReadingLogKey
 import {project_package}.feature.receipts.presentation.navigation.ReceiptListKey
 import {project_package}.feature.renewals.presentation.navigation.RenewalDetailKey
+import {project_package}.sdk.kernel.generated.FeatureFlags
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.kernel.models.types.identifiers.LoanId
 import {project_package}.sdk.kernel.models.types.results.Outcome
@@ -372,7 +379,7 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  * change reconciles the live stack the same way. The start key is enrolment when
  * `enrolmentCompleted` is false and the stored `lastTopLevelDestination` key otherwise, and the
  * state is not built until the first stored preference value arrives. A top-level move replaces the
- * stack with the tab's key and writes the destination back through the preference port. After
+ * stack with the tab's key. A failed write logs TAB_WRITE_FAILED and keeps that tab selected. After
  * enrolment, the shell applies and consumes pending intent destinations: a run resolves to its loan
  * through the agent; an alert or a surface digest waits for the first terminal SDK state, because a
  * flag reads false until `Ready`, and then opens its feature key only while that surface's SDK flag
@@ -390,6 +397,7 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  * - `gate: {Project}AppGate`: the active update, core or offline gate
  * - `darkTheme: Boolean`: the stored mode applied to the system setting
  * - `onTopLevelSelected: (TopLevelDestination) -> Unit`: the bar's click callback
+ * - `canOpenRenewal: () -> Boolean`: tests the live sign-off flag before a push
  * - `onCheckout: (CheckoutHandoff) -> Unit`: launches an SDK checkout handoff through `:core:ui`
  *
  * Recomposition: the tab, the enrolment flag and the gate are `State`-backed reads; a tab move
@@ -419,6 +427,8 @@ public class {Project}AppState(
     public val darkTheme: Boolean,
     /** The bar's click callback; the root never navigates itself */
     public val onTopLevelSelected: (TopLevelDestination) -> Unit,
+    /** Reads the current SDK sign-off flag at the time of navigation. */
+    private val canOpenRenewal: () -> Boolean,
     /** Launches an SDK checkout handoff through `:core:ui`'s CheckoutLauncher */
     private val onCheckout: (CheckoutHandoff) -> Unit = {},
 ) {
@@ -434,7 +444,7 @@ public class {Project}AppState(
 
     /** Opens one renewal's detail on top of the stack; the renewal already on top is kept once */
     public fun navigateToRenewal(approvalId: ApprovalId) {
-        backStack.push(RenewalDetailKey(approvalId.value))
+        if (canOpenRenewal()) backStack.push(RenewalDetailKey(approvalId.value))
     }
 
     /** Opens one loan's detail on top of the stack; the loan already on top is kept once */
@@ -484,6 +494,7 @@ public fun rememberAppState(): {Project}AppState? {
     val preferences = remember(entryPoint) { entryPoint.preferencesRepository() }
     val agent = remember(entryPoint) { entryPoint.agent() }
     val account = remember(entryPoint) { entryPoint.account() }
+    val signOff = remember(account) { account.isEnabled(FeatureFlags.APPROVAL_SIGN_OFF) }
     val sdkState = remember(entryPoint) { entryPoint.sdkState() }
     val logger = remember(entryPoint) { entryPoint.logger() }
     val intentRouting = remember(entryPoint) { entryPoint.intentRouting() }
@@ -522,7 +533,13 @@ public fun rememberAppState(): {Project}AppState? {
             { destination: TopLevelDestination ->
                 backStack.clear()
                 backStack.add(destination.key())
-                scope.launch { preferences.setLastTopLevelDestination(destination) }
+                scope.launch {
+                    try {
+                        preferences.setLastTopLevelDestination(destination)
+                    } catch (_: IOException) {
+                        logger.warn(LogEvents.TAB_WRITE_FAILED)
+                    }
+                }
             }
         }
     LaunchedEffect(backStack, intentRouting, loaded.enrolmentCompleted) {
@@ -545,14 +562,17 @@ public fun rememberAppState(): {Project}AppState? {
             intentRouting.consume()
         }
     }
-    return remember(loaded, state, eventGate, darkTheme, backStack, checkoutLauncher) {
+    val selected = TopLevelDestination.entries.firstOrNull { it.key() == backStack.firstOrNull() }
+        ?: loaded.lastTopLevelDestination
+    return remember(loaded, selected, state, eventGate, darkTheme, backStack, checkoutLauncher, signOff) {
         {Project}AppState(
             backStack = backStack,
-            topLevelDestination = loaded.lastTopLevelDestination,
+            topLevelDestination = selected,
             enrolmentCompleted = loaded.enrolmentCompleted,
             gate = gateOf(state, eventGate),
             darkTheme = darkTheme,
             onTopLevelSelected = onTopLevelSelected,
+            canOpenRenewal = { signOff.value },
             onCheckout = checkoutLauncher::launch,
         )
     }
@@ -693,7 +713,14 @@ private suspend fun IntentDestination.key(
 ): NavKey =
     when (this) {
         is IntentDestination.Loan -> LoanDetailKey(loanId.value)
-        is IntentDestination.Renewal -> RenewalDetailKey(approvalId.value)
+        is IntentDestination.Renewal -> {
+            sdkState.firstTerminal()
+            if (account.isEnabled(FeatureFlags.APPROVAL_SIGN_OFF).value) {
+                RenewalDetailKey(approvalId.value)
+            } else {
+                LoanListKey
+            }
+        }
         is IntentDestination.Run ->
             when (val result = agent.status(runId)) {
                 is Outcome.Ok -> LoanDetailKey(result.value.loanId.value)
@@ -813,7 +840,7 @@ internal interface AppStateEntryPoint {
     /** The agent surface, for its event flow and run-to-loan lookup. */
     fun agent(): Circulation
 
-    /** The account surface, for the feature flags that gate a desk surface's destination. */
+    /** The account surface, for the flags that gate renewal and desk destinations. */
     fun account(): Account
 
     /** The SDK state SdkModule provides; the shell never reads the entry object. */

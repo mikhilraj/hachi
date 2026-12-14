@@ -65,6 +65,7 @@ One DataStore<Preferences> per file per process: the instance is the Hilt single
 property delegate created per call. A second DataStore over the same file throws at runtime, which
 is why the factory lives only in PreferencesProvidesModule.
 """
+io_failure = "On read IOException emit defaults once, then retry with a cancellable delay so the same collector observes future writes. Propagate cancellation and non-IO failures. Setters propagate failed edits to the caller, which handles IOException without undoing navigation."
 test_against_temp_file = """
 The implementation is tested against a DataStore in a JUnit TemporaryFolder with the test IO
 dispatcher, not a fake and not the device's file. The test proves the key mapping, the defaults and
@@ -88,15 +89,19 @@ internal class DataStorePreferencesRepository @Inject constructor(
     @Dispatcher({Project}Dispatchers.IO) private val ioDispatcher: CoroutineDispatcher,
 ) : PreferencesRepository {
 
+    private companion object {
+        /** Pause between preference reads while the file remains temporarily unavailable. */
+        const val READ_RETRY_MS: Long = 1_000L
+    }
+
     private val defaults = AppPreferences()
 
     override val preferences: Flow<AppPreferences> = dataStore.data
-        .catch { cause ->
-            if (cause is IOException) {
-                emit(emptyPreferences())
-            } else {
-                throw cause
-            }
+        .retryWhen { error, attempt ->
+            if (error !is IOException) return@retryWhen false
+            if (attempt == 0L) emit(emptyPreferences())
+            delay(READ_RETRY_MS)
+            true
         }
         .flowOn(ioDispatcher)
         .map { prefs ->

@@ -48,9 +48,16 @@ internal class DataStorePreferencesRepository @Inject constructor(
     @Dispatcher({Project}Dispatchers.IO) private val ioDispatcher: CoroutineDispatcher,
 ) : PreferencesRepository {
 
+    private companion object {
+        const val READ_RETRY_MS: Long = 1_000L
+    }
+
     override val preferences: Flow<AppPreferences> = dataStore.data
-        .catch { error ->
-            if (error is IOException) emit(emptyPreferences()) else throw error
+        .retryWhen { error, attempt ->
+            if (error !is IOException) return@retryWhen false
+            if (attempt == 0L) emit(emptyPreferences())
+            delay(READ_RETRY_MS)
+            true
         }
         .map { stored -> stored.toAppPreferences() }
         .flowOn(ioDispatcher)
@@ -64,8 +71,8 @@ notes = """
 The class implements the port and nothing else: no cache, no second source, no business rule. Every
 read goes through `toAppPreferences()`, the one mapper from `Preferences` to the model, so a new key
 is
-one line in the keys file, one line in the mapper and one setter. The `catch` handles only
-`IOException` by emitting the defaults; any other failure is rethrown, because swallowing it would
+one line in the keys file, one line in the mapper and one setter. The `retryWhen` handles only
+`IOException`, emits defaults on the first failure and retries after a cancellable delay; any other failure is rethrown, because swallowing it would
 hide a programming error.
 """
 
@@ -173,8 +180,9 @@ external = [
     "androidx.datastore.preferences.core.emptyPreferences",
     "javax.inject.Inject",
     "kotlinx.coroutines.CoroutineDispatcher",
+    "kotlinx.coroutines.delay",
     "kotlinx.coroutines.flow.Flow",
-    "kotlinx.coroutines.flow.catch",
+    "kotlinx.coroutines.flow.retryWhen",
     "kotlinx.coroutines.flow.flowOn",
     "kotlinx.coroutines.flow.map",
 ]
@@ -186,7 +194,7 @@ forbidden = [
 
 [imports.rules]
 keys = "a key is read only from PreferenceKeys; a literal string at a call site fails review"
-read = "the read path is `dataStore.data.catch { ... }.map { it.toAppPreferences() }.flowOn(io)`"
+read = "the read path is `dataStore.data.retryWhen { ... }.map { it.toAppPreferences() }.flowOn(io)`"
 write = "a write is one `dataStore.edit { }` block per setter, never two edits for one preference"
 defaults = "the model's defaults apply in `toAppPreferences`, not in a nullable read at the call site"
 
@@ -253,8 +261,9 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import {project_package}.core.common.dispatchers.Dispatcher
@@ -271,8 +280,8 @@ import javax.inject.Inject
  * The app's preference port over Preferences DataStore.
  *
  * Purpose: Stores the four UI preferences in one DataStore file and maps them to `AppPreferences`.
- * The read path catches an `IOException` and emits the model's defaults, because a file that cannot
- * be read on the first launch is not an error the user should see; any other failure is rethrown,
+ * On IOException the read flow emits defaults once and retries after a cancellable delay so
+ * existing collectors observe subsequent edits. Any other failure is rethrown,
  * because it is a programming error. An unrecognised stored enum name (the file was edited by hand)
  * reads back as the model's default. Every write is one `edit` block, so a single preference update
  * is one atomic file change.
@@ -304,6 +313,11 @@ internal class DataStorePreferencesRepository
         private val dataStore: DataStore<Preferences>,
         @Dispatcher({Project}Dispatchers.IO) private val ioDispatcher: CoroutineDispatcher,
     ) : PreferencesRepository {
+        private companion object {
+            /** Pause between preference reads while the file remains temporarily unavailable. */
+            const val READ_RETRY_MS: Long = 1_000L
+        }
+
         /** The launch defaults, declared once; the model owns their values. */
         private val defaults: AppPreferences = AppPreferences()
 
@@ -313,8 +327,11 @@ internal class DataStorePreferencesRepository
          */
         override val preferences: Flow<AppPreferences> =
             dataStore.data
-                .catch { error ->
-                    if (error is IOException) emit(emptyPreferences()) else throw error
+                .retryWhen { error, attempt ->
+                    if (error !is IOException) return@retryWhen false
+                    if (attempt == 0L) emit(emptyPreferences())
+                    delay(READ_RETRY_MS)
+                    true
                 }.map { stored -> stored.toAppPreferences() }
                 .flowOn(ioDispatcher)
 

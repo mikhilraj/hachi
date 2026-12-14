@@ -33,7 +33,7 @@ SdkError.retryable says so; an authentication failure becomes the app's one sign
 surface = "Outcome<T, SdkError>; SdkError carries the kernel ErrorCode, a retryable flag and, where it applies, a typed detail (UpdateRequired(minAppVersion), PermissionRequired(kind), retryAfter)."
 viewmodel = "collect or launch, then when (outcome) { is Outcome.Ok -> ...; is Outcome.Err -> ... }: exhaustive, no else, no getOrNull with a silent default."
 mapper = "ErrorMessageMapper (in :core:ui) maps the SdkError and its ErrorCode to a UiText; the feature's {Feature}ErrorMessages overrides one code where its wording differs."
-ui_state = "the failure becomes a UiState variant (Error(uiText, canRetry)) or an inline field error; never a Boolean + a String pair."
+ui_state = "an ordinary action failure emits ShowMessage. A read or field failure becomes a UiState variant (Error(uiText, canRetry)) or an inline field error; never a Boolean + a String pair."
 screen = "renders uiText.asString() or the resource; no screen formats an SdkError itself."
 never = ["an exception caught around a surface call", "a second result type or a wrapper (AppError, SdkCall)", "a raw message shown from SdkError or from the backend's message field", "a silent default (?: \"\" or ?: 0) on a failed call"]
 
@@ -121,44 +121,23 @@ check = """
 
 [example]
 code = '''
-// The ViewModel observes Loadable state without catching exceptions and handles every Outcome
-// exhaustively; SdkError is never a Throwable and is never thrown or cast in Flow.catch.
-internal fun approve(loanId: LoanId, onSignInRequired: () -> Unit) {
-    viewModelScope.launch {
-        when (val result = agent.approveStep(approvalId)) {
-            is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
-            is Outcome.Err -> onFailure(result.error, loanId, onSignInRequired)
-        }
-    }
-}
-
-private fun onFailure(
-    error: SdkError,
-    loanId: LoanId,
-    onSignInRequired: () -> Unit,
-) {
-    // SdkError carries the code and its retryability; the ViewModel logs once with typed fields.
+// Decision failure handler from presentation/viewmodels.toml [example].
+private suspend fun onDecisionFailed(error: SdkError) {
     logger.warn(
-        event = LogEvents.APPROVAL_DECISION_FAILED,
+        LogEvents.APPROVAL_DECISION_FAILED,
         AppLogField.ErrorCodeField(error.code),
-        AppLogField.LoanIdField(loanId),
     )
     when {
-        // A refused OTP shares UNAUTHENTICATED's code but is not an expired session.
-        error is SdkError.CodeRefused -> uiState.value = RenewalDetailUiState.Failed(
-            message = errorMapper.toUiText(error),
-            retryable = false,
-        )
+        error is SdkError.CodeRefused ->
+            contentState.update { it.withError(errorMessages.toUiText(error)) }
         error.code == ErrorCodes.UNAUTHENTICATED ||
-            error.code == ErrorCodes.TOKEN_EXPIRED -> onSignInRequired()
+            error.code == ErrorCodes.TOKEN_EXPIRED ->
+            _effects.send(RenewalDetailUiEffect.SignInRequired)
         error.code == ErrorCodes.RENEWAL_TIME_BOX_ENDED ->
-            uiState.value = RenewalDetailUiState.Expired
+            terminal.value = RenewalDetailUiState.Expired
         error.code == ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
-            uiState.value = RenewalDetailUiState.Expired
-        else -> uiState.value = RenewalDetailUiState.Failed(
-            message = errorMapper.toUiText(error),
-            retryable = error.retryable,
-        )
+            terminal.value = RenewalDetailUiState.AlreadyDecided
+        else -> _effects.send(RenewalDetailUiEffect.ShowMessage(errorMessages.toUiText(error)))
     }
 }
 
@@ -175,6 +154,8 @@ public class ErrorMessageMapper {
         ErrorCodes.OFFLINE -> UiText.Resource(R.string.error_offline)
         ErrorCodes.RATE_LIMITED -> UiText.Resource(R.string.error_rate_limited)
         ErrorCodes.RENEWAL_TIME_BOX_ENDED -> UiText.Resource(R.string.error_renewal_expired)
+        ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
+            UiText.Resource(R.string.error_renewal_already_decided)
         else -> UiText.Resource(R.string.error_generic)
     }
 }

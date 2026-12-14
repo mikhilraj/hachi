@@ -49,11 +49,13 @@ internal class {Screen}ViewModelTest {
     val mainDispatcherRule: MainDispatcherRule = MainDispatcherRule()
 
     private val agent: FakeCirculation = FakeCirculation()
+    private val account: FakeAccount = FakeAccount()
     private val logger: RecordingLogger = RecordingLogger()
 
     private fun viewModel() = {Screen}ViewModel(
         {id} = FIXED_ID,
         agent = agent,
+        account = account,
         mapper = {Name}UiMapper(MoneyFormatter(), RelativeTimeFormatter()),
         errorMessages = ErrorMessageMapper(),
         logger = logger,
@@ -160,6 +162,8 @@ first_party = [
     "{project_package}.feature.{feature}.presentation.navigation.{Screen}Key",
     "{project_package}.feature.{feature}.presentation.state.{Screen}UiState",
     "{project_package}.feature.{feature}.presentation.viewmodels.{Screen}ViewModel",
+    "{project_package}.sdk.kernel.generated.FeatureFlags",
+    "{project_package}.sdk.testing.surfaces.FakeAccount",
     "{project_package}.sdk.testing.surfaces.FakeCirculation",
 ]
 external = [
@@ -218,8 +222,8 @@ output_example = """
 The behaviours of RenewalDetailViewModel that the fake's documented harness can drive: Loading is
 the first state; a decision is refused until the review gate is open and refused again once it is
 cleared; one reviewed approve or deny records exactly one surface call; an ended renewal becomes
-the terminal Expired state and refuses a second confirmation; a retryable failure offers Retry,
-which re-observes. The surface is FakeCirculation, whose emitApprovals, approveCalls/denyCalls logs
+the terminal Expired state and refuses a second confirmation; a prior decision becomes AlreadyDecided,
+and a transient failure emits a snackbar without losing review. The surface is FakeCirculation, whose emitApprovals, approveCalls/denyCalls logs
 and failNext switches the SDK publishes; the logger is RecordingLogger and no Android type is
 needed.
 */
@@ -231,7 +235,9 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import {project_package}.core.testing.fakes.RecordingLogger
 import {project_package}.core.testing.fixtures.RenewalFixtures
@@ -240,10 +246,13 @@ import {project_package}.core.ui.formatting.MoneyFormatter
 import {project_package}.core.ui.formatting.RelativeTimeFormatter
 import {project_package}.core.ui.mappers.ErrorMessageMapper
 import {project_package}.feature.renewals.presentation.mappers.RenewalUiMapper
+import {project_package}.feature.renewals.presentation.state.RenewalDetailUiEffect
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiEvent
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiState
 import {project_package}.sdk.kernel.generated.ErrorCodes
+import {project_package}.sdk.kernel.generated.FeatureFlags
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
+import {project_package}.sdk.testing.surfaces.FakeAccount
 import {project_package}.sdk.testing.surfaces.FakeCirculation
 import org.junit.Rule
 import org.junit.Test
@@ -257,6 +266,7 @@ internal class RenewalDetailViewModelTest {
     val mainDispatcherRule: MainDispatcherRule = MainDispatcherRule()
 
     private val agent: FakeCirculation = FakeCirculation()
+    private val account: FakeAccount = FakeAccount()
 
     private val approvalId: ApprovalId = RenewalFixtures.pendingApproval().approvalId
 
@@ -264,13 +274,15 @@ internal class RenewalDetailViewModelTest {
         RenewalDetailViewModel(
             approvalId = approvalId.value,
             agent = agent,
+            account = account,
             mapper = RenewalUiMapper(MoneyFormatter(), RelativeTimeFormatter()),
             errorMessages = ErrorMessageMapper(),
             logger = RecordingLogger(),
         )
 
     // The approval is pending and the state is collected, as the Route collects it.
-    private fun TestScope.loadedViewModel(): RenewalDetailViewModel {
+    private fun TestScope.loadedViewModel(enabled: Boolean = true): RenewalDetailViewModel {
+        if (enabled) account.enableFeature(FeatureFlags.APPROVAL_SIGN_OFF)
         agent.emitApprovals(listOf(RenewalFixtures.pendingApproval()))
         val viewModel = viewModel()
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
@@ -360,20 +372,73 @@ internal class RenewalDetailViewModelTest {
         }
 
     @Test
-    fun `given an offline decision when confirmed then Retry is offered and re-observes`() =
+    fun `given an offline decision when confirmed then the snackbar preserves review`() =
         runTest {
             val viewModel = loadedViewModel()
             viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
             agent.failNextWithUnavailable(ErrorCodes.OFFLINE)
 
+            viewModel.effects.test {
+                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+                assertIs<RenewalDetailUiEffect.ShowMessage>(awaitItem())
+                expectNoEvents()
+            }
+            advanceUntilIdle()
+            val state = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            assertTrue(state.reviewed && !state.submitting)
+        }
+
+    @Test
+    fun `given a prior decision when denied then AlreadyDecided blocks further calls`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            agent.failNextWithConflict(ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            advanceUntilIdle()
+            agent.emitApprovals(emptyList())
+            viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
             viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
             advanceUntilIdle()
-            val failed = assertIs<RenewalDetailUiState.Failed>(viewModel.uiState.value)
-            assertTrue(failed.retryable)
-            viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
-            advanceUntilIdle()
 
+            assertEquals(RenewalDetailUiState.AlreadyDecided, viewModel.uiState.value)
+            assertTrue(agent.approveCalls.isEmpty())
+        }
+
+    @Test
+    fun `given disabled sign-off when a restored entry decides then neither call runs`() =
+        runTest {
+            val viewModel = loadedViewModel(enabled = false)
+            assertEquals(RenewalDetailUiState.Unavailable, viewModel.uiState.value)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            advanceUntilIdle()
+            assertTrue(agent.approveCalls.isEmpty() && agent.denyCalls.isEmpty())
+            account.enableFeature(FeatureFlags.APPROVAL_SIGN_OFF)
+            advanceUntilIdle()
             assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+        }
+
+    @Test
+    fun `given no subscriber for five seconds when reopened then review starts closed`() =
+        runTest {
+            account.enableFeature(FeatureFlags.APPROVAL_SIGN_OFF)
+            agent.emitApprovals(listOf(RenewalFixtures.pendingApproval()))
+            val viewModel = viewModel()
+            val collection = backgroundScope.launch { viewModel.uiState.collect() }
+            runCurrent()
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            runCurrent()
+            collection.cancel()
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertEquals(RenewalDetailUiState.Loading, viewModel.uiState.value)
+            viewModel.uiState.test {
+                assertEquals(RenewalDetailUiState.Loading, awaitItem())
+                assertEquals(false, assertIs<RenewalDetailUiState.Renew>(awaitItem()).reviewed)
+            }
         }
 }
 """

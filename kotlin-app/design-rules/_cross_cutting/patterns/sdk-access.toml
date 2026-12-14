@@ -39,7 +39,7 @@ one_call_one_launch = "one user action launches at most one call; a second tap i
 no_wrapper = "no repository, use case, adapter or mapper class over a surface; the ViewModel is the orchestration (D4)."
 
 [flows]
-collect = "stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Initial) so the flow stops 5 s after the last collector and survives a quick rotation."
+collect = "Put the SDK collection upstream of stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Initial). It stops five seconds after the last subscriber. For sign-off use replayExpirationMillis = 0 to reset to Loading when stopped."
 parameterised = "flatMapLatest when a stream depends on a changing parameter (a selected day, an id); the old stream is cancelled."
 one_shot = "a suspend call that answers once is launched from viewModelScope; a stream is collected."
 errors_in_flow = "a flow that carries a failure exposes it as a typed state or a sealed wrapper from the SDK; the app does not catch around collect."
@@ -65,6 +65,7 @@ no_pending = "with no pending QuestionAsked, LoanDetail uses the loan's latest a
 [feature_flags]
 rule = "A feature flag is read from the SDK (Account.isEnabled, fed by HandshakeResponse.features); the app never spells a flag name as app configuration and never ships a flag default."
 entry_points = "a feature's entry points are hidden while its flag is absent: the Notices top-bar entries to Desk and Holds, the LoansList/FineDetail/DueDateReminders screens and actions, the approval sign-off action and fines' promoted titles."
+renewals = "FeatureFlags.APPROVAL_SIGN_OFF denotes the generated SDK constant for the product sign-off flag. Resolve it from product/features/feature-scope.toml [[features]] at generation. Without that capability omit the entry points. Notices, lending and history observe it before showing a renewal link. AppState checks it on routing and RenewalDetail observes it again, rendering Unavailable without controls and refusing both decisions while absent."
 not_a_secret = "a flag is not a permission: the consent purpose and the special access gate the capability; the flag gates the visible entry point."
 no_local_override = "no developer toggle, no build-type flag and no remote-config SDK: the SDK's handshake is the one source."
 absent = "an absent flag hides the entry point and leaves the rest of the app working; a screen reached by a stale link re-reads the flag and shows its own absence state."
@@ -105,7 +106,7 @@ test = "a ViewModel test injects the SDK's fakes and asserts the UiState and the
 # ============================================================
 
 [enforcement]
-konsist = "the SdkAccessTest allows the {Project}Sdk object only in :app's four sanctioned uses, and a surface type only as a ViewModel constructor parameter or in :core:ui/:core:testing types; the FirewallTest rejects every other :sdk:* project."
+konsist = "the SdkAccessTest restricts the {Project}Sdk object to Application and SdkModule, feature surfaces to ViewModel constructor parameters and :app surface calls to composition_root/_composition_root_rules.toml [composition_root_rules], including routing and the nonMinifiedRelease seed; the FirewallTest rejects every other :sdk:* project."
 scan = "grep -rn 'withContext(Dispatchers.IO)\\|retry(\\|timeout(' android/feature android/core --include=*.kt: a hit around a surface call is a violation."
 scan_flag = "grep -rniE 'feature[_ ]?flag|isEnabled\\(\"' android/feature android/core --include=*.kt: the only reader is Account.isEnabled, and no flag name is spelled."
 review = "a new surface call names its Outcome handling, its UiState state and, if it is a stream, its stateIn."
@@ -134,89 +135,39 @@ check = """
 
 [example]
 code = '''
-@HiltViewModel(assistedFactory = RenewalDetailViewModel.Factory::class)
-internal class RenewalDetailViewModel @AssistedInject constructor(
-    @Assisted approvalId: String,
-    private val agent: Circulation,
-    private val account: Account,
-    private val formatter: MoneyFormatter,
-    private val errorMessages: ErrorMessageMapper,
-) : ViewModel() {
+// Subscription and sign-off excerpt from presentation/viewmodels.toml [example].
+private val signOff = account.isEnabled(FeatureFlags.APPROVAL_SIGN_OFF)
 
-    @AssistedFactory
-    internal interface Factory {
-        fun create(approvalId: String): RenewalDetailViewModel
-    }
+private val terminal = MutableStateFlow<RenewalDetailUiState?>(null)
+private val reload = MutableStateFlow(0)
+private val contentState =
+    MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
+private val submitting = MutableStateFlow(false)
 
-    private val approvalId: ApprovalId = ApprovalId(approvalId)
-    private val reviewed = MutableStateFlow(false)
-    private val submitting = MutableStateFlow(false)
-    private val decisionError = MutableStateFlow<UiText?>(null)
-    private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
-    val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
-
-    private val pendingQuestion = agent.events
-        .filterIsInstance<AgentEvent.QuestionAsked>()
-        .map { event -> event.prompt }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
-
-    val uiState: StateFlow<RenewalDetailUiState> = combine(
-        agent.pendingApprovals,
-        pendingQuestion,
-        reviewed,
-        decisionError,
-    ) { approvals, question, isReviewed, error ->
-        approvals.toUiState(formatter, question, isReviewed, error)
-    }
+val uiState: StateFlow<RenewalDetailUiState> =
+    observe()
+        .combine(submitting) { state, busy -> state.withSubmitting(busy) }
         .stateIn(
-            viewModelScope,
-            SharingStarted.WhileSubscribed(5_000),
-            RenewalDetailUiState.Loading,
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
+            initialValue = RenewalDetailUiState.Loading,
         )
 
-    fun onEvent(event: RenewalDetailUiEvent) {
-        when (event) {
-            RenewalDetailUiEvent.ReviewCompleted -> reviewed.value = true
-            RenewalDetailUiEvent.ReviewCleared -> reviewed.value = false
-            RenewalDetailUiEvent.HoldConfirmed -> decide { agent.approveStep(approvalId) }
-            RenewalDetailUiEvent.DenyClicked -> decide { agent.denyStep(approvalId) }
-            RenewalDetailUiEvent.RetryClicked -> decisionError.value = null
+@OptIn(ExperimentalCoroutinesApi::class)
+private fun observe(): Flow<RenewalDetailUiState> =
+    combine(signOff, terminal, reload) { enabled, result, _ ->
+        if (enabled) result else RenewalDetailUiState.Unavailable
+    }.flatMapLatest { fixed ->
+        if (fixed != null) {
+            flowOf(fixed)
+        } else {
+            agent.pendingApprovals.map { mapper.toDetailState(it, approvalId) }
         }
+    }.flatMapLatest { fresh ->
+        contentState.value = fresh
+        contentState
     }
 
-    // Both decisions return an Outcome and both answers are used: a CheckoutHandoff opens the
-    // checkout, any other success leaves the screen, and an SdkError becomes the UiText the screen
-    // shows (error-propagation.toml). Nothing is called before the review gate is open, and one
-    // decision is in flight at a time: a second tap while the first call runs is ignored.
-    private fun decide(call: suspend () -> SdkResult<ApprovalOutcome>) {
-        if (!reviewed.value) return
-        if (!submitting.compareAndSet(expect = false, update = true)) return
-        viewModelScope.launch {
-            try {
-                when (val result = call()) {
-                    is Outcome.Ok -> {
-                        decisionError.value = null
-                        val handoff = result.value.handoff
-                        _effects.send(
-                            if (handoff != null) {
-                                RenewalDetailUiEffect.OpenCheckout(handoff)
-                            } else {
-                                RenewalDetailUiEffect.NavigateBack
-                            },
-                        )
-                    }
-                    is Outcome.Err -> decisionError.value = errorMessages.toUiText(result.error)
-                }
-            } finally {
-                submitting.value = false
-            }
-        }
-    }
-
-    // A feature flag is the SDK's, and an absent flag hides the entry point.
-    val showPromotedTitles: StateFlow<Boolean> = account.isEnabled(FeatureFlags.PROMOTED_TITLES)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
-}
 '''
 
 # ============================================================

@@ -199,6 +199,7 @@ first_party = [
     "{project_package}.core.designsystem.components.{Project}Scaffold",
     "{project_package}.core.ui.components.ObserveEffects",
     "{project_package}.core.ui.components.SecureScreen",
+    "{project_package}.core.ui.components.rememberAccessibilityEnabled",
     "{project_package}.core.ui.components.rememberCheckoutLauncher",
     "{project_package}.core.ui.components.rememberLinkLauncher",
     "{project_package}.core.ui.components.rememberSystemSettingsLauncher",
@@ -442,6 +443,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -454,7 +456,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.disabled
-import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -462,6 +464,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import {project_package}.core.designsystem.components.{Project}EmptyState
 import {project_package}.core.designsystem.theme.{Project}Theme
+import {project_package}.core.ui.components.rememberAccessibilityEnabled
 import {project_package}.core.ui.uimodels.asString
 import {project_package}.feature.renewals.R
 import {project_package}.feature.renewals.presentation.components.RenewalAmountRow
@@ -480,7 +483,7 @@ import {project_package}.sdk.kernel.models.types.identifiers.LoanId
  * approval, the busy state while the surface call runs, and the error state with a Retry
  * affordance whose presence is driven by `SdkError.retryable`. Both decisions sit behind a review
  * gate: they stay disabled until the user checks the review acknowledgement, and unchecking it
- * disables them again. Approve is a hold-to-confirm control that decides only after a full
+ * disables them again. Outside accessibility mode, Approve requires a full
  * `CONFIRM_HOLD_MS` press timed on real time, so no renewal is ever a single accidental tap, even
  * with system animations removed.
  *
@@ -508,19 +511,19 @@ import {project_package}.sdk.kernel.models.types.identifiers.LoanId
  * in flight. The approve control has a 48 dp minimum touch target, the role Button and the string
  * `renewals_detail_approve`; its `stateDescription` states the review gate while the box is
  * unchecked, the hold instruction once it is checked, and the in-flight state while submitting;
- * the hold alternative for an accessibility service is the long-press action labelled
- * `renewals_detail_confirm_action` (double-tap and hold), a deliberate step behind the same gate
- * (the product's accessibility override under product/overrides/<target>/, see stack/STACK.md).
+ * with an accessibility service, an ordinary button first arms confirmation and changes its
+ * label to renewals_detail_confirm_action. Only the second activation dispatches HoldConfirmed.
  *
  * Strings & Tokens: `renewals_detail_title`, `renewals_detail_approve`,
  * `renewals_detail_deny`, `renewals_detail_review_hint`, `renewals_detail_review_confirm`,
  * `renewals_detail_hold_hint`, `renewals_detail_submitting_hint`,
- * `renewals_detail_confirm_action`, `renewals_open_loan`,
+ * `renewals_detail_confirm_action`, `renewals_detail_unavailable`, `renewals_open_loan`,
  * `error_generic`; tokens `{Project}Theme.spacing.sm`,
  * `{Project}Theme.spacing.md`, `{Project}Theme.spacing.lg`, `{Project}Theme.sizes.touchTarget`,
  * `MaterialTheme.colorScheme.error`, `MaterialTheme.colorScheme.primary`.
  *
- * Previews: `RenewalDetailPreviews` renders the renew, waive-fine, busy and failed states.
+ * Previews: `RenewalDetailStatePreview` covers all variants, including Unavailable and both
+ * terminal outcomes. The reviewed and unreviewed previews exercise the gate.
  *
  * Created_on: 23rd-Oct-2026
  * Created_by: Rusty
@@ -591,6 +594,42 @@ internal fun RenewalDetailScreen(
                         message =
                             stringResource(
                                 {project_package}.core.ui.R.string.error_renewal_expired,
+                            ),
+                        actionLabel = null,
+                        onAction = {},
+                    )
+                }
+
+            RenewalDetailUiState.AlreadyDecided ->
+                Column(
+                    modifier =
+                        Modifier
+                            .padding(padding)
+                            .padding({Project}Theme.spacing.lg),
+                    verticalArrangement = Arrangement.spacedBy({Project}Theme.spacing.md),
+                ) {
+                    {Project}EmptyState(
+                        message =
+                            stringResource(
+                                {project_package}.core.ui.R.string.error_renewal_already_decided,
+                            ),
+                        actionLabel = null,
+                        onAction = {},
+                    )
+                }
+
+            RenewalDetailUiState.Unavailable ->
+                Column(
+                    modifier =
+                        Modifier
+                            .padding(padding)
+                            .padding({Project}Theme.spacing.lg),
+                    verticalArrangement = Arrangement.spacedBy({Project}Theme.spacing.md),
+                ) {
+                    {Project}EmptyState(
+                        message =
+                            stringResource(
+                                R.string.renewals_detail_unavailable,
                             ),
                         actionLabel = null,
                         onAction = {},
@@ -809,8 +848,8 @@ private fun RenewalDecisionControls(
 }
 
 /**
- * The approve control: only a full hold of `CONFIRM_HOLD_MS` or the accessibility long-press
- * action raises the decision; a tap, a short press or a press dragged off the control never does.
+ * Approval requires a full hold of `CONFIRM_HOLD_MS` or two explicit button activations when
+ * accessibility is enabled. Disabling the control or leaving that mode clears the first tap.
  * A real-time `delay` times the hold, so the system animator scale never shortens it. Its state
  * description names the reason it cannot be used right now: the unchecked review gate, the
  * in-flight decision, or the hold instruction once it is armed.
@@ -829,7 +868,34 @@ private fun HoldToConfirmButton(
     val holdHint = stringResource(R.string.renewals_detail_hold_hint)
     val reviewHint = stringResource(R.string.renewals_detail_review_hint)
     val submittingHint = stringResource(R.string.renewals_detail_submitting_hint)
-    val confirmAction = stringResource(R.string.renewals_detail_confirm_action)
+    val accessible = rememberAccessibilityEnabled()
+    var armed by remember(enabled, accessible) { mutableStateOf(false) }
+    val action = stringResource(R.string.renewals_detail_confirm_action)
+    fun activate() {
+        if (!enabled) return
+        val confirmed = armed
+        armed = !armed
+        if (confirmed) confirm()
+    }
+    if (accessible) {
+        Button(
+            enabled = enabled,
+            modifier =
+                modifier.heightIn(min = {Project}Theme.sizes.touchTarget).semantics {
+                    stateDescription =
+                        when {
+                            submitting -> submittingHint
+                            !enabled -> reviewHint
+                            armed -> action
+                            else -> label
+                        }
+                },
+            onClick = ::activate,
+        ) {
+            Text(if (armed) action else label)
+        }
+        return
+    }
     Box(
         contentAlignment = Alignment.Center,
         modifier =
@@ -848,12 +914,14 @@ private fun HoldToConfirmButton(
                     stateDescription =
                         when {
                             submitting -> submittingHint
+                            armed -> action
                             enabled -> holdHint
                             else -> reviewHint
                         }
+                    // Accessibility: a service can start by shortcut without a lifecycle change.
                     if (enabled) {
-                        onLongClick(label = confirmAction) {
-                            confirm()
+                        onClick(label = if (armed) action else label) {
+                            activate()
                             true
                         }
                     } else {

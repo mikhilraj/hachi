@@ -126,81 +126,117 @@ check = """
 [example]
 code = '''
 @HiltViewModel(assistedFactory = RenewalDetailViewModel.Factory::class)
-internal class RenewalDetailViewModel @AssistedInject constructor(
-    @Assisted approvalId: String,
-    private val agent: Circulation,
-    private val mapper: RenewalUiMapper,
-    private val errorMessages: ErrorMessageMapper,
-    private val logger: Logger,
-) : ViewModel() {
-
-    @AssistedFactory
-    internal interface Factory {
-        fun create(approvalId: String): RenewalDetailViewModel
-    }
-
-    private val approvalId: ApprovalId = ApprovalId(approvalId)
-
-    private val contentState =
-        MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
-    private val submitting = MutableStateFlow(false)
-
-    val uiState: StateFlow<RenewalDetailUiState> = combine(contentState, submitting) {
-            state,
-            submitting,
-        ->
-        state.withSubmitting(submitting)
-    }.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5_000),
-        RenewalDetailUiState.Loading,
-    )
-
-    private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
-    val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
-
-    fun onEvent(event: RenewalDetailUiEvent) {
-        when (event) {
-            RenewalDetailUiEvent.ReviewCompleted -> setReviewed(true)
-            RenewalDetailUiEvent.ReviewCleared -> setReviewed(false)
-            RenewalDetailUiEvent.HoldConfirmed -> confirm()
-            RenewalDetailUiEvent.DenyClicked -> deny()
-            RenewalDetailUiEvent.RetryClicked -> observe()
+internal class RenewalDetailViewModel
+    @AssistedInject
+    constructor(
+        @Assisted approvalId: String,
+        private val agent: Circulation,
+        account: Account,
+        private val mapper: RenewalUiMapper,
+        private val errorMessages: ErrorMessageMapper,
+        private val logger: Logger,
+    ) : ViewModel() {
+        @AssistedFactory
+        internal interface Factory {
+            fun create(approvalId: String): RenewalDetailViewModel
         }
-    }
 
-    private fun setReviewed(reviewed: Boolean) {
-        contentState.update { state -> state.withReviewed(reviewed) }
-    }
+        private val approvalId: ApprovalId = ApprovalId(approvalId)
 
-    private fun confirm() {
-        if (!contentState.value.isReviewed) return   // no decision without the review
-        if (!submitting.compareAndSet(expect = false, update = true)) return
-        viewModelScope.launch {
-            try {
-                when (val result = agent.approveStep(approvalId)) {
-                    is Outcome.Ok -> {
-                        val handoff = result.value.handoff
-                        if (handoff != null) {
-                            _effects.send(RenewalDetailUiEffect.OpenCheckout(handoff))
-                        } else {
-                            _effects.send(RenewalDetailUiEffect.NavigateBack)
-                        }
-                    }
-                    is Outcome.Err -> {
-                        logger.warn(
-                            LogEvents.APPROVAL_DECISION_FAILED,
-                            AppLogField.ErrorCodeField(result.error.code),
-                        )
-                        contentState.update { state ->
-                            state.withError(errorMessages.toUiText(result.error))
-                        }
-                    }
+        private val signOff = account.isEnabled(FeatureFlags.APPROVAL_SIGN_OFF)
+
+        private val terminal = MutableStateFlow<RenewalDetailUiState?>(null)
+        private val reload = MutableStateFlow(0)
+        private val contentState =
+            MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
+        private val submitting = MutableStateFlow(false)
+
+        val uiState: StateFlow<RenewalDetailUiState> =
+            observe()
+                .combine(submitting) { state, busy -> state.withSubmitting(busy) }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
+                    initialValue = RenewalDetailUiState.Loading,
+                )
+
+        private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
+        val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
+
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private fun observe(): Flow<RenewalDetailUiState> =
+            combine(signOff, terminal, reload) { enabled, result, _ ->
+                if (enabled) result else RenewalDetailUiState.Unavailable
+            }.flatMapLatest { fixed ->
+                if (fixed != null) {
+                    flowOf(fixed)
+                } else {
+                    agent.pendingApprovals.map { mapper.toDetailState(it, approvalId) }
                 }
-            } finally {
-                submitting.value = false
+            }.flatMapLatest { fresh ->
+                contentState.value = fresh
+                contentState
+            }
+
+        fun onEvent(event: RenewalDetailUiEvent) {
+            when (event) {
+                RenewalDetailUiEvent.ReviewCompleted -> setReviewed(true)
+                RenewalDetailUiEvent.ReviewCleared -> setReviewed(false)
+                RenewalDetailUiEvent.HoldConfirmed -> decide { agent.approveStep(approvalId) }
+                RenewalDetailUiEvent.DenyClicked -> decide { agent.denyStep(approvalId) }
+                RenewalDetailUiEvent.RetryClicked -> {
+                    val failure = contentState.value as? RenewalDetailUiState.Failed
+                    if (failure?.retryable == true) reload.update { it + 1 }
+                }
+            }
+        }
+
+        private fun setReviewed(reviewed: Boolean) {
+            if (!signOff.value || terminal.value != null || submitting.value) return
+            contentState.update { state -> state.withReviewed(reviewed) }
+        }
+
+        private fun decide(call: suspend () -> SdkResult<ApprovalOutcome>) {
+            if (!signOff.value || terminal.value != null || !contentState.value.isReviewed) return
+            if (!submitting.compareAndSet(expect = false, update = true)) return
+            viewModelScope.launch {
+                try {
+                    when (val result = call()) {
+                        is Outcome.Ok -> onDecided(result.value)
+                        is Outcome.Err -> onDecisionFailed(result.error)
+                    }
+                } finally {
+                    submitting.value = false
+                }
+            }
+        }
+
+        private suspend fun onDecided(outcome: ApprovalOutcome) {
+            val handoff = outcome.handoff
+            if (handoff != null) {
+                _effects.send(RenewalDetailUiEffect.OpenCheckout(handoff))
+            } else {
+                _effects.send(RenewalDetailUiEffect.NavigateBack)
+            }
+        }
+
+        private suspend fun onDecisionFailed(error: SdkError) {
+            logger.warn(
+                LogEvents.APPROVAL_DECISION_FAILED,
+                AppLogField.ErrorCodeField(error.code),
+            )
+            when {
+                error is SdkError.CodeRefused ->
+                    contentState.update { it.withError(errorMessages.toUiText(error)) }
+                error.code == ErrorCodes.UNAUTHENTICATED ||
+                    error.code == ErrorCodes.TOKEN_EXPIRED ->
+                    _effects.send(RenewalDetailUiEffect.SignInRequired)
+                error.code == ErrorCodes.RENEWAL_TIME_BOX_ENDED ->
+                    terminal.value = RenewalDetailUiState.Expired
+                error.code == ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
+                    terminal.value = RenewalDetailUiState.AlreadyDecided
+                else -> _effects.send(RenewalDetailUiEffect.ShowMessage(errorMessages.toUiText(error)))
             }
         }
     }
-}
 '''

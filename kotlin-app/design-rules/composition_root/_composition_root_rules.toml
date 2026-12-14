@@ -19,8 +19,8 @@ description = """
 :app wires the process: the Application, the single Activity, the root composable, app state, the
 nav host, intent routing, the Hilt modules, the platform adapters, the manifest and the two themes
 files. It holds no business rule and no screen of its own beyond the shell; the
-UpdateRequiredScreen comes from :core:ui. Its four uses of :sdk:runtime are the only ones outside a
-feature ViewModel (kotlin-app.md §3.3).
+UpdateRequiredScreen comes from :core:ui. The four production wiring roles and the isolated profile seed below
+bound its :sdk:runtime access (kotlin-app.md §3.3).
 """
 
 [cross_cutting]
@@ -53,11 +53,20 @@ error_code. No version is logged: the observability field allow-list has no vers
 About shows {Project}Sdk.version and coreVersion; nothing waits for a gate there.
 """
 four_sanctioned_sdk_uses = """
-Exactly four uses of :sdk:runtime live in :app: (1) initialize with the start-up failure log;
+Four production roles may call :sdk:runtime in :app: (1) initialize with the start-up failure log;
 (2) SdkModule providing the surfaces and {Project}Sdk.state; (3)
 {Project}AppState collecting state and Circulation.events for the shell gates, SdkState.Failed with
-SdkError.CoreIncompatible among them; (4) SdkForwardingLogger forwarding to Diagnostics.log. No
-other :sdk:runtime call exists in :app.
+SdkError.CoreIncompatible among them, plus Circulation.status(runId) only to resolve a run
+notification to a loan and Account.isEnabled only to gate desk and renewal destinations;
+(4) SdkForwardingLogger forwarding to Diagnostics.log. Only Application and SdkModule access
+the SDK object. No other production calls are permitted.
+"""
+profile_seed = """
+Only :app/src/nonMinifiedRelease/kotlin/{project_package_path}/app/profile/ may
+obtain Account through ProfileSeedEntryPoint and invoke Account.signIn and Account.verifyOtp
+in ProfileSeedReceiver. Its manifest overlay requires android.permission.DUMP. SDK initialization
+uses staging in debug and nonMinifiedRelease, production in the shipping release. Neither the
+receiver nor its entry point or manifest declaration may enter main or release.
 """
 sdk_module_provides_surfaces = """
 :app/di/SdkModule @Provides @Singleton every entry-object surface a feature injects, `Diagnostics`
@@ -104,7 +113,8 @@ build; mipmap-anydpi/ is the adaptive launcher icon with no -v26 qualifier (minS
 """
 manifest_allowlist = """
 The manifest declares MainActivity (launcher, singleTask, exported) and the one sanctioned
-AppLocalesMetadataHolderService with autoStoreLocales=true. No permission _cross_target §5.3 bans,
+AppLocalesMetadataHolderService with autoStoreLocales=true. Only the nonMinifiedRelease overlay may add the
+DUMP-protected ProfileSeedReceiver. No permission _cross_target §5.3 bans,
 no hand-written localeConfig attribute (AGP injects the generated one, D10).
 """
 
@@ -119,7 +129,7 @@ target_sdk = 37  # pinned 22nd-Oct-2026 (L-107), read from the shared row
 
 [baselineprofile]
 journeys = ["cold start -> notices", "open loans", "open a renewal"]
-target = ":app, release build, on a device or emulator"
+target = ":app, nonMinifiedRelease for generation on a device or emulator, release output"
 generated_profile_path = "app/src/release/generated/baselineProfiles/"
 files = ["BaselineProfileGenerator.kt", "StartupBenchmark.kt", "ScrollBenchmark.kt"]
 note = "Test code: file header only. baseline-prof.txt is generated, never hand-edited."
@@ -127,7 +137,7 @@ note = "Test code: file header only. baseline-prof.txt is generated, never hand-
 [allowed_imports]
 modules = [
   "every :core:* module and every phase-1 :feature:* module (never :core:testing in main)",
-  ":sdk:runtime (only the four sanctioned uses)",
+  ":sdk:runtime (four production roles and the nonMinifiedRelease seed only)",
   "activity-compose through :core:ui's api (MainActivity only), appcompat through :core:ui's api",
   "core-splashscreen, profileinstaller, the navigation artefact of D6, hilt, compose",
 ]
@@ -139,7 +149,7 @@ tests = [
 [forbidden_imports]
 modules = [
   ":core:testing in main",
-  "any :sdk:* project other than :sdk:runtime, and any surface outside SdkModule/AppState",
+  "any :sdk:* project other than :sdk:runtime, and any surface outside the listed wiring and profile seed",
   "a feature's internal package; a core module's internal package",
   "a second Activity, a Fragment, an XML layout",
   "Firebase/FCM, a push SDK, WorkManager, a network client, an analytics SDK",
@@ -175,7 +185,7 @@ shrinking, the stability config file, the locale filters, Lint with checkInlineL
 compose-lints; {project}.app.hilt and androidx.baselineprofile complete it.
 """
 konsist = """
-SdkAccessTest allows exactly the four sanctioned uses; LayerDependenciesTest rejects a feature-to-
+SdkAccessTest checks the production roles and profile-only exception; LayerDependenciesTest rejects a feature-to-
 feature import; PlacementTest enforces the app/ roles; NamingTest and FirewallTest enforce naming
 and library ownership across the whole build.
 """
@@ -188,7 +198,7 @@ and test-scoped `:sdk:testing-android` (via `:core:testing`); no android/ -> bac
 check = """
 ✅ Wiring only; no business rule and no screen beyond the shell?
 ✅ initialize in onCreate; an Err logged as a start-up failure; no version field in a log?
-✅ Exactly the four sanctioned :sdk:runtime uses?
+✅ Only the four production roles and the isolated nonMinifiedRelease seed?
 ✅ SdkModule provides the surfaces + state; AppModule the dispatchers, Clock and Logger?
 ✅ One Activity; NavDisplay composes the feature builders; IntentRouting reads ids only?
 ✅ Two themes files; manifest allowlist; no banned permission?
@@ -208,7 +218,12 @@ class {Project}Application : Application() {
         val result = {Project}Sdk.initialize(
             this,
             SdkConfig(
-                environment = Environment.Production,
+                environment =
+                    if (BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "nonMinifiedRelease") {
+                        Environment.Staging
+                    } else {
+                        Environment.Production
+                    },
                 hostAppVersion = BuildConfig.VERSION_NAME,
                 // First-run default only: the tag stored through set_language wins on later
                 // starts, and the picker reads Account.language for the current choice.
@@ -217,9 +232,9 @@ class {Project}Application : Application() {
                 },
             ),
         )
-        logger.info(LogEvents.SDK_STARTUP)
-        if (result is Outcome.Err) {
-            logger.error(
+        when (result) {
+            is Outcome.Ok -> logger.info(LogEvents.SDK_STARTUP, AppLogField.AppPackageField)
+            is Outcome.Err -> logger.error(
                 LogEvents.SDK_STARTUP_FAILED,
                 AppLogField.ErrorCodeField(result.error.code),
             )

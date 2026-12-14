@@ -40,16 +40,12 @@ it deliberately leaves to the SDK and the Screen. Say which approval kinds it co
 one ViewModel covers them.
 """
 example = """
-Orchestrates the renewal detail screen for every ApprovalKind: renew and waive fine. It owns one
-RenewalDetailUiState, the
-`onEvent(RenewalDetailUiEvent)` entry point and the one-off RenewalDetailUiEffect channel.
-It injects the Circulation surface, the RenewalUiMapper and the dispatcher qualifiers, reads the
-renewal from the matching `Circulation.pendingApprovals` entry, applies the user's explicit decision
-through `Circulation.approveStep` or `Circulation.denyStep` and turns every SdkError into a UiText
-through
-ErrorMessageMapper. It holds no business rule of its own: the SDK decides whether a decision
-is allowed, mints the idempotency key and reports the outcome. The file exists so the screen
-has exactly one owner of its state and one place where an intent becomes an SDK call.
+Orchestrates a renewal detail entry over the injected Circulation and Account surfaces.
+The ViewModel observes sign-off and the pending approval for the route id. It maps each
+renewal, fine waiver or unknown approval to its own display state. A user can approve or
+deny only after review, with one decision in flight. The SDK owns business rules and
+idempotency. The Route collects state and handles one-off effects, including checkout and
+messages. Neither the activity nor the screen holds another copy of the decision state.
 """
 
 # Section 2: UI State
@@ -66,11 +62,10 @@ that it is @Immutable, that collections are ImmutableList and that there is exac
 like.
 """
 example = """
-Exposes exactly one `StateFlow<RenewalDetailUiState>`, seeded with `Loading`. The sealed
-state has `Loading`, `Content` (the renewal UiModel, the reviewed checklist and the hold
-progress), `Submitting` and `Terminal`; `Content` is an @Immutable data class whose checklist
-and history lists are ImmutableList. A failed load is a `Terminal` carrying a UiText and a
-retryable flag, never an exception and never a nullable field.
+RenewalDetailUiState starts in Loading. Without sign-off it is Unavailable. A pending
+approval maps to Renew, WaiveFine or Generic with reviewed and submitting flags. Expired
+and AlreadyDecided have no controls. Failed carries a read error and its retryability.
+The immutable variants form one StateFlow and each emission replaces the prior value.
 """
 
 # Section 3: Events Handled
@@ -87,12 +82,11 @@ it makes. The list must cover the sealed type exhaustively; a later variant with
 is a review failure.
 """
 example = """
-- `ReviewCompleted`: records that the mandatory fields were reviewed and enables the approve control
-- `HoldConfirmed`: calls `Circulation.approveStep(approvalId)` once and emits `OpenCheckout` when a
-  hand-off is returned
-- `DenyClicked`: calls `Circulation.denyStep(approvalId)` and emits `NavigateBack` on success
-- `RetryClicked`: reloads the renewal after a retryable failure
-- `PayeeClicked`: emits `OpenLink` for the SDK-supplied payee page, never a URL built here
+- `ReviewCompleted`: opens the review gate on the enabled approval only
+- `ReviewCleared`: closes the review gate again for both decision controls
+- `HoldConfirmed`: approve once after review and a hold or two accessible taps
+- `DenyClicked`: deny once behind the same review and submission guards
+- `RetryClicked`: re-observe the renewal only after a retryable read failure
 """
 
 # Section 4: Effects Emitted
@@ -109,10 +103,10 @@ the collector that consumes it. Effects are one-off and carry nothing the user m
 after process death.
 """
 example = """
-- `OpenCheckout(handoff)`: emitted after `HoldConfirmed` when the SDK returns a CheckoutHandoff
-- `NavigateBack`: emitted after a successful deny or a terminal acknowledgement
-- `ShowMessage(text)`: emitted when a non-blocking failure has a user-facing UiText
-- `OpenLink(url)`: emitted for the SDK-supplied payee page; the URL is never built here
+- `OpenCheckout`: the Route launches the hand-off returned by a successful decision
+- `NavigateBack`: the Route pops the detail after success without a hand-off
+- `SignInRequired`: the Route requests sign-in when the session has ended
+- `ShowMessage`: the shell displays a snackbar while the reviewed content stays visible
 """
 
 # Section 5: Surfaces Used
@@ -128,11 +122,11 @@ One entry per SDK surface and port injected, with the calls made and why the Vie
 it. Surfaces arrive as constructor parameter types; the `{Project}Sdk` object never does.
 """
 example = """
-- `Circulation`: `pendingApprovals`, `approveStep(approvalId)` and `denyStep(approvalId)`; the
-  decision authority
-- `ErrorMessageMapper`: `toUiText(SdkError)` for every failure that reaches the user
-- `@Dispatcher({Project}Dispatchers.DEFAULT)`: CPU work on the checklist diff only
-- `Logger`: one correlated line per decision, with `loan_id` and `error_code` fields
+- `Circulation`: supplies pendingApprovals and executes approveStep or denyStep by id
+- `Account`: supplies the live sign-off flag through isEnabled, including on restored links
+- `RenewalUiMapper`: maps each SDK emission into immutable display-ready content
+- `ErrorMessageMapper`: maps a failed decision to its localized user message
+- `Logger`: logs one typed registry code for each failed decision
 """
 
 # Section 6: Flows & Lifecycle
@@ -149,13 +143,9 @@ state, what survives process death and what is reloaded, and how the effect chan
 exactly once.
 """
 example = """
-The state is `stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Loading)`, so a
-rotation keeps the loaded renewal for five seconds after the last collector leaves. The
-route argument `approvalId: ApprovalId` arrives from Navigation 3's saved back stack via Hilt
-`@AssistedInject`, so the renewal is reloaded on recreation after process death; `SavedStateHandle`
-holds only saveable form flags. The effect channel is a `Channel(BUFFERED)` exposed as
-`receiveAsFlow()` and collected once by the Route's `ObserveEffects` (`repeatOnLifecycle(STARTED)`).
-No coroutine outlives the ViewModel.
+The Route collects uiState with lifecycle awareness. WhileSubscribed stops both SDK flows
+five seconds after the last subscriber leaves and resets replay to Loading. Navigation 3
+restores the id via the assisted factory. Only the Route collects the effect channel.
 """
 
 # Section 7: Error Handling
@@ -171,16 +161,10 @@ the mapped registry codes (the app's expired-approval code, the app's already-de
 and say that backend text never reaches the screen.
 """
 example = """
-Every SdkError is mapped through ErrorMessageMapper; no backend text is shown. The app's
-expired-approval code
-and the app's already-decided-approval code become a terminal message with a back action; OFFLINE
-and
-RATE_LIMITED become a retryable banner whose `retryable` flag comes from the error;
-UNAUTHENTICATED and TOKEN_EXPIRED emit the sign-in callback instead of a message, except
-SdkError.CodeRefused, which shows error_wrong_otp on the OTP entry. A
-CancellationException is rethrown, never mapped. The ViewModel logs one line per failure with
-the correlation id and the error code, and logs nothing that contains a payee name or a member card
-number.
+RENEWAL_TIME_BOX_ENDED selects Expired and RENEWAL_REQUEST_ALREADY_DECIDED selects
+AlreadyDecided. CodeRefused stays inline. UNAUTHENTICATED and TOKEN_EXPIRED request sign-in.
+Other decision errors including OFFLINE and RATE_LIMITED emit ShowMessage and preserve
+review. Log the registry code once, never display backend prose and propagate cancellation.
 """
 
 # Section 8: Threading
@@ -195,10 +179,8 @@ The dispatcher contract: surfaces are main-safe by the SDK's contract, so no `wi
 wraps them; CPU work uses the injected qualifier; state updates happen on the main dispatcher.
 """
 example = """
-Surfaces are main-safe by the SDK contract, so the ViewModel never wraps them in
-`withContext(IO)`. The injected `DEFAULT` qualifier is used only for the checklist diff, and
-every state update lands on the main dispatcher through `viewModelScope`. No `Dispatchers.*`
-literal appears in the file.
+The Route calls onEvent on the main thread. The SDK surfaces are main-safe and each
+decision runs in viewModelScope without a dispatcher switch.
 """
 
 # Section 9: Generics
@@ -225,40 +207,53 @@ path = ".code-generation-config/stack/_cross_target/comment-structures/_stakehol
 complete = """
 /**
  * Purpose:
- * Orchestrates the renewal detail screen for every ApprovalKind: renew and waive fine.
- * It owns one RenewalDetailUiState, the `onEvent(RenewalDetailUiEvent)` entry point and the
- * one-off effect channel. It injects the Circulation surface and the mapper, loads the renewal
- * once, applies the explicit decision through `Circulation.approveStep` or
- * `Circulation.denyStep` and maps every SdkError to a UiText. It holds no business rule of its
- * own: the SDK decides whether a decision is allowed and mints the idempotency key.
+ * Orchestrates a renewal detail entry over the injected Circulation and Account surfaces.
+ * The ViewModel observes sign-off and the pending approval for the route id. It maps each
+ * renewal, fine waiver or unknown approval to its own display state. A user can approve or
+ * deny only after review, with one decision in flight. The SDK owns business rules and
+ * idempotency. The Route collects state and handles one-off effects, including checkout and
+ * messages. Neither the activity nor the screen holds another copy of the decision state.
  *
  * UI State:
- * One `StateFlow<RenewalDetailUiState>`, seeded with `Loading`; the sealed state has
- * `Loading`, `Content`, `Submitting` and `Terminal`, with ImmutableList collections.
+ * RenewalDetailUiState starts in Loading. Without sign-off it is Unavailable. A pending
+ * approval maps to Renew, WaiveFine or Generic with reviewed and submitting flags. Expired
+ * and AlreadyDecided have no controls. Failed carries a read error and its retryability.
+ * The immutable variants form one StateFlow and each emission replaces the prior value.
  *
  * Events Handled:
- * - `ReviewCompleted`: enables the approve control after the mandatory review
- * - `HoldConfirmed`: calls `Circulation.approveStep(id)` once
- * - `DenyClicked`: calls `Circulation.denyStep(id)`
- * - `RetryClicked`: reloads after a retryable failure
+ * - `ReviewCompleted`: opens the review gate on the enabled approval only
+ * - `ReviewCleared`: closes the review gate again for both decision controls
+ * - `HoldConfirmed`: approve once after review and a hold or two accessible taps
+ * - `DenyClicked`: deny once behind the same review and submission guards
+ * - `RetryClicked`: re-observe the renewal only after a retryable read failure
  *
  * Effects Emitted:
- * - `OpenCheckout(handoff)`, `NavigateBack`, `ShowMessage(text)`, `OpenLink(url)`
+ * - `OpenCheckout`: the Route launches the hand-off returned by a successful decision
+ * - `NavigateBack`: the Route pops the detail after success without a hand-off
+ * - `SignInRequired`: the Route requests sign-in when the session has ended
+ * - `ShowMessage`: the shell displays a snackbar while the reviewed content stays visible
  *
  * Surfaces Used:
- * - `Circulation`, `ErrorMessageMapper`, `@Dispatcher(DEFAULT)`, `Logger`
+ * - `Circulation`: supplies pendingApprovals and executes approveStep or denyStep by id
+ * - `Account`: supplies the live sign-off flag through isEnabled, including on restored links
+ * - `RenewalUiMapper`: maps each SDK emission into immutable display-ready content
+ * - `ErrorMessageMapper`: maps a failed decision to its localized user message
+ * - `Logger`: logs one typed registry code for each failed decision
  *
  * Flows & Lifecycle:
- * `stateIn(WhileSubscribed(5_000))`; `approvalId` supplied via Navigation 3 + `@AssistedInject`;
- * effects collected once by the Route through `ObserveEffects`.
+ * The Route collects uiState with lifecycle awareness. WhileSubscribed stops both SDK flows
+ * five seconds after the last subscriber leaves and resets replay to Loading. Navigation 3
+ * restores the id via the assisted factory. Only the Route collects the effect channel.
  *
  * Error Handling:
- * The app's expired-approval code and the app's already-decided-approval code are terminal;
- * OFFLINE and RATE_LIMITED are retryable; UNAUTHENTICATED and TOKEN_EXPIRED route to sign-in,
- * except SdkError.CodeRefused, which shows error_wrong_otp on the OTP entry.
+ * RENEWAL_TIME_BOX_ENDED selects Expired and RENEWAL_REQUEST_ALREADY_DECIDED selects
+ * AlreadyDecided. CodeRefused stays inline. UNAUTHENTICATED and TOKEN_EXPIRED request sign-in.
+ * Other decision errors including OFFLINE and RATE_LIMITED emit ShowMessage and preserve
+ * review. Log the registry code once, never display backend prose and propagate cancellation.
  *
  * Threading:
- * Surfaces are main-safe; the DEFAULT qualifier is used only for the checklist diff.
+ * The Route calls onEvent on the main thread. The SDK surfaces are main-safe and each
+ * decision runs in viewModelScope without a dispatcher switch.
  *
  * Generics:
  * None
@@ -276,8 +271,10 @@ complete = """
 internal class RenewalDetailViewModel @AssistedInject constructor(
     @Assisted approvalId: String,
     private val agent: Circulation,
+    account: Account,
+    private val mapper: RenewalUiMapper,
     private val errorMessages: ErrorMessageMapper,
-    @Dispatcher({Project}Dispatchers.DEFAULT) private val default: CoroutineDispatcher,
+    private val logger: Logger,
 ) : ViewModel()
 """
 
