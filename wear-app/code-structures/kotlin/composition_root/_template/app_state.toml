@@ -53,11 +53,12 @@ public fun {Project}WearApp(
         val sdkState by appState.sdkState.collectAsStateWithLifecycle()
         val authState by appState.authState.collectAsStateWithLifecycle()
         val sessionCheckError by appState.sessionCheckError.collectAsStateWithLifecycle()
-        val epoch by appState.featureEpochs.collectAsStateWithLifecycle()
+        val epoch = appState.featureEpochs.collectAsStateWithLifecycle().value
         LaunchedEffect(appState, epoch) {
             // A new session may already have posted a message before this effect runs.
-            if (appState.messageEpoch != appState.featureEpochs.value) {
-                appState.onMessageShown()
+            val owner = appState.messageEpoch
+            if (owner != null && owner != appState.currentSessionEpoch) {
+                appState.onMessageShown(owner)
             }
         }
         var sessionAttempt by remember { mutableIntStateOf(0) }
@@ -87,13 +88,17 @@ public fun {Project}WearApp(
                     launchRequest = launchRequest,
                     onLaunchRequestHandled = onLaunchRequestHandled,
                 )
-                if (epoch != null && appState.messageEpoch == epoch) {
+                if (
+                    epoch != null &&
+                    appState.messageEpoch == epoch &&
+                    appState.currentSessionEpoch == epoch
+                ) {
                     key(epoch) {
                         val message by appState.message.collectAsStateWithLifecycle()
                         message?.let { shown ->
                             WearConfirmation(
-                                onTimeout = appState::onMessageShown,
-                                onDismiss = appState::onMessageShown,
+                                onTimeout = { appState.onMessageShown(epoch) },
+                                onDismiss = { appState.onMessageShown(epoch) },
                             ) {
                                 Text(shown.asString())
                             }
@@ -118,13 +123,19 @@ public class {Project}WearAppState internal constructor(
 
     private val pendingMessage = MutableStateFlow<UiText?>(null)
 
-    /** The session that owns the pending text. A Long from WearSession on Main, null when idle. */
+    /** The session that owns the text in the pending confirmation. A nullable Long from
+     * the decision effect. Written on the main thread. Null when no message is pending. */
     internal var messageEpoch by mutableStateOf<Long?>(null)
         private set
 
-    /** Signed-in epochs from WearSession, collected on Main while started. The
-     * StateFlow<Long?> starts with null until sign-in and resets to null on sign-out. */
+    /** The signed-in session the root uses to isolate each confirmation. A StateFlow<Long?>
+     * from WearSession. Collected on the main thread. Null until signed in. */
     internal val featureEpochs: StateFlow<Long?> = session.featureEpochs
+
+    /** The live session for checking delivery before the next composition. A nullable
+     * Long from WearSession. Read on the main thread. Null while signed out. */
+    internal val currentSessionEpoch: Long?
+        get() = session.featureEpoch()
 
     public val authState: StateFlow<AuthState?> = session.state
 
@@ -144,16 +155,18 @@ public class {Project}WearAppState internal constructor(
     }
 
     public fun onSignInRequired() {
-        onMessageShown()
+        messageEpoch?.let(::onMessageShown)
         session.signedOut()
     }
 
-    public fun showMessage(text: UiText) {
-        messageEpoch = session.featureEpoch() ?: return
+    public fun showMessage(text: UiText, sessionEpoch: Long) {
+        if (sessionEpoch != session.featureEpoch()) return
+        messageEpoch = sessionEpoch
         pendingMessage.value = text
     }
 
-    public fun onMessageShown() {
+    public fun onMessageShown(epoch: Long) {
+        if (messageEpoch != epoch) return
         messageEpoch = null
         pendingMessage.value = null
     }
@@ -259,7 +272,8 @@ visibility = "public for the gate and the nav controller; private for the collec
 mutability = "val flows; the gate is a StateFlow read with collectAsStateWithLifecycle"
 gate = "toGate(sdkState, authState, sessionCheckError): combines SdkState, the session's AuthState? and the last inconclusive check's WearAuthError? to map to Loading (SDK starting, or Ready while the session check runs), UpdateRequired, Failed(error), SessionUnresolved(error) (Ready, no settled session and an inconclusive check, offered as a retry), SignedOut (SdkState.Ready and a session other than SignedIn) and Ready"
 session_check_error = "val sessionCheckError: StateFlow<WearAuthError?> - the failure of the last inconclusive session check (offline or another non-Unauthenticated SDK failure); null while a check runs or once one settled the session"
-message = "val message: StateFlow<UiText?> - the shell's one pending transient message, set by showMessage() from a feature's ShowMessage effect and cleared by onMessageShown() on dismissal, timeout or epoch change"
+message = "val message: StateFlow<UiText?> - showMessage(text, sessionEpoch) accepts a live owner and onMessageShown(epoch) clears only that owner's pending confirmation"
+current_epoch = "internal val currentSessionEpoch: Long? - reads session.featureEpoch() when navigation or cleanup runs"
 nav_controller = "val navController: androidx.navigation.NavHostController - the one back stack returned by rememberSwipeDismissableNavController()"
 start_surface = "val startSurface: Flow<WearDestination> - WearPreferences.lastSurface, emitted once (take(1)) so the start key never changes mid-run; the enum names the surface, not a route string"
 sdk_state = "val sdkState: StateFlow<SdkState> - the SDK state the root collects once and combines with authState"
@@ -306,14 +320,14 @@ description = "Runs WearSession.check(), the SDK-backed session check, once the 
 [[methods.common]]
 name = "showMessage"
 visibility = "public"
-signature = "fun showMessage(text: UiText)"
-description = "The shell's message owner: the nav host passes it to a feature as onShowMessage, and the root shows the text over the nav host until onMessageShown clears it"
+signature = "fun showMessage(text: UiText, sessionEpoch: Long)"
+description = "Accept the text and originating epoch through onShowMessage only while the session matches. The root displays the text until matching cleanup."
 
 [[methods.common]]
 name = "onMessageShown"
 visibility = "public"
-signature = "fun onMessageShown()"
-description = "Clears the pending message on timeout, dismissal or session change"
+signature = "fun onMessageShown(epoch: Long)"
+description = "Clears a matching owner’s pending message on timeout, dismissal or session change"
 
 # ============================================================
 # WEAR SCAFFOLD PARAMETERS (blueprint §8: [params])
@@ -609,19 +623,27 @@ public class {Project}WearAppState internal constructor(
      * remembered here; used on the main thread; never null, remembered once */
     public val navController: androidx.navigation.NavHostController,
 ) {
-    /** The last inconclusive session check's error; null while a check runs or once settled. */
+    /** The last error that left the shell unable to resolve sign-in. A MutableStateFlow
+     * from this holder. Written on the main thread. Null until a check fails. */
     private val sessionFailure = MutableStateFlow<WearAuthError?>(null)
 
-    /** The one transient message a feature asked the shell to show; null when none is pending. */
+    /** The only transient message the shell can display over the nav host. A MutableStateFlow
+     * of feature text. Written on the main thread. Null when no confirmation is pending. */
     private val pendingMessage = MutableStateFlow<UiText?>(null)
 
-    /** The session that owns the pending text. A Long from WearSession on Main, null when idle. */
+    /** The session that owns the text in the pending confirmation. A nullable Long from
+     * the decision effect. Written on the main thread. Null when no message is pending. */
     internal var messageEpoch by mutableStateOf<Long?>(null)
         private set
 
-    /** Signed-in epochs from WearSession, collected on Main while started. The
-     * StateFlow<Long?> starts with null until sign-in and resets to null on sign-out. */
+    /** The signed-in session the root uses to isolate each confirmation. A StateFlow<Long?>
+     * from WearSession. Collected on the main thread. Null until signed in. */
     internal val featureEpochs: StateFlow<Long?> = session.featureEpochs
+
+    /** The live session for checking delivery before the next composition. A nullable
+     * Long from WearSession. Read on the main thread. Null while signed out. */
+    internal val currentSessionEpoch: Long?
+        get() = session.featureEpoch()
 
     /** The SDK-backed session answer the root combines with the SDK state; a StateFlow<AuthState?>
      * from WearSession; collected on the main thread; null until a check settles it */
@@ -717,7 +739,7 @@ public class {Project}WearAppState internal constructor(
      */
 
     public fun onSignInRequired() {
-        onMessageShown()
+        messageEpoch?.let(::onMessageShown)
         session.signedOut()
     }
 
@@ -726,15 +748,17 @@ public class {Project}WearAppState internal constructor(
      *
      * Purpose: The shell is the message owner of the routes contract: the nav host passes this
      * function to a feature as its message callback, and a route calls it for each `ShowMessage`
-     * effect it collects. The message is published on `message`, and the root shows it over the
-     * nav host until it times out, so a feature never builds its own toast or overlay.
+     * effect it collects. Check the starting epoch again here because delivery can follow a
+     * change of session. Only a matching effect replaces the text shown over the nav host.
+     * The owner always comes from the decision, even when collection resumes after a delay.
      *
      * Parameters:
      * - `text`: the translatable message the feature's ViewModel built, never raw text
+     * - `sessionEpoch`: the signed-in epoch captured when the decision began
      *
      * Returns: Unit; the root reads the message from `message`.
      *
-     * State Changes: Records the current epoch and text. Ignores requests while signed out.
+     * State Changes: Records the supplied epoch and text only for the current session.
      *
      * Threading: Non-suspending; called on the main thread by the route's effect collector.
      *
@@ -752,25 +776,27 @@ public class {Project}WearAppState internal constructor(
      * Related_tickets: N/A
      */
 
-    public fun showMessage(text: UiText) {
-        messageEpoch = session.featureEpoch() ?: return
+    public fun showMessage(text: UiText, sessionEpoch: Long) {
+        if (sessionEpoch != session.featureEpoch()) return
+        messageEpoch = sessionEpoch
         pendingMessage.value = text
     }
 
     /**
      * Clears the message when its confirmation or session ends.
      *
-     * Purpose: Removes the latest message when the member dismisses the confirmation or its
-     * timer expires. Direct sign-out also clears it. For sign-out elsewhere, the root observes
-     * the session epoch and clears the text only if its owner has expired, preserving a message
-     * already posted by the next session.
+     * Purpose: Clear the confirmation only when the supplied epoch still owns the pending
+     * text. The timeout and dismissal callbacks capture the owner when the confirmation is
+     * displayed. Direct sign-out and cleanup after an epoch change pass the owner they saw.
+     * If a replacement session posts a message before the next frame, a delayed callback
+     * from the old confirmation leaves the new text and its owner intact.
      *
      * Parameters:
-     * - None: the shell clears whichever message is pending
+     * - `epoch`: the owner of the confirmation being dismissed or cleaned up
      *
-     * Returns: Unit; `message` becomes null.
+     * Returns: Unit. A stale callback leaves the current confirmation alone.
      *
-     * State Changes: Sets the pending message to null, which removes the confirmation.
+     * State Changes: Clears the matching owner and text together on the main thread.
      *
      * Threading: Called on Main by the confirmation, sign-out or the epoch collector.
      *
@@ -788,7 +814,8 @@ public class {Project}WearAppState internal constructor(
      * Related_tickets: N/A
      */
 
-    public fun onMessageShown() {
+    public fun onMessageShown(epoch: Long) {
+        if (messageEpoch != epoch) return
         messageEpoch = null
         pendingMessage.value = null
     }
@@ -1171,11 +1198,12 @@ public fun {Project}WearApp(
         val sdkState by appState.sdkState.collectAsStateWithLifecycle()
         val authState by appState.authState.collectAsStateWithLifecycle()
         val sessionCheckError by appState.sessionCheckError.collectAsStateWithLifecycle()
-        val epoch by appState.featureEpochs.collectAsStateWithLifecycle()
+        val epoch = appState.featureEpochs.collectAsStateWithLifecycle().value
         LaunchedEffect(appState, epoch) {
             // A new session may already have posted a message before this effect runs.
-            if (appState.messageEpoch != appState.featureEpochs.value) {
-                appState.onMessageShown()
+            val owner = appState.messageEpoch
+            if (owner != null && owner != appState.currentSessionEpoch) {
+                appState.onMessageShown(owner)
             }
         }
         var sessionAttempt by remember { mutableIntStateOf(0) }
@@ -1207,13 +1235,17 @@ public fun {Project}WearApp(
                         launchRequest = launchRequest,
                         onLaunchRequestHandled = onLaunchRequestHandled,
                     )
-                    if (epoch != null && appState.messageEpoch == epoch) {
+                    if (
+                        epoch != null &&
+                        appState.messageEpoch == epoch &&
+                        appState.currentSessionEpoch == epoch
+                    ) {
                         key(epoch) {
                             val message by appState.message.collectAsStateWithLifecycle()
                             message?.let { shown ->
                                 WearConfirmation(
-                                    onTimeout = appState::onMessageShown,
-                                    onDismiss = appState::onMessageShown,
+                                    onTimeout = { appState.onMessageShown(epoch) },
+                                    onDismiss = { appState.onMessageShown(epoch) },
                                 ) {
                                     Text(shown.asString())
                                 }

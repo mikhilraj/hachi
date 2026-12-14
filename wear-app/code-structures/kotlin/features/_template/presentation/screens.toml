@@ -50,9 +50,9 @@ mutability = "immutable"         # a composable has no mutable field; all inputs
 body = """
 @Composable
 internal fun {Screen}Route(
-    onNavigateBack: () -> Unit,
+    onNavigateBack: (Long) -> Unit,
     onNavigateToLoan: (LoanId) -> Unit,
-    onShowMessage: (UiText) -> Unit,
+    onShowMessage: (UiText, Long) -> Unit,
     viewModel: {Screen}ViewModel = hiltViewModel(),
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -62,9 +62,15 @@ internal fun {Screen}Route(
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             viewModel.effects.collect { effect ->
                 when (effect) {
-                    is {Screen}UiEffect.NavigateBack -> onNavigateBack()
+                    is {Screen}UiEffect.NavigateBack ->
+                        if (effect.sessionEpoch == viewModel.currentSessionEpoch) {
+                            onNavigateBack(effect.sessionEpoch)
+                        }
                     is {Screen}UiEffect.OpenLoan -> onNavigateToLoan(effect.loanId)
-                    is {Screen}UiEffect.ShowMessage -> onShowMessage(effect.message)
+                    is {Screen}UiEffect.ShowMessage ->
+                        if (effect.sessionEpoch == viewModel.currentSessionEpoch) {
+                            onShowMessage(effect.text, effect.sessionEpoch)
+                        }
                 }
             }
         }
@@ -98,7 +104,9 @@ the pairing flow wraps its Screen in `SecureScreen` in the Route, never in the s
 In the Content branch, the approval callbacks close over the rendered parameter and call
 `onEvent({Screen}UiEvent.HoldConfirmed(uiState))` or
 `onEvent({Screen}UiEvent.DenyClicked(uiState))`.
-The review observer passes that same Content to `ReviewCompleted`.
+The review observer passes that same Content to `ReviewCompleted`. Key the list and controls
+by sessionEpoch. For decision effects read `viewModel.currentSessionEpoch` at collection, drop
+stale effects and forward the original epoch for the shell to check again.
 """
 
 # ============================================================
@@ -161,7 +169,7 @@ constructor_pattern = "none"
 [[methods.common]]
 name = "{Screen}Route"
 visibility = "internal"
-signature = "@Composable internal fun {Screen}Route(onNavigateBack: () -> Unit, onNavigateToLoan: (LoanId) -> Unit, onShowMessage: (UiText) -> Unit, viewModel: {Screen}ViewModel = hiltViewModel())"
+signature = "@Composable internal fun {Screen}Route(onNavigateBack: (Long) -> Unit, onNavigateToLoan: (LoanId) -> Unit, onShowMessage: (UiText, Long) -> Unit, viewModel: {Screen}ViewModel = hiltViewModel())"
 description = "Stateful entry: binds the ViewModel, collects state and effects, renders the Screen"
 
 [[methods.common]]
@@ -209,6 +217,7 @@ compose = [
     "androidx.compose.runtime.Composable",
     "androidx.compose.runtime.LaunchedEffect",
     "androidx.compose.runtime.getValue",
+    "androidx.compose.runtime.key",
     "androidx.compose.runtime.snapshotFlow",
     "androidx.compose.ui.Modifier",
     "androidx.compose.ui.res.stringResource",
@@ -368,15 +377,15 @@ import {project_package}.wear.feature.renewals.presentation.viewmodels.RenewalDe
  * Purpose:
  * Binds the active renewal detail entry to its Hilt ViewModel and supplies the resulting UI state
  * to the detail screen. State collection follows the lifecycle, and the effect collector delivers
- * back, open-loan and message effects to the shell's callbacks, each exactly once.
+ * open-loan effects and current decision effects to the shell's callbacks at most once.
  * SecureScreen protects the window while the member
  * reviews the approval, and the route turns the sign-off into a two-step activation whenever an
  * accessibility service is on.
  *
  * Parameters:
- * - `onNavigateBack` returns to the preceding entry when the ViewModel emits NavigateBack.
+ * - `onNavigateBack` forwards the starting epoch only for a current decision.
  * - `onNavigateToLoan` hands the associated LoanId to the shell on an OpenLoan effect.
- * - `onShowMessage` hands a ShowMessage effect's text to the shell's message owner.
+ * - `onShowMessage` forwards current decision text and its epoch to the shell.
  * - `viewModel` supplies UI state and effects, using Hilt by default.
  *
  * State:
@@ -424,9 +433,9 @@ import {project_package}.wear.feature.renewals.presentation.viewmodels.RenewalDe
 
 @Composable
 internal fun RenewalDetailRoute(
-    onNavigateBack: () -> Unit,
+    onNavigateBack: (Long) -> Unit,
     onNavigateToLoan: (LoanId) -> Unit,
-    onShowMessage: (UiText) -> Unit,
+    onShowMessage: (UiText, Long) -> Unit,
     viewModel: RenewalDetailViewModel = hiltViewModel(),
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -437,9 +446,15 @@ internal fun RenewalDetailRoute(
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             viewModel.effects.collect { effect ->
                 when (effect) {
-                    RenewalDetailUiEffect.NavigateBack -> onNavigateBack()
+                    is RenewalDetailUiEffect.NavigateBack ->
+                        if (effect.sessionEpoch == viewModel.currentSessionEpoch) {
+                            onNavigateBack(effect.sessionEpoch)
+                        }
                     is RenewalDetailUiEffect.OpenLoan -> onNavigateToLoan(effect.loanId)
-                    is RenewalDetailUiEffect.ShowMessage -> onShowMessage(effect.message)
+                    is RenewalDetailUiEffect.ShowMessage ->
+                        if (effect.sessionEpoch == viewModel.currentSessionEpoch) {
+                            onShowMessage(effect.text, effect.sessionEpoch)
+                        }
                 }
             }
         }
@@ -520,6 +535,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -567,7 +583,8 @@ internal const val HOLD_TO_CONFIRM_MILLIS: Long = 600L
  * State:
  * The screen remembers the scaling list state and the sign-off's armed flag. While the gate is
  * closed, its effect scrolls a changed approval back to the top and reports review completion when
- * the list reaches the end. The caller owns the approval, review result and submission state.
+ * the list reaches the end. A new session epoch recreates the list and confirmation controls.
+ * The caller owns the approval, review result and submission state.
  *
  * Recomposition:
  * The review effect is keyed on the list state and the displayed approval, title and lines, so a
@@ -625,7 +642,7 @@ internal fun RenewalDetailScreen(
             CircularProgressIndicator(
                 modifier = modifier.padding(padding),
             )
-        is RenewalDetailUiState.Content -> {
+        is RenewalDetailUiState.Content -> key(uiState.sessionEpoch) {
             val listState = rememberScalingLazyListState()
             if (!uiState.reviewed) {
                 LaunchedEffect(listState, uiState.approvalId, uiState.title, uiState.lines) {

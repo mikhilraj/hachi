@@ -9,8 +9,8 @@ description = """
 `NavigationSmokeTest.kt` with `TestSdkModule.kt` in `wear/app/src/test/.../wear/app/navigation/`: the
 Robolectric Compose tests of a stateless Screen and of the graph. A Screen test renders one UiState
 with a fixed callback, asserts the semantics, the 48 dp target, the review-gate rule and, through the
-production `WearScaffold` padding, the round and square safe area; one route test proves a
-`ShowMessage` effect reaches the shell once. The smoke test runs the real nav host in the debug-only
+production `WearScaffold` padding, the round and square safe area; Route tests check
+decision delivery across session changes. The smoke test runs the real nav host in the debug-only
 `@AndroidEntryPoint` `HiltTestActivity`, with `HiltTestApplication` from `robolectric.properties` and
 `TestSdkModule` replacing `SdkModule`, so all six destinations, their Hilt ViewModels and a rejected
 routing extra are exercised on the JVM lane, not on a watch. Every module with Robolectric tests,
@@ -133,6 +133,117 @@ internal class {Screen}ScreenTest {
         val signOff = compose.onNodeWithText("Sign off").getUnclippedBoundsInRoot()
         assertTrue(signOff.left >= root.left && signOff.right <= root.right)
     }
+
+    private fun checkBufferedDecision(approve: Boolean, retryable: Boolean) {
+        val session = FakeWearSession()
+        val first = checkNotNull(session.featureEpoch())
+        val agent = FakeCirculation()
+        val release = CompletableDeferred<Unit>()
+        val surface = object : Circulation by agent {
+            override suspend fun approveStep(approvalId: ApprovalId) =
+                agent.approveStep(approvalId).also { release.await() }
+
+            override suspend fun denyStep(approvalId: ApprovalId) =
+                agent.denyStep(approvalId).also { release.await() }
+        }
+        val errors = ErrorMessageMapper()
+        val viewModel =
+            {Screen}ViewModel(
+                agent = surface,
+                session = session,
+                mapper = {Name}UiMapper(RelativeTimeFormatter(FakeClock(WearFixtures.NOW))),
+                errorMessages = errors,
+                logger = RecordingLogger(),
+                savedStateHandle =
+                    SavedStateHandle(mapOf(ARG_{ID} to WearFixtures.APPROVAL_ID.value)),
+            )
+        val owner = object : LifecycleOwner {
+            override val lifecycle = LifecycleRegistry(this)
+        }
+        val backs = mutableListOf<Long>()
+        val messages = mutableListOf<Pair<UiText, Long>>()
+        fun calls() = if (approve) agent.approveCalls else agent.denyCalls
+        fun decide(epoch: Long) {
+            compose.runOnIdle {
+                val displayed = viewModel.uiState.value as {Screen}UiState.Content
+                assertEquals(epoch, displayed.sessionEpoch)
+                if (approve && !displayed.reviewed) {
+                    viewModel.onEvent({Screen}UiEvent.ReviewCompleted(displayed))
+                }
+            }
+            compose.runOnIdle {
+                val ready = viewModel.uiState.value as {Screen}UiState.Content
+                if (retryable) agent.failNextWithUnavailable(ErrorCodes.OFFLINE)
+                if (approve) {
+                    viewModel.onEvent({Screen}UiEvent.HoldConfirmed(ready))
+                } else {
+                    viewModel.onEvent({Screen}UiEvent.DenyClicked(ready))
+                }
+            }
+        }
+
+        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+        compose.runOnUiThread { owner.lifecycle.currentState = Lifecycle.State.STARTED }
+        compose.setContent {
+            CompositionLocalProvider(LocalLifecycleOwner provides owner) {
+                {Project}WearTheme {
+                    {Screen}Route(
+                        onNavigateBack = { backs += it },
+                        onNavigateToLoan = {},
+                        onShowMessage = { text, epoch -> messages += text to epoch },
+                        viewModel = viewModel,
+                    )
+                }
+            }
+        }
+        decide(first)
+        compose.runOnIdle {
+            assertEquals(listOf(WearFixtures.APPROVAL_ID), calls())
+            assertEquals(1, session.activeGuards)
+            owner.lifecycle.currentState = Lifecycle.State.CREATED
+        }
+        compose.runOnIdle { release.complete(Unit) }
+        compose.runOnIdle {
+            assertEquals(first, session.featureEpoch())
+            assertEquals(0, session.activeGuards)
+            val state = viewModel.uiState.value as? {Screen}UiState.Content
+            assertTrue(state?.submitting != true)
+            assertTrue(backs.isEmpty() && messages.isEmpty())
+            session.signedOut()
+            session.signedIn()
+            agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+            owner.lifecycle.currentState = Lifecycle.State.STARTED
+        }
+        val next = checkNotNull(session.featureEpoch())
+        assertTrue(next != first)
+        compose.runOnIdle {
+            assertTrue(backs.isEmpty() && messages.isEmpty())
+        }
+        decide(next)
+        compose.runOnIdle {
+            assertEquals(List(2) { WearFixtures.APPROVAL_ID }, calls())
+            assertEquals(if (retryable) emptyList() else listOf(next), backs)
+            val offline = errors.map(ErrorCodes.OFFLINE) to next
+            assertEquals(if (retryable) listOf(offline) else emptyList(), messages)
+            owner.lifecycle.currentState = Lifecycle.State.DESTROYED
+        }
+    }
+
+    @Test
+    fun `a stopped route drops an old approval success and delivers the new one`() =
+        checkBufferedDecision(approve = true, retryable = false)
+
+    @Test
+    fun `a stopped route drops an old approval failure and delivers the new one`() =
+        checkBufferedDecision(approve = true, retryable = true)
+
+    @Test
+    fun `a stopped route drops an old denial success and delivers the new one`() =
+        checkBufferedDecision(approve = false, retryable = false)
+
+    @Test
+    fun `a stopped route drops an old denial failure and delivers the new one`() =
+        checkBufferedDecision(approve = false, retryable = true)
 }
 
 @RunWith(RobolectricTestRunner::class)
@@ -147,6 +258,9 @@ internal class NavigationSmokeTest {
     val compose = createAndroidComposeRule<HiltTestActivity>()
 
     @Inject
+    lateinit var session: WearSession
+
+    @Inject
     lateinit var preferences: PreferencesRepository
 
     private lateinit var appState: {Project}WearAppState
@@ -154,6 +268,7 @@ internal class NavigationSmokeTest {
     @Before
     fun setUp() {
         hilt.inject()
+        session.signedIn()
     }
 
     @Test
@@ -272,10 +387,9 @@ compose_rule = "@get:Rule val compose = createComposeRule() - the Compose test r
 state = "the content helper: a fixed UiState built from WearFixtures, never a ViewModel"
 tap = "the onEvent recorder: a local var set by the callback, asserted after the click"
 notes = """
-A UI test builds its state from `WearFixtures`; it never obtains a ViewModel, except the one route
-test that builds the real ViewModel over the SDK fake to prove a `ShowMessage` effect reaches the
-shell's callback once. The test's callbacks record into a local `var`, which is safe because the
-test is single-threaded on the main looper.
+Screen tests build state from `WearFixtures`. Route tests use the real ViewModel over the SDK
+fake to verify current delivery and suppression of stale buffered effects. The callbacks record
+on the main looper so each test can check both the payload and the number of deliveries.
 """
 
 # ============================================================
@@ -336,13 +450,25 @@ description = "Renders the Screen inside the production WearScaffold under the w
 name = "one message reaches the shell"
 visibility = "internal"
 signature = "@Test fun `the route delivers one ShowMessage to the shell`()"
-description = "Renders the Route over the real ViewModel and the SDK fake, fails the decision retryably and asserts the shell's onShowMessage callback received exactly one message"
+description = "Renders the Route over the real ViewModel and SDK fake and checks the retryable message and its epoch once"
+
+[[methods.common]]
+name = "buffered decisions respect session ownership"
+visibility = "private"
+signature = "private fun checkBufferedDecision(approve: Boolean, retryable: Boolean)"
+description = "Dispatch approval and denial separately. Stop the retained Route below STARTED before returning success or an offline failure in A. Leave the effect buffered, replace A with B and resume. Require zero navigation and messages, then exactly one matching callback with B's epoch for B's own decision."
+
+[[methods.common]]
+name = "confirmation ownership"
+visibility = "internal"
+signature = "@Test fun `a late confirmation callback leaves the next session's message intact`()"
+description = "NavigationSmokeTest: replace the signed-in epoch and post a new message before the next frame. Attempt stale delivery and cleanup. Only matching cleanup may clear the new message."
 
 [[methods.common]]
 name = "navigation smoke"
 visibility = "internal"
 signature = "@Test fun `every registered destination renders its own heading`()"
-description = "NavigationSmokeTest: hosts the real nav host in HiltTestActivity over TestSdkModule, navigates to all six destinations and asserts each destination's own heading"
+description = "NavigationSmokeTest: seeds the signed-in session over TestSdkModule, hosts the real nav host in HiltTestActivity, navigates to all six destinations and asserts each destination's own heading"
 
 [[methods.common]]
 name = "a rejected extra lands on loans"
@@ -367,8 +493,9 @@ host and the real `hiltViewModel()` factory run without the core.
 # IMPORTS
 # ============================================================
 [imports]
-stdlib = ["kotlinx.coroutines.runBlocking", "kotlinx.coroutines.flow.MutableStateFlow", "kotlinx.coroutines.flow.StateFlow"]
+stdlib = ["kotlinx.coroutines.CompletableDeferred", "kotlinx.coroutines.runBlocking", "kotlinx.coroutines.flow.MutableStateFlow", "kotlinx.coroutines.flow.StateFlow"]
 compose = [
+    "androidx.compose.runtime.CompositionLocalProvider",
     "androidx.compose.foundation.layout.PaddingValues",
     "androidx.compose.ui.test.assertIsDisplayed",
     "androidx.compose.ui.test.assertIsNotEnabled",
@@ -383,6 +510,8 @@ compose = [
     "androidx.compose.ui.unit.dp",
 ]
 first_party = [
+    "{project_package}.sdk.kernel.models.types.identifiers.ApprovalId",
+    "{project_package}.sdk.lending.api.surface.Circulation",
     "{project_package}.sdk.NotificationExtras",
     "{project_package}.sdk.testing.surfaces.FakeAccount",
     "{project_package}.sdk.testing.surfaces.FakeCirculation",
@@ -390,6 +519,8 @@ first_party = [
     "{project_package}.wear.app.HiltTestActivity",
     "{project_package}.wear.app.di.SdkModule",
     "{project_package}.wear.app.snapshot.WearWorkerStartup",
+    "{project_package}.wear.core.data.auth.WearSession",
+    "{project_package}.wear.core.ui.uimodels.UiText",
     "{project_package}.wear.core.designsystem.theme.{Project}WearTheme",
     "{project_package}.wear.core.preferences.PreferencesRepository",
     "{project_package}.wear.core.preferences.WearDestination",
@@ -413,6 +544,10 @@ first_party = [
     "{project_package}.wear.feature.renewals.presentation.viewmodels.RenewalDetailViewModel",
 ]
 external = [
+    "androidx.lifecycle.compose.LocalLifecycleOwner",
+    "androidx.lifecycle.Lifecycle",
+    "androidx.lifecycle.LifecycleOwner",
+    "androidx.lifecycle.LifecycleRegistry",
     "android.content.Intent",
     "dagger.Module",
     "dagger.Provides",
@@ -434,7 +569,7 @@ external = [
     "androidx.lifecycle.SavedStateHandle",
 ]
 forbidden = [
-    "a ViewModel or a real surface in a Screen test, beyond the one route-delivery test over the SDK fake",
+    "a ViewModel or a real surface in a Screen test, outside Route tests over the SDK fake",
     "a real DataStore or a network call in a Screen test",
     "a fixed sleep or a flaky animation assertion",
     "a screenshot baseline taken on the JVM (the screenshot lane is separate)",
@@ -448,7 +583,7 @@ No test imports a production adapter.
 """
 
 [imports.rules]
-stateless = "a Screen test renders the stateless Screen; only the route-delivery test builds the ViewModel, over the SDK fake"
+stateless = "a Screen test renders the stateless Screen; only Route tests build the ViewModel, over the SDK fake"
 state = "the UiState is built from WearFixtures and a local helper"
 safe_area = "the round and square runs use @Config qualifiers, render through the production WearScaffold and assert the sign-off's bounds"
 gate = "the review-gate test asserts the approve control is disabled before the review event"
@@ -501,6 +636,7 @@ output_example = """
 
 package {project_package}.wear.feature.renewals.presentation.screens
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -510,9 +646,16 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
 import {project_package}.sdk.kernel.generated.ErrorCodes
+import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
+import {project_package}.sdk.lending.api.surface.Circulation
 import {project_package}.sdk.testing.surfaces.FakeCirculation
 import {project_package}.wear.core.designsystem.theme.{Project}WearTheme
 import {project_package}.wear.core.testing.FakeClock
@@ -550,7 +693,7 @@ private const val HOLD_MARGIN_MILLIS: Long = 100L
 
 // Renders one UiState with a recording callback and asserts what a member sees: the gate, the
 // hold-to-confirm sign-off and, through the shell's own WearScaffold padding, the safe area on a
-// round and a square display. One route test proves a ShowMessage effect reaches the shell once.
+// round and a square display. Route tests check delivery across sessions.
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 internal class RenewalDetailScreenTest {
@@ -561,6 +704,7 @@ internal class RenewalDetailScreenTest {
 
     private fun content(reviewed: Boolean) =
         RenewalDetailUiState.Content(
+            sessionEpoch = 1L,
             approvalId = WearFixtures.APPROVAL_ID,
             title = UiText.Plain("Renew this loan"),
             lines =
@@ -676,6 +820,117 @@ internal class RenewalDetailScreenTest {
         assertTrue(signOff.top >= root.top && signOff.bottom <= root.bottom)
     }
 
+    private fun checkBufferedDecision(approve: Boolean, retryable: Boolean) {
+        val session = FakeWearSession()
+        val first = checkNotNull(session.featureEpoch())
+        val agent = FakeCirculation()
+        val release = CompletableDeferred<Unit>()
+        val surface = object : Circulation by agent {
+            override suspend fun approveStep(approvalId: ApprovalId) =
+                agent.approveStep(approvalId).also { release.await() }
+
+            override suspend fun denyStep(approvalId: ApprovalId) =
+                agent.denyStep(approvalId).also { release.await() }
+        }
+        val errors = ErrorMessageMapper()
+        val viewModel =
+            RenewalDetailViewModel(
+                agent = surface,
+                session = session,
+                mapper = RenewalUiMapper(RelativeTimeFormatter(FakeClock(WearFixtures.NOW))),
+                errorMessages = errors,
+                logger = RecordingLogger(),
+                savedStateHandle =
+                    SavedStateHandle(mapOf(ARG_RENEWAL_ID to WearFixtures.APPROVAL_ID.value)),
+            )
+        val owner = object : LifecycleOwner {
+            override val lifecycle = LifecycleRegistry(this)
+        }
+        val backs = mutableListOf<Long>()
+        val messages = mutableListOf<Pair<UiText, Long>>()
+        fun calls() = if (approve) agent.approveCalls else agent.denyCalls
+        fun decide(epoch: Long) {
+            compose.runOnIdle {
+                val displayed = viewModel.uiState.value as RenewalDetailUiState.Content
+                assertEquals(epoch, displayed.sessionEpoch)
+                if (approve && !displayed.reviewed) {
+                    viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
+                }
+            }
+            compose.runOnIdle {
+                val ready = viewModel.uiState.value as RenewalDetailUiState.Content
+                if (retryable) agent.failNextWithUnavailable(ErrorCodes.OFFLINE)
+                if (approve) {
+                    viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(ready))
+                } else {
+                    viewModel.onEvent(RenewalDetailUiEvent.DenyClicked(ready))
+                }
+            }
+        }
+
+        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+        compose.runOnUiThread { owner.lifecycle.currentState = Lifecycle.State.STARTED }
+        compose.setContent {
+            CompositionLocalProvider(LocalLifecycleOwner provides owner) {
+                {Project}WearTheme {
+                    RenewalDetailRoute(
+                        onNavigateBack = { backs += it },
+                        onNavigateToLoan = {},
+                        onShowMessage = { text, epoch -> messages += text to epoch },
+                        viewModel = viewModel,
+                    )
+                }
+            }
+        }
+        decide(first)
+        compose.runOnIdle {
+            assertEquals(listOf(WearFixtures.APPROVAL_ID), calls())
+            assertEquals(1, session.activeGuards)
+            owner.lifecycle.currentState = Lifecycle.State.CREATED
+        }
+        compose.runOnIdle { release.complete(Unit) }
+        compose.runOnIdle {
+            assertEquals(first, session.featureEpoch())
+            assertEquals(0, session.activeGuards)
+            val state = viewModel.uiState.value as? RenewalDetailUiState.Content
+            assertTrue(state?.submitting != true)
+            assertTrue(backs.isEmpty() && messages.isEmpty())
+            session.signedOut()
+            session.signedIn()
+            agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+            owner.lifecycle.currentState = Lifecycle.State.STARTED
+        }
+        val next = checkNotNull(session.featureEpoch())
+        assertTrue(next != first)
+        compose.runOnIdle {
+            assertTrue(backs.isEmpty() && messages.isEmpty())
+        }
+        decide(next)
+        compose.runOnIdle {
+            assertEquals(List(2) { WearFixtures.APPROVAL_ID }, calls())
+            assertEquals(if (retryable) emptyList() else listOf(next), backs)
+            val offline = errors.map(ErrorCodes.OFFLINE) to next
+            assertEquals(if (retryable) listOf(offline) else emptyList(), messages)
+            owner.lifecycle.currentState = Lifecycle.State.DESTROYED
+        }
+    }
+
+    @Test
+    fun `a stopped route drops an old approval success and delivers the new one`() =
+        checkBufferedDecision(approve = true, retryable = false)
+
+    @Test
+    fun `a stopped route drops an old approval failure and delivers the new one`() =
+        checkBufferedDecision(approve = true, retryable = true)
+
+    @Test
+    fun `a stopped route drops an old denial success and delivers the new one`() =
+        checkBufferedDecision(approve = false, retryable = false)
+
+    @Test
+    fun `a stopped route drops an old denial failure and delivers the new one`() =
+        checkBufferedDecision(approve = false, retryable = true)
+
     @Test
     fun `the route delivers one ShowMessage to the shell`() {
         val agent = FakeCirculation()
@@ -691,13 +946,13 @@ internal class RenewalDetailScreenTest {
                 savedStateHandle =
                     SavedStateHandle(mapOf(ARG_RENEWAL_ID to WearFixtures.APPROVAL_ID.value)),
             )
-        val messages = mutableListOf<UiText>()
+        val messages = mutableListOf<Pair<UiText, Long>>()
         compose.setContent {
             {Project}WearTheme {
                 RenewalDetailRoute(
                     onNavigateBack = {},
                     onNavigateToLoan = {},
-                    onShowMessage = { message -> messages += message },
+                    onShowMessage = { text, epoch -> messages += text to epoch },
                     viewModel = viewModel,
                 )
             }
@@ -707,7 +962,8 @@ internal class RenewalDetailScreenTest {
             longClick(durationMillis = HOLD_TO_CONFIRM_MILLIS + HOLD_MARGIN_MILLIS)
         }
         compose.waitForIdle()
-        assertEquals(1, messages.size)
+        val epoch = checkNotNull(viewModel.currentSessionEpoch)
+        assertEquals(ErrorMessageMapper().map(ErrorCodes.OFFLINE) to epoch, messages.single())
     }
 }
 
@@ -733,16 +989,19 @@ import {project_package}.sdk.testing.surfaces.FakeCirculation
 import {project_package}.wear.app.HiltTestActivity
 import {project_package}.wear.app.ui.{Project}WearAppState
 import {project_package}.wear.app.ui.rememberWearAppState
+import {project_package}.wear.core.data.auth.WearSession
 import {project_package}.wear.core.designsystem.theme.{Project}WearTheme
 import {project_package}.wear.core.preferences.PreferencesRepository
 import {project_package}.wear.core.preferences.WearDestination
 import {project_package}.wear.core.testing.WearFixtures
+import {project_package}.wear.core.ui.uimodels.UiText
 import {project_package}.wear.feature.desk.presentation.navigation.DeskListKey
 import {project_package}.wear.feature.enrolment.presentation.navigation.EnrolmentKey
 import {project_package}.wear.feature.loans.presentation.navigation.LoanDetailKey
 import {project_package}.wear.feature.loans.presentation.navigation.LoanListKey
 import {project_package}.wear.feature.renewals.presentation.navigation.RenewalDetailKey
 import {project_package}.wear.feature.renewals.presentation.navigation.RenewalListKey
+import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -768,6 +1027,9 @@ internal class NavigationSmokeTest {
     lateinit var agent: Circulation
 
     @Inject
+    lateinit var session: WearSession
+
+    @Inject
     lateinit var preferences: PreferencesRepository
 
     private lateinit var appState: {Project}WearAppState
@@ -776,6 +1038,7 @@ internal class NavigationSmokeTest {
     fun setUp() {
         hilt.inject()
         (agent as FakeCirculation).emitApprovals(listOf(WearFixtures.pendingApproval()))
+        session.signedIn()
     }
 
     private fun render(launchRequest: WearLaunchRequest? = null) {
@@ -790,6 +1053,32 @@ internal class NavigationSmokeTest {
             }
         }
         compose.waitForIdle()
+    }
+
+    @Test
+    fun `a late confirmation callback leaves the next session's message intact`() {
+        render()
+        compose.runOnIdle {
+            val first = checkNotNull(session.featureEpoch())
+            val old = UiText.Plain("First message")
+            appState.showMessage(old, first)
+            val owner = checkNotNull(appState.messageEpoch)
+            assertEquals(first, owner)
+
+            // Publish a replacement and deliver the old callbacks before another frame.
+            session.signedIn()
+            val next = checkNotNull(session.featureEpoch())
+            check(next != first)
+            val current = UiText.Plain("Second message")
+            appState.showMessage(current, next)
+            appState.showMessage(old, first)
+            appState.onMessageShown(owner)
+            assertEquals(next, appState.messageEpoch)
+            assertEquals(current, appState.message.value)
+            appState.onMessageShown(next)
+            assertEquals(null, appState.messageEpoch)
+            assertEquals(null, appState.message.value)
+        }
     }
 
     @Test

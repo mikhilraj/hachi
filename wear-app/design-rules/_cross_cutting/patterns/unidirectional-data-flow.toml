@@ -32,15 +32,16 @@ single_source = "one StateFlow per screen; a derived flag is computed in the Vie
 [events]
 sealed = "{Screen}UiEvent is a sealed interface; every user action is one event"
 handler = "onEvent(event) handles it exhaustively and returns Unit; the ViewModel does the work in viewModelScope"
-review = "The scroll observer sends ReviewCompleted(displayed). In one atomic update, compare the displayed id, title and lines with current Content before opening the gate."
-decision = "Use event.displayed from HoldConfirmed or DenyClicked. Check its route id, title and lines against both uiState.value and contentState.value before claiming submitting and again inside withFeatureGuard immediately before SDK dispatch. Approval requires reviewed Content in the event and both flows. Denial needs no review. Ignore a stale event before submission or cancel only the stale decision after admission. Make no SDK call, emit no effect and log no failure. After withFeatureGuard returns, discard even a completed result if the session epoch changed. Check before handling null, navigating, logging, showing a message or setting Failed. Release acquired guards in finally."
+review = "The scroll observer sends ReviewCompleted(displayed). In one atomic update, compare the displayed session epoch, id, title and lines with current Content before opening the gate."
+review_ownership = "Combine pending approvals with session.featureEpochs. A null epoch yields Loading. Give Content the signed-in sessionEpoch. Preserve review only for the same epoch, id, title and lines, including unrelated emissions. A replacement requires fresh review even when sign-out was conflated. Reject ReviewCompleted if displayed.sessionEpoch differs from session.featureEpoch()."
+decision = "Use event.displayed from HoldConfirmed or DenyClicked. Require displayed.sessionEpoch to match session.featureEpoch(). Check the epoch, route id, title and lines against both uiState.value and contentState.value before claiming submitting and again inside withFeatureGuard immediately before SDK dispatch. Approval requires reviewed Content in the event and both flows. Denial needs no review. Ignore a stale event before submission or cancel only the stale decision after admission. Make no SDK call, emit no effect and log no failure. After withFeatureGuard returns, discard even a completed result if the session epoch changed. Check before handling null, navigating, logging, showing a message or setting Failed. Send the starting epoch with each decision effect. Release acquired guards in finally."
 no_callbacks_in_state = "a callback is a Screen parameter, never a field of UiState"
 no_viewmodel_in_screen = "the Screen never receives the ViewModel, a surface or a StateFlow"
 
 [effects]
 channel = "Channel<{Screen}UiEffect>(Channel.BUFFERED).receiveAsFlow()"
 collected_once = "the Route collects the effect flow in one LaunchedEffect inside repeatOnLifecycle(STARTED)"
-one_off = "an effect signals work (ShowMessage, NavigateBack, OpenLoan); it is not a second state"
+one_off = "The Route checks ShowMessage(text, sessionEpoch) and NavigateBack(sessionEpoch) against the live session at collection. The shell checks the forwarded epoch again before showing text or popping. OpenLoan carries a loan id."
 no_replay = "a Channel does not replay; a message is never re-shown on rotation"
 
 [quick_check]
@@ -67,6 +68,7 @@ fun onEvent(event: RenewalDetailUiEvent) {
 }
 
 private fun markReviewed(displayed: RenewalDetailUiState.Content) {
+    if (displayed.sessionEpoch != session.featureEpoch()) return
     contentState.update { state -> state.withReviewed(displayed) }
 }
 
@@ -75,14 +77,17 @@ private fun submit(displayed: RenewalDetailUiState.Content, approve: Boolean) {
 
     fun matches(state: RenewalDetailUiState): Boolean =
         state is RenewalDetailUiState.Content &&
-            state.hasSameFields(displayed) &&
+            state.hasSameReviewTarget(displayed) &&
             (!approve || state.reviewed)
 
     // The shared UI flow can trail its source. Check both against the event.
-    fun isCurrent() = matches(uiState.value) && matches(contentState.value)
+    val started = displayed.sessionEpoch
+    fun isCurrent() =
+        started == session.featureEpoch() &&
+            matches(uiState.value) &&
+            matches(contentState.value)
 
     if (!isCurrent()) return
-    val started = session.featureEpoch() ?: return
     if (!submitting.compareAndSet(expect = false, update = true)) return
     viewModelScope.launch {
         try {
@@ -95,12 +100,13 @@ private fun submit(displayed: RenewalDetailUiState.Content, approve: Boolean) {
             if (session.featureEpoch() != started) return@launch
             if (result == null) {
                 val message = errorMessages.map(ErrorCodes.INTERNAL)
-                _effects.send(RenewalDetailUiEffect.ShowMessage(message))
+                _effects.send(RenewalDetailUiEffect.ShowMessage(message, started))
                 return@launch
             }
             when (result) {
-                is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
-                is Outcome.Err -> onDecisionFailed(result.error)
+                is Outcome.Ok ->
+                    _effects.send(RenewalDetailUiEffect.NavigateBack(started))
+                is Outcome.Err -> onDecisionFailed(result.error, started)
             }
         } finally {
             submitting.value = false

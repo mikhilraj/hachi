@@ -60,7 +60,8 @@ cancel = "the last subscriber leaving stops the SDK collector after five seconds
 
 [errors]
 mapping = "An unauthenticated decision resets its session inside the guard, a retryable refusal keeps reviewed content and emits ShowMessage, and a permanent refusal sets Failed. Stream failures use ErrorMessageMapper.map(ErrorCodes.INTERNAL)."
-decision = "Atomically compare the displayed id, title and lines in ReviewCompleted with current Content before marking it reviewed. Use event.displayed from HoldConfirmed or DenyClicked. Check its route id, title and lines against both uiState.value and contentState.value before claiming submitting and again inside withFeatureGuard immediately before SDK dispatch. Approval requires reviewed Content in the event and both flows. Denial needs no review. Ignore a stale event before submission or cancel only the stale decision after admission. Make no SDK call, emit no effect and log no failure. After withFeatureGuard returns, discard even a completed result if the session epoch changed. Check before handling null, navigating, logging, showing a message or setting Failed. Release acquired guards in finally."
+review_ownership = "Combine pending approvals with session.featureEpochs. A null epoch yields Loading. Give Content the signed-in sessionEpoch. Preserve review only for the same epoch, id, title and lines, including unrelated emissions. A replacement requires fresh review even when sign-out was conflated. Reject ReviewCompleted if displayed.sessionEpoch differs from session.featureEpoch()."
+decision = "Atomically compare the displayed session epoch, id, title and lines in ReviewCompleted with current Content before marking it reviewed. Reject events outside the live session. Use event.displayed from HoldConfirmed or DenyClicked. Require displayed.sessionEpoch to match session.featureEpoch(). Check the epoch, route id, title and lines against both uiState.value and contentState.value before claiming submitting and again inside withFeatureGuard immediately before SDK dispatch. Approval requires reviewed Content in the event and both flows. Denial needs no review. Ignore a stale event before submission or cancel only the stale decision after admission. Make no SDK call, emit no effect and log no failure. After withFeatureGuard returns, discard even a completed result if the session epoch changed. Check before handling null, navigating, logging, showing a message or setting Failed. Send the starting epoch with each decision effect. Release acquired guards in finally."
 unknown = "an unknown code uses the generic text; a correlation id is read only from a result model that carries one"
 no_throw = "an expected failure is returned, not thrown; a thrown exception is a defect the ViewModel logs and maps"
 
@@ -93,6 +94,8 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
 @HiltViewModel
 internal class RenewalDetailViewModel @Inject constructor(
     private val agent: Circulation,
+    /** The session that owns the displayed approval and guards each decision. A WearSession
+     * supplied by Hilt. Read on the main thread. Never null, no default. */
     private val session: WearSession,
     private val mapper: RenewalUiMapper,
     private val errorMessages: ErrorMessageMapper,
@@ -131,6 +134,11 @@ internal class RenewalDetailViewModel @Inject constructor(
     private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
     val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
 
+    /** The live session used to check buffered effects when collection resumes. A nullable
+     * Long from WearSession. Read on the main thread. Null while signed out. */
+    val currentSessionEpoch: Long?
+        get() = session.featureEpoch()
+
     fun onEvent(event: RenewalDetailUiEvent) {
         when (event) {
             is RenewalDetailUiEvent.ReviewCompleted -> markReviewed(event.displayed)
@@ -141,6 +149,7 @@ internal class RenewalDetailViewModel @Inject constructor(
     }
 
     private fun markReviewed(displayed: RenewalDetailUiState.Content) {
+        if (displayed.sessionEpoch != session.featureEpoch()) return
         contentState.update { state -> state.withReviewed(displayed) }
     }
 
@@ -149,14 +158,17 @@ internal class RenewalDetailViewModel @Inject constructor(
 
         fun matches(state: RenewalDetailUiState): Boolean =
             state is RenewalDetailUiState.Content &&
-                state.hasSameFields(displayed) &&
+                state.hasSameReviewTarget(displayed) &&
                 (!approve || state.reviewed)
 
         // The shared UI flow can trail its source. Check both against the event.
-        fun isCurrent() = matches(uiState.value) && matches(contentState.value)
+        val started = displayed.sessionEpoch
+        fun isCurrent() =
+            started == session.featureEpoch() &&
+                matches(uiState.value) &&
+                matches(contentState.value)
 
         if (!isCurrent()) return
-        val started = session.featureEpoch() ?: return
         if (!submitting.compareAndSet(expect = false, update = true)) return
         viewModelScope.launch {
             try {
@@ -169,12 +181,13 @@ internal class RenewalDetailViewModel @Inject constructor(
                 if (session.featureEpoch() != started) return@launch
                 if (result == null) {
                     val message = errorMessages.map(ErrorCodes.INTERNAL)
-                    _effects.send(RenewalDetailUiEffect.ShowMessage(message))
+                    _effects.send(RenewalDetailUiEffect.ShowMessage(message, started))
                     return@launch
                 }
                 when (result) {
-                    is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
-                    is Outcome.Err -> onDecisionFailed(result.error)
+                    is Outcome.Ok ->
+                        _effects.send(RenewalDetailUiEffect.NavigateBack(started))
+                    is Outcome.Err -> onDecisionFailed(result.error, started)
                 }
             } finally {
                 submitting.value = false
@@ -182,7 +195,7 @@ internal class RenewalDetailViewModel @Inject constructor(
         }
     }
 
-    private suspend fun onDecisionFailed(error: SdkError) {
+    private suspend fun onDecisionFailed(error: SdkError, started: Long) {
         logger.warn(
             event = LogEvents.APPROVAL_DECISION_FAILED,
             WearLogField.ErrorCode(error.code),
@@ -190,7 +203,8 @@ internal class RenewalDetailViewModel @Inject constructor(
         val message = RenewalErrorMessages.map(error) ?: errorMessages.map(error)
         when {
             error is SdkError.Unauthenticated -> return // The session already raised the gate.
-            error.retryable -> _effects.send(RenewalDetailUiEffect.ShowMessage(message))
+            error.retryable ->
+                _effects.send(RenewalDetailUiEffect.ShowMessage(message, started))
             else ->
                 contentState.value =
                     RenewalDetailUiState.Failed(message = message, retryable = false)
@@ -199,22 +213,26 @@ internal class RenewalDetailViewModel @Inject constructor(
 
     private suspend fun observe() {
         contentState.value = RenewalDetailUiState.Loading
-        agent.pendingApprovals
-            .onEach { renewals ->
-                val mapped = mapper.toState(renewals, approvalId)
-                contentState.update { previous -> mapped.keepingReviewFrom(previous) }
-            }.catch { failure ->
-                if (failure is CancellationException) throw failure
-                logger.warn(
-                    event = LogEvents.APPROVAL_STREAM_FAILED,
-                    WearLogField.ErrorCode(ErrorCodes.INTERNAL),
+        combine(agent.pendingApprovals, session.featureEpochs) { renewals, epoch ->
+            if (epoch == null) {
+                RenewalDetailUiState.Loading
+            } else {
+                mapper.toState(renewals, approvalId, epoch)
+            }
+        }.onEach { mapped ->
+            contentState.update { previous -> mapped.keepingReviewFrom(previous) }
+        }.catch { failure ->
+            if (failure is CancellationException) throw failure
+            logger.warn(
+                event = LogEvents.APPROVAL_STREAM_FAILED,
+                WearLogField.ErrorCode(ErrorCodes.INTERNAL),
+            )
+            contentState.value =
+                RenewalDetailUiState.Failed(
+                    message = errorMessages.map(ErrorCodes.INTERNAL),
+                    retryable = true,
                 )
-                contentState.value =
-                    RenewalDetailUiState.Failed(
-                        message = errorMessages.map(ErrorCodes.INTERNAL),
-                        retryable = true,
-                    )
-            }.collect()
+        }.collect()
     }
 }
 '''

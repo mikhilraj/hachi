@@ -47,15 +47,21 @@ internal sealed interface {Screen}UiState {
     data object Loading : {Screen}UiState
 
     data class Content(
+        /** The signed-in session that owns this approval and its review. Long from the
+         * session epoch flow. Read on the main thread. Never null, no default. */
+        val sessionEpoch: Long,
         val {id}: {IdType},
         val title: UiText,
         val lines: ImmutableList<{Name}UiModel>,
         val reviewed: Boolean = false,
         val submitting: Boolean = false,
     ) : {Screen}UiState {
-        /** Compare only the fields the member reviewed, independent of both controls. */
-        fun hasSameFields(other: Content): Boolean =
-            {id} == other.{id} && title == other.title && lines == other.lines
+        /** Match the signed-in owner and the displayed fields, ignoring both controls. */
+        fun hasSameReviewTarget(other: Content): Boolean =
+            sessionEpoch == other.sessionEpoch &&
+                {id} == other.{id} &&
+                title == other.title &&
+                lines == other.lines
     }
 
     data object Empty : {Screen}UiState
@@ -66,7 +72,7 @@ internal sealed interface {Screen}UiState {
 internal fun {Screen}UiState.withReviewed(
     displayed: {Screen}UiState.Content,
 ): {Screen}UiState =
-    if (this is {Screen}UiState.Content && hasSameFields(displayed)) {
+    if (this is {Screen}UiState.Content && hasSameReviewTarget(displayed)) {
         copy(reviewed = true)
     } else {
         this
@@ -91,19 +97,19 @@ internal fun {Screen}UiState.keepingReviewFrom(
 internal sealed interface {Screen}UiEvent {
     data class ReviewCompleted(
         /** The fields the member saw when the review reached its end. Immutable
-         * {Screen}UiState.Content from the screen. Read on Main, never null, no default. */
+         * {Screen}UiState.Content from UI. Read on the main thread. Never null, no default. */
         val displayed: {Screen}UiState.Content,
     ) : {Screen}UiEvent
 
     data class HoldConfirmed(
         /** The fields the member reviewed and confirmed for this approval. Immutable
-         * {Screen}UiState.Content from the screen. Read on Main, never null, no default. */
+         * {Screen}UiState.Content from UI. Read on the main thread. Never null, no default. */
         val displayed: {Screen}UiState.Content,
     ) : {Screen}UiEvent
 
     data class DenyClicked(
         /** The fields the member saw when choosing to deny this request. Immutable
-         * {Screen}UiState.Content from the screen. Read on Main, never null, no default. */
+         * {Screen}UiState.Content from UI. Read on the main thread. Never null, no default. */
         val displayed: {Screen}UiState.Content,
     ) : {Screen}UiEvent
 
@@ -111,9 +117,20 @@ internal sealed interface {Screen}UiEvent {
 }
 
 internal sealed interface {Screen}UiEffect {
-    data object NavigateBack : {Screen}UiEffect
+    data class NavigateBack(
+        /** The session that started the decision which produced this effect. Long from
+         * the displayed Content. Read on the main thread. Never null, no default. */
+        val sessionEpoch: Long,
+    ) : {Screen}UiEffect
     data class OpenLoan(val loanId: LoanId) : {Screen}UiEffect
-    data class ShowMessage(val message: UiText) : {Screen}UiEffect
+    data class ShowMessage(
+        /** The message the shell shows when the member can retry a decision. UiText
+         * from the error mapper. Read on the main thread. Never null, no default. */
+        val text: UiText,
+        /** The session that started the decision which produced this effect. Long from
+         * the displayed Content. Read on the main thread. Never null, no default. */
+        val sessionEpoch: Long,
+    ) : {Screen}UiEffect
 }
 """
 notes = """
@@ -165,16 +182,16 @@ of `Content`; they are not separate variants, because they qualify the same cont
 constructor = "none"
 
 [[methods.common]]
-name = "hasSameFields"
+name = "hasSameReviewTarget"
 visibility = "internal"
-signature = "fun hasSameFields(other: Content): Boolean"
-description = "Review and dispatch compare the same id, title and lines, ignoring the two control flags"
+signature = "fun hasSameReviewTarget(other: Content): Boolean"
+description = "Review and dispatch compare the same session epoch, id, title and lines, ignoring the two control flags"
 
 [[methods.common]]
 name = "withReviewed"
 visibility = "internal"
 signature = "internal fun {Screen}UiState.withReviewed(displayed: {Screen}UiState.Content): {Screen}UiState"
-description = "Opens the gate only for Content matching the displayed id, title and lines"
+description = "Opens the gate only for Content matching the displayed epoch, id, title and lines"
 
 [[methods.common]]
 name = "withSubmitting"
@@ -186,7 +203,7 @@ description = "Sets or clears the busy flag on the variant that carries it"
 name = "keepingReviewFrom"
 visibility = "internal"
 signature = "internal fun {Screen}UiState.keepingReviewFrom(previous: {Screen}UiState): {Screen}UiState"
-description = "Carries an earlier review across a stream update only when both states are Content for the same subject with the same displayed fields; any changed field leaves the gate closed for a fresh review"
+description = "Carries an earlier review across a stream update only when both states are Content for the same subject and epoch with the same displayed fields. A changed field or session leaves the gate closed for a fresh review"
 
 [[methods.common]]
 name = "isSubmitting"
@@ -291,8 +308,8 @@ output_example = """
 The whole rendering input of the renewal detail screen: one variant per renderable state, with the
 review gate and the submitting flag as fields of Content so a second intent cannot be lost. The
 three state helpers keep the gate honest: one opens it, one sets the submitting guard, and one
-carries an earlier review across a pending-approvals update only while the approval and its
-displayed fields are unchanged, so a changed field always needs a fresh review before sign-off.
+carries a review across a pending-approvals update only for identical fields in the same signed-in
+session. A new session needs a fresh review even if the next approval looks identical.
 
 ## Provides
 - `RenewalDetailUiState`: Loading, Content, Empty and Failed, with the two Content flags
@@ -343,8 +360,8 @@ import {project_package}.wear.feature.renewals.presentation.uimodels.RenewalLine
  * - `Failed`: the mapped error message and whether a retry can help
  *
  * Invariants: A `Content` always carries at least one line and its approval id; `reviewed` is
- * true only after the member reached the end of these exact lines, and `submitting` only while a
- * decision call runs.
+ * true only after review of these fields in `sessionEpoch`. The `submitting` flag is true only
+ * while a decision call runs.
  *
  * Stability: Every variant is `@Immutable` and the line list is an `ImmutableList`, so the Screen
  * is skippable and a screenshot test can render any variant directly.
@@ -370,9 +387,12 @@ internal sealed interface RenewalDetailUiState {
      * the variant alone suffices; the screen shows the loading indicator only */
     data object Loading : RenewalDetailUiState
 
-    /** A pending approval the member can review and then approve or deny; its id, title, lines and
-     * both gate flags; the screen renders the lines and controls */
+    /** A pending approval the member can review and then approve or deny; its epoch, id, title,
+     * lines and gate flags determine the displayed fields and enabled controls */
     data class Content(
+        /** The signed-in session that owns this approval and its review. Long from the
+         * session epoch flow. Read on the main thread. Never null, no default. */
+        val sessionEpoch: Long,
         /** The approval the member reviews and decides, sent with each decision; ApprovalId from
          * the approval; immutable, read on any thread; never null, fixed per Content */
         val approvalId: ApprovalId,
@@ -389,9 +409,12 @@ internal sealed interface RenewalDetailUiState {
          * withSubmitting; immutable, read on any thread; false by default, nothing in flight */
         val submitting: Boolean = false,
     ) : RenewalDetailUiState {
-        /** Compare only the fields the member reviewed, independent of both controls. */
-        fun hasSameFields(other: Content): Boolean =
-            approvalId == other.approvalId && title == other.title && lines == other.lines
+        /** Match the signed-in owner and the displayed fields, ignoring both controls. */
+        fun hasSameReviewTarget(other: Content): Boolean =
+            sessionEpoch == other.sessionEpoch &&
+                approvalId == other.approvalId &&
+                title == other.title &&
+                lines == other.lines
     }
 
     /** The renewal is no longer pending, because it was decided or it expired; no payload, the
@@ -411,12 +434,12 @@ internal sealed interface RenewalDetailUiState {
 }
 
 /**
- * Opens the gate only if the current approval id, title and lines match the displayed content.
+ * Opens the gate only for the same signed-in session, approval id, title and lines.
  *
  * Purpose: The ViewModel calls it when the screen reports that the member scrolled to the end of
  * the approval's fields. It sets `reviewed` on Content only, so a review event that arrives after
  * the approval expired or failed cannot create a reviewed state out of nothing, and the sign-off
- * control becomes enabled only for the lines the member actually saw.
+ * control becomes enabled only for the lines the member actually saw in this session.
  *
  * Parameters:
  * - Receiver `RenewalDetailUiState`: the current state the review event applies to
@@ -444,7 +467,7 @@ internal sealed interface RenewalDetailUiState {
 internal fun RenewalDetailUiState.withReviewed(
     displayed: RenewalDetailUiState.Content,
 ): RenewalDetailUiState =
-    if (this is RenewalDetailUiState.Content && hasSameFields(displayed)) {
+    if (this is RenewalDetailUiState.Content && hasSameReviewTarget(displayed)) {
         copy(reviewed = true)
     } else {
         this
@@ -487,18 +510,18 @@ internal fun RenewalDetailUiState.withSubmitting(submitting: Boolean): RenewalDe
     }
 
 /**
- * Keeps an earlier review only when the approval and its displayed fields are unchanged.
+ * Keeps an earlier review only for unchanged fields in the same session.
  *
  * Purpose: The pending-approvals stream emits again whenever any approval changes, including an
  * unrelated one. The ViewModel maps each emission to a fresh state and passes it through this
  * function with the state it replaces: the review survives only when both are Content for the same
- * approval with the same title and lines, so an unrelated update never closes the gate, and a
- * changed field always opens a new review before the sign-off can be enabled again.
+ * approval, session epoch, title and lines. An unrelated update keeps the gate open. Even if
+ * sign-out and sign-in happen between emissions, a new epoch always requires a fresh review.
  *
  * Parameters:
  * - `previous`: the state the new mapping replaces, carrying any earlier review
  *
- * Returns: The new state, with `reviewed` carried over only for identical fields.
+ * Returns: The new state, with `reviewed` carried over only for matching fields and epoch.
  *
  * Trust Boundary: Pure UI state; the review can only be carried forward, never created here, so
  * nothing outside the screen's scroll can open the gate.
@@ -570,7 +593,7 @@ package {project_package}.wear.feature.renewals.presentation.state
  *
  * Purpose: Keeps the screen free of a ViewModel reference and the ViewModel free of a composable
  * callback. Each review or decision identifies the displayed content so a late event cannot
- * review or decide changed fields. The screen sends `ReviewCompleted`
+ * review or decide changed fields or act in a later session. It sends `ReviewCompleted`
  * when the member has scrolled the review to its end, and `HoldConfirmed` is sent only after a
  * completed 600 ms hold or the accessible two-step confirmation, never by a plain tap. The
  * ViewModel handles every member exhaustively.
@@ -581,7 +604,7 @@ package {project_package}.wear.feature.renewals.presentation.state
  * - `DenyClicked`: the member declined the displayed Content
  * - `RetryClicked`: the member asked to retry; the ViewModel observes again
  *
- * Invariants: Only the displayed id, title and lines determine a review match. The ViewModel
+ * Invariants: Only the displayed epoch, id, title and lines determine a review match. The ViewModel
  * compares them and opens the gate in one atomic update. No event holds a surface or callback.
  *
  * Stability: Review and decisions carry immutable Content. Only retry is a data object.
@@ -601,26 +624,27 @@ package {project_package}.wear.feature.renewals.presentation.state
  */
 
 internal sealed interface RenewalDetailUiEvent {
-    /** The member reached the end of this approval. Ignore completion for changed fields. */
+    /** The member finished reviewing all required lines of the displayed approval. The Content
+     * includes the signed-in epoch. Ignore changed fields or a different owner. */
     data class ReviewCompleted(
         /** The fields the member saw when the review reached its end. Immutable
-         * RenewalDetailUiState.Content from the screen. Read on Main, never null, no default. */
+         * RenewalDetailUiState.Content from UI. Read on the main thread. Never null, no default. */
         val displayed: RenewalDetailUiState.Content,
     ) : RenewalDetailUiEvent
 
-    /** The member confirmed by hold or two-step. Approve only if the displayed Content still
-     * matches the reviewed approval. */
+    /** The member confirmed this approval by hold or two taps. The displayed Content carries its
+     * session. Approve only for the same reviewed fields and session. */
     data class HoldConfirmed(
         /** The fields the member reviewed and confirmed for this approval. Immutable
-         * RenewalDetailUiState.Content from the screen. Read on Main, never null, no default. */
+         * RenewalDetailUiState.Content from UI. Read on the main thread. Never null, no default. */
         val displayed: RenewalDetailUiState.Content,
     ) : RenewalDetailUiEvent
 
-    /** The member chose denial. Deny only if the displayed Content still matches the approval,
-     * even when the member has not completed review. */
+    /** The member chose to deny the request shown on this screen. Content includes its session
+     * and fields. Deny without review only if both still match. */
     data class DenyClicked(
         /** The fields the member saw when choosing to deny this request. Immutable
-         * RenewalDetailUiState.Content from the screen. Read on Main, never null, no default. */
+         * RenewalDetailUiState.Content from UI. Read on the main thread. Never null, no default. */
         val displayed: RenewalDetailUiState.Content,
     ) : RenewalDetailUiEvent
 
@@ -636,8 +660,8 @@ internal sealed interface RenewalDetailUiEvent {
 The one-off effects the Route performs after the ViewModel decides them: a back navigation, opening
 the loan a renewal belongs to, and a transient message. An effect is never a second state and is
 never replayed, so a rotation cannot re-navigate or re-show a message; the ViewModel sends each
-through a buffered channel that the Route collects once. Each effect carries a kernel id or a
-`UiText`, never raw text.
+through a buffered channel that the Route collects once. OpenLoan carries a kernel id.
+Both decision effects carry the starting epoch. Only ShowMessage adds a mapped `UiText`.
 
 ## Provides
 - `RenewalDetailUiEffect`: NavigateBack, OpenLoan and ShowMessage, each delivered
@@ -687,7 +711,7 @@ import {project_package}.wear.core.ui.uimodels.UiText
  * - `ShowMessage`: a transient `UiText` message for the shell's message owner
  *
  * Invariants: An effect is delivered at most once; a new collector receives only effects not yet
- * delivered, never a replay.
+ * delivered. Both Route and shell check the starting epoch before acting on a decision.
  *
  * Stability: An effect is a short-lived value; the id it carries is a kernel type and its message
  * is a `UiText`, never text.
@@ -708,9 +732,13 @@ import {project_package}.wear.core.ui.uimodels.UiText
  */
 
 internal sealed interface RenewalDetailUiEffect {
-    /** Ends the screen and returns to the renewal list after a completed decision; no payload, the
-     * variant alone suffices; the Route calls onNavigateBack exactly once */
-    data object NavigateBack : RenewalDetailUiEffect
+    /** Returns to the list after the member approves or denies a renewal. Carries the starting
+     * epoch as a Long. The Route and shell drop stale navigation. */
+    data class NavigateBack(
+        /** The session that started the decision which produced this effect. Long from
+         * the displayed Content. Read on the main thread. Never null, no default. */
+        val sessionEpoch: Long,
+    ) : RenewalDetailUiEffect
 
     /** Opens the loan this renewal belongs to through the cross-feature loan callback; the loanId
      * of the loan to open; the Route calls onNavigateToLoan with that id */
@@ -720,12 +748,15 @@ internal sealed interface RenewalDetailUiEffect {
         val loanId: LoanId,
     ) : RenewalDetailUiEffect
 
-    /** A transient confirmation or non-blocking error for the shell's message owner; the message,
-     * already mapped to UiText; the Route passes it to onShowMessage once */
+    /** Shows the member why the decision could not finish this time. Carries UiText and the
+     * starting epoch. The Route and shell drop stale messages. */
     data class ShowMessage(
-        /** The text the shell's message owner shows once, a confirmation or an error; UiText mapped
-         * by the ViewModel; immutable, read on any thread; never null, shown exactly once */
-        val message: UiText,
+        /** The message the shell shows when the member can retry a decision. UiText
+         * from the error mapper. Read on the main thread. Never null, no default. */
+        val text: UiText,
+        /** The session that started the decision which produced this effect. Long from
+         * the displayed Content. Read on the main thread. Never null, no default. */
+        val sessionEpoch: Long,
     ) : RenewalDetailUiEffect
 }
 """
