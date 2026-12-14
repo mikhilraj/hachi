@@ -1721,7 +1721,7 @@ history_tests_example = """
 // The read-only history window's states and its SDK error contract.
 //
 // ## Provides
-// - `RenewalHistoryViewModelTests`: a loaded count and Retry after an empty read. An `UNAUTHENTICATED` or
+// - `RenewalHistoryViewModelTests`: a count and Retry after an empty read. An `UNAUTHENTICATED` or
 //   `TOKEN_EXPIRED` read raises sign-in and logs once; an unknown retryable code offers Retry and
 //   Report and logs once; a known retryable code offers Retry only; the injected table's override
 //   keeps its text; an ordinary error shows the generic text with Report; a cancelled or an
@@ -2440,17 +2440,19 @@ sign_in_tests_example = """
 //   the error table's text; a call cancelled in flight changes nothing; Send a new code returns
 //   to the number; a failure of either call logs once, a Verify failure with its challenge's
 //   correlation reference, and offers Report when it is not retryable or its code is unknown,
-//   and the form renders Report only then; both Settings destinations render the Settings page,
-//   Report's at its support section, and every Report asks the support export for focus again
+//   and the form renders Report only then. Both Settings destinations forward consent and
+//   Close, and every Report requests export focus again. Isolated launches omit both surfaces.
+//   A new login request in another window clears the previous refusal
 // - `DeviceControlSettingsTests`: the Settings device-control row for every gate state, no row in a
 //   build or on a Mac without device control, the MAS build included, the consent row before
 //   consent whatever the SDK reported, each refused permission's own explanation and pane, both
-//   languages' rows and the consent request
+//   languages' rows and System Settings URLs
 //
 // ## Related Files
 // - `../../../Sources/{Project}FeaturePreferences/ViewModels/SignInViewModel.swift`: the model
-// - `../../../Sources/{Project}FeaturePreferences/Windows/SettingsRoute.swift`: the device-control
-//   row
+// - `../../../Sources/{Project}FeaturePreferences/Windows/SettingsRoute.swift`: event handling
+// - `../../../Sources/{Project}FeaturePreferences/State/SettingsUiState.swift`: the account
+//   projection and device-control row
 //
 // ## Architecture Layer: Testing (feature)
 // ## Bounded Context: preferences
@@ -2529,6 +2531,10 @@ struct SignInViewModelTests {
         #expect(model.state.notice?.message != nil)
         #expect(model.state.notice?.message != invalidCode)
         #expect(model.state.notice?.message != refusal)
+        let account = SettingsUiState.Account.display(model.state, phone: "", code: "123456")
+        #expect(account.step == .code("123456"))
+        #expect(account.notice == model.state.notice)
+        #expect(!account.isSubmitting)
 
         await model.onEvent(.startOver)
         #expect(model.state.step == .phone)
@@ -2767,7 +2773,8 @@ struct SignInViewModelTests {
     func formRendersReportOnlyWhenOffered() {
         func height(_ notice: SignInNotice?) -> Int {
             let renderer = ImageRenderer(content: SignInScreen(
-                state: SignInUiState(notice: notice),
+                state: .display(SignInUiState(notice: notice), phone: "", code: ""),
+                focus: .init(),
                 onEvent: { _ in },
             ))
             return renderer.cgImage?.height ?? 0
@@ -2794,12 +2801,20 @@ struct SignInViewModelTests {
             messages: ErrorMessageMapper(),
             logger: RecordingLogger(),
         )
-        #expect(SignInRoute(dependencies: dependencies, onReport: { _ in }) == nil)
+        let route = SettingsRoute(
+            destination: .support,
+            dependencies: dependencies,
+            callbacks: PreferencesCallbacks(),
+            capability: .initial,
+        )
+        #expect(route.page.account == nil)
+        #expect(route.page.export == .unavailable)
+        route.onEvent(.exportDiagnostics)
         let exported = try PreferencesNavigation.exportDiagnostics(using: dependencies)
         #expect(!exported)
     }
 
-    @Test("both Settings destinations render the Settings page, and .support focuses its export")
+    @Test("both destinations show account and export, forward consent and use the host Close")
     func settingsDestinationsRenderTheSettingsPage() throws {
         let dependencies = PreferencesDependencies(
             diagnostics: InertDiagnostics(),
@@ -2812,36 +2827,55 @@ struct SignInViewModelTests {
             logger: RecordingLogger(),
         )
         for destination in [PreferencesDestination.list, .support] {
+            var closes = 0
+            var requests = 0
             let view = PreferencesNavigation.view(
                 for: destination,
                 dependencies: dependencies,
-                callbacks: PreferencesCallbacks(),
-                capability: .initial,
+                callbacks: PreferencesCallbacks(
+                    onBack: { closes += 1 },
+                    onDeviceControlConsent: { requests += 1 },
+                ),
+                capability: .init(
+                    buildEnabled: [.deviceControl],
+                    sdkCapabilities: [.appControl],
+                    permission: .unknown,
+                ),
             )
             let settings = try #require(view as? SettingsRoute)
             #expect(settings.destination == destination)
+            #expect(settings.page.account?.step == .phone(""))
+            #expect(settings.page.export == .ready)
+            let action = try #require(settings.page.device?.action)
+            try #require(action == .reviewConsent)
+            settings.onEvent(.deviceControl(action))
+            #expect(requests == 1)
+            #expect(closes == 0)
+            settings.onEvent(.close)
+            #expect(closes == 1)
         }
     }
 
-    @Test("every Report asks the support export for focus again, from either Settings destination")
-    func everyReportRefocusesTheExport() {
-        let destinations: [(PreferencesDestination, Int)] = [(.list, 0), (.support, 1)]
-        for (destination, opened) in destinations {
-            var focus = SupportFocusRequests()
-            focus.open(destination)
-            #expect(focus.count == opened)
-            var counts: [Int] = []
-            for _ in 0..<3 {
-                focus.report()
-                counts.append(focus.count)
+    @Test("each Report, return to account and repeated submit renews the focus request")
+    func settingsFocusRequests() {
+        for destination in [PreferencesDestination.list, .support] {
+            var focus = SettingsFocusRequests()
+            #expect(focus.count == 0)
+            focus.open(destination, export: .ready)
+            #expect(focus.destination == destination)
+            for expected in 2...4 {
+                focus.open(.support, export: .ready)
+                #expect(focus.destination == .support)
+                #expect(focus.count == expected)
             }
-            #expect(counts == [opened + 1, opened + 2, opened + 3])
+            focus.open(.list, export: .ready)
+            #expect(focus.destination == .list)
+            focus.open(.list, export: .ready)
+            #expect(focus.count == 6)
         }
-        var leaving = SupportFocusRequests()
-        leaving.open(.support)
-        leaving.report()
-        leaving.open(.list)
-        #expect(leaving.count == 2)
+        var isolated = SettingsFocusRequests()
+        isolated.open(.support, export: .unavailable)
+        #expect(isolated.destination == .list)
     }
 
     /// The SDK's members fake behind a hold: every member forwards to `FakeMembers`, and each
@@ -2915,10 +2949,24 @@ struct SignInViewModelTests {
         func exportRedactedLogs() -> RedactedLogBundle { RedactedLogBundle(lines: [], dropped: 0) }
     }
 
-    /// The app's own login-item port, which the destination needs and never calls.
+    @Test("a new login request from another window clears a refusal, a menu bar edit keeps it")
+    func loginRefusalAcrossSettingsWindows() {
+        let preferences = FakePreferencesRepository()
+        var login = LoginItemSettings(service: InertLoginItem(), preferences: preferences)
+        login.setRequested(true)
+        #expect(login.requested && login.failed)
+        _ = preferences.update { $0.with(showMenuBarExtra: true) }
+        login.refresh()
+        #expect(login.requested && login.failed)
+        _ = preferences.update { $0.with(loginItemRequested: false) }
+        login.refresh()
+        #expect(!login.requested && !login.failed)
+    }
+
+    /// The inert login item refuses registration without calling the system.
     nonisolated private struct InertLoginItem: LoginItemPort {
         var status: LoginItemStatus { .notRegistered }
-        func register() -> LoginItemOutcome { .updated(.notRegistered) }
+        func register() -> LoginItemOutcome { .registrationFailed }
         func unregister() -> LoginItemOutcome { .updated(.notRegistered) }
         func openSystemSettingsLoginItems() {}
     }
@@ -3051,16 +3099,8 @@ struct DeviceControlSettingsTests {
         }
     }
 
-    @Test("Review asks the shell for the consent and no other row action does")
-    func reviewRequestsTheConsent() {
-        var requests = 0
-        let section = DeviceControlSection(
-            reason: .notDetermined,
-            deniedPermission: nil,
-            onReviewConsent: { requests += 1 },
-        )
-        section.perform(.reviewConsent)
-        #expect(requests == 1)
+    @Test("each device-control pane has a System Settings URL")
+    func systemSettingsPanes() {
         for pane in [SystemSettingsLauncher.Pane.accessibility, .screenRecording, .automation] {
             #expect(SystemSettingsLauncher.url(for: pane)?.scheme == "x-apple.systempreferences")
         }
@@ -3069,9 +3109,7 @@ struct DeviceControlSettingsTests {
     /// The size the row renders at; zero when it renders nothing.
     private static func size(of reason: CapabilityOffReason?) -> CGSize {
         let renderer = ImageRenderer(
-            content: DeviceControlSection(
-                reason: reason, deniedPermission: nil, onReviewConsent: {},
-            ),
+            content: DeviceControlSection(row: DeviceControlSettingsRow(reason)) { _ in },
         )
         guard let image = renderer.cgImage else { return .zero }
         return CGSize(width: image.width, height: image.height)

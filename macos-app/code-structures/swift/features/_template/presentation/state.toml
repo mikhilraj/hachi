@@ -165,6 +165,7 @@ case set is the window's and changes with it.
 """
 
 [properties]
+settings = "SettingsUiState is the only page value. Its optional account projects SignInUiState and the active draft without the SDK challenge. SettingsUiEvent wraps sign-in intents. SignInUiEffect is the sole effect type, consumed by SettingsRoute."
 visibility = "internal"
 exclusive_states = "one case per exclusive state, never two booleans"
 initial_value = "Models with an initial read start in .loading. SignInUiState starts at .phone with isSubmitting false and no notice because the form has no initial read."
@@ -249,8 +250,8 @@ ordering = "alphabetical; @testable first in a test; no import groups. Foundatio
 notes = """
 A state file imports the text type and the kernel ids it names. It never imports SwiftUI or AppKit:
 a case holds a display value, not a `Color`, a `View` or an `NSWindow`. It never imports the SDK's
-runtime module, so a state cannot obtain a surface. A case whose payload is only a `String` fails
-review: the string would be a formatted value the state cannot compare meaningfully.
+runtime module, so a state cannot obtain a surface. Raw phone and code drafts are editable
+input. Use typed cases for steps and UiText for localized messages.
 """
 
 [imports.rules]
@@ -258,7 +259,7 @@ same_target = "no import: a declaration in the same target is visible if interna
 other_target = "import the module; only public declarations are reachable"
 sdk = "import {Project}Sdk for the typed ids a payload keeps; it re-exports the kernel"
 foundation = "import Foundation only when an effect carries a URL, the one system type an effect may hold"
-first_party = "{Project}CoreUI for UiText"
+first_party = "{Project}CoreUI for UiText and {Project}CoreCommon for Settings status and permission values"
 test_only = "import Testing and @testable import {Project}Feature{Feature}"
 forbidden = "SwiftUI, AppKit, a view, a surface, a Task and a localized String in a case"
 
@@ -579,6 +580,202 @@ nonisolated enum RenewalDetailUiEffect: Equatable, Sendable {
             self = .openPaymentApp(uri, expectedPackage: package)
         } else {
             self = .handoffFailed
+        }
+    }
+}
+"""
+
+preferences_output_example = """
+//
+// # Settings State and Events
+// The page values for the main window and the separate Settings scene.
+//
+// ## Provides
+// - `SettingsUiState`: the visible account, preferences, device row and export result
+// - `SettingsUiEvent`: edits and requests handled by the Route
+// - `DeviceControlSettingsRow`: the explanation and action for one gate state
+//
+// ## Related Files
+// - `../Windows/SettingsRoute.swift`: projects the current values and handles the events
+// - `../Windows/SettingsScreen.swift`: renders the page
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}FeaturePreferences
+// ## Team: {Project} Team
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+import {Project}CoreCommon
+import {Project}CoreUI
+
+/// A synchronous page snapshot for both Settings hosts.
+///
+/// Initial State: show the phone field, current preferences, device row when available and a
+/// ready export action. Isolated launches omit the account and support export.
+nonisolated struct SettingsUiState: Equatable, Sendable {
+    /// Only the active field's draft crosses the rendering boundary.
+    struct Account: Equatable, Sendable {
+        enum Step: Equatable, Sendable {
+            case phone(String)
+            case code(String)
+            case signedIn
+        }
+
+        let step: Step
+        let isSubmitting: Bool
+        let notice: SignInNotice?
+
+        /// Keep the SDK challenge in the sign-in model, including during verification.
+        static func display(_ state: SignInUiState, phone: String, code: String) -> Self {
+            let step: Step = switch state.step {
+            case .phone: .phone(phone)
+            case .code: .code(code)
+            case .signedIn: .signedIn
+            }
+            return Self(step: step, isSubmitting: state.isSubmitting, notice: state.notice)
+        }
+    }
+
+    /// Cancelling the save panel preserves the previous result.
+    enum Export: Equatable, Sendable {
+        case unavailable
+        case ready
+        case saved
+        case failed
+    }
+
+    let account: Account?
+    let showMenuBarExtra: Bool
+    let loginRequested: Bool
+    let loginStatus: LoginItemStatus
+    let loginFailed: Bool
+    let device: DeviceControlSettingsRow?
+    let export: Export
+}
+
+/// All actions from the page, including the sign-in model's existing intents.
+///
+/// Cases:
+/// - `editPhone`, `editCode`: replace the active draft
+/// - `signIn`: send a form action to the account model
+/// - `showMenuBarExtra`: update the preference shared with the View menu
+/// - `requestLogin`, `openLoginSettings`: change login intent or open the approval pane
+/// - `deviceControl`: review consent or manage a permission
+/// - `exportDiagnostics`: save the redacted bundle
+/// - `close`: call the host's Close action
+nonisolated enum SettingsUiEvent: Equatable, Sendable {
+    case editPhone(String)
+    case editCode(String)
+    case signIn(SignInUiEvent)
+    case showMenuBarExtra(Bool)
+    case requestLogin(Bool)
+    case openLoginSettings
+    case deviceControl(DeviceControlSettingsRow.Action)
+    case exportDiagnostics
+    case close
+}
+
+/// What the Settings page offers for device control in one gate state.
+///
+/// Purpose: The Settings return path the consent screen promises after Not now. The gate's reason
+/// decides the row: no row at all in a build or on a Mac without device control, the consent
+/// again while the person has not consented, the System Settings path of the refused permission
+/// after a denial, a plain status while the system restricts it, and the enabled status with the
+/// System Settings path to manage or revoke it. Before consent the gate's reason is
+/// `.notDetermined` whatever the SDK reported, so a reported denial or grant never replaces the
+/// consent row and its Review action.
+///
+/// Cases:
+/// - `consent`: the person has not consented in this launch, or the permission was never asked
+///   for; the row reopens the consent screen
+/// - `denied(DeviceControlPermission)`: the person denied Accessibility, Screen Recording or
+///   Automation; the row names that permission and its pane and opens that pane
+/// - `restricted`: the system restricts the permission; the row states it and offers no action
+/// - `enabled`: device control is on; the row opens the Accessibility pane to manage or revoke it
+///
+/// Invariants: `.buildDisabled`, the reason of every build without device control, the MAS build
+/// included, and `.sdkUnsupported` have no row, so Settings never names device control there. A
+/// denial the SDK reported without a permission is shown as Accessibility, the first permission
+/// device control needs.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: 11th-Dec-2026
+/// Updated_by: Rusty
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+nonisolated enum DeviceControlSettingsRow: Equatable, Sendable {
+    case consent
+    case denied(DeviceControlPermission)
+    case restricted
+    case enabled
+
+    /// The row's heading.
+    static let title = UiText("preferences_device_control_title", bundle: .module)
+
+    /// The one action a row offers.
+    enum Action: Equatable, Sendable {
+        /// Asks the shell to reopen the device-control consent.
+        case reviewConsent
+        /// Opens the System Settings pane where the named permission is granted or revoked.
+        case openSystemSettings(SystemSettingsLauncher.Pane)
+    }
+
+    /// The row for the gate's reason, with the permission a denial names, or Accessibility when
+    /// the SDK named none; nil when the build or the SDK has no device control.
+    init?(_ reason: CapabilityOffReason?, deniedPermission: DeviceControlPermission? = nil) {
+        switch reason {
+        case .buildDisabled?, .sdkUnsupported?: return nil
+        case .notDetermined?: self = .consent
+        case .denied?: self = .denied(deniedPermission ?? .accessibility)
+        case .restricted?: self = .restricted
+        case nil: self = .enabled
+        }
+    }
+
+    /// The row's status or explanation; a denial names its permission and pane.
+    var message: UiText {
+        switch self {
+        case .consent: UiText("preferences_device_control_off", bundle: .module)
+        case .denied(.accessibility):
+            UiText("preferences_device_control_denied_accessibility", bundle: .module)
+        case .denied(.screenRecording):
+            UiText("preferences_device_control_denied_screen_recording", bundle: .module)
+        case .denied(.automation):
+            UiText("preferences_device_control_denied_automation", bundle: .module)
+        case .restricted: UiText("preferences_device_control_restricted", bundle: .module)
+        case .enabled: UiText("preferences_device_control_on", bundle: .module)
+        }
+    }
+
+    /// The row's one action: the refused permission's pane after a denial, the Accessibility
+    /// pane while enabled, and nil while the system restricts the permission.
+    @MainActor var action: Action? {
+        switch self {
+        case .consent: .reviewConsent
+        case .denied(let permission): .openSystemSettings(SystemSettingsLauncher.Pane(permission))
+        case .enabled: .openSystemSettings(.accessibility)
+        case .restricted: nil
+        }
+    }
+
+    /// The label of the row's action; nil when the row offers none.
+    var actionLabel: UiText? {
+        switch self {
+        case .consent: UiText("preferences_device_control_review", bundle: .module)
+        case .denied: UiText("preferences_device_control_open_settings", bundle: .module)
+        case .enabled: UiText("preferences_device_control_manage", bundle: .module)
+        case .restricted: nil
         }
     }
 }
