@@ -51,6 +51,7 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
 @HiltViewModel
 internal class {Screen}ViewModel @Inject constructor(
     private val agent: Circulation,
+    private val session: WearSession,
     private val mapper: {Name}UiMapper,
     private val errorMessages: ErrorMessageMapper,
     private val logger: Logger,
@@ -107,11 +108,20 @@ internal class {Screen}ViewModel @Inject constructor(
             return
         }
         if (approve && !current.reviewed) return
+        val started = session.featureEpoch() ?: return
         if (!submitting.compareAndSet(expect = false, update = true)) return
         viewModelScope.launch {
             try {
-                val result =
+                val result = session.withFeatureGuard(started) {
                     if (approve) agent.approveStep({id}) else agent.denyStep({id})
+                }
+                if (result == null) {
+                    if (session.featureEpoch() == started) {
+                        val message = errorMessages.map(ErrorCodes.INTERNAL)
+                        _effects.send({Screen}UiEffect.ShowMessage(message))
+                    }
+                    return@launch
+                }
                 when (result) {
                     is Outcome.Ok -> _effects.send({Screen}UiEffect.NavigateBack)
                     is Outcome.Err -> onDecisionFailed(result.error)
@@ -129,7 +139,7 @@ internal class {Screen}ViewModel @Inject constructor(
         )
         val message = {Feature}ErrorMessages.map(error) ?: errorMessages.map(error)
         when {
-            error is SdkError.Unauthenticated -> _effects.send({Screen}UiEffect.SignInRequired)
+            error is SdkError.Unauthenticated -> return // The session already raised the gate.
             error.retryable -> _effects.send({Screen}UiEffect.ShowMessage(message))
             else ->
                 contentState.value = {Screen}UiState.Failed(message = message, retryable = false)
@@ -237,7 +247,7 @@ style = "Hilt constructor injection"
 qualifiers = [
     "@Dispatcher({Project}WearDispatchers.IO) private val ioDispatcher: CoroutineDispatcher - only for the app's own DataStore-free work; a surface call is main-safe and needs no dispatcher",
 ]
-provided_in = ":wear:app/di/SdkModule provides every surface and {Project}Sdk.state; :wear:app/di/AppModule provides the dispatchers, Clock and Logger; :wear:core:preferences/di provides the preference port; :wear:core:data/di provides the snapshot store"
+provided_in = ":wear:app/di/SdkModule provides every surface and {Project}Sdk.state; :wear:app/di/AppModule provides the dispatchers, Clock and Logger; :wear:core:preferences/di provides the preference port; :wear:core:data/di provides the snapshot store and :wear:app/di/AuthModule binds WearSession"
 forbidden = [
     "the {Project}Sdk object",
     "a Context, an Activity, a Fragment, a View or a NavController",
@@ -285,6 +295,7 @@ first_party = [
     "{project_package}.wear.core.common.dispatchers.{Project}WearDispatchers",
     "{project_package}.wear.core.common.logging.LogEvents",
     "{project_package}.wear.core.common.logging.Logger",
+    "{project_package}.wear.core.data.auth.WearSession",
     "{project_package}.wear.core.common.logging.WearLogField",
     "{project_package}.wear.core.preferences.PreferencesRepository",
     "{project_package}.wear.core.ui.mappers.ErrorMessageMapper",
@@ -400,7 +411,7 @@ this file's own declarations only.
 ## Gradle Project
 :wear:feature:renewals
 
-## Team: AI Developer
+## Team: Wear App
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -443,6 +454,7 @@ import {project_package}.sdk.shared.common.api.errors.SdkError
 import {project_package}.wear.core.common.logging.LogEvents
 import {project_package}.wear.core.common.logging.Logger
 import {project_package}.wear.core.common.logging.WearLogField
+import {project_package}.wear.core.data.auth.WearSession
 import {project_package}.wear.core.ui.mappers.ErrorMessageMapper
 import {project_package}.wear.feature.renewals.presentation.mappers.RenewalErrorMessages
 import {project_package}.wear.feature.renewals.presentation.mappers.RenewalUiMapper
@@ -480,10 +492,10 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
  *
  * Effects Emitted:
  * - `NavigateBack`: once, after the SDK accepted the approval or the denial
- * - `SignInRequired`: once, when a decision answers `Unauthenticated`, for the shell's sign-in
  * - `ShowMessage`: once, with the mapped text of a retryable decision failure
  *
  * Surfaces Used:
+ * - `WearSession`: guards both decisions and reports expiry before returning
  * - `Circulation.pendingApprovals`: the stream the detail is projected from
  * - `Circulation.approveStep` and `denyStep`: the two decision calls on the approval
  *
@@ -517,6 +529,8 @@ internal class RenewalDetailViewModel
         /** The SDK circulation surface that streams pending approvals and takes each decision; the
          * Circulation from SdkModule; called in the viewModelScope; never null, one per process */
         private val agent: Circulation,
+        /** The app session that guards authenticated operations before dispatch. */
+        private val session: WearSession,
         /** The renewal mapper that turns the approvals stream into this screen's state; the
          * RenewalUiMapper from Hilt; used on the collecting coroutine; never null, one instance */
         private val mapper: RenewalUiMapper,
@@ -622,11 +636,20 @@ internal class RenewalDetailViewModel
                 return
             }
             if (approve && !current.reviewed) return
+            val started = session.featureEpoch() ?: return
             if (!submitting.compareAndSet(expect = false, update = true)) return
             viewModelScope.launch {
                 try {
-                    val result =
+                    val result = session.withFeatureGuard(started) {
                         if (approve) agent.approveStep(approvalId) else agent.denyStep(approvalId)
+                    }
+                    if (result == null) {
+                        if (session.featureEpoch() == started) {
+                            val message = errorMessages.map(ErrorCodes.INTERNAL)
+                            _effects.send(RenewalDetailUiEffect.ShowMessage(message))
+                        }
+                        return@launch
+                    }
                     when (result) {
                         is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
                         is Outcome.Err -> onDecisionFailed(result.error)
@@ -637,7 +660,7 @@ internal class RenewalDetailViewModel
             }
         }
 
-        /** Logs a refused decision, then raises sign-in, shows a message or fails the screen. */
+        /** Logs the refusal. The guard has already handled any authentication loss. */
         private suspend fun onDecisionFailed(error: SdkError) {
             logger.warn(
                 event = LogEvents.APPROVAL_DECISION_FAILED,
@@ -645,9 +668,7 @@ internal class RenewalDetailViewModel
             )
             val message = RenewalErrorMessages.map(error) ?: errorMessages.map(error)
             when {
-                // An expired session is the shell's to handle: it swaps the nav host for the gate.
-                error is SdkError.Unauthenticated ->
-                    _effects.send(RenewalDetailUiEffect.SignInRequired)
+                error is SdkError.Unauthenticated -> return // The session already raised the gate.
                 // A passing failure keeps the reviewed content, so the member can hold again.
                 error.retryable -> _effects.send(RenewalDetailUiEffect.ShowMessage(message))
                 else ->

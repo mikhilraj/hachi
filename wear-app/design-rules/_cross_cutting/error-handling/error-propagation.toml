@@ -26,7 +26,7 @@ second error type, and a CancellationException is never swallowed as a user-visi
 
 [flow]
 surface = "the SDK surface returns Outcome<T, SdkError>; the app never sees an exception for an expected failure"
-viewmodel = "onEvent folds the Outcome; an Err maps to {Screen}UiState.Failed(UiText, retryable) or a message effect, and an unauthenticated decision emits SignInRequired"
+viewmodel = "onEvent folds the Outcome; an Err maps to {Screen}UiState.Failed(UiText, retryable) or a message effect, and an unauthenticated decision resets its session inside the guard"
 mapper = ":wear:core:ui's ErrorMessageMapper turns SdkError/ErrorCode into UiText; a feature override adds only the codes it owns"
 screen = "the Screen renders the UiText and, when retryable, a Retry action that re-raises the same event"
 tile = "the tile maps a snapshot's absence or staleness to its own state; it never shows an SDK error string"
@@ -44,7 +44,7 @@ no_swallow = "an Err is never logged and dropped silently; it becomes state or a
 question = "Does this failure reach the screen as a typed text?"
 check = """
 ✅ The call returns Outcome<T, SdkError> and is folded exhaustively
-✅ An Err becomes mapped text or a sign-in effect. A retryable decision keeps reviewed content
+✅ An Err becomes mapped text or a guarded session reset. A retryable decision keeps reviewed content
 ✅ CancellationException is rethrown, never shown
 ✅ A result's correlation id is the reference id; an SdkError never invents one
 ✅ No exception message, server message or HTTP status is displayed
@@ -60,16 +60,17 @@ private suspend fun onDecisionFailed(error: SdkError) {
     )
     val message = RenewalErrorMessages.map(error) ?: errorMessages.map(error)
     when {
-        error is SdkError.Unauthenticated -> _effects.send(RenewalDetailUiEffect.SignInRequired)
+        error is SdkError.Unauthenticated -> return // The session already raised the gate.
         error.retryable -> _effects.send(RenewalDetailUiEffect.ShowMessage(message))
         else ->
             contentState.value = RenewalDetailUiState.Failed(message = message, retryable = false)
     }
 }
 
-// A suspend call that must not turn cancellation into a message.
+// Capture the owner before dispatch. Cancellation must not become a message.
+val started = session.featureEpoch() ?: return
 try {
-    agent.refreshPlan(loanId)
+    session.withFeatureGuard(started) { agent.refreshPlan(loanId) }
 } catch (cancellation: CancellationException) {
     throw cancellation
 } catch (unexpected: Exception) {

@@ -43,12 +43,13 @@ effects_are_one_off = "One-off work is a Channel(BUFFERED).receiveAsFlow() of {S
 results = "An SDK call returns Outcome<T, SdkError>; the ViewModel folds it exhaustively, maps an Err through ErrorMessageMapper and keeps the retryable flag"
 saved_state = "SavedStateHandle carries a route id or a flag; after process death the ViewModel re-reads the model from the SDK with the id"
 surfaces = "Surfaces are called directly, one call per user intent; no repository, use-case wrapper or local cache sits between the ViewModel and the SDK"
+authentication = "Before launching a decision or other feature operation that can return Unauthenticated, capture WearSession.featureEpoch(). Pass the raw Outcome through withFeatureGuard. On failed admission skip dispatch. Never defer sign-out to an effect collector."
 surfaces_used = "The KDoc's Surfaces Used: section names each injected surface and each port; a new surface is a reviewed dependency"
 testability = "Every dependency is an interface or a fake from :wear:core:testing; the test builds the ViewModel with fakes, FakeClock and a TestDispatcher"
 
 [surfaces]
 rule = "A surface is an interface-typed constructor parameter and is called directly; a port is injected only when the screen uses it"
-allowed = [":sdk:runtime public surfaces", ":wear:core:preferences/PreferencesRepository (only when a preference is read)", ":wear:core:data/WearAuth and WearSnapshotStore (only when the screen needs them)"]
+allowed = [":sdk:runtime public surfaces", ":wear:core:preferences/PreferencesRepository (only when a preference is read)", ":wear:core:data/WearSession, WearAuth and WearSnapshotStore (only when the screen needs them)"]
 never = ["the {Project}Sdk object", "a ViewModel created by another ViewModel", "a surface captured in a UiState or an effect", "a Context or an Activity"]
 
 [lifecycle]
@@ -58,7 +59,7 @@ one_shot = "an effect is a Channel(BUFFERED); a message is not replayed after ro
 cancel = "the last subscriber leaving stops the SDK collector after five seconds and resets replay to Loading; clearing the ViewModel cancels the scope; a CancellationException is rethrown, never turned into a UiText"
 
 [errors]
-mapping = "An unauthenticated decision emits SignInRequired, a retryable refusal keeps reviewed content and emits ShowMessage, and a permanent refusal sets Failed. Stream failures use ErrorMessageMapper.map(ErrorCodes.INTERNAL)."
+mapping = "An unauthenticated decision resets its session inside the guard, a retryable refusal keeps reviewed content and emits ShowMessage, and a permanent refusal sets Failed. Stream failures use ErrorMessageMapper.map(ErrorCodes.INTERNAL)."
 decision = "Atomically compare the displayed id, title and lines in ReviewCompleted with current Content before marking it reviewed. Require matching Content and a completed review for approval. Approve and deny share one atomic guard released in finally."
 unknown = "an unknown code uses the generic text; a correlation id is read only from a result model that carries one"
 no_throw = "an expected failure is returned, not thrown; a thrown exception is a defect the ViewModel logs and maps"
@@ -92,6 +93,7 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
 @HiltViewModel
 internal class RenewalDetailViewModel @Inject constructor(
     private val agent: Circulation,
+    private val session: WearSession,
     private val mapper: RenewalUiMapper,
     private val errorMessages: ErrorMessageMapper,
     private val logger: Logger,
@@ -148,11 +150,20 @@ internal class RenewalDetailViewModel @Inject constructor(
             return
         }
         if (approve && !current.reviewed) return
+        val started = session.featureEpoch() ?: return
         if (!submitting.compareAndSet(expect = false, update = true)) return
         viewModelScope.launch {
             try {
-                val result =
+                val result = session.withFeatureGuard(started) {
                     if (approve) agent.approveStep(approvalId) else agent.denyStep(approvalId)
+                }
+                if (result == null) {
+                    if (session.featureEpoch() == started) {
+                        val message = errorMessages.map(ErrorCodes.INTERNAL)
+                        _effects.send(RenewalDetailUiEffect.ShowMessage(message))
+                    }
+                    return@launch
+                }
                 when (result) {
                     is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
                     is Outcome.Err -> onDecisionFailed(result.error)
@@ -170,7 +181,7 @@ internal class RenewalDetailViewModel @Inject constructor(
         )
         val message = RenewalErrorMessages.map(error) ?: errorMessages.map(error)
         when {
-            error is SdkError.Unauthenticated -> _effects.send(RenewalDetailUiEffect.SignInRequired)
+            error is SdkError.Unauthenticated -> return // The session already raised the gate.
             error.retryable -> _effects.send(RenewalDetailUiEffect.ShowMessage(message))
             else ->
                 contentState.value =

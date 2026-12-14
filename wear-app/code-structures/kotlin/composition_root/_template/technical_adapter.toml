@@ -644,6 +644,31 @@ internal class SdkWearSession @Inject constructor(
         return Outcome.Err(failure)
     }
 
+    /** Read state and ownership together, before the action can be queued. */
+    @Synchronized
+    override fun featureEpoch(): Long? =
+        if (current.value == AuthState.SignedIn) snapshotWriter.currentEpoch() else null
+
+    /** Resolve expiry while the cold grant is still withdrawn, even without a Route. */
+    override suspend fun <T, E> withFeatureGuard(
+        started: Long,
+        call: suspend () -> Outcome<T, E>,
+    ): Outcome<T, E>? {
+        if (featureEpoch() != started) return null
+        // A failed grant restoration must never invite replay of a committed mutation.
+        var completed: Outcome<T, E>? = null
+        snapshotWriter.withSnapshotGuard(started) {
+            val result = call()
+            if (result is Outcome.Err && result.error is SdkError.Unauthenticated) {
+                if (expireSnapshot(started, deferred = false) == null) {
+                    return@withSnapshotGuard Unit
+                }
+            }
+            completed = result
+        }
+        return completed
+    }
+
     /** Publish a committed authorization even if the originating gate has gone away. */
     override fun signedIn() {
         publish(AuthState.SignedIn)
@@ -851,6 +876,18 @@ name = "expireSnapshot"
 visibility = "internal"
 signature = "internal fun expireSnapshot(started: Long, deferred: Boolean): Deferred<Boolean>?"
 description = "Check the read epoch and publish sign-out under one monitor. Return the shared completion or null for an obsolete read."
+
+[[methods.common]]
+name = "featureEpoch"
+visibility = "public"
+signature = "override fun featureEpoch(): Long?"
+description = "Capture the writer epoch only while signed in under the publication monitor."
+
+[[methods.common]]
+name = "withFeatureGuard"
+visibility = "public"
+signature = "override suspend fun <T, E> withFeatureGuard(started: Long, call: suspend () -> Outcome<T, E>): Outcome<T, E>?"
+description = "Withdraw cold access before dispatch. Handle current Unauthenticated inside withSnapshotGuard through expireSnapshot. Ignore stale rejection and preserve inconclusive outcomes."
 
 [[methods.common]]
 name = "runGeneration"
@@ -2034,6 +2071,31 @@ internal class SdkWearSession
                 WearAuthError(ErrorCodes.INTERNAL, retryable = true)
             }
             return Outcome.Err(failure)
+        }
+
+        /** Read state and ownership together, before the action can be queued. */
+        @Synchronized
+        override fun featureEpoch(): Long? =
+            if (current.value == AuthState.SignedIn) snapshotWriter.currentEpoch() else null
+
+        /** Resolve expiry while the cold grant is still withdrawn, even without a Route. */
+        override suspend fun <T, E> withFeatureGuard(
+            started: Long,
+            call: suspend () -> Outcome<T, E>,
+        ): Outcome<T, E>? {
+            if (featureEpoch() != started) return null
+            // A failed grant restoration must never invite replay of a committed mutation.
+            var completed: Outcome<T, E>? = null
+            snapshotWriter.withSnapshotGuard(started) {
+                val result = call()
+                if (result is Outcome.Err && result.error is SdkError.Unauthenticated) {
+                    if (expireSnapshot(started, deferred = false) == null) {
+                        return@withSnapshotGuard Unit
+                    }
+                }
+                completed = result
+            }
+            return completed
         }
 
         /** Publish a committed authorization even if the originating gate has gone away. */

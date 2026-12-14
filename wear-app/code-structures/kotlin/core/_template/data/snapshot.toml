@@ -82,6 +82,9 @@ public interface WearSnapshotStore {
     /** Revoke cold access and persist intent before marker creation. */
     public suspend fun beginClear()
 
+    /** Discard in-flight reads before checking for interrupted cleanup. */
+    public suspend fun beginRecovery(): Boolean
+
     /** Check the grant, intent and marker before startup or any write. */
     public suspend fun hasPendingClear(): Boolean
 
@@ -109,8 +112,11 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
     /** Serializes synchronous sign-out with withdrawal and the last safe return. */
     private val grantLock = Any()
 
+    /** Protected by grantLock along with the authorization for each read. */
+    private var readGeneration = 0L
+
     /** Only this process can still read during a guarded SDK call. */
-    @Volatile private var processOnly = false
+    private var processOnly = false
 
     /** Shared by the writer and every tile or app collector. */
     private val masked = MutableStateFlow(false)
@@ -124,20 +130,34 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
 
     private fun pending(): Boolean = masked.value || present(intent) || present(marker)
 
-    /** Recheck under the lock if withdrawal started after the first volatile read. */
-    private fun authorized(): Boolean =
-        processOnly || synchronized(grantLock) { processOnly || present(grant) }
+    /** Called only under grantLock, including during withdrawal and restoration. */
+    private fun authorized(): Boolean = processOnly || present(grant)
+
+    /** Never authorize a captured value with a later generation's grant. */
+    private suspend fun readSnapshot(): WearSnapshot {
+        while (true) {
+            val gen = synchronized(grantLock) {
+                if (pending()) return WearSnapshot.EMPTY
+                readGeneration
+            }
+            val value = dataStore.data.first()
+            synchronized(grantLock) {
+                if (readGeneration == gen) {
+                    return if (value.signedIn && authorized() && !pending()) {
+                        value
+                    } else {
+                        WearSnapshot.EMPTY
+                    }
+                }
+            }
+            // A write or recovery raced us. Read the current value from scratch.
+        }
+    }
 
     /** On unmask, re-read the committed value instead of replaying a buffered old count. */
     override val snapshot: Flow<WearSnapshot> = dataStore.data
         .combine(masked) { _, hidden ->
-            if (hidden || pending()) return@combine WearSnapshot.EMPTY
-            val value = dataStore.data.first()
-            if (value.signedIn && authorized() && !pending()) {
-                value
-            } else {
-                WearSnapshot.EMPTY
-            }
+            if (hidden) WearSnapshot.EMPTY else readSnapshot()
         }
         .catch { failure ->
             if (failure !is IOException) throw failure
@@ -150,8 +170,11 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
     /** The writer holds writeLock and has recovered any prior invalidation. */
     override suspend fun write(snapshot: WearSnapshot) {
         withContext(io) {
+            synchronized(grantLock) { readGeneration++ }
             if (hasPendingClear()) throw IOException("Snapshot clear pending")
             dataStore.updateData { snapshot }
+            // Also fence reads begun while the transaction was suspended.
+            synchronized(grantLock) { readGeneration++ }
         }
     }
 
@@ -181,6 +204,7 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
     /** A guarded call already removed the grant. Direct reports must revoke it here. */
     override fun invalidate() {
         synchronized(grantLock) {
+            readGeneration++
             masked.value = true
             if (!processOnly) {
                 try {
@@ -196,20 +220,39 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
 
     /** Delayed cleanup never releases a newer epoch's live guard. */
     override suspend fun beginClear() {
-        masked.value = true
+        maskForClear()
         withContext(io) {
             Files.deleteIfExists(grant)
             Files.write(intent, byteArrayOf())
         }
     }
 
-    /** A cold signed-in cache without a grant needs repair even without either clear file. */
+    /** Even an empty recovery check separates startup from earlier reads. */
+    override suspend fun beginRecovery(): Boolean {
+        synchronized(grantLock) { readGeneration++ }
+        return hasPendingClear()
+    }
+
+    /** The writer serializes this check with grant changes and writes. */
     override suspend fun hasPendingClear(): Boolean = withContext(io) {
-        pending() || (!authorized() && dataStore.data.first().signedIn)
+        val ungranted = synchronized(grantLock) {
+            if (pending()) return@withContext true
+            !authorized()
+        }
+        ungranted && dataStore.data.first().signedIn
+    }
+
+    /** Close admission before changing files, including recovery without a pending file. */
+    private fun maskForClear() {
+        synchronized(grantLock) {
+            readGeneration++
+            masked.value = true
+        }
     }
 
     /** Recovery can proceed directly from a missing grant even if intent creation failed. */
     override suspend fun clear() {
+        maskForClear()
         withContext(io) {
             Files.deleteIfExists(grant)
             Files.write(marker, byteArrayOf())
@@ -222,7 +265,7 @@ internal class DataStoreWearSnapshotStore @Inject constructor(
         withContext(io) {
             Files.deleteIfExists(marker)
             Files.deleteIfExists(intent)
-            masked.value = false
+            synchronized(grantLock) { masked.value = false }
         }
     }
 }
@@ -475,6 +518,15 @@ public interface WearSession {
 
     public suspend fun check(): Outcome<AuthState, WearAuthError>
 
+    /** Capture the signed-in owner at the action, before launching a coroutine. */
+    public fun featureEpoch(): Long?
+
+    /** Guard a surface call and process expiry before returning its original outcome. */
+    public suspend fun <T, E> withFeatureGuard(
+        started: Long,
+        call: suspend () -> Outcome<T, E>,
+    ): Outcome<T, E>?
+
     public fun signedIn()
 
     public fun signedOut()
@@ -587,6 +639,12 @@ signature = "suspend fun beginClear()"
 description = "Mask the snapshot, revoke the grant and persist intent before marker creation."
 
 [[methods.common]]
+name = "beginRecovery"
+visibility = "public"
+signature = "suspend fun beginRecovery(): Boolean"
+description = "Advance readGeneration under grantLock before checking for pending cleanup."
+
+[[methods.common]]
 name = "hasPendingClear"
 visibility = "public"
 signature = "suspend fun hasPendingClear(): Boolean"
@@ -653,6 +711,18 @@ signature = "fun CompanionTransport.setPairingEnabled(enabled: Boolean)"
 description = "Start open. Only the session changes availability. Closing drops the pending token and excludes late receipts. Reopening creates a fresh slot. Enabling an open slot preserves a new delivery."
 
 [[methods.common]]
+name = "featureEpoch"
+visibility = "public"
+signature = "fun WearSession.featureEpoch(): Long?"
+description = "Capture the signed-in snapshot epoch before scheduling a feature operation."
+
+[[methods.common]]
+name = "withFeatureGuard"
+visibility = "public"
+signature = "suspend fun <T, E> WearSession.withFeatureGuard(started: Long, call: suspend () -> Outcome<T, E>): Outcome<T, E>?"
+description = "The app recognizes SDK expiry inside the guard. The port uses only kernel Outcome. Null means no dispatch or a stale rejection."
+
+[[methods.common]]
 name = "check"
 visibility = "public"
 signature = "suspend fun WearSession.check(): Outcome<AuthState, WearAuthError>"
@@ -694,8 +764,6 @@ stdlib = [
     "java.nio.file.Files",
     "java.nio.file.Path",
     "kotlinx.coroutines.CoroutineDispatcher",
-    "kotlinx.coroutines.flow.catch",
-    "kotlinx.coroutines.flow.combine",
     "kotlinx.coroutines.flow.flowOn",
     "kotlinx.coroutines.withContext",
     "java.io.InputStream",
@@ -1127,6 +1195,9 @@ public interface WearSnapshotStore {
 
     /** Revoke cold access and persist intent before marker creation. */
     public suspend fun beginClear()
+
+    /** Discard in-flight reads before checking for interrupted cleanup. */
+    public suspend fun beginRecovery(): Boolean
 
     /** Check the grant, intent and marker before startup or any write. */
     public suspend fun hasPendingClear(): Boolean
@@ -2668,7 +2739,9 @@ public interface WearAuth {
  * - `state`: null until a conclusive SDK answer, then `SignedIn` or `SignedOut`
  * - `check()`: asks the SDK and keeps only a conclusive answer for the rest of the process
  * - `signedIn()`: closes pairing and publishes the SDK commit under the auth lock
- * - `signedOut()`: records that the SDK reported the session ended and resets the session data
+ * - `featureEpoch()`: captures ownership before scheduling an authenticated action
+ * - `withFeatureGuard()`: withdraws cold access and reports expiry in the originating epoch
+ * - `signedOut()`: handles a direct request to reset the session data
  *
  * Threading: Every member is main-safe; `check()` suspends on the caller while the SDK answers, and
  * the other members serialize pairing availability with state publication.
@@ -2731,6 +2804,15 @@ public interface WearSession {
 
     public suspend fun check(): Outcome<AuthState, WearAuthError>
 
+    /** Capture the signed-in owner at the action, before launching a coroutine. */
+    public fun featureEpoch(): Long?
+
+    /** Guard a surface call and process expiry before returning its original outcome. */
+    public suspend fun <T, E> withFeatureGuard(
+        started: Long,
+        call: suspend () -> Outcome<T, E>,
+    ): Outcome<T, E>?
+
     /**
      * Records an SDK credential commit before another authorization can start.
      *
@@ -2767,8 +2849,8 @@ public interface WearSession {
     /**
      * Records that the SDK reported the session ended.
      *
-     * Purpose: Moves the session to `SignedOut` when a surface answers `Unauthenticated`, so the
-     * root re-opens the auth gate, and resets the session-scoped watch data: the started-here
+     * Purpose: Handles a direct sign-out request. Feature operations report authentication loss
+     * through `withFeatureGuard` so a stale result cannot reset a new session. The started-here
      * records are cleared and the generation change cancels SDK calls. Await durable cache
      * invalidation before stopping the service and removing the notification. Cancel ordinary
      * flushes except the expiring worker and invalidate old writes.

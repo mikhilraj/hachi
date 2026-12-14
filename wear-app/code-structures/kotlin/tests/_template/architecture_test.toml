@@ -186,7 +186,7 @@ The tests read the whole project scope, not a fixed list, so a new module is cov
 added. Each test asserts one invariant with `assertTrue`/`assertFalse` on a filtered scope; a failure
 names the file it found. The instrumented test shape is the same given-when-then, with a real
 service or activity and a Wear AVD.
-Under HiltTestApplication create CHANNEL_ONGOING at low importance without a badge and grant POST_NOTIFICATIONS on API 33+ before service and session-reset assertions. Verify notifications are enabled and the channel is unblocked. Never launch MainActivity.
+Under HiltTestApplication create CHANNEL_ONGOING at low importance without a badge and grant POST_NOTIFICATIONS on API 33+ before service and session-reset assertions. Verify notifications are enabled and the channel is unblocked. Keep MainActivity out of service tests. Launch it only for startup coverage with fake readiness.
 """
 
 # ============================================================
@@ -353,7 +353,25 @@ description = "AuthGateTest: Seed authenticated DataStore and wear-snapshot.acti
 name = "feature sign-out revokes cold access before returning"
 visibility = "internal"
 signature = "@Test fun featureExpiryRevokesColdAccess()"
-description = "AuthGateTest: Seed a signed-in session with a granted authenticated snapshot and no outstanding calls. Report Unauthenticated through onSignInRequired. Repeat independently with signedOut() and writer signOut(). Hold reset IO and require wear-snapshot.active absent on return. Kill before beginClear, reopen cold and require EMPTY from flow, current() and tile with hasPendingClear before SDK startup. Recover before the first SDK read. Race direct expiry with a suspended final grant restoration and require no regrant after reset. Fail direct grant deletion separately and require a pending file before return."
+description = "AuthGateTest: Seed a signed-in session with a granted authenticated snapshot and no outstanding calls. Invoke the direct onSignInRequired callback. Repeat independently with signedOut() and writer signOut(). Hold reset IO and require wear-snapshot.active absent on return. Kill before beginClear, reopen cold and require EMPTY from flow, current() and tile with hasPendingClear before SDK startup. Recover before the first SDK read. Race direct expiry with a suspended final grant restoration and require no regrant after reset. Fail direct grant deletion separately and require a pending file before return."
+
+[[methods.common]]
+name = "feature expiry does not wait for the Route"
+visibility = "internal"
+signature = "@Test fun featureExpiryWhileRouteStopped()"
+description = "AuthGateTest: Seed session A with a granted snapshot. Suspend approveStep and denyStep separately after dispatch through the real ViewModel and SdkWearSession. Require the grant already absent. Move the Route below STARTED, return Unauthenticated and block reset IO before beginClear. Require SignedOut and terminate before effect delivery. Reopen cold with no worker or SDK and require EMPTY from flow and current() and a signed-out tile. Repeat after signing in B and committing its snapshot before releasing A. Resume collection and require B still signed in with its grant, timestamp and count intact on a cold bind. An offline result preserves A and restores its grant after the last safe return. Failed withdrawal dispatches nothing."
+
+[[methods.common]]
+name = "activity recovers before shared initialization"
+visibility = "internal"
+signature = "@Test fun activityRecoversBeforeSdkStartup()"
+description = "AuthGateTest: After interrupted expiry leave signed-in DataStore without a grant or clear files. Cold-start MainActivity without WorkManager using TestSdkModule.Startup. Record persisted EMPTY, the post-commit tile refresh and acknowledgement before the first initialization call. Exercise synchronous refusal, asynchronous Failed after Starting and successful Ready separately. Require zero SDK reads before Ready. Fail recovery with IOException and assert zero initialization calls and zero reads. Tap Retry after removing the fault and require recovery before one shared start. Race recreation and ordinary work separately and require a single initialization result."
+
+[[methods.common]]
+name = "paused reads cannot borrow replacement authorization"
+visibility = "internal"
+signature = "@Test fun discardedSnapshotCannotUseNewGrant()"
+description = "AuthGateTest: Pause an ungranted cold reader immediately after DataStore returns A but before authorization. Complete recoverPendingClear through EMPTY, tile refresh and acknowledgement. Admit a new guarded call with processOnly true, then resume the reader. Repeat independently for the first flow emission, current() and tile. Require EMPTY and no count or timestamp. Repeat with B signed in and a replacement committed before resuming. No read may return A, and a fresh cold bind after safe release must show only B."
 
 [[methods.common]]
 name = "delayed clear preserves a newer guard before its first commit"
@@ -371,7 +389,7 @@ description = "WearOngoingServiceTest: Accept startForegroundService and inject 
 name = "live readers keep the count throughout grant withdrawal"
 visibility = "internal"
 signature = "@Test fun liveReadsDuringWithdrawal()"
-description = "AuthGateTest: Seed a granted signed-in count. Pause a live reader after its first false processOnly read. Admit a guarded call and pause immediately after deleting wear-snapshot.active. Start concurrent flow, current() and tile reads, then resume both barriers. Require the original count and timestamp on every live read without a false EMPTY or another write. A separate cold store must see EMPTY until the final safe return restores the grant."
+description = "AuthGateTest: Seed a granted signed-in count. Pause a live reader after reading DataStore but before taking grantLock for authorization. Admit a guarded call and pause immediately after deleting wear-snapshot.active. Start concurrent flow, current() and tile reads, then resume both barriers. Require the original count and timestamp on every live read without a false EMPTY or another write. A separate cold store must see EMPTY until the final safe return restores the grant."
 
 [[methods.common]]
 name = "worker uses only test readiness"
@@ -413,7 +431,13 @@ description = "AuthGateTest: Use RecordingLogger with the pairing listener. For 
 name = "the ongoing service stops for a phone-started run"
 visibility = "internal"
 signature = "@Test fun `a phone-started run posts no second notification`()"
-description = "WearOngoingServiceTest: Send a valid unrecorded RunId and current signed-in generation with startService. Observe the started service on MAIN before command dispatch, then await its removal with a deadline. Assert both service termination and no ongoing notification."
+description = "WearOngoingServiceTest: Send a valid unrecorded RunId, current signed-in generation and a syntactically valid, unregistered UUID identifier with startService. Test a missing identifier separately. Observe the started service on MAIN before command dispatch, then await its removal with a deadline. Assert both service termination and no ongoing notification."
+
+[[methods.common]]
+name = "missing start identifier"
+visibility = "internal"
+signature = "@Test fun `a start without an identifier is rejected`()"
+description = "WearOngoingServiceTest: Require termination without a notification for the same valid RunId and current generation with no identifier."
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -777,8 +801,18 @@ internal class WearOngoingServiceTest {
     }
 
     @Test
-    @Suppress("DEPRECATION") // API 26+ still lists the calling app's own services.
     fun `a phone-started run posts no second notification`() {
+        // Valid command shape, but no corresponding queueStart registration.
+        assertRejectedStart("00000000-0000-4000-8000-000000000098")
+    }
+
+    @Test
+    fun `a start without an identifier is rejected`() {
+        assertRejectedStart(null)
+    }
+
+    @Suppress("DEPRECATION") // API 26+ still lists the calling app's own services.
+    private fun assertRejectedStart(identifier: String?) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val notifications = context.getSystemService(NotificationManager::class.java)
@@ -786,6 +820,7 @@ internal class WearOngoingServiceTest {
             context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
         session.signedIn()
         val intent = Intent(context, WearOngoingService::class.java)
+            .setIdentifier(identifier)
             .putExtra(NotificationExtras.EXTRA_RUN_ID, "00000000-0000-4000-8000-000000000099")
             .putExtra(EXTRA_RUN_GENERATION, requireNotNull(session.runGeneration()))
 
@@ -874,10 +909,20 @@ internal object TestSdkModule {
     @Singleton
     fun sdk(): {Project}Sdk = error("Unexpected SDK access in a test")
 
+    /** Install the script before launching an activity. Default worker tests read only state. */
+    class Startup(state: StateFlow<SdkState>) : WearWorkerStartup {
+        var await: suspend () -> Boolean = { state.value == SdkState.Ready }
+
+        override suspend fun awaitReady(): Boolean = await()
+    }
+
     @Provides
     @Singleton
-    fun workerStartup(state: StateFlow<SdkState>): WearWorkerStartup =
-        WearWorkerStartup { state.value == SdkState.Ready }
+    fun startup(state: StateFlow<SdkState>): Startup = Startup(state)
+
+    @Provides
+    @Singleton
+    fun workerStartup(startup: Startup): WearWorkerStartup = startup
 
     @Provides
     @Singleton

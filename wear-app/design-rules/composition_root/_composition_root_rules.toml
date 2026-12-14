@@ -43,6 +43,7 @@ must_read = [
 [composition_root_rules]
 wiring_only = "The shell wires the app: no business rule, no circulation decision, no feature screen and no money arithmetic"
 six_sdk_uses = "The six sanctioned uses of §3.3 and no other: initialize in MainActivity.kt's WearSdkStarter; SdkModule provision; the app-state gates; the release SdkForwardingLogger; WearSnapshotWriter; WearOngoingService"
+recovery = "Both entry points must complete recoverPendingClear() before awaitReady() can start the SDK. On failure the activity offers Retry and the worker returns retry without evaluating the shared lazy result. Clear-only work never starts the SDK."
 sdk_start = "The SDK starts once per process, signed-out, in MainActivity.kt's WearSdkStarter.start() (a synchronized lazy initializer checks sdk.isInitialized and shares the result, logging Err once; the worker and activity await SdkState.Ready before accessing approvals), with SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag()).getOrElse { LanguageTag.parse(\"en-GB\").getOrElse { error(\"Invalid default language tag\") } }, isWear = true); no deviceToken is passed: the SDK restores its own stored token, so the watch never sees or holds it; the display-only auth gate drives WearAuth begin()/poll(attempt, onReplacing) and renders AuthState.DeviceCode (scannable QR for qrPayload + 8-char XXXX-XXXX userCode fallback, S-54) or AuthState.Pairing; a later token is adopted through Account.adoptCompanionToken, never a second initialize (S-52, S-54)"
 no_application_init = "{Project}WearApplication creates the notification channel and does NOT initialise the SDK; MainActivity.kt's WearSdkStarter owns the start, called by the activity and the flush worker"
 one_service = "One foreground service, one ongoing notification, only for a RunId recorded under the generation captured before SDK dispatch. Await durable snapshot invalidation before session-driven shutdown. A phone-started run keeps the phone's notification"
@@ -82,13 +83,29 @@ class {Project}WearApplication : Application() {
 
 @AndroidEntryPoint
 class MainActivity : AppCompatActivity() {           // AppCompat for the per-app-language delegate
-    @Inject internal lateinit var sdkStarter: WearSdkStarter
+    @Inject internal lateinit var sdkStarter: WearWorkerStartup
+    @Inject internal lateinit var snapshotWriter: WearSnapshotWriter
+    private var recovered by mutableStateOf<Boolean?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        sdkStarter.start()   // use 1 of 6; the snapshot flush worker calls the same start
-        setContent { {Project}WearApp(appState = rememberWearAppState()) }
+        startAfterRecovery()
+        // Compose progress, Retry or the shell as in the activity template.
+    }
+
+    /** Called by onCreate and by Retry after a failed recovery. */
+    private fun startAfterRecovery() {
+        recovered = null
+        lifecycleScope.launch {
+            if (!snapshotWriter.recoverPendingClear()) {
+                recovered = false
+                return@launch
+            }
+            recovered = true
+            if (!sdkStarter.awaitReady()) return@launch
+            repeatOnLifecycle(Lifecycle.State.STARTED) { snapshotWriter.followApprovals() }
+        }
     }
 }
 '''
