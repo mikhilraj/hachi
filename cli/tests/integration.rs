@@ -12119,47 +12119,141 @@ fn review_revision(repo: &Path, parent: Option<&str>) -> String {
     revision
 }
 
-#[test]
-fn feature_tests_keep_presentation_and_testing_guidance_across_reviews() {
-    let tmp = TempDir::new("feature-tests");
+fn source_reviews(product: &str, path: &str) -> [Value; 3] {
+    let tmp = TempDir::new("source-reviews");
     let repo = tmp.path();
     write_file(
         &repo.join(".code-generation-config/product/product.toml"),
-        "[targets]\nactive=['kotlin-app']\n[[modules]]\nname='shelving'\ntarget='kotlin-app'\nlayers=['presentation']",
+        product,
     );
     init_review_repo(repo);
     let base = review_revision(repo, None);
-    let path = "android/feature/shelving/src/test/kotlin/org/example/samplelib/feature/shelving/presentation/viewmodels/LoansViewModelTest.kt";
     write_file(&repo.join(path), "");
     let mut session = McpSession::spawn(|cmd| {
         cmd.env("HACHI_LOCAL_PATH", real_stack_root());
     });
     let file =
         tool_payload(&session.call("hachi_check_file", json!({"repo_dir":repo, "path":path})));
-    assert_eq!(file["ownership"]["layer"], "presentation");
-    assert_eq!(file["ownership"]["targets"], json!(["kotlin-app"]));
     let local = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
     review_revision(repo, Some(&base));
     let branch = tool_payload(&session.call(
         "hachi_review_diff",
         json!({"repo_dir":repo,"base_ref":base}),
     ));
-    for review in [file, local, branch] {
-        let rules = review["rules"].as_array().unwrap();
-        for name in ["presentation/viewmodels", "testing/viewmodel_tests"] {
-            let rule = format!("kotlin-app/design-rules/{name}.toml");
-            assert!(rules.iter().any(|r| r["path"] == rule), "{review}");
+    session.finish();
+    [file, local, branch]
+}
+
+fn assert_guidance(review: &Value, rule: &str, id: &str) {
+    assert!(
+        review["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["path"] == rule),
+        "{rule} missing from {review}"
+    );
+    assert!(
+        review["compliance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["rule_id"] == id),
+        "{id} missing from {review}"
+    );
+}
+
+#[test]
+fn inferred_directories_keep_target_guidance_across_reviews() {
+    for (target, path, hint, layer, id) in [
+        (
+            "graphics",
+            "graphics/crates/graphics/application/src/codec/decode.rs",
+            "application",
+            "core",
+            "codec",
+        ),
+        (
+            "graphics",
+            "graphics/crates/graphics/domain/src/scene/scene.rs",
+            "domain",
+            "core",
+            "scene",
+        ),
+        (
+            "kotlin-app",
+            "android/core/ui/src/main/kotlin/org/example/core/ui/components/PermissionStep.kt",
+            "ui",
+            "presentation",
+            "components",
+        ),
+        (
+            "kotlin-app",
+            "android/core/ui/src/screenshotTest/kotlin/org/example/core/ui/previews/PermissionStepPreviews.kt",
+            "ui",
+            "presentation",
+            "previews",
+        ),
+    ] {
+        let reviews = source_reviews(&format!("[targets]\nactive=['{target}']"), path);
+        assert_eq!(reviews[0]["ownership"]["provenance"], "Inferred");
+        assert_eq!(reviews[0]["ownership"]["layer"], hint);
+        for review in reviews {
+            assert_guidance(
+                &review,
+                &format!("{target}/design-rules/{layer}/{id}.toml"),
+                id,
+            );
         }
+    }
+}
+
+const SHELVING_PRODUCT: &str = "[targets]\nactive=['kotlin-app']\n[[modules]]\nname='shelving'\ntarget='kotlin-app'\nlayers=['presentation']";
+
+#[test]
+fn feature_tests_keep_presentation_and_testing_guidance_across_reviews() {
+    let path = "android/feature/shelving/src/test/kotlin/org/example/samplelib/feature/shelving/presentation/viewmodels/LoansViewModelTest.kt";
+    let reviews = source_reviews(SHELVING_PRODUCT, path);
+    assert_eq!(reviews[0]["ownership"]["layer"], "presentation");
+    assert_eq!(reviews[0]["ownership"]["targets"], json!(["kotlin-app"]));
+    for review in reviews {
+        assert_guidance(
+            &review,
+            "kotlin-app/design-rules/testing/viewmodel_tests.toml",
+            "viewmodel-tests",
+        );
         assert!(
-            review["compliance"]
+            review["rules"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|r| r["rule_id"] == "viewmodel-tests"),
+                .any(|r| r["path"] == "kotlin-app/design-rules/presentation/viewmodels.toml"),
             "{review}"
         );
     }
-    session.finish();
+}
+
+#[test]
+fn feature_resources_keep_presentation_and_strings_guidance_across_reviews() {
+    let path = "android/feature/shelving/src/main/res/values/strings.xml";
+    let reviews = source_reviews(SHELVING_PRODUCT, path);
+    assert_eq!(reviews[0]["ownership"]["layer"], "presentation");
+    assert_eq!(reviews[0]["ownership"]["provenance"], "Derived");
+    assert_eq!(reviews[0]["ownership"]["targets"], json!(["kotlin-app"]));
+    for review in reviews {
+        assert_guidance(
+            &review,
+            "kotlin-app/design-rules/resources/strings.toml",
+            "strings",
+        );
+        assert!(
+            review["rules"].as_array().unwrap().iter().any(|r| r["path"]
+                .as_str()
+                .unwrap()
+                .starts_with("kotlin-app/design-rules/presentation/")),
+            "{review}"
+        );
+    }
 }
 
 #[test]
@@ -12403,6 +12497,10 @@ fn mixed_review_scopes_layers_to_each_source_target() {
             &format!("| Rule ID | Test |\n|---|---|\n| {id} | Verify display |"),
         );
     }
+    write_file(
+        &cfg.join("stack/rust-backend/design-rules/records.toml"),
+        "layer='domain'",
+    );
     // The backend layer must not become an app search term, even when
     // the unlayered app file leaves all of its own layers eligible.
     write_file(
@@ -12412,7 +12510,7 @@ fn mixed_review_scopes_layers_to_each_source_target() {
     init_review_repo(repo);
     review_revision(repo, None);
     let mut session = McpSession::spawn(|_| {});
-    let mut check = |expect_backend: bool| {
+    let mut check = |expect_display: bool| {
         let result = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
         assert!(
             result["rules"]
@@ -12430,15 +12528,18 @@ fn mixed_review_scopes_layers_to_each_source_target() {
                 "{result}"
             );
             assert_eq!(
-                items.iter().any(|v| v["target"] == "rust-backend"),
-                expect_backend,
+                items
+                    .iter()
+                    .any(|v| v["path"] == "rust-backend/design-rules/display.toml"
+                        || v["rule_id"] == "display"),
+                expect_display,
                 "{result}"
             );
         }
     };
     write_file(&repo.join("android/render.kt"), "");
     check(false);
-    write_file(&repo.join("backend/crates/invoices/domain/record.rs"), "");
+    write_file(&repo.join("backend/crates/invoices/domain/display.rs"), "");
     check(false);
     write_file(&repo.join("android/presentation/render.kt"), "");
     check(false);
@@ -12467,6 +12568,10 @@ fn mixed_review_keeps_checks_for_an_explicit_rule_outside_the_source_layer() {
     write_file(
         &cfg.join("stack/rust-backend/design-rules/other.toml"),
         "layer='infrastructure'",
+    );
+    write_file(
+        &cfg.join("stack/rust-backend/design-rules/records.toml"),
+        "layer='domain'",
     );
     init_review_repo(repo);
     let base = review_revision(repo, None);
@@ -12891,6 +12996,8 @@ fn checklist_paths_select_their_owner_and_governing_rules() {
             &stack.join("rust-backend/design-rules/compliance.toml"),
             "[metadata]\nlayer='infrastructure'",
         );
+        let domain = "rust-backend/design-rules/records.toml";
+        write_file(&stack.join(domain), "layer='domain'");
         let checklist = repo.join(&path);
         write_file(
             &checklist,
@@ -12948,7 +13055,8 @@ fn checklist_paths_select_their_owner_and_governing_rules() {
                     .any(|f| f["path"] == source && f["layer"] == "domain")
             );
             assert_eq!(review["affected_targets"], targets);
-            assert_eq!(review["rules"].as_array().unwrap().len(), 1, "{review}");
+            assert_eq!(review["rules"].as_array().unwrap().len(), 2, "{review}");
+            assert_eq!(review["rules"][1]["path"], domain, "{review}");
         }
         for result in [file, pack, alone, local, branch] {
             assert_eq!(result["rules"][0]["path"], rule, "{result}");
@@ -13833,6 +13941,69 @@ fn single_target_products_resolve_citations_across_the_shipped_stack() {
     session.finish();
 }
 
+fn read_resource(session: &mut McpSession, uri: &str) -> Value {
+    resource_payload(
+        &session.request(
+            json!({"jsonrpc":"2.0","id":"read","method":"resources/read","params":{"uri":uri}}),
+        ),
+        uri,
+    )
+}
+
+#[test]
+fn filtered_and_missing_citations_preserve_distinct_snapshot_summaries() {
+    let tmp = TempDir::new("citation-snapshots");
+    let first = tmp.path().join("first");
+    let second = tmp.path().join("second");
+    let stack = first.join(".code-generation-config/vendor");
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "[targets.rust-backend]\n[targets.kotlin-app]",
+    );
+    let shared = "_cross_target/design-rules/shared.toml";
+    write_file(&stack.join(shared), "[metadata]\nbinds=['kotlin-app']");
+    let local = "product/overrides/rust-backend/design-rules/local.toml";
+    for repo in [&first, &second] {
+        let config = repo.join(".code-generation-config");
+        write_file(
+            &config.join("product/product.toml"),
+            "[targets]\nactive=['rust-backend']",
+        );
+        write_file(
+            &config.join(local),
+            &format!("must_read='../../../../vendor/{shared}'"),
+        );
+    }
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", &stack);
+    });
+    let snapshot = |session: &mut McpSession, repo: &Path| {
+        let review = tool_payload(&session.call(
+            "hachi_check_file",
+            json!({"repo_dir":repo,"path":format!(".code-generation-config/{local}")}),
+        ));
+        format!(
+            "hachi://snapshot/{}/summary",
+            review["snapshot_id"].as_str().unwrap()
+        )
+    };
+    let filtered = snapshot(&mut session, &first);
+    let before = read_resource(&mut session, &filtered);
+    assert_eq!(before["warnings"], json!([]));
+    let missing = snapshot(&mut session, &second);
+    let after = read_resource(&mut session, &missing);
+    assert!(
+        after["warnings"]
+            .to_string()
+            .contains("unresolved MustRead")
+    );
+    assert_eq!(after["nodes"], before["nodes"]);
+    assert_eq!(after["edges"], before["edges"].as_u64().unwrap() + 1);
+    assert_ne!(filtered, missing);
+    assert_eq!(read_resource(&mut session, &filtered), before);
+    session.finish();
+}
+
 #[test]
 fn referenced_layout_existence_changes_the_snapshot_and_preserves_prior_uris() {
     let tmp = TempDir::new("layout-snapshot");
@@ -13855,25 +14026,17 @@ fn referenced_layout_existence_changes_the_snapshot_and_preserves_prior_uris() {
             body["snapshot_id"].as_str().unwrap()
         )
     };
-    let read = |session: &mut McpSession, uri: &str| {
-        resource_payload(
-            &session.request(
-                json!({"jsonrpc":"2.0","id":"read","method":"resources/read","params":{"uri":uri}}),
-            ),
-            uri,
-        )
-    };
     let missing = snapshot(&mut session);
-    let before = read(&mut session, &missing);
+    let before = read_resource(&mut session, &missing);
     assert!(before["warnings"].to_string().contains("layout.toml"));
     write_file(&layout, "");
     let present = snapshot(&mut session);
     assert_ne!(present, missing);
-    let after = read(&mut session, &present);
+    let after = read_resource(&mut session, &present);
     assert!(!after["warnings"].to_string().contains("layout.toml"));
-    assert_eq!(read(&mut session, &missing), before);
+    assert_eq!(read_resource(&mut session, &missing), before);
     fs::remove_file(layout).unwrap();
     assert_eq!(snapshot(&mut session), missing);
-    assert_eq!(read(&mut session, &present), after);
+    assert_eq!(read_resource(&mut session, &present), after);
     session.finish();
 }

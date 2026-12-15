@@ -40,6 +40,14 @@ fn is_reserved_config(path: &str) -> bool {
     path.starts_with(".code-generation-config/")
 }
 
+fn is_resource_path(path: &str) -> bool {
+    let mut parts = path.rsplit('/');
+    let file = parts.next().unwrap_or_default();
+    file == "strings.xml"
+        || file.ends_with(".xcstrings")
+        || parts.any(|part| part == "res" || part.eq_ignore_ascii_case("resources"))
+}
+
 fn is_test_path(path: &str) -> bool {
     let mut parts = path.rsplit('/');
     let file = parts.next().unwrap_or_default();
@@ -335,9 +343,27 @@ impl ArchGraph {
 
 #[derive(Default)]
 struct SourceChanges<'a> {
+    rule_layers: BTreeSet<&'a str>,
     layers: BTreeSet<&'a str>,
-    unlayered: bool,
+    unrestricted: bool,
     confirmed: bool,
+}
+
+impl<'a> SourceChanges<'a> {
+    fn for_target(arch: &'a ArchGraph, target: &str) -> Self {
+        let owner = arch.index[&key(Kind::Target, target, "")];
+        let rule_layers = arch
+            .graph
+            .edges_directed(owner, petgraph::Incoming)
+            .map(|edge| &arch.graph[edge.source()])
+            .filter(|n| n.kind == Kind::Rule && n.target == target)
+            .map(|n| n.layer.as_str())
+            .collect();
+        Self {
+            rule_layers,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -381,9 +407,10 @@ impl<'a> Review<'a> {
         } else {
             arch.source_ownership(path)
         };
-        // Tests retain the layer of the code they exercise.
+        // Tests and resources add guidance without replacing module ownership.
         let testing = (document_path.is_none() && is_test_path(path)).then_some("testing");
-        let layers = owner.layer.into_iter().chain(testing);
+        let resources = (document_path.is_none() && is_resource_path(path)).then_some("resources");
+        let layers = owner.layer.into_iter().chain(testing).chain(resources);
         self.selection.add(arch, &owner);
         self.confirmed.extend(
             owner
@@ -401,10 +428,20 @@ impl<'a> Review<'a> {
             }
         } else if document_path.is_none() && !is_reserved_config(path) {
             for (&target, &provenance) in &owner.targets {
-                let changes = self.sources.entry(target).or_default();
-                changes.confirmed |= matches!(provenance, Declared | Derived);
+                let changes = self
+                    .sources
+                    .entry(target)
+                    .or_insert_with(|| SourceChanges::for_target(arch, target));
+                let confirmed = matches!(provenance, Declared | Derived);
+                changes.confirmed |= confirmed;
+                // Every changed file must have a known module layer before
+                // the union of those layers can restrict this target's rules.
+                changes.unrestricted |= !confirmed
+                    || owner.inferred_layer
+                    || owner
+                        .layer
+                        .is_none_or(|layer| !changes.rule_layers.contains(layer));
                 changes.layers.extend(layers.clone());
-                changes.unlayered |= owner.layer.is_none();
             }
             if owner.targets.is_empty()
                 && matches!(
@@ -476,7 +513,7 @@ impl<'a> Review<'a> {
                 || n.layer.eq_ignore_ascii_case("cross_cutting")
                 || n.layer.eq_ignore_ascii_case("cross-cutting")
                 || self.sources.get(n.target.as_str()).is_none_or(|changes| {
-                    changes.unlayered || changes.layers.contains(n.layer.as_str())
+                    changes.unrestricted || changes.layers.contains(n.layer.as_str())
                 })
         };
         // An unrelated source layer cannot narrow an explicit document selection.

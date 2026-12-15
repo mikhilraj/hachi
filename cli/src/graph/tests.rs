@@ -350,6 +350,10 @@ fn feature_review_keeps_cross_cutting_rules_and_their_checks() {
     );
     let rule = "kotlin-app/design-rules/_cross_cutting/no-inline-literals.toml";
     repo.write(
+        "stack/kotlin-app/design-rules/screens.toml",
+        "layer='presentation'",
+    );
+    repo.write(
         "product/compliance/kotlin-app.md",
         "| ID | Test |\n|---|---|\n| no-inline-literals | No inline user text |",
     );
@@ -363,31 +367,75 @@ fn feature_review_keeps_cross_cutting_rules_and_their_checks() {
             cache
                 .check_file(
                     &repo.0,
-                    "android/feature/shelving/NoInlineLiterals.kt",
+                    "android/feature/shelving/no-inline-literals.kt",
                     DEFAULT_BYTES,
                 )
                 .unwrap(),
             DEFAULT_BYTES,
         );
         assert_eq!(review["ownership"]["layer"], "presentation");
+        let rules = review["rules"].as_array().unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["path"] == "kotlin-app/design-rules/screens.toml")
+        );
+        assert_eq!(
+            rules.iter().any(|r| r["path"] == rule),
+            layer != "domain",
+            "{review}"
+        );
         if layer == "domain" {
-            assert_eq!(review["rules"], json!([]));
             assert_eq!(review["compliance"], json!([]));
         } else {
-            assert_eq!(review["rules"][0]["path"], rule, "{review}");
             assert_eq!(review["compliance"][0]["rule_id"], "no-inline-literals");
         }
     }
 }
 
 #[test]
-fn test_paths_add_testing_guidance_without_changing_the_source_layer() {
+fn inferred_and_unknown_module_layers_do_not_exclude_other_rules() {
     let repo = Repo::backend_and_app();
+    repo.write("product/product.toml",
+        "[targets]\nactive=['rust-backend','app']\n[[modules]]\nname='shell'\ntarget='app'\nlayers=['domain']");
+    repo.write(
+        "stack/rust-backend/design-rules/records.toml",
+        "layer='domain'",
+    );
+    repo.write("stack/app/design-rules/widgets.toml", "layer='ui'");
+    repo.write("stack/app/design-rules/render.toml", "layer='presentation'");
+    repo.write(
+        "product/compliance/app.md",
+        "| ID | Test |\n|---|---|\n| render | Check rendering |",
+    );
+    let cache = GraphCache::default();
+    for (path, provenance) in [
+        ("android/ui/render.kt", "Inferred"),
+        ("android/shell/domain/render.kt", "Derived"),
+    ] {
+        let review = bounded(
+            cache.check_file(&repo.0, path, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(review["ownership"]["provenance"], provenance);
+        assert_eq!(review["rules"][0]["path"], "app/design-rules/render.toml");
+        assert_eq!(review["compliance"][0]["rule_id"], "render");
+    }
+}
+
+#[test]
+fn test_and_resource_paths_add_guidance_without_changing_the_source_layer() {
+    let repo = Repo::backend_and_app();
+    repo.write(
+        "product/product.toml",
+        "[targets]\nactive=['app']\n[[modules]]\nname='shell'\ntarget='app'\nlayers=['ui']",
+    );
     repo.write(
         "stack/app/design-rules/testing.toml",
         "[metadata]\nlayer='testing'",
     );
     repo.write("stack/app/design-rules/ui.toml", "[metadata]\nlayer='ui'");
+    repo.write("stack/app/design-rules/assets.toml", "layer='resources'");
     let cache = GraphCache::default();
     for file in [
         "src/test/Helper.kt",
@@ -404,7 +452,7 @@ fn test_paths_add_testing_guidance_without_changing_the_source_layer() {
         "src/main/Contest.kt",
         "latest/loans.test.ts.map",
     ] {
-        let path = format!("android/ui/{file}");
+        let path = format!("android/shell/ui/{file}");
         let review = bounded(
             cache.check_file(&repo.0, &path, DEFAULT_BYTES).unwrap(),
             DEFAULT_BYTES,
@@ -421,6 +469,31 @@ fn test_paths_add_testing_guidance_without_changing_the_source_layer() {
                 .iter()
                 .any(|r| r["path"] == "app/design-rules/testing.toml"),
             !matches!(file, "src/main/Contest.kt" | "latest/loans.test.ts.map"),
+            "{path}"
+        );
+    }
+    for (file, expected) in [
+        ("res/drawable/icon.xml", true),
+        ("resources/text.json", true),
+        ("Resources/text.json", true),
+        ("strings.xml", true),
+        ("Localizable.xcstrings", true),
+        ("resolvers/strings.xml.bak", false),
+        ("Localizable.xcstrings.swift", false),
+    ] {
+        let path = format!("android/shell/ui/{file}");
+        let review = bounded(
+            cache.check_file(&repo.0, &path, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(review["ownership"]["layer"], "ui");
+        assert_eq!(
+            review["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["path"] == "app/design-rules/assets.toml"),
+            expected,
             "{path}"
         );
     }

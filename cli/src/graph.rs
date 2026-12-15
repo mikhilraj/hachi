@@ -255,7 +255,7 @@ impl EdgeProvenance {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 enum Relation {
     AppliesTo,
     MustRead,
@@ -267,7 +267,7 @@ enum Relation {
     OwnsPath { root: String, layer: String },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 struct GraphEdge {
     relation: Relation,
     provenance: EdgeProvenance,
@@ -324,8 +324,6 @@ struct Builder {
     warnings: Warnings,
     references: Vec<Citation>,
     fingerprints: BTreeMap<String, [u8; 32]>,
-    // Cited stack files whose presence alone affects resolution.
-    present_citations: BTreeSet<String>,
     // Rules for the current target are scanned before its checklists.
     literal_ids: BTreeSet<String>,
 }
@@ -539,7 +537,6 @@ impl ArchGraph {
             warnings: Warnings::new(),
             references: Vec::new(),
             fingerprints,
-            present_citations: BTreeSet::new(),
             literal_ids: BTreeSet::new(),
         };
         for t in &targets {
@@ -636,8 +633,12 @@ impl ArchGraph {
             builder.contract_references(doc)?;
         }
         builder.infer_contract_owners()?;
-        builder.connect(ctx, watch, &citation_roots)?;
         let mut digest = Sha256::new();
+        builder.connect(ctx, watch, &citation_roots, &mut digest)?;
+        let mut arch = builder.arch;
+        arch.warnings = std::mem::take(&mut arch.scope.warnings);
+        arch.warnings.extend(builder.warnings.list);
+        digest.update([0]);
         for t in targets {
             digest.update(t.as_bytes());
             digest.update([0]);
@@ -649,26 +650,14 @@ impl ArchGraph {
             digest.update(hash);
         }
         digest.update([0]);
-        for path in builder.present_citations {
-            digest.update(path.as_bytes());
-            digest.update([0]);
+        // Sorted targets and document scans give stable node indices and edge order.
+        // Include parallel edges, diagnostic self-edges and ownership payloads.
+        for edge in arch.graph.edge_references() {
+            let record = (edge.source().index(), edge.target().index(), edge.weight());
+            serde_json::to_writer(&mut digest, &record).expect("serializable graph edge");
         }
-        // Identical files can declare different edges when the stack moves.
-        // Fingerprint the links without including machine-specific root paths.
-        for edge in builder.arch.graph.edge_references() {
-            if matches!(
-                edge.weight().relation,
-                Relation::MustRead | Relation::InheritsFrom
-            ) && edge.weight().provenance == Declared
-            {
-                digest.update((edge.source().index() as u64).to_le_bytes());
-                digest.update((edge.target().index() as u64).to_le_bytes());
-            }
-        }
-        let mut arch = builder.arch;
+        serde_json::to_writer(&mut digest, &arch.warnings).expect("serializable graph warnings");
         arch.snapshot_id = format!("{:x}", digest.finalize());
-        arch.warnings = std::mem::take(&mut arch.scope.warnings);
-        arch.warnings.extend(builder.warnings.list);
         Ok(arch)
     }
 }
@@ -1215,7 +1204,13 @@ impl Builder {
         ctx: &QueryContext,
         watch: &mut Watch,
         roots: &CitationRoots,
+        digest: &mut Sha256,
     ) -> Result<()> {
+        // Some citations resolve without an edge. Record each outcome in document
+        // order using only graph-relative paths, even for repeated references.
+        let mut record = |outcome: &str, path: &str| {
+            serde_json::to_writer(&mut *digest, &(outcome, path)).expect("serializable citation");
+        };
         for Citation {
             from,
             source,
@@ -1231,10 +1226,12 @@ impl Builder {
                 &source,
                 &reference,
             ) else {
+                record("unresolved", "");
                 self.unresolved(from, &source, relation, &reference)?;
                 continue;
             };
             if self.arch.filtered_documents.contains(&path) {
+                record("filtered", &path);
                 continue;
             }
             // Root-anchored product overrides are optional until the app supplies them.
@@ -1243,6 +1240,7 @@ impl Builder {
                 && is_toml(&path)
                 && !self.fingerprints.contains_key(&path)
             {
+                record("optional", &path);
                 continue;
             }
             let dest = self.arch.document_at(&path).filter(|&i| {
@@ -1250,15 +1248,16 @@ impl Builder {
                 kind == Kind::Rule || (relation == Relation::MustRead && kind == Kind::Template)
             });
             if let Some(to) = dest {
+                record("declared", &path);
                 self.edge(from, to, relation, Declared)?;
             } else if self.resolves_by_existence(&path, &relation)
                 && let Some((folder, name)) = path.rsplit_once('/')
                 && let Some(dir) = watch.directory(&ctx.stack, folder)?
                 && dir.is_file(name)?
             {
-                // Missing paths are already covered by the referring rule's hash.
-                self.budget.insert(&mut self.present_citations, path)?;
+                record("present", &path);
             } else {
+                record("unresolved", &path);
                 self.unresolved(from, &source, relation, &reference)?;
             }
         }
