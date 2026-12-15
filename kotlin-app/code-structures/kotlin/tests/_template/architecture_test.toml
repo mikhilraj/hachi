@@ -411,28 +411,16 @@ internal class SdkAccessTest {
     private val org.jetbrains.kotlin.psi.KtCallExpression.calleeName
         get() = calleeRef?.getReferencedName()
 
-    // A cast or non-null assertion changes the static type, but preserves the instance.
-    private fun org.jetbrains.kotlin.psi.KtExpression.receiverBase():
+    // A non-null assertion preserves both the classifier and the instance.
+    private fun org.jetbrains.kotlin.psi.KtExpression.withoutAssertions():
         org.jetbrains.kotlin.psi.KtExpression {
         var value = unwrapped()
-        while (true) {
-            val inner = when (value) {
-                is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS -> value.left
-                is org.jetbrains.kotlin.psi.KtPostfixExpression ->
-                    if (value.operationToken == org.jetbrains.kotlin.lexer.KtTokens.EXCLEXCL) {
-                        value.baseExpression
-                    } else null
-                else -> null
-            } ?: return value
-            value = inner.unwrapped()
+        while (value is org.jetbrains.kotlin.psi.KtPostfixExpression &&
+            value.operationToken == org.jetbrains.kotlin.lexer.KtTokens.EXCLEXCL
+        ) {
+            value = value.baseExpression?.unwrapped() ?: break
         }
-    }
-
-    private fun org.jetbrains.kotlin.psi.KtExpression.directCall():
-        org.jetbrains.kotlin.psi.KtCallExpression? {
-        val value = receiverBase()
-        val access = value as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
-        return (access?.selectorExpression ?: value) as? org.jetbrains.kotlin.psi.KtCallExpression
+        return value
     }
 
     private val org.jetbrains.kotlin.psi.KtBinaryExpression.assignedName:
@@ -851,7 +839,7 @@ internal class SdkAccessTest {
         // Only an inner classifier can be qualified by an instance. Use the same
         // key for argument lookup, inferred types and the reverse default lookup.
         private fun org.jetbrains.kotlin.psi.KtNameReferenceExpression.callPath(
-            validate: Boolean = false,
+            call: org.jetbrains.kotlin.psi.KtCallExpression? = null,
         ): String? {
             val name = getReferencedName()
             val base = receiver
@@ -864,7 +852,10 @@ internal class SdkAccessTest {
                 }
             }
             val key = base.memberPath(name)?.let { resolve(this, it) } ?: return null
-            if (validate && key in declarations && !typePath(base ?: this)) return null
+            if (call != null && key in declarations) {
+                if (base != null && !typePath(base)) return null
+                if (base == null && !classifierBinding(this, call)) return null
+            }
             return key
         }
 
@@ -874,9 +865,7 @@ internal class SdkAccessTest {
                 return callee.callPath()
             }
             // Infer a stored type only for a verified alias, never a lowercase factory.
-            val key = importedConstructorName(call) ?: return null
-            if (key !in declarations || !typePath(callee) || bareFunction(call) != null) return null
-            return key
+            return importedConstructorName(call)?.takeIf { it in declarations }
         }
 
         private fun candidates(
@@ -912,13 +901,21 @@ internal class SdkAccessTest {
             List<org.jetbrains.kotlin.psi.KtConstructor<*>> {
             val callee = call.calleeRef ?: return emptyList()
             // Resolve an indexed class even if its import alias is lowercase.
-            val owner = declarations[callee.callPath(validate = true)] ?: return emptyList()
+            val owner = declarations[callee.callPath(call)] ?: return emptyList()
             return candidates(owner, call)
         }
 
         fun isConstruction(expression: org.jetbrains.kotlin.psi.KtExpression): Boolean {
-            val call = expression.directCall() ?: return false
-            val owner = declarations[call.calleeRef?.callPath(validate = true)] ?: return false
+            val value = expression.withoutAssertions()
+            if (value is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS) {
+                return isConstruction(value.left)
+            }
+            val results = resultsOf(value)
+            if (results.isNotEmpty()) return results.all { it != null && isConstruction(it) }
+            val access = value as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
+            val call = (access?.selectorExpression ?: value)
+                as? org.jetbrains.kotlin.psi.KtCallExpression ?: return false
+            val owner = declarations[call.calleeRef?.callPath(call)] ?: return false
             return matchesConstructor(owner, call)
         }
 
@@ -1122,11 +1119,16 @@ internal class SdkAccessTest {
             val alias = ref.containingKtFile.findImportByAlias(ref.getReferencedName())
                 ?: return null
             val key = expandAliases(alias.importedFqName?.asString() ?: return null)
-            if (ref.callPath() != key) return null
+            return key.takeIf { ref.callPath() == key && bareConstructor(call, key) }
+        }
+
+        fun bareConstructor(call: org.jetbrains.kotlin.psi.KtCallExpression, key: String): Boolean {
+            val ref = call.calleeRef ?: return false
+            if (!classifierBinding(ref, call)) return false
             // Without the declaring file use the same PascalCase rule as a qualified call.
             val owner = declarations[key]
-            if (owner != null) return key.takeIf { matchesConstructor(owner, call) }
-            return key.takeIf { it.substringAfterLast('.').firstOrNull()?.isUpperCase() == true }
+            return if (owner != null) matchesConstructor(owner, call)
+            else key.substringAfterLast('.').firstOrNull()?.isUpperCase() == true
         }
 
         fun valueBinding(
@@ -1184,12 +1186,31 @@ internal class SdkAccessTest {
                 if (topLevelCallables(part).any(::stored)) return false
                 root = root.receiverExpression.unwrapped()
             }
-            if (root !is org.jetbrains.kotlin.psi.KtNameReferenceExpression ||
-                topLevelCallables(root).any(::stored)
-            ) return false
-            val value = resolveValue(root)
-            if (value.receiver != null) return false
+            return root is org.jetbrains.kotlin.psi.KtNameReferenceExpression &&
+                classifierBinding(root)
+        }
+
+        private fun classifierBinding(
+            ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+            call: org.jetbrains.kotlin.psi.KtCallExpression? = null,
+        ): Boolean {
+            if (topLevelCallables(ref).any(::stored)) return false
+            val value = resolveValue(ref)
             val binding = value.declaration
+            if (call != null) {
+                if (bareFunction(call) != null) return false
+                val callable = binding as? org.jetbrains.kotlin.psi.KtCallableDeclaration
+                val callback = functionType(callable, this)
+                if (callback != null) {
+                    val arity = callback.parameters.size + if (callback.receiver != null) 1 else 0
+                    return call.valueArguments.size != arity
+                }
+                // A passive model flow owns reads of its name, but cannot supply a call.
+                if (value.receiver?.endsWith("ViewModel") == true &&
+                    ref.getReferencedName() in modelFlows
+                ) return true
+            }
+            if (value.receiver != null) return false
             return binding == null || binding is org.jetbrains.kotlin.psi.KtClassOrObject ||
                 binding is org.jetbrains.kotlin.psi.KtTypeAlias
         }
@@ -1582,13 +1603,7 @@ internal class SdkAccessTest {
     private fun storedType(
         binding: org.jetbrains.kotlin.psi.KtNamedDeclaration,
         types: FeatureTypes,
-    ): String? {
-        val field = binding as? org.jetbrains.kotlin.psi.KtCallableDeclaration ?: return null
-        field.typeReference?.let { return userType(it)?.let(types::resolve) }
-        val call = (field as? org.jetbrains.kotlin.psi.KtProperty)?.initializer?.directCall()
-            ?: return null
-        return types.constructorName(call)
-    }
+    ) = storedReceiver(Variable(binding), types, emptySet()).type
 
     private fun qualifiedCallables(
         receiver: org.jetbrains.kotlin.psi.KtExpression,
@@ -3283,8 +3298,9 @@ internal class SdkAccessTest {
         }
         // A direct import can remove the enclosing type from a constructor call.
         if (bareCall != null) {
-            val path = types.resolve(ref, selector).split('.').dropLast(1)
-            return path.any { it.endsWith("ViewModel") } && unsafeConstruction(bareCall, types)
+            val key = types.resolve(ref, selector)
+            return key.split('.').dropLast(1).any { it.endsWith("ViewModel") } &&
+                types.bareConstructor(bareCall, key) && unsafeConstruction(bareCall, types)
         }
         val receiver = when (parent) {
             is org.jetbrains.kotlin.psi.KtCallableReferenceExpression ->
@@ -3338,8 +3354,8 @@ internal class SdkAccessTest {
     ): Boolean {
         if (types.unsafeConstructor(call)) return true
         for (argument in call.valueArguments) {
-            val type = argument.getArgumentExpression()?.let { expressionType(it, types) }
-            if (type == "Any" || type?.endsWith("ViewModel") == true) return true
+            val input = argument.getArgumentExpression()?.let { storedReceiver(it, types) }
+            if (input?.type?.substringAfterLast('.') == "Any" || input?.isModel == true) return true
         }
         // Start at the whole construction, whether the nested type was imported or qualified.
         var value: org.jetbrains.kotlin.com.intellij.psi.PsiElement = call.qualifiedAccess()
@@ -3400,7 +3416,11 @@ internal class SdkAccessTest {
     private data class StoredReceiver(
         val type: String?,
         val path: List<org.jetbrains.kotlin.psi.KtElement>,
-    )
+        private val widenedModel: Boolean = false,
+    ) {
+        // Widening a model to another classifier does not make it a safe constructor input.
+        val isModel get() = widenedModel || type?.endsWith("ViewModel") == true
+    }
 
     private fun stored(field: org.jetbrains.kotlin.psi.KtNamedDeclaration) =
         field is org.jetbrains.kotlin.psi.KtProperty && field.receiverTypeReference == null ||
@@ -3438,7 +3458,24 @@ internal class SdkAccessTest {
         types: FeatureTypes,
         visiting: Set<org.jetbrains.kotlin.psi.KtProperty> = emptySet(),
     ): StoredReceiver? {
-        val value = expression.receiverBase()
+        val value = expression.withoutAssertions()
+        if (value is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS) {
+            // The cast supplies a new static type, but writes still target the same instance.
+            val target = storedReceiver(value.left, types, visiting)
+            val type = userType(value.right)?.let(types::resolve) ?: return target
+            return StoredReceiver(type, target?.path ?: listOf(value.left), target?.isModel == true)
+        }
+        val results = resultsOf(value)
+        if (results.isNotEmpty()) {
+            val alternatives = results.map {
+                storedReceiver(it ?: return null, types, visiting) ?: return null
+            }
+            val type = alternatives.map { it.type }.distinct().singleOrNull() ?: return null
+            // Preserve a common alias. Otherwise the selection is a distinct result,
+            // and only a binding of that result can identify it on subsequent reads.
+            val path = alternatives.map { it.path }.distinct().singleOrNull() ?: listOf(value)
+            return StoredReceiver(type, path, alternatives.all { it.isModel })
+        }
         if (value is org.jetbrains.kotlin.psi.KtThisExpression) {
             val type = thisType(value, types) ?: return null
             return StoredReceiver(type, emptyList())
@@ -3450,25 +3487,34 @@ internal class SdkAccessTest {
         }
         val ref = selector as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return null
         val binding = variable(ref, types, visiting) ?: return null
+        return storedReceiver(binding, types, visiting)
+    }
+
+    private fun storedReceiver(
+        binding: Variable,
+        types: FeatureTypes,
+        visiting: Set<org.jetbrains.kotlin.psi.KtProperty>,
+    ): StoredReceiver {
         val field = binding.field
-        val direct = StoredReceiver(storedType(field, types), binding.receiver + field)
+        val declared = (field as? org.jetbrains.kotlin.psi.KtCallableDeclaration)?.typeReference
+        val type = userType(declared)?.let(types::resolve)
+        val direct = StoredReceiver(type, binding.receiver + field)
         if (field !is org.jetbrains.kotlin.psi.KtProperty || field in visiting ||
             field.hasDelegate() || field.getter != null
         ) return direct
         val initializer = field.initializer ?: return direct
         val target = storedReceiver(initializer, types, visiting + field) ?: return direct
-        // A constructor creates a fresh instance. A mutable binding can change targets.
-        // In either case the declaration itself is the stable name for subsequent reads.
+        // Only a stable alias of a named instance can reuse the original path.
         val root = target.path.firstOrNull()
         val path = when {
-            field.isVar || root is org.jetbrains.kotlin.psi.KtCallExpression ->
+            field.isVar || root != null && root !is org.jetbrains.kotlin.psi.KtDeclaration ->
                 direct.path
             // Rebase a member initializer on this instance, but keep a shared
             // top-level binding independent of the instance that refers to it.
             root is org.jetbrains.kotlin.psi.KtProperty && root.isTopLevel -> target.path
             else -> binding.receiver + target.path
         }
-        return StoredReceiver(direct.type ?: target.type, path)
+        return StoredReceiver(direct.type ?: target.type, path, target.isModel)
     }
 
     // Initializers include local declarations inside their result branches.
@@ -3793,6 +3839,12 @@ internal class SdkAccessTest {
     // Only these branches supply the value. Conditions, subjects and finally never do.
     private fun resultsOf(expression: org.jetbrains.kotlin.com.intellij.psi.PsiElement) =
         when (expression) {
+            is org.jetbrains.kotlin.psi.KtBlockExpression ->
+                listOf(expression.statements.lastOrNull())
+            is org.jetbrains.kotlin.psi.KtBinaryExpression ->
+                if (expression.operationToken == org.jetbrains.kotlin.lexer.KtTokens.ELVIS) {
+                    listOf(expression.left, expression.right)
+                } else emptyList()
             is org.jetbrains.kotlin.psi.KtIfExpression ->
                 listOf(expression.then, expression.`else`)
             is org.jetbrains.kotlin.psi.KtWhenExpression -> expression.entries.map { it.expression }
@@ -6198,6 +6250,84 @@ internal class SdkAccessTest {
     }
 
     @Test
+    fun `given selected constructors then every result must be fresh for ordered reads`() {
+        val call = "Holder(other)"
+        for (value in listOf(
+            "if (b) $call else $call",
+            "when (b) { true -> { other; $call }; else -> $call }",
+            "try { $call } catch (e: Exception) { $call } finally { other }",
+            "($call as? Holder) ?: $call",
+        )) {
+            for (type in listOf("", ": Holder")) {
+                checkInitOrder("val b = true; val h$type = $value")
+            }
+        }
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val source = "class Holder(var selected: NoticesUiState)" + Char(10) +
+            "class Screen(model: NoticesViewModel, other: NoticesUiState, b: Boolean, " +
+            "shared: Holder) { val h: Holder = "
+        for (value in listOf(
+            "if (b) shared else $call",
+            "when (b) { true -> $call; else -> { $call; shared } }",
+            "try { $call } catch (e: Exception) { shared } finally { $call }",
+            "(shared as? Holder) ?: $call",
+        )) {
+            val body = "$source$value; init { render(h.selected.items[0]); " +
+                "h.selected = model.uiState.value } }"
+            assertFalse(allowed(file, body), value)
+            expectAllowed(allowed(file, body.replace("[0]", "")), value)
+        }
+    }
+
+    @Test
+    fun `given a flow name as a constructor import then stored writes follow the call`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val line = Char(10)
+        val support = parser.createFile("Holder.kt", "package example" + line +
+            "class NoticesViewModel(val uiState: StateFlow<NoticesUiState>)" + line +
+            "class Holder(var selected: NoticesUiState)" + line + "typealias Box = Holder")
+        for (name in listOf("Holder", "Box")) {
+            val source = "package example" + line + "import example.$name as uiState" + line +
+                "fun NoticesViewModel.store(other: NoticesUiState) { "
+            fun accepts(body: String): Boolean {
+                val tree = parser.createFile("Other.kt", "$source$body }")
+                return allowed(file, tree, false, FeatureTypes(listOf(support, tree)))
+            }
+            val write = "val h = uiState(other); h.selected = this.uiState.value"
+            expectAllowed(accepts("$write; render(h.selected.items)"))
+            assertFalse(accepts("$write; render(h.selected.items[0])"))
+            expectAllowed(accepts("render(uiState.value.items)"))
+            assertFalse(accepts("render(uiState.value.items[0])"))
+            val helper = "fun uiState(input: NoticesUiState) = input"
+            val tree = parser.createFile("Other.kt", "$source$helper" + line +
+                "val h = uiState(other) }")
+            val types = FeatureTypes(listOf(support, tree))
+            val field = tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtProperty>()
+                .single()
+            expectAllowed(storedType(field, types) == null)
+            assertFalse(types.isConstruction(requireNotNull(field.initializer)))
+        }
+    }
+
+    @Test
+    fun `given a cast or a selection then a local receiver tracks its own writes`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val source = "class Holder(var selected: NoticesUiState)" + Char(10) +
+            "fun show(model: NoticesViewModel, other: NoticesUiState, b: Boolean) { " +
+            "val raw: Any = Holder(other); val fresh = Holder(other); "
+        for ((value, read) in listOf(
+            "if (b) Holder(other) else Holder(other)" to "h",
+            "raw as Holder" to "(raw as Holder)",
+            "(raw as? Holder)!!" to "h",
+            "if (b) raw as Holder else (raw as? Holder)!!" to "(raw as Holder)",
+        )) {
+            val write = "${source}val h = $value; h.selected = model.uiState.value; "
+            assertFalse(allowed(file, "${write}render($read.selected.items[0]) }"), value)
+            expectAllowed(allowed(file, "${write}render(fresh.selected.items[0]) }"), value)
+        }
+    }
+
+    @Test
     fun `given a lowercase alias then only an indexed constructor supplies a stored type`() {
         val line = Char(10)
         val holder = parser.createFile("Holder.kt", "package example" + line + "class Holder")
@@ -6984,6 +7114,90 @@ internal class SdkAccessTest {
                 "fun show(other: NoticesViewModel) { val uiState = other; uiState.approve() }",
                 "fun NoticesViewModel.show(text: String) = uiState(text).approve(this)",
             ),
+        )
+    }
+
+    @Test
+    fun `given an imported constructor then visible callables own their operators`() {
+        val line = Char(10)
+        val model = parser.createFile("Model.kt", "package example" + line +
+            "class NoticesViewModel { data class Label(val text: String) }")
+        val source = "package example" + line +
+            "import example.NoticesViewModel.Label as label" + line +
+            "operator fun NoticesViewModel.Label.plus(n: Int) = text + n" + line
+        checkConstruction(
+            model,
+            source,
+            accepted = listOf(
+                "fun show(label: () -> Int) = label() + 1",
+                "fun show() { fun label() = 4" + line + "render(label() + 1) }",
+                "fun show(label: (String) -> Int, s: String) = label(s) + 1",
+                "fun show(s: String) { fun label(text: String) = 4" + line +
+                    "render(label(s) + 1) }",
+                "fun show(s: String) = label(s).text",
+            ),
+            rejected = listOf(
+                "fun show(s: String) = label(s) + 1",
+                "fun show(label: () -> Int, s: String) = label(s) + 1",
+                "fun show(s: String) { fun label() = 4" + line + "render(label(s) + 1) }",
+            ),
+        )
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val wildcard = source.replace("Label as label", "*") + "fun show(s: String) = Label(s)"
+        fun accepts(use: String): Boolean {
+            val tree = parser.createFile("Other.kt", wildcard + use)
+            return allowed(file, tree, false, FeatureTypes(listOf(model, tree)))
+        }
+        expectAllowed(accepts(".text"))
+        assertFalse(accepts(" + 1"))
+    }
+
+    @Test
+    fun `given an explicit cast then its target determines receiver and argument types`() {
+        val line = Char(10)
+        val model = parser.createFile("Model.kt", "package example" + line +
+            "class NoticesViewModel(val uiState: StateFlow<NoticesUiState>) { " +
+            "data class Label(val text: String) }")
+        val source = "package example" + line +
+            "import example.NoticesViewModel.Label as label" + line +
+            "fun show(raw: Any, model: NoticesViewModel) = "
+        for (name in listOf("label", "NoticesViewModel.Label")) {
+            checkConstruction(
+                model,
+                source,
+                accepted = listOf("$name(raw as String).text", "$name((raw as? String)!!).text"),
+                rejected = listOf(
+                    "$name(raw)", "$name(model)", "$name(model as Any)",
+                    "$name(model as Owner)", "$name(raw as NoticesViewModel)",
+                ),
+            )
+        }
+        val reads = listOf("(raw as NoticesViewModel)", "(raw as? NoticesViewModel)!!")
+            .map { "$it.uiState.value.items" }
+        checkConstruction(model, source, reads, reads.map { "$it[0]" })
+    }
+
+    @Test
+    fun `given a selected receiver then only matching result types identify a model`() {
+        val line = Char(10)
+        val model = parser.createFile("Model.kt", "package example" + line +
+            "class NoticesViewModel(val uiState: StateFlow<NoticesUiState>)")
+        val source = "package example" + line +
+            "fun show(b: Boolean, m: NoticesViewModel, n: NoticesViewModel, other: Other) = "
+        val reads = listOf(
+            "if (b) m else n",
+            "when (b) { true -> m; else -> { other; n } }",
+            "try { m } catch (e: Exception) { n } finally { other }",
+            "(m as? NoticesViewModel) ?: n",
+        ).map { "($it).uiState.value.items" }
+        checkConstruction(
+            model,
+            source,
+            accepted = reads + listOf(
+                "(if (b) m else other).uiState.value.items[0]",
+                "(try { other } finally { m }).uiState.value.items[0]",
+            ),
+            rejected = reads.map { "$it[0]" },
         )
     }
 
