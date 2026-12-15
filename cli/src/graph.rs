@@ -1458,7 +1458,7 @@ fn is_app_path(path: impl AsRef<Path>) -> bool {
     path.starts_with("product") || path.starts_with("config")
 }
 
-// Keep the physical roots so a relative citation may leave and re-enter
+// Keep the physical roots so a citation may leave and re-enter
 // configuration. Only the normalized destination is mapped into the graph.
 struct CitationRoots<'a> {
     app: &'a Path,
@@ -1466,13 +1466,28 @@ struct CitationRoots<'a> {
 }
 
 impl CitationRoots<'_> {
+    fn anchored(&self, tail: &str) -> Option<String> {
+        // Select the physical layer before resolving parent components.
+        if is_app_path(tail) {
+            self.resolve(self.app.to_path_buf(), tail)
+        } else {
+            self.resolve(
+                self.stack.to_path_buf(),
+                tail.strip_prefix("stack/").unwrap_or(tail),
+            )
+        }
+    }
+
     fn relative(&self, source: &str, reference: &str) -> Option<String> {
         let root = if source.starts_with("product/overrides/") {
             self.app
         } else {
             self.stack
         };
-        let base = root.join(source.rsplit_once('/')?.0);
+        self.resolve(root.join(source.rsplit_once('/')?.0), reference)
+    }
+
+    fn resolve(&self, base: PathBuf, reference: &str) -> Option<String> {
         let path = normalize_citation(base, reference)?;
         // Application documents can only come from the app, and target documents
         // only from the stack. Neither prefix is a graph path component.
@@ -1505,40 +1520,35 @@ fn resolve_path(
     if reference.starts_with('/') {
         return None;
     }
-    if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
-        return anchored_citation(tail);
+    let anchor = reference.strip_prefix(".code-generation-config/");
+    let layout_path = is_app_path(&reference) || reference.starts_with("stack/");
+    // Validate data before a filtered document or an existence check can satisfy it.
+    if matches!(kind, CitationKind::Data) {
+        return match anchor {
+            Some(tail) => roots.anchored(tail),
+            None if layout_path => roots.anchored(&reference),
+            None => roots.relative(source, &reference),
+        }
+        .filter(|path| path.starts_with("product/"));
+    }
+    if let Some(tail) = anchor {
+        return roots.anchored(tail);
     }
     let relative = roots.relative(source, &reference);
-    // [data] accepts anchored or physical paths, without rule shorthands.
-    if matches!(kind, CitationKind::Data) {
-        return relative;
-    }
     if let Some(path) = &relative
         && (arch.filtered_documents.contains(path) || arch.document_at(path).is_some())
     {
         return relative;
     }
-    if is_app_path(&reference)
-        || reference.starts_with("stack/")
+    if layout_path
         || (!reference.starts_with('.') && reference.split('/').nth(1).is_some_and(is_content_dir))
     {
-        return anchored_citation(&reference);
+        return roots.anchored(&reference);
     }
     if reference.split('/').next().is_some_and(is_content_dir) {
-        return citation_path(target, &reference);
+        return roots.resolve(roots.stack.join(target), &reference);
     }
     relative
-}
-
-fn anchored_citation(tail: &str) -> Option<String> {
-    // Normalization must preserve the root selected before dropping stack/.
-    let app = is_app_path(tail);
-    let path = citation_path("", tail.strip_prefix("stack/").unwrap_or(tail))?;
-    (is_app_path(&path) == app).then_some(path)
-}
-
-fn citation_path(root: &str, tail: &str) -> Option<String> {
-    graph_path(&normalize_citation(PathBuf::from(root), tail)?)
 }
 
 fn normalize_citation(mut path: PathBuf, tail: &str) -> Option<PathBuf> {

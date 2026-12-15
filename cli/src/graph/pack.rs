@@ -84,6 +84,9 @@ impl ArchGraph {
             let Some(owner) = self.ownership(file, *exists) else {
                 continue;
             };
+            if owner.matched_declared_root && owner.targets.is_empty() {
+                continue;
+            }
             allow_fallback = true;
             selection.add(self, &owner);
             terms.layers.extend(owner.layer);
@@ -130,7 +133,7 @@ impl ArchGraph {
                 );
             }
             if targets.is_empty() {
-                // Conflicting roots alone cannot select the entire application.
+                // Conflicting or inactive roots alone cannot select the entire application.
                 if !allow_fallback {
                     return Ok((selection, Vec::new()));
                 }

@@ -11783,6 +11783,59 @@ fn indexed_contracts_do_not_displace_declared_sources() {
     }
 }
 
+#[test]
+fn inactive_source_ownership_blocks_contract_shorthand_and_task_fallback() {
+    let tmp = TempDir::new("inactive-source");
+    let repo = tmp.path();
+    let cfg = repo.join(".code-generation-config");
+    let path = "product/contracts/billing/custom.toml";
+    write_file(
+        &cfg.join("stack/_cross_target/folder-structures/repo.toml"),
+        &format!(
+            "[targets.app]\nroots=['product/']\n[targets.api]\n[targets.paused]\nstatus='active'\nroots=['{path}']"
+        ),
+    );
+    write_file(
+        &cfg.join("product/product.toml"),
+        "[targets]\nactive=['app','api']",
+    );
+    write_file(&cfg.join(path), "producer='api'");
+    init_review_repo(repo);
+    let mut base = review_revision(repo, None);
+    let mut session = McpSession::spawn(|_| {});
+    for state in ["proposed", "existing", "deleted", "committed deletion"] {
+        match state {
+            "existing" => write_file(&repo.join(path), ""),
+            "deleted" => fs::remove_file(repo.join(path)).unwrap(),
+            _ => {}
+        }
+        let file =
+            tool_payload(&session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})));
+        assert_eq!(file["exists"], state == "existing");
+        assert_eq!(file["ownership"]["targets"], json!([]));
+        assert_eq!(file["ownership"]["is_contract"], false);
+        let impact = depth_one_impact(&mut session, repo, json!({"paths":[path]}));
+        assert_eq!(impact["affected_targets"], json!([]), "{state}: {impact}");
+        assert_eq!(impact["affected_contracts"], json!([]), "{state}: {impact}");
+        assert_eq!(
+            impact["warnings"],
+            json!([format!("No active target owns {path}")])
+        );
+        let pack = tool_payload(&session.call(
+            "hachi_task_pack",
+            json!({"repo_dir":repo,"task":"review","files":[path]}),
+        ));
+        assert_eq!(pack["targets"], json!([]), "{state}: {pack}");
+        assert_eq!(pack["contracts"], json!([]), "{state}: {pack}");
+        if matches!(state, "existing" | "deleted") {
+            base = review_revision(repo, Some(&base));
+        }
+    }
+    let explicit = depth_one_impact(&mut session, repo, json!({"contract":path}));
+    assert_eq!(explicit["affected_targets"][0]["target"], "api");
+    session.finish();
+}
+
 fn assert_source_ownership(root: &str, paths: &[&str], matching_contract: Option<&str>) {
     let tmp = TempDir::new("source-ownership");
     let repo = tmp.path();
@@ -11954,6 +12007,19 @@ fn nested_data_contracts_are_diagnosed_until_restored() {
 fn data_contracts_can_reenter_configuration_from_the_repo_root() {
     for prefix in ["../../../../.code-generation-config/", "../../../"] {
         assert_data_contract_lifecycle("product/contracts/billing/price.toml", prefix);
+    }
+}
+
+#[test]
+fn anchored_data_contracts_resolve_after_physical_normalization() {
+    for anchor in [".code-generation-config/", ""] {
+        for (layer, traversal) in [
+            ("stack", "../"),
+            ("product", "../../.code-generation-config/"),
+        ] {
+            let prefix = format!("{anchor}{layer}/{traversal}");
+            assert_data_contract_lifecycle("product/contracts/billing/price.toml", &prefix);
+        }
     }
 }
 
@@ -12800,7 +12866,12 @@ fn relative_citations_use_the_opened_stack_and_product_roots() {
             json!({"repo_dir":repo, "rule":rule, "max_depth":1}),
         ))
     };
-    for prefix in ["../../../../../vendor", ".code-generation-config/stack"] {
+    for prefix in [
+        "../../../../../vendor",
+        ".code-generation-config/stack",
+        ".code-generation-config/stack/../vendor",
+        ".code-generation-config/product/../vendor",
+    ] {
         write_file(
             &config.join(local),
             &format!("inherit_from='{prefix}/{parent}'"),

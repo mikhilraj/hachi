@@ -592,6 +592,61 @@ other = ".code-generation-config/product/contracts/other.toml"
 }
 
 #[test]
+fn data_requires_product_files_even_when_must_read_accepts_other_documents() {
+    let repo = Repo::backend_and_app();
+    repo.write(
+        "stack/_cross_target/folder-structures/repo.toml",
+        "[targets.app]\n[targets.api]",
+    );
+    repo.write("product/product.toml", "[targets]\nactive=['app']");
+    repo.write("config/project.toml", "");
+    repo.write("stack/api/design-rules/other.toml", "");
+    repo.write(
+        "stack/_cross_target/design-rules/filtered.toml",
+        "[metadata]\nbinds=['api']",
+    );
+    repo.write("product/features/feature-scope.toml", "");
+    let rule = "app/design-rules/formatting.toml";
+    let cache = GraphCache::default();
+    for (destination, valid_data) in [
+        ("config/project.toml", false),
+        ("product/../config/project.toml", false),
+        ("stack/api/design-rules/other.toml", false),
+        ("stack/_cross_target/design-rules/filtered.toml", false),
+        ("product/features/feature-scope.toml", true),
+    ] {
+        let reference = format!(".code-generation-config/{destination}");
+        let path = format!("stack/{rule}");
+        repo.write(&path, &format!("must_read=['{reference}']"));
+        let graph = cache.snapshot(&repo.0).unwrap();
+        assert!(graph.warnings.is_empty(), "{:?}", graph.warnings);
+
+        repo.write(&path, &format!("[data]\nitem='{reference}'"));
+        let review = bounded(
+            cache
+                .check_file(
+                    &repo.0,
+                    &format!(".code-generation-config/{path}"),
+                    DEFAULT_BYTES,
+                )
+                .unwrap(),
+            DEFAULT_BYTES,
+        );
+        if valid_data {
+            assert_eq!(review["warnings"], json!([]), "{review}");
+            assert_eq!(review["findings"], json!([]), "{review}");
+        } else {
+            assert_eq!(
+                review["warnings"],
+                json!([format!("unresolved MustRead in {rule}: {reference}")]),
+                "{review}"
+            );
+            assert_eq!(review["findings"][0]["code"], "unresolved_rule", "{review}");
+        }
+    }
+}
+
+#[test]
 fn data_references_report_invalid_destinations_and_missing_metadata() {
     let repo = Repo::backend_and_app();
     let rule = "app/design-rules/data.toml";

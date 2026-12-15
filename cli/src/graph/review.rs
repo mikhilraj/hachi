@@ -80,6 +80,7 @@ fn is_test_path(path: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Ownership<'a> {
     pub(super) targets: BTreeMap<&'a str, EdgeProvenance>,
+    pub(super) matched_declared_root: bool,
     pub(super) layer: Option<&'a str>,
     inferred_layer: bool,
     pub(super) document: Option<NodeIndex>,
@@ -217,13 +218,8 @@ impl ArchGraph {
             return Some(self.document_ownership(document));
         }
         let source = self.source_ownership(path);
-        // A declared root or module layer identifies a source even when only
-        // the matching shorthand document exists. Inferred names cannot do so.
-        let confirmed = source
-            .targets
-            .values()
-            .any(|p| matches!(p, Declared | Derived));
-        if (exists || confirmed) && !is_reserved_config(path) {
+        // A declared root identifies a source even when its owner is inactive.
+        if (exists || source.matched_declared_root) && !is_reserved_config(path) {
             return Some(source);
         }
         let reference = Self::shorthand_path(path)?;
@@ -332,6 +328,7 @@ impl ArchGraph {
                 result.targets.insert(target, p);
             }
         }
+        result.matched_declared_root = best.0;
         let mut layer_len = best.1;
         for (&target, provenance) in &mut result.targets {
             if *provenance != Declared {
