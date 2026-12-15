@@ -12303,7 +12303,7 @@ fn contract_citations_track_removal_and_restoration_without_granting_ownership()
 }
 
 #[test]
-fn folder_structure_impact_keeps_its_owner_through_creation_and_deletion() {
+fn layouts_and_templates_keep_their_owner_through_creation_and_deletion() {
     let tmp = TempDir::new("layout-owner");
     let repo = tmp.path();
     let cfg = repo.join(".code-generation-config");
@@ -12318,21 +12318,18 @@ fn folder_structure_impact_keeps_its_owner_through_creation_and_deletion() {
     let contract = "product/contracts/market.toml";
     write_file(&cfg.join(contract), "producer='api'");
     let mut session = McpSession::spawn(|_| {});
-    for (name, contents) in [
-        ("empty", ""),
-        (
-            "formatting",
-            "[data]\nmarket='.code-generation-config/product/contracts/market.toml'",
-        ),
-    ] {
-        let path = format!(".code-generation-config/stack/app/folder-structures/{name}.toml");
-        for state in ["proposed", "existing", "deleted"] {
+    for folder in ["folder-structures", "code-structures", "comment-structures"] {
+        let path = format!(".code-generation-config/stack/app/{folder}/formatting.toml");
+        for state in ["proposed", "empty", "citing", "deleted"] {
             match state {
-                "existing" => write_file(&repo.join(&path), contents),
+                "empty" => write_file(&repo.join(&path), ""),
+                "citing" => write_file(
+                    &repo.join(&path),
+                    &format!("[data]\nmarket='.code-generation-config/{contract}'"),
+                ),
                 "deleted" => fs::remove_file(repo.join(&path)).unwrap(),
                 _ => {}
             }
-            let cited = state == "existing" && !contents.is_empty();
             let direct = depth_one_impact(&mut session, repo, json!({"paths":[path]}));
             let owner = json!({"target":"app","role":"owner","provenance":"Derived"});
             assert_eq!(
@@ -12344,7 +12341,7 @@ fn folder_structure_impact_keeps_its_owner_through_creation_and_deletion() {
                 "hachi_impact",
                 json!({"repo_dir":repo,"paths":[path],"max_depth":2}),
             ));
-            if cited {
+            if state == "citing" {
                 assert_eq!(
                     direct["affected_contracts"],
                     json!([{"path":contract,"provenance":"Declared"}])
@@ -12453,6 +12450,18 @@ fn library_template_citations_have_declared_impact_in_both_directions() {
     let mut session = McpSession::spawn(|_| {});
     let mut impact = |path: &str| depth_one_impact(&mut session, &repo, json!({"paths":[path]}));
     let forward = impact(template);
+    let comment = "kotlin-app/comment-structures/composition_root/class.toml";
+    for (result, path, target) in [
+        (&forward, template, "kotlin-sdk"),
+        (&impact(comment), comment, "kotlin-app"),
+    ] {
+        assert_eq!(result["affected_templates"][0]["path"], path);
+        assert_eq!(
+            result["affected_targets"],
+            json!([{"target":target,"role":"owner","provenance":"Derived"}]),
+            "{path}"
+        );
+    }
     for name in ["shared-vocabularies", "error-code-registry"] {
         let rule = format!("_cross_target/design-rules/contracts/{name}.toml");
         for (result, kind, path) in [

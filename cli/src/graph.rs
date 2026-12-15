@@ -345,6 +345,15 @@ enum CitationKind {
     Data,
 }
 
+impl CitationKind {
+    fn relation(self) -> Relation {
+        match self {
+            Self::InheritFrom => Relation::InheritsFrom,
+            Self::MustRead | Self::Data => Relation::MustRead,
+        }
+    }
+}
+
 fn field<'a>(value: &'a toml::Value, name: &str) -> &'a str {
     value
         .get(name)
@@ -409,14 +418,17 @@ fn strip_annotation<'a>(text: &'a str, declared: &impl Fn(&str) -> bool) -> &'a 
     }
 }
 
+fn entries(value: &toml::Value) -> &[toml::Value] {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(value))
+}
+
 fn strings(value: Option<&toml::Value>) -> impl Iterator<Item = &str> {
     value
         .into_iter()
-        .flat_map(|v| {
-            v.as_array()
-                .map(Vec::as_slice)
-                .unwrap_or(std::slice::from_ref(v))
-        })
+        .flat_map(entries)
         .filter_map(toml::Value::as_str)
 }
 
@@ -1056,16 +1068,36 @@ impl Builder {
         from: NodeIndex,
         source: &Arc<str>,
         kind: CitationKind,
-        reference: &str,
+        key: &str,
+        value: &toml::Value,
     ) -> Result<()> {
-        self.budget
-            .charge(reference.len() + std::mem::size_of::<Citation>())?;
-        self.references.push(Citation {
-            from,
-            source: source.clone(),
-            kind,
-            reference: reference.into(),
-        });
+        let mut reported = false;
+        for (index, entry) in entries(value).iter().enumerate() {
+            let Some(reference) = entry.as_str().filter(|s| !s.trim().is_empty()) else {
+                let mut location = match kind {
+                    CitationKind::Data => format!("[data] {key}"),
+                    _ => key.to_owned(),
+                };
+                if value.is_array() {
+                    location.push_str(&format!("[{index}]"));
+                }
+                self.unresolved(from, source, kind.relation(), &location)?;
+                reported = true;
+                continue;
+            };
+            self.budget
+                .charge(reference.len() + std::mem::size_of::<Citation>())?;
+            self.references.push(Citation {
+                from,
+                source: source.clone(),
+                kind,
+                reference: reference.into(),
+            });
+        }
+        // The checker requires a single [data] path even if every entry is a string.
+        if matches!(kind, CitationKind::Data) && value.is_array() && !reported {
+            self.unresolved(from, source, kind.relation(), &format!("[data] {key}"))?;
+        }
         Ok(())
     }
 
@@ -1087,16 +1119,7 @@ impl Builder {
                             if key.starts_with("required_") {
                                 continue;
                             }
-                            if let Some(path) = value.as_str().filter(|s| !s.trim().is_empty()) {
-                                self.cite(idx, source, CitationKind::Data, path)?;
-                            } else {
-                                self.unresolved(
-                                    idx,
-                                    source,
-                                    Relation::MustRead,
-                                    &format!("[data] {key}"),
-                                )?;
-                            }
+                            self.cite(idx, source, CitationKind::Data, key, value)?;
                         }
                         continue;
                     }
@@ -1108,9 +1131,7 @@ impl Builder {
                             continue;
                         }
                     };
-                    for reference in strings(Some(child)) {
-                        self.cite(idx, source, kind, reference)?;
-                    }
+                    self.cite(idx, source, kind, name, child)?;
                 }
             }
             toml::Value::Array(items) => {
@@ -1301,10 +1322,7 @@ impl Builder {
         } in std::mem::take(&mut self.references)
         {
             check_cancelled()?;
-            let relation = match kind {
-                CitationKind::InheritFrom => Relation::InheritsFrom,
-                CitationKind::MustRead | CitationKind::Data => Relation::MustRead,
-            };
+            let relation = kind.relation();
             let Some(path) = resolve_path(
                 &self.arch,
                 roots,
@@ -1473,14 +1491,19 @@ struct CitationRoots<'a> {
 
 impl CitationRoots<'_> {
     fn anchored(&self, tail: &str) -> Option<String> {
+        // A second separator after the anchor makes the remainder rooted.
+        if tail.starts_with(std::path::is_separator) {
+            return None;
+        }
         // Select the physical layer before resolving parent components.
         if is_app_path(tail) {
             self.resolve(self.app.to_path_buf(), tail)
         } else {
-            self.resolve(
-                self.stack.to_path_buf(),
-                tail.strip_prefix("stack/").unwrap_or(tail),
-            )
+            let local = tail
+                .strip_prefix("stack")
+                .and_then(|rest| rest.strip_prefix(std::path::is_separator))
+                .unwrap_or(tail);
+            self.resolve(self.stack.to_path_buf(), local)
         }
     }
 
@@ -1525,34 +1548,34 @@ fn resolve_path(
     if reference.starts_with(['/', '\\']) {
         return None;
     }
-    // Match the checker's literal anchor before interpreting native data path separators.
+    // Match the checker's literal anchor before interpreting native path separators.
+    let anchored = reference.strip_prefix(".code-generation-config/");
+    let resolved = match anchored {
+        Some(tail) => roots.anchored(tail),
+        None => roots.relative(source, reference),
+    };
     if matches!(kind, CitationKind::Data) {
-        return match reference.strip_prefix(".code-generation-config/") {
-            Some(tail) => roots.anchored(tail),
-            None => roots.relative(source, reference),
-        }
-        .filter(|path| path.starts_with("product/"));
+        return resolved.filter(|path| path.starts_with("product/"));
     }
-    let reference = reference.replace('\\', "/");
-    if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
-        return roots.anchored(tail);
-    }
-    let relative = roots.relative(source, &reference);
-    if let Some(path) = &relative
-        && (arch.filtered_documents.contains(path) || arch.document_at(path).is_some())
+    if anchored.is_some()
+        || resolved.as_ref().is_some_and(|path| {
+            arch.filtered_documents.contains(path) || arch.document_at(path).is_some()
+        })
     {
-        return relative;
+        return resolved;
     }
-    if is_app_path(&reference)
-        || reference.starts_with("stack/")
-        || (!reference.starts_with('.') && reference.split('/').nth(1).is_some_and(is_content_dir))
+    let mut parts = reference.split(std::path::is_separator);
+    let first = parts.next()?;
+    if is_app_path(reference)
+        || first == "stack"
+        || (!reference.starts_with('.') && parts.next().is_some_and(is_content_dir))
     {
-        return roots.anchored(&reference);
+        return roots.anchored(reference);
     }
-    if reference.split('/').next().is_some_and(is_content_dir) {
-        return roots.resolve(roots.stack.join(target), &reference);
+    if is_content_dir(first) {
+        return roots.resolve(roots.stack.join(target), reference);
     }
-    relative
+    resolved
 }
 
 fn normalize_citation(mut path: PathBuf, tail: &str) -> Option<PathBuf> {

@@ -227,7 +227,7 @@ impl GraphCache {
             if let Some(i) = owner.document {
                 walk.visit(i, "", Declared, 0);
                 let node = &arch.graph[i];
-                if node.kind == Kind::FolderStructure {
+                if matches!(node.kind, Kind::FolderStructure | Kind::Template) {
                     walk.unexpanded_owners
                         .insert(arch.index[&key(Kind::Target, &node.target, "")]);
                 }

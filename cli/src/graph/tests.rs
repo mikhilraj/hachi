@@ -646,6 +646,129 @@ fn data_requires_product_files_even_when_must_read_accepts_other_documents() {
     }
 }
 
+const BASE_RULE: &str = "app/design-rules/common/base.toml";
+const PRICE_CONTRACT: &str = "product/contracts/billing/price.toml";
+
+fn assert_document_citations(text: &str, expected: &[&str], unresolved: usize) {
+    for folder in [
+        "design-rules",
+        "folder-structures",
+        "code-structures",
+        "comment-structures",
+    ] {
+        let repo = Repo::backend_and_app();
+        repo.write(&format!("stack/{BASE_RULE}"), "");
+        repo.write(PRICE_CONTRACT, "");
+        let source = format!("app/{folder}/item.toml");
+        repo.write(&format!("stack/{source}"), text);
+        let cache = GraphCache::default();
+        let path = format!(".code-generation-config/stack/{source}");
+        let review = bounded(
+            cache.check_file(&repo.0, &path, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        );
+        if unresolved == 0 {
+            assert_eq!(review["findings"], json!([]), "{text}: {review}");
+        } else {
+            assert_eq!(
+                review["findings"][0]["code"], "unresolved_rule",
+                "{text}: {review}"
+            );
+        }
+        assert_eq!(
+            review["warnings"].as_array().unwrap().len(),
+            unresolved,
+            "{text}: {review}"
+        );
+        let arch = cache.snapshot(&repo.0).unwrap();
+        let citations: Vec<_> = arch
+            .graph
+            .edges(arch.document_at(&source).unwrap())
+            .filter(|edge| {
+                edge.weight().provenance == Declared
+                    && matches!(
+                        edge.weight().relation,
+                        Relation::MustRead | Relation::InheritsFrom
+                    )
+            })
+            .map(|edge| arch.graph[edge.target()].path.as_str())
+            .collect();
+        assert_eq!(citations, expected, "{source}: {text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn document_citations_do_not_treat_backslashes_as_separators() {
+    for key in ["must_read", "inherit_from"] {
+        for reference in [
+            r".code-generation-config/stack/app/design-rules/common\base.toml",
+            r".code-generation-config\stack\app\design-rules\common\base.toml",
+            r"..\design-rules\common\base.toml",
+        ] {
+            assert_document_citations(&format!("{key}='{reference}'"), &[], 1);
+        }
+        assert_document_citations(
+            &format!("{key}='.code-generation-config/stack/{BASE_RULE}'"),
+            &[BASE_RULE],
+            0,
+        );
+    }
+    assert_document_citations(
+        r"data.price='.code-generation-config/product/contracts\billing\price.toml'",
+        &[],
+        1,
+    );
+}
+
+#[test]
+fn document_citations_reject_rooted_anchor_tails() {
+    for key in ["must_read", "data.price"] {
+        assert_document_citations(
+            &format!("{key}='.code-generation-config//../{PRICE_CONTRACT}'"),
+            &[],
+            1,
+        );
+        assert_document_citations(
+            &format!("{key}='.code-generation-config/stack/../{PRICE_CONTRACT}'"),
+            &[PRICE_CONTRACT],
+            0,
+        );
+    }
+    assert_document_citations(
+        &format!("inherit_from='.code-generation-config//{BASE_RULE}'"),
+        &[],
+        1,
+    );
+    assert_document_citations(
+        &format!("inherit_from='.code-generation-config/stack/../stack/{BASE_RULE}'"),
+        &[BASE_RULE],
+        0,
+    );
+}
+
+#[test]
+fn document_citations_report_non_strings_and_keep_valid_entries() {
+    for (key, destination) in [
+        ("must_read", BASE_RULE),
+        ("inherit_from", BASE_RULE),
+        ("data.price", PRICE_CONTRACT),
+    ] {
+        assert_document_citations(&format!("{key}=42"), &[], 1);
+        assert_document_citations(
+            &format!("{key}=[false, '.code-generation-config/{destination}', 42]"),
+            &[destination],
+            2,
+        );
+    }
+    assert_document_citations("data.price=[]", &[], 1);
+    assert_document_citations(
+        &format!("data.price=['.code-generation-config/{PRICE_CONTRACT}']"),
+        &[PRICE_CONTRACT],
+        1,
+    );
+}
+
 #[test]
 fn data_references_report_invalid_destinations_and_missing_metadata() {
     let repo = Repo::backend_and_app();
