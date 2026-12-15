@@ -1736,6 +1736,19 @@ class Dynamic implements Spec { read = Holder[read]; }"""
                 self.assertCountEqual([(f["kind"], f["context"]) for f in findings],
                                       [("K2", name + " conforms to Spec") for name in ("Bad", "Unknown", "Dynamic")])
 
+    def test_typescript_optional_brackets_require_a_known_callable(self):
+        code = """interface Spec { read(): void; }
+const Holder = { 0() {}, read() {}, data: 1, nested: { run() {} } };
+class Numeric implements Spec { read = Holder?.[0]; }
+class Named implements Spec { read = Holder?.["read"]; }
+class Chained implements Spec { read = (Holder)?.["nested"]?.run; }
+class Data implements Spec { read = Holder?.["data"]; }
+class Missing implements Spec { read = Holder?.[1]; }
+class Dynamic implements Spec { read = Holder?.[read]; }"""
+        findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+        self.assertCountEqual([(f["kind"], f["context"]) for f in findings],
+                              [("K2", name + " conforms to Spec") for name in ("Data", "Missing", "Dynamic")])
+
     def test_typescript_reexports_preserve_the_origin_through_each_hop(self):
         library = "export interface Spec { read(): void; } export function fn() {}"
         other = "export interface Spec { write(): void; } export const fn = 0;"
@@ -2089,6 +2102,18 @@ import {{ Remote as Imported }} from "./example-0";"""
                     self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                      [] if prefix else [("K1", "MissingType", "export")])
 
+    def test_typescript_only_default_expressions_can_export_platform_globals(self):
+        allow = """[language.typescript.platform]
+reason = "Platform globals"
+names = ["Uint8Array", "TextEncoder", "Math", "Infinity"]"""
+        expressions = ("Uint8Array", "(TextEncoder)", "((Math))", "Infinity", "(MissingType)")
+        snippets = [f"export default {expr};" for expr in expressions]
+        snippets.append("export { Uint8Array, TextEncoder as default };")
+        findings, stats = self.scan_targets("typescript", "source", (), snippets, "", allow)
+        self.assertEqual(stats["accepted_kinds"].get("allow"), 4)
+        self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                              [("K1", name, "export") for name in ("MissingType", "Uint8Array", "TextEncoder")])
+
     def test_typescript_erased_candidates_disagree_with_runtime_exports(self):
         provider = "export function fn() {} export class Base { read() {} }"
         for other in ('export type { fn, Base } from "./example-0";',
@@ -2434,7 +2459,8 @@ Param();"""
 
     def test_typescript_numeric_literal_keys_match_by_property_name(self):
         for required, provided in (("0", "[0]"), ("0", '"0"'), ('"0"', "0x0"), ("[0]", "0.0"), ("0.0", '"0"'),
-                                   ("0b1010", "[1_0]"), ('"0.5"', ".5")):
+                                   ("0b1010", "[1_0]"), ('"0.5"', ".5"), ("[(0)]", '"0"'), ("[-1]", '"-1"'),
+                                   ('"-1"', "[-1]"), ("[+1]", "1"), ("[(-0)]", "0"), ("[-(0xA)]", '[("-10")]')):
             with self.subTest(required=required, provided=provided):
                 code = f"""interface Spec {{ {required}(): void; }}
 class Good implements Spec {{ {provided}() {{}} }}
@@ -3027,6 +3053,98 @@ outer()
 Factory()"""
         self.assertEqual(check_config._decl_type_uses(code, "python"),
                          [("Factory", 6, "ctor"), ("Factory", 12, "ctor")])
+
+    def test_python_direct_calls_resolve_later_enclosing_declarations(self):
+        code = """def install():
+    global Factory
+    def Factory(): pass
+def outer():
+    def inner():
+        install()
+        Factory()
+    def install(): pass
+    inner()
+outer()"""
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [("Factory", 6, "ctor")])
+        code = """def outer():
+    def inner():
+        install()
+        Factory()
+    def install():
+        global Factory
+        def Factory(): pass
+    inner()
+outer()
+Factory()"""
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [])
+
+    def test_python_forward_calls_propagate_effects_through_long_chains(self):
+        depth = 300
+        calls = [f"def step{i}(): step{i + 1}()" for i in range(depth)]
+        code = "\n".join(calls) + f"""
+def step{depth}():
+    global Factory
+    def Factory(): pass
+Factory()
+step0()
+Factory()"""
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [("Factory", depth + 3, "ctor")])
+
+    def test_python_later_locals_own_nonlocal_writes_and_deletions(self):
+        for binding in ("Factory = None", "import pathlib as Factory"):
+            with self.subTest(binding=binding):
+                code = f"""def outer():
+    def install():
+        nonlocal Factory
+        def Factory(): pass
+    install()
+    Factory()
+    {binding}
+outer()
+Factory()"""
+                self.assertEqual(check_config._decl_type_uses(code, "python"), [("Factory", 8, "ctor")])
+        code = """import pathlib as Fault
+def outer():
+    def wipe():
+        nonlocal Fault
+        import pathlib as Fault
+        del Fault
+    wipe()
+    Fault.Path()
+    import pathlib as Fault
+    Fault.Path()
+outer()
+Fault.Path()"""
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [("Fault", 7, "receiver")])
+
+    def test_python_comprehension_effects_require_guaranteed_iteration(self):
+        for expression, eager in (
+            ("[change() for _ in (1,)]", True),
+            ("{change() for _ in [1]}", True),
+            ("{k: change() for k in {1}}", True),
+            ("{change(): k for k in {1: 2}}", True),
+            ("[change() for _ in 'x']", True),
+            ("[change() for i in [1] for j in (2,)]", True),
+            ("(change() for _ in (1,))", False),
+            ("[change() for _ in []]", False),
+            ("[change() for _ in b'']", False),
+            ("{change() for _ in values}", False),
+            ("[change() for _ in (1,) if flag]", False),
+            ("[change() for i in [1] for j in ()]", False),
+            ("[change() for i in [*values]]", False),
+            ("[change() for k in {**mapping}]", False),
+        ):
+            with self.subTest(expression=expression):
+                code = f"""import pathlib as Fault
+def change():
+    global Fault, Factory
+    del Fault
+    def Factory(): pass
+{expression}
+Fault.Path()
+Factory()"""
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [("Fault", 6, "receiver")] if eager else [("Factory", 7, "ctor")])
 
     def test_python_transitive_nonlocal_effects_reach_the_binding_owner(self):
         for deletion in ("del Fault", "try: 1 / 0\n            except Exception as Fault: pass"):
