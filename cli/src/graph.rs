@@ -6,7 +6,8 @@ use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::{EdgeFiltered, EdgeRef};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "graph/diff.rs"]
 mod diff;
@@ -14,6 +15,8 @@ mod diff;
 mod impact;
 #[path = "graph/output.rs"]
 mod output;
+#[path = "graph/resources.rs"]
+mod resources;
 #[path = "graph/review.rs"]
 mod review;
 pub(crate) use impact::ImpactFilter;
@@ -47,7 +50,13 @@ pub fn task_pack(repo_dir: &Path, filter: &TaskPackFilter<'_>, offline: bool) ->
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct GraphCache(Mutex<Option<Cached>>);
+pub(crate) struct GraphCache {
+    cached: Mutex<Option<Cached>>,
+    // Resource reads never wait for filesystem validation or a new compilation.
+    snapshots: Mutex<VecDeque<Arc<ArchGraph>>>,
+}
+
+const MAX_SNAPSHOTS: usize = 8;
 
 #[derive(Debug)]
 struct Cached {
@@ -79,7 +88,7 @@ impl GraphCache {
             files.push(path_components(&normalize_relative_input(file)?).join("/"));
         }
         let (graph, hit) = self.load(&resolved, offline)?;
-        graph.pack(&repo.to_string_lossy(), filter, &files, hit)
+        graph.pack(filter, &files, hit)
     }
 
     // These queries are rooted at the supplied directory, even within a larger checkout.
@@ -96,7 +105,7 @@ impl GraphCache {
         let repo = &resolved.repo_root;
         // One bounded slot shared by all the session's worker snapshots. Never
         // retain the pin's shared lease while the session is idle.
-        let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
         check_cancelled()?;
         let (graph, hit) = if let Some(entry) = cached.as_ref()
             && entry.repo == *repo
@@ -119,7 +128,24 @@ impl GraphCache {
             });
             (graph, false)
         };
+        // Register at the common load point, before another worker can replace
+        // the cache slot. Only immutable graph data survives invalidation.
+        let mut snapshots = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        snapshots.retain(|g| g.snapshot_id != graph.snapshot_id);
+        if snapshots.len() == MAX_SNAPSHOTS {
+            snapshots.pop_front();
+        }
+        snapshots.push_back(graph.clone());
         Ok((graph, hit))
+    }
+
+    pub(crate) fn snapshots(&self) -> Vec<Arc<ArchGraph>> {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 
@@ -234,11 +260,13 @@ struct GraphEdge {
     provenance: EdgeProvenance,
 }
 
-struct ArchGraph {
+pub(crate) struct ArchGraph {
     graph: DiGraph<GraphNode, GraphEdge>,
     index: BTreeMap<String, NodeIndex>,
     scope: ProductScope,
-    snapshot_id: String,
+    pub(crate) snapshot_id: String,
+    repo_dir: String,
+    contract_resources: OnceLock<BTreeMap<String, NodeIndex>>,
     inherit_cycles: usize,
     warnings: Vec<String>,
 }
@@ -359,6 +387,8 @@ impl ArchGraph {
                 index: BTreeMap::new(),
                 scope,
                 snapshot_id: String::new(),
+                repo_dir: ctx.resolved.repo_root.to_string_lossy().into_owned(),
+                contract_resources: OnceLock::new(),
                 inherit_cycles: 0,
                 warnings: Vec::new(),
             },

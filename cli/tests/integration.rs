@@ -2650,7 +2650,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
 
     // 3. Unknown method -> -32601.
     let unk = handle_message(
-        &json!({ "jsonrpc": "2.0", "id": "unk-1", "method": "resources/list" }),
+        &json!({ "jsonrpc": "2.0", "id": "unk-1", "method": "resources/unknown" }),
         true,
     )
     .expect("unknown method");
@@ -7312,7 +7312,14 @@ fn relative_repo_paths_and_unissued_cursors_are_invalid_params() {
 #[test]
 fn explicit_null_params_are_invalid_params() {
     let mut server = initialized_server(true);
-    for method in ["tools/list", "tools/call", "ping"] {
+    for method in [
+        "tools/list",
+        "tools/call",
+        "resources/list",
+        "resources/templates/list",
+        "resources/read",
+        "ping",
+    ] {
         let resp = server
             .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": null }))
             .expect("response");
@@ -7343,7 +7350,13 @@ fn explicit_null_params_are_invalid_params() {
 fn the_session_lifecycle_is_enforced() {
     // Before `initialize`, only `ping` is answered.
     let mut server = hachi::mcp::McpServer::new(true);
-    for method in ["tools/list", "tools/call"] {
+    for method in [
+        "tools/list",
+        "tools/call",
+        "resources/list",
+        "resources/templates/list",
+        "resources/read",
+    ] {
         let resp = server
             .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": {} }))
             .expect("response");
@@ -7354,7 +7367,7 @@ fn the_session_lifecycle_is_enforced() {
         .expect("ping");
     assert!(ping.get("result").is_some(), "{ping}");
     let unknown = server
-        .handle_message(&json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }))
+        .handle_message(&json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/unknown" }))
         .expect("unknown");
     assert_eq!(unknown["error"]["code"], -32601, "{unknown}");
 
@@ -11647,6 +11660,7 @@ fn task_pack_protocol_validation_and_cache_across_stdio_workers() {
             json!({"repo_dir":repo,"task":"test","target":"inactive"}),
         );
         assert_eq!(bad["result"]["isError"], true);
+        assert!(bad["result"].get("structuredContent").is_none());
         session.finish();
     }
 }
@@ -11657,6 +11671,7 @@ fn task_pack_library_size_precedence_and_file_ownership() {
     let mut session = McpSession::spawn(|_| {});
     let full = session.call("hachi_list_rules", json!({"repo_path":repo}));
     let rules = tool_payload(&full);
+    assert!(full["result"].get("structuredContent").is_none());
     assert_eq!(rules["has_more"], false);
     let result = session.call(
         "hachi_task_pack",
@@ -11760,6 +11775,7 @@ fn graph_review_protocol_revisions_and_strict_validation() {
     write_legacy_app(repo, &[]);
     run_git(repo, &["init", "-q"]);
     let cases = [
+        ("hachi_task_pack", json!({"repo_dir":repo,"task":"review"})),
         (
             "hachi_check_file",
             json!({"repo_dir":repo,"path":"rust-backend/file.rs"}),
@@ -11776,11 +11792,38 @@ fn graph_review_protocol_revisions_and_strict_validation() {
             json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":init_params(version)}),
         );
         assert_eq!(init["result"]["protocolVersion"], version);
+        assert_eq!(init["result"]["capabilities"]["resources"], json!({}));
+        let structured = matches!(version, "2025-11-25" | "2025-06-18");
+        let templates = session
+            .request(json!({"jsonrpc":"2.0","id":"templates","method":"resources/templates/list"}));
+        let templates = templates["result"]["resourceTemplates"].as_array().unwrap();
+        assert_eq!(templates.len(), 3);
+        for suffix in ["summary", "target/{target}", "contract/{contract}"] {
+            let uri = format!("hachi://snapshot/{{snapshot_id}}/{suffix}");
+            assert!(
+                templates
+                    .iter()
+                    .any(|t| t["uriTemplate"] == uri && t["mimeType"] == "application/json")
+            );
+        }
+        let resources = json!({"jsonrpc":"2.0","id":"resources","method":"resources/list"});
+        assert_eq!(
+            session.request(resources.clone())["result"]["resources"],
+            json!([])
+        );
         let list = session.request(json!({"jsonrpc":"2.0","id":"list","method":"tools/list"}));
         let tools = list["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 11);
+        assert_eq!(
+            tools
+                .iter()
+                .filter(|t| t.get("outputSchema").is_some())
+                .count(),
+            if structured { 4 } else { 0 }
+        );
         let invalid = |session: &mut McpSession, name: &str, args: Value| {
             let resp = session.call(name, args.clone());
+            assert!(resp["result"].get("structuredContent").is_none());
             if version == "2025-11-25" {
                 assert_eq!(resp["result"]["isError"], true, "{name} {args} {resp}");
             } else {
@@ -11803,10 +11846,53 @@ fn graph_review_protocol_revisions_and_strict_validation() {
                 &payload["snapshot_id"]
             );
             assert_eq!(payload["budget"]["used_bytes"], tool_text(&resp).len());
-            assert_eq!(
-                tool_text(&resp),
-                tool_text(&session.call(name, args.clone()))
+            if structured {
+                assert_eq!(resp["result"]["structuredContent"], payload);
+                let output = &definition["outputSchema"];
+                assert_eq!(output["type"], "object");
+                let properties = output["properties"].as_object().unwrap();
+                assert_eq!(properties.len(), payload.as_object().unwrap().len());
+                for (key, value) in payload.as_object().unwrap() {
+                    let field = &properties[key];
+                    assert!(field["description"].is_string());
+                    assert!(output["required"].as_array().unwrap().contains(&json!(key)));
+                    match field["type"].as_str() {
+                        Some("string") => assert!(value.is_string()),
+                        Some("boolean") => assert!(value.is_boolean()),
+                        Some("array") => assert!(value.is_array()),
+                        Some("object") => assert!(value.is_object()),
+                        _ => {
+                            assert_eq!(key, "base_ref");
+                            assert_eq!(field["type"], json!(["string", "null"]));
+                            assert!(value.is_null());
+                        }
+                    }
+                }
+            } else {
+                assert!(resp["result"].get("structuredContent").is_none());
+            }
+            let inventory = session.request(resources.clone());
+            let entries = inventory["result"]["resources"].as_array().unwrap();
+            assert_eq!(entries.len(), 3);
+            let uri = format!(
+                "hachi://snapshot/{}/summary",
+                payload["snapshot_id"].as_str().unwrap()
             );
+            assert_eq!(entries[0]["uri"], uri);
+            let summary = session.request(
+                json!({"jsonrpc":"2.0","id":"read","method":"resources/read","params":{"uri":uri}}),
+            );
+            assert_eq!(
+                resource_payload(&summary, &uri)["snapshot_id"],
+                payload["snapshot_id"]
+            );
+            let warm = session.call(name, args.clone());
+            if *name == "hachi_task_pack" {
+                assert_eq!(tool_payload(&warm)["graph_stats"]["cache_hit"], true);
+            } else {
+                assert_eq!(tool_text(&resp), tool_text(&warm));
+            }
+            assert_eq!(inventory, session.request(resources.clone()));
             for (key, bad) in [
                 ("repo_dir", json!(".")),
                 ("unknown", json!(true)),
@@ -12078,4 +12164,226 @@ fn review_diff_keeps_summary_for_large_diffs_and_disables_external_filters() {
     assert!(value["warnings"].to_string().contains("clean filters"));
     assert!(!repo.join("filter-ran").exists());
     session.finish();
+}
+
+fn resource_payload(response: &Value, uri: &str) -> Value {
+    let contents = response["result"]["contents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{response}"));
+    assert_eq!(contents.len(), 1);
+    assert_eq!(contents[0]["uri"], uri);
+    assert_eq!(contents[0]["mimeType"], "application/json");
+    let text = contents[0]["text"].as_str().unwrap();
+    assert!(text.len() <= hachi::mcp::MAX_TOOL_RESULT_BYTES);
+    serde_json::from_str(text).unwrap()
+}
+
+#[test]
+fn resources_are_session_local_immutable_and_evicted_across_graph_tools() {
+    let temp = TempDir::new("resource-eviction");
+    let repo = temp.path();
+    write_legacy_app(repo, &[]);
+    run_git(repo, &["init", "-q"]);
+    let contract = repo.join(".code-generation-config/product/contracts/routes.toml");
+    let cases = [
+        ("hachi_task_pack", json!({"repo_dir":repo,"task":"routes"})),
+        (
+            "hachi_check_file",
+            json!({"repo_dir":repo,"path":"src/lib.rs"}),
+        ),
+        ("hachi_review_diff", json!({"repo_dir":repo})),
+        (
+            "hachi_impact",
+            json!({"repo_dir":repo,"target":"rust-backend"}),
+        ),
+    ];
+    let mut session = McpSession::spawn(|_| {});
+    let list = json!({"jsonrpc":"2.0","id":"list","method":"resources/list"});
+    let read = |uri: &str| json!({"jsonrpc":"2.0","id":"read","method":"resources/read","params":{"uri":uri}});
+    let mut uris = Vec::new();
+    for i in 0..9 {
+        write_file(
+            &contract,
+            &format!("id = 'prêt #{i}'\nproducer='rust-backend'\nconsumer='_cross_target'\n"),
+        );
+        let (name, args) = &cases[i % cases.len()];
+        let payload = tool_payload(&session.call(name, args.clone()));
+        let id = payload["snapshot_id"].as_str().unwrap();
+        let uri = format!("hachi://snapshot/{id}/contract/pr%C3%AAt%20%23{i}");
+        let inventory = session.request(list.clone());
+        let entries = inventory["result"]["resources"].as_array().unwrap();
+        assert_eq!(entries.len(), (i + 1).min(8) * 4);
+        let listed: Vec<_> = entries
+            .iter()
+            .map(|entry| entry["uri"].as_str().unwrap())
+            .collect();
+        assert!(listed.windows(2).all(|w| w[0] < w[1]));
+        assert!(listed.contains(&uri.as_str()));
+        assert_eq!(inventory, session.request(list.clone()));
+        uris.push(uri);
+    }
+    // Reads must work after the underlying declaration disappears.
+    fs::remove_file(contract).unwrap();
+    assert_eq!(session.request(read(&uris[0]))["error"]["code"], -32002);
+    for (i, uri) in uris.iter().enumerate().skip(1) {
+        let value = resource_payload(&session.request(read(uri)), uri);
+        assert_eq!(value["id"], format!("prêt #{i}"));
+        assert_eq!(value["path"], "product/contracts/routes.toml");
+        assert_eq!(value["producers"], json!(["rust-backend"]));
+        assert_eq!(value["consumers"], json!(["_cross_target"]));
+        assert_eq!(value["provenance"], "declared");
+    }
+    let mut other = initialized_server(true);
+    assert_eq!(
+        other.handle_message(&list).unwrap()["result"]["resources"],
+        json!([])
+    );
+    assert_eq!(
+        other.handle_message(&read(&uris[1])).unwrap()["error"]["code"],
+        -32002
+    );
+    session.finish();
+}
+
+#[test]
+fn resource_errors_distinguish_bad_uris_from_unknown_names() {
+    let mut server = initialized_server(true);
+    let mut request = |params: Value| {
+        server
+            .handle_message(&json!({
+                "jsonrpc":"2.0","id":"read","method":"resources/read","params":params
+            }))
+            .unwrap()
+    };
+    for params in [
+        Value::Null,
+        json!({}),
+        json!({"uri":false}),
+        json!({"uri":null}),
+    ] {
+        assert_eq!(request(params)["error"]["code"], -32602);
+    }
+    for uri in [
+        "",
+        "file:///tmp/file",
+        "hachi://wrong/id/summary",
+        "hachi://snapshot/",
+        "hachi://snapshot/id/summary/",
+        "hachi://snapshot/id/unknown",
+        "hachi://snapshot/id/target",
+        "hachi://snapshot/id/contract/a/b",
+        "hachi://snapshot/id/summary?x",
+        "hachi://snapshot/id/summary#x",
+        "hachi://snapshot/../summary",
+        "hachi://snapshot/id/target/%2e%2e",
+        "hachi://snapshot/id/target/a%2Fb",
+        "hachi://snapshot/id/contract/%FF",
+        "hachi://snapshot/id/contract/a%00b",
+        "hachi://snapshot/id/target/%2",
+    ] {
+        assert_eq!(
+            request(json!({"uri":uri}))["error"]["code"],
+            -32602,
+            "{uri}"
+        );
+    }
+    assert_eq!(
+        request(json!({"uri":"hachi://snapshot/missing/summary"}))["error"]["code"],
+        -32002
+    );
+    let missing = server
+        .handle_message(&json!({"jsonrpc":"2.0","id":1,"method":"resources/read"}))
+        .unwrap();
+    assert_eq!(missing["error"]["code"], -32602);
+}
+
+#[test]
+fn library_snapshot_resources_over_serve_io() {
+    let repo = real_stack_root().join("examples/library");
+    let (requests, mut client) = std::io::pipe().unwrap();
+    let (responses, writer) = std::io::pipe().unwrap();
+    let server = std::thread::spawn(move || {
+        hachi::mcp::McpServer::new(true)
+            .serve_io(BufReader::new(requests), writer)
+            .unwrap();
+    });
+    let mut reader = BufReader::new(responses);
+    let mut request = |method: &str, params: Value| {
+        let frame = json!({"jsonrpc":"2.0","method":method,"id":method,"params":params});
+        writeln!(client, "{frame}").unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.len() <= hachi::mcp::MAX_RESPONSE_BYTES + 1);
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], method);
+        response
+    };
+    let init = request("initialize", init_params("2025-11-25"));
+    assert_eq!(init["result"]["capabilities"]["resources"], json!({}));
+    let result = request(
+        "tools/call",
+        json!({"name":"hachi_task_pack","arguments":{
+            "repo_dir":repo,"task":"add overdue loan reminder endpoint in rust-backend"
+        }}),
+    );
+    let pack = tool_payload(&result);
+    assert_eq!(result["result"]["structuredContent"], pack);
+    let snapshot = pack["snapshot_id"].as_str().unwrap();
+    let prefix = format!("hachi://snapshot/{snapshot}");
+    let inventory = request("resources/list", json!({}));
+    let entries = inventory["result"]["resources"].as_array().unwrap();
+    let mut read = |suffix: &str| {
+        let uri = format!("{prefix}/{suffix}");
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["uri"] == uri && e["mimeType"] == "application/json")
+        );
+        resource_payload(&request("resources/read", json!({"uri":uri})), &uri)
+    };
+    let summary = read("summary");
+    assert_eq!(summary["snapshot_id"], snapshot);
+    assert_eq!(summary["repo_dir"], json!(repo.canonicalize().unwrap()));
+    for key in ["nodes", "edges", "inherit_cycles"] {
+        assert_eq!(summary[key], pack["graph_stats"][key]);
+    }
+    let targets = summary["active_targets"].as_array().unwrap();
+    let contracts = summary["contracts"].as_array().unwrap();
+    assert_eq!(entries.len(), 1 + targets.len() + contracts.len());
+    for target in targets {
+        let name = target.as_str().unwrap();
+        let view = read(&format!("target/{name}"));
+        assert_eq!(view["target"], name);
+        assert_eq!(view["precedence"][0], "_cross_target");
+        if name == "rust-backend" {
+            assert_eq!(view["rules"][0]["target"], "_cross_target");
+            assert!(!view["templates"].as_array().unwrap().is_empty());
+            assert!(view["compliance_count"].as_u64().unwrap() > 0);
+        }
+    }
+    for contract in contracts {
+        let name = contract.as_str().unwrap();
+        let view = read(&format!("contract/{name}"));
+        assert_eq!(view["id"], name);
+        assert_eq!(view["path"], format!("product/contracts/{name}.toml"));
+        assert!(!view["bindings"].as_array().unwrap().is_empty());
+    }
+    eprintln!(
+        "library: {} resources, {} targets, {} contracts, {} nodes, {} edges, {} bytes of matching tool JSON",
+        entries.len(),
+        targets.len(),
+        contracts.len(),
+        summary["nodes"],
+        summary["edges"],
+        tool_text(&result).len()
+    );
+    for suffix in ["target/inactive", "contract/unknown"] {
+        let response = request(
+            "resources/read",
+            json!({"uri":format!("{prefix}/{suffix}")}),
+        );
+        assert_eq!(response["error"]["code"], -32002);
+    }
+    drop(client);
+    server.join().unwrap();
 }

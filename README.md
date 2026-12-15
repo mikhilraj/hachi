@@ -91,7 +91,7 @@ hachi upgrade <tag>
 
 ### 3. Connect Your Coding Agent (`hachi mcp`)
 
-Register `hachi mcp` once per coding-agent tool; every query resolves the consumer repository's active pin via `repo_path`:
+Register `hachi mcp` once per client. Each tool takes an absolute repository path through `repo_path` or, for the four graph tools, `repo_dir`.
 
 ```sh
 # Claude Code (user scope, or use `-s project` for team .mcp.json)
@@ -169,6 +169,20 @@ args = ["mcp"]
 | `hachi_run_gates` | No | Runs `todo`, `check`, `boundaries`, `module-files`, or `rename-check` against `repo_path` |
 
 The four graph tools take an absolute `repo_dir` and use a local stack or an already cached pin. Their compact JSON defaults to 16,384 bytes. Set `max_bytes` from 1,024 to 65,536 and check `budget.truncated` for omissions. Working-tree status preserves Git’s two columns for staged and unstaged changes. Branch status uses Git’s name-status codes.
+
+On MCP `2025-06-18` and `2025-11-25`, `tools/list` includes an `outputSchema` for each graph tool. Successful calls return the same JSON object in `structuredContent` and as text in `content`. Earlier revisions return text only.
+
+All four revisions support read-only JSON resources. Call a graph tool, then use `resources/list` to discover concrete URIs or `resources/templates/list` to see the templates. Pass a listed URI to `resources/read` and parse `contents[0].text` as JSON.
+
+| URI template | Contents |
+|---|---|
+| `hachi://snapshot/{snapshot_id}/summary` | Repository, active targets, graph counts, warnings and contract names |
+| `hachi://snapshot/{snapshot_id}/target/{target}` | Modules, applicable rules and templates in `_cross_target` precedence order, compliance count and declared contracts |
+| `hachi://snapshot/{snapshot_id}/contract/{contract}` | Contract ID, path, producers, consumers and binding provenance |
+
+The session keeps the eight most recently used distinct graph snapshots in memory. Resource reads use the saved graph even if files change. Run a graph tool again to load the current files. Identical graphs share a content-based ID, and the summary shows the most recently loaded repository.
+
+For large inventories, pass `nextCursor` back as `cursor` to get the next page. Use the listed URIs directly. Duplicate, oversized or unsafe contract IDs can have short aliases such as `~1`. The contract resource includes the original ID and path.
 
 - Client setup, cache locks, offline mode (`HACHI_OFFLINE=1`), and security guarantees: [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md)
 - Reusable coding-agent workflow skill: [`skills/hachi/SKILL.md`](skills/hachi/SKILL.md)

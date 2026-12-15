@@ -14,6 +14,8 @@ use crate::graph::{DEFAULT_BYTES, GraphCache, ImpactFilter, MAX_BYTES, MIN_BYTES
 use crate::proc::CancelScope;
 use crate::query;
 
+mod resources;
+
 /// Most tool calls that may run at once. One more is refused with a JSON-RPC error instead of
 /// starting another thread. A batch that runs tools counts as one slot and executes its members
 /// one after another.
@@ -377,16 +379,6 @@ impl McpServer {
         // Per JSON-RPC 2.0, notifications omit `id` and never receive a response.
         let id = raw_id.cloned()?;
 
-        // Before `initialize` only `ping` is answered (MCP lifecycle); an unknown method is still
-        // reported as unknown.
-        if self.protocol_version.is_none() && matches!(method, "tools/list" | "tools/call") {
-            return Some(jsonrpc_error(
-                id,
-                SERVER_NOT_INITIALIZED,
-                &format!("server not initialized: send 'initialize' before '{method}'"),
-            ));
-        }
-
         match method {
             "initialize" => {
                 // The negotiated revision holds for the whole session.
@@ -416,6 +408,7 @@ impl McpServer {
                     json!({
                         "protocolVersion": negotiated,
                         "capabilities": {
+                            "resources": {},
                             "tools": {
                                 "listChanged": false
                             }
@@ -434,31 +427,36 @@ impl McpServer {
                 }
                 Some(jsonrpc_ok(id, json!({})))
             }
-            "tools/list" => {
+            "tools/list"
+            | "tools/call"
+            | "resources/templates/list"
+            | "resources/list"
+            | "resources/read" => {
+                if self.protocol_version.is_none() {
+                    return Some(jsonrpc_error(
+                        id,
+                        SERVER_NOT_INITIALIZED,
+                        &format!("server not initialized: send 'initialize' before '{method}'"),
+                    ));
+                }
                 let params = match extract_object_params(msg.get("params")) {
                     Ok(params) => params,
                     Err(msg) => return Some(jsonrpc_error(id, -32602, msg)),
                 };
-                // Every tool fits in one page and no continuation cursor is ever issued, so any
-                // cursor a client sends is one this server did not issue.
-                if params.contains_key("cursor") {
-                    return Some(jsonrpc_error(
+                match method {
+                    "tools/call" => self.answer_tool_call(id, params, flag),
+                    "resources/read" => Some(self.read_resource(id, params)),
+                    "resources/list" => Some(self.list_resources(id, params)),
+                    _ if params.contains_key("cursor") => Some(jsonrpc_error(
                         id,
                         -32602,
-                        "invalid params: unknown cursor (tools/list returns every tool in one page and issues no cursor)",
-                    ));
+                        &format!(
+                            "invalid params: unknown cursor ({method} returns one page and issues no cursor)"
+                        ),
+                    )),
+                    "resources/templates/list" => Some(jsonrpc_ok(id, resources::templates())),
+                    _ => Some(jsonrpc_ok(id, json!({"tools": self.list_tools()}))),
                 }
-                Some(jsonrpc_ok(
-                    id,
-                    json!({ "tools": tool_definitions(self.offline) }),
-                ))
-            }
-            "tools/call" => {
-                let params_obj = match extract_object_params(msg.get("params")) {
-                    Ok(m) => m,
-                    Err(msg) => return Some(jsonrpc_error(id, -32602, msg)),
-                };
-                self.answer_tool_call(id, params_obj, flag)
             }
             _ => Some(jsonrpc_error(
                 id,
@@ -466,6 +464,18 @@ impl McpServer {
                 &format!("method not found: {method}"),
             )),
         }
+    }
+
+    fn list_tools(&self) -> Value {
+        let mut tools = tool_definitions(self.offline);
+        if self.structured_output() {
+            for tool in tools.as_array_mut().unwrap() {
+                if let Some(schema) = output_schema(tool["name"].as_str().unwrap()) {
+                    tool["outputSchema"] = schema;
+                }
+            }
+        }
+        tools
     }
 
     /// Validate `tools/call` params. `Err` is the JSON-RPC response for a request that must not
@@ -536,22 +546,34 @@ impl McpServer {
         if flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
             return None;
         }
-        self.tool_response(id, outcome)
+        self.tool_response(id, name, outcome)
+    }
+
+    fn structured_output(&self) -> bool {
+        matches!(self.protocol_version, Some("2025-06-18" | "2025-11-25"))
     }
 
     fn tool_response(
         &self,
         id: Value,
+        name: &str,
         outcome: std::result::Result<ToolBody, ToolCallError>,
     ) -> Option<Value> {
         Some(match outcome {
-            Ok(body) => jsonrpc_ok(
-                id,
-                json!({
+            Ok(body) => {
+                let mut result = json!({
                     "content": [{ "type": "text", "text": body.text }],
                     "isError": body.is_error
-                }),
-            ),
+                });
+                if self.structured_output() && !body.is_error && graph_fields(name).is_some() {
+                    // Parse the exact budgeted text so truncation and counters agree.
+                    let Ok(value @ Value::Object(_)) = serde_json::from_str(&body.text) else {
+                        return Some(jsonrpc_error(id, -32603, "invalid graph result"));
+                    };
+                    result["structuredContent"] = value;
+                }
+                jsonrpc_ok(id, result)
+            }
             Err(ToolCallError::InvalidParams(msg)) => self.known_tool_validation_error(id, msg),
             Err(ToolCallError::Internal(msg)) => jsonrpc_error(id, -32603, &msg),
             Err(ToolCallError::ToolError(HachiError::Cancelled)) => return None,
@@ -588,10 +610,7 @@ impl McpServer {
         // `repo_path` selects the repository, so it is used byte-for-byte as given: trimming
         // would silently redirect `consumer ` to its sibling `consumer`. It must be absolute, as
         // advertised: a relative path would resolve against this server's working directory.
-        let repo_key = if matches!(
-            name,
-            "hachi_task_pack" | "hachi_check_file" | "hachi_review_diff" | "hachi_impact"
-        ) {
+        let repo_key = if graph_fields(name).is_some() {
             "repo_dir"
         } else {
             "repo_path"
@@ -1898,6 +1917,90 @@ fn allowed_keys_for_tool(name: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Tool-specific top-level graph fields, shared by schema and response negotiation.
+fn graph_fields(name: &str) -> Option<&'static [(&'static str, &'static str, &'static str)]> {
+    Some(match name {
+        "hachi_task_pack" => &[
+            ("targets", "array", "Selected targets in precedence order."),
+            ("rules", "array", "Ranked rule summaries and paths."),
+            ("templates", "array", "Relevant template paths."),
+            ("compliance", "array", "Matching checklist rows."),
+            ("contracts", "array", "Relevant contracts and their owners."),
+            (
+                "graph_stats",
+                "object",
+                "Node, edge and cycle counts and cache status.",
+            ),
+        ],
+        "hachi_check_file" => &[
+            ("path", "string", "Repository-relative file path."),
+            ("exists", "boolean", "Whether the file exists."),
+            ("ownership", "object", "Owning targets, layer and evidence."),
+            ("findings", "array", "File diagnostics."),
+            ("rules", "array", "Applicable rule pointers."),
+            ("templates", "array", "Applicable template paths."),
+            ("compliance", "array", "Relevant checklist rows."),
+        ],
+        "hachi_review_diff" => &[
+            (
+                "base_ref",
+                "string",
+                "Comparison ref, null for working tree changes.",
+            ),
+            ("mode", "string", "working_tree or base_ref."),
+            ("changed_files", "array", "Git paths, status and ownership."),
+            (
+                "affected_targets",
+                "array",
+                "Targets affected by the changes.",
+            ),
+            ("findings", "array", "Change diagnostics."),
+            ("rules", "array", "Applicable rule pointers."),
+            ("compliance", "array", "Relevant checklist rows."),
+            ("recommended_gates", "array", "Suggested mechanical checks."),
+        ],
+        "hachi_impact" => &[
+            ("seeds", "array", "Starting paths and targets."),
+            (
+                "affected_targets",
+                "array",
+                "Reached targets and their roles.",
+            ),
+            ("affected_contracts", "array", "Reached product contracts."),
+            ("affected_rules", "array", "Reached design rules."),
+            ("affected_templates", "array", "Reached templates."),
+            (
+                "declared_impacts",
+                "array",
+                "Declared and derived dependencies.",
+            ),
+            ("advisory_impacts", "array", "Inferred dependencies."),
+            ("recommended_gates", "array", "Suggested mechanical checks."),
+        ],
+        _ => return None,
+    })
+}
+
+fn output_schema(name: &str) -> Option<Value> {
+    let fields = graph_fields(name)?;
+    let mut properties = json!({
+        "snapshot_id":{"type":"string","description":"Content identifier for session snapshot resources."},
+        "repo_dir":{"type":"string","description":"Repository directory."},
+        "warnings":{"type":"array","description":"Graph and query diagnostics."},
+        "budget":{"type":"object","description":"Compact JSON byte limit, usage and truncation status."}
+    });
+    for &(field, kind, description) in fields {
+        let ty = if field == "base_ref" {
+            json!([kind, "null"])
+        } else {
+            json!(kind)
+        };
+        properties[field] = json!({"type":ty,"description":description});
+    }
+    let required: Vec<_> = properties.as_object()?.keys().collect();
+    Some(json!({"type":"object","properties":properties,"required":required}))
+}
+
 /// JSON Schema definitions for all eleven MCP tools exposed by `hachi mcp`.
 ///
 /// `offline` is the server's cache mode: an offline server never contacts a git remote.
@@ -2161,11 +2264,11 @@ pub fn tool_definitions(offline: bool) -> Value {
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result
-    })
+    // Move potentially large resource and structured tool payloads into the envelope.
+    let mut response = json!({"jsonrpc": "2.0"});
+    response["id"] = id;
+    response["result"] = result;
+    response
 }
 
 fn jsonrpc_error(id: Value, err_num: i64, message: &str) -> Value {

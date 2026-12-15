@@ -1,6 +1,6 @@
 use super::*;
 use petgraph::visit::{Bfs, VisitMap, Visitable};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::cmp::Reverse;
 
 #[derive(Clone, Copy)]
@@ -31,28 +31,6 @@ pub(super) fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 type Matches<'a> = [Vec<(&'a GraphNode, Rank)>; 4];
 
 impl ArchGraph {
-    fn contract_item(&self, node: &GraphNode, provenance: EdgeProvenance) -> Value {
-        let id = self.index[&key(Kind::Contract, ARBITER, &node.path)];
-        let mut producers = BTreeSet::new();
-        let mut consumers = BTreeSet::new();
-        for edge in self.graph.edges_directed(id, petgraph::Incoming) {
-            if edge.weight().provenance == Unresolved {
-                continue;
-            }
-            let target = &self.graph[edge.source()].target;
-            match edge.weight().relation {
-                Relation::Produces => {
-                    producers.insert(target);
-                }
-                Relation::Consumes => {
-                    consumers.insert(target);
-                }
-                _ => {}
-            }
-        }
-        json!({"path":node.path,"producers":producers,"consumers":consumers,"provenance":provenance})
-    }
-
     fn select<'a>(
         &'a self,
         filter: &'a TaskPackFilter<'_>,
@@ -303,7 +281,6 @@ impl ArchGraph {
 
     pub(super) fn pack(
         &self,
-        repo: &str,
         filter: &TaskPackFilter<'_>,
         files: &[String],
         hit: bool,
@@ -316,7 +293,7 @@ impl ArchGraph {
         let mut out = Output::new(
             json!({
                 "snapshot_id": self.snapshot_id,
-                "repo_dir": repo,
+                "repo_dir": self.repo_dir,
                 "targets": [], "rules": [], "templates": [], "compliance": [], "contracts": [], "warnings": [],
                 "graph_stats": {
                     "nodes": self.graph.node_count(), "edges": self.graph.edge_count(),

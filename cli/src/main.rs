@@ -15,8 +15,8 @@ use hachi::{cache, commands, mcp};
 struct Cli {
     /// Path to the consumer repository (defaults to current working directory).
     ///
-    /// Accepted before or after the subcommand. The `mcp` server reads each tool call's
-    /// `repo_path` instead, so this option never affects it (and its help does not show it).
+    /// Accepted before or after the subcommand. The `mcp` server reads the repository
+    /// path from each tool call and ignores this option.
     #[arg(long, global = true, default_value = ".")]
     repo_dir: PathBuf,
 
@@ -101,8 +101,11 @@ enum Command {
 
     /// Start the scoped stdio MCP JSON-RPC 2.0 server.
     ///
-    /// Every tool call carries its own `repo_path`, so this command reads no repository of its
-    /// own. The offline setting still applies to the server's cache mode.
+    /// Each of the 11 tools takes its own `repo_path` or `repo_dir`. The server reads no
+    /// repository at startup. The offline setting applies to the server's cache mode.
+    ///
+    /// Use tools/list to discover tools and resources/templates/list for the read-only
+    /// summary, target and contract resources of the last eight graph snapshots.
     Mcp,
 }
 

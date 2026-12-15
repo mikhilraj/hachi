@@ -113,7 +113,7 @@ fn canonical_nodes_edges_provenance_and_two_hop_frontier() {
         assert!(warnings.contains(term), "{warnings}");
     }
     assert!(!warnings.contains("private-value"));
-    let slot = cache.0.lock().unwrap();
+    let slot = cache.cached.lock().unwrap();
     let arch = &slot.as_ref().unwrap().graph;
     assert_eq!(arch.index.len(), arch.graph.node_count());
     let item = arch.index["Template:api:api/code-structures/item.toml"];
@@ -505,4 +505,94 @@ fn impact_depth_limits_cycles_and_citations_with_exact_budgets() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn snapshot_views_keep_scope_precedence_and_binding_evidence() {
+    let repo = Repo::new();
+    repo.write("product/contracts/app-new.toml", "");
+    let cache = GraphCache::default();
+    let pack = repo.pack(&cache, MAX_BYTES);
+    let graph = cache.snapshots().pop().unwrap();
+    let summary = graph.summary();
+    assert_eq!(summary["snapshot_id"], pack["snapshot_id"]);
+    assert_eq!(summary["inherit_cycles"], 2);
+    assert!(
+        summary["warnings"]
+            .to_string()
+            .contains("inherit_from cycle")
+    );
+    assert_eq!(summary["contracts"], json!(["app-new", "loans"]));
+    let api = graph.target_resource("api").unwrap();
+    assert_eq!(api["roots"], json!(["backend"]));
+    assert_eq!(api["precedence"], json!([ARBITER, "api"]));
+    assert_eq!(api["rules"][0]["target"], ARBITER);
+    assert_eq!(api["rules"][1]["target"], "api");
+    assert_eq!(api["templates"][0]["path"], "api/code-structures/item.toml");
+    assert_eq!(api["compliance_count"], 1);
+    assert_eq!(api["contracts"], json!(["loans"]));
+    let app = graph.target_resource("app").unwrap();
+    assert_eq!(app["rules"], json!([]));
+    assert_eq!(app["contracts"], json!(["loans"]));
+    assert!(graph.target_resource("disabled").is_none());
+    let loans = graph.contract_resource("loans").unwrap();
+    assert_eq!(loans["producers"], json!(["api"]));
+    assert_eq!(loans["consumers"], json!(["app"]));
+    assert_eq!(
+        loans["bindings"],
+        json!([
+            {"target":"api","role":"producer","provenance":"declared"},
+            {"target":"app","role":"consumer","provenance":"declared"}
+        ])
+    );
+    assert_eq!(loans["provenance"], "declared");
+    let inferred = graph.contract_resource("app-new").unwrap();
+    assert_eq!(inferred["producers"], json!(["app"]));
+    assert_eq!(inferred["provenance"], "inferred");
+}
+
+#[test]
+fn contract_resource_names_are_unique_safe_and_resolve_to_their_documents() {
+    let repo = Repo::new();
+    repo.write("product/contracts/second.toml", "id='loans'");
+    repo.write("product/contracts/third.toml", "id='../loans'");
+    repo.write("product/contracts/fourth.toml", "id='~1'");
+    let cache = GraphCache::default();
+    repo.pack(&cache, MAX_BYTES);
+    let graph = cache.snapshots().pop().unwrap();
+    let mut paths = BTreeSet::new();
+    for name in graph.contract_names() {
+        assert!(dir::component_problem(name).is_none());
+        let item = graph.contract_resource(name).unwrap();
+        assert!(paths.insert(item["path"].as_str().unwrap().to_owned()));
+    }
+    assert_eq!(paths.len(), 4);
+    assert_eq!(
+        graph.contract_resource("loans").unwrap()["path"],
+        "product/contracts/loans.toml"
+    );
+    assert!(graph.contract_resource("../loans").is_none());
+}
+
+#[test]
+fn reloading_identical_content_refreshes_a_single_snapshot_slot() {
+    let repo = Repo::new();
+    let other = Repo::new();
+    let cache = GraphCache::default();
+    let first = repo.pack(&cache, MAX_BYTES);
+    let mut ids = vec![first["snapshot_id"].clone()];
+    for i in 1..MAX_SNAPSHOTS {
+        repo.write("product/contracts/new.toml", &format!("id='name{i}'"));
+        ids.push(repo.pack(&cache, MAX_BYTES)["snapshot_id"].clone());
+    }
+    let refreshed = other.pack(&cache, MAX_BYTES);
+    assert_eq!(refreshed["snapshot_id"], first["snapshot_id"]);
+    assert_eq!(cache.snapshots().len(), MAX_SNAPSHOTS);
+    repo.write("product/contracts/new.toml", "id='last'");
+    repo.pack(&cache, MAX_BYTES);
+    let snapshots = cache.snapshots();
+    assert_eq!(snapshots.len(), MAX_SNAPSHOTS);
+    assert!(!snapshots.iter().any(|g| ids[1] == g.snapshot_id));
+    let saved = snapshots.iter().find(|g| ids[0] == g.snapshot_id).unwrap();
+    assert_eq!(saved.summary()["repo_dir"], refreshed["repo_dir"]);
 }
