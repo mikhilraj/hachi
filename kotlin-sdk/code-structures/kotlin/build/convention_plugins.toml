@@ -397,33 +397,8 @@ internal const val COROUTINES_INHERITANCE_OPT_IN: String =
     "kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi"
 
 /**
- * Resolves the build's `libs` version catalog for every SDK convention plugin.
- *
- * Purpose: Gives each plugin one typed lookup path for catalog versions and library aliases, so no
- * plugin hard-codes a coordinate or version. The property delegates to Gradle's
- * VersionCatalogsExtension each time it is read and holds no catalog copy or mutable state.
- *
- * Returns: The VersionCatalog named `libs` from android/gradle/libs.versions.toml.
- *
- * Exceptions:
- * - Gradle's extension or catalog lookup fails configuration when `libs` is absent or misnamed
- *
- * Threading: Read during Gradle configuration on the target project's configuration thread.
- *
- * Visibility: Internal to :build-logic:convention; every SDK convention plugin is its caller.
- *
- * Usage Context:
- * - Plugins call `libs.requiredVersion` and `libs.requiredLibrary` while configuring a project or
- *   task
- *
- * Created_on: 22nd-Oct-2026
- * Created_by: Rusty
- * Updated_on: 9th-Dec-2026
- * Updated_by: Rusty
- * Reviewed_by: Tech Lead
- * Review_date: N/A
- * Domain_expert: Product Owner
- * Related_tickets: N/A
+ * Resolves the shared `libs` catalog during project configuration. A missing catalog fails the
+ * build at lookup, and each read uses the project's current VersionCatalogsExtension.
  */
 internal val Project.libs: VersionCatalog
     get() = extensions
@@ -435,7 +410,8 @@ internal val Project.libs: VersionCatalog
  *
  * Purpose: Replaces `findVersion(alias).get()`, whose `NoSuchElementException` names no row, so a
  * renamed or missing pin stops configuration with the alias and the catalog table named, in the
- * same `GradleException` style as the plugins' other checks.
+ * same `GradleException` style as the plugins' other checks. Consumers can then select a
+ * toolchain without duplicating the catalog pin.
  *
  * Parameters:
  * - `alias`: the `[versions]` key of android/gradle/libs.versions.toml, such as `jvmTarget`
@@ -465,9 +441,10 @@ internal fun VersionCatalog.requiredVersion(alias: String): String = findVersion
 /**
  * Reads a `[libraries]` row as a dependency provider, naming the alias when the row is missing.
  *
- * Purpose: Replaces `findLibrary(alias).get()` for the same reason as `requiredVersion`: a missing
- * library row stops configuration with the alias and the catalog table named instead of an
- * anonymous `NoSuchElementException`.
+ * Purpose: Replaces `findLibrary(alias).get()` for the same reason as `requiredVersion`: a
+ * missing library row stops configuration with the alias and the catalog table named instead of
+ * an anonymous `NoSuchElementException`. The caller can attach the provider to a configuration
+ * and leave dependency resolution to Gradle.
  *
  * Parameters:
  * - `alias`: the `[libraries]` key of android/gradle/libs.versions.toml, such as `junit4`
@@ -534,7 +511,10 @@ import org.gradle.api.tasks.testing.Test
  * Purpose: Points every Test task's `user.home` and `maven.repo.local` into the project build
  * directory so Robolectric never writes to the developer's home. When `robolectricOfflineDir` is
  * set, it also enables offline dependency resolution against that existing absolute directory.
- * The object chooses no SDK level and adds no dependency.
+ * The object chooses no SDK level and adds no dependency. Each project needs its own writable
+ * directory when tests run in parallel. Applying the same convention to every test task keeps one
+ * project's cached framework files from interfering with another project's test run on the same
+ * machine.
  *
  * Responsibilities:
  * - Isolate Robolectric's home and local Maven repository per project
@@ -568,9 +548,10 @@ public object RobolectricTestHome {
     /**
      * Configures every Test task in `target` with an isolated Robolectric home.
      *
-     * Purpose: Registers lazy Test-task configuration for the build-directory home and local Maven
-     * repository, plus the optional offline android-all directory. No task runs at configuration
-     * time, and no path outside the supplied offline directory or project build directory is used.
+     * Purpose: Registers lazy Test-task configuration for the build-directory home and local
+     * Maven repository, plus the optional offline android-all directory. No task runs at
+     * configuration time, and no path outside the supplied offline directory or project build
+     * directory is used. The caller supplies the project being configured.
      *
      * Parameters:
      * - `target`: the Android library or fixture application project to configure
@@ -578,8 +559,16 @@ public object RobolectricTestHome {
      * Returns: Unit; the Test tasks carry the resulting system properties.
      *
      * Exceptions:
-     * - `IllegalArgumentException` when `robolectricOfflineDir` is not absolute or is not a
-     *   directory when a Test task starts
+     * - `IllegalArgumentException` for a relative offline path during configuration or a
+     *   missing directory at test execution.
+     *
+     * Workflow Orchestration:
+     * 1. Resolve the home under this project's build directory and validate the optional path.
+     * 2. Configure the home and Maven location lazily on each Test task.
+     * 3. Prepare the directory and verify offline availability before execution.
+     *
+     * Error Handling: Fail on an invalid offline path so the test runner never silently fetches
+     * dependencies when the caller selected offline execution.
      *
      * Side Effects:
      * - Registers task configuration and creates only the per-project test-home Maven directory
@@ -588,7 +577,11 @@ public object RobolectricTestHome {
      * Threading: Configuration is on the Gradle configuration thread; directory creation and
      * validation occur on the Test task's execution thread.
      *
+     * Cancellation: Gradle controls task cancellation. Configuration starts no background work.
+     *
      * Visibility: Public so the Android and fixture convention plugins share this one policy.
+     *
+     * Lifecycle: Each project owns its test home until Gradle cleans that build directory.
      *
      * Usage Context:
      * - Called once from each Android or fixture plugin's apply method
@@ -791,6 +784,9 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
  * explicit API mode, the catalog SDK levels and JVM target, a path-derived namespace, prefixed
  * resources, release sources and the isolated Robolectric test home. Only :sdk:runtime receives
  * the SDK_VERSION BuildConfig field; consumer rules are added only when the project ships them.
+ * Centralizing these choices keeps the compile and minimum SDK levels consistent across the
+ * libraries a host receives. An individual module can declare dependencies without maintaining a
+ * separate copy of the Android toolchain settings.
  *
  * Responsibilities:
  * - Apply com.android.library and configure the shared Android and Kotlin settings
@@ -1100,9 +1096,8 @@ private const val PHDR64_BYTES: Int = 56
 private const val PHDR32_BYTES: Int = 32
 
 /**
- * The ABIs a dependency AAR may carry without a core library, excluded from packaging and skipped
- * by checkNativeLibraries; JNA's AAR carries all four, and a new one fails until it is added here.
- * The fixture plugin repeats the same excludes, because a library's excludes never reach a host.
+ * Exclude these dependency ABIs from packaging and native checks. JNA ships all four.
+ * The fixture repeats the exclusions because library filters do not propagate to hosts.
  */
 internal val STRIPPED_ABIS: Set<String> = setOf("armeabi", "mips", "mips64", "x86")
 
@@ -1437,9 +1432,10 @@ private fun requiredPomValue(target: Project, key: String): Provider<String> {
 /**
  * The manifest's public projects: runtime, kernel, shared:common:api and each module api.
  *
- * Purpose: These are the projects whose ABI a host compiles against, so the publishing plugin turns
- * on ABI validation for them. Production `api(project(...))` edges join two public projects.
- * Test-time and implementation artefacts have no dump. The fixture is unpublished.
+ * Purpose: These are the projects whose ABI a host compiles against, so the publishing plugin
+ * turns on ABI validation for them. Production `api(project(...))` edges join two public
+ * projects. Test-time and implementation artefacts have no dump. The fixture is unpublished. Test
+ * fixtures do not define host API.
  *
  * Signature: internal fun isPublicProject(path: String): Boolean, an expression body over the
  * project path alone.
@@ -1514,6 +1510,7 @@ private fun attachAndroidReleaseAbi(project: Project, release: LibraryVariant) {
         val info = infoClass
             .getConstructor(String::class.java, FileCollection::class.java)
             .newInstance("", project.files(jars, dirs))
+        // reason: Reflection erases the element type of the ABI task’s JVM input list.
         @Suppress("UNCHECKED_CAST")
         val jvm = javaClass.getMethod("getJvm").invoke(this) as ListProperty<Any>
         jvm.add(info)
@@ -1804,9 +1801,8 @@ private fun ownerFailures(
             when {
                 module == "org.jetbrains.kotlin:kotlin-stdlib" -> null
                 module !in catalog -> "$configuration $module is not a catalog library"
-                // Business rule: the platform restriction precedes every exemption and exception,
-                // so neither a test-time project, a test configuration nor the coroutines exception
-                // admits an Android-only library in a JVM project.
+                // Business rule: Reject Android dependencies on the JVM before applying any
+                // exemption, including test configurations and the coroutines exception.
                 (module in PLATFORM_STD || module in ANDROID_ONLY) && !android ->
                     "$configuration $module requires an Android project"
                 isTest(configuration) || projectPath in TEST_PROJECTS -> null
@@ -1821,11 +1817,12 @@ private fun ownerFailures(
 /**
  * The `[[owner]]` rows and the `[exceptions]` table of dependency-owners.toml, typed.
  *
- * Purpose: The reader's result: every `[[owner]]` row as a map from key to its typed `OwnerValue`,
- * in file order, and the `[exceptions]` table the same way. Keeping the TOML types lets
- * `ownerFailures` require that `libraries` and `wraps` are flat arrays of strings and `project` one
- * string, so a scalar or a nested array can never pass as an owner or an exception. The class has
- * no behaviour; it only carries the parse.
+ * Purpose: The reader's result: every `[[owner]]` row as a map from key to its typed
+ * `OwnerValue`, in file order, and the `[exceptions]` table the same way. Keeping the TOML types
+ * lets `ownerFailures` require that `libraries` and `wraps` are flat arrays of strings and
+ * `project` one string, so a scalar or a nested array can never pass as an owner or an exception.
+ * The class has no behaviour; it only carries the parse. The firewall uses these records when
+ * checking a project's direct dependencies.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -1921,7 +1918,9 @@ private fun requiredString(row: Map<String, OwnerValue>, key: String): String =
  * Purpose: It keeps every value's TOML type and builds the table tree TOML describes: a header
  * `[exceptions.libraries]` or a dotted key `libraries.x = ...` makes `libraries` a `Table` inside
  * its parent, exactly where a parser such as `tomllib` puts it, so the owner check can refuse a
- * scalar, a nested array or a table where a flat array of strings belongs.
+ * scalar, a nested array or a table where a flat array of strings belongs. It reads only the
+ * ownership declarations needed during configuration so the plugin can check a build against the
+ * same policy as the repository tools.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -2348,10 +2347,12 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
  * The convention plugin for the SDK's one instrumented fixture application.
  *
  * Purpose: Configures :sdk:fixture as an Android application with strict dependency locking,
- * explicit API mode, catalog SDK levels and JVM target, the isolated Robolectric test home and the
- * AndroidX instrumented-test runner. It sets the host ABI filter, so the fixture never installs
- * JNA for an ABI without a core library, applies the firewall so the fixture depends on
- * :sdk:runtime alone in main, and never applies publishing.
+ * explicit API mode, catalog SDK levels and JVM target, the isolated Robolectric test home and
+ * the AndroidX instrumented-test runner. It sets the host ABI filter, so the fixture never
+ * installs JNA for an ABI without a core library, applies the firewall so the fixture depends on
+ * :sdk:runtime alone in main, and never applies publishing. Installing this fixture exercises the
+ * native libraries and resources as a consuming application would receive them in a release
+ * build.
  *
  * Responsibilities:
  * - Apply com.android.application and configure the fixture namespace and applicationId
@@ -2405,9 +2406,8 @@ public class {Project}SdkFixturePlugin : Plugin<Project> {
                     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
                     minSdk = libs.requiredVersion("minSdk").toInt()
                     targetSdk = libs.requiredVersion("targetSdk").toInt()
-                    // Business rule: a library's excludes never reach a host, so the fixture,
-                    // like any host, keeps only the ABIs with a core library (native-libraries.toml
-                    // host_filter).
+                    // Business rule: Library excludes do not reach hosts. The fixture uses
+                    // host_filter from native-libraries.toml to keep only ABIs with a core.
                     ndk { abiFilters += BUDGETED_ABIS }
                 }
                 testBuildType = "release"

@@ -126,13 +126,16 @@ must_read = [
 
 [examples]
 output_example = """
-// ============================================================
 // android/sdk/shared/keystore/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/
 // keystore/infrastructure/AndroidKeystoreKeyProvider.kt
-// ============================================================
 /*
 # AndroidKeystoreKeyProvider
-The one implementation of the kernel's KeyProvider.
+The one implementation of the kernel's KeyProvider. The provider reads the sealed database key
+from the app's private directory during startup. On first use it creates a random key and writes
+only the sealed blob to disk. A process-wide lock covers both operations so concurrent callers
+cannot replace each other's wrapping key. The provider owns recovery when a stored blob cannot be
+opened. Its caller receives the bytes needed to create the core and must clear them when that
+attempt ends.
 
 ## Provides
 - A 32-byte database key generated once and sealed under a Keystore AES-256-GCM key
@@ -238,8 +241,9 @@ public class AndroidKeystoreKeyProvider internal constructor(
      * Creates the production provider over Android Keystore.
      *
      * Purpose: Binds the app-private blob location to the production KeyWrapper without exposing
-     * the wrapping-key implementation to KeystorePhase. The secondary constructor delegates to the
-     * internal seam constructor, so JVM tests can exercise identical file and recovery logic.
+     * the wrapping-key implementation to KeystorePhase. The secondary constructor delegates to
+     * the internal seam constructor, so JVM tests can exercise identical file and recovery logic.
+     * The caller supplies only the location of the blob.
      *
      * Parameters:
      * - `blobFile`: the app-private blob the provider writes and reads
@@ -280,7 +284,8 @@ public class AndroidKeystoreKeyProvider internal constructor(
      *
      * Purpose: Opens the existing blob or creates a fresh key, with the documented wipe-and-retry
      * recovery when the current wrapping key cannot open the blob. Every call holds LOCK, so two
-     * first runs cannot publish keys sealed under different wrapping keys.
+     * first runs cannot publish keys sealed under different wrapping keys. The caller clears the
+     * returned bytes after use.
      *
      * Parameters:
      * - None: the constructor supplies the blob and wrapping seam
@@ -439,9 +444,9 @@ public class AndroidKeystoreKeyProvider internal constructor(
     /**
      * The keystore provider's shared constants, lock and blob path.
      *
-     * Purpose: Keeps the key length, the blob file name and the one process-wide lock in one place,
-     * so production wiring and tests agree on them and two providers never seal the blob under
-     * different keys.
+     * Purpose: Keeps the key length, the blob file name and the one process-wide lock in one
+     * place, so production wiring and tests agree on them and two providers never seal the blob
+     * under different keys. The lock covers the complete read or creation.
      *
      * Members:
      * - KEY_BYTES and BLOB_FILE_NAME: the database key's length and the blob's file name
@@ -469,9 +474,8 @@ public class AndroidKeystoreKeyProvider internal constructor(
         private val STORE_DIRECTORIES: List<String> = listOf("sdk", "recordings", "queue")
 
         /**
-         * One lock for every provider in the process: a first run generates a fresh wrapping key
-         * and writes the blob, and two overlapping first runs must not leave a blob sealed under a
-         * key the other one replaced.
+         * A process-wide lock keeps concurrent first runs from replacing the wrapping key
+         * while another provider seals and writes the database key.
          */
         private val LOCK: Any = Any()
 
@@ -480,6 +484,8 @@ public class AndroidKeystoreKeyProvider internal constructor(
          *
          * Purpose: Keeps the blob file name in one place for production wiring and tests; this
          * function computes the path without creating a directory or touching the file system.
+         * The provider can therefore use the same location for an initial write and every later
+         * read.
          *
          * Parameters:
          * - `dataDir`: the app-private SDK data directory chosen by ConfigPhase
@@ -512,13 +518,16 @@ public class AndroidKeystoreKeyProvider internal constructor(
     }
 }
 
-// ============================================================
 // android/sdk/shared/keystore/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/
 // keystore/infrastructure/AndroidKeystoreKeyWrapper.kt
-// ============================================================
 /*
 # AndroidKeystoreKeyWrapper
-The internal KeyWrapper over android.security.keystore.
+The internal KeyWrapper over android.security.keystore. The wrapper seals the database key under a
+separate key managed by the platform. A fresh encryption operation supplies the nonce stored with
+the ciphertext and authentication tag. The matching decryption operation uses that nonce to check
+the blob before returning any key bytes to the provider. The wrapper owns the choice of StrongBox
+or a fallback when generating a key. The provider remains responsible for file access and for
+deciding when a failed open requires recovery.
 
 ## Provides
 - `wrap`/`unwrap` over the alias {project}_sdk_db_key
@@ -634,7 +643,8 @@ internal class AndroidKeystoreKeyWrapper(
      *
      * Purpose: Lets a test supply the current-key loader and independent StrongBox and TEE
      * generators. A simulated StrongBox failure then follows the same fallback and callback path
-     * as production, while wrap and unwrap remain deterministic and no real key is persisted.
+     * as production, while wrap and unwrap remain deterministic and no real key is persisted. The
+     * test controls the platform dependencies independently.
      *
      * Parameters:
      * - `currentKey`: returns the fake wrapping key used for decryption
@@ -821,13 +831,16 @@ internal class AndroidKeystoreKeyWrapper(
     }
 }
 
-// ============================================================
 // android/sdk/shared/keystore/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/
 // keystore/infrastructure/KeyWrapper.kt
-// ============================================================
 /*
 # KeyWrapper
-The internal seam between the provider and the platform keystore.
+The internal seam between the provider and the platform keystore. The provider owns the file and
+the decision to recover a store. The wrapper owns the operation that seals a fresh database key
+and the operation that authenticates a previously stored blob. This separation lets a JVM test
+simulate a lost wrapping key or corrupt data while exercising the same file handling that runs on
+a device. Implementations return key material only to the caller and leave the lifetime of that
+buffer under its control.
 
 ## Provides
 - Two blocking calls over a 32-byte key
@@ -892,7 +905,9 @@ internal interface KeyWrapper {
      * Wraps the raw key under the platform wrapping key.
      *
      * Purpose: Seals one 32-byte database key with a fresh AES-GCM wrapping key and returns the
-     * nonce, ciphertext and authentication tag as one blob. No plaintext byte is logged.
+     * nonce, ciphertext and authentication tag as one blob. No plaintext byte is logged. The
+     * provider can persist this result as a single record without handling the wrapping key
+     * itself.
      *
      * Parameters:
      * - `key`: the raw database key supplied by the provider
@@ -926,6 +941,8 @@ internal interface KeyWrapper {
      *
      * Purpose: Authenticates and decrypts the nonce-prefixed blob with the stored wrapping key so
      * the provider can reopen the core database. The returned key is never logged or cached here.
+     * A failed authentication leaves recovery to the provider that owns the encrypted store and
+     * its files.
      *
      * Parameters:
      * - `wrapped`: the nonce, ciphertext and authentication tag read from the app-private blob

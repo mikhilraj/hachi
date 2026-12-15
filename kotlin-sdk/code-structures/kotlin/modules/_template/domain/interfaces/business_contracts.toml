@@ -305,9 +305,56 @@ public interface PermissionGateContract {
     public suspend fun check(required: Set<PermissionKind>): Outcome<PermissionSnapshot, PortError>
 
     /**
-     * Checks the configured run requirements through entry's RunGateService.
-     * Ok(null) allows the run. Ok(refusal) carries the failed clause. Err means a probe
-     * failed. Cancellation propagates. Neither the handler nor the fake needs entry types.
+     * Resolve all configured admission requirements before submitting a new run to the core.
+     *
+     * Purpose: StartRunHandler uses this operation to resolve all configured admission
+     * requirements before submitting a new run to the core. A successful probe can still refuse
+     * admission. Only a successful answer with no failed clause permits a run. This boundary
+     * keeps the caller independent of the platform implementation.
+     *
+     * Parameters: `consentGate: ConsentGateContract` supplied by StartRunHandler for this
+     * request.
+     *
+     * Returns: Ok(null) for admission, Ok(RunRefusal) for an unmet clause or Err(PortError) on
+     * probe failure.
+     *
+     * Behaviour: Ask entry's RunGateService to evaluate device requirements and consult the
+     * supplied gate for the required purposes.
+     *
+     * Business Rules: Use the entry specification to select the first failed clause and retain
+     * the complete missing purpose set.
+     *
+     * Validation: Check the configured permissions, conflicting host and required consent.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: Reads current access without requesting a grant.
+     *
+     * Pre/Post Conditions:
+     * Pre: The caller supplies the graph’s consent gate.
+     * Post: A refusal contains the failed requirement without exposing an entry module type.
+     *
+     * Threading: The calling coroutine awaits the gates and each implementation owns its
+     * dispatch.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so StartRunHandler can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by StartRunHandler. Combine a host conflict with a missing grant and
+     * assert the first refusal.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun checkRun(consentGate: ConsentGateContract): Outcome<RunRefusal?, PortError>
 
@@ -370,9 +417,12 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
 /**
  * The second gate a run asks before startRun: whether the user granted the purposes it needs.
  *
- * Purpose: Lives in the shared gate domain like the permission gate, so the modules that ask never
- * import the module that records consent; it names no platform or storage type, and every
- * implementation reads the recorded consent and never grants a purpose itself.
+ * Purpose: Lives in the shared gate domain like the permission gate, so the modules that ask
+ * never import the module that records consent; it names no platform or storage type, and every
+ * implementation reads the recorded consent and never grants a purpose itself. Callers can ask
+ * for missing purposes when they need to explain a refusal or check a single purpose before
+ * forwarding a passive signal. Capture also needs the generation of each valid grant to
+ * distinguish a later withdrawal from an older event.
  *
  * Methods:
  * - grantedGenerations(purposes): one snapshot of valid grants at the core boundary
@@ -408,17 +458,108 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  */
 public interface ConsentGateContract {
     /**
-     * Read once and return each currently valid requested purpose with its grant generation.
-     * Omit absent, unknown, withdrawn and stale grants. A failed read returns Err.
-     * Cancellation: Abandon this read without changing any grant.
+     * Read the current grant generation for each requested purpose before admitting capture.
+     *
+     * Purpose: CaptureService uses this operation to read the current grant generation for each
+     * requested purpose before admitting capture. A new grant can supersede an older withdrawal.
+     * Capture needs a generation for each admitted purpose to distinguish those events. This
+     * boundary keeps the caller independent of the platform implementation.
+     *
+     * Parameters: `purposes: Set<SharingPurpose>` supplied by CaptureService for this request.
+     *
+     * Returns: Ok with the valid generation map or Err with the read failure.
+     *
+     * Behaviour: Obtain one consent snapshot and retain only valid requested grants with their
+     * original generations.
+     *
+     * Business Rules: Notice versions are compared against current handshake facts. A missing
+     * entry gives no authority to proceed.
+     *
+     * Validation: Exclude absent, unknown, withdrawn and stale grants.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: Reads consent without changing the recorded decisions.
+     *
+     * Pre/Post Conditions:
+     * Pre: The requested set belongs to one admission attempt.
+     * Post: Each returned generation identifies a currently valid grant for a requested purpose.
+     *
+     * Threading: The caller awaits a single read on its coroutine without taking ownership of
+     * storage.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so CaptureService can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by CaptureService. Supply an old notice and check that the result
+     * omits its purpose.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun grantedGenerations(
         purposes: Set<SharingPurpose>,
     ): Outcome<Map<SharingPurpose, Long>, PortError>
 
     /**
-     * Answers Ok with every requested purpose absent, withdrawn or stale against the current
-     * handshake notice versions. Only the empty set grants all. A failed read returns Err.
+     * Find all requested purposes that lack current consent so a host can address them together.
+     *
+     * Purpose: The run gate uses this operation to find all requested purposes that lack current
+     * consent so a host can address them together. An empty result permits all requested purposes
+     * only after a successful read. A storage failure cannot establish consent. This boundary
+     * keeps the caller independent of the platform implementation.
+     *
+     * Parameters: `purposes: Set<SharingPurpose>` supplied by the run gate for this request.
+     *
+     * Returns: Ok with the full missing set or Err with the original read failure.
+     *
+     * Behaviour: Read the valid grant generations once and subtract their keys from the requested
+     * set.
+     *
+     * Business Rules: An unknown purpose cannot appear among the accepted generation keys.
+     *
+     * Validation: Use grants current against the handshake notice versions.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: Reads consent without changing any grant.
+     *
+     * Pre/Post Conditions:
+     * Pre: The requested set stays unchanged.
+     * Post: A successful reply contains only its members and accounts for every grant missing
+     * from the read.
+     *
+     * Threading: The caller suspends for the generation lookup and computes the difference
+     * locally.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so the run gate can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by the run gate. Provide one current grant and two stale grants and
+     * inspect the complete missing set.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun check(
         purposes: Set<SharingPurpose>,
@@ -428,8 +569,56 @@ public interface ConsentGateContract {
             is Outcome.Ok -> Outcome.Ok(purposes - snapshot.value.keys)
         }
 
-    /** Read current consent on every call. Return false for an unknown purpose, an absent,
-     * withdrawn or stale grant, or any read error. A run uses check to retain the missing set. */
+    /**
+     * Decide whether a passive signal may be forwarded under the current grant for one purpose.
+     *
+     * Purpose: The screening relay uses this operation to decide whether a passive signal may be
+     * forwarded under the current grant for one purpose. Passive forwarding requires positive
+     * evidence on every call. A cached answer could expose data after a withdrawal or notice
+     * change.
+     *
+     * Parameters: `purpose: SharingPurpose` supplied by the screening relay for this request.
+     *
+     * Returns: True for a current grant and false for every refusal or read failure.
+     *
+     * Behaviour: Read current consent for the supplied purpose and return a positive answer only
+     * for a valid grant.
+     *
+     * Business Rules: A read failure must follow the same local denial path as a missing grant.
+     *
+     * Validation: Reject unknown, missing, withdrawn and stale grants.
+     *
+     * Exceptions: Read errors produce false. A cancellation still propagates to the calling
+     * coroutine.
+     *
+     * Side Effects: Reads the current grant without recording a decision.
+     *
+     * Pre/Post Conditions:
+     * Pre: The caller knows the exact purpose.
+     * Post: A positive result describes this lookup only and grants no authority to forward a
+     * later signal.
+     *
+     * Threading: The caller awaits the lookup on its coroutine and retains no grant between
+     * requests.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so the screening relay can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by the screening relay. Revoke a grant between two callbacks and
+     * check the second one stays local.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun isGranted(purpose: SharingPurpose): Boolean
 }
 """

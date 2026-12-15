@@ -87,7 +87,8 @@ returning `Outcome`.
 [methods]
 notes = """
 Operations suspend unless they are pure capabilities or resident reads such as `Clock.now()`,
-the off-main `KeyProvider.databaseKey()`, or the nonblocking `CaptureControlContract.commit(recordingId)`
+the off-main `KeyProvider.databaseKey()`, or the nonblocking
+`CaptureControlContract.commit(recordingId)`
 signal. Only commit changes capture state synchronously. It never opens audio, waits or calls
 the core. A write that must not be lost
 documents its retry or back-pressure in the method's `Cancellation:` section. Overloads are not
@@ -335,7 +336,7 @@ Declares CirculationCoreContract, the one port from Kotlin to the Rust core, in
 handshake facts, screen an incoming call, report the core's version and close the native handle. The
 UniFFI-backed adapter implements it in :sdk:shared:core:infrastructure and maps every generated
 exception to CoreError, so no layer above names a generated binding, and FakeCirculationCore
-replaces it in tests. The screening deadline is a Kotlin ScreeningDeadline. The adapter can check it after
+replaces it in tests. The adapter can check the Kotlin ScreeningDeadline after
 dispatch while keeping Android and generated types outside the contract.
 
 ## Provides
@@ -375,10 +376,11 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreeningDea
  * The one port from Kotlin to the Rust core.
  *
  * Purpose: Its members start and cancel a run, read the stored language and the handshake facts,
- * screen an incoming call, report the core's version and close the native handle. The UniFFI-backed
- * adapter implements it in :sdk:shared:core:infrastructure and maps every generated exception to
- * CoreError, so no layer above names a generated binding, and FakeCirculationCore replaces it in
- * tests.
+ * screen an incoming call, report the core's version and close the native handle. The
+ * UniFFI-backed adapter implements it in :sdk:shared:core:infrastructure and maps every generated
+ * exception to CoreError, so no layer above names a generated binding, and FakeCirculationCore
+ * replaces it in tests. A caller supplies the original deadline for screening so the adapter can
+ * account for time already spent waiting for consent and for dispatch to its worker.
  *
  * Methods:
  * - startRun, cancelRun, language, handshake and screenCall: suspend calls failing as CoreError
@@ -799,9 +801,10 @@ public interface CirculationCoreContract {
     /**
      * Closes the native core handle; idempotent.
      *
-     * Purpose: Flushes the store and releases the core's threads during off-main teardown.
-     * A second call finds the handle closed and does nothing. Nothing above the contract names
-     * a generated binding or a platform type.
+     * Purpose: Flushes the store and releases the core's threads during off-main teardown. A
+     * second call finds the handle closed and does nothing. Nothing above the contract names a
+     * generated binding or a platform type. The owner drains admitted work before invoking this
+     * operation.
      *
      * Parameters:
      * - None: it closes the handle the adapter opened
@@ -870,7 +873,7 @@ The audio and foreground ports stay private to their respective modules. Generat
 platform operations with the corresponding adapters.
 """
 example = """
-// shared/gate/domain/interfaces/technicalcontracts/CaptureControlContract.kt
+// shared/gate/domain/interfaces/technicalcontracts/CaptureControlContract.kt (excerpt)
 package {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
@@ -907,7 +910,9 @@ public interface CaptureControlContract {
     public suspend fun start(kind: RecordingKind): Outcome<CaptureRefusal?, PortError>
 
     /** Live committed identity for this kind only. Null when no matching stop can claim it. */
-    public fun activeRecordingId(kind: RecordingKind): kotlinx.coroutines.flow.StateFlow<RecordingId?>
+    public fun activeRecordingId(
+        kind: RecordingKind,
+    ): kotlinx.coroutines.flow.StateFlow<RecordingId?>
 
     /** A missing or different recording kind leaves both capture and core untouched. */
     public enum class StopRefusal { NO_MATCHING_RECORDING }
@@ -950,7 +955,7 @@ public interface CaptureControlContract {
     public suspend fun onConsentWithdrawn(purpose: SharingPurpose, withdrawalGeneration: Long)
 }
 
-// kiosk/domain/interfaces/technicalcontracts/AudioCaptureContract.kt
+// kiosk/domain/interfaces/technicalcontracts/AudioCaptureContract.kt (audio port excerpt)
 package {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
@@ -959,7 +964,7 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 @{Project}InternalApi
 public interface AudioCaptureContract { ... }
 
-// lending/domain/interfaces/technicalcontracts/ForegroundKeepAliveContract.kt
+// lending/domain/interfaces/technicalcontracts/ForegroundKeepAliveContract.kt (excerpt)
 package {project_package}.sdk.lending.domain.interfaces.technicalcontracts
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
@@ -1015,10 +1020,12 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
 /**
  * The kernel's port to the database key.
  *
- * Purpose: Its one member returns the key that opens the core's encrypted store. The keystore owner
- * project implements it with the Android keystore and the keystore phase calls it once per start,
- * so no other code handles key material and the key never reaches a log line or a field outside
- * CoreConfig.
+ * Purpose: Its one member returns the key that opens the core's encrypted store. The keystore
+ * owner project implements it with the Android keystore and the keystore phase calls it once per
+ * start, so no other code handles key material and the key never reaches a log line or a field
+ * outside CoreConfig. The caller receives the raw bytes for a single creation attempt. Keeping
+ * the read separate from native creation gives bootstrap a place to clear those bytes even if
+ * startup is cancelled.
  *
  * Methods:
  * - databaseKey(): the key, or a PortError when the keystore cannot unwrap it
@@ -1053,10 +1060,51 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  */
 public interface KeyProvider {
     /**
-     * The key that opens the core's encrypted store, or a PortError when the keystore cannot unwrap
-     * it. The caller hands the bytes to CoreConfig only and never logs them.
+     * Obtain the bytes that open the encrypted store for one native creation attempt.
+     *
+     * Purpose: KeystorePhase uses this operation to obtain the bytes that open the encrypted
+     * store for one native creation attempt. Key bytes belong only in the creation configuration.
+     * Clear them after use and keep them out of diagnostics. This boundary keeps the caller
+     * independent of the platform implementation.
+     *
+     * Parameters: None.
+     *
+     * Returns: Ok with the database key or Err with a PortError when the key is unavailable.
+     *
+     * Behaviour: Open the sealed blob or create a fresh key under the provider lock.
+     *
+     * Business Rules: The provider owns authentication and first use recovery under the same
+     * lock.
+     *
+     * Validation: Authenticate stored bytes before returning them.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: May create or recover the sealed key file.
+     *
+     * Pre/Post Conditions:
+     * Pre: The holder is empty on entry.
+     * Post: After success Bootstrap owns the buffer until it transfers the key or clears it.
+     *
+     * Threading: Use the injected io dispatcher because opening a stored key can block.
+     *
+     * Visibility: Public on the shared contract so KeystorePhase can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by KeystorePhase. Simulate a lost wrapping key and verify that the
+     * provider follows the storage recovery policy.
      *
      * Since: 1.0.0
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun databaseKey(): Outcome<ByteArray, PortError>
 }
@@ -1064,12 +1112,12 @@ public interface KeyProvider {
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/interfaces/technicalcontracts/AgentCoreContract.kt
 /*
 # AgentCoreContract (technical contract alias)
-Declares AgentCoreContract, a typealias of CirculationCoreContract, in :sdk:shared:core:domain. The
-handlers and the testing-strategy rule name the core port by this name, so the alias lets both
+Declares AgentCoreContract, a typealias of CirculationCoreContract, in :sdk:shared:core:domain.
+The handlers and the testing-strategy rule name the core port by this name, so the alias lets both
 spellings refer to one interface without a second contract and without an adapter implementing two
 types. FakeAgentCore implements it for application tests; a typealias adds no runtime type, so the
-ABI and the fakes see only CirculationCoreContract. Both names carry the same screening
-deadline and expose no Android or generated types.
+ABI and the fakes see only CirculationCoreContract. Both names carry the same screening deadline
+and expose no Android or generated types. The alias also preserves the complete error vocabulary.
 
 ## Provides
 - AgentCoreContract, the typealias of CirculationCoreContract that handlers and their tests name
@@ -1095,7 +1143,11 @@ package {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts
  * The core port under the name the handlers and the testing-strategy rule use.
  *
  * Purpose: Lets both spellings refer to one interface without a second contract and without an
- * adapter implementing two types; FakeAgentCore implements it for application tests.
+ * adapter implementing two types; FakeAgentCore implements it for application tests. The alias
+ * preserves every parameter and result, including the screening deadline and the error returned
+ * for a failed core operation. A handler can take the contract under its familiar name and
+ * receive the same guarded instance used elsewhere in the graph. Adding a member to the
+ * underlying port automatically makes it available under either spelling in all callers.
  *
  * Implements: nothing new: a typealias adds no runtime type, so the ABI and the fakes see only
  * CirculationCoreContract.
@@ -1149,9 +1201,12 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
 /**
  * The port the core pushes its events into.
  *
- * Purpose: CoreEventRelayService implements it by queuing each event in its unlimited inbox, so the
- * core's runtime worker never blocks on Kotlin and the relay delivers the events in core order on
- * the SDK scope.
+ * Purpose: CoreEventRelayService implements it by queuing each event in its unlimited inbox, so
+ * the core's runtime worker never blocks on Kotlin and the relay delivers the events in core
+ * order on the SDK scope. A withdrawal also needs a completion signal so the capture owner can
+ * stop using a revoked grant before the command returns. Keeping that signal separate from
+ * ordinary event delivery lets the callback stay responsive even when a subscriber is slow or the
+ * relay has yet to begin delivering events.
  *
  * Methods:
  * - onEvent(event): receives one CoreEvent and returns at once
@@ -1182,14 +1237,103 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  */
 public interface AgentEventSinkContract {
     /**
-     * Receives one event from the core and returns at once; the implementation queues it and
-     * delivers it later in core order, never on the calling thread.
+     * Transfer an event into the ordered relay without waiting for a subscriber.
+     *
+     * Purpose: The native callback adapter uses this operation to transfer an event into the
+     * ordered relay without waiting for a subscriber. The core worker must remain free to handle
+     * further callbacks even when a subscriber is slow. This boundary keeps the caller
+     * independent of the platform implementation.
+     *
+     * Parameters: `event: CoreEvent` supplied by the native callback adapter for this request.
+     *
+     * Returns: Unit after enqueueing, with delivery still pending.
+     *
+     * Behaviour: Enqueue the event and return before delivering it on the SDK scope.
+     *
+     * Business Rules: The bridge supplies a typed CoreEvent. Queuing performs no business
+     * validation.
+     *
+     * Validation: Accept the mapped event in callback order.
+     *
+     * Exceptions: Unexpected implementation defects propagate. There is no separate typed refusal
+     * for this notification.
+     *
+     * Side Effects: Adds one item to the relay inbox.
+     *
+     * Pre/Post Conditions:
+     * Pre: The relay must exist before core creation.
+     * Post: Returning confirms submission only, while delivery can wait for the mandatory
+     * subscriber.
+     *
+     * Threading: The core worker enqueues synchronously and the SDK scope delivers later.
+     *
+     * Visibility: Public on the shared contract so the native callback adapter can use an
+     * injected implementation.
+     *
+     * Usage Context: Called by the native callback adapter. Register the collector late and check
+     * delivery order for events received during graph construction.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun onEvent(event: CoreEvent)
 
     /**
-     * Kotlin command completion only. Bypass event delivery and invalidate before returning.
-     * Cancellation: The bridge shields this call together with the raw withdrawal reply.
+     * Invalidate a revoked grant before the command returns even when no event collector is
+     * ready.
+     *
+     * Purpose: The withdrawal command bridge uses this operation to invalidate a revoked grant
+     * before the command returns even when no event collector is ready. An old withdrawal cannot
+     * invalidate a newer generation of the same grant. A subscriber must never control when
+     * capture stops.
+     *
+     * Parameters: `purpose: SharingPurpose, closedGeneration: Long` supplied by the withdrawal
+     * command bridge for this request.
+     *
+     * Returns: Unit after the capture owner processes the withdrawal.
+     *
+     * Behaviour: Call the bound capture owner directly and await invalidation separately from
+     * event delivery.
+     *
+     * Business Rules: A session records the generation of each admitted purpose, independently of
+     * wall clock time.
+     *
+     * Validation: Compare the purpose and generation with the current session.
+     *
+     * Exceptions: Unexpected implementation defects propagate. There is no separate typed refusal
+     * for this notification.
+     *
+     * Side Effects: May invalidate or terminate the matching capture.
+     *
+     * Pre/Post Conditions:
+     * Pre: The capture owner must be bound before commands begin.
+     * Post: Completion cannot leave a matching session accepting new audio frames.
+     *
+     * Threading: The bridge protects the raw reply and command completion together against
+     * cancellation.
+     *
+     * Cancellation: The bridge shields completion together with the raw withdrawal reply.
+     *
+     * Visibility: Public on the shared contract so the withdrawal command bridge can use an
+     * injected implementation.
+     *
+     * Usage Context: Called by the withdrawal command bridge. Exercise a delayed withdrawal after
+     * a new grant and verify the replacement capture remains active.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun onWithdrawalCompleted(purpose: SharingPurpose, closedGeneration: Long)
 }
@@ -1238,8 +1382,12 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
 /**
  * The device-control port the core drives.
  *
- * Purpose: KioskControllerService implements it over the kiosk adapters and answers Unsupported on
- * a watch, so the core asks for device actions without knowing anything about the platform below.
+ * Purpose: KioskControllerService implements it over the kiosk adapters and answers Unsupported
+ * on a watch, so the core asks for device actions without knowing anything about the platform
+ * below. A screen read supplies structured facts, a screenshot supplies bounded pixels and an
+ * action reports the outcome of an attempted operation. Keeping all three requests behind this
+ * port lets the bridge present a single callback target to native creation. The application can
+ * then enforce the same limits regardless of which Android service currently supplies the data.
  *
  * Methods:
  * - readScreen(): the capped screen tree
@@ -1273,20 +1421,157 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  */
 public interface KioskControllerContract {
     /**
-     * The active window's screen tree, already capped to the node, depth and text budgets, or a
-     * PortError when no accessibility service is connected.
+     * Supply a bounded view of the active window for the next device operation.
+     *
+     * Purpose: The core callback bridge uses this operation to supply a bounded view of the
+     * active window for the next device operation. No live node or secret text may cross the
+     * bridge. An unavailable window cannot be represented as a successful empty copy.
+     *
+     * Parameters: None.
+     *
+     * Returns: Ok with ScreenTree or Err with a PortError when the service is unavailable or
+     * unsupported.
+     *
+     * Behaviour: Request a detached copy from the reader and enforce the node, depth and text
+     * budgets.
+     *
+     * Business Rules: Protect fields during copying, before any text can reach the caller.
+     *
+     * Validation: Check device support and apply all tree limits.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: Reads the active screen through the device port.
+     *
+     * Pre/Post Conditions:
+     * Pre: The device must support reading.
+     * Post: A successful result contains only detached values within the negotiated budgets.
+     *
+     * Threading: The reader owns main thread access and detached work on the screen reader
+     * dispatcher.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so the core callback bridge can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by the core callback bridge. Test an oversized tree with protected
+     * fields and verify the values handed to the bridge.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun readScreen(): Outcome<ScreenTree, PortError>
 
     /**
-     * A screenshot downscaled so its long edge is at most `maxLongEdge`, as raw pixels, or a
-     * PortError when the platform refuses the capture.
+     * Obtain a bounded image of the current display in the raw layout expected by the core.
+     *
+     * Purpose: The core callback bridge uses this operation to obtain a bounded image of the
+     * current display in the raw layout expected by the core. Kotlin must preserve the raw image
+     * format. The core owns encoding and needs the actual dimensions to interpret the bytes.
+     *
+     * Parameters: `maxLongEdge: Pixels` supplied by the core callback bridge for this request.
+     *
+     * Returns: Ok with ScreenCapture or Err with a PortError for unsupported or refused capture.
+     *
+     * Behaviour: Pass the requested edge to the screenshot port and return the bounded buffer
+     * with its format.
+     *
+     * Business Rules: Use physical pixels when comparing the requested edge with the returned
+     * dimensions.
+     *
+     * Validation: Honor the supplied maximum edge and the device cap.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: Requests a fresh image from the device.
+     *
+     * Pre/Post Conditions:
+     * Pre: The caller requests a bounded image.
+     * Post: Success provides the pixel layout needed to consume the buffer without decoding it.
+     *
+     * Threading: The calling coroutine awaits the adapter without blocking the core on image
+     * encoding.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so the core callback bridge can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by the core callback bridge. Test portrait and landscape images whose
+     * longest edges exceed the request by one pixel.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun takeScreenshot(maxLongEdge: Pixels): Outcome<ScreenCapture, PortError>
 
     /**
-     * Runs one typed action the core chose; `notificationKey` names the live notification a reply
-     * action uses. Returns the ActionOutcome, or a PortError when the device cannot act.
+     * Dispatch one action selected by the core to the appropriate guarded device operation.
+     *
+     * Purpose: The device callback bridge uses this operation to dispatch one action selected by
+     * the core to the appropriate guarded device operation. A reply must use its original
+     * notification identity. An unrecognized action must never be interpreted as permission to
+     * act. This boundary keeps the caller independent of the platform implementation.
+     *
+     * Parameters: `action: Action, notificationKey: NotificationKey?` supplied by the device
+     * callback bridge for this request.
+     *
+     * Returns: Ok with ActionOutcome or Err with a PortError when the device cannot act.
+     *
+     * Behaviour: Select the device capability, check the request and forward the result of that
+     * single attempt.
+     *
+     * Business Rules: The text entry specification runs before strategy selection, including on
+     * devices using the fallback.
+     *
+     * Validation: Check target safety for text and require a live key for replies.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: May tap, enter text or send a reply.
+     *
+     * Pre/Post Conditions:
+     * Pre: The action comes from the core.
+     * Post: A refused guard leaves the device untouched and no alternative action is attempted.
+     *
+     * Threading: The selected port owns Android thread changes while the caller awaits the
+     * result.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so the device callback bridge can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by the device callback bridge. Test a stale notification and a
+     * changed editor to verify the controller refuses unsafe delivery.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun perform(
         action: Action,
@@ -1332,9 +1617,13 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
 /**
  * The kiosk module's port to the screen tree.
  *
- * Purpose: NodeTreeReaderAdapter copies the active tree on main, projecting the
- * nodes into ScreenTree and releasing them before processing detached data on screenReader.
- * KioskControllerService caps the tree before it crosses to the core.
+ * Purpose: NodeTreeReaderAdapter copies the active tree on main, projecting the nodes into
+ * ScreenTree and releasing them before processing detached data on screenReader.
+ * KioskControllerService caps the tree before it crosses to the core. The resulting snapshot
+ * carries the relationships needed to walk the tree without retaining a live Android object. The
+ * caller can inspect the copy after the window changes or the service disconnects. A failed read
+ * travels through the port error branch so the consumer can distinguish unavailable access from
+ * an empty screen.
  *
  * Methods:
  * - readTree(): the copied tree, or Unavailable, Denied or Interrupted
@@ -1365,14 +1654,54 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  */
 public interface ScreenReaderContract {
     /**
-     * Copies the active window's accessibility tree and releases every platform node.
+     * Copy the live accessibility hierarchy into a detached snapshot that remains readable after
+     * the window changes.
      *
-     * Returns: The ScreenTree, Unavailable for a missing root,
-     * Denied for revoked access or Interrupted for a stale window.
+     * Purpose: KioskControllerService uses this operation to copy the live accessibility
+     * hierarchy into a detached snapshot that remains readable after the window changes. The
+     * caller must never retain live nodes. Text from a protected field has no place in a screen
+     * snapshot. This boundary keeps the caller independent of the platform implementation.
      *
-     * Threading: Read and release live nodes on main, then process detached data on screenReader.
+     * Parameters: None.
      *
-     * Cancellation: Release all nodes and rethrow cancellation without returning a partial tree.
+     * Returns: ScreenTree on success, Unavailable without a root, Denied on revoked access or
+     * Interrupted for a stale window.
+     *
+     * Behaviour: Read the active root, copy bounded nodes, release live handles and process only
+     * the detached data.
+     *
+     * Business Rules: The tree reader omits secret text while copying accessibility data.
+     *
+     * Validation: Check access and root availability before traversing within the caps.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: Reads accessibility state and releases acquired nodes.
+     *
+     * Pre/Post Conditions:
+     * Pre: A live service supplies the root.
+     * Post: No acquired child handle remains owned by the caller after traversal finishes.
+     *
+     * Threading: Read and release on main and process the copy on screenReader.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so KioskControllerService can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by KioskControllerService. Disconnect the service during traversal
+     * and verify that every acquired node is released.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun readTree(): Outcome<ScreenTree, PortError>
 }
@@ -1415,8 +1744,12 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
 /**
  * The kiosk module's port to device gestures.
  *
- * Purpose: GestureAdapter implements it on the main dispatcher, so the application layer requests a
- * tap by NodeId and never sees a platform node or a gesture description.
+ * Purpose: GestureAdapter implements it on the main dispatcher, so the application layer requests
+ * a tap by NodeId and never sees a platform node or a gesture description. The identifier comes
+ * from the tree the reader supplied for the current screen. The adapter resolves it against the
+ * device state at execution time because the window may have changed since the request was
+ * prepared. A failed attempt returns through the port so the service can report the outcome
+ * without exposing the Android callback.
  *
  * Methods:
  * - tap(target): taps the node the core chose from the last copied tree
@@ -1447,8 +1780,54 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  */
 public interface GestureContract {
     /**
-     * Taps `target` from the last tree the screen reader copied; answers NotFound for a missing
-     * or mismatched target, Interrupted for a failed click and Denied for refused access.
+     * Attempt a click only on the live node corresponding to the previously observed target.
+     *
+     * Purpose: KioskControllerService uses this operation to attempt a click only on the live
+     * node corresponding to the previously observed target. The same index can identify a
+     * different widget after a layout change. A stale selection must never click its replacement.
+     * This boundary keeps the caller independent of the platform implementation.
+     *
+     * Parameters: `target: NodeId` supplied by KioskControllerService for this request.
+     *
+     * Returns: Unit on success, NotFound on mismatch, Interrupted on failed click, Unavailable
+     * without a root or Denied on refused access.
+     *
+     * Behaviour: Resolve the saved index, match the live node to its saved shape and request the
+     * click once.
+     *
+     * Business Rules: Compare the node with the recorded window, package, class, resource
+     * identifier and bounds.
+     *
+     * Validation: Require matching identity and bounds on a visible, enabled, clickable node.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: May invoke a click on the matched node.
+     *
+     * Pre/Post Conditions:
+     * Pre: The target identifies a node in the last copy.
+     * Post: Only a current match can receive the requested click.
+     *
+     * Threading: The adapter performs live lookup and the click on the main thread.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so KioskControllerService can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by KioskControllerService. Move a control between reading and tapping
+     * and verify the replacement never receives the click.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun tap(target: NodeId): Outcome<Unit, PortError>
 }
@@ -1493,7 +1872,10 @@ import {project_package}.sdk.kiosk.domain.models.valueobjects.TextEntry
  *
  * Purpose: The API 33+ accessibility input method and the ACTION_SET_TEXT fallback implement it,
  * and the factory's delegate picks one per entry after the editor matched the approved target, so
- * the application layer never chooses a strategy or types into an unchecked field.
+ * the application layer never chooses a strategy or types into an unchecked field. The request
+ * carries both the text and the node it was approved for. If focus moves between validation and
+ * delivery, the implementation can refuse the operation without redirecting that text to the
+ * newly focused editor or disclosing its contents.
  *
  * Methods:
  * - enter(entry): types one validated TextEntry into the focused editor
@@ -1524,8 +1906,53 @@ import {project_package}.sdk.kiosk.domain.models.valueobjects.TextEntry
  */
 public interface TextInputContract {
     /**
-     * Types the validated `entry` into the focused editor that matches its target node, or answers
-     * a PortError when the editor does not match or the platform refuses.
+     * Send approved text to the selected editor only while it remains the focused target.
+     *
+     * Purpose: KioskControllerService uses this operation to send approved text to the selected
+     * editor only while it remains the focused target. A change of focus invalidates the original
+     * approval. Both input strategies must enforce the same target and secrecy checks. This
+     * boundary keeps the caller independent of the platform implementation.
+     *
+     * Parameters: `entry: TextEntry` supplied by KioskControllerService for this request.
+     *
+     * Returns: Unit on success or a PortError on target mismatch or platform refusal.
+     *
+     * Behaviour: Resolve the focused node and compare it with the approved target before
+     * selecting the input strategy.
+     *
+     * Business Rules: A matching index alone is insufficient when focus or the window changed.
+     *
+     * Validation: Verify identity, visibility, editability and input type before entry.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: May update text in the matched editor.
+     *
+     * Pre/Post Conditions:
+     * Pre: The request passed the domain guard.
+     * Post: Success applies the supplied text to its intended editor without truncation or
+     * redirection.
+     *
+     * Threading: The adapter checks focus and performs input on the main thread.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so KioskControllerService can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by KioskControllerService. Switch focus immediately before input and
+     * check both the input method and the fallback.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun enter(entry: TextEntry): Outcome<Unit, PortError>
 }
@@ -1570,8 +1997,12 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCaptur
 /**
  * The kiosk module's port to screenshots.
  *
- * Purpose: ScreenshotAdapter implements it, so an image never crosses the bridge encoded or larger
- * than the cap the caller passed.
+ * Purpose: ScreenshotAdapter implements it, so an image never crosses the bridge encoded or
+ * larger than the cap the caller passed. The request expresses its longest permitted edge in
+ * physical pixels. The returned capture names the pixel layout alongside the dimensions so the
+ * consumer can interpret the buffer directly. Scaling belongs to the device adapter while
+ * subsequent processing belongs to the core. A caller can exercise the same size contract with a
+ * fake buffer in a JVM test without opening an Android display.
  *
  * Methods:
  * - capture(maxLongEdge): a downscaled screenshot as raw pixels
@@ -1602,8 +2033,52 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCaptur
  */
 public interface ScreenshotContract {
     /**
-     * Takes a screenshot and downscales it so its long edge is at most `maxLongEdge`, returning raw
-     * pixels, or a PortError when the platform refuses.
+     * Read one frame and return a bounded pixel buffer without persisting the image.
+     *
+     * Purpose: The kiosk controller uses this operation to read one frame and return a bounded
+     * pixel buffer without persisting the image. Raw pixels preserve the format required by the
+     * core. A large display must never force the caller to accept an oversized buffer.
+     *
+     * Parameters: `maxLongEdge: Pixels` supplied by the kiosk controller for this request.
+     *
+     * Returns: ScreenCapture with raw pixels or a PortError when the platform refuses.
+     *
+     * Behaviour: Capture the display, scale within the requested bound and return dimensions and
+     * pixel layout with the data.
+     *
+     * Business Rules: Preserve aspect ratio and identify the actual raw pixel format.
+     *
+     * Validation: Limit the longer dimension before returning the capture.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: Obtains a fresh frame from the active display.
+     *
+     * Pre/Post Conditions:
+     * Pre: The caller supplies an edge in physical pixels.
+     * Post: A successful buffer has dimensions consistent with its declared layout.
+     *
+     * Threading: The platform adapter owns the callback dispatcher and resumes the suspended
+     * caller.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so the kiosk controller can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by the kiosk controller. Check both supported pixel layouts when the
+     * display needs scaling.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun capture(maxLongEdge: Pixels): Outcome<ScreenCapture, PortError>
 }
@@ -1650,7 +2125,10 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ActionOutcom
  *
  * Purpose: NotificationReplyAdapter implements it within a bounded timeout and finds the live
  * notification through the registry, so a reply always uses the posted entry and never a stale
- * copy.
+ * copy. A notification can disappear or lose its reply action between the snapshot and the user's
+ * decision. The port lets the adapter report that change as a typed failure while keeping the
+ * pending intent and remote input details on the platform side. A caller needs only the
+ * notification identity and the intended reply.
  *
  * Methods:
  * - send(key, text): replies through the notification's free-form reply action
@@ -1682,8 +2160,56 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ActionOutcom
  */
 public interface NotificationReplyContract {
     /**
-     * Replies with `text` through the free-form reply action of the live notification `key` names,
-     * returning the ActionOutcome, or a PortError when the reply cannot be sent.
+     * Send the approved reply through the free-form action belonging to the selected live
+     * notification.
+     *
+     * Purpose: The kiosk controller uses this operation to send the approved reply through the
+     * free-form action belonging to the selected live notification. A notification may disappear
+     * before the user replies. A different entry from the same package cannot stand in for it.
+     * This boundary keeps the caller independent of the platform implementation.
+     *
+     * Parameters: `key: NotificationKey, text: String` supplied by the kiosk controller for this
+     * request.
+     *
+     * Returns: ActionOutcome for the attempted reply or a PortError if sending fails.
+     *
+     * Behaviour: Look up the posted entry by key and submit the supplied text through its live
+     * reply action.
+     *
+     * Business Rules: An action on another notification never satisfies a missing key.
+     *
+     * Validation: Require a live matching entry and free-form reply action.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: May send one reply through the platform.
+     *
+     * Pre/Post Conditions:
+     * Pre: The caller supplies approved text.
+     * Post: Any reply sent uses the selected live action without substituting another
+     * destination.
+     *
+     * Threading: The adapter owns the bounded wait for completion and resumes the calling
+     * coroutine.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so the kiosk controller can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by the kiosk controller. Remove the notification between observation
+     * and reply and verify the adapter reports the failed attempt.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun send(
         key: NotificationKey,
@@ -1732,7 +2258,10 @@ import {project_package}.sdk.kiosk.domain.models.valueobjects.OverlayState
  *
  * Purpose: The accessibility overlay and the alert-window fallback implement it, and
  * DeviceFactory's delegate picks one on every render, so OverlayService renders the run's state
- * without knowing which window type, API path or platform object draws it.
+ * without knowing which window type, API path or platform object draws it. The same port lets the
+ * service dismiss the display when the run ends. The application supplies a validated state for
+ * each update and receives a typed outcome, while the infrastructure owns the resources that must
+ * be released if the active accessibility service changes between successive updates.
  *
  * Methods:
  * - render(state): shows one validated OverlayState
@@ -1768,12 +2297,107 @@ public interface OverlayHostContract {
     public val visible: Boolean
 
     /**
-     * Shows the validated `state`, replacing what the overlay showed before, or answers a PortError
-     * when no window can be drawn.
+     * Replace the current display with the validated state of the run on the available overlay
+     * host.
+     *
+     * Purpose: OverlayService uses this operation to replace the current display with the
+     * validated state of the run on the available overlay host. Only one window should show the
+     * controls for a run. Recheck the live service because attachment can change between renders.
+     * This boundary keeps the caller independent of the platform implementation.
+     *
+     * Parameters: `state: OverlayState` supplied by OverlayService for this request.
+     *
+     * Returns: Unit on successful display or a PortError if no window can be drawn.
+     *
+     * Behaviour: Select the available host, dismiss the alternate window and present the supplied
+     * state.
+     *
+     * Business Rules: Window selection belongs to the host. The domain factory already checked
+     * the overlay fields.
+     *
+     * Validation: Use the validated state and check current drawing access.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: Replaces the visible overlay and its controls.
+     *
+     * Pre/Post Conditions:
+     * Pre: The state is ready for display.
+     * Post: A successful render leaves only the selected strategy responsible for the visible
+     * controls.
+     *
+     * Threading: The host confines Android window operations to the main thread.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so OverlayService can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by OverlayService. Connect the accessibility service between renders
+     * and check that the fallback window disappears.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun render(state: OverlayState): Outcome<Unit, PortError>
 
-    /** Removes the overlay; dismissing an overlay that is not shown succeeds. */
+    /**
+     * Remove any window left by the previous render when the run no longer needs an overlay.
+     *
+     * Purpose: OverlayService uses this operation to remove any window left by the previous
+     * render when the run no longer needs an overlay. Repeated cleanup must succeed even if a
+     * disconnect or an earlier dismissal already removed the window. This boundary keeps the
+     * caller independent of the platform implementation.
+     *
+     * Parameters: None.
+     *
+     * Returns: Unit when the display is absent or a PortError if removal fails.
+     *
+     * Behaviour: Ask the host to release its active window and treat an absent display as
+     * success.
+     *
+     * Business Rules: The host owns the resources and can determine which window still needs
+     * releasing.
+     *
+     * Validation: No visible window is required to request dismissal.
+     *
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
+     * to the caller.
+     *
+     * Side Effects: Releases the visible window if present.
+     *
+     * Pre/Post Conditions:
+     * Pre: Any display state is valid on entry.
+     * Post: After success no previously attached overlay remains visible to the user.
+     *
+     * Threading: The host changes window state on the main thread for each dismissal.
+     *
+     * Cancellation: Cancellation propagates to the caller. It does not turn a suspended request
+     * into a successful answer.
+     *
+     * Visibility: Public on the shared contract so OverlayService can use an injected
+     * implementation.
+     *
+     * Usage Context: Called by OverlayService. Invoke dismissal twice and repeat after the
+     * service disconnects.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun dismiss(): Outcome<Unit, PortError>
 }
 """

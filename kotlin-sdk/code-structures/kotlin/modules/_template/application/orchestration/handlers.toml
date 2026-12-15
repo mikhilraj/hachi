@@ -260,7 +260,7 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
  * `toCoreFailure()` into `ApplicationError.Core(CoreFailure)` and keeps its registry code, so the
  * api mapper can split `CoreFailure.Rejected` without importing `:sdk:shared:core:domain` (S-68).
  *
- * Threading: `handle` runs in the caller’s coroutine and awaits the core's `suspend` call; it does no
+ * Threading: `handle` runs in the caller’s coroutine and awaits the core call; it does no
  * blocking work and holds no lock. `FakeCirculationCore` and the gate fakes let a test cover every
  * refusal path on the JVM without a device.
  *
@@ -385,6 +385,7 @@ or failed core call. Each start handler exposes its kind's read-only activeRecor
 Both start DTOs preserve the core RecordingId. Both stop commands require that exact id.
 """
 example = """
+// Capture handler excerpts share these imports. Generate a separate file for each handler.
 package {project_package}.sdk.lending.application.orchestration.handlers
 
 import kotlinx.coroutines.NonCancellable
@@ -408,7 +409,7 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
 import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract
 import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract.CaptureRefusal
 
-// StartVoiceNoteHandler.kt
+// StartVoiceNoteHandler.kt (voice-note admission excerpt)
 /** Start capture and call startRecording with the voice-note kind. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -427,7 +428,7 @@ public class StartVoiceNoteHandler(
     ...
 }
 
-// StopVoiceNoteHandler.kt
+// StopVoiceNoteHandler.kt (voice-note stop excerpt)
 /** Stop voice-note capture before calling stopRecording. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -437,7 +438,7 @@ public class StopVoiceNoteHandler(
     private val captureLock: kotlinx.coroutines.sync.Mutex,
 ) { ... }
 
-// StartRecordingHandler.kt
+// StartRecordingHandler.kt (recording admission excerpt)
 /** Start capture and call startRecording with the recording kind. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -456,7 +457,7 @@ public class StartRecordingHandler(
     ...
 }
 
-// StopRecordingHandler.kt
+// StopRecordingHandler.kt (recording stop excerpt)
 /** Stop recording capture before calling stopRecording. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -587,9 +588,12 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
 /**
  * The one application operation behind the tasks surface's cancel call.
  *
- * Purpose: handle validates the CancelTaskCommand, makes the one core call that cancels the loan's
- * task and maps the core's answer; a refusal comes back as the core's typed error, converted once
- * into ApplicationError with its registry code.
+ * Purpose: handle validates the CancelTaskCommand, makes the one core call that cancels the
+ * loan's task and maps the core's answer; a refusal comes back as the core's typed error,
+ * converted once into ApplicationError with its registry code. A user can ask to cancel after the
+ * task has already finished. The handler relies on the core to resolve that race and returns its
+ * answer to the surface. It never updates a cached task list or treats a stale row as proof that
+ * work is still active.
  *
  * Dependencies:
  * - `core`: the CirculationCoreContract the cancel goes through
@@ -634,9 +638,45 @@ public class CancelTaskHandler(
     private val core: CirculationCoreContract,
 ) {
     /**
-     * Validates `command`, makes the one core call that cancels the loan's task and answers
-     * `Outcome.Ok(Unit)`, or the core's refusal converted once into ApplicationError with its
-     * registry code.
+     * Requests cancellation of the selected loan task.
+     *
+     * Purpose: Converts a host cancellation request into one call to the core. The task may have
+     * ended while the user was looking at a previous list. Asking the core with the original loan
+     * identifier avoids relying on stale state and preserves the exact refusal for the surface.
+     *
+     * Parameters: `command: CancelTaskCommand` identifies the loan whose task the host selected.
+     *
+     * Returns: Ok(Unit) on successful cancellation or Err with the mapped ApplicationError.
+     *
+     * Exceptions: Expected failures are typed. Coroutine cancellation propagates to the caller.
+     *
+     * Input Validation: Validate the command before issuing any cancellation request.
+     *
+     * Workflow Orchestration:
+     * 1. Check the command.
+     * 2. Ask the core to cancel the named task once.
+     * 3. Return success or map the refusal with its registry code.
+     *
+     * Error Handling: Stop at the first refusal and retain the original code through the
+     * application mapping.
+     *
+     * Side Effects: A successful request cancels work in the core.
+     *
+     * Threading: The caller suspends for the core response without blocking the calling thread.
+     *
+     * Cancellation: Cancelling the coroutine abandons the wait and cannot undo an accepted
+     * request.
+     *
+     * Visibility: Public on the internal handler for use by the tasks surface.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun handle(
         command: CancelTaskCommand,

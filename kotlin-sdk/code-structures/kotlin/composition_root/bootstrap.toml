@@ -127,10 +127,11 @@ its next state read. A host
 resuming from a gate then receives CoreError.ShutDown even if it retained its surface.
 Hold each admission through actual native completion or safe abandonment, including cancellation.
 CorePhase owns the new core until it returns a graph. On a failed or cancelled build it
-calls Bootstrap.failAsync to finish detachment before draining and closing on its worker. Bind a single CoreEventRelayService
-with the SDK scope and injected kernel clock before create. Build the controller without a core
-through DeviceFactory.createController. The bridge factory adapts the controller, relay and log
-sink to the three Rust callbacks. Pass the same controller and relay to SdkGraph.build.
+calls Bootstrap.failAsync to finish detachment before draining and closing on its worker. Bind
+a single CoreEventRelayService with the SDK scope and injected kernel clock before create.
+Build the controller without a core through DeviceFactory.createController. The bridge factory
+adapts the controller, relay and log sink to the three Rust callbacks. Pass the same controller
+and relay to SdkGraph.build.
 ComponentsPhase installs a provider before initialize returns. It reads the published graph's
 screening relay only while Ready, without waiting for startup or caching a core.
 Only the synchronous create argument contains the token. Neither the launch closure nor any sink
@@ -263,11 +264,11 @@ use_comment_structure = true
 file_header_role = "the `bootstrap` role of comment-structures/composition_root/file.toml"
 elements = ["file", "class", "enum", "companion", "method", "function", "inline-entry"]
 notes = """
-`Bootstrap` takes `class.toml` with `[role_sections] bootstrap`. Use `enum.toml` for `BootstrapError`
-and `inline-entry.toml` for each variant. Use `method.toml` for `start` and `shutdown` and
-`function.toml` with a `Mapping:` table for `toSdkError`. Each phase takes `class.toml` with
-`[role_sections] phase` and `method.toml` on `run`. The phase list's KDoc names each phase,
-its result type and its thread.
+`Bootstrap` takes `class.toml` with `[role_sections] bootstrap`. Use `enum.toml` for
+`BootstrapError` and `inline-entry.toml` for each variant. Use `method.toml` for `start` and
+`shutdown`. Document `toSdkError` with the `Mapping:` table from `function.toml`. For each phase
+use `class.toml` with `[role_sections] phase` and `method.toml` on `run`. The list's KDoc names each
+phase, its result type and its thread.
 """
 
 # ============================================================
@@ -603,9 +604,10 @@ internal object Bootstrap {
         // Only the holder crosses dispatch. The core owner must never capture SdkConfig.
         val tokenHolder = AtomicReference(config.deviceToken)
         initialized = true
+        // Completion also clears the token when cancellation precedes dispatch.
         components.scope.launch {
             runAsync(components, appContext, bootstrapConfig, tokenHolder)
-        }.invokeOnCompletion { tokenHolder.set(null) } // Includes cancellation before dispatch.
+        }.invokeOnCompletion { tokenHolder.set(null) }
         return Outcome.Ok(Unit)
     }
 
@@ -613,7 +615,9 @@ internal object Bootstrap {
      * Shuts the SDK down.
      *
      * Purpose: Makes shutdown terminal and idempotent. Result members return `SdkError.ShutDown`
-     * before cleanup starts. A late candidate cannot replace the released graph.
+     * before cleanup starts. A late candidate cannot replace the released graph. Stopping
+     * admission protects the native handle while work already in progress drains. Callers can
+     * observe the terminal state without waiting for the worker to finish closing that handle.
      *
      * Parameters:
      * - None: it takes no argument and reads only this object's state
@@ -754,7 +758,54 @@ internal object Bootstrap {
         return Outcome.Err(sdkError)
     }
 
-    /** Fails the start-up once, under the monitor, while still Starting. */
+    /**
+     * Fails the start-up once, under the monitor, while still Starting.
+     *
+     * Purpose: Reports an asynchronous startup failure only while this process is still starting.
+     * Bootstrap uses the same monitor for shutdown and graph publication so a late worker cannot
+     * replace a terminal state or undo a successful publication. The winning failure follows the
+     * synchronous release path.
+     *
+     * Parameters:
+     * - `error: BootstrapError` identifies the failed phase or the mapped startup defect.
+     *
+     * Returns: Returns Unit whether this call published the failure or another transition had
+     * already won.
+     *
+     * Exceptions: A defect during cleanup can propagate after the release path signals the core
+     * owner.
+     *
+     * Workflow Orchestration:
+     * 1. Acquire the bootstrap monitor and inspect the current state.
+     * 2. While still starting, delegate to fail to stop admission, publish the mapped failure and
+     *   release resources.
+     * 3. Otherwise leave the existing state unchanged.
+     *
+     * Error Handling: The shared failure path maps the error once and restores the configured
+     * language. A later failure cannot overwrite the error observers already received.
+     *
+     * Side Effects: A winning failure cancels the scope and detaches installed components.
+     *
+     * Threading: The reporting worker enters the same synchronized section as shutdown and
+     * publication. It never waits for admitted calls to drain under that monitor.
+     *
+     * Cancellation: Shutdown cancellation is propagated by the worker without being reported as a
+     * startup failure.
+     *
+     * Visibility: Internal so CorePhase can finish detachment before closing an unpublished core.
+     *
+     * Lifecycle: Only the transition out of Starting owns release. The worker closes its handle
+     * after detachment and drainage.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     @Synchronized
     internal fun failAsync(error: BootstrapError) {
         if (stateFlow.value == SdkState.Starting) fail(error)
@@ -849,7 +900,8 @@ internal object Bootstrap {
             // An unexpected phase exception still ends Starting, once, under the monitor.
             failAsync(BootstrapError.CoreStartFailed(ErrorCodes.INTERNAL))
         } finally {
-            tokenHolder.set(null) // Failure before handover, including data directory creation.
+            // Failure before handover, including data directory creation.
+            tokenHolder.set(null)
             ownedCore?.let { core ->
                 // Stay a child of the SDK job. Its cancellation cannot skip or race detachment.
                 withContext(NonCancellable + components.dispatchers.io) {
@@ -1611,10 +1663,11 @@ import {project_package}.sdk.shared.common.api.params.SdkConfig
  * The second start-up phase: installs the SDK's logging.
  *
  * Purpose: Installs the SdkLog sinks from the host's SdkConfig, the ring buffer and, when
- * `SdkConfig.logcat` is true, the LogcatSink, and the uncaught-exception hook that records the last
- * crash, so every later phase and service already logs through SdkLog. It builds no other value and
- * owns no business rule; a refusal goes back to Bootstrap as a BootstrapError and fails
- * `initialize` before any scope exists.
+ * `SdkConfig.logcat` is true, the LogcatSink, and the uncaught-exception hook that records the
+ * last crash, so every later phase and service already logs through SdkLog. It builds no other
+ * value and owns no business rule; a refusal goes back to Bootstrap as a BootstrapError and fails
+ * `initialize` before any scope exists. This lets later phases report failures through the same
+ * sinks even if the graph never becomes ready.
  *
  * Responsibilities:
  * - Install the SdkLog sinks
@@ -1648,7 +1701,53 @@ internal object ObservabilityPhase : BootstrapPhase {
     /** "observability", the phase's diagnostic name. */
     public override val phaseName: String = "observability"
 
-    /** Installs the SdkLog sinks and the uncaught-exception hook. */
+    /**
+     * Installs the SdkLog sinks and the uncaught-exception hook.
+     *
+     * Purpose: Installs the process logging destinations before any later phase can report an
+     * error. The host chooses whether the redacted entries also reach logcat. Reading that choice
+     * during initialization lets the installed sinks and the crash reporter operate without
+     * retaining the original configuration or its credentials.
+     *
+     * Parameters:
+     * - `config: SdkConfig` supplies the logcat preference for this initialization.
+     *
+     * Returns: Returns Ok(Unit) after installation or a bootstrap refusal before the SDK scope
+     * exists.
+     *
+     * Exceptions: Expected installation failures use the phase result. Unexpected implementation
+     * defects may propagate.
+     *
+     * Workflow Orchestration:
+     * 1. Read the logging preference from the validated host configuration.
+     * 2. Connect the ring buffer and the optional logcat sink to SdkLog.
+     * 3. Install the uncaught exception hook so later faults are available to diagnostics.
+     *
+     * Error Handling: Bootstrap handles a refused installation synchronously and reports the
+     * mapped error to the host. No asynchronous core work has begun at this point.
+     *
+     * Side Effects: Registers the sinks and the handler for uncaught exceptions.
+     *
+     * Threading: Bootstrap invokes this step synchronously on the thread that called initialize.
+     * It completes before control passes to the next phase.
+     *
+     * Cancellation: No coroutine exists yet, so this operation has no suspension or cancellation
+     * point.
+     *
+     * Visibility: Public on an internal phase object for use by Bootstrap.start.
+     *
+     * Lifecycle: The installed destinations serve subsequent phases and the running SDK for this
+     * process.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun run(config: SdkConfig): BootstrapOutcome<Unit> {
         // Read logcat now. Installed sinks and callbacks never capture config.
         ...
@@ -1700,7 +1799,8 @@ package {project_package}.sdk.bootstrap
  * caller's thread and returns them as ScopeComponents. Bootstrap launches the asynchronous phases
  * on that scope, and every service, relay and collector the wiring builds is its child, so
  * `shutdown` cancels all SDK work at once. The phase keeps the active scope until `shutdown`, its
- * second entry point, cancels and clears it.
+ * second entry point, cancels and clears it. Keeping the dispatchers with their scope lets
+ * factories share one scheduling policy without creating independent jobs that survive teardown.
  *
  * Responsibilities:
  * - Build the SDK scope and SdkDispatchers
@@ -1735,11 +1835,100 @@ internal object ScopePhase : BootstrapPhase {
     public override val phaseName: String = "scope"
 
     // Build the SDK scope and dispatchers from the structured-concurrency rule.
-    /** Builds the SDK scope and its SdkDispatchers. */
+    /**
+     * Builds the SDK scope and its SdkDispatchers.
+     *
+     * Purpose: Creates the scope and dispatcher bundle that all later phases share. Bootstrap
+     * needs the scope before it can register components or launch work. Giving every service the
+     * same parent also gives shutdown one place to cancel outstanding jobs when the graph goes
+     * away.
+     *
+     * Parameters: None. The phase supplies the production dispatchers.
+     *
+     * Returns: Returns Ok with the new scope and its dispatchers together in a ScopeComponents
+     * value.
+     *
+     * Exceptions: Scope construction has no expected failure. An unexpected construction defect
+     * propagates directly.
+     *
+     * Workflow Orchestration:
+     * 1. Select the dispatchers used by the SDK for each kind of work.
+     * 2. Create the parent scope and retain it for shutdown.
+     * 3. Return the scope and dispatchers together for wiring and startup.
+     *
+     * Error Handling: There is no normal error branch for creating these objects. If a later
+     * phase fails, release cancels the retained scope even without a published graph.
+     *
+     * Side Effects: Stores the active scope so shutdown can find it.
+     *
+     * Threading: Bootstrap invokes this step synchronously on the thread that called initialize.
+     * It completes before control passes to the next phase.
+     *
+     * Cancellation: The call is synchronous. Shutdown cancels the scope it leaves behind.
+     *
+     * Visibility: Public on the internal phase for the runtime startup sequence.
+     *
+     * Lifecycle: The scope lasts until failed startup or shutdown. Components and services use it
+     * for their child jobs.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun run(): BootstrapOutcome<ScopeComponents> { ... }
 
     // Cancel and clear the active scope. Safe before creation and after cancellation.
-    /** Cancels and clears the active scope; safe at any time. */
+    /**
+     * Cancels and clears the active scope; safe at any time.
+     *
+     * Purpose: Cancels work launched under the active SDK scope and releases the reference held
+     * by ScopePhase. Bootstrap uses this operation for both normal shutdown and startup failure.
+     * Cleanup can run before a scope was created or after it has already been cancelled, so
+     * absence is a valid state.
+     *
+     * Parameters: None. The phase owns the active scope reference.
+     *
+     * Returns: Returns Unit after requesting cancellation and clearing the reference, without
+     * joining child jobs.
+     *
+     * Exceptions: An absent or previously cancelled scope does not raise an exception.
+     *
+     * Workflow Orchestration:
+     * 1. Look up the scope retained during synchronous initialization.
+     * 2. Request cancellation if that scope exists.
+     * 3. Clear the stored reference so a later release can safely run through the same path
+     *   again.
+     *
+     * Error Handling: No error is reported when initialization failed before creating a scope.
+     * Bootstrap can continue detaching components in that case just as on shutdown.
+     *
+     * Side Effects: Requests cancellation of every child still attached to the scope.
+     *
+     * Threading: The caller initiates cancellation synchronously on the release thread. Child
+     * jobs finish their own cleanup on their assigned dispatchers without blocking this call.
+     *
+     * Cancellation: Cancellation is the requested effect. The caller has no suspension point
+     * here.
+     *
+     * Visibility: Public on the internal phase so Bootstrap.release can invoke it directly.
+     *
+     * Lifecycle: Ends the active scope before the release path clears component registrations and
+     * signals core close.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun shutdown() { ... }
 }
 
@@ -1798,8 +1987,10 @@ import {project_package}.sdk.lending.infrastructure.services.factories.Circulati
  * Purpose: Registers each module's component service before `initialize` returns, so an
  * accessibility service, notification listener or call-screening service the system binds at boot
  * finds a filled registry. The factory takes a provider that yields no relay outside Ready.
- * Registration needs neither a core nor a consent reader and performs no native work.
- * `detachAll` clears every registry on shutdown and on a failed start.
+ * Registration needs neither a core nor a consent reader and performs no native work. `detachAll`
+ * clears every registry on shutdown and on a failed start. A callback can therefore check
+ * readiness immediately, including during the interval between registration and publication of
+ * the graph.
  *
  * Responsibilities:
  * - Register each module's component service
@@ -1834,7 +2025,56 @@ internal object ComponentsPhase : BootstrapPhase {
     /** "components", the phase's diagnostic name. */
     public override val phaseName: String = "components"
 
-    /** Registers each module's component service with the context. */
+    /**
+     * Registers each module's component service with the context.
+     *
+     * Purpose: Registers the services that Android components may need before initialization
+     * returns. The kiosk service receives a provider so a callback can check whether screening is
+     * available without holding a graph. The foreground service uses the same scope and the
+     * notification settings prepared for this startup.
+     *
+     * Parameters:
+     * - `context: Context` is the application context.
+     * - `channels: NotificationChannelConfig` supplies foreground settings.
+     * - `scope: CoroutineScope` owns component work.
+     * - `readyRelay: () -> CallScreeningRelayService?` reads the live relay only while Ready.
+     *
+     * Returns: Returns Ok(Unit) after both factories finish installing their services in the
+     * component registries.
+     *
+     * Exceptions: An unexpected factory exception propagates to Bootstrap for cleanup of
+     * partially installed services.
+     *
+     * Workflow Orchestration:
+     * 1. Pass the relay provider, scope and application context to DeviceFactory.
+     * 2. Supply the context, channels and same scope to CirculationFactory.
+     * 3. Return success only after both registrations have completed on the caller's thread.
+     *
+     * Error Handling: Bootstrap handles a throwing factory by releasing any registrations already
+     * installed. A callback before readiness receives no relay and can allow the call locally.
+     *
+     * Side Effects: Populates the device and circulation registries for system callbacks.
+     *
+     * Threading: Bootstrap invokes this step synchronously on the thread that called initialize.
+     * It completes before control passes to the next phase.
+     *
+     * Cancellation: Registration cannot suspend. Shutdown cancels the supplied scope and detaches
+     * both registries.
+     *
+     * Visibility: Public on the internal phase so Bootstrap can install both services.
+     *
+     * Lifecycle: Bootstrap releases these registrations on failure or shutdown, including a
+     * shutdown during startup.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun run(
         context: Context,
         channels: NotificationChannelConfig,
@@ -1953,8 +2193,8 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * io dispatcher, which unwraps the Keystore-wrapped key off the main thread, parks the plaintext
  * bytes in Bootstrap's holder and returns only a status. CorePhase takes the buffer for create
  * and zeroes it immediately afterwards. If shutdown cancels the read before handover, Bootstrap
- * clears the holder. An unusable Keystore becomes
- * KeystoreUnavailable, which ends the start-up in Failed; the phase never logs a byte of the key.
+ * clears the holder. An unusable Keystore becomes KeystoreUnavailable, which ends the start-up in
+ * Failed; the phase never logs a byte of the key. The caller owns cleanup across cancellation.
  *
  * Responsibilities:
  * - Obtain the database key through KeyProvider, inside withContext(io)
@@ -1989,7 +2229,54 @@ internal object KeystorePhase : BootstrapPhase {
     /** "keystore", the phase's diagnostic name. */
     public override val phaseName: String = "keystore"
 
-    /** Reads the database key on `io` into Bootstrap's `keyHolder` for CorePhase. */
+    /**
+     * Reads the database key on `io` into Bootstrap's `keyHolder` for CorePhase.
+     *
+     * Purpose: Obtains the database key for native creation while keeping disk access off the
+     * main thread. The caller owns a holder that remains reachable even if cancellation prevents
+     * delivery of the result. Publishing the buffer there before returning gives Bootstrap a way
+     * to clear every successful read.
+     *
+     * Parameters:
+     * - `io: CoroutineDispatcher` runs the blocking key read.
+     * - `keyHolder: AtomicReference<ByteArray?>` receives the buffer on success.
+     *
+     * Returns: Returns Ok(Unit) after the holder receives the key or Err with the key provider
+     * failure.
+     *
+     * Exceptions: Cancellation propagates to the startup coroutine. Expected storage failures
+     * travel through BootstrapOutcome.
+     *
+     * Workflow Orchestration:
+     * 1. Switch to the injected dispatcher and request the key from the provider.
+     * 2. Return a failed read without publishing a buffer.
+     * 3. Store successful bytes in the caller's holder before leaving the dispatcher.
+     *
+     * Error Handling: A failed provider read becomes KeystoreUnavailable and stops startup before
+     * library loading. Diagnostics must never include the contents of the key.
+     *
+     * Side Effects: The provider may create a sealed key file. Success updates the holder.
+     *
+     * Threading: The SDK startup worker switches to the injected io dispatcher for the blocking
+     * read and resumes on its own dispatcher afterwards.
+     *
+     * Cancellation: Even when cancellation discards the result, Bootstrap can clear any bytes
+     * left in the holder.
+     *
+     * Visibility: Public on the internal phase for the asynchronous bootstrap worker.
+     *
+     * Lifecycle: CorePhase takes ownership on creation. Bootstrap clears any remaining buffer if
+     * startup stops earlier.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun run(
         io: CoroutineDispatcher,
         keyHolder: AtomicReference<ByteArray?>,
@@ -2050,9 +2337,10 @@ package {project_package}.sdk.bootstrap
  *
  * Purpose: Calls UniffiCoreFactory.load, which loads the core's native library through the
  * generated bindings and compares the library's API version with the one this SDK was built
- * against, so a missing or mismatched library fails before any core is created. A failed load or a
- * version mismatch becomes CoreIncompatible, which ends the start-up in Failed; the phase keeps no
- * state and leaves creating the core to CorePhase.
+ * against, so a missing or mismatched library fails before any core is created. A failed load or
+ * a version mismatch becomes CoreIncompatible, which ends the start-up in Failed; the phase keeps
+ * no state and leaves creating the core to CorePhase. Only a successful version check permits the
+ * next phase to pass credentials into native creation.
  *
  * Responsibilities:
  * - Load the core library
@@ -2084,7 +2372,52 @@ internal object NativeLibraryPhase : BootstrapPhase {
     /** "native_library", the phase's diagnostic name. */
     public override val phaseName: String = "native_library"
 
-    /** Loads the core library and checks its API version. */
+    /**
+     * Loads the core library and checks its API version.
+     *
+     * Purpose: Checks that the native library packaged with the application can serve the
+     * generated bindings before the SDK tries to create a core. A load failure or a version
+     * mismatch ends startup here, while the key still belongs to Bootstrap and no native handle
+     * needs closing.
+     *
+     * Parameters: None. The factory owns the expected API version.
+     *
+     * Returns: Returns Ok(Unit) when the library loads and matches, otherwise Err with
+     * CoreIncompatible.
+     *
+     * Exceptions: Expected loading and compatibility problems use the result. Coroutine
+     * cancellation propagates.
+     *
+     * Workflow Orchestration:
+     * 1. Ask UniffiCoreFactory to load the packaged library through its bindings.
+     * 2. Check the reported API version against the expected version.
+     * 3. Report success to the worker only when both checks pass.
+     *
+     * Error Handling: Bootstrap maps CoreIncompatible to the failed SDK state. The worker skips
+     * native creation and clears the key that the previous phase supplied.
+     *
+     * Side Effects: Loads the native library without allocating a core instance.
+     *
+     * Threading: The startup coroutine runs on the SDK scope away from main. Bootstrap waits for
+     * this result before it advances to the next phase.
+     *
+     * Cancellation: Shutdown prevents further startup work. Cancellation does not unload a
+     * library already loaded into the process.
+     *
+     * Visibility: Public on an internal phase called by the asynchronous startup worker.
+     *
+     * Lifecycle: The loaded library remains available to this process while the next phase
+     * creates the handle.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun run(): BootstrapOutcome<Unit> { ... }
 }
 
@@ -2148,9 +2481,11 @@ import {project_package}.sdk.wiring.SdkGraph
  * The last start-up phase: creates the core and builds the SdkGraph.
  *
  * Purpose: Prepare both callback services before native creation and reuse them in the graph.
- * Consume the token and borrow the key only for synchronous create. Drop the temporary config
- * and wipe the key before mapping a failure, building the graph
- * or closing an unbound handle. The graph receives only the guarded core.
+ * Consume the token and borrow the key only for synchronous create. Drop the temporary config and
+ * wipe the key before mapping a failure, building the graph or closing an unbound handle. The
+ * graph receives only the guarded core. The candidate remains private until Bootstrap has read
+ * the version and started event delivery. If construction fails after native creation, this phase
+ * still owns the handle and must close it.
  *
  * Responsibilities:
  * - Create the core with the keyed config
@@ -2184,7 +2519,60 @@ internal object CorePhase : BootstrapPhase {
     /** "core", the phase's diagnostic name. */
     public override val phaseName: String = "core"
 
-    /** Creates the core and builds the SdkGraph over it. */
+    /**
+     * Creates the core and builds the SdkGraph over it.
+     *
+     * Purpose: Creates the native core and assembles a candidate graph before publication. The
+     * controller and relay passed to native creation must also serve the graph. A creation error
+     * leaves no handle to publish. Once creation succeeds, the phase owns cleanup until it can
+     * hand a complete candidate back to Bootstrap.
+     *
+     * Parameters:
+     * - `components: ScopeComponents` supplies dispatchers and the shared scope.
+     * - `config: BootstrapConfig` contains the safe wiring settings.
+     * - `coreConfig: CoreConfig` receives credentials only for creation.
+     * - `keyHolder: AtomicReference<ByteArray?>` transfers the database key.
+     * - `tokenHolder: AtomicReference<String?>` transfers the optional device token.
+     * - `context: Context` is the application context.
+     * - `calls: CoreCalls` controls admission and tracks calls still in progress.
+     *
+     * Returns: Returns Ok with an unpublished SdkGraph or Err with the mapped native creation
+     * failure.
+     *
+     * Exceptions: A missing key violates the phase contract. Graph construction failures
+     * propagate after cleanup.
+     *
+     * Workflow Orchestration:
+     * 1. Prepare the controller, relay and log sink.
+     * 2. Take the credentials, attempt creation and clear the key in finally.
+     * 3. Guard the returned core and build the graph using the same collaborators.
+     *
+     * Error Handling: Map invalid configuration, duplicate creation and incompatibility to their
+     * bootstrap failures. On a construction defect, report failure, drain admitted work and close
+     * the new handle before rethrowing.
+     *
+     * Side Effects: Consumes the credential holders and creates a native handle on success.
+     *
+     * Threading: The SDK startup coroutine performs creation and graph assembly off main. It can
+     * wait for admitted operations to drain without holding the bootstrap monitor.
+     *
+     * Cancellation: A failed build protects drainage and close with NonCancellable before
+     * propagating cancellation.
+     *
+     * Visibility: Public on the internal phase for Bootstrap's asynchronous startup worker.
+     *
+     * Lifecycle: After success the worker owns the candidate and closes its core even if shutdown
+     * wins publication.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun run(
         components: ScopeComponents,
         config: BootstrapConfig,
@@ -2197,8 +2585,10 @@ internal object CorePhase : BootstrapPhase {
         val controller = DeviceFactory.createController(
             context, config.isWear, components.dispatchers,
         )
-        val eventRelay: CoreEventRelayService = ... // SDK scope and injected kernel clock
-        val logSink: LogSinkContract = ... // Installed by ObservabilityPhase
+        // SDK scope and injected kernel clock.
+        val eventRelay: CoreEventRelayService = ...
+        // Installed by ObservabilityPhase.
+        val logSink: LogSinkContract = ...
         val databaseKey = checkNotNull(keyHolder.getAndSet(null))
         val created = try {
             UniffiCoreFactory.create(
@@ -2301,10 +2691,11 @@ package {project_package}.sdk.bootstrap
  * The contract every start-up phase object implements.
  *
  * Purpose: Gives each of the seven phase objects one shared member, `phaseName`, that names the
- * phase in bootstrap diagnostics, while each phase keeps its own strongly typed `run`, because the
- * phases take and build different values. Being sealed, the interface admits only phase objects
- * declared in this module and package, so `Bootstrap.phases`, the one ordered list of the start-up,
- * can never gain a phase from another module. It declares no `run` and holds no state.
+ * phase in bootstrap diagnostics, while each phase keeps its own strongly typed `run`, because
+ * the phases take and build different values. Being sealed, the interface admits only phase
+ * objects declared in this module and package, so `Bootstrap.phases`, the one ordered list of the
+ * start-up, can never gain a phase from another module. It declares no `run` and holds no state.
+ * Each phase supplies a stable name for diagnostics.
  *
  * Entries:
  * - ConfigPhase, ObservabilityPhase, ScopePhase and ComponentsPhase, the synchronous phases

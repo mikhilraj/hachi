@@ -201,8 +201,9 @@ output_example = """
 The system-bound call-screening component of :sdk:kiosk:infrastructure. Android may deliver both
 incoming and outgoing calls while the host holds ROLE_CALL_SCREENING. Only incoming calls need a
 response. Ignore all other directions before reading details. Map incoming details to IncomingCall
-and ask DeviceComponentService for a verdict within one budget measured from callback entry.
-It never parses a call log, stores a number or logs a caller detail; the decision is the core's.
+and ask DeviceComponentService for a verdict within one budget measured from callback entry. It
+never parses a call log, stores a number or logs a caller detail; the decision is the core's. The
+response handler also covers cancellation before the scheduled screening work begins.
 
 ## Provides
 - The onScreenCall bridge from the platform's Call to the core's screening push
@@ -346,7 +347,8 @@ internal class {Project}CallScreeningService : CallScreeningService() {
      *
      * Purpose: The system's one callback for a call outside the user's contacts. It resolves the
      * registry slot and bounds consent and screening with one deadline. An empty slot,
-     * unavailable graph, timeout or cancellation still yields one ALLOW response.
+     * unavailable graph, timeout or cancellation still yields one ALLOW response. Every
+     * completion path competes for the same response.
      *
      * Parameters:
      * - `call`: Android details retained only until the incoming response is sent
@@ -638,14 +640,124 @@ internal object DeviceComponentRegistry {
      */
     public val listenerState: StateFlow<ServiceState> = listenerStateFlow.asStateFlow()
 
-    /** Validate installation and publish accessibility in the same critical section as reset. */
+    /**
+     * Publishes a live accessibility service only during an installation.
+     *
+     * Purpose: A service can connect while the host is still starting or after shutdown has
+     * cleared the registry. Checking the installed service and scope under the same lock as reset
+     * prevents a late callback from filling an empty slot. Adapters can then resolve the current
+     * connection on demand.
+     *
+     * Parameters: component is the instance Android connected.
+     *
+     * Returns: True on installation or false when registration is incomplete.
+     *
+     * Exceptions: Unexpected defects propagate to the caller. Normal outcomes follow the return
+     * contract.
+     *
+     * Side Effects: May replace the current accessibility slot.
+     *
+     * Preconditions: The callback supplies its own live instance.
+     *
+     * Postconditions: A refused connection leaves the registry unchanged.
+     *
+     * Threading: Called by the service connection callback.
+     *
+     * Api Level: This operation introduces no additional API level requirement beyond its
+     * enclosing type.
+     *
+     * Platform Policy: Keep live service and notification references inside the component
+     * boundary.
+     *
+     * Cancellation: This synchronous operation has no suspension point.
+     *
+     * Error Handling: An unexpected failure propagates without a retry or a substitute result.
+     *
+     * Performance: Constant time under one lock.
+     *
+     * Visibility: Visible within this infrastructure project for its device collaborators.
+     *
+     * Concurrency: The lifecycle monitor also orders reset.
+     *
+     * Usage Context: Accessibility service connection.
+     *
+     * Testing Support: Race connection with reset.
+     *
+     * Related: detach and reset.
+     *
+     * Examples: DeviceComponentRegistry.attach(component)
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun attach(component: AccessibilityService): Boolean = synchronized(lifecycleLock) {
         if (service == null || scope == null) return@synchronized false
         accessibility = component
         true
     }
 
-    /** A stale disconnect cannot clear a replacement. */
+    /**
+     * Withdraws only the accessibility instance that disconnected.
+     *
+     * Purpose: A replacement service may connect before Android finishes destroying an earlier
+     * instance. Comparing references inside the lifecycle lock makes the earlier disconnect
+     * harmless. The adapter provider continues to return the replacement service until that
+     * instance itself disconnects or the runtime resets the registry.
+     *
+     * Parameters: component is the instance being disconnected.
+     *
+     * Returns: Unit even if a different service already owns the slot.
+     *
+     * Exceptions: Unexpected defects propagate to the caller. Normal outcomes follow the return
+     * contract.
+     *
+     * Side Effects: Clears the matching slot.
+     *
+     * Preconditions: The callback identifies the disconnecting instance.
+     *
+     * Postconditions: A replacement keeps its registration.
+     *
+     * Threading: Called from the disconnection callback.
+     *
+     * Api Level: This operation introduces no additional API level requirement beyond its
+     * enclosing type.
+     *
+     * Platform Policy: Keep live service and notification references inside the component
+     * boundary.
+     *
+     * Cancellation: This synchronous operation has no suspension point.
+     *
+     * Error Handling: An unexpected failure propagates without a retry or a substitute result.
+     *
+     * Performance: One identity comparison under the lock.
+     *
+     * Visibility: Visible within this infrastructure project for its device collaborators.
+     *
+     * Concurrency: The lifecycle monitor also orders attachment and reset.
+     *
+     * Usage Context: Accessibility service destruction.
+     *
+     * Testing Support: Attach a replacement before the old detach.
+     *
+     * Related: attach and reset.
+     *
+     * Examples: DeviceComponentRegistry.detach(component)
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun detach(component: AccessibilityService) {
         synchronized(lifecycleLock) {
             if (accessibility === component) accessibility = null
@@ -896,19 +1008,185 @@ internal object DeviceComponentRegistry {
         if (rebind) requestListenerRebind()
     }
 
-    /** Adds a notification observer; the returned function removes it. */
+    /**
+     * Registers an observer for posted and removed notifications.
+     *
+     * Purpose: The listener can deliver notifications to several consumers without giving any
+     * consumer ownership of the platform service. Each registration returns a removal operation
+     * for the same callback. A consumer can therefore end observation with its own lifetime even
+     * if the listener stays connected for other users.
+     *
+     * Parameters: observer receives the notification and its removal flag.
+     *
+     * Returns: A function that removes this observer.
+     *
+     * Exceptions: Unexpected defects propagate to the caller. Normal outcomes follow the return
+     * contract.
+     *
+     * Side Effects: Adds the callback to the observer set.
+     *
+     * Preconditions: The consumer retains the returned removal function.
+     *
+     * Postconditions: The callback participates in subsequent snapshots until removed.
+     *
+     * Threading: Registration runs on the calling thread.
+     *
+     * Api Level: This operation introduces no additional API level requirement beyond its
+     * enclosing type.
+     *
+     * Platform Policy: Keep live service and notification references inside the component
+     * boundary.
+     *
+     * Cancellation: This synchronous operation has no suspension point.
+     *
+     * Error Handling: An unexpected failure propagates without a retry or a substitute result.
+     *
+     * Performance: One set insertion and one removal closure.
+     *
+     * Visibility: Visible within this infrastructure project for its device collaborators.
+     *
+     * Concurrency: The observer monitor protects addition and removal.
+     *
+     * Usage Context: Notification adapter setup.
+     *
+     * Testing Support: Remove a callback before the next event.
+     *
+     * Related: notifySnapshot.
+     *
+     * Examples: val remove = DeviceComponentRegistry.observe(observer)
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun observe(observer: (StatusBarNotification, Boolean) -> Unit): () -> Unit {
         synchronized(observers) { observers.add(observer) }
         return { synchronized(observers) { observers.remove(observer) } }
     }
 
-    /** Hands one posted or removed notification to every observer. */
+    /**
+     * Delivers a notification to a stable snapshot of observers.
+     *
+     * Purpose: An observer can remove itself during delivery. Copying the current callbacks under
+     * the monitor lets the listener invoke each one outside the lock. Changes to the set apply to
+     * subsequent events without disrupting iteration or keeping another consumer waiting during
+     * an arbitrary callback.
+     *
+     * Parameters: notification is the platform record. removed distinguishes removal from
+     * posting.
+     *
+     * Returns: Unit after delivery to the snapshot.
+     *
+     * Exceptions: Unexpected defects propagate to the caller. Normal outcomes follow the return
+     * contract.
+     *
+     * Side Effects: Invokes registered observers.
+     *
+     * Preconditions: The caller supplies the original callback flag.
+     *
+     * Postconditions: Changes to registration affect the next snapshot.
+     *
+     * Threading: Invokes observers on the caller's thread.
+     *
+     * Api Level: This operation introduces no additional API level requirement beyond its
+     * enclosing type.
+     *
+     * Platform Policy: Keep live service and notification references inside the component
+     * boundary.
+     *
+     * Cancellation: This synchronous operation has no suspension point.
+     *
+     * Error Handling: A throwing observer interrupts iteration. No callback is retried.
+     *
+     * Performance: Linear in the number of observers.
+     *
+     * Visibility: Visible within this infrastructure project for its device collaborators.
+     *
+     * Concurrency: Only the copy holds the observer lock.
+     *
+     * Usage Context: Listener post and removal callbacks.
+     *
+     * Testing Support: Remove an observer during delivery.
+     *
+     * Related: observe.
+     *
+     * Examples: DeviceComponentRegistry.notifySnapshot(notification, removed)
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun notifySnapshot(notification: StatusBarNotification, removed: Boolean) {
         val current = synchronized(observers) { observers.toList() }
         for (observer in current) observer(notification, removed)
     }
 
-    /** The attached listener's posted notifications, or null. */
+    /**
+     * Reads the notifications visible to the attached listener.
+     *
+     * Purpose: A reply must resolve the live entry because a previously copied notification may
+     * have disappeared. Looking up the provider at request time lets callers distinguish a
+     * missing connection from a connected listener with no posted items. The registry keeps no
+     * additional list that could outlive the listener.
+     *
+     * Parameters: None.
+     *
+     * Returns: The provider's current array or null when unavailable.
+     *
+     * Exceptions: Unexpected defects propagate to the caller. Normal outcomes follow the return
+     * contract.
+     *
+     * Side Effects: May query the attached listener.
+     *
+     * Preconditions: The caller can handle an absent service.
+     *
+     * Postconditions: No new record is retained by the registry.
+     *
+     * Threading: The caller executes the provider synchronously.
+     *
+     * Api Level: This operation introduces no additional API level requirement beyond its
+     * enclosing type.
+     *
+     * Platform Policy: Keep live service and notification references inside the component
+     * boundary.
+     *
+     * Cancellation: This synchronous operation has no suspension point.
+     *
+     * Error Handling: Absence yields null. Exceptions from the provider propagate.
+     *
+     * Performance: Lookup cost depends on the listener.
+     *
+     * Visibility: Visible within this infrastructure project for its device collaborators.
+     *
+     * Concurrency: A simultaneous detach may leave the caller without a provider.
+     *
+     * Usage Context: Reply lookup by notification key.
+     *
+     * Testing Support: Compare a missing provider with an empty array.
+     *
+     * Related: NotificationReplyAdapter.
+     *
+     * Examples: DeviceComponentRegistry.posted()
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun posted(): Array<StatusBarNotification>? = postedProvider?.invoke()
 
     /**
@@ -1384,7 +1662,7 @@ internal class {Project}NotificationListenerService :
 }
 
 // android/sdk/lending/infrastructure/src/main/kotlin/{project_package_path}/sdk/lending/
-// infrastructure/components/AgentComponentRegistry.kt
+// infrastructure/components/AgentComponentRegistry.kt (binding lifecycle excerpt)
 package {project_package}.sdk.lending.infrastructure.components
 
 import kotlinx.coroutines.CoroutineScope
