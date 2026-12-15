@@ -1274,25 +1274,25 @@ impl Builder {
             check_cancelled()?;
             let relation = match kind {
                 CitationKind::InheritFrom => Relation::InheritsFrom,
-                CitationKind::MustRead => Relation::MustRead,
-                CitationKind::Data => {
-                    // Other product data, such as feature scope, has no graph node.
-                    if let Some(path) = roots.data_path(&source, &reference)
-                        && let Some(&to) = self.arch.index.get(&key(Kind::Contract, ARBITER, &path))
-                    {
-                        record("declared", &path);
-                        self.edge(from, to, Relation::MustRead, Declared)?;
-                    }
+                CitationKind::MustRead | CitationKind::Data => Relation::MustRead,
+            };
+            let path = if matches!(kind, CitationKind::Data) {
+                // Other product data, such as feature scope, has no graph node.
+                let path = roots.data_path(&source, &reference);
+                if !path.as_deref().is_some_and(review::is_contract) {
                     continue;
                 }
+                path
+            } else {
+                resolve_path(
+                    &self.arch,
+                    roots,
+                    &self.arch.graph[from].target,
+                    &source,
+                    &reference,
+                )
             };
-            let Some(path) = resolve_path(
-                &self.arch,
-                roots,
-                &self.arch.graph[from].target,
-                &source,
-                &reference,
-            ) else {
+            let Some(path) = path else {
                 record("unresolved", "");
                 self.unresolved(from, &source, relation, &reference)?;
                 continue;

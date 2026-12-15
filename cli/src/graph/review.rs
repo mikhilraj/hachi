@@ -31,7 +31,7 @@ fn under_root<'a>(path: &'a str, prefix: Option<&str>) -> Option<&'a str> {
     }
 }
 
-fn is_contract(path: &str) -> bool {
+pub(super) fn is_contract(path: &str) -> bool {
     path.strip_prefix("product/contracts/")
         .is_some_and(|name| !name.contains('/') && is_toml(name))
 }
@@ -220,7 +220,16 @@ impl ArchGraph {
         if exists && !is_reserved_config(path) {
             return Some(self.source_ownership(path));
         }
-        let reference = Self::shorthand_path(path)?;
+        let Some(reference) = Self::shorthand_path(path) else {
+            // A conflicting shorthand can still be a proposed or deleted source
+            // under a declared root. Inferred target names cannot disambiguate it.
+            let owner = self.source_ownership(path);
+            return owner
+                .targets
+                .values()
+                .any(|p| matches!(p, Declared | Derived))
+                .then_some(owner);
+        };
         if !exists {
             let owner = self.document_ownership(reference);
             if owner.document.is_some()

@@ -11761,6 +11761,135 @@ fn explicit_stack_references_do_not_select_application_documents() {
 }
 
 #[test]
+fn stack_source_roots_keep_proposed_and_deleted_files_owned() {
+    let tmp = TempDir::new("stack-sources");
+    let repo = tmp.path();
+    let cfg = repo.join(".code-generation-config");
+    write_file(
+        &cfg.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.app]\nroots=['stack/']\n[targets.api]",
+    );
+    write_file(
+        &cfg.join("product/product.toml"),
+        "[targets]\nactive=['app','api']",
+    );
+    let rule = "app/design-rules/formatting.toml";
+    let contract = "product/contracts/market.toml";
+    write_file(&cfg.join("stack").join(rule), "");
+    write_file(&cfg.join(contract), "producer='app'");
+    init_review_repo(repo);
+    let mut base = review_revision(repo, None);
+    let mut session = McpSession::spawn(|_| {});
+    let paths = ["stack/config/Mode.kt", "stack/product/New.kt"];
+    for state in ["proposed", "added", "deleted"] {
+        for path in paths {
+            match state {
+                "added" => write_file(&repo.join(path), ""),
+                "deleted" => fs::remove_file(repo.join(path)).unwrap(),
+                _ => {}
+            }
+            let file = tool_payload(
+                &session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})),
+            );
+            assert_eq!(file["exists"], state == "added");
+            assert_eq!(file["ownership"]["targets"], json!(["app"]));
+            assert_eq!(file["ownership"]["provenance"], "Declared");
+            let impact = tool_payload(&session.call(
+                "hachi_impact",
+                json!({"repo_dir":repo,"paths":[path],"max_depth":2}),
+            ));
+            assert_eq!(
+                impact["affected_targets"][0],
+                json!({"target":"app","role":"owner","provenance":"Declared"}),
+                "{state} {path}: {impact}"
+            );
+            assert_eq!(impact["affected_rules"][0]["path"], rule);
+            assert_eq!(impact["affected_contracts"][0]["path"], contract);
+            let pack = tool_payload(&session.call(
+                "hachi_task_pack",
+                json!({"repo_dir":repo,"task":"review","files":[path]}),
+            ));
+            assert_eq!(pack["targets"], json!(["_cross_target", "app"]), "{pack}");
+        }
+        if state == "proposed" {
+            continue;
+        }
+        let local = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
+        let tip = review_revision(repo, Some(&base));
+        let branch = tool_payload(&session.call(
+            "hachi_review_diff",
+            json!({"repo_dir":repo,"base_ref":base}),
+        ));
+        for review in [local, branch] {
+            for (i, path) in paths.iter().enumerate() {
+                let file = &review["changed_files"][i];
+                assert_eq!(file["path"], *path);
+                assert_eq!(file["targets"], json!(["app"]));
+                assert_eq!(file["provenance"], "Declared");
+            }
+        }
+        base = tip;
+    }
+    session.finish();
+}
+
+#[test]
+fn missing_data_contracts_are_diagnosed_until_restored() {
+    let tmp = TempDir::new("data-contracts");
+    let repo = tmp.path();
+    write_legacy_app(repo, &[]);
+    init_review_repo(repo);
+    let base = review_revision(repo, None);
+    let contract = ".code-generation-config/product/contracts/market.toml";
+    let rule = "rust-backend/design-rules/formatting.toml";
+    let path = format!(".code-generation-config/stack/{rule}");
+    write_file(&repo.join(&path), &format!("[data]\nmarket='{contract}'"));
+    let mut session = McpSession::spawn(|_| {});
+    let mut parent = base.clone();
+    for branch in [false, true] {
+        for present in [false, true] {
+            if present {
+                write_file(&repo.join(contract), "");
+            } else if branch {
+                fs::remove_file(repo.join(contract)).unwrap();
+            }
+            let mut args = json!({"repo_dir":repo});
+            if branch {
+                parent = review_revision(repo, Some(&parent));
+                args["base_ref"] = json!(base);
+            }
+            let file = tool_payload(
+                &session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})),
+            );
+            let diff = tool_payload(&session.call("hachi_review_diff", args));
+            for review in [file, diff] {
+                assert_eq!(review["budget"]["truncated"], false);
+                assert_eq!(
+                    review["findings"].as_array().unwrap().iter().any(|f| {
+                        f["code"] == "unresolved_rule"
+                            && f["message"].as_str().unwrap().contains(rule)
+                    }),
+                    !present,
+                    "{review}"
+                );
+            }
+            let impact = depth_one_impact(&mut session, repo, json!({"rule":rule}));
+            if present {
+                assert_eq!(impact["warnings"], json!([]));
+                assert_contract_readers(&mut session, repo, &[rule]);
+            } else {
+                assert_eq!(impact["affected_contracts"], json!([]));
+                assert_eq!(
+                    impact["warnings"],
+                    json!([format!("unresolved MustRead in {rule}: {contract}")])
+                );
+            }
+        }
+    }
+    session.finish();
+}
+
+#[test]
 fn contract_citations_track_removal_and_restoration_without_granting_ownership() {
     let tmp = TempDir::new("contract-citations");
     let repo = tmp.path();
@@ -12198,6 +12327,7 @@ fn branch_review_tracks_local_application_metadata() {
     let tmp = TempDir::new("branch-metadata");
     let repo = tmp.path();
     write_legacy_app(repo, &[]);
+    write_file(&repo.join("backend/main.rs"), "");
     init_review_repo(repo);
     let base = review_revision(repo, None);
     let feature = ".code-generation-config/product/features/feature-scope.toml";
@@ -12227,6 +12357,29 @@ fn branch_review_tracks_local_application_metadata() {
         );
     };
     check(false, true);
+    run_git(
+        repo,
+        &[
+            "sparse-checkout",
+            "set",
+            "--cone",
+            ".code-generation-config/stack",
+            ".code-generation-config/product/features",
+        ],
+    );
+    assert!(
+        repo.join(".code-generation-config/product/product.toml")
+            .is_file()
+    );
+    assert!(run_git(repo, &["status", "--porcelain"]).is_empty());
+    check(true, false);
+    run_git(
+        repo,
+        &["sparse-checkout", "add", ".code-generation-config/product"],
+    );
+    assert!(!repo.join("backend/main.rs").exists());
+    check(false, true);
+    run_git(repo, &["sparse-checkout", "disable"]);
     write_file(&repo.join(".git/info/exclude"), &format!("/{mode}\n"));
     write_file(&repo.join(mode), "");
     check(true, true);
@@ -14119,6 +14272,10 @@ fn changing_a_bound_rule_affects_its_target_without_changing_ownership() {
 fn single_target_products_resolve_citations_across_the_shipped_stack() {
     let tmp = TempDir::new("single-target");
     let repo = tmp.path();
+    copy_dir_recursive(
+        &real_stack_root().join("examples/library/product/contracts"),
+        &repo.join(".code-generation-config/product/contracts"),
+    );
     let mut session = McpSession::spawn(|cmd| {
         cmd.env("HACHI_LOCAL_PATH", real_stack_root());
     });

@@ -127,6 +127,7 @@ fn mixed_revision(
     let mut index = vec![
         "--literal-pathspecs",
         "ls-files",
+        "-t",
         "--stage",
         "-z",
         "--",
@@ -150,11 +151,12 @@ fn mixed_revision(
         index.push(if relative.is_empty() { "." } else { relative });
         inputs.push(relative);
     }
-    // A nested checkout may have its own clean filters and ignore settings.
-    // Warn conservatively for intersecting gitlinks without entering them.
+    // Status omits skip-worktree entries (S). Also avoid entering gitlinks,
+    // which may have their own clean filters and ignore settings.
     for entry in git(repo.path(), &index, filters)?.split_terminator('\0') {
-        if entry.starts_with("160000 ")
-            && let Some((_, path)) = entry.split_once('\t')
+        if let Some((tag, stage)) = entry.split_once(' ')
+            && (tag == "S" || stage.starts_with("160000 "))
+            && let Some((_, path)) = stage.split_once('\t')
             && inputs.iter().any(|input| {
                 Path::new(path).starts_with(input) || Path::new(input).starts_with(path)
             })
@@ -267,7 +269,7 @@ impl GraphCache {
             base.is_some() && mixed_revision(&root, mode, arch.stack_prefix.as_deref(), &filters)?;
         let warnings = if mixed {
             json!([
-                "mixed_revision: changed paths use base_ref...HEAD, but ownership and findings use working-tree configuration with local changes or a separate checkout."
+                "mixed_revision: changed paths use base_ref...HEAD, but ownership and findings use working-tree configuration with local changes, skipped files or a separate checkout."
             ])
         } else {
             json!([])
