@@ -1,0 +1,969 @@
+//! Disposable architecture index. Only the query layer opens files. A citation
+//! resolves against the index, never by opening a path supplied by a rule.
+use super::*;
+use crate::proc::check_cancelled;
+use petgraph::algo::kosaraju_scc;
+use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::visit::{EdgeFiltered, EdgeRef};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
+
+#[path = "graph/pack.rs"]
+mod pack;
+#[path = "graph/watch.rs"]
+mod watch;
+use watch::Watch;
+
+const REGISTRY: &str = "_cross_target/folder-structures/repo.toml";
+const CHECKLIST: &str = "compliance-test-prompts-for-llm-agent";
+
+#[derive(Default)]
+pub struct TaskPackFilter<'a> {
+    pub task: &'a str,
+    pub target: Option<&'a str>,
+    pub files: &'a [&'a str],
+    pub category: Option<&'a str>,
+    pub max_bytes: Option<usize>,
+}
+
+pub(crate) const DEFAULT_BYTES: usize = 16_384;
+pub(crate) const MIN_BYTES: usize = 1024;
+pub(crate) const MAX_BYTES: usize = 65_536;
+
+/// Compact JSON, including its own exact encoded byte count.
+pub fn task_pack(repo_dir: &Path, filter: &TaskPackFilter<'_>, offline: bool) -> Result<String> {
+    GraphCache::default().pack(repo_dir, filter, offline)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GraphCache(Mutex<Option<Cached>>);
+
+#[derive(Debug)]
+struct Cached {
+    repo: PathBuf,
+    offline: bool,
+    stack: PathBuf,
+    graph: Arc<ArchGraph>,
+    watch: Watch,
+}
+
+impl GraphCache {
+    pub(crate) fn pack(
+        &self,
+        repo_dir: &Path,
+        filter: &TaskPackFilter<'_>,
+        offline: bool,
+    ) -> Result<String> {
+        check_cancelled()?;
+        filter.validate()?;
+        let resolved = match library_example(repo_dir)? {
+            Some(example) => example,
+            None => crate::cache::resolve_stack_read_only(&discover_repo_root(repo_dir)?)?,
+        };
+        let repo = &resolved.repo_root;
+        let mut files = Vec::new();
+        for file in filter.files {
+            check_cancelled()?;
+            safe_join_under(repo, file)?;
+            files.push(path_components(&normalize_relative_input(file)?).join("/"));
+        }
+        // One bounded slot shared by all the session's worker snapshots. Never
+        // retain the pin's shared lease while the session is idle.
+        let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        check_cancelled()?;
+        let (graph, hit) = if let Some(entry) = cached.as_ref()
+            && entry.repo == *repo
+            && entry.offline == offline
+            && entry.stack == resolved.stack_root
+            && entry.watch.current(&resolved)?
+        {
+            (entry.graph.clone(), true)
+        } else {
+            *cached = None;
+            let ctx = query_context(resolved.clone())?;
+            let mut watch = Watch::new(&resolved)?;
+            let graph = Arc::new(ArchGraph::compile(&ctx, &mut watch)?);
+            *cached = Some(Cached {
+                repo: repo.clone(),
+                offline,
+                stack: resolved.stack_root.clone(),
+                graph: graph.clone(),
+                watch,
+            });
+            (graph, false)
+        };
+        drop(cached);
+        graph.pack(&repo.to_string_lossy(), filter, &files, hit)
+    }
+}
+
+impl TaskPackFilter<'_> {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.task.trim().is_empty() {
+            return Err(HachiError::InvalidArgument("task must be non-empty".into()));
+        }
+        if !(MIN_BYTES..=MAX_BYTES).contains(&self.max_bytes.unwrap_or(DEFAULT_BYTES)) {
+            return Err(HachiError::InvalidArgument(format!(
+                "max_bytes must be in {MIN_BYTES}..={MAX_BYTES}"
+            )));
+        }
+        for file in self.files {
+            if file.trim().is_empty()
+                || path_components(&normalize_relative_input(file)?).is_empty()
+            {
+                return Err(HachiError::InvalidArgument(
+                    "files must contain non-empty relative paths".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Target,
+    Rule,
+    Template,
+    ChecklistRow,
+    Contract,
+}
+
+#[derive(Debug)]
+struct GraphNode {
+    kind: Kind,
+    target: String,
+    path: String,
+    id: String,
+    category: String,
+    layer: String,
+    summary: String,
+    binds: Vec<String>,
+    search: String,
+}
+
+impl GraphNode {
+    fn new(kind: Kind, target: &str, path: &str) -> Self {
+        Self {
+            kind,
+            target: target.into(),
+            path: path.into(),
+            id: String::new(),
+            category: String::new(),
+            layer: String::new(),
+            summary: String::new(),
+            binds: Vec::new(),
+            search: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum EdgeProvenance {
+    Declared,
+    Derived,
+    Inferred,
+    Unresolved,
+}
+
+use EdgeProvenance::*;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Relation {
+    AppliesTo,
+    MustRead,
+    InheritsFrom,
+    Governs,
+    Produces,
+    Consumes,
+    // A prefix is a property of its owner, not a sixth kind of node.
+    OwnsPath { prefix: String, layer: String },
+}
+
+#[derive(Debug)]
+struct GraphEdge {
+    relation: Relation,
+    provenance: EdgeProvenance,
+}
+
+struct ArchGraph {
+    graph: DiGraph<GraphNode, GraphEdge>,
+    index: BTreeMap<String, NodeIndex>,
+    scope: ProductScope,
+    snapshot_id: String,
+    inherit_cycles: usize,
+    warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for ArchGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchGraph")
+            .field("snapshot_id", &self.snapshot_id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn key(kind: Kind, target: &str, path: &str) -> String {
+    format!("{kind:?}:{target}:{path}")
+}
+
+struct Builder {
+    arch: ArchGraph,
+    budget: ResponseBudget,
+    warnings: Warnings,
+    references: Vec<(NodeIndex, Relation, String)>,
+    fingerprints: BTreeMap<String, [u8; 32]>,
+}
+
+fn field<'a>(value: &'a toml::Value, name: &str) -> &'a str {
+    value
+        .get(name)
+        .and_then(toml::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+}
+
+fn compact(text: &str) -> String {
+    let mut value = text
+        .split_whitespace()
+        .take(48)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if value.len() > 240 {
+        let end = (234..=237)
+            .rev()
+            .find(|&i| value.is_char_boundary(i))
+            .unwrap();
+        value.truncate(end);
+        value.push('…');
+    }
+    value
+}
+
+fn strings(value: Option<&toml::Value>) -> impl Iterator<Item = &str> {
+    value
+        .into_iter()
+        .flat_map(|v| {
+            v.as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(v))
+        })
+        .filter_map(toml::Value::as_str)
+}
+
+impl ArchGraph {
+    fn compile(ctx: &QueryContext, watch: &mut Watch) -> Result<Self> {
+        let mut budget = ResponseBudget::new();
+        let mut fingerprints = BTreeMap::new();
+        let mut roots = None;
+        let mut manifest = None;
+        let mut product = None;
+        // Watch scope inputs before resolving bindings, including parents of
+        // missing files so a newly created manifest also invalidates the graph.
+        for (root, path) in [
+            (Some(&ctx.stack), REGISTRY),
+            (ctx.app.as_ref(), "hachi.toml"),
+            (ctx.app.as_ref(), "product/product.toml"),
+        ] {
+            let Some(root) = root else { continue };
+            if let Some(text) = watch.read(root, path)? {
+                fingerprints.insert(path.to_owned(), Sha256::digest(&text).into());
+                let doc = toml::from_str::<toml::Value>(&text).ok();
+                match path {
+                    REGISTRY => roots = doc,
+                    "hachi.toml" => manifest = doc,
+                    _ => product = doc,
+                }
+            }
+        }
+        // An existing product scope always wins, including when malformed.
+        let scope = if !fingerprints.contains_key("product/product.toml")
+            && manifest
+                .as_ref()
+                .is_some_and(|doc| doc.get("targets").is_some())
+        {
+            load_scope_from(ctx, true, &mut budget, "hachi.toml")?
+        } else {
+            load_product_scope(ctx, true, &mut budget)?
+        };
+        let mut targets = scope.active_targets.clone();
+        targets.sort();
+        let mut builder = Builder {
+            arch: Self {
+                graph: DiGraph::new(),
+                index: BTreeMap::new(),
+                scope,
+                snapshot_id: String::new(),
+                inherit_cycles: 0,
+                warnings: Vec::new(),
+            },
+            budget,
+            warnings: Warnings::new(),
+            references: Vec::new(),
+            fingerprints,
+        };
+        for t in &targets {
+            builder.node(GraphNode::new(Kind::Target, t, ""))?;
+        }
+        let arbiter = builder.target(ARBITER).unwrap();
+        for t in &targets {
+            check_cancelled()?;
+            let owner = builder.target(t).unwrap();
+            if t != ARBITER {
+                builder.edge(arbiter, owner, Relation::AppliesTo, Declared)?;
+            }
+            for doc in [&roots, &manifest, &product].into_iter().flatten() {
+                if let Some(row) = doc.get("targets").and_then(|v| v.get(t)) {
+                    builder.ownership(owner, t, row)?;
+                }
+            }
+            builder.owns(owner, t.clone(), String::new(), Inferred)?;
+            for (root, base) in [
+                (Some(&ctx.stack), t.clone()),
+                (ctx.app.as_ref(), format!("product/overrides/{t}")),
+            ] {
+                let Some(root) = root else { continue };
+                for (folder, kind) in [
+                    ("design-rules", Kind::Rule),
+                    ("code-structures", Kind::Template),
+                    ("comment-structures", Kind::Template),
+                ] {
+                    builder.scan(watch, root, &format!("{base}/{folder}"), t, kind)?;
+                }
+            }
+            builder.scan(
+                watch,
+                &ctx.stack,
+                &format!("{t}/{CHECKLIST}"),
+                t,
+                Kind::ChecklistRow,
+            )?;
+            let path = format!("product/compliance/{t}.md");
+            if let Some(app) = &ctx.app
+                && let Some(text) = watch.read(app, &path)?
+            {
+                builder.fingerprint(&path, &text)?;
+                builder.rows(t, &path, &text)?;
+            }
+        }
+        if let Some(app) = &ctx.app {
+            builder.scan(watch, app, "product/contracts", ARBITER, Kind::Contract)?;
+        }
+        for doc in [&manifest, &product].into_iter().flatten() {
+            builder.contract_references(doc)?;
+        }
+        builder.infer_contract_owners()?;
+        builder.connect(ctx, watch)?;
+        let mut digest = Sha256::new();
+        for t in targets {
+            digest.update(t.as_bytes());
+            digest.update([0]);
+        }
+        for (path, hash) in builder.fingerprints {
+            digest.update(path.as_bytes());
+            digest.update([0]);
+            digest.update(hash);
+        }
+        let mut arch = builder.arch;
+        arch.snapshot_id = format!("{:x}", digest.finalize());
+        arch.warnings = std::mem::take(&mut arch.scope.warnings);
+        arch.warnings.extend(builder.warnings.list);
+        Ok(arch)
+    }
+}
+
+impl Builder {
+    fn target(&self, name: &str) -> Option<NodeIndex> {
+        self.arch.index.get(&key(Kind::Target, name, "")).copied()
+    }
+
+    fn node(&mut self, mut node: GraphNode) -> Result<NodeIndex> {
+        let id = key(node.kind, &node.target, &node.path);
+        if let Some(&existing) = self.arch.index.get(&id) {
+            return Ok(existing);
+        }
+        node.search = format!(
+            "{} {} {} {} {}",
+            rel_below(&node.path, &node.target),
+            node.id,
+            node.category,
+            node.layer,
+            node.summary
+        )
+        .to_lowercase();
+        self.budget
+            .charge(std::mem::size_of::<GraphNode>() + id.len())?;
+        self.budget.charge_all([
+            &*node.target,
+            &node.path,
+            &node.category,
+            &node.layer,
+            &node.id,
+            &node.summary,
+            &node.search,
+        ])?;
+        self.budget
+            .charge_all(node.binds.iter().map(String::as_str))?;
+        let idx = self.arch.graph.add_node(node);
+        self.arch.index.insert(id, idx);
+        Ok(idx)
+    }
+
+    fn edge(
+        &mut self,
+        from: NodeIndex,
+        to: NodeIndex,
+        relation: Relation,
+        provenance: EdgeProvenance,
+    ) -> Result<()> {
+        self.budget.charge(std::mem::size_of::<GraphEdge>() + 16)?;
+        self.arch.graph.add_edge(
+            from,
+            to,
+            GraphEdge {
+                relation,
+                provenance,
+            },
+        );
+        Ok(())
+    }
+
+    fn owns(
+        &mut self,
+        owner: NodeIndex,
+        prefix: String,
+        layer: String,
+        provenance: EdgeProvenance,
+    ) -> Result<()> {
+        self.budget.charge(prefix.len() + layer.len())?;
+        self.edge(
+            owner,
+            owner,
+            Relation::OwnsPath { prefix, layer },
+            provenance,
+        )
+    }
+
+    fn ownership(&mut self, owner: NodeIndex, target: &str, row: &toml::Value) -> Result<()> {
+        for root in strings(row.get("roots")) {
+            let Ok(normal) = normalize_relative_input(root) else {
+                self.warnings.push(
+                    &mut self.budget,
+                    format!("unresolved root for {target}: {root}"),
+                )?;
+                continue;
+            };
+            let prefix = path_components(&normal).join("/");
+            if prefix.is_empty() {
+                continue;
+            }
+            self.owns(owner, prefix.clone(), String::new(), Declared)?;
+            // Registry roots and the product's module layers together identify
+            // more specific prefixes than the target-wide default.
+            for i in 0..self.arch.scope.modules.len() {
+                let module = &self.arch.scope.modules[i];
+                if module.target != target || dir::component_problem(&module.name).is_some() {
+                    continue;
+                }
+                let base = match target {
+                    "rust-backend" | "rust-sdk" => format!("{prefix}/crates/{}", module.name),
+                    "kotlin-app" if prefix != "android/feature" => continue,
+                    _ => format!("{prefix}/{}", module.name),
+                };
+                for layer in module.layers.clone() {
+                    if dir::component_problem(&layer).is_some() {
+                        continue;
+                    }
+                    let path = if target == "kotlin-app" {
+                        base.clone()
+                    } else {
+                        format!("{base}/{layer}")
+                    };
+                    self.owns(owner, path, layer, Derived)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn contract_references(&mut self, doc: &toml::Value) -> Result<()> {
+        let Some(rows) = doc.get("targets").and_then(toml::Value::as_table) else {
+            return Ok(());
+        };
+        for (name, row) in rows {
+            let Some(owner) = self.target(name) else {
+                continue;
+            };
+            for field in ["produces", "consumes"] {
+                for reference in strings(row.get(field)) {
+                    let relation = if field == "produces" {
+                        Relation::Produces
+                    } else {
+                        Relation::Consumes
+                    };
+                    let stem = reference
+                        .strip_prefix("product/contracts/")
+                        .unwrap_or(reference);
+                    let path = format!(
+                        "product/contracts/{}.toml",
+                        stem.strip_suffix(".toml").unwrap_or(stem)
+                    );
+                    if let Some(&contract) =
+                        self.arch.index.get(&key(Kind::Contract, ARBITER, &path))
+                    {
+                        self.edge(owner, contract, relation, Declared)?;
+                    } else {
+                        self.unresolved(owner, relation, reference)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fingerprint(&mut self, path: &str, text: &str) -> Result<()> {
+        self.budget.charge(path.len() + 32)?;
+        self.fingerprints
+            .insert(path.into(), Sha256::digest(text).into());
+        Ok(())
+    }
+
+    fn scan(
+        &mut self,
+        watch: &mut Watch,
+        root: &QueryRoot,
+        folder: &str,
+        target: &str,
+        kind: Kind,
+    ) -> Result<()> {
+        let Some(dir) = watch.directory(root, folder)? else {
+            return Ok(());
+        };
+        let mut paths = Vec::new();
+        collect_files(&dir, folder, &mut self.budget, &mut paths, 0, &mut |dir| {
+            watch.track_dir(dir)
+        })?;
+        for path in paths {
+            check_cancelled()?;
+            let row = kind == Kind::ChecklistRow;
+            if (row && !path.ends_with(".md"))
+                || (!row && !is_toml(&path))
+                || (matches!(kind, Kind::ChecklistRow | Kind::Contract)
+                    && rel_below(&path, folder).contains('/'))
+            {
+                continue;
+            }
+            let Some(text) = watch.read(root, &path)? else {
+                continue;
+            };
+            self.fingerprint(&path, &text)?;
+            if row {
+                self.rows(target, &path, &text)?;
+                continue;
+            }
+            let parsed = match toml::from_str::<toml::Value>(&text) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.warnings.push(
+                        &mut self.budget,
+                        format!("ignoring {path}: {}", rule_parse_error(&text, &err)),
+                    )?;
+                    continue;
+                }
+            };
+            self.document(kind, target, &path, &parsed)?;
+        }
+        Ok(())
+    }
+
+    fn document(&mut self, kind: Kind, target: &str, path: &str, doc: &toml::Value) -> Result<()> {
+        let mut node = GraphNode::new(kind, target, path);
+        let meta = doc.get("metadata").unwrap_or(doc);
+        node.category = field(meta, "category").into();
+        node.layer = field(meta, "layer").into();
+        let stem = file_stem_string(path);
+        node.id = stem.clone();
+        if kind == Kind::Rule {
+            let binds =
+                RuleBindings::for_listing(target, doc, path, &mut self.budget, &mut self.warnings)?;
+            let active = self
+                .arch
+                .scope
+                .active_targets
+                .iter()
+                .map(String::as_str)
+                .collect();
+            if !binds.applies(&active) {
+                return Ok(());
+            }
+            node.binds = binds
+                .active_targets(&active)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            node.id = effective_rule_id_from_toml(doc, &stem).1;
+            let rule = doc.get("rule").unwrap_or(doc);
+            node.summary = compact(
+                [
+                    field(rule, "summary"),
+                    field(meta, "summary"),
+                    field(rule, "description"),
+                    field(meta, "description"),
+                    field(rule, "name"),
+                    &node.id,
+                ]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or(&stem),
+            );
+            if node.category.is_empty() {
+                node.category = path.rsplit('/').nth(1).unwrap_or_default().into();
+            }
+        }
+        if kind == Kind::Contract {
+            node.summary = compact(field(doc, "description"));
+            node.category = doc
+                .as_table()
+                .into_iter()
+                .flat_map(|t| t.values())
+                .filter_map(toml::Value::as_table)
+                .flat_map(|t| t.keys())
+                .take(32)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        let idx = self.node(node)?;
+        if kind == Kind::Rule {
+            self.citations(idx, doc)?;
+        } else if kind == Kind::Contract {
+            self.contract(idx, doc)?;
+        }
+        Ok(())
+    }
+
+    fn citations(&mut self, idx: NodeIndex, value: &toml::Value) -> Result<()> {
+        match value {
+            toml::Value::Table(table) => {
+                for (name, child) in table {
+                    if matches!(name.as_str(), "inherit_from" | "must_read") {
+                        for reference in strings(Some(child)) {
+                            let relation = if name == "inherit_from" {
+                                Relation::InheritsFrom
+                            } else {
+                                Relation::MustRead
+                            };
+                            self.budget.charge(
+                                reference.len()
+                                    + std::mem::size_of::<(NodeIndex, Relation, String)>(),
+                            )?;
+                            self.references.push((idx, relation, reference.into()));
+                        }
+                    } else {
+                        self.citations(idx, child)?;
+                    }
+                }
+            }
+            toml::Value::Array(items) => {
+                for item in items {
+                    self.citations(idx, item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn contract(&mut self, idx: NodeIndex, doc: &toml::Value) -> Result<()> {
+        for row in std::iter::once(doc)
+            .chain(doc.get("contract"))
+            .chain(doc.get("metadata"))
+        {
+            for (name, producer) in [
+                ("producer", true),
+                ("producers", true),
+                ("produced_by", true),
+                ("consumer", false),
+                ("consumers", false),
+                ("consumed_by", false),
+            ] {
+                for target in strings(row.get(name)) {
+                    let relation = if producer {
+                        Relation::Produces
+                    } else {
+                        Relation::Consumes
+                    };
+                    if let Some(owner) = self.target(target.trim()) {
+                        self.edge(owner, idx, relation, Declared)?;
+                    } else {
+                        self.unresolved(idx, relation, target)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn infer_contract_owners(&mut self) -> Result<()> {
+        for idx in self.arch.graph.node_indices() {
+            if self.arch.graph[idx].kind != Kind::Contract
+                || self
+                    .arch
+                    .graph
+                    .edges_directed(idx, petgraph::Incoming)
+                    .next()
+                    .is_some()
+            {
+                continue;
+            }
+            let owner = self
+                .arch
+                .scope
+                .active_targets
+                .iter()
+                .find(|t| self.arch.graph[idx].id.starts_with(&format!("{t}-")));
+            let owner = self.target(owner.map_or(ARBITER, String::as_str)).unwrap();
+            self.edge(owner, idx, Relation::Produces, Inferred)?;
+        }
+        Ok(())
+    }
+
+    fn rows(&mut self, target: &str, path: &str, body: &str) -> Result<()> {
+        let mut fence = None;
+        let mut table = false;
+        let mut heading = "";
+        for (i, line) in body.lines().enumerate() {
+            let line = line.trim();
+            if in_markdown_code(&mut fence, line) {
+                table = false;
+                continue;
+            }
+            if line.starts_with('#') {
+                heading = line.trim_start_matches('#').trim();
+            }
+            let (id, summary) = if line.starts_with('|') {
+                if is_markdown_separator_row(line) {
+                    table = true;
+                    continue;
+                }
+                if !table {
+                    continue;
+                }
+                let mut cells = line.trim_matches('|').split('|').map(str::trim);
+                (
+                    cells.next().unwrap_or_default().trim_matches('`'),
+                    cells.next().unwrap_or_default(),
+                )
+            } else {
+                table = false;
+                let Some(item) = line
+                    .strip_prefix("- [ ] ")
+                    .or_else(|| line.strip_prefix("- [x] "))
+                else {
+                    continue;
+                };
+                ("", item)
+            };
+            if id.is_empty() && summary.is_empty() {
+                continue;
+            }
+            let mut node =
+                GraphNode::new(Kind::ChecklistRow, target, &format!("{path}#L{}", i + 1));
+            node.id = id.into();
+            node.summary = compact(summary);
+            node.category = compact(heading);
+            self.node(node)?;
+        }
+        Ok(())
+    }
+
+    fn unresolved(&mut self, from: NodeIndex, relation: Relation, reference: &str) -> Result<()> {
+        let node = &self.arch.graph[from];
+        let path = if node.kind == Kind::Target {
+            &node.target
+        } else {
+            &node.path
+        };
+        self.warnings.push(
+            &mut self.budget,
+            format!("unresolved {relation:?} in {path}: {reference}"),
+        )?;
+        // Keep the diagnostic on the source. It is never a traversable edge.
+        self.edge(from, from, relation, Unresolved)
+    }
+
+    fn connect(&mut self, ctx: &QueryContext, watch: &mut Watch) -> Result<()> {
+        for (from, relation, reference) in std::mem::take(&mut self.references) {
+            let node = &self.arch.graph[from];
+            let path = resolve_path(node, &reference);
+            let dest = path.as_deref().and_then(|path| {
+                let target = path
+                    .strip_prefix("product/overrides/")
+                    .unwrap_or(path)
+                    .split('/')
+                    .next()?;
+                let lookup = |kind| self.arch.index.get(&key(kind, target, path)).copied();
+                lookup(Kind::Rule).or_else(|| {
+                    if relation == Relation::MustRead {
+                        lookup(Kind::Template)
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(to) = dest {
+                self.edge(from, to, relation, Declared)?;
+            } else if relation == Relation::MustRead
+                && let Some(path) = path.as_deref()
+                && let Some((target, rest)) = path.split_once('/')
+                && rest.starts_with("folder-structures/")
+                && self.target(target).is_some()
+                && let Some((folder, name)) = path.rsplit_once('/')
+                && let Some(dir) = watch.directory(&ctx.stack, folder)?
+                && dir.is_file(name)?
+            {
+                // Layout documents are valid citations but are not templates.
+                continue;
+            } else {
+                self.unresolved(from, relation, &reference)?;
+            }
+        }
+        let mut rules = BTreeMap::<_, Vec<_>>::new();
+        for i in self.arch.graph.node_indices() {
+            let n = &self.arch.graph[i];
+            if n.kind == Kind::Rule {
+                for name in [&n.id, &n.category] {
+                    if !name.is_empty() {
+                        self.budget.charge(n.target.len() + name.len() + 16)?;
+                        rules
+                            .entry((n.target.clone(), name.clone()))
+                            .or_default()
+                            .push(i);
+                    }
+                }
+            }
+        }
+        for i in self.arch.graph.node_indices() {
+            check_cancelled()?;
+            let n = &self.arch.graph[i];
+            let row = n.kind == Kind::ChecklistRow;
+            if !row && n.kind != Kind::Template {
+                continue;
+            }
+            let name = if row || n.category.is_empty() {
+                &n.id
+            } else {
+                &n.category
+            };
+            let Some(matched) = rules.get(&(n.target.clone(), name.clone())) else {
+                continue;
+            };
+            let mut prev = None;
+            for &j in matched {
+                if prev == Some(j) {
+                    continue;
+                }
+                prev = Some(j);
+                let rule = &self.arch.graph[j];
+                let dest = &self.arch.graph[i];
+                if row && rule.id != dest.id
+                    || !row
+                        && !rule.layer.is_empty()
+                        && !dest.layer.is_empty()
+                        && rule.layer != dest.layer
+                {
+                    continue;
+                }
+                if row {
+                    let category = rule.category.clone();
+                    if rule.summary == rule.id && !dest.summary.is_empty() {
+                        let summary = dest.summary.clone();
+                        self.budget.charge(summary.len())?;
+                        self.arch.graph[j].summary = summary;
+                    }
+                    self.budget.charge(category.len())?;
+                    self.arch.graph[i].category = category;
+                }
+                self.edge(j, i, Relation::Governs, Derived)?;
+            }
+        }
+        let inheritance = EdgeFiltered::from_fn(&self.arch.graph, |edge| {
+            edge.weight().relation == Relation::InheritsFrom
+                && edge.weight().provenance != Unresolved
+        });
+        for component in kosaraju_scc(&inheritance) {
+            if component.len() == 1
+                && !self
+                    .arch
+                    .graph
+                    .edges_connecting(component[0], component[0])
+                    .any(|edge| {
+                        edge.weight().relation == Relation::InheritsFrom
+                            && edge.weight().provenance != Unresolved
+                    })
+            {
+                continue;
+            }
+            let mut paths = component
+                .iter()
+                .map(|i| self.arch.graph[*i].path.as_str())
+                .collect::<Vec<_>>();
+            paths.sort();
+            self.arch.inherit_cycles += 1;
+            self.warnings.push(
+                &mut self.budget,
+                format!("inherit_from cycle: {}", paths.join(", ")),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// A relative citation may climb to a sibling folder but never above its
+/// source root. Normalizing it here does not grant any filesystem access.
+fn resolve_path(node: &GraphNode, reference: &str) -> Option<String> {
+    let reference = reference.replace('\\', "/");
+    if reference.starts_with('/') {
+        return None;
+    }
+    let (mut parts, tail) = if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
+        (vec![], tail.strip_prefix("stack/").unwrap_or(tail))
+    } else if reference.starts_with("stack/")
+        || reference.starts_with("product/")
+        || (!reference.starts_with('.') && reference.split('/').nth(1).is_some_and(is_content_dir))
+    {
+        (
+            vec![],
+            reference.strip_prefix("stack/").unwrap_or(&reference),
+        )
+    } else if reference.split('/').next().is_some_and(is_content_dir) {
+        (vec![node.target.as_str()], reference.as_str())
+    } else {
+        (
+            path_components(node.path.rsplit_once('/')?.0),
+            reference.as_str(),
+        )
+    };
+    for part in path_components(tail) {
+        if part == ".." {
+            parts.pop()?;
+        } else if dir::component_problem(part).is_some() {
+            return None;
+        } else {
+            parts.push(part);
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn is_content_dir(part: &str) -> bool {
+    matches!(
+        part,
+        "design-rules" | "code-structures" | "comment-structures"
+    )
+}
+
+#[cfg(test)]
+#[path = "graph/tests.rs"]
+mod tests;

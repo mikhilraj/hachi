@@ -969,14 +969,14 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
     );
     assert!(ping.get("result").is_some());
 
-    // 2. tools/list exposes all 7 tools.
+    // 2. tools/list exposes all 8 tools.
     let listed = send_rpc(
         &mut stdin,
         &mut reader,
         json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
     );
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
 
     let repo_str = app_repo.display().to_string();
 
@@ -2626,7 +2626,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         assert_eq!(init["result"]["protocolVersion"], supported);
     }
 
-    // 2. Tool annotations are emitted on all 7 tools (their values are checked further below).
+    // 2. Tool annotations are emitted on all 8 tools (their values are checked further below).
     let mut server = initialized_server(true);
     let tools_resp = server
         .handle_message(
@@ -2635,7 +2635,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         .expect("tools/list");
     assert_eq!(tools_resp["id"], "tools-req");
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         for hint in [
@@ -4917,7 +4917,7 @@ fn tool_annotations_match_what_the_tools_can_do() {
 
     for offline in [false, true] {
         let tools = annotations(offline);
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
         for (name, ann) in &tools {
             if name == "hachi_run_gates" {
                 // A gate runs stack and consumer scripts with the server's permissions.
@@ -4939,7 +4939,7 @@ fn tool_annotations_match_what_the_tools_can_do() {
                         "readOnlyHint": true,
                         "destructiveHint": false,
                         "idempotentHint": true,
-                        "openWorldHint": !offline
+                        "openWorldHint": !offline && name != "hachi_task_pack"
                     }),
                     "{name} annotations (offline={offline})"
                 );
@@ -5540,7 +5540,7 @@ fn batches_are_served_only_on_the_revision_that_requires_them() {
         "initialize must not be batched"
     );
     assert_eq!(entries[1]["id"], 8);
-    assert_eq!(entries[2]["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(entries[2]["result"]["tools"].as_array().unwrap().len(), 8);
 
     // An empty or oversized batch is one invalid request.
     for invalid in [json!([]), Value::Array(vec![ping(json!(1)); 101])] {
@@ -7305,7 +7305,7 @@ fn relative_repo_paths_and_unissued_cursors_are_invalid_params() {
         json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
     ] {
         let resp = server.handle_message(&frame).expect("response");
-        assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 7);
+        assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 8);
     }
 }
 
@@ -7334,7 +7334,7 @@ fn explicit_null_params_are_invalid_params() {
     let listed = session.request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        7
+        8
     );
     session.finish();
 }
@@ -7409,7 +7409,7 @@ fn the_session_lifecycle_is_enforced() {
     let listed = session.request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        7
+        8
     );
     session.finish();
 }
@@ -11551,4 +11551,204 @@ fn failed_and_timed_out_gates_set_is_error_and_keep_the_report() {
     drop(stdin);
     let mut child = session.child.take().expect("child");
     assert!(child.wait().expect("wait mcp").success());
+}
+
+#[test]
+fn task_pack_protocol_validation_and_cache_across_stdio_workers() {
+    let temp = TempDir::new("task-pack");
+    let repo = temp.path();
+    write_legacy_app(repo, &[]);
+    let cfg = repo.join(".code-generation-config");
+    let rule = cfg.join("stack/rust-backend/design-rules/routes.toml");
+    write_file(
+        &cfg.join("stack/_cross_target/design-rules/transport.toml"),
+        "[metadata]\ncategory='wire'\n",
+    );
+    write_file(
+        &rule,
+        "[metadata]\ncategory='wire'\n[rule]\nname='Routes'\n",
+    );
+    for version in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
+        let mut session = McpSession::spawn_uninitialized(|_| {});
+        let init = session.request(
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":init_params(version)}),
+        );
+        assert_eq!(init["result"]["protocolVersion"], version);
+        let list = session.request(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let schema = &tools
+            .iter()
+            .find(|t| t["name"] == "hachi_task_pack")
+            .unwrap()["inputSchema"];
+        assert_eq!(schema["required"], json!(["repo_dir", "task"]));
+        assert_eq!(schema["properties"]["max_bytes"]["default"], 16384);
+        let args = json!({"repo_dir":repo,"task":"routes","target":"rust-backend","category":"WIRE","max_bytes":1024});
+        for invalid in [
+            json!({"task":"test"}),
+            json!({"repo_dir":repo}),
+            json!({"repo_dir":".","task":"test"}),
+            json!({"repo_dir":repo,"task":" "}),
+            json!({"repo_dir":repo,"task":7}),
+        ]
+        .into_iter()
+        .chain(
+            [
+                ("files", json!(["../escape"])),
+                ("files", json!("file")),
+                ("files", json!(["a", 42])),
+                ("max_bytes", json!(1023)),
+                ("max_bytes", json!(65537)),
+                ("max_bytes", json!(1024.5)),
+                ("max_bytes", Value::Null),
+                ("category", json!(false)),
+                ("target", json!(" ")),
+                ("extra", json!(true)),
+            ]
+            .map(|(key, value)| {
+                let mut input = args.clone();
+                input[key] = value;
+                input
+            }),
+        ) {
+            let resp = session.call("hachi_task_pack", invalid.clone());
+            if version == "2025-11-25" {
+                assert_eq!(resp["result"]["isError"], true, "{invalid} {resp}");
+            } else {
+                assert_eq!(resp["error"]["code"], -32602, "{invalid} {resp}");
+            }
+        }
+        let cold = session.call("hachi_task_pack", args.clone());
+        let first = tool_payload(&cold);
+        assert_eq!(first["graph_stats"]["cache_hit"], false);
+        assert!(tool_text(&cold).len() <= 1024);
+        assert_eq!(first["budget"]["used_bytes"], tool_text(&cold).len());
+        assert_eq!(first["rules"][0]["target"], "_cross_target");
+        assert_eq!(first["rules"][1]["target"], "rust-backend");
+        let warm = session.call("hachi_task_pack", args.clone());
+        assert_eq!(tool_payload(&warm)["graph_stats"]["cache_hit"], true);
+        assert_eq!(
+            tool_text(&warm),
+            tool_text(&session.call("hachi_task_pack", args.clone()))
+        );
+        write_file(
+            &rule,
+            "[metadata]\ncategory='else'\n[rule]\nname='Things'\n",
+        );
+        let changed = tool_payload(&session.call("hachi_task_pack", args.clone()));
+        assert_eq!(changed["graph_stats"]["cache_hit"], false);
+        assert_ne!(first["snapshot_id"], changed["snapshot_id"]);
+        assert_eq!(changed["rules"].as_array().unwrap().len(), 1);
+        write_file(
+            &rule,
+            "[metadata]\ncategory='wire'\n[rule]\nname='Routes'\n",
+        );
+        let bad = session.call(
+            "hachi_task_pack",
+            json!({"repo_dir":repo,"task":"test","target":"inactive"}),
+        );
+        assert_eq!(bad["result"]["isError"], true);
+        session.finish();
+    }
+}
+
+#[test]
+fn task_pack_library_size_precedence_and_file_ownership() {
+    let repo = real_stack_root().join("examples/library");
+    let mut session = McpSession::spawn(|_| {});
+    let full = session.call("hachi_list_rules", json!({"repo_path":repo}));
+    let rules = tool_payload(&full);
+    assert_eq!(rules["has_more"], false);
+    let result = session.call(
+        "hachi_task_pack",
+        json!({"repo_dir":repo,"task":"add overdue loan reminder endpoint in rust-backend"}),
+    );
+    let pack = tool_payload(&result);
+    let bytes = tool_text(&result).len();
+    let full_bytes = tool_text(&full).len();
+    eprintln!(
+        "library {:?} {bytes} / {full_bytes} bytes, {} rules",
+        pack["graph_stats"], rules["total"]
+    );
+    assert!(bytes * 10 < full_bytes * 3);
+    assert_eq!(pack["budget"]["used_bytes"], bytes);
+    assert!(bytes <= 16384);
+    assert_eq!(pack["targets"], json!(["_cross_target", "rust-backend"]));
+    assert_eq!(pack["rules"][0]["target"], "_cross_target");
+    assert!(
+        pack["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["category"] == "endpoints")
+    );
+    assert!(pack["templates"].to_string().contains("/endpoints/"));
+    assert!(pack["contracts"].to_string().contains("wire-routes"));
+    assert!(!pack["compliance"].as_array().unwrap().is_empty());
+    assert_eq!(pack["warnings"], json!([]));
+    let intent = "update LoansViewModel state projection";
+    let by_task =
+        tool_payload(&session.call("hachi_task_pack", json!({"repo_dir": repo, "task": intent})));
+    assert_eq!(by_task["targets"], json!(["_cross_target", "kotlin-app"]));
+    assert!(by_task["rules"].to_string().contains("viewmodels.toml"));
+    let view = tool_payload(&session.call(
+        "hachi_task_pack",
+        json!({"repo_dir": repo, "task": "update state", "files": ["android/feature/shelving/LoansViewModel.kt"]}),
+    ));
+    assert_eq!(view["targets"], json!(["_cross_target", "kotlin-app"]));
+    assert_eq!(view["graph_stats"]["cache_hit"], true);
+    assert!(view["rules"].to_string().contains("viewmodels.toml"));
+    assert_eq!(view["snapshot_id"], pack["snapshot_id"]);
+    session.finish();
+}
+
+#[test]
+fn task_pack_direct_and_cold_pin_are_read_only() {
+    use hachi::query::{TaskPackFilter, task_pack};
+    let temp = TempDir::new("task-pack-read-only");
+    let repo = temp.path().join("repo");
+    write_legacy_app(&repo, &[]);
+    let filter = TaskPackFilter {
+        task: "change",
+        ..Default::default()
+    };
+    let before = compute_tree_sha256(&repo).unwrap();
+    let first = task_pack(&repo, &filter, true).unwrap();
+    assert_eq!(first, task_pack(&repo, &filter, true).unwrap());
+    assert_eq!(before, compute_tree_sha256(&repo).unwrap());
+    let cache = temp.path().join("cache");
+    write_pin(&repo, "https://example.invalid/hachi.git", "v0.10.0");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_CACHE_DIR", &cache);
+    });
+    let miss = session.call("hachi_task_pack", json!({"repo_dir":repo,"task":"test"}));
+    assert_eq!(miss["result"]["isError"], true);
+    assert!(!cache.exists());
+    session.finish();
+}
+
+#[test]
+fn task_pack_manifest_scope_and_declared_contract_references() {
+    let temp = TempDir::new("task-pack-manifest");
+    let repo = temp.path();
+    write_legacy_app(repo, &[]);
+    let cfg = repo.join(".code-generation-config");
+    fs::remove_file(cfg.join("product/product.toml")).unwrap();
+    write_file(&cfg.join("product/contracts/routes.toml"), "[paths]");
+    let manifest = cfg.join("hachi.toml");
+    let text = "[hachi]\nrepo='https://example.invalid/hachi.git'\nversion='v0.10.0'\n[targets]\nactive=['rust-backend']\n[targets.rust-backend]\nroots=['server/']\nproduces=['routes']\nconsumes=['missing']";
+    write_file(&manifest, text);
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", cfg.join("stack"));
+    });
+    let args = json!({"repo_dir":repo,"task":"routes","files":["server/routes.rs"]});
+    let first = tool_payload(&session.call("hachi_task_pack", args.clone()));
+    assert_eq!(first["targets"], json!(["_cross_target", "rust-backend"]));
+    assert_eq!(first["contracts"][0]["producers"], json!(["rust-backend"]));
+    assert_eq!(first["contracts"][0]["provenance"], "declared");
+    assert!(first["warnings"].to_string().contains("missing"));
+    write_file(&manifest, &text.replace("v0.10.0", "v0.10.1"));
+    let next = tool_payload(&session.call("hachi_task_pack", args));
+    assert_eq!(next["graph_stats"]["cache_hit"], false);
+    assert_ne!(next["snapshot_id"], first["snapshot_id"]);
+    session.finish();
 }

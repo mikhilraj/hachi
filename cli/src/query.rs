@@ -14,6 +14,10 @@ use crate::pin::{
     redact_repo_url, stack_version_in_md, toml_error_position,
 };
 
+#[path = "graph.rs"]
+pub mod graph;
+pub use graph::{TaskPackFilter, task_pack};
+
 const ARBITER: &str = "_cross_target";
 
 /// Per-file safety cap (2 MiB) when reading TOML/markdown files in query tools.
@@ -403,7 +407,9 @@ impl QueryRoot {
             return Ok(Vec::new());
         };
         let mut files = Vec::new();
-        collect_files(&dir, &parts.join("/"), budget, &mut files, 0)?;
+        collect_files(&dir, &parts.join("/"), budget, &mut files, 0, &mut |_| {
+            Ok(())
+        })?;
         Ok(files)
     }
 }
@@ -443,7 +449,10 @@ fn collect_files(
     budget: &mut ResponseBudget,
     out: &mut Vec<String>,
     depth: usize,
+    visit_dir: &mut dyn FnMut(&Dir) -> Result<()>,
 ) -> Result<()> {
+    crate::proc::check_cancelled()?;
+    visit_dir(dir)?;
     if depth > MAX_QUERY_DIRECTORY_DEPTH {
         return Err(HachiError::InvalidArgument(format!(
             "directory nesting exceeds the {MAX_QUERY_DIRECTORY_DEPTH}-level limit under this query root"
@@ -480,7 +489,7 @@ fn collect_files(
         match dir.kind(&name)? {
             Some(EntryKind::Dir) => {
                 if let Some(sub) = dir.open_dir(&name)? {
-                    collect_files(&sub, &rel, budget, out, depth + 1)?;
+                    collect_files(&sub, &rel, budget, out, depth + 1, visit_dir)?;
                 }
             }
             Some(EntryKind::File) => {
@@ -634,7 +643,57 @@ struct QueryContext {
 }
 
 fn open_query(repo_path: &Path, offline: bool) -> Result<QueryContext> {
-    let resolved = resolve_repo_and_stack(repo_path, offline)?;
+    if let Some(example) = library_example(repo_path)? {
+        return query_context(example);
+    }
+    query_context(resolve_repo_and_stack(repo_path, offline)?)
+}
+
+/// The worked example is a consumer directory within a stack checkout. Open both
+/// from the same handle, without following links below the checkout.
+fn library_example(path: &Path) -> Result<Option<ResolvedStack>> {
+    use std::sync::Arc;
+    if !path.ends_with("examples/library") {
+        return Ok(None);
+    }
+    let Some(root) = path.parent().and_then(Path::parent) else {
+        return Ok(None);
+    };
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    let stack_root = fs::canonicalize(root).map_err(|e| HachiError::io(root, e))?;
+    let stack = Dir::open(&stack_root)?;
+    if stack.open_dir(ARBITER)?.is_none() {
+        return Ok(None);
+    }
+    let Some(app) = stack.walk(&["examples", "library"])? else {
+        return Ok(None);
+    };
+    let Some(product) = app.open_dir("product")? else {
+        return Ok(None);
+    };
+    if app.kind(crate::pin::CONFIG_DIR_NAME)?.is_some() || !product.is_file("product.toml")? {
+        return Ok(None);
+    }
+    Ok(Some(ResolvedStack {
+        repo_root: app.path().to_owned(),
+        app_root: app.path().to_owned(),
+        stack_root,
+        mode: ResolutionMode::LocalOverride,
+        version: crate::pin::stack_version_in_dir(&stack).unwrap_or_else(|| "local".to_owned()),
+        repo_url: None,
+        sha256: None,
+        cache_version_dir: None,
+        cache_lease: None,
+        app_dir: Some(Arc::new(app)),
+        stack_dir: Arc::new(stack),
+    }))
+}
+
+fn query_context(resolved: ResolvedStack) -> Result<QueryContext> {
     // Both roots are the directories the resolution opened and checked: a cached pin's very
     // `stack/` directory its digest was verified on (while the resolution keeps the entry's shared
     // lock), and the `.code-generation-config/` directory the pin was read through.
@@ -859,6 +918,15 @@ fn load_product_scope(
     with_modules: bool,
     budget: &mut ResponseBudget,
 ) -> Result<ProductScope> {
+    load_scope_from(ctx, with_modules, budget, "product/product.toml")
+}
+
+fn load_scope_from(
+    ctx: &QueryContext,
+    with_modules: bool,
+    budget: &mut ResponseBudget,
+    product_rel: &str,
+) -> Result<ProductScope> {
     let mut warnings = Warnings::new();
     let RegistryTargets {
         registered,
@@ -872,7 +940,6 @@ fn load_product_scope(
     budget.charge(ARBITER.len())?;
     let mut modules = Vec::new();
 
-    let product_rel = "product/product.toml";
     let shown = ctx.app.as_ref().map_or_else(
         || ctx.resolved.app_root.join(product_rel),
         |app| app.path().join(product_rel),
@@ -945,8 +1012,9 @@ fn load_product_scope(
                 if s.is_empty() || s.to_ascii_lowercase().contains("[fill]") {
                     warnings.push(
                         budget,
-                        "product/product.toml [targets] active still contains a template placeholder"
-                            .to_string(),
+                        format!(
+                            "{product_rel} [targets] active still contains a template placeholder"
+                        ),
                     )?;
                     continue;
                 }
@@ -962,7 +1030,7 @@ fn load_product_scope(
                     warnings.push(
                         budget,
                         format!(
-                            "ignoring unregistered target '{s}' in product/product.toml [targets] active"
+                            "ignoring unregistered target '{s}' in {product_rel} [targets] active"
                         ),
                     )?;
                     continue;
@@ -983,7 +1051,7 @@ fn load_product_scope(
     } else {
         warnings.push(
             budget,
-            "product/product.toml is missing [targets] active array".to_string(),
+            format!("{product_rel} is missing [targets] active array"),
         )?;
     }
 

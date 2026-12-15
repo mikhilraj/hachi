@@ -503,6 +503,10 @@ enum Lookup {
 /// query or gate run uses exactly the tree that was verified. A long-running `hachi mcp` session
 /// never serves bytes that changed after an earlier call.
 pub fn ensure_cached(pin: &HachiPin, offline_flag: bool) -> Result<CachedEntry> {
+    ensure_cached_with(pin, offline_flag, false)
+}
+
+fn ensure_cached_with(pin: &HachiPin, offline_flag: bool, read_only: bool) -> Result<CachedEntry> {
     let repo = validate_repo_url(&pin.repo)?;
     let version = validate_version_ref(&pin.version)?;
     // Only an omitted digest is `None`: a supplied one, even a blank one, must be valid.
@@ -520,7 +524,7 @@ pub fn ensure_cached(pin: &HachiPin, offline_flag: bool) -> Result<CachedEntry> 
     let base = cache_root()?;
     let key = cache_entry_key(&clean_pin.repo, &clean_pin.version)?;
     let entry = EntryPaths::new(&base, &key);
-    let offline = is_offline(offline_flag);
+    let offline = read_only || is_offline(offline_flag);
 
     // A missing or damaged entry is (re)built under the exclusive lock, which is then released and
     // the entry verified again under a shared lock: a lock cannot be downgraded atomically, so
@@ -533,7 +537,11 @@ pub fn ensure_cached(pin: &HachiPin, offline_flag: bool) -> Result<CachedEntry> 
         // the shared lock would leave a lock file behind for every version looked up but never
         // fetched.
         if base.is_dir() && (!offline || entry_or_lock_present(&base, &key, &entry)) {
-            let shared = acquire_shared_os_lock(&base, &key)?;
+            let shared = if read_only {
+                acquire_shared_lock_with(&base, &key, false, &open_lock_file)?
+            } else {
+                acquire_shared_os_lock(&base, &key)?
+            };
             match load_existing(&entry, &clean_pin, offline)? {
                 Lookup::Verified { stack, meta } => {
                     return Ok(CachedEntry {
@@ -996,6 +1004,20 @@ fn open_published_stack(entry: &EntryPaths) -> Result<Dir> {
 /// configuration directory every product and configuration read goes through, and the stack root
 /// it checked, so a query reads exactly the roots the resolution found.
 pub fn resolve_stack(repo_root: &Path, offline_flag: bool) -> Result<ResolvedStack> {
+    resolve_stack_with(repo_root, offline_flag, false)
+}
+
+/// Require an existing verified pin and lock. Even an offline lookup would otherwise
+/// create a missing lock file in the stack cache.
+pub(crate) fn resolve_stack_read_only(repo_root: &Path) -> Result<ResolvedStack> {
+    resolve_stack_with(repo_root, true, true)
+}
+
+fn resolve_stack_with(
+    repo_root: &Path,
+    offline_flag: bool,
+    read_only: bool,
+) -> Result<ResolvedStack> {
     let app_root = repo_root.join(CONFIG_DIR_NAME);
     let PinLookup { config, source } = pin::load_pin_source(repo_root)?;
     let app_dir = config.map(Arc::new);
@@ -1027,7 +1049,7 @@ pub fn resolve_stack(repo_root: &Path, offline_flag: bool) -> Result<ResolvedSta
             })
         }
         PinSource::Manifest { pin } => {
-            let cached = ensure_cached(&pin, offline_flag)?;
+            let cached = ensure_cached_with(&pin, offline_flag, read_only)?;
             resolved_from_cached(repo_root, &pin, cached, app_dir)
         }
         PinSource::LegacySubtree { stack_root, stack } => {
@@ -2201,13 +2223,14 @@ fn acquire_os_lock(base: &Path, key: &str) -> Result<OsLockGuard> {
 /// of the same tree can be writable, and a `hachi` process there can repair the entry), so
 /// verifying or reading an entry without the lock could meet a tree replaced mid-read.
 fn acquire_shared_os_lock(base: &Path, key: &str) -> Result<OsLockGuard> {
-    acquire_shared_lock_with(base, key, &open_lock_file)
+    acquire_shared_lock_with(base, key, true, &open_lock_file)
 }
 
 /// [`acquire_shared_os_lock`] with the lock file opened by `open` (injectable for tests).
 fn acquire_shared_lock_with(
     base: &Path,
     key: &str,
+    create: bool,
     open: &dyn Fn(&Path, bool) -> std::io::Result<File>,
 ) -> Result<OsLockGuard> {
     let locks_dir = base.join(".locks");
@@ -2226,7 +2249,7 @@ fn acquire_shared_lock_with(
                 )));
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        Err(err) if create && err.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(&locks_dir).map_err(|e| HachiError::io(&locks_dir, e))?;
         }
         Err(err) => return Err(HachiError::io(&locks_dir, err)),
@@ -2239,6 +2262,10 @@ fn acquire_shared_lock_with(
             "symlink refused in cache lock '{}'",
             lock_path.display()
         )));
+    }
+    if !create {
+        let file = open(&lock_path, false).map_err(|e| HachiError::io(&lock_path, e))?;
+        return wait_for_lock(file, &lock_path, true);
     }
     let file = match open(&lock_path, true) {
         Ok(f) => f,
@@ -2917,7 +2944,7 @@ mod tests {
         let refuse = |_: &Path, _: bool| -> std::io::Result<File> {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         };
-        let err = acquire_shared_lock_with(&base, key, &refuse)
+        let err = acquire_shared_lock_with(&base, key, true, &refuse)
             .err()
             .expect("read without the lock");
         assert!(err.to_string().contains(".lock"), "{err}");

@@ -15,3 +15,4 @@ pub mod python;
 pub mod query;
 
 pub use proc::install_termination_handling;
+pub use query::graph;

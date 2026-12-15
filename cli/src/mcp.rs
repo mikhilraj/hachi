@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::error::{HachiError, Result};
+use crate::graph::{DEFAULT_BYTES, GraphCache, MAX_BYTES, MIN_BYTES};
 use crate::proc::CancelScope;
 use crate::query;
 
@@ -75,6 +76,7 @@ const SERVER_NOT_INITIALIZED: i64 = -32002;
 /// are accepted) holds for the rest of the session.
 #[derive(Debug, Default)]
 pub struct McpServer {
+    graphs: Arc<GraphCache>,
     offline: bool,
     /// Protocol revision agreed by this session's `initialize`; `None` until the session is
     /// initialized.
@@ -85,6 +87,7 @@ impl McpServer {
     pub fn new(offline: bool) -> Self {
         Self {
             offline,
+            graphs: Arc::default(),
             protocol_version: None,
         }
     }
@@ -137,6 +140,7 @@ impl McpServer {
     fn snapshot(&self) -> Self {
         Self {
             offline: self.offline,
+            graphs: self.graphs.clone(),
             protocol_version: self.protocol_version,
         }
     }
@@ -420,7 +424,7 @@ impl McpServer {
                             "name": "hachi",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. The six query tools only read; hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
+                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. The seven query tools only read; hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
                     }),
                 ))
             }
@@ -575,7 +579,7 @@ impl McpServer {
         }
     }
 
-    /// Run tool `name` and return its result as pretty-printed JSON text.
+    /// Run tool `name` and return its result as JSON text.
     fn dispatch_tool(
         &mut self,
         name: &str,
@@ -584,15 +588,20 @@ impl McpServer {
         // `repo_path` selects the repository, so it is used byte-for-byte as given: trimming
         // would silently redirect `consumer ` to its sibling `consumer`. It must be absolute, as
         // advertised: a relative path would resolve against this server's working directory.
+        let repo_key = if name == "hachi_task_pack" {
+            "repo_dir"
+        } else {
+            "repo_path"
+        };
         let repo_path = || -> std::result::Result<&Path, ToolCallError> {
-            match args.get("repo_path") {
+            match args.get(repo_key) {
                 Some(Value::String(s))
                     if !s.contains('\0') && Path::new(s.as_str()).is_absolute() =>
                 {
                     Ok(Path::new(s))
                 }
                 _ => Err(ToolCallError::InvalidParams(format!(
-                    "tool '{name}' requires string argument 'repo_path' holding an absolute path without NUL bytes"
+                    "tool '{name}' requires string argument '{repo_key}' holding an absolute path without NUL bytes"
                 ))),
             }
         };
@@ -664,6 +673,44 @@ impl McpServer {
                 let res = query::list_rules(repo_path()?, target, &filter, offline)
                     .map_err(ToolCallError::ToolError)?;
                 to_pretty_json(&res).map(ToolBody::ok)
+            }
+            "hachi_task_pack" => {
+                let repo = repo_path()?;
+                let files = match args.get("files") {
+                    None => Vec::new(),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .map(|v| {
+                            v.as_str().ok_or_else(|| {
+                                ToolCallError::InvalidParams(
+                                    "files must contain only strings".into(),
+                                )
+                            })
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                    Some(_) => {
+                        return Err(ToolCallError::InvalidParams(
+                            "files must be an array of relative paths".into(),
+                        ));
+                    }
+                };
+                let filter = query::TaskPackFilter {
+                    task: req_str("task")?,
+                    target: args
+                        .contains_key("target")
+                        .then(|| req_str("target"))
+                        .transpose()?,
+                    files: &files,
+                    category: opt_str("category")?,
+                    max_bytes: opt_uint("max_bytes", MIN_BYTES as u64)?,
+                };
+                filter
+                    .validate()
+                    .map_err(|e| ToolCallError::InvalidParams(e.to_string()))?;
+                self.graphs
+                    .pack(repo, &filter, offline)
+                    .map(ToolBody::ok)
+                    .map_err(ToolCallError::ToolError)
             }
             "hachi_get_rule" => {
                 let target = req_str("target")?;
@@ -1754,6 +1801,14 @@ fn allowed_keys_for_tool(name: &str) -> Option<&'static [&'static str]> {
             "limit",
             "offset",
         ]),
+        "hachi_task_pack" => Some(&[
+            "repo_dir",
+            "task",
+            "target",
+            "files",
+            "category",
+            "max_bytes",
+        ]),
         "hachi_get_rule" => Some(&["repo_path", "target", "rule_id"]),
         "hachi_get_folder_structure" => Some(&["repo_path", "target", "category"]),
         "hachi_get_template" => Some(&["repo_path", "target", "path"]),
@@ -1763,11 +1818,11 @@ fn allowed_keys_for_tool(name: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-/// JSON Schema definitions for all seven MCP tools exposed by `hachi mcp`.
+/// JSON Schema definitions for all eight MCP tools exposed by `hachi mcp`.
 ///
 /// `offline` is the server's cache mode: an offline server never contacts a git remote.
 pub fn tool_definitions(offline: bool) -> Value {
-    // The six query tools only read stack and product files. With a cold cache an online
+    // The seven query tools only read stack and product files. With a cold cache an online
     // server fetches the pinned stack from its git remote first, so only an offline server
     // can promise a closed world.
     let query = json!({
@@ -1942,6 +1997,24 @@ pub fn tool_definitions(offline: bool) -> Value {
             }
         },
         {
+            "name":"hachi_task_pack",
+            "description":"Pack ranked rule summaries, templates, compliance rows and contracts for a task. Uses a local stack or an already cached pin. Inferred matches are advisory. The byte limit covers the compact JSON text.",
+            "annotations": {"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
+            "inputSchema":{
+                "type":"object",
+                "properties":{
+                    "repo_dir":{"type":"string","description":"Absolute path to the consumer repository or examples/library."},
+                    "task":{"type":"string","minLength":1,"description":"Nonblank task description."},
+                    "target":{"type":"string","description":"Restrict to one active target and applicable cross-target rules."},
+                    "files":{"type":"array","items":{"type":"string","minLength":1},"description":"Relative repository paths touched by the task."},
+                    "category":{"type":"string","description":"Filter rules and checklist rows by category."},
+                    "max_bytes":{"type":"integer","minimum":MIN_BYTES,"maximum":MAX_BYTES,"default":DEFAULT_BYTES}
+                },
+                "required":["repo_dir","task"],
+                "additionalProperties":false
+            }
+        },
+        {
             "name": "hachi_run_gates",
             "description": "Run a hachi mechanical gate against the consumer repository and return structured pass/fail diagnostics. Executes the resolved stack's gate script (and any consumer-repository checker it invokes) as a subprocess with this server's permissions. The JSON report includes gate, passed, exit_code, stdout, stderr, and timed_out only when true. A failed or timed-out gate returns the report with isError: true. Setup or precondition errors return plain text with isError: true.",
             "annotations": gate,
@@ -1990,8 +2063,8 @@ mod tests {
 
     fn batch_server() -> McpServer {
         McpServer {
-            offline: true,
             protocol_version: Some(BATCH_PROTOCOL_VERSION),
+            ..McpServer::new(true)
         }
     }
 
