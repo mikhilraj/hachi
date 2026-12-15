@@ -111,7 +111,12 @@ fn parse<'a>(data: &'a str, prefix: &str, branch: bool) -> Result<Vec<Change<'a>
 // Branch paths come from Git history, but the graph reads local configuration.
 // Include staged, unstaged, untracked and ignored inputs even when the caller
 // excludes untracked source files from working-tree reviews.
-fn mixed_revision(repo: &Path, resolved: &ResolvedStack, filters: &BTreeSet<&str>) -> Result<bool> {
+fn mixed_revision(
+    repo: &Dir,
+    mode: ResolutionMode,
+    stack_prefix: Option<&str>,
+    filters: &BTreeSet<&str>,
+) -> Result<bool> {
     let mut args = vec![
         "status",
         "--porcelain=v1",
@@ -128,23 +133,26 @@ fn mixed_revision(repo: &Path, resolved: &ResolvedStack, filters: &BTreeSet<&str
         ".code-generation-config/product/compliance",
     ];
     let stack;
-    match resolved.mode {
-        ResolutionMode::LegacySubtree => args.push(".code-generation-config/stack"),
-        ResolutionMode::CachedPin => {}
-        ResolutionMode::LocalOverride => {
-            let root = fs::canonicalize(repo).map_err(|e| HachiError::io(repo, e))?;
-            let Ok(relative) = resolved.stack_root.strip_prefix(root) else {
-                // A separate checkout cannot be verified against this HEAD.
+    if mode != ResolutionMode::CachedPin {
+        let Some(relative) = stack_prefix else {
+            return Ok(true);
+        };
+        // A gitlink alone cannot attest to the files being read. Treat nested
+        // checkouts as external to avoid running their clean filters.
+        let mut dir = repo.try_clone()?;
+        for part in path_components(relative) {
+            let Some(child) = dir.open_dir(part)? else {
                 return Ok(true);
             };
-            stack = format!(
-                ":(literal){}",
-                relative.to_string_lossy().replace('\\', "/")
-            );
-            args.push(&stack);
+            if child.kind(".git")?.is_some() {
+                return Ok(true);
+            }
+            dir = child;
         }
+        stack = format!(":(literal){relative}");
+        args.push(&stack);
     }
-    Ok(!git(repo, &args, filters)?.is_empty())
+    Ok(!git(repo.path(), &args, filters)?.is_empty())
 }
 
 pub(crate) fn validate_base(base: Option<&str>) -> Result<()> {
@@ -170,7 +178,7 @@ impl GraphCache {
         max: usize,
     ) -> Result<String> {
         validate_base(base)?;
-        Dir::open(repo)?;
+        let root = Dir::open(repo)?;
         let empty = BTreeSet::new();
         let prefix = git(repo, &["rev-parse", "--show-prefix"], &empty)?;
         let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
@@ -226,12 +234,14 @@ impl GraphCache {
         };
         let changes = parse(&data, prefix, base.is_some())?;
         let resolved = Self::resolve(repo)?;
-        let mixed = base.is_some() && mixed_revision(repo, &resolved, &filters)?;
         let arch = self.load(&resolved)?.0;
+        let mode = resolved.mode;
         drop(resolved);
+        let mixed =
+            base.is_some() && mixed_revision(&root, mode, arch.stack_prefix.as_deref(), &filters)?;
         let warnings = if mixed {
             json!([
-                "mixed_revision: changed paths use base_ref...HEAD, but ownership and findings use working-tree configuration with local changes or an external stack."
+                "mixed_revision: changed paths use base_ref...HEAD, but ownership and findings use working-tree configuration with local changes or a separate stack checkout."
             ])
         } else {
             json!([])

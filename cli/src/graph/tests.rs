@@ -716,6 +716,84 @@ fn same_path_override_keeps_a_single_rule_only_for_matching_ids_and_bindings() {
 }
 
 #[test]
+fn matching_override_keeps_citations_relative_to_each_document() {
+    let repo = Repo::new();
+    let rule = "_cross_target/design-rules/verify.toml";
+    let alias = format!("product/overrides/{rule}");
+    let metadata = "[metadata]\nrule_id='verify'\nbinds=['api']";
+    repo.write(
+        &format!("stack/{rule}"),
+        &format!("inherit_from='./parent.toml'\n{metadata}"),
+    );
+    repo.write(
+        &alias,
+        &format!("inherit_from='./parent.toml'\nmust_read=['app/design-rules/other.toml','missing.toml']\n{metadata}"),
+    );
+    repo.write("stack/app/design-rules/other.toml", "");
+    let parent = "_cross_target/design-rules/parent.toml";
+    repo.write(&format!("stack/{parent}"), "[metadata]\nbinds=['api']");
+    let local_parent = format!("product/overrides/{parent}");
+    repo.write(&local_parent, "[metadata]\nrule_id='local'\nbinds=['api']");
+
+    let cache = GraphCache::default();
+    let impact = |path: &str| {
+        let filter = ImpactFilter {
+            rule: Some(path),
+            ..Default::default()
+        };
+        bounded(
+            cache.impact(&repo.0, &filter, 2, MAX_BYTES).unwrap(),
+            MAX_BYTES,
+        )
+    };
+    let result = impact(&alias);
+    assert_eq!(result, impact(rule));
+    let rules = result["affected_rules"].as_array().unwrap();
+    for path in [rule, parent, &local_parent, "app/design-rules/other.toml"] {
+        assert!(rules.iter().any(|r| r["path"] == path), "{result}");
+    }
+    assert!(
+        result["affected_targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["target"] == "app" && t["role"] == "governed")
+    );
+    assert!(
+        result["warnings"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!(
+                "unresolved MustRead in {alias}: missing.toml"
+            )))
+    );
+    let path = format!(".code-generation-config/{alias}");
+    let review = bounded(
+        cache.check_file(&repo.0, &path, MAX_BYTES).unwrap(),
+        MAX_BYTES,
+    );
+    assert!(
+        review["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| {
+                finding["code"] == "unresolved_rule"
+                    && finding["message"] == format!("{rule} has unresolved references")
+            })
+    );
+    assert_eq!(
+        review["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["path"] == rule || r["path"] == alias)
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn checklist_governance_matches_across_pack_resource_and_file_review() {
     let repo = Repo::new();
     repo.write(

@@ -272,6 +272,7 @@ pub(crate) struct ArchGraph {
     scope: ProductScope,
     pub(crate) snapshot_id: String,
     repo_dir: String,
+    stack_prefix: Option<String>,
     rule_aliases: BTreeMap<String, NodeIndex>,
     inactive_cross_rules: BTreeSet<String>,
     contract_ids: BTreeMap<String, NodeIndex>,
@@ -292,13 +293,30 @@ fn key(kind: Kind, target: &str, path: &str) -> String {
     format!("{kind:?}:{target}:{path}")
 }
 
+fn stack_prefix(resolved: &ResolvedStack) -> Result<Option<String>> {
+    let canonical = |path: &Path| fs::canonicalize(path).map_err(|e| HachiError::io(path, e));
+    let repo = canonical(&resolved.repo_root)?;
+    let stack = canonical(&resolved.stack_root)?;
+    Ok(stack
+        .strip_prefix(repo)
+        .ok()
+        .map(|relative| relative.to_string_lossy().replace('\\', "/")))
+}
+
 struct Builder {
     arch: ArchGraph,
     budget: ResponseBudget,
     warnings: Warnings,
-    references: Vec<(NodeIndex, Relation, String)>,
+    references: Vec<Citation>,
     fingerprints: BTreeMap<String, [u8; 32]>,
     layouts: BTreeSet<String>,
+}
+
+struct Citation {
+    from: NodeIndex,
+    source: Arc<str>,
+    relation: Relation,
+    reference: String,
 }
 
 fn field<'a>(value: &'a toml::Value, name: &str) -> &'a str {
@@ -432,6 +450,7 @@ impl ArchGraph {
                 scope,
                 snapshot_id: String::new(),
                 repo_dir: ctx.resolved.repo_root.to_string_lossy().into_owned(),
+                stack_prefix: stack_prefix(&ctx.resolved)?,
                 rule_aliases: BTreeMap::new(),
                 inactive_cross_rules: BTreeSet::new(),
                 contract_ids: BTreeMap::new(),
@@ -663,7 +682,7 @@ impl Builder {
                     if let Some(contract) = self.arch.contract_index(reference) {
                         self.edge(owner, contract, relation, Declared)?;
                     } else {
-                        self.unresolved(owner, relation, reference)?;
+                        self.unresolved(owner, name, relation, reference)?;
                     }
                 }
             }
@@ -796,6 +815,10 @@ impl Builder {
                 .collect::<Vec<_>>()
                 .join(" ");
         }
+        if kind == Kind::Rule {
+            // The document's citations share one copy of its original path.
+            self.budget.charge(path.len())?;
+        }
         // Stack rules are scanned first. Keep a shadowed override addressable
         // by its own path without ranking or binding the rule twice.
         if kind == Kind::Rule
@@ -809,11 +832,11 @@ impl Builder {
             self.budget.charge(path.len() + extra.len())?;
             self.arch.graph[i].search.push_str(&extra);
             self.arch.rule_aliases.insert(path.into(), i);
-            return Ok(());
+            return self.citations(i, &Arc::from(path), doc);
         }
         let idx = self.node(node)?;
         if kind == Kind::Rule {
-            self.citations(idx, doc)?;
+            self.citations(idx, &Arc::from(path), doc)?;
             let rule = &self.arch.graph[idx];
             let applies = if target != ARBITER {
                 vec![self.target(target).unwrap()]
@@ -844,12 +867,12 @@ impl Builder {
                     self.arch.contract_ids.insert(id.into(), idx);
                 }
             }
-            self.contract(idx, doc)?;
+            self.contract(idx, path, doc)?;
         }
         Ok(())
     }
 
-    fn citations(&mut self, idx: NodeIndex, value: &toml::Value) -> Result<()> {
+    fn citations(&mut self, idx: NodeIndex, source: &Arc<str>, value: &toml::Value) -> Result<()> {
         match value {
             toml::Value::Table(table) => {
                 for (name, child) in table {
@@ -860,20 +883,23 @@ impl Builder {
                             } else {
                                 Relation::MustRead
                             };
-                            self.budget.charge(
-                                reference.len()
-                                    + std::mem::size_of::<(NodeIndex, Relation, String)>(),
-                            )?;
-                            self.references.push((idx, relation, reference.into()));
+                            self.budget
+                                .charge(reference.len() + std::mem::size_of::<Citation>())?;
+                            self.references.push(Citation {
+                                from: idx,
+                                source: source.clone(),
+                                relation,
+                                reference: reference.into(),
+                            });
                         }
                     } else {
-                        self.citations(idx, child)?;
+                        self.citations(idx, source, child)?;
                     }
                 }
             }
             toml::Value::Array(items) => {
                 for item in items {
-                    self.citations(idx, item)?;
+                    self.citations(idx, source, item)?;
                 }
             }
             _ => {}
@@ -881,7 +907,7 @@ impl Builder {
         Ok(())
     }
 
-    fn contract(&mut self, idx: NodeIndex, doc: &toml::Value) -> Result<()> {
+    fn contract(&mut self, idx: NodeIndex, path: &str, doc: &toml::Value) -> Result<()> {
         for row in std::iter::once(doc)
             .chain(doc.get("contract"))
             .chain(doc.get("metadata"))
@@ -903,7 +929,7 @@ impl Builder {
                     if let Some(owner) = self.target(target.trim()) {
                         self.edge(owner, idx, relation, Declared)?;
                     } else {
-                        self.unresolved(idx, relation, target)?;
+                        self.unresolved(idx, path, relation, target)?;
                     }
                 }
             }
@@ -984,13 +1010,13 @@ impl Builder {
         Ok(())
     }
 
-    fn unresolved(&mut self, from: NodeIndex, relation: Relation, reference: &str) -> Result<()> {
-        let node = &self.arch.graph[from];
-        let path = if node.kind == Kind::Target {
-            &node.target
-        } else {
-            &node.path
-        };
+    fn unresolved(
+        &mut self,
+        from: NodeIndex,
+        path: &str,
+        relation: Relation,
+        reference: &str,
+    ) -> Result<()> {
         self.warnings.push(
             &mut self.budget,
             format!("unresolved {relation:?} in {path}: {reference}"),
@@ -1000,9 +1026,14 @@ impl Builder {
     }
 
     fn connect(&mut self, ctx: &QueryContext, watch: &mut Watch) -> Result<()> {
-        for (from, relation, reference) in std::mem::take(&mut self.references) {
-            let node = &self.arch.graph[from];
-            let path = resolve_path(node, &reference);
+        for Citation {
+            from,
+            source,
+            relation,
+            reference,
+        } in std::mem::take(&mut self.references)
+        {
+            let path = resolve_path(&self.arch.graph[from].target, &source, &reference);
             let dest = path
                 .as_deref()
                 .and_then(|path| self.arch.document_at(path))
@@ -1028,7 +1059,7 @@ impl Builder {
                     self.layouts.insert(path.into());
                 }
             } else {
-                self.unresolved(from, relation, &reference)?;
+                self.unresolved(from, &source, relation, &reference)?;
             }
         }
         let mut rules = BTreeMap::<_, Vec<_>>::new();
@@ -1124,7 +1155,7 @@ impl Builder {
 
 /// A relative citation may climb to a sibling folder but never above its
 /// source root. Normalizing it here does not grant any filesystem access.
-fn resolve_path(node: &GraphNode, reference: &str) -> Option<String> {
+fn resolve_path(target: &str, source: &str, reference: &str) -> Option<String> {
     let reference = reference.replace('\\', "/");
     if reference.starts_with('/') {
         return None;
@@ -1140,10 +1171,10 @@ fn resolve_path(node: &GraphNode, reference: &str) -> Option<String> {
             reference.strip_prefix("stack/").unwrap_or(&reference),
         )
     } else if reference.split('/').next().is_some_and(is_content_dir) {
-        (vec![node.target.as_str()], reference.as_str())
+        (vec![target], reference.as_str())
     } else {
         (
-            path_components(node.path.rsplit_once('/')?.0),
+            path_components(source.rsplit_once('/')?.0),
             reference.as_str(),
         )
     };

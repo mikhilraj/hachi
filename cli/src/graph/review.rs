@@ -58,12 +58,28 @@ impl Ownership<'_> {
 }
 
 impl ArchGraph {
+    // Git and callers can name a document from the repository root. Citations
+    // already use graph paths and must not lose a matching target component.
+    pub(super) fn repo_document_at(&self, path: &str) -> Option<NodeIndex> {
+        let relative = rel_below(path, self.stack_prefix.as_deref().unwrap_or_default());
+        if relative != path
+            && let Some(i) = self.target_document(relative, relative)
+        {
+            return Some(i);
+        }
+        self.document_at(path)
+    }
+
     pub(super) fn document_at(&self, path: &str) -> Option<NodeIndex> {
         let path = config_path(path);
         if is_contract(path) {
             return self.index.get(&key(Kind::Contract, ARBITER, path)).copied();
         }
-        let (target, rest) = rel_below(path, "product/overrides").split_once('/')?;
+        self.target_document(path, rel_below(path, "product/overrides"))
+    }
+
+    fn target_document(&self, path: &str, target_path: &str) -> Option<NodeIndex> {
+        let (target, rest) = target_path.split_once('/')?;
         let kind = match rest.split_once('/')?.0 {
             "design-rules" => Kind::Rule,
             "code-structures" | "comment-structures" => Kind::Template,
@@ -77,7 +93,7 @@ impl ArchGraph {
 
     pub(super) fn ownership(&self, path: &str) -> Ownership<'_> {
         let mut result = Ownership {
-            document: self.document_at(path),
+            document: self.repo_document_at(path),
             contract: is_contract(config_path(path)),
             ..Default::default()
         };
