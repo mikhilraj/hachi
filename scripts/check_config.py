@@ -9945,15 +9945,17 @@ class _DeclPythonScope:
 class _DeclPythonIterable:
     """Aliases share collection mutations and generator consumption."""
 
-    def __init__(self, count, node=None, parent=None, source=None, definition=None, keys=None):
+    def __init__(self, count, node=None, parent=None, source=None, definition=None, keys=None, is_list=False):
         self.count = count
         self.keys = keys
+        self.is_list = is_list
         self.node = node
         self.parent = parent
         self.source = source
         self.definition = definition
         self.frame = None
         self.offset = 0
+        self.remaining = None
 
     def remove_one(self, key=NotImplemented):
         self.count = max(0, self.count - 1)
@@ -10017,8 +10019,13 @@ class _DeclPythonUses(ast.NodeVisitor):
                 elif self.pending_generators:
                     # Scan unconsumed bodies for references only.
                     gen = self.pending_generators.pop()
-                    self.scope = gen.parent
-                    stack.append(self.comprehension(gen.node, gen.parent, 0))
+                    if gen.definition:
+                        # Continue from the suspended frame without committing its writes.
+                        self.executing = True
+                        stack.append(self.visit_body(gen.frame, gen.definition[0].body, gen))
+                    else:
+                        self.scope = gen.parent
+                        stack.append(self.comprehension(gen.node, gen.parent, 0))
                 else:
                     # Declaration annotations see completed lexical scopes.
                     (self.scope, node), context = self.annotations.popitem()
@@ -10037,7 +10044,8 @@ class _DeclPythonUses(ast.NodeVisitor):
 
         def version(scope):
             visible.update(scope.iterables.values())
-            return scope.version, tuple((item.count, item.keys, item.offset, item in self.pending_generators)
+            return scope.version, tuple((item.count, item.keys, item.offset, item.remaining,
+                                         item in self.pending_generators)
                                         for item in scope.iterables.values())
 
         versions = []
@@ -10092,6 +10100,10 @@ class _DeclPythonUses(ast.NodeVisitor):
             inner.effects.clear()
             inner.caller = None
             gen.frame = inner if gen.offset < len(body) else None
+            if gen.frame:
+                self.pending_generators.add(gen)
+            else:
+                self.pending_generators.discard(gen)
         elif call:
             reads, self.reads = self.reads, caller_reads
             self.reads.update(reads)
@@ -10124,10 +10136,13 @@ class _DeclPythonUses(ast.NodeVisitor):
         self.scope.bind(name, node, origin)
 
     def owner(self, name, position):
-        self.reads.add(name)
         scope = self.scope
-        owner = scope.lexical_owner(name, position)
-        owner, at = scope.visible_binding(owner, name, None if self.deferred else position)
+        lexical = scope.lexical_owner(name, position)
+        owner, at = scope.visible_binding(lexical, name, None if self.deferred else position)
+        # Reading this invocation's own pending write does not depend on the
+        # incoming binding. Earlier reads and reads of caller writes still do.
+        if owner is not scope.effects.get(lexical):
+            self.reads.add(name)
         if (name in owner.bindings or name in owner.events or (owner.kind == "def" and name in owner.locals)
                 or (owner is self.module and name in owner.classes)):
             return owner, at
@@ -10155,8 +10170,13 @@ class _DeclPythonUses(ast.NodeVisitor):
             self.uses[position] = (name, context, owner is not None)
 
     def results(self, *, scoped=False):
+        # Only the completed walk knows which annotations actually denoted
+        # TypeAlias. An unresolved earlier call cannot use that inventory entry.
+        aliases = {decl.name for decl in self.declarations if decl.kind == "type"}
         for position, (name, context, unbound) in sorted(self.uses.items()):
             use = (name, position[0] - 1, context)
+            if context in ("ctor", "receiver") and name in aliases and not hasattr(builtins, name):
+                unbound = True
             yield (*use, True) if scoped and unbound else use
 
     @contextmanager
@@ -10196,7 +10216,13 @@ class _DeclPythonUses(ast.NodeVisitor):
         exits = False
         for index in range(gen.offset if gen else 0, len(nodes)):
             node = nodes[index]
-            result = yield from self.visit(node)
+            if (gen and isinstance(node, (ast.Expr, ast.Assign, ast.AnnAssign))
+                    and isinstance(node.value, (ast.Yield, ast.YieldFrom))):
+                if (yield from self.suspend(node, gen, once, exits is False)):
+                    break
+                result = None
+            else:
+                result = yield from self.visit(node)
             if isinstance(node, (ast.Return, ast.Raise)) or (isinstance(node, ast.If) and result):
                 if gen:
                     gen.offset = len(nodes)
@@ -10205,12 +10231,35 @@ class _DeclPythonUses(ast.NodeVisitor):
                 exits = None
             if gen:
                 gen.offset = index + 1
-                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Yield):
-                    # The yield expression has run. Its successor needs another request.
-                    gen.count += exits is False
-                    if once:
-                        break
         return exits
+
+    def suspend(self, node, gen, once, guaranteed):
+        # Evaluate the operand once. A suspended assignment stores its target
+        # only on resumption, after the last delegated value has been yielded.
+        value = node.value
+        if gen.remaining is None:
+            if isinstance(value, ast.YieldFrom):
+                source = yield from self.iterable(value.value)
+                gen.remaining = yield from self.consume(source, value)
+            else:
+                yield from self.visit(value)
+                gen.remaining = 1
+        if guaranteed:
+            gen.count += min(1, gen.remaining) if once else gen.remaining
+        if once and gen.remaining:
+            gen.remaining -= 1
+            if not gen.remaining and isinstance(node, ast.Expr):
+                gen.remaining = None
+                gen.offset += 1
+            return True
+        gen.remaining = None
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                yield from self.visit(target)
+        elif isinstance(node, ast.AnnAssign):
+            yield from self.visit(node.target)
+            self.defer_annotation(node.annotation)
+        return False
 
     def visit_If(self, node):
         yield from self.visit(node.test)
@@ -10273,9 +10322,10 @@ class _DeclPythonUses(ast.NodeVisitor):
             while scope.kind == "comprehension":
                 scope = scope.parent
         alias = self.named_alias(value)
+        origin = self.non_list_origin(value) if not result else None
         for target in targets:
             if isinstance(target, ast.Name):
-                scope.bind(target.id, target)
+                scope.bind(target.id, target, origin)
                 owner = scope.target(target.id)
                 if result:
                     owner.iterables[target.id] = result
@@ -10425,7 +10475,32 @@ class _DeclPythonUses(ast.NodeVisitor):
             inner.parent = self.scope
             yield from self.visit_body(inner, node.body)
         self.scope.apply_effects(inner, node)
-        self.bind(node.name, node)
+        self.bind(node.name, node, origin=node)
+
+    def non_list_origin(self, value):
+        # Preserve known non-list receivers through simple aliases and construction.
+        if isinstance(value, (ast.Constant, ast.Tuple)):
+            return value
+        name = value.func if isinstance(value, ast.Call) else value
+        if isinstance(name, ast.Name):
+            owner, _ = self.owner(name.id, (name.lineno, name.col_offset))
+            origin = owner.origins.get(name.id) if owner else None
+            if isinstance(origin, ast.AST):
+                return origin
+            if not owner and isinstance(value, ast.Call) and isinstance(getattr(builtins, name.id, None), type):
+                return value
+
+    def list_receiver(self, receiver, collection):
+        if collection:
+            return collection.is_list
+        if isinstance(receiver, ast.Name):
+            # A variable from an unknown factory may still hold a list.
+            owner, _ = self.owner(receiver.id, (receiver.lineno, receiver.col_offset))
+            return not owner or (not owner.origins.get(receiver.id) and receiver.id not in owner.functions)
+        if isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name):
+            func = receiver.func
+            return func.id == "list" and not self.owner(func.id, (func.lineno, func.col_offset))[0]
+        return isinstance(receiver, (ast.List, ast.ListComp, ast.Attribute))
 
     def visit_FunctionDef(self, node):
         for decorator in getattr(node, "decorator_list", ()):
@@ -10559,7 +10634,8 @@ class _DeclPythonUses(ast.NodeVisitor):
             count = len(known) or int(self.truth(node) is True)
             return _DeclPythonIterable(count, keys=known if isinstance(node, ast.Dict) else None)
         count = self.iteration_count(node)
-        return _DeclPythonIterable(count) if count or isinstance(node, ast.List) else None
+        if count or isinstance(node, ast.List):
+            return _DeclPythonIterable(count, is_list=isinstance(node, ast.List))
 
     def visit_GeneratorExp(self, node):
         # Only the outermost iterable is evaluated at construction.
@@ -10597,7 +10673,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         source = yield from self.iterable(node.generators[0].iter)
         count = yield from self.consume(source, node.generators[0].iter)
         emitted = yield from self.comprehension(node, self.scope, count, source)
-        return _DeclPythonIterable(emitted)
+        return _DeclPythonIterable(emitted, is_list=isinstance(node, ast.ListComp))
 
     visit_SetComp = visit_DictComp = visit_ListComp
 
@@ -10662,12 +10738,15 @@ class _DeclPythonUses(ast.NodeVisitor):
             receiver = func.value
             if isinstance(receiver, ast.Name):
                 self.record(receiver, receiver.id, "receiver")
-            if func.attr == "extend":
-                consumer = func.attr
             if self.running and func.attr in ("append", "insert", "extend", "clear", "pop", "popitem",
                                               "remove", "discard", "difference_update", "intersection_update",
                                               "symmetric_difference_update"):
                 mutation = self.named_iterable(receiver)
+                if func.attr == "extend":
+                    if self.list_receiver(receiver, mutation):
+                        consumer = func.attr
+                    else:
+                        mutation = None
         previous = self.context
         self.context = None
         yield from self.visit(func)
@@ -10684,7 +10763,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         self.context = previous
         count = (yield from self.consume(gen, node, once=consumer == "next")) if gen else 0
         if consumer == "list":
-            return _DeclPythonIterable(count)
+            return _DeclPythonIterable(count, is_list=True)
         if mutation:
             if func.attr in ("append", "insert", "extend"):
                 added = count if func.attr == "extend" else 1

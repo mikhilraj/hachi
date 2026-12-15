@@ -205,6 +205,115 @@ use()"""
                     self.assert_findings(code, [] if prior else [("K1", "Factory", "ctor")])
         self.assert_findings("def use(): Factory()\nclass Factory: pass\nuse()", [])
 
+    def test_fresh_collection_mutations_reuse_post_write_state(self):
+        visitor = check_config._DeclPythonUses
+        for body in ("items = list(); items.append(1)", "items = {}; items[1] = 1"):
+            with self.subTest(body=body):
+                lines = [f"def leaf(): global items; {body}"]
+                name = "leaf"
+                for index in range(12):
+                    lines.append(f"def step{index}(): {name}(); {name}()")
+                    name = f"step{index}"
+                lines.extend((f"{name}()", "[(Factory := int) for _ in items]"))
+                with mock.patch.object(visitor, "visit_body", autospec=True,
+                                       side_effect=visitor.visit_body) as visits:
+                    self.assert_factory("\n".join(lines), True)
+                    self.assertLessEqual(visits.call_count, 20)
+                self.assert_factory(f"{lines[0]}\nleaf(); saved = items; leaf(); saved.clear()\n"
+                                    "[(Factory := int) for _ in items]", True)
+
+    def test_read_before_rebinding_still_observes_previous_collection(self):
+        self.assert_factory("""items = []
+def replace():
+    global items, Factory
+    [(Factory := int) for _ in items]
+    items = list()
+    items.append(1)
+replace()
+replace()""", True)
+
+    def test_partial_consumption_checks_only_the_unvisited_tail(self):
+        self.assert_findings("""def defer():
+    global Factory
+    yield 1
+    Missing()
+    Factory = int
+next(defer())
+Factory()""", [("K1", "Missing", "ctor"), ("K1", "Factory", "ctor")])
+        self.assert_findings("""import pathlib as First
+def defer():
+    import pathlib as Local
+    yield First.Path()
+    Local.Path()
+    Later.Path()
+g = defer()
+next(g)
+del First
+import pathlib as Later""", [])
+        self.assert_findings("""def defer():
+    yield 1
+    yield Later.Path()
+g = defer()
+next(g)
+import pathlib as Later
+next(g)
+del Later""", [])
+
+    def test_assigned_and_delegated_yields_enter_loop_bodies(self):
+        for statement in ("received = yield 1", "yield from [1]", "received = yield from [1]"):
+            with self.subTest(statement=statement):
+                self.assert_findings(f"def defer(): {statement}\nfor value in defer(): Missing()",
+                                     [("K1", "Missing", "ctor")])
+        self.assert_factory("def defer(): yield from []\nfor value in defer(): Factory = int", False)
+
+    def test_assigned_and_delegated_yields_suspend_before_writes(self):
+        for statement in ("received = yield 1", "yield from [1]", "received = yield from [1]"):
+            with self.subTest(statement=statement):
+                code = f"def defer(): global Factory; {statement}; Factory = int\ng = defer()\nnext(g)"
+                self.assert_factory(code, False)
+                self.assert_factory(code + "\nlist(g)", True)
+        code = "def defer(): global Factory; Factory = yield 1\ng = defer()\nnext(g)"
+        self.assert_factory(code, False)
+        self.assert_factory(code + "\nnext(g, None)", True)
+        code = "def defer(): global Factory; yield from [1, 2]; Factory = int\ng = defer()\nnext(g); next(g)"
+        self.assert_factory(code, False)
+        self.assert_factory(code + "\nlist(g)", True)
+
+    def test_declared_extend_method_does_not_consume_the_argument(self):
+        definition = """class Sink:
+    @staticmethod
+    def extend(values): pass
+sink = Sink()
+"""
+        for receiver in ("Sink", "sink", "Sink()"):
+            with self.subTest(receiver=receiver):
+                action = f"{receiver}.extend(g)"
+                self.assert_factory(definition + f"g = ((Factory := int) for _ in [1])\n{action}", False)
+                self.assert_findings(definition + f"g = (Fault.Path() for _ in [1])\n{action}\n"
+                                     "import pathlib as Fault\nnext(g)", [])
+        self.assert_factory(definition + "Sink = []\ng = ((Factory := int) for _ in [1])\nSink.extend(g)", True)
+
+    def test_extend_only_consumes_through_list_bindings(self):
+        for value, consumes in (("[]", True), ("list()", True), ("[x for x in []]", True),
+                                ("{}", False), ("set()", False), ("(1,)", False), ("0", False)):
+            with self.subTest(value=value):
+                self.assert_factory(f"items = {value}\nalias = items\n"
+                                    "g = ((Factory := int) for _ in [1])\nalias.extend(g)", consumes)
+
+    def test_module_type_alias_calls_respect_declaration_order(self):
+        cases = [("Record: TypeAlias = int", "Record()", "ctor"), ("Record: Marker = int", "Record()", "ctor")]
+        if sys.version_info >= (3, 12):
+            cases.append(("type Record = int", "Record.__value__()", "receiver"))
+        for declaration, call, context in cases:
+            for prefix in ("", "class Other: "):
+                with self.subTest(declaration=declaration, prefix=prefix):
+                    header = "from typing import TypeAlias, TypeAlias as Marker"
+                    allow = '[target.source.stdlib]\nreason = "Typing marker"\nnames = ["TypeAlias"]'
+                    for code, expected in ((f"{prefix}{call}\n{declaration}", [("K1", "Record", context)]),
+                                           (f"{declaration}\n{prefix}{call}", [])):
+                        findings, _ = self.scan_targets("python", "source", (), (f"{header}\n{code}",), "", allow)
+                        self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings], expected)
+
     def test_shadowable_numeric_globals_resolve_callable_fields(self):
         for name in ("NaN", "Infinity"):
             for binding in ("", f"const {name} = () => {{}};", f"const {name} = 42;"):

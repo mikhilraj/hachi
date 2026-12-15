@@ -223,7 +223,14 @@ fall outside check 19's contract and belong to Python, `mypy` and `tsc` on gener
   statements, mutation of a collection during comprehension iteration, self-modifying global
   bindings over more than two iterations, constant comparisons and dead-code elimination
   (`if 2 < 1`, `while False`, `for x in []`, `try: return`), and other dynamic control flow beyond
-  the tested binding effects.
+  the tested binding effects. This also excludes stepping generator coroutines, observing
+  side effects between yields in `for` or comprehension bodies, and short-circuiting `any()`
+  or `all()` on yielded values. The scan does not simulate collection contents, set membership
+  across `add`/`discard`/`remove`, dictionary insertion order across `popitem()` and `update()`,
+  or mutation through aliases with `*=` or `+=`. Starred unpacking (`*gen`), iteration counts
+  through `tuple`, `set`, `frozenset`, `sorted`, `bytes` or `bytearray`, first-class callable aliases
+  (`run = fn; run()`) and alias chains wrapped in assignment expressions
+  (`(Other := Record).__value__()`) are also outside scope.
 - **TypeScript compiler analysis.** Angle-bracket assertions (`<T>x`, `[<const>"k"]`), type-level
   assertions or constraints (`as typeof X.y`, `satisfies T`), type applications in default exports
   (`export default Foo<T>`), and arbitrary chains of parenthesized or assertion-wrapped receivers.
