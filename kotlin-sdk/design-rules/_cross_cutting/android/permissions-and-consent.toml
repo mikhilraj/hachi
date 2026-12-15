@@ -19,10 +19,11 @@ version = "1.0.0"
 [rule]
 name = "Probe, explain, open the system screen; consent is per purpose and passed through"
 description = """
-`PermissionProbeContract` answers a `PermissionSnapshot`; `SettingsIntentContract` returns a
-platform-free `SettingsTarget`; `Access.settingsIntent(context, kind)` turns it into the one
-`Intent` the host launches. The SDK never calls `requestPermissions` and never grants a
-special access by itself. Notification access, the call-screening role (`ROLE_CALL_SCREENING`),
+`PermissionProbeContract` answers a `PermissionSnapshot`. The application maps the platform-free
+`SettingsTarget` from `SettingsIntentContract` to `SettingsTargetDto`. Only the infrastructure
+factory builds the `Intent` that `Access.settingsIntent(context, kind)` returns on success.
+The SDK never calls `requestPermissions` and never grants special access by itself.
+Notification access, the call-screening role (`ROLE_CALL_SCREENING`),
 usage access (`PACKAGE_USAGE_STATS`) and the accessibility service are each requested through
 their system screen after their disclosure, and each maps to the consent purposes of the
 feature that needs it. Consent is per purpose (the type and variants are product data), with the
@@ -78,10 +79,14 @@ refresh = "a probe is re-run on resume and on the host's request, with PROBE_DEB
 # ============================================================
 
 [settings]
-contract = "SettingsIntentContract, :sdk:{permission_module}:domain interfaces/technicalcontracts"
-domain_type = "SettingsTarget: a platform-free action name, whether it is package-scoped, or the call-screening role to request"
-adapter = "SettingsIntentAdapter builds an Intent for a SettingsTarget, or RoleManager.createRequestRoleIntent(ROLE_CALL_SCREENING)"
-surface = "Access.settingsIntent(context, kind): Intent, in :sdk:{permission_module}:api; the one place the api layer constructs a platform object (D11)"
+contract = "SettingsIntentContract.targetFor(kind: PermissionKind): Outcome<SettingsTarget, PortError> in :sdk:{permission_module}:domain. This synchronous lookup uses a fixed mapping and performs no I/O."
+domain_type = "SettingsTarget(destination: String, packageScoped: Boolean) holds a settings action or the call-screening role name. The role is never package-scoped."
+adapter = "SettingsIntentAdapter implements the contract in infrastructure. Select the platform constant and scope by kind and API level. Return PortError.Unsupported for an unmapped kind. Never construct or launch an Intent here."
+application = "PermissionWatchService.settingsTarget(kind) maps the domain value to SettingsTargetDto(destination, packageScoped) and PortError to ApplicationError.Port. Expose only this operation through the entry application handlers."
+factory = "Only the internal SettingsIntentFactory in infrastructure builds an Intent. For RoleManager.ROLE_CALL_SCREENING use the caller's RoleManager.createRequestRoleIntent. Otherwise use the action and set the host package URI only when packageScoped. Return Outcome<Intent, PortError>, mapping a missing role service to Unavailable and a security refusal to Denied."
+wiring = "AccessFactory supplies SettingsIntentFactory::create as (Context, SettingsTargetDto) -> Outcome<Intent, PortError>. AccessWiring passes this function and the application handlers to AccessSurfaceFactory. The api project imports neither domain nor infrastructure."
+surface = "Access.settingsIntent(context, kind): SdkResult<Intent> in :sdk:{permission_module}:api. Call the application operation once. On success pass its DTO and the caller's context to the injected function. Map failures through ApplicationError.toSdkError and leave launch to the host."
+gate = "Return immediately. Before initialize and during Starting return Outcome.Err(SdkError.NotInitialised). Delegate only while Ready. Propagate Failed.error after a failed start, including SdkError.ShutDown after shutdown. No factory call on refusal."
 parameters = "context is the caller's application Context; it is used for this one call and never stored"
 never = ["requestPermissions", "startActivityForResult from the SDK", "a reflection into AppOps", "a settings screen the user did not ask for"]
 
@@ -143,7 +148,7 @@ id = "no-request-permissions"
 pattern = 'requestPermissions\('
 scope = "android/sdk/**"
 command = "grep -rn 'requestPermissions(' android/sdk --include='*.kt'"
-expectation = "no hit: the host requests a dangerous permission; the SDK opens a settings screen"
+expectation = "no hit: the host requests dangerous permissions and launches settings screens"
 
 [[scan_greps]]
 id = "no-sms-call-log"
@@ -161,10 +166,10 @@ expectation = "no hit at launch (the photo feature of product/features/feature-s
 
 [[scan_greps]]
 id = "role-through-rolemanager"
-pattern = 'ROLE_CALL_SCREENING|createRequestRoleIntent'
-scope = "android/sdk/entry/**"
-command = "grep -rnE 'ROLE_CALL_SCREENING|createRequestRoleIntent' android/sdk --include='*.kt'"
-expectation = "the role is requested through RoleManager in SettingsIntentAdapter only"
+pattern = 'createRequestRoleIntent'
+scope = "android/sdk/**"
+command = "grep -rn 'createRequestRoleIntent' android/sdk --include='*.kt'"
+expectation = "only SettingsIntentFactory in the permission module's infrastructure calls RoleManager.createRequestRoleIntent with ROLE_CALL_SCREENING. Probing and destination lookup never request the role."
 
 [[scan_greps]]
 id = "consent-passthrough"
@@ -190,8 +195,10 @@ core.pushNotification(snapshot)
 
 good = """
 ✅ // the host launches the one screen the SDK builds
-✅ val intent = access.settingsIntent(context, PermissionKind.USAGE_ACCESS)
-✅ hostLauncher.launch(intent)
+✅ when (val result = access.settingsIntent(context, PermissionKind.USAGE_ACCESS)) {
+✅     is Outcome.Ok -> hostLauncher.launch(result.value)
+✅     is Outcome.Err -> showError(result.error.code)
+✅ }
 ✅ // a relay checks its purpose first
 ✅ if (!consent.isGranted(SharingPurpose.MEMBER_CARD_SCAN)) {
 ✅     SdkLog.info(LogEvent.PURPOSE_NOT_GRANTED, mapOf(LogField.STATUS to "member_card_scan"))
@@ -221,8 +228,9 @@ data class PermissionSnapshot(
 check = """
 ✅ Does the SDK never call requestPermissions?
 ✅ Does every special access go through its system screen after its disclosure?
-✅ Does Access.settingsIntent(context, kind) return a platform-free-built Intent and store nothing?
-✅ Is the call-screening role requested through RoleManager?
+✅ Does Access.settingsIntent return SdkResult<Intent> without retaining the context or result?
+✅ Does the gate refuse synchronously outside Ready without invoking the factory?
+✅ Does only SettingsIntentFactory build settings and RoleManager intents from SettingsTargetDto?
 ✅ Is consent per purpose, with the notice version from the handshake?
 ✅ Does a relay push a passive signal only while its purpose is granted?
 ✅ Is there no Kotlin consent ledger or local store?

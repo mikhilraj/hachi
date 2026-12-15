@@ -187,6 +187,7 @@ first_party = [
     "{project_package}.sdk.entry.api.surface.Access",
     "{project_package}.sdk.members.api.models.OtpChallenge",
     "{project_package}.sdk.members.api.surface.Account",
+    "{project_package}.sdk.kernel.models.types.enums.PermissionKind",
     "{project_package}.sdk.kernel.models.types.identifiers.RecordingId",
     "{project_package}.sdk.kernel.models.types.primitives.LanguageTag",
     "{project_package}.sdk.kernel.models.types.primitives.OtpCode",
@@ -1553,13 +1554,12 @@ internal class ReadingLogGate : ReadingLog {
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/wiring/AccessGate.kt
 /*
 # AccessGate
-Declares AccessGate, the one stable Access gate {Project}Sdk.access returns, in :sdk:runtime, over
-the entry module's permission and special-access grants surface. While the SDK is Ready every member
-delegates to the graph's real Access surface; a suspend result member called while a started SDK is
-Starting waits for Ready or Failed through awaitGraph, any other result member reads the graph at
-once, and each flow is one switch over Bootstrap.state with flatMapLatest, so a host may cache the
-surface before initialize. Before initialize a result member answers NotInitialised, and after a
-failed start or shutdown it answers the failure's SdkError, never an exception.
+Declares AccessGate, the stable Access surface that {Project}Sdk.access returns in :sdk:runtime.
+The host can keep this gate before initialize, throughout startup and after shutdown. Each
+settingsIntent call checks readiness immediately. Before initialize and during Starting the
+gate returns NotInitialised. While Ready it forwards the permission kind and context to the
+real Access surface and returns its result. After a failed start or shutdown it returns the
+error stored in Failed. The gate never retains the caller's context or queues a launch for later.
 
 ## Provides
 - The stable Access gate used by the entry object
@@ -1580,37 +1580,40 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.wiring
 
+import android.content.Context
+import android.content.Intent
+
 import {project_package}.sdk.bootstrap.Bootstrap
 import {project_package}.sdk.entry.api.surface.Access
+import {project_package}.sdk.kernel.models.types.enums.PermissionKind
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.shared.common.api.errors.SdkError
+import {project_package}.sdk.shared.common.api.models.SdkResult
+import {project_package}.sdk.shared.common.api.models.SdkState
 
 /**
  * The one stable Access gate the entry object returns before, during and after start-up.
  *
- * Purpose: Lets a host hold `{Project}Sdk.access` from process start, before `initialize`, and keep
- * the same instance for the life of the process. While the SDK is `Ready` every member delegates to
- * the graph's real Access surface of the entry module; a suspend result member called while a
- * started SDK is `Starting` waits through `awaitGraph` and then runs on the real surface, any other
- * result member reads the graph at once, and each flow is one switch over `Bootstrap.state`. Before
- * `initialize` a result member answers `NotInitialised`, and after a failed start or `shutdown` it
- * answers the failure's `SdkError`, so the host never sees an exception or a null surface.
+ * Purpose: Let a host keep one Access reference while the SDK starts and stops. Each
+ * settingsIntent call reads the current graph synchronously so a screen can react to a
+ * refusal immediately. While Ready the real surface resolves the destination and returns
+ * the builder's result. Outside Ready the gate returns the lifecycle error through the
+ * same SdkResult type without invoking the builder or retaining the context. A later call
+ * checks readiness again even if the host obtained this reference before initialize.
  *
  * Responsibilities:
  * - Delegate every Access member to the real surface while the SDK is Ready
- * - Wait for Ready in a suspend member while a started SDK is Starting
- * - Answer the readiness refusal as an SdkError, never as an exception
+ * - Return a readiness error immediately without building an intent outside Ready
  *
- * Properties: `real`, the graph's Access surface read on every call, and `ready()`, the same
- * surface after waiting for a final state; the gate keeps no cache of either.
+ * Properties: `real` reads the current graph on each call. The gate caches no surface.
  *
- * Threading: Any thread: the gate holds no mutable state, a suspend member waits by suspending on
- * the caller's dispatcher, and a flow runs in its collector's coroutine.
+ * Threading: Any thread. The settings call is synchronous and never waits for startup.
  *
  * Lifecycle: Created once by `SurfaceGates` on first use and never replaced; it outlives every
  * start and `shutdown` of the process, reading the current graph on every call.
  *
- * Error Handling: An expected failure is never thrown: `NotInitialised` before `initialize`, the
- * start-up failure's `SdkError` after a failed start and `ShutDown` after `shutdown`, read from
- * `SdkState.Failed`.
+ * Error Handling: Return NotInitialised before initialize and during Starting. Preserve the
+ * startup error or ShutDown from SdkState.Failed.
  *
  * Usage Context:
  * - `SurfaceGates.access`, which creates it once
@@ -1629,25 +1632,25 @@ internal class AccessGate : Access {
     /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Access? get() = graph(Bootstrap.state.value)?.entry?.access
 
-    /** The real surface after waiting for Ready or a final state; null when there is none. */
-    private suspend fun ready(): Access? = awaitGraph()?.entry?.access
+    /** Delegate only while Ready. Starting returns NotInitialised without waiting. */
+    public override fun settingsIntent(context: Context, kind: PermissionKind): SdkResult<Intent> =
+        real?.settingsIntent(context, kind) ?: refusal()
 
-    // Generate the overrides from Access with the patterns above: a suspend result member
-    // delegates to ready(), any other result member to real, each flow to the switch.
-    ...
+    /** Preserve startup errors and the terminal ShutDown error. */
+    private fun <T> refusal(): SdkResult<T> = Outcome.Err(
+        (Bootstrap.state.value as? SdkState.Failed)?.error ?: SdkError.NotInitialised,
+    )
 }
 
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/wiring/OverlayGate.kt
 /*
 # OverlayGate
-Declares OverlayGate, the one stable Overlay gate {Project}Sdk.overlay returns, in :sdk:runtime,
-over the kiosk module's status-overlay visibility surface. While the SDK is Ready every member
-delegates to the graph's real Overlay surface; a suspend result member called while a started SDK is
-Starting waits for Ready or Failed through awaitGraph, any other result member reads the graph at
-once, and each flow is one switch over Bootstrap.state with flatMapLatest, so a host may cache the
-surface before initialize. Before initialize a result member answers NotInitialised, and after a
-failed start or shutdown it answers the failure's SdkError, never an exception. Its visible member
-reads false whenever no graph exists.
+Declares OverlayGate, the stable Overlay surface that {Project}Sdk.overlay returns in
+:sdk:runtime. A host can read visible at any point in the process lifetime, even before calling
+initialize. Each read checks the current graph and delegates to the kiosk module while Ready.
+The idle value is false before initialize, during startup, after a failed start and after
+shutdown. The gate keeps no copy of the last visibility, so a host that cached the surface
+can never read a previous graph's value after shutdown.
 
 ## Provides
 - The stable Overlay gate used by the entry object
@@ -1674,32 +1677,23 @@ import {project_package}.sdk.kiosk.api.surface.Overlay
 /**
  * The one stable Overlay gate the entry object returns before, during and after start-up.
  *
- * Purpose: Lets a host hold `{Project}Sdk.overlay` from process start, before `initialize`, and
- * keep the same instance for the life of the process. While the SDK is `Ready` every member
- * delegates to the graph's real Overlay surface of the kiosk module; a suspend result member called
- * while a started SDK is `Starting` waits through `awaitGraph` and then runs on the real surface,
- * any other result member reads the graph at once, and each flow is one switch over
- * `Bootstrap.state`. Before `initialize` a result member answers `NotInitialised`, and after a
- * failed start or `shutdown` it answers the failure's `SdkError`, so the host never sees an
- * exception or a null surface.
+ * Purpose: Let a host check overlay visibility through one stable reference at any point
+ * in the SDK lifecycle. The host may keep the reference before initialization and use it
+ * again after startup. Each read while Ready delegates to the kiosk module, which owns the
+ * overlay. When no graph is available the gate returns false immediately. The gate holds
+ * no window or saved visibility flag and starts no work, so a read cannot create an
+ * overlay or keep it alive after shutdown.
  *
  * Responsibilities:
- * - Delegate every Overlay member to the real surface while the SDK is Ready
- * - Wait for Ready in a suspend member while a started SDK is Starting
- * - Answer the readiness refusal as an SdkError, never as an exception
+ * - Read the live Overlay surface while Ready and return false otherwise
  *
- * Properties: `real`, the graph's Overlay surface read on every call, and `ready()`, the same
- * surface after waiting for a final state; the gate keeps no cache of either.
+ * Properties: `real` reads the current graph on each access. `visible` is a computed Boolean.
  *
- * Threading: Any thread: the gate holds no mutable state, a suspend member waits by suspending on
- * the caller's dispatcher, and a flow runs in its collector's coroutine.
+ * Threading: Any thread. A read never suspends or waits for startup.
  *
- * Lifecycle: Created once by `SurfaceGates` on first use and never replaced; it outlives every
- * start and `shutdown` of the process, reading the current graph on every call.
+ * Lifecycle: SurfaceGates creates the gate once and keeps it across shutdown.
  *
- * Error Handling: An expected failure is never thrown: `NotInitialised` before `initialize`, the
- * start-up failure's `SdkError` after a failed start and `ShutDown` after `shutdown`, read from
- * `SdkState.Failed`.
+ * Error Handling: The idle value is false, including after failed startup and shutdown.
  *
  * Usage Context:
  * - `SurfaceGates.overlay`, which creates it once
@@ -1718,12 +1712,8 @@ internal class OverlayGate : Overlay {
     /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Overlay? get() = graph(Bootstrap.state.value)?.kiosk?.overlay
 
-    /** The real surface after waiting for Ready or a final state; null when there is none. */
-    private suspend fun ready(): Overlay? = awaitGraph()?.kiosk?.overlay
-
-    // Generate the overrides from Overlay with the patterns above: a suspend result member
-    // delegates to ready(), any other result member to real, each flow to the switch.
-    ...
+    /** Read the live visibility or the idle value outside Ready. */
+    public override val visible: Boolean get() = real?.visible ?: false
 }
 
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/wiring/TasksGate.kt

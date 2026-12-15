@@ -65,8 +65,8 @@ public interface types, and `:sdk:runtime` calls it. Every `suspend` member is m
 cancellable; a run-to-completion call (`approveStep`, `denyStep`) documents that it finishes even if
 the caller cancels. A `StateFlow` is exposed as a read-only property and its upstream lives in the
 application layer; the surface maps the application DTO to the api model with `stateIn`, never
-exposing the DTO. A surface never stores a `Context`: the one Android parameter
-(`Access.settingsIntent`) is a call parameter the surface converts to an `Intent` and drops.
+exposing the DTO. Only `Access.settingsIntent` accepts a `Context`. Pass it to the injected
+settings builder for this call only. Never retain the context or the returned intent.
 """
 
 # ============================================================
@@ -107,7 +107,10 @@ notes = """
 Every operation converts, delegates and converts back. A `suspend` member returns `SdkResult<T>`
 and rethrows `CancellationException`; it never throws another exception for an expected failure.
 A `Flow` member is collector-scoped. A `Context` parameter is allowed only for `settingsIntent`,
-where the surface builds an `Intent` from a domain `SettingsTarget` and stores nothing.
+where the application handlers expose `PermissionWatchService.settingsTarget` as a function
+returning `Outcome<SettingsTargetDto, ApplicationError>`. Pass the successful DTO to the
+infrastructure builder supplied as a function by the runtime. Only that builder constructs
+the Android intent, including role requests. The surface imports neither domain nor infrastructure.
 """
 
 [[methods.common]]
@@ -156,7 +159,7 @@ first_party = [
 # The api layer imports its own application project (handlers, DTOs, ApplicationError), its own
 # models and error mapper, the kernel, `shared:common:api`, `shared:core:application`
 # (`CoreFailure`) and `shared:observability:application` (`SdkLog`); android.content.Intent and
-# Context only as call parameters, never stored. It NEVER imports any `*:domain` or
+# Context only as call parameters or results, never stored. It NEVER imports any `*:domain` or
 # `*:infrastructure` project (zero exceptions; S-68).
 first_party_root = "{project_package}"
 cross_layer = "{project_package}.sdk.kernel"
@@ -3180,11 +3183,11 @@ internal class DefaultReceipts(
 }
 
 // CirculationSurfaceFactory.kt
-/** Assemble the lending surfaces from application handlers and the event stream. */
+/** Assemble lending surfaces from handlers and the event stream. Since: 1.0.0. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public object CirculationSurfaceFactory {
-    /** Bind each recording kind to the same start and stop pair for the graph lifetime. */
+    /** Bind each recording kind to its start and stop handlers for this graph. Since: 1.0.0. */
     public fun create(
         startRun: StartRunHandler,
         relay: CirculationEventsContract,
@@ -3201,12 +3204,12 @@ public object CirculationSurfaceFactory {
 }
 
 // CirculationSurfaces.kt
-/** Return all nine surfaces to the runtime by public interface. */
+/** Return all nine surfaces to the runtime by public interface. Since: 1.0.0. */
 @{Project}InternalApi
 public class CirculationSurfaces(
-    /** Voice notes and messages. */
+    /** Voice notes and messages. Since: 1.0.0. */
     public val notices: Notices,
-    /** Ordinary recordings and receipts. */
+    /** Ordinary recordings and receipts. Since: 1.0.0. */
     public val receipts: Receipts,
     ...
 )
@@ -3394,9 +3397,10 @@ public interface Notices {
     /**
      * Starts one bounded voice note.
      *
-     * Purpose: Starts recording one bounded voice note through the SDK's audio capture; capture
-     * runs until stopVoiceNote, consent withdrawal or the bound. Frames go to the core.
-     * The host renders the recording state and receives no audio.
+     * Purpose: This surface member delegates to StartVoiceNoteHandler to record one bounded
+     * voice note for the host's message thread. The SDK sends audio frames to the core until
+     * stopVoiceNote, consent withdrawal or the recording limit ends capture. The host uses the
+     * returned id to stop that note and receives no raw audio.
      *
      * Parameters:
      * - None: the capture settings come from the SDK configuration
@@ -3544,16 +3548,20 @@ receipts_surface_example = """
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Receipts.kt
 /*
 # Receipts.kt (public surface contract)
-Declares Receipts, the lending module's public surface for loan receipts and ordinary
-recordings. The product supplies the receipt and transcript members. The runtime gate
-exposes the committed recording id even if the start result never reaches the host.
+Receipts.kt declares the public interface for loan receipts and ordinary recordings in
+:sdk:lending:api. A host starts a recording from the receipts screen and uses its RecordingId
+to stop that session or request its transcript. The product contracts define the receipt list
+and transcript operations. The runtime gate exposes the current recording id even when
+cancellation prevents delivery of a successful start result. The application handlers check
+permission and consent and coordinate capture with the core. The host receives public results
+and recording state without managing the microphone or handling raw audio frames.
 
 ## Provides
 - Receipts: activeRecordingId, start, stop and the product's receipt members
 
 ## Related Files
 - The gate holder that exposes it: the runtime's surface gate
-- The rules it follows: design-rules/api/surface rules of the api layer
+- The rules it follows: design-rules/api/_api_layer_rules.toml
 
 ## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
 models and application project; never a domain, infrastructure or other module's project (S-68).
@@ -3581,47 +3589,54 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
 /**
  * The lending module's public loan receipts and recordings surface.
  *
- * Purpose: Start and stop an ordinary recording and recover its identity from the SDK.
+ * Purpose: A host uses this surface to start and stop an ordinary recording from the receipts
+ * screen. Keep the id returned by start and pass that same id to stop, even when retrying a
+ * delayed request. If cancellation interrupts delivery of the start result, the host can read
+ * activeRecordingId.value to recover the committed id without collecting a flow. The internal
+ * implementation delegates permission checks, consent checks and recorder management to the
+ * lending application handlers. The host controls the session through public results and never
+ * receives audio frames. Use Notices for voice notes.
  *
- * Members: generated from the product's data; every fallible member returns SdkResult, flows are
- * collector-scoped, suspend members are main-safe and cancellable, and only public models cross the
- * interface, never a core record or an application DTO.
- *
- * Lifecycle: the runtime's surface gate wraps it, so a call before initialize answers
- * SdkError.NotInitialised and a call after shutdown answers SdkError.ShutDown.
- *
- * Threading: Main-safe: a host may call every member from the main thread.
- *
- * Since: 1.0.0
- *
- * Contract: The lending module's loan receipts and recordings entry point.
+ * Contract:
+ * - A stop for a stale id leaves the current recording untouched.
+ * - Both operations are main-safe and report expected failures through SdkResult.
  *
  * Methods:
- * - start and stop: control one ordinary recording by id
+ * - suspend fun start(): SdkResult<RecordingId> - start an ordinary recording
+ * - suspend fun stop(recordingId: RecordingId): SdkResult<Unit> - stop that session
  *
  * Properties:
- * - activeRecordingId: null outside Ready or without a committed ordinary recording
+ * - activeRecordingId: StateFlow<RecordingId?> replays the current id, or null while idle
+ *   or outside Ready.
  *
- * Cancellation: collector-scoped for state. Cancelling collection leaves capture running.
+ * Threading: Both operations are main-safe. The SDK handles audio work off the main thread
+ * and resumes the caller on its own dispatcher.
  *
- * Error Handling: Before `initialize` the runtime's gate answers NotInitialised, after a failed
- * start or `shutdown` the failure's SdkError; a member never throws an expected failure.
+ * Cancellation: Both operations are cancellable. Cancelling a state collector leaves capture
+ * running. Read activeRecordingId.value if cancellation interrupted delivery after handoff.
  *
- * Preconditions: None for the interface itself; a member called before Ready is answered by the
- * runtime's gate as its Error Handling says.
+ * Error Handling:
+ * - Before initialize the operations return SdkError.NotInitialised.
+ * - During startup they wait for Ready or return the startup failure.
+ * - After shutdown they return SdkError.ShutDown.
  *
- * Postconditions: A member changes no state the host did not ask for; the core and the module
- * services own every effect.
+ * Preconditions:
+ * - Starting requires microphone permission and all applicable consent grants.
+ *
+ * Postconditions:
+ * - A successful start identifies the committed recording. A successful stop ends that session.
  *
  * Implementors:
- * - The module's internal Default implementation, built by its surface factory
- * - The runtime's gate, which delegates to it while Ready
+ * - DefaultReceipts in :sdk:lending:api delegates to the recording handlers.
+ * - The runtime gate delegates to DefaultReceipts while Ready.
+ * - FakeReceipts in :sdk:testing-android supplies scripted results for hosts.
+ *
+ * Since: 1.0.0, part of the SDK's first public release.
  *
  * Usage Context:
- * - A host receipts screen
+ * - The host's receipts screen controls recording and reads the active id.
  *
- * Testing Support: Host tests use the matching fake in :sdk:testing-android where one exists; the
- * module tests drive the Default implementation over a controllable core.
+ * Testing Support: Script FakeReceipts and check that a delayed stop preserves a newer session.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -3806,9 +3821,9 @@ Declares Diagnostics, the host's one redacted-log path, in :sdk:lending:api. A h
 entries to the SDK's ring buffer, exports the redacted bundle of at most LOG_RING_CAPACITY entries
 for a support report, and reads the last uncaught crash report when one was recorded. Every entry
 passes the redactor before it is kept, the surface never names an internal logger or a core type,
-and exporting never sends anything off the device by itself. The runtime's surface gate wraps it, so
-a call before initialize answers SdkError.NotInitialised and a call after shutdown answers
-SdkError.ShutDown.
+and exporting never sends anything off the device by itself. Outside Ready the gate drops
+log entries and returns null for lastCrash. Export waits during startup and returns the applicable
+SdkError before initialize, after a failed start or after shutdown.
 
 ## Provides
 - Redacted log bundle export, host log forwarding and last uncaught crash report read
@@ -3869,10 +3884,10 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * - Export failures are SdkError values; log never fails or throws
  *
  * Preconditions:
- * - SdkState.Ready for exportRedactedLogs; log works at any time
+ * - Export waits for Ready during startup. The host may call log at any time.
  *
  * Postconditions:
- * - A logged entry is in the buffer, redacted, until it rotates out
+ * - While Ready, log stores a redacted entry until it rotates out. Otherwise the gate drops it.
  *
  * Implementors:
  * - The internal Diagnostics implementation over the ring buffer
@@ -3967,26 +3982,27 @@ public interface Diagnostics {
     public suspend fun exportRedactedLogs(): SdkResult<RedactedLogBundle>
 
     /**
-     * Adds one host entry to the redacted ring buffer.
+     * Adds one host entry to the redacted ring buffer while Ready.
      *
-     * Purpose: Lets the host add its own line to the SDK's redacted ring buffer, so a support
-     * bundle shows the host's and the SDK's lines in one order. The entry is redacted before it is
-     * kept and the oldest entry rotates out when the buffer is full.
+     * Purpose: While Ready, the host can add its own line to the SDK's redacted ring buffer
+     * so a support bundle shows the host's and the SDK's lines in one order. The gate drops
+     * entries in every other state, including during startup.
      *
      * Parameters:
      * - entry: the HostLogEntry with its level, tag and message
      *
-     * Returns: Nothing; the entry is stored, redacted, or dropped when the SDK is not running.
+     * Returns: Unit in every lifecycle state.
      *
      * Exceptions:
      * - None: logging never fails and never throws
      *
      * Side Effects:
-     * - Stores one redacted entry and may rotate out the oldest one
+     * - While Ready, a write may rotate out the oldest entry.
      *
-     * Preconditions: None; it may be called at any time.
+     * Preconditions: None. The host may call log at any time.
      *
-     * Postconditions: The entry is in the buffer, redacted.
+     * Postconditions: While Ready, the buffer stores the redacted entry. Outside Ready the
+     * gate drops the entry without writing to the buffer or queuing it for later.
      *
      * Threading: Any thread: it reads in-memory state and never blocks or suspends.
      *
@@ -3995,7 +4011,7 @@ public interface Diagnostics {
      *
      * Error Handling: Nothing to map: the member returns nothing and cannot fail.
      *
-     * Performance: One redaction pass and one buffer write.
+     * Performance: One redaction pass and one buffer write while Ready.
      *
      * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
      * is internal.
@@ -4664,19 +4680,19 @@ example = """
 /*
 # Access.kt (public surface contract)
 Declares Access, the entry module's public permission and special-access surface, in :sdk:entry:api.
-A host reads which grants the SDK needs and their states and obtains the settings Intent that opens
-the right system page, the one api-layer platform type the rules allow. The surface never requests a
-permission itself: the host asks the user after its own disclosure. Every fallible member returns
-SdkResult, and no core record or application DTO crosses the interface. The runtime's surface gate
-wraps it, so a call before initialize answers SdkError.NotInitialised and a call after shutdown
-answers SdkError.ShutDown.
+A host obtains a settings intent for a missing grant and chooses when to launch it after showing
+the required disclosure. The application resolves the destination. The runtime supplies a builder
+that constructs the intent in infrastructure without exposing the adapter to this project.
+The gate delegates only while Ready. Before initialize and during startup it returns
+SdkError.NotInitialised. After a failed start it returns the startup error and after shutdown
+it returns SdkError.ShutDown. Every outcome travels through SdkResult.
 
 ## Provides
-- Access: the permission states and the settingsIntent member of the entry module
+- Access: the settingsIntent member of the entry module
 
 ## Related Files
 - The gate holder that exposes it: the runtime's surface gate
-- The rules it follows: design-rules/api/surface rules of the api layer
+- The rules it follows: design-rules/api/_api_layer_rules.toml
 
 ## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
 models and application project; never a domain, infrastructure or other module's project (S-68).
@@ -4700,54 +4716,53 @@ import android.content.Context
 import android.content.Intent
 
 import {project_package}.sdk.kernel.models.types.enums.PermissionKind
+import {project_package}.sdk.shared.common.api.models.SdkResult
 
 /**
  * The entry module's public permission and special-access surface.
  *
- * Purpose: A host obtains the settings Intent that opens the right system page, the one api-layer
- * platform type the rules allow; the surface never requests a permission itself, and the host asks
- * the user after its own disclosure.
+ * Purpose: A host uses this surface to guide a user to the system screen for a missing grant.
+ * The host shows the disclosure and passes its application context and the permission kind
+ * when the user chooses to continue. The internal implementation asks the application layer
+ * for the destination and forwards it to the settings builder supplied by the runtime.
+ * On success the host decides when to launch the returned intent. The SDK never launches the
+ * screen, requests a permission or treats creation of an intent as evidence of a grant.
  *
- * Members:
- * - settingsIntent(context, kind): the Intent for the page `kind` needs
- *
- * Lifecycle: the runtime's surface gate wraps it, so a call before initialize answers
- * SdkError.NotInitialised and a call after shutdown answers SdkError.ShutDown.
- *
- * Threading: Main-safe: a host may call every member from the main thread.
- *
- * Since: 1.0.0
- *
- * Contract: Answers whether the SDK's grants are in place and opens the settings page a missing
- * grant needs; it grants nothing itself.
+ * Contract:
+ * - The gate delegates only while Ready. A refusal never constructs an intent.
  *
  * Methods:
- * - `settingsIntent(context, kind)`: the Intent that opens the page for `kind`
+ * - fun settingsIntent(context: Context, kind: PermissionKind): SdkResult<Intent> - get a screen
  *
  * Properties:
- * - None: the surface exposes only its member
+ * - None. The surface retains no caller state.
  *
- * Cancellation: No member suspends: each returns at once, so there is no suspension point a
- * cancellation could stop.
+ * Threading: Main-safe. The call returns immediately on the caller's thread without waiting
+ * for a state change.
  *
- * Error Handling: Before `initialize` the runtime's gate answers NotInitialised, after a failed
- * start or `shutdown` the failure's SdkError; a member never throws an expected failure.
+ * Cancellation: The synchronous operation has no suspension point and queues no work.
  *
- * Preconditions: None for the interface itself; a member called before Ready is answered by the
- * runtime's gate as its Error Handling says.
+ * Error Handling:
+ * - Before initialize and during startup the gate returns SdkError.NotInitialised.
+ * - A failed start returns the startup error. After shutdown the gate returns SdkError.ShutDown.
+ * - While Ready, lookup and platform failures reach the caller through SdkResult.
  *
- * Postconditions: A member changes no state the host did not ask for; the core and the module
- * services own every effect.
+ * Preconditions:
+ * - Pass the host's application context. The gate accepts calls in any state.
+ *
+ * Postconditions:
+ * - Neither the context nor the intent is retained. Grants are unchanged.
  *
  * Implementors:
- * - The module's internal Default implementation, built by its surface factory
- * - The runtime's gate, which delegates to it while Ready
+ * - DefaultAccess in :sdk:entry:api handles calls forwarded by the runtime gate.
+ * - FakeAccess in :sdk:testing-android supplies scripted results for host tests.
+ *
+ * Since: 1.0.0, part of the SDK's first public release.
  *
  * Usage Context:
  * - A host onboarding screen that walks the user through the grants
  *
- * Testing Support: Host tests use the matching fake in :sdk:testing-android where one exists; the
- * module tests drive the Default implementation over a controllable core.
+ * Testing Support: Script FakeAccess with a successful destination or a readiness refusal.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -4760,25 +4775,120 @@ import {project_package}.sdk.kernel.models.types.enums.PermissionKind
  */
 public interface Access {
     /**
-     * The Intent that opens the system page where the user grants `kind`, built with the caller's
-     * `context`; the SDK only builds it, and the host starts it.
+     * Purpose: Returns the system intent for the requested permission kind. This surface member
+     * asks the entry application for a destination and passes the caller's context to the
+     * injected builder for one call. Only the host launches the successful result after disclosure.
      *
-     * Since: 1.0.0
+     * Parameters:
+     * - context: the host's application context, used only for this call
+     * - kind: the grant the user wants to configure
+     *
+     * Returns: While Ready, Outcome.Ok with a fresh Intent or Outcome.Err with the mapped error.
+     * Before initialize and during Starting, returns Outcome.Err(SdkError.NotInitialised).
+     * A failed start returns its error. Shutdown returns Outcome.Err(SdkError.ShutDown).
+     *
+     * Exceptions:
+     * - Expected failures are values in the result.
+     *
+     * Side Effects:
+     * - The host alone decides whether to launch the returned intent.
+     *
+     * Preconditions: Use the application context for the calling package.
+     *
+     * Postconditions: The SDK retains neither context nor intent and changes no grants.
+     *
+     * Threading: Main-safe. The operation returns on the caller's thread without waiting for Ready.
+     *
+     * Cancellation: The call is synchronous and has no suspension point.
+     *
+     * Error Handling: Unsupported destinations and missing role services return
+     * SdkError.Unavailable. A platform security refusal returns SdkError.PolicyBlocked.
+     *
+     * Performance: One destination lookup and at most one intent construction.
+     *
+     * Visibility: Public on the Access interface for hosts.
+     *
+     * Concurrency: Each call uses its own context and result.
+     *
+     * Usage Context:
+     * - An onboarding screen opens settings after disclosure.
+     *
+     * Testing Support: Script FakeAccess and verify that refusals never trigger a launch.
+     *
+     * Related:
+     * - PermissionKind identifies the grant the host wants to configure.
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * when (val result = access.settingsIntent(context, PermissionKind.USAGE_ACCESS)) {
+     *     is Outcome.Ok -> hostLauncher.launch(result.value)
+     *     is Outcome.Err -> showError(result.error.code)
+     * }
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 9th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
-    public fun settingsIntent(context: Context, kind: PermissionKind): Intent
+    public fun settingsIntent(context: Context, kind: PermissionKind): SdkResult<Intent>
+}
+
+// DefaultAccess.kt
+package {project_package}.sdk.entry.api.surface
+
+import android.content.Context
+import android.content.Intent
+
+import {project_package}.sdk.entry.api.errors.toSdkError
+import {project_package}.sdk.entry.application.dtos.SettingsTargetDto
+import {project_package}.sdk.entry.application.errors.ApplicationError
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.errors.PortError
+import {project_package}.sdk.kernel.models.types.enums.PermissionKind
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.types.results.mapErr
+import {project_package}.sdk.shared.common.api.models.SdkResult
+
+/** Resolve the destination once and map the builder's result to the public vocabulary. */
+@OptIn({Project}InternalApi::class)
+internal class DefaultAccess(
+    private val access: {AccessHandlers},
+    private val buildIntent: (Context, SettingsTargetDto) -> Outcome<Intent, PortError>,
+) : Access {
+    /** Forward the context only after a successful lookup. */
+    public override fun settingsIntent(context: Context, kind: PermissionKind): SdkResult<Intent> =
+        when (val target = access.settingsTarget(kind)) {
+            is Outcome.Err -> Outcome.Err(target.error.toSdkError())
+            is Outcome.Ok -> buildIntent(context, target.value)
+                .mapErr { ApplicationError.Port(it).toSdkError() }
+        }
 }
 
 // android/sdk/entry/api/src/main/kotlin/{project_package_path}/sdk/entry/api/surface/AccessSurfaceFactory.kt
 package {project_package}.sdk.entry.api.surface
 
-import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import android.content.Context
+import android.content.Intent
 
-/** Builds Access from entry application handlers. Since: 1.0.0. */
+import {project_package}.sdk.entry.application.dtos.SettingsTargetDto
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.errors.PortError
+import {project_package}.sdk.kernel.models.types.results.Outcome
+
+/** Builds Access from entry application handlers and a settings builder. Since: 1.0.0. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public object AccessSurfaceFactory {
-    /** Wrap the handlers in the internal Access implementation. Since: 1.0.0. */
-    public fun create(access: {AccessHandlers}): Access { ... }
+    /** Bind the stateless builder without capturing a context. Since: 1.0.0. */
+    public fun create(
+        access: {AccessHandlers},
+        buildIntent: (Context, SettingsTargetDto) -> Outcome<Intent, PortError>,
+    ): Access = DefaultAccess(access, buildIntent)
 }
 
 // android/sdk/kiosk/api/src/main/kotlin/{project_package_path}/sdk/kiosk/api/surface/Overlay.kt
@@ -4788,16 +4898,16 @@ Declares Overlay, the kiosk module's public overlay surface, in :sdk:kiosk:api. 
 member, visible, tells a host whether the SDK's status overlay is on screen, so the host can avoid
 drawing over it; the overlay itself is rendered by the kiosk services from the run's events, never
 by the host. The surface adds no rendering call, exposes no window or platform type, and the
-internal DefaultOverlay reads the state from OverlayService. The runtime's surface gate wraps it, so
-a call before initialize answers SdkError.NotInitialised and a call after shutdown answers
-SdkError.ShutDown.
+internal DefaultOverlay reads the state from OverlayService. The gate returns false before
+initialize, during startup, after a failed start and after shutdown. While Ready it reads the
+current visibility directly.
 
 ## Provides
 - Overlay: the visible member a host reads to know whether the status overlay is up
 
 ## Related Files
 - The gate holder that exposes it: the runtime's surface gate
-- The rules it follows: design-rules/api/surface rules of the api layer
+- The rules it follows: design-rules/api/_api_layer_rules.toml
 
 ## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
 models and application project; never a domain, infrastructure or other module's project (S-68).
@@ -4826,8 +4936,7 @@ package {project_package}.sdk.kiosk.api.surface
  * Members:
  * - visible: whether the overlay is on screen now
  *
- * Lifecycle: the runtime's surface gate wraps it, so a call before initialize answers
- * SdkError.NotInitialised and a call after shutdown answers SdkError.ShutDown.
+ * Lifecycle: The gate reads the current visibility while Ready and returns false otherwise.
  *
  * Threading: Main-safe: a host may read it from the main thread.
  *
@@ -4845,14 +4954,12 @@ package {project_package}.sdk.kiosk.api.surface
  * Cancellation: No member suspends: each returns at once, so there is no suspension point a
  * cancellation could stop.
  *
- * Error Handling: Before `initialize` the runtime's gate answers NotInitialised, after a failed
- * start or `shutdown` the failure's SdkError; a member never throws an expected failure.
+ * Error Handling: The Boolean read returns false before initialize, during startup, after
+ * a failed start and after shutdown.
  *
- * Preconditions: None for the interface itself; a member called before Ready is answered by the
- * runtime's gate as its Error Handling says.
+ * Preconditions: None. The host may read visible at any time.
  *
- * Postconditions: A member changes no state the host did not ask for; the core and the module
- * services own every effect.
+ * Postconditions: Reading visible leaves the overlay unchanged.
  *
  * Implementors:
  * - The module's internal Default implementation, built by its surface factory
@@ -4874,7 +4981,7 @@ package {project_package}.sdk.kiosk.api.surface
  * Related_tickets: N/A
  */
 public interface Overlay {
-    /** Whether the overlay is on screen now. Since: 1.0.0. */
+    /** Whether the overlay is on screen while Ready. False outside Ready. Since: 1.0.0. */
     public val visible: Boolean
 }
 
@@ -4894,7 +5001,7 @@ SdkError.ShutDown.
 
 ## Related Files
 - The gate holder that exposes it: the runtime's surface gate
-- The rules it follows: design-rules/api/surface rules of the api layer
+- The rules it follows: design-rules/api/_api_layer_rules.toml
 
 ## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
 models and application project; never a domain, infrastructure or other module's project (S-68).
@@ -4989,7 +5096,7 @@ SdkError.ShutDown.
 
 ## Related Files
 - The gate holder that exposes it: the runtime's surface gate
-- The rules it follows: design-rules/api/surface rules of the api layer
+- The rules it follows: design-rules/api/_api_layer_rules.toml
 
 ## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
 models and application project; never a domain, infrastructure or other module's project (S-68).
@@ -5084,7 +5191,7 @@ initialize answers SdkError.NotInitialised and a call after shutdown answers Sdk
 
 ## Related Files
 - The gate holder that exposes it: the runtime's surface gate
-- The rules it follows: design-rules/api/surface rules of the api layer
+- The rules it follows: design-rules/api/_api_layer_rules.toml
 
 ## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
 models and application project; never a domain, infrastructure or other module's project (S-68).
@@ -5187,7 +5294,7 @@ the SDK is Ready, and a host never constructs or names it.
 
 ## Related Files
 - The gate holder that exposes it: the runtime's surface gate
-- The rules it follows: design-rules/api/surface rules of the api layer
+- The rules it follows: design-rules/api/_api_layer_rules.toml
 
 ## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
 models and application project; never a domain, infrastructure or other module's project (S-68).
