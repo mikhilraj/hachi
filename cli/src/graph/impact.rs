@@ -194,7 +194,8 @@ impl GraphCache {
         let mut seeds: BTreeSet<_> = paths.iter().map(|(path, _)| path.as_str()).collect();
         if let Some(path) = rule {
             let idx = arch
-                .document_at(arch.reference_path(&path))
+                .reference_path(&path)
+                .and_then(|document| arch.document_at(document))
                 .filter(|&i| arch.graph[i].kind == Kind::Rule)
                 .ok_or_else(|| {
                     HachiError::InvalidArgument(format!("unknown active rule: {path}"))
@@ -214,7 +215,7 @@ impl GraphCache {
         }
         for (path, exists) in paths {
             check_cancelled()?;
-            let owner = arch.ownership(&path, exists);
+            let owner = arch.ownership(&path, exists).unwrap_or_default();
             if let Some(i) = owner.document {
                 walk.visit(i, "", Declared, 0);
             } else if let Some(checklist) = owner.checklist {

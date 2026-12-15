@@ -11722,6 +11722,45 @@ fn library_market_contract_readers_have_bidirectional_impact() {
 }
 
 #[test]
+fn explicit_stack_references_do_not_select_application_documents() {
+    let tmp = TempDir::new("stack-references");
+    let repo = tmp.path();
+    write_legacy_app(repo, &[]);
+    let cfg = repo.join(".code-generation-config");
+    let contract = "product/contracts/market.toml";
+    let rule = "product/overrides/rust-backend/design-rules/market.toml";
+    write_file(&cfg.join(contract), "producer='rust-backend'");
+    write_file(&cfg.join(rule), "");
+    let mut session = McpSession::spawn(|_| {});
+    for (field, document) in [("contract", contract), ("rule", rule)] {
+        let app = format!(".code-generation-config/{document}");
+        let valid = depth_one_impact(&mut session, repo, json!({field:app}));
+        assert_eq!(valid["seeds"], json!([document]));
+        for prefix in [".code-generation-config/stack", "stack"] {
+            let path = format!("{prefix}/{document}");
+            let file = tool_payload(
+                &session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})),
+            );
+            assert_eq!(file["ownership"]["targets"], json!([]));
+            assert_eq!(file["ownership"]["is_contract"], false);
+            let impact = depth_one_impact(&mut session, repo, json!({"paths":[path]}));
+            assert_eq!(impact["declared_impacts"], json!([]), "{impact}");
+            assert_eq!(impact["advisory_impacts"], json!([]), "{impact}");
+            let explicit = session.call("hachi_impact", json!({"repo_dir":repo,field:path}));
+            assert_eq!(explicit["result"]["isError"], true, "{explicit}");
+            let pack = tool_payload(&session.call(
+                "hachi_task_pack",
+                json!({"repo_dir":repo,"task":"review","files":[path]}),
+            ));
+            assert_eq!(pack["contracts"], json!([]), "{pack}");
+            assert_eq!(pack["rules"], json!([]), "{pack}");
+            assert_eq!(pack["targets"], json!([]), "{pack}");
+        }
+    }
+    session.finish();
+}
+
+#[test]
 fn contract_citations_track_removal_and_restoration_without_granting_ownership() {
     let tmp = TempDir::new("contract-citations");
     let repo = tmp.path();
@@ -12152,6 +12191,56 @@ fn graph_review_protocol_revisions_and_strict_validation() {
         }
         session.finish();
     }
+}
+
+#[test]
+fn branch_review_tracks_local_application_metadata() {
+    let tmp = TempDir::new("branch-metadata");
+    let repo = tmp.path();
+    write_legacy_app(repo, &[]);
+    init_review_repo(repo);
+    let base = review_revision(repo, None);
+    let feature = ".code-generation-config/product/features/feature-scope.toml";
+    let mode = ".code-generation-config/config/mode.toml";
+    write_file(
+        &repo
+            .join(".code-generation-config/product/overrides/rust-backend/design-rules/scope.toml"),
+        &format!("must_read=['{feature}']"),
+    );
+    let tip = review_revision(repo, Some(&base));
+    let mut session = McpSession::spawn(|_| {});
+    let mut check = |mixed: bool, unresolved: bool| {
+        let review = tool_payload(&session.call(
+            "hachi_review_diff",
+            json!({"repo_dir":repo,"base_ref":base,"include_untracked":false}),
+        ));
+        assert_eq!(review["budget"]["truncated"], false);
+        assert_eq!(
+            review["warnings"].to_string().contains("mixed_revision"),
+            mixed,
+            "{review}"
+        );
+        assert_eq!(
+            review["findings"].to_string().contains("unresolved_rule"),
+            unresolved,
+            "{review}"
+        );
+    };
+    check(false, true);
+    write_file(&repo.join(".git/info/exclude"), &format!("/{mode}\n"));
+    write_file(&repo.join(mode), "");
+    check(true, true);
+    fs::remove_file(repo.join(mode)).unwrap();
+    check(false, true);
+    write_file(&repo.join(feature), "");
+    check(true, false);
+    run_git(repo, &["add", feature]);
+    check(true, false);
+    review_revision(repo, Some(&tip));
+    check(false, false);
+    fs::remove_file(repo.join(feature)).unwrap();
+    check(true, true);
+    session.finish();
 }
 
 #[test]

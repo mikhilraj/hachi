@@ -163,9 +163,7 @@ impl ArchGraph {
     // A physical path must be under the root that supplied that kind of document.
     fn physical_document_path<'p>(&self, path: &'p str) -> Option<&'p str> {
         if let Some(relative) = under_root(path, self.app_prefix.as_deref())
-            && (relative.starts_with("product/")
-                || relative.starts_with("config/")
-                || relative == "hachi.toml")
+            && (is_app_path(relative) || relative == "hachi.toml")
         {
             return Some(relative);
         }
@@ -174,10 +172,18 @@ impl ArchGraph {
         Some(relative)
     }
 
-    // Impact and task packs also accept shorthand graph references.
-    pub(super) fn reference_path<'p>(&self, path: &'p str) -> &'p str {
+    // Shorthand may omit a root, but an explicit stack/ cannot name an app document.
+    pub(super) fn reference_path<'p>(&self, path: &'p str) -> Option<&'p str> {
         self.physical_document_path(path)
-            .unwrap_or_else(|| rel_below(rel_below(path, ".code-generation-config"), "stack"))
+            .or_else(|| Self::shorthand_path(path))
+    }
+
+    fn shorthand_path(path: &str) -> Option<&str> {
+        let path = rel_below(path, ".code-generation-config");
+        match path.strip_prefix("stack/") {
+            Some(local) => (!is_app_path(local)).then_some(local),
+            None => Some(path),
+        }
     }
 
     pub(super) fn document_at(&self, path: &str) -> Option<NodeIndex> {
@@ -206,21 +212,26 @@ impl ArchGraph {
         Some(&self.graph[i].target)
     }
 
-    pub(super) fn ownership(&self, path: &str, exists: bool) -> Ownership<'_> {
+    // None distinguishes a conflicting root from an ordinary unowned source file.
+    pub(super) fn ownership(&self, path: &str, exists: bool) -> Option<Ownership<'_>> {
         if let Some(document) = self.physical_document_path(path) {
-            return self.document_ownership(document);
+            return Some(self.document_ownership(document));
         }
+        if exists && !is_reserved_config(path) {
+            return Some(self.source_ownership(path));
+        }
+        let reference = Self::shorthand_path(path)?;
         if !exists {
-            let owner = self.document_ownership(self.reference_path(path));
+            let owner = self.document_ownership(reference);
             if owner.document.is_some()
                 || owner.filtered
                 || owner.checklist.is_some()
                 || owner.contract
             {
-                return owner;
+                return Some(owner);
             }
         }
-        self.source_ownership(path)
+        Some(self.source_ownership(path))
     }
 
     fn contract_owners(&self, contract: NodeIndex) -> impl Iterator<Item = (&str, EdgeProvenance)> {

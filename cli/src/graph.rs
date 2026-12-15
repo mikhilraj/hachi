@@ -462,8 +462,12 @@ impl ArchGraph {
                 .or_else(|| self.contract_file(reference));
         }
         let normalized = review::relative(reference).ok()?;
-        let path = rel_below(&normalized, ".code-generation-config");
-        let name = rel_below(path, "product/contracts");
+        let name = if normalized.contains('/') {
+            self.reference_path(&normalized)?
+                .strip_prefix("product/contracts/")?
+        } else {
+            &normalized
+        };
         self.contract_file(name.strip_suffix(".toml").unwrap_or(name))
     }
 
@@ -1225,7 +1229,7 @@ impl Builder {
         self.edge(from, from, relation, Unresolved)
     }
 
-    // Product metadata, active layouts and inactive target documents have no nodes.
+    // Application metadata, active layouts and inactive target documents have no nodes.
     fn existence_root<'a>(
         &self,
         ctx: &'a QueryContext,
@@ -1233,9 +1237,11 @@ impl Builder {
         relation: &Relation,
     ) -> Option<&'a QueryRoot> {
         let (target, rest) = path.split_once('/')?;
-        if target == "product" {
+        if is_app_path(path) {
             return ctx.app.as_ref().filter(|_| {
-                *relation == Relation::MustRead && is_toml(rest) && !rest.starts_with("contracts/")
+                *relation == Relation::MustRead
+                    && is_toml(rest)
+                    && !path.starts_with("product/contracts/")
             });
         }
         let eligible = if self.target(target).is_some() {
@@ -1428,6 +1434,11 @@ impl Builder {
     }
 }
 
+fn is_app_path(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    path.starts_with("product") || path.starts_with("config")
+}
+
 // Keep both opened roots relative to their nearest common ancestor. Only
 // validated components below that boundary participate in lexical resolution.
 struct CitationRoots<'a> {
@@ -1468,15 +1479,15 @@ impl<'a> CitationRoots<'a> {
         };
         let base = root.join(source.rsplit_once('/')?.0);
         let path = normalize_citation(base, reference)?;
-        // Product documents can only come from the app, and target documents
+        // Application documents can only come from the app, and target documents
         // only from the stack. Neither prefix is a graph path component.
         if let Ok(local) = path.strip_prefix(self.app)
-            && local.starts_with("product")
+            && is_app_path(local)
         {
             return graph_path(local);
         }
         let local = path.strip_prefix(self.stack).ok()?;
-        if local.starts_with("product") {
+        if is_app_path(local) {
             return None;
         }
         graph_path(local)
@@ -1507,7 +1518,7 @@ fn resolve_path(
     {
         return relative;
     }
-    if reference.starts_with("product/")
+    if is_app_path(&reference)
         || reference.starts_with("stack/")
         || (!reference.starts_with('.') && reference.split('/').nth(1).is_some_and(is_content_dir))
     {
@@ -1520,11 +1531,10 @@ fn resolve_path(
 }
 
 fn anchored_citation(tail: &str) -> Option<String> {
-    // Only app documents use the product/ namespace in the graph. Check the
-    // selected root before dropping stack/ and normalizing the remaining path.
-    let product = tail.starts_with("product/");
+    // Normalization must preserve the root selected before dropping stack/.
+    let app = is_app_path(tail);
     let path = citation_path("", tail.strip_prefix("stack/").unwrap_or(tail))?;
-    (path.starts_with("product/") == product).then_some(path)
+    (is_app_path(&path) == app).then_some(path)
 }
 
 fn citation_path(root: &str, tail: &str) -> Option<String> {

@@ -78,9 +78,13 @@ impl ArchGraph {
         let mut selection = Selection::default();
         let mut terms = Terms::default();
         let task = filter.task.to_lowercase();
+        let mut allow_fallback = files.is_empty();
         for (file, exists) in files {
             check_cancelled()?;
-            let owner = self.ownership(file, *exists);
+            let Some(owner) = self.ownership(file, *exists) else {
+                continue;
+            };
+            allow_fallback = true;
             selection.add(self, &owner);
             terms.layers.extend(owner.layer);
             terms.keywords.extend(words(file).take(16));
@@ -126,6 +130,10 @@ impl ArchGraph {
                 );
             }
             if targets.is_empty() {
+                // Conflicting roots alone cannot select the entire application.
+                if !allow_fallback {
+                    return Ok((selection, Vec::new()));
+                }
                 targets.extend(self.scope.active_targets.iter().map(String::as_str));
             }
         }

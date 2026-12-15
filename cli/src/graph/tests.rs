@@ -1235,7 +1235,7 @@ fn product_metadata_citations_track_existence_without_adding_nodes() {
     for path in [feature, "product/product.toml"] {
         assert!(present.document_at(path).is_none());
         let file = format!(".code-generation-config/{path}");
-        assert!(present.ownership(&file, true).targets.is_empty());
+        assert!(present.ownership(&file, true).unwrap().targets.is_empty());
     }
     let file = repo.0.join(".code-generation-config").join(feature);
     fs::remove_file(&file).unwrap();
@@ -1257,6 +1257,49 @@ fn product_metadata_citations_track_existence_without_adding_nodes() {
             Err(HachiError::PathEscape(_))
         ));
     }
+}
+
+#[test]
+fn config_must_reads_track_application_files_only() {
+    let repo = Repo::backend_and_app();
+    let rule = "product/overrides/app/design-rules/presentation/index.toml";
+    let mode = ".code-generation-config/config/mode.toml";
+    let project = "../../../../../config/project.toml";
+    repo.write(
+        rule,
+        &format!("[cross_cutting]\nmust_read=['{mode}','{project}']"),
+    );
+    repo.write("config/project.toml", "");
+    repo.write("config/mode.toml", "");
+    let cache = GraphCache::default();
+    let present = cache.snapshot(&repo.0).unwrap();
+    assert!(present.warnings.is_empty(), "{:?}", present.warnings);
+    assert!(present.document_at("config/mode.toml").is_none());
+
+    fs::remove_file(repo.0.join(mode)).unwrap();
+    let missing = cache.snapshot(&repo.0).unwrap();
+    assert_ne!(missing.snapshot_id, present.snapshot_id);
+    assert_eq!(
+        missing.warnings,
+        [format!("unresolved MustRead in {rule}: {mode}")]
+    );
+    repo.write("config/mode.toml", "");
+    let restored = cache.snapshot(&repo.0).unwrap();
+    assert_eq!(restored.snapshot_id, present.snapshot_id);
+    assert!(restored.warnings.is_empty());
+
+    repo.write(
+        rule,
+        r#"
+must_read = [
+    ".code-generation-config/stack/config/mode.toml",
+    "../../../../../stack/config/project.toml",
+]
+inherit_from = ".code-generation-config/config/mode.toml"
+"#,
+    );
+    let invalid = cache.snapshot(&repo.0).unwrap();
+    assert_eq!(invalid.warnings.len(), 3, "{:?}", invalid.warnings);
 }
 
 #[test]

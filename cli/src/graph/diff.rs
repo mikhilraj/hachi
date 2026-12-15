@@ -119,13 +119,11 @@ fn mixed_revision(
 ) -> Result<bool> {
     let mut inputs = vec![
         ".code-generation-config/hachi.toml",
-        ".code-generation-config/product/product.toml",
-        ".code-generation-config/product/contracts",
-        ".code-generation-config/product/overrides",
-        ".code-generation-config/product/compliance",
+        ".code-generation-config/product",
+        ".code-generation-config/config",
     ];
-    // Include the configuration root so a gitlink above a product input
-    // (including product itself) is visible before passing paths to status.
+    // Include the configuration root so a gitlink above an application input
+    // is visible before passing paths to status.
     let mut index = vec![
         "--literal-pathspecs",
         "ls-files",
