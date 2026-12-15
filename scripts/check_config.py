@@ -4591,7 +4591,7 @@ def ledger_statuses(ctx, relative):
     return statuses
 
 
-def _citation_tokens(text, *, grouped=True):
+def _citation_tokens(text, *, prefix=False):
     """Read visible Markdown once. A link's destination or reference label is opaque."""
     pos = brackets = depth = 0
     group = []
@@ -4631,7 +4631,7 @@ def _citation_tokens(text, *, grouped=True):
                         nested -= 1
                     first = first and c.isspace()
             continue
-        if grouped and char == "(":
+        if char == "(":
             depth += 1
         elif char == ")" and depth:
             depth -= 1
@@ -4650,32 +4650,37 @@ def _citation_tokens(text, *, grouped=True):
                 while pos < len(text) and text[pos].isalnum():
                     pos += 1
             yield text[start:pos].lower(), [], pos
+    # A marker may occur before its enclosing group closes.
+    if prefix and group:
+        yield "group", group, pos
+
+
+def _citation_lists(tokens, *, following=False):
+    """Keep adjacent citations together only across explicit list connectors."""
+    ids, end, gap = [], 0, []
+    for kind, rows, pos in tokens:
+        if not rows:
+            gap.append(kind)
+            continue
+        if not ids and following and gap and kind != "group":
+            continue  # Only a parenthesised group may follow leading prose.
+        if ids:
+            comma = gap and gap[0] in (",", ";")
+            join = gap[1:] if comma else gap
+            if not ((comma and not join) or join == ["and", "/", "or"]
+                    or (len(join) == 1 and join[0] in ("and", "or", "&", "/", "+"))):
+                yield ids, end
+                ids = []
+        ids.extend(rows)
+        end = pos
+        gap.clear()
+    if ids:
+        yield ids, end
 
 
 def _following_citations(line, marker, limit):
-    """Only the first group may follow prose. Further citations need a connector."""
-    tokens = iter(_citation_tokens(line[marker.end():limit]))
-    token = next(tokens, None)
-    if token and not token[1]:
-        token = next((t for t in tokens if t[0] == "group" and t[1]), None)
-    ids, end = [], 0
-    while token and token[1]:
-        ids.extend(token[1])
-        end = token[2]
-        token = next(tokens, None)
-        comma = token and token[0] in (",", ";")
-        if comma:
-            token = next(tokens, None)
-        if token and token[0] in ("and", "or", "&", "/", "+"):
-            join = token[0]
-            token = next(tokens, None)
-            if join == "and" and token and token[0] == "/":
-                token = next(tokens, None)
-                if not token or token[0] != "or":
-                    break
-                token = next(tokens, None)
-        elif not comma:
-            break
+    tokens = _citation_tokens(line[marker.end():limit])
+    ids, end = next(_citation_lists(tokens, following=True), ([], 0))
     return ids, marker.end() + end
 
 
@@ -4693,17 +4698,21 @@ def marker_citations(line, match):
     ids, _ = _following_citations(line, match, following.start() if following else len(line))
     if ids:
         return list(dict.fromkeys(ids))
-    # A preceding id can belong to this marker only after the previous citation ends.
-    start = max(0, match.start() - 45)
+    # Apply the proximity limit to the list as a whole. Tokenize from the
+    # previous marker so a consumed link's destination stays opaque.
     previous = list(CONFIRM_MARKER.finditer(line, 0, match.start()))
+    start = consumed = 0
     if previous:
-        _, end = _following_citations(line, previous[-1], match.start())
-        start = max(start, end)
-    # A marker can itself be inside the group. Use each visible id's own
-    # position, even when the closing parenthesis lies beyond this prefix.
-    before = [rid for _, ids, end in _citation_tokens(line[:match.start()], grouped=False)
-              if end > start for rid in ids]
-    return [before[-1]] if before else []
+        start = previous[-1].end()
+        if not LEDGER_CITE.search(previous[-1].group()):
+            _, consumed = _following_citations(line, previous[-1], match.start())
+    tokens = _citation_tokens(line[start:match.start()], prefix=True)
+    before = _citation_lists(token for token in tokens if start + token[2] > consumed)
+    ids = []
+    for rows, end in before:
+        if start + end > match.start() - 45:
+            ids = rows
+    return list(dict.fromkeys(ids))
 
 
 def check_confirm_markers(ctx):
@@ -5605,6 +5614,11 @@ class _DeclSnippet:
         if self.lang == "typescript":
             if self.ts is None:
                 self.ts = _DeclTsBindings(self.text, self.file)
+                self.ts.location = ("template", "%s:%d (%s)" % (self.file, self.line, self.target))
+                for declaration in self.ts.declarations():
+                    declaration.file, declaration.line = self.file, self.line
+                    declaration.complete = not self.excerpt
+                    declaration.excerpt = self.excerpt
             return self.ts.declarations()
         return _decl_parse(self.text, self.lang, file=self.file)
 
@@ -7219,33 +7233,6 @@ _DECL_TS_ANONYMOUS = "<anonymous class>"
 _DECL_TS_QUALIFIED = re.compile(_DECL_TS_IDENTIFIER + r"(?:\s*\.\s*" + _DECL_TS_IDENTIFIER + r")*")
 
 
-def _decl_ts_resolve(name, namespace, visible):
-    """Resolve a root lexically before looking up any imported binding."""
-    while namespace:
-        qualified = namespace + "." + name
-        if qualified in visible:
-            return qualified
-        namespace = namespace.rpartition(".")[0]
-    return name
-
-
-def _decl_ts_owner(parts, bindings, pos, visible):
-    """Resolve a path to a declaration, its module and any remaining property keys."""
-    root, rest = parts[0], parts[1:]
-    owner = _decl_ts_resolve(root, bindings.namespace(pos), visible)
-    module = None
-    if owner == root and root in bindings.aliases:
-        module = bindings.modules[root]
-        owner = bindings.aliases[root]
-        if owner is None:  # The first member of a star import names the export.
-            if not rest:
-                return None, module, ()
-            owner, rest = rest[0], rest[1:]
-    while rest and "." not in rest[0] and owner + "." + rest[0] in visible:
-        owner, rest = owner + "." + rest[0], rest[1:]
-    return owner, module, rest
-
-
 _DECL_TS_LEADING = frozenset(
     ". ?. ( [ ? : != !== == === > < ** && || ?? * / % ^ | & + - in instanceof as satisfies => = {".split()
 )
@@ -7401,17 +7388,23 @@ class _DeclTsTokens:
         if start < end:
             yield start, end
 
+    def literal_key(self, i):
+        return self[i] == "[" and self.after.get(i) == i + 3 and self.pos[i + 1] in self.literals
+
     def member(self, start, end):
         i = start
-        while i + 1 < end and self[i] in _DECL_TS_MODIFIERS and self.key(i + 1):
+        while i + 1 < end and self[i] in _DECL_TS_MODIFIERS and (
+                self.key(i + 1) or self.literal_key(i + 1)):
             i += 1
-        if i >= end or not self.key(i):
+        computed = self.literal_key(i)
+        key = i + int(computed)
+        if key >= end or self.key(key) is None:
             return None
-        j = i + 1
+        j = self.after[i] if computed else i + 1
         optional = self[j] == "?"
         if optional or self[j] == "!":
             j += 1
-        return i, set(self.words[start:i]), self.skip_angles(j), optional
+        return key, set(self.words[start:i]), self.skip_angles(j), optional
 
     def path(self, i, end, *, value=False):
         """Read a grouped, qualified operand through type applications and assertions."""
@@ -7434,8 +7427,7 @@ class _DeclTsTokens:
                     break
                 i += 1
                 parts.append(self[i])
-            elif (value and self[i] == "[" and self.after.get(i) == i + 3
-                  and i + 3 <= end and self.pos[i + 1] in self.literals):
+            elif value and i + 3 <= end and self.literal_key(i):
                 # Keep a quoted key as one segment even if it contains a dot.
                 parts.append(self.key(i + 1))
                 i += 2
@@ -7456,8 +7448,15 @@ class _DeclTsTokens:
                 if word in _DECL_TS_PREFIX_OPERATORS or word in ("<", "new", "abstract", "-", "|", "&"):
                     continue
                 operand = False
-            elif arrow_return and word == "=>" and self[i + 1] == "{":
-                return i
+            elif arrow_return and word == "=>":
+                # A function type owns the arrow after its parameter list,
+                # even when its result is an object type.
+                opening = self.opening.get(i - 1)
+                if opening is None or self[opening] != "(" or not (
+                        opening + 2 == i or any(self[k] in (":", ",", "...")
+                                               for k in self.top(opening + 1, i - 1))):
+                    return i
+                operand = True
             elif word in ("|", "&", "=>", "."):
                 operand = True
             elif word == "extends":
@@ -7561,11 +7560,19 @@ class _DeclTsTokens:
         return self.expression(equals + 1, end, annotation), self.object_members(equals + 1, end)
 
     def object_members(self, start, end):
-        while self[start] == "(" and self.after.get(start) == end:
+        # Only grouping and type suffixes preserve the literal as the result.
+        while start < end and self[start] in ("(", "{") and start in self.after:
+            after = self.after[start]
+            while after < end and self[after] in ("as", "satisfies"):
+                after = self.type_end(after + 1, end)
+            if after != end:
+                return {}
+            if self[start] == "{":
+                break
+            end = self.after[start] - 1
             start += 1
-            end -= 1
         members = {}
-        if self[start] == "{":
+        if start < end and self[start] == "{":
             for a, b in self.parts(start + 1, self.after.get(start, end) - 1, {","}):
                 head = self.member(a, b)
                 if not head:
@@ -7582,31 +7589,35 @@ class _DeclTsTokens:
                     members[name] = ("value", name, False)
         return members
 
+    def specifiers(self, opening, type_only):
+        """Named import and export lists share the same alias and type-only syntax."""
+        for a, b in self.parts(opening + 1, self.after[opening] - 1, {","}):
+            typed = self[a] == "type" and a + 1 < b and self[a + 1] != "as"
+            a += typed
+            if self.identifier(a):
+                alias = self[a + 2] if self[a + 1] == "as" else None
+                yield self[a], alias, self.pos[a], type_only or typed
+
     def imports(self, start):
         """Return the original names and local spellings of a static import."""
         i = start + 1
-        if self[i] == "type" and self[i + 1] != "from":
-            i += 1
+        type_only = self[i] == "type" and self[i + 1] != "from"
+        i += type_only
         items = []
         if self.identifier(i):
-            items.append(("default", self[i], self.pos[i]))
+            items.append(("default", self[i], self.pos[i], type_only))
             i += 1
             i += self[i] == ","
         if self[i] == "*" and self[i + 1] == "as" and self.identifier(i + 2):
-            items.append((None, self[i + 2], self.pos[i + 2]))
+            items.append((None, self[i + 2], self.pos[i + 2], type_only))
             i += 3
         elif self[i] == "{" and i in self.after:
-            for a, b in self.parts(i + 1, self.after[i] - 1, {","}):
-                if self[a] == "type" and a + 1 < b and self[a + 1] != "as":
-                    a += 1
-                if self.identifier(a):
-                    alias = self[a + 2] if self[a + 1] == "as" else None
-                    items.append((self[a], alias, self.pos[a]))
+            items.extend(self.specifiers(i, type_only))
             i = self.after[i]
         if self[i] == "from":
             module = self.key(i + 1) or ""
-            for name, alias, position in items:
-                yield name, alias, position, module
+            for name, alias, position, typed in items:
+                yield name, alias, position, module, typed
 
     def header(self, i):
         """Read heritage entries without treating nested generic bounds as bases."""
@@ -7630,7 +7641,7 @@ class _DeclTsSymbol:
         self.kind = kind
         self.evidence = evidence
         self.members = members or {}
-        self.exports = set()
+        self.local = False
         self.declaration = None
 
 
@@ -7641,13 +7652,15 @@ class _DeclTsBindings:
         self.file = file
         self.tokens = t = _DeclTsTokens(source)
         self.imports = []
-        self.aliases, self.modules, self.exports = {}, {}, {}
-        self.module_stems = set()
+        self.aliases, self.exports, self.forwards = {}, {}, {}
+        self.published, self.definitions = {}, {}
+        self.modules, self.visible = {}, {}
+        self.location = None
         self.defaults = {}
         self.namespaces, self.ambient = {}, set()
-        self.values, self.nominals = {}, {}
+        self.values, self.local_types, self.nominals = {}, {}, {}
         self.heritage, self.constructors, self.calls = [], [], []
-        self.export_positions = set()
+        self.export_positions, self.type_initializers = set(), set()
         self._declarations = None
         self.module = False
         for i, word in enumerate(t.words):
@@ -7662,13 +7675,16 @@ class _DeclTsBindings:
                 self.imports.extend(t.imports(i))
             elif word == "export":
                 self.module |= t.block[i] == -1
-                start = i + 1 + (t[i + 1] == "type")
+                type_only = t[i + 1] == "type"
+                start = i + 1 + type_only
                 if t[start] == "{" and start in t.after:
-                    for a, b in t.parts(start + 1, t.after[start] - 1, {","}):
-                        a += t[a] == "type" and a + 1 < b
-                        self.export_positions.add(t.pos[a])
-                        alias = t[a + 2] if t[a + 1] == "as" else t[a]
-                        self.exports.setdefault((t.block[i], t[a]), set()).add(alias)
+                    tail = t.after[start]
+                    for name, alias, pos, typed in t.specifiers(start, type_only):
+                        self.export_positions.add(pos)
+                        if t[tail] == "from":
+                            self.forwards[alias or name] = (name, t.key(tail + 1) or "", typed)
+                        else:
+                            self.exports.setdefault((t.block[i], name), {})[alias or name] = typed
                 elif t[i + 1] == "default":
                     self.default_export(i)
             elif word == "namespace":
@@ -7690,12 +7706,37 @@ class _DeclTsBindings:
                 if path:
                     self.constructors.append((path[0], t.pos[path[1]]))
         self.import_at = {}
-        for name, alias, position, module in self.imports:
-            local = alias or name
-            self.aliases[local] = name
-            self.modules[local] = module
+        for name, alias, position, module, typed in self.imports:
+            self.aliases[alias or name] = (name, module, typed)
             self.import_at[position] = (name, module)
         self.module |= bool(self.imports)
+        # Exporting an imported binding forwards the original module edge,
+        # even if the import occurs later in the snippet.
+        for (block, local), exports in self.exports.items():
+            if block == -1 and local in self.aliases:
+                name, module, typed = self.aliases[local]
+                for alias, type_only in exports.items():
+                    self.forwards[alias] = (name, module, typed or type_only)
+
+    def imported(self, name, module, *, runtime=False):
+        """Follow explicit export edges in each exporter's own visibility graph."""
+        pending = [(self, name, module)]
+        seen, sources = set(), {}
+        while pending:
+            origin, name, module = pending.pop()
+            candidates = origin.modules.get(Path(module).stem, origin.modules.get(None, ()))
+            for provider in candidates:
+                if provider is origin or (provider, name) in seen:
+                    continue
+                seen.add((provider, name))
+                for source, typed in provider.published.get(name, ()):
+                    if not (runtime and typed):
+                        sources[source] = None
+                if name in provider.forwards:
+                    original, path, typed = provider.forwards[name]
+                    if original and not (runtime and typed):
+                        pending.append((provider, original, path))
+        return list(sources)
 
     def default_export(self, i):
         """A declaration owns its export. Otherwise classify the whole assignment expression."""
@@ -7712,7 +7753,7 @@ class _DeclTsBindings:
             start += 1
             end -= 1
         if start + 1 == end and t.identifier(start):
-            self.exports.setdefault((t.block[i], t[start]), set()).add("default")
+            self.exports.setdefault((t.block[i], t[start]), {})["default"] = False
         else:
             self.defaults[i] = (start, end)
 
@@ -7725,6 +7766,28 @@ class _DeclTsBindings:
                 parts.append(self.namespaces[i])
         return ".".join(reversed(parts))
 
+    def namespace_members(self, name, bindings, pos, runtime):
+        members = [s for s, typed in self.published.get(name, ()) if not (runtime and typed)]
+        if self is bindings:
+            # A private declaration is local to one namespace body, even
+            # within the same file when that namespace is reopened.
+            t = self.tokens
+            for child in self.definitions.get(name, ()):
+                block = t.block[child.pos]
+                if block < pos < t.after.get(block, 0) and child not in members:
+                    members.append(child)
+        return members
+
+    def owner(self, name, pos):
+        """Resolve namespace shadowing before consulting this snippet's imports."""
+        namespace = self.namespace(pos)
+        while namespace:
+            qualified = namespace + "." + name
+            if self.namespace_members(qualified, self, pos, runtime=False):
+                return qualified
+            namespace = namespace.rpartition(".")[0]
+        return name
+
     def prefixes(self, i):
         while self.tokens[i - 1] in ("default", "export", "declare", "abstract", "async", "const"):
             i -= 1
@@ -7734,42 +7797,89 @@ class _DeclTsBindings:
         t = self.tokens
         namespace = self.namespace(i)
         name = declaration.name
-        symbol.exports.update(self.exports.get((t.block[i], name), ()))
-        prefixes = set(self.prefixes(i))
-        if "default" in prefixes:
-            symbol.exports.add("default")
-        elif implicit or t.block[i] in self.ambient or "export" in prefixes:
-            symbol.exports.add(name)
+        block = t.block[i]
         symbol.declaration = declaration
         declaration.ts_sources.append(symbol)
+        if block != -1 and block not in self.namespaces:
+            # A local conformer still needs K2, but does not enter the template
+            # inventory. Its type and value bindings end at the enclosing brace.
+            symbol.local = True
+            if name != _DECL_TS_ANONYMOUS:
+                self.bind(name, block, symbol, type_use=True)
+                if symbol.kind in _DECL_TS_VALUES:
+                    self.bind(name, block, symbol)
+            yield declaration
+            return
+        exports = self.exports.get((block, name), {}).copy()
+        prefixes = set(self.prefixes(i))
+        if "default" in prefixes:
+            exports["default"] = False
+        elif implicit or block in self.ambient or "export" in prefixes:
+            exports[name] = False
         declaration.namespace = namespace
-        declaration.exported = not namespace or name in symbol.exports
-        if namespace and name != _DECL_TS_ANONYMOUS:
-            declaration.name = namespace + "." + name
+        declaration.exported = not namespace or name in exports
+        prefix = namespace + "." if namespace else ""
+        if name != _DECL_TS_ANONYMOUS:
+            declaration.name = prefix + name
+            self.definitions.setdefault(declaration.name, []).append(symbol)
+        for alias, typed in exports.items():
+            self.published.setdefault(prefix + alias, []).append((symbol, typed))
         yield declaration
-        for alias in sorted(symbol.exports - {name}):
-            entry = _DeclType(namespace + "." + alias if namespace else alias, declaration.kind, "typescript", "")
-            entry.namespace = namespace
-            entry.ts_sources.append(symbol)
-            yield entry
 
-    def bind(self, name, opening, symbol):
-        end = self.tokens.after.get(opening, self.tokens.size + 1) - 1
-        self.values.setdefault(name, []).append((opening, end, symbol))
+    def bind(self, name, opening, symbol, *, end=None, type_use=False):
+        if end is None:
+            end = self.tokens.after.get(opening, self.tokens.size + 1) - 1
+        table = self.local_types if type_use else self.values
+        table.setdefault(name, []).append((opening, end, symbol))
 
-    def local(self, name, pos):
-        matches = (item for item in self.values.get(name, ()) if item[0] < pos < item[1])
+    def local(self, name, pos, *, type_use=False):
+        table = self.local_types if type_use else self.values
+        matches = (item for item in table.get(name, ()) if item[0] < pos < item[1])
         nearest = max(matches, key=lambda item: item[0], default=None)
         return nearest[2] if nearest else None
 
-    def parameters(self, params, body):
+    def parameters(self, params, body, *, end=None):
         t = self.tokens
         for a, b in t.parts(params + 1, t.after[params] - 1, {","}):
             head = t.member(a, b)
             if head:
                 key, _, pos, _ = head
                 evidence, members = t.field(pos, b)
-                self.bind(t[key], body, _DeclTsSymbol(self, key, "parameter", evidence, members))
+                self.bind(t[key], body, _DeclTsSymbol(self, key, "parameter", evidence, members), end=end)
+
+    def method_parameters(self, params, end):
+        t = self.tokens
+        body = t.after[params]
+        if t[body] == ":":
+            body = t.type_end(body + 1, end)
+        if body < end and t[body] == "{":
+            self.parameters(params, body)
+
+    def arrow_parameters(self, params, arrow):
+        t = self.tokens
+        if t[arrow + 1] == "{":
+            opening, end = arrow + 1, None
+        else:
+            opening = arrow
+            # An expression body ends at its enclosing argument, initializer
+            # or statement boundary. Skip nested calls and object literals.
+            end = t.size
+            questions = 0
+            for j in t.top(arrow + 1, t.size):
+                if t[j] in (",", ";", ")", "]", "}") or t.boundary(arrow + 1, j):
+                    end = j
+                    break
+                if t[j] == "?":
+                    questions += 1
+                elif t[j] == ":":
+                    if not questions:
+                        end = j
+                        break
+                    questions -= 1
+        if t[params] == "(":
+            self.parameters(params, opening, end=end)
+        else:
+            self.bind(t[params], opening, _DeclTsSymbol(self, params, "parameter"), end=end)
 
     def variables(self, i):
         t = self.tokens
@@ -7781,11 +7891,7 @@ class _DeclTsBindings:
             params = t.skip_angles(first + bool(t.identifier(first)))
             if t[params] != "(" or params not in t.after:
                 return
-            body = t.after[params]
-            if t[body] == ":":
-                body = t.type_end(body + 1, end)
-            if t[body] == "{":
-                self.parameters(params, body)
+            self.method_parameters(params, end)
             before = i - (t[i - 1] == "async")
             if not t.identifier(first) or (before and t[before - 1] not in (
                     "{", "}", ";", "export", "declare", "default") and not t.boundary(0, before)):
@@ -7823,11 +7929,7 @@ class _DeclTsBindings:
             declaration.members.add(name)
             method = t[pos] == "("
             if method and pos in t.after:
-                body = t.after[pos]
-                if t[body] == ":":
-                    body = t.type_end(body + 1, b)
-                if t[body] == "{":
-                    self.parameters(pos, body)
+                self.method_parameters(pos, b)
                 if name == "constructor" and not interface:
                     self.collect_members(declaration, symbol, pos + 1, t.after[pos] - 1, parameter=True)
                     continue
@@ -7873,8 +7975,10 @@ class _DeclTsBindings:
                 arrow = i + 1
                 if t[arrow] == ":":
                     arrow = t.type_end(arrow + 1, t.size, arrow_return=True)
-                if t[arrow] == "=>" and t[arrow + 1] == "{":
-                    self.parameters(t.opening[i], arrow + 1)
+                if t[arrow] == "=>":
+                    self.arrow_parameters(t.opening[i], arrow)
+            elif t.identifier(i) and t[i + 1] == "=>" and t[i - 1] != ":":
+                self.arrow_parameters(i, i + 1)
             if kind in ("function", "let", "const", "var"):
                 yield from self.variables(i)
                 continue
@@ -7904,6 +8008,7 @@ class _DeclTsBindings:
             symbol = _DeclTsSymbol(self, i, kind)
             if kind == "type":
                 start = opening + 1
+                self.type_initializers.add(t.pos[start])
                 end = t.type_end(start, t.size)
                 symbol.evidence = t.signature(start, end)
                 if isinstance(symbol.evidence, tuple):
@@ -8531,7 +8636,7 @@ def _decl_normalize_placeholders(text, *, surrounding_code=False):
     specifiers = set()
     for left, right in spans:
         bindings = _DeclTsBindings(text[left:right])
-        specifiers.update(left + pos for _, _, pos, _ in bindings.imports)
+        specifiers.update(left + pos for _, _, pos, _, _ in bindings.imports)
         specifiers.update(left + pos for pos in bindings.export_positions)
     count = 0
 
@@ -9263,6 +9368,23 @@ class _DeclPythonScope:
         self.globals = set()
         self.nonlocals = set()
         self.parent = None
+        self.origins = {}
+        self.handler_events = {}
+
+    def bind(self, name, node, origin=None):
+        # Ordinary bindings apply to the suite. An exception target is deleted
+        # on exit, so later rebindings of that name also need a position.
+        if name in self.handler_events:
+            self.handler_events[name].append(((node.lineno, node.col_offset), True))
+        else:
+            self.bindings.add(name)
+        self.origins[name] = origin
+
+    def bound(self, name, position):
+        for start, present in reversed(self.handler_events.get(name, ())):
+            if start <= position:
+                return present
+        return name in self.bindings
 
 
 # Standard-library exports and the backend types of the worker's explicitly
@@ -9287,18 +9409,19 @@ class _DeclPythonUses(ast.NodeVisitor):
         if _decl_type_ok(name, "python") and name not in DECLARATIONS_PRIMITIVES["python"]:
             self.uses[node.lineno, node.col_offset] = (name, context, self.scope)
 
+    def owner(self, scope, name, position):
+        while scope:
+            if name in scope.globals:
+                scope = self.module
+            if name not in scope.nonlocals and scope.bound(name, position):
+                return scope
+            scope = scope.parent
+        return None
+
     def results(self):
-        for (line, _), (name, context, scope) in sorted(self.uses.items()):
-            if context != "import":
-                while scope:
-                    if name in scope.globals:
-                        scope = self.module
-                    if name not in scope.nonlocals and name in scope.bindings:
-                        break
-                    scope = scope.parent
-                if scope:
-                    continue
-            yield name, line - 1, context
+        for position, (name, context, scope) in sorted(self.uses.items()):
+            if context == "import" or not self.owner(scope, name, position):
+                yield name, position[0] - 1, context
 
     def suite(self, kind, names, nodes):
         outer = self.scope
@@ -9320,7 +9443,7 @@ class _DeclPythonUses(ast.NodeVisitor):
 
     def visit_Import(self, node):
         for item in node.names:
-            self.scope.bindings.add(item.asname or item.name.partition(".")[0])
+            self.scope.bind(item.asname or item.name.partition(".")[0], item, item.name)
 
     def visit_ImportFrom(self, node):
         module = node.module or ""
@@ -9331,7 +9454,8 @@ class _DeclPythonUses(ast.NodeVisitor):
         for item in node.names:
             if item.name not in known:
                 self.record(item, item.name, "import")
-            self.scope.bindings.add(item.asname or item.name)
+            origin = None if node.level else module + "." + item.name
+            self.scope.bind(item.asname or item.name, item, origin)
 
     def annotation(self, node, context="type"):
         if node:
@@ -9342,15 +9466,47 @@ class _DeclPythonUses(ast.NodeVisitor):
 
     def visit_Name(self, node):
         if isinstance(node.ctx, ast.Store):
-            self.scope.bindings.add(node.id)
+            self.scope.bind(node.id, node)
         if self.context and isinstance(node.ctx, ast.Load):
             self.record(node, node.id, self.context)
 
+    def visit_NamedExpr(self, node):
+        self.visit(node.value)
+        scope = self.scope
+        while scope.kind == "comprehension":
+            scope = scope.parent
+        scope.bind(node.target.id, node.target)
+
+    def visit_ExceptHandler(self, node):
+        if node.type:
+            self.visit(node.type)
+        if node.name:
+            # The body shares its enclosing suite. Only the target is temporary.
+            events = self.scope.handler_events.setdefault(node.name, [])
+            first = node.body[0]
+            events.append(((first.lineno, first.col_offset), True))
+            self.scope.origins.pop(node.name, None)
+        for statement in node.body:
+            self.visit(statement)
+        if node.name:
+            events.append(((node.end_lineno, node.end_col_offset), False))
+
+    def type_alias_marker(self, annotation):
+        root = annotation.value if isinstance(annotation, ast.Attribute) else annotation
+        if not isinstance(root, ast.Name):
+            return False
+        scope = self.owner(self.scope, root.id, (root.lineno, root.col_offset))
+        origin = scope.origins.get(root.id) if scope else root.id
+        if root is not annotation:
+            return origin in ("typing", "typing_extensions") and annotation.attr == "TypeAlias"
+        return origin in ("TypeAlias", "typing.TypeAlias", "typing_extensions.TypeAlias")
+
     def visit_AnnAssign(self, node):
-        self.visit(node.target)
+        if node.value or not isinstance(node.target, ast.Name):
+            self.visit(node.target)
         self.annotation(node.annotation)
         if node.value:
-            if isinstance(node.annotation, ast.Name) and node.annotation.id == "TypeAlias":
+            if self.type_alias_marker(node.annotation):
                 self.annotation(node.value)
             else:
                 self.visit(node.value)
@@ -9529,7 +9685,6 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
         ts.declarations()  # Populate lexical bindings for rule snippets as well as templates.
         t = ts.tokens
         cleaned = t.text
-        local_namespaces = {name.partition(".")[0] for name in ts.namespaces.values()}
         for i, (_, opened, _) in ts.nominals.items():
             member_bodies[t.pos[opened]] = ",;\n" if t[i] == "interface" else ";}\n"
     else:
@@ -9545,6 +9700,8 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
                             lines="\n" in separators, methods="}" in separators):
             head = t.member(a, b)
             if head and t[head[2]] == "(":
+                if separators == "," and head[2] in t.after:
+                    ts.method_parameters(head[2], b)
                 key = head[0]
                 method_names.add(t.pos[key])
                 if t[key + 1] == "<":
@@ -9552,11 +9709,6 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
     generic_params, generic_uses = _decl_generic_types(
         cleaned, lang, type_arrows=type_arrows, method_params=method_params, tokens=ts.tokens if ts else None
     )
-    # A namespace import binds a module, not a type: `import * as Ns` in TypeScript and
-    # `import Mod` / `import a.b as Mod` in Python make `Ns.call()` a module call, never a
-    # static call on a type. The names are per snippet because one snippet may import another.
-    module_bindings = set()
-    aliases = {}
     if lang == "python":
         # Tokenize the original source so string-only suites still have a statement.
         imports, scopes = _decl_python_imports(code) if "import" in cleaned else ([], [])
@@ -9584,30 +9736,45 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
                     nested = True
         if lang == "typescript" and context != "import":
             site = t.index.get(position, -1)
+            if context == "cast" and t[site - 1] == "as" and t.pos[site - 2] in ts.export_positions:
+                return
             if context == "generic" and re.search(r"(?<![\w$])typeof\s*$", cleaned[:position]):
                 context = "typeof"
-            if context in ("call", "receiver", "ctor", "jsx", "typeof") and not dot and ts.local(root, site):
+            value_use = context in ("call", "receiver", "ctor", "jsx", "typeof", "alias")
+            local = ts.local(root, site, type_use=not value_use)
+            if local and value_use and not dot:
                 used_positions.add(position)
                 return
-            namespace = ts.namespace(site)
-            owner = _decl_ts_resolve(root, namespace, visible)
-            if owner == root and root in module_bindings:
-                return
-            if owner == root and root in aliases:
+            owner = root if local else ts.owner(root, site)
+            qualified = context == "heritage" or (
+                context == "typeof" and (local is not None or owner in ts.definitions
+                                         or owner in visible or root in ts.aliases)
+            )
+            if not local and owner == root and root in ts.aliases:
+                original, module, _ = ts.aliases[root]
                 if not dot:
-                    return  # The original binding is checked at the import site.
-                if aliases[root] != "default":
-                    owner = aliases[root]
-            if dot and context != "heritage":
-                # External framework paths still resolve through their root. A local
-                # namespace, however, must declare the particular member being used.
-                name = owner
-                if aliases.get(root) == "default" or owner in local_namespaces or (owner in visible and (
-                        visible[owner].ts_kinds & {"namespace", "enum"}
-                        or (context == "typeof" and visible[owner].ts_kinds & {"class", "const", "var", "let"}))):
-                    name += "." + member
-            else:
-                name = owner + dot + member
+                    return  # Check the original at the import site.
+                if original is None:
+                    # A star binding is a module, not a type. Only validate
+                    # members when there is a corresponding template export.
+                    if Path(module).stem not in ts.modules and not ts.imported(member.partition(".")[0], module):
+                        return
+                    qualified = True
+                else:
+                    if original != "default":
+                        owner = original
+                    sources = ts.imported(original, module)
+                    qualified |= any(s.kind in ("namespace", "enum") for s in sources)
+            elif dot:
+                if local:
+                    qualified |= local.kind in ("namespace", "enum")
+                elif owner in ts.definitions:
+                    qualified |= any(s.kind in ("namespace", "enum") for s in ts.definitions[owner])
+                elif owner in visible:
+                    qualified |= bool(visible[owner].ts_kinds & {"namespace", "enum"})
+            # Framework paths and JSX members resolve through their root.
+            # An enum or namespace owns the actual qualified type.
+            name = owner + dot + member if qualified else owner
         if not _decl_type_ok(name, lang):
             return
         if name in DECLARATIONS_PRIMITIVES.get(lang, ()):
@@ -9752,19 +9919,16 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
     elif lang == "typescript":
         type_name = "(" + _DECL_TS_TYPE_NAME + ")"
         # An import alias binds the local name. Check the original at the import site.
-        for name, alias, position, module in ts.imports:
+        for name, alias, position, _, _ in ts.imports:
             if name:
                 add(alias if name == "default" else name, position, "import")
-            if alias and name:
-                aliases[alias] = name
-            elif alias:
-                module_bindings.add(alias)
         for name, position in ts.constructors:
             add(name, position, "ctor")
         for name, position in ts.heritage:
             add(name, position, "heritage")
         for match in re.finditer(r"=\s*" + type_name + r"\s*(?:;|$)", cleaned):
-            add(match.group(1), match.start(1), "alias")
+            if match.start(1) not in ts.type_initializers:
+                add(match.group(1), match.start(1), "alias")
         for match in re.finditer(r"(?<![\w$])<" + type_name + r"[\s/>]", cleaned):
             add(match.group(1), match.start(1), "jsx")
         for match in re.finditer(r"</" + type_name + r">", cleaned):
@@ -9999,10 +10163,9 @@ def _decl_bases(child, visible):
                 yield visible[base]
             continue
         source, = child.ts_sources
-        owner, module, rest = _decl_ts_owner(base.split("."), source.bindings, source.pos, visible)
-        if not rest and owner in visible and _decl_ts_accessible(owner, source.bindings, source.pos, visible):
-            for parent in _decl_ts_sources(visible[owner], source.bindings, module, _DECL_TS_TYPES, heritage=True):
-                yield parent.declaration
+        for parent, _ in _decl_ts_lookup(tuple(base.split(".")), source.bindings, source.pos,
+                                          type_use=True, heritage=True):
+            yield parent.declaration
 
 
 def _decl_ancestors(declaration, visible):
@@ -10018,81 +10181,84 @@ def _decl_ancestors(declaration, visible):
         work.extend(_decl_bases(parent, visible))
 
 
-_DECL_TS_VALUES = {"const", "let", "var", "parameter", "function", "class", "enum", "variant", "namespace"}
-_DECL_TS_TYPES = {"interface", "class", "type", "enum", "variant"}
+_DECL_TS_VALUES = {"const", "let", "var", "parameter", "function", "class", "enum", "namespace"}
+_DECL_TS_TYPES = {"interface", "class", "type", "enum"}
 
 
-def _decl_ts_accessible(name, bindings, pos, visible):
-    """A non-exported namespace member is local to that particular namespace body."""
-    path = name
-    while "." in path:
-        entry = visible.get(path)
-        if entry and not entry.exported:
-            t = bindings.tokens
-            if not any(source.bindings is bindings and t.block[source.pos] < pos
-                       < t.after.get(t.block[source.pos], 0) for source in entry.ts_sources):
-                return False
-        path = path.rpartition(".")[0]
-    return True
+def _decl_ts_sources(parts, bindings, pos, *, type_use, heritage, runtime):
+    """Resolve the lexical root first, then descend within its defining module."""
+    root, rest = parts[0], parts[1:]
+    local = bindings.local(root, pos, type_use=type_use)
+    if local:
+        return [local], rest
+    visible = bindings.visible
+    owner = bindings.owner(root, pos)
+    if owner == root and root in bindings.aliases:
+        name, module, typed = bindings.aliases[root]
+        if runtime and typed:
+            return [], rest
+        if name is None:  # The first member of a star import names the export.
+            if not rest:
+                return [], rest
+            name, rest = rest[0], rest[1:]
+        sources = bindings.imported(name, module, runtime=runtime)
+    else:
+        sources = (bindings.namespace_members(owner, bindings, pos, runtime) if owner != root
+                   else bindings.definitions.get(owner, ()))
+        if not sources and owner in visible:
+            candidates = visible[owner].ts_sources
+            scripts = [s for s in candidates if not s.bindings.module]
+            # Rule snippets can name a template interface without showing its import.
+            sources = scripts or (candidates if heritage else ())
+    while rest and "." not in rest[0]:
+        namespaces = [s for s in sources if s.kind == "namespace"]
+        if not namespaces:
+            break
+        children = []
+        for source in namespaces:
+            origin = source.bindings
+            name = source.declaration.name + "." + rest[0]
+            members = origin.namespace_members(name, bindings, pos, runtime)
+            if not members and len(namespaces) > 1 and runtime:
+                return [], rest
+            children.extend(members)
+        if not children:
+            break  # A merged class may own a static member of this spelling.
+        sources, rest = children, rest[1:]
+    kinds = _DECL_TS_TYPES if type_use else _DECL_TS_VALUES
+    return [s for s in sources if s.kind in kinds and not (rest and s.kind == "namespace")], rest
 
 
-def _decl_ts_sources(declaration, bindings, module, kinds, *, heritage=False):
-    """Select definitions by the name actually published, before considering their shapes."""
-    sources = [s for s in declaration.ts_sources if s.kind in kinds]
-    if module is not None:
-        name = declaration.name
-        if declaration.kind == "variant":
-            name = name.rpartition(".")[0]
-        export = name.rpartition(".")[2]
-        stem = Path(module).stem
-        return [s for s in sources if s.bindings is not bindings and export in s.exports
-                and (stem not in bindings.module_stems or Path(s.bindings.file).stem == stem)]
-    local = [s for s in sources if s.bindings is bindings]
-    scripts = [s for s in sources if not s.bindings.module]
-    # A snippet can name a template interface without showing its imports.
-    return local or scripts or (sources if heritage else [])
-
-
-def _decl_ts_lookup(parts, bindings, pos, visible, *, type_use=False):
-    """Resolve every candidate independently, including aliases in their defining scopes.
-
-    Keep member keys separate from namespace names. A missing member on any
-    candidate prevents a generated import from establishing callable evidence.
-    """
+def _decl_ts_lookup(parts, bindings, pos, *, type_use=False, heritage=False, query=False):
+    """Resolve each candidate and any aliases in their own lexical environments."""
     pending = [(parts, bindings, pos, frozenset())]
     resolved = []
     while pending:
         parts, bindings, pos, seen = pending.pop()
-        local = None if type_use else bindings.local(parts[0], pos)
-        if local:
-            owner = _decl_ts_resolve(parts[0], bindings.namespace(pos), visible)
-            rest, sources = parts[1:], [local]
-        else:
-            owner, module, rest = _decl_ts_owner(parts, bindings, pos, visible)
-            if owner not in visible or (type_use and rest) or not _decl_ts_accessible(
-                    owner, bindings, pos, visible):
-                return []
-            kinds = _DECL_TS_TYPES if type_use else _DECL_TS_VALUES
-            sources = _decl_ts_sources(visible[owner], bindings, module, kinds)
-            if rest:
-                # Namespace members are declarations, already consumed by the owner lookup.
-                sources = [s for s in sources if s.kind != "namespace"]
-            if not sources:
-                return []
+        sources, rest = _decl_ts_sources(parts, bindings, pos, type_use=type_use, heritage=heritage,
+                                         runtime=not (type_use or query))
+        if not sources:
+            return []
         candidates = [(source, seen) for source in sources]
         while candidates:
             source, seen = candidates.pop()
             if not rest:
-                resolved.append((owner, source, source.evidence))
+                resolved.append((source, source.evidence))
                 continue
+            if source.kind == "enum" and len(rest) == 1 and rest[0] in source.declaration.cases:
+                resolved.append((source, False))
+                continue
+            if type_use:
+                return []
             if source.kind == "class":
                 if rest in (("prototype",), ("length",), ("name",)):
-                    resolved.append((owner, source, False))
+                    resolved.append((source, False))
                     continue
                 if rest[:1] not in source.members:
                     # An override stops this branch only. An ambiguous base
                     # import must supply the member on every possible branch.
-                    bases = [base for base in _decl_bases(source.declaration, visible) if base.kind == "class"]
+                    bases = [base for base in _decl_bases(source.declaration, source.bindings.visible)
+                             if base.kind == "class"]
                     if not bases or source in seen:
                         return []
                     candidates.extend((base.ts_sources[0], seen | {source}) for base in bases)
@@ -10102,7 +10268,7 @@ def _decl_ts_lookup(parts, bindings, pos, visible, *, type_use=False):
                 prefix = prefix[:-1]
             ref = source.members[prefix] if prefix else source.evidence
             if prefix == rest:
-                resolved.append((owner, source, ref))
+                resolved.append((source, ref))
             elif isinstance(ref, tuple) and ref[0] == "value" and (source, prefix) not in seen:
                 pending.append((ref[1] + rest[len(prefix):], source.bindings, source.pos,
                                 seen | {(source, prefix)}))
@@ -10111,7 +10277,7 @@ def _decl_ts_lookup(parts, bindings, pos, visible, *, type_use=False):
     return resolved
 
 
-def _decl_ts_callable(evidence, bindings, pos, visible):
+def _decl_ts_callable(evidence, bindings, pos):
     """Each candidate must independently lead to a callable, with cycles confined to its path."""
     pending = [(evidence, bindings, pos, frozenset())]
     while pending:
@@ -10125,26 +10291,52 @@ def _decl_ts_callable(evidence, bindings, pos, visible):
         if key in seen:
             return False
         parts = target if kind == "value" else tuple(target.split("."))
-        resolved = _decl_ts_lookup(parts, bindings, pos, visible, type_use=kind != "value")
+        visible = bindings.visible
+        resolved = _decl_ts_lookup(parts, bindings, pos, type_use=kind != "value")
         if not resolved:
             if kind == "assertion" and target not in visible:
                 continue
             # Only genuinely external references can borrow an annotation.
-            if kind != "value" or parts[0] in visible or parts[0] in bindings.aliases:
+            if (kind != "value" or parts[0] in visible or parts[0] in bindings.aliases
+                    or bindings.local(parts[0], pos)):
                 return False
             pending.append((evidence[2], bindings, pos, seen | {key}))
             continue
-        for _, source, ref in resolved:
+        for source, ref in resolved:
             if source.kind == "interface" and not ref:
-                ref = any("callable" in base.ts_kinds for base in _decl_ancestors(source.declaration, visible))
+                ref = any("callable" in base.ts_kinds
+                          for base in _decl_ancestors(source.declaration, source.bindings.visible))
             pending.append((ref, source.bindings, source.pos, seen | {key}))
     return True
 
 
-def _decl_ts_referenced_methods(declaration, visible):
+def _decl_ts_referenced_methods(declaration):
     for name, evidence, bindings, pos in declaration.ts_field_refs:
-        if _decl_ts_callable(evidence, bindings, pos, visible):
+        if _decl_ts_callable(evidence, bindings, pos):
             yield name
+
+
+def _decl_ts_instance_members(declaration):
+    """A class has one superclass. Intersect the possible chains, shadowing
+    inherited members at the nearest declaration on each chain."""
+    pending = [(declaration, {}, frozenset())]
+    common = None
+    while pending:
+        current, inherited, seen = pending.pop()
+        members = inherited.copy()
+        methods = current.funcs | set(_decl_ts_referenced_methods(current))
+        for name in current.fields | methods:
+            members.setdefault(name, name in methods)
+        parents = [base for base in _decl_bases(current, current.ts_sources[0].bindings.visible)
+                   if base.kind == "class" and base not in seen]
+        if parents:
+            pending.extend((base, members, seen | {current}) for base in parents)
+            continue
+        # A callable also satisfies a property requirement.
+        implemented = {(name, "property") for name in members}
+        implemented.update((name, "method") for name, callable_ in members.items() if callable_)
+        common = implemented if common is None else common & implemented
+    return common
 
 
 def _decl_scan(ctx):
@@ -10251,6 +10443,8 @@ def _decl_scan(ctx):
                 # Anonymous classes have no binding to merge or export.
                 if not template or declaration.name == _DECL_TS_ANONYMOUS:
                     continue
+                if snippet.lang == "typescript" and declaration.ts_sources[0].local:
+                    continue
                 if snippet.lang == "kotlin" and snippet.placeholders and declaration.kind == "class":
                     for owner in declaration.enclosing & declaration.bases:
                         if re.fullmatch(r"Placeholder[A-Z]\w*", owner):
@@ -10265,9 +10459,6 @@ def _decl_scan(ctx):
                 if snippet.lang == "typescript":
                     # The target index locates definitions. Each definition retains
                     # its own shape and imports, including through export aliases.
-                    declaration.file, declaration.line = snippet.file, snippet.line
-                    declaration.complete = not snippet.excerpt
-                    declaration.excerpt = snippet.excerpt
                     if current is None:
                         current = _DeclType(declaration.name, declaration.kind, snippet.lang, target)
                         current.exported = declaration.exported
@@ -10276,8 +10467,6 @@ def _decl_scan(ctx):
                     current.exported |= declaration.exported
                     current.ts_kinds |= declaration.ts_kinds
                     current.ts_sources.extend(declaration.ts_sources)
-                    for symbol in declaration.ts_sources:
-                        current.cases.update(symbol.declaration.cases)
                     continue
                 if current is None:
                     declaration.target = target
@@ -10309,20 +10498,15 @@ def _decl_scan(ctx):
                     current.excerpt = False
                 if snippet.key != "body":
                     current.concrete = True
-    # Enum variants are constructible names: a variant literal is not a missing type.
+    # Unqualified enum variants are constructible names. TypeScript cases
+    # stay on their own enum and are checked after selecting its module.
     for target in targets:
         for lang, bucket in declarations[target].items():
             for declaration in list(bucket.values()):
                 for name in declaration.cases:
-                    if lang == "typescript":
-                        name = declaration.name + "." + name
                     if name not in bucket:
                         variant = _DeclType(name, "variant", lang, target)
                         variant.exported = declaration.exported
-                        if lang == "typescript":
-                            case = name[len(declaration.name) + 1:]
-                            variant.ts_sources = [s for s in declaration.ts_sources
-                                                  if case in s.declaration.cases]
                         variant.complete = True
                         variant.file = declaration.file
                         variant.line = declaration.line
@@ -10394,7 +10578,15 @@ def _decl_scan(ctx):
                     value = (("template", "%s:%d (%s)"
                               % (declaration.file, declaration.line, dependency))
                              if with_callables else declaration)
-                    sources.setdefault(lang, {}).setdefault(name, value)
+                    table = sources.setdefault(lang, {})
+                    if lang == "typescript" and not with_callables:
+                        # Preserve every origin until a use selects its module.
+                        if name not in table:
+                            table[name] = _DeclType(name, declaration.kind, lang, dependency)
+                        table[name].ts_kinds.update(declaration.ts_kinds)
+                        table[name].ts_sources.extend(declaration.ts_sources)
+                    else:
+                        table.setdefault(name, value)
                 if with_callables:
                     for name, declaration in callables.get(dependency, {}).get(lang, {}).items():
                         if dependency != current and not declaration.exported:
@@ -10407,22 +10599,42 @@ def _decl_scan(ctx):
         visible_cache[key] = result
         return result
 
-    # Match files independently of the requested export. If the module exists
-    # but omits a name, another module cannot supply that missing export.
-    template_stems = {
-        target: {Path(s.file).stem for s in samples
-                 if s.lang == "typescript" and "/code-structures/" in s.file}
-        for target, samples in snippets.items()
-    }
+    # Match files independently of the requested export. A template that
+    # explicitly describes a collection of other generated filenames is not
+    # itself a module of that name.
+    ts_templates = {}
     for target, samples in snippets.items():
+        ts_templates[target] = []
         for snippet in samples:
             if snippet.lang != "typescript":
                 continue
+            snippet.declarations()
+            if "/code-structures/" not in snippet.file:
+                continue
+            stem = Path(snippet.file).stem
+            pattern = _decl_dig(ctx.toml.get(ctx.path(snippet.file), {}), "metadata.file_pattern")
+            if isinstance(pattern, str) and "," in pattern and not any(
+                    Path(part.strip()).stem == stem for part in pattern.split(",")):
+                stem = None
+            ts_templates[target].append((stem, snippet.ts))
+
+    module_cache = {}
+    for target, samples in snippets.items():
+        for snippet in samples:
             if snippet.ts is None:
-                snippet.ts = _DeclTsBindings(snippet.text, snippet.file)
+                continue
             binds = rule_binds.get(snippet.file) if target == ARBITER else None
-            for dep in _decl_visible_targets(target, targets, edges, binds):
-                snippet.ts.module_stems.update(template_stems.get(dep, ()))
+            key = (target, tuple(binds or ()))
+            if key not in module_cache:
+                modules = {None: []}
+                for dep in _decl_visible_targets(target, targets, edges, binds):
+                    for stem, provider in ts_templates.get(dep, ()):
+                        modules[None].append(provider)
+                        if stem is not None:
+                            modules.setdefault(stem, []).append(provider)
+                module_cache[key] = modules
+            snippet.ts.modules = module_cache[key]
+            snippet.ts.visible = visible_declarations(target, binds)[0].get("typescript", {})
 
     # K1: every type position in every target's templates and rules.
     k1_names = {}
@@ -10441,44 +10653,36 @@ def _decl_scan(ctx):
                 snippet.text, lang, types, allowed=target_allow, variants=kotlin_variants[target], ts=snippet.ts
             ):
                 source = visible.get(name)
+                matched_module = False
                 if lang == "typescript":
                     pos, spelling = site
                     ts = snippet.ts
                     if context == "import":
                         original, module = ts.import_at[ts.tokens.pos[pos]]
-                        # Generated barrels may share a stem with an unrelated
-                        # template. Check explicit exports when that template
-                        # actually declares the imported name or its default.
-                        stem = Path(module).stem
-                        if stem in ts.module_stems:
-                            if original in types and _decl_ts_sources(
-                                    types[original], ts, module, _DECL_TS_TYPES | _DECL_TS_VALUES):
-                                source = visible.get(original)
-                            elif name in types and any(Path(s.bindings.file).stem == stem
-                                                       for s in types[name].ts_sources):
-                                source = None
-                    elif context == "typeof":
-                        owners = _decl_ts_lookup(tuple(spelling.split(".")), ts, pos, types)
-                        source = visible.get(owners[0][0]) if owners else None
-                    elif source and "." in name:
-                        kinds = _DECL_TS_VALUES if context == "ctor" else _DECL_TS_TYPES
-                        if not types[name].ts_kinds & kinds or not _decl_ts_accessible(
-                                name, ts, pos, types):
+                        providers = ts.imported(original, module)
+                        if providers:
+                            source = providers[0].bindings.location
+                        elif Path(module).stem in ts.modules:
+                            matched_module = True
                             source = None
-                if source is None and context in ("ctor", "import"):
-                    # A capitalised function is a callable: it resolves a call and an
-                    # import of that callable, never a type annotation.
-                    source = visible_callables.get(lang, {}).get(name)
-                if source is None and name in target_bindings.get(lang, {}):
-                    source = target_bindings[lang][name]
-                if source is None and name in target_wire.get(lang, {}):
-                    source = target_wire[lang][name]
-                if source is None and name in contract_sources:
-                    source = ("contract", contract_sources[name])
-                if source is None and name in target_data.get(lang, {}):
-                    source = target_data[lang][name]
-                if source is None and name in target_allow:
-                    source = target_allow[name]
+                    elif context == "typeof" or "." in name:
+                        owners = _decl_ts_lookup(tuple(spelling.split(".")), ts, pos,
+                                                 type_use=context not in ("ctor", "typeof"),
+                                                 heritage=context == "heritage", query=context == "typeof")
+                        source = owners[0][0].bindings.location if owners else None
+                    elif spelling in ts.definitions or ts.local(spelling, pos, type_use=True):
+                        source = ts.location
+                if source is None and not matched_module:
+                    # A capitalised function resolves a call and an import,
+                    # never a type annotation.
+                    if context in ("ctor", "import"):
+                        source = visible_callables.get(lang, {}).get(name)
+                    if source is None:
+                        source = target_bindings.get(lang, {}).get(name) or target_wire.get(lang, {}).get(name)
+                    if source is None and name in contract_sources:
+                        source = ("contract", contract_sources[name])
+                    if source is None:
+                        source = target_data.get(lang, {}).get(name) or target_allow.get(name)
                 if source is not None:
                     key = (target, name, lang, source[0], source[1])
                     stats["accepted"][key] = stats["accepted"].get(key, 0) + 1
@@ -10510,30 +10714,26 @@ def _decl_scan(ctx):
                     # Rule-only conformers and module-local classes own their own bodies.
                     conformer = declaration
                 types = visible.get(snippet.lang, {})
-                ancestors = list(_decl_ancestors(conformer, types))
                 implemented = _decl_structured_members(ctx, snippet.file)
-                # More specific declarations replace ancestor defaults, even
-                # when another inheritance path reaches the same ancestor.
-                overridden = {}
-                for child in ancestors:
-                    if child.required:
-                        for base in _decl_ancestors(child, types):
-                            overridden.setdefault(base.name, set()).update(child.required)
-                for parent in [conformer, *ancestors]:
-                    if parent.kind in ("protocol", "interface"):
-                        # A declaration of a requirement cannot also satisfy it.
-                        implemented.update(parent.defaults - overridden.get(parent.name, set()))
-                    else:
-                        implemented.update({(name, "method") for name in parent.funcs}
-                                           - overridden.get(parent.name, set()))
-                        if snippet.lang == "typescript":
-                            implemented.update((name, "method") for name in _decl_ts_referenced_methods(parent, types))
-                            # A class method can satisfy a callable property requirement
-                            # typed via an alias or call-signature interface.
-                            implemented.update({(name, "property") for name in parent.funcs}
+                if snippet.lang == "typescript":
+                    implemented.update(_decl_ts_instance_members(conformer))
+                else:
+                    # More specific declarations replace ancestor defaults, even
+                    # when another inheritance path reaches the same ancestor.
+                    ancestors = list(_decl_ancestors(conformer, types))
+                    overridden = {}
+                    for child in ancestors:
+                        if child.required:
+                            for base in _decl_ancestors(child, types):
+                                overridden.setdefault(base.name, set()).update(child.required)
+                    for parent in [conformer, *ancestors]:
+                        if parent.kind in ("protocol", "interface"):
+                            implemented.update(parent.defaults - overridden.get(parent.name, set()))
+                        else:
+                            implemented.update({(name, "method") for name in parent.funcs}
                                                - overridden.get(parent.name, set()))
-                        implemented.update((name, "property") for name in parent.fields)
-                        implemented.update((name, "static property") for name in parent.statics)
+                            implemented.update((name, "property") for name in parent.fields)
+                            implemented.update((name, "static property") for name in parent.statics)
                 for protocol in _decl_ancestors(declaration, types):
                     if protocol.kind not in ("protocol", "interface"):
                         continue
@@ -10547,7 +10747,7 @@ def _decl_scan(ctx):
                         continue
                     required = protocol.required
                     if snippet.lang == "typescript" and protocol.ts_field_refs:
-                        methods = set(_decl_ts_referenced_methods(protocol, types))
+                        methods = set(_decl_ts_referenced_methods(protocol))
                         required = {(name, "method" if name in methods else kind) for name, kind in required}
                     missing = sorted(required - implemented)
                     line = snippet.line
