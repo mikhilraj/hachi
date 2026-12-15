@@ -143,7 +143,7 @@ attempt ends.
 - The internal KeyWrapper seam, so the file and error logic is testable on the JVM
 - One recovery path: a blob the stored key cannot open wipes the store and starts again
 
-## Architecture Layer: infrastructure (shared capability)
+## Architecture Layer: Infrastructure (shared capability)
 ## Bounded Context: keystore
 ## Gradle Project: :sdk:shared:keystore:infrastructure
 ## Team: {team}
@@ -208,7 +208,8 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * - KeystorePhase constructs the provider with blobFile(dataDir) and calls databaseKey once on the
  *   SDK's blocking dispatcher before CoreConfig is built
  *
- * Implements: `KeyProvider`
+ * Implements: `KeyProvider`. The provider supplies authenticated database key bytes for one store
+ * opening attempt during the keystore phase.
  *
  * Threading: Blocking Keystore and file calls, off the main thread; `databaseKey` holds one
  * process-wide lock, so overlapping calls run one after the other.
@@ -234,7 +235,7 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
 public class AndroidKeystoreKeyProvider internal constructor(
     /** The app-private file with the nonce and the sealed database key. */
     private val blobFile: File,
-    /** The KeyWrapper seam; production uses AndroidKeystoreKeyWrapper. */
+    /** The wrapping strategy supplied by production wiring or a test. */
     private val wrapper: KeyWrapper,
 ) : KeyProvider {
     /**
@@ -298,6 +299,10 @@ public class AndroidKeystoreKeyProvider internal constructor(
      * - Expected GeneralSecurityException, IOException and RuntimeException failures are mapped;
      *   no expected platform exception escapes
      *
+     * Workflow Orchestration: Acquire the process lock before checking for a blob. If it exists,
+     * try to unwrap the bytes and recover only from a permanent failure. Otherwise create a key and
+     * store its sealed representation before returning it.
+     *
      * Side Effects:
      * - Creates or reads the blob; recovery deletes stale core stores before atomically replacing
      *   the blob, and every plaintext temporary key is zeroed after use
@@ -306,12 +311,14 @@ public class AndroidKeystoreKeyProvider internal constructor(
      *
      * Postconditions: A successful answer is exactly 32 bytes and matches the persisted blob.
      *
-     * Threading: Blocking and serialized by LOCK; KeystorePhase calls it on the injected io
-     * dispatcher, never on the main thread or the default dispatcher.
+     * Threading: The provider serializes blocking Keystore operations under its process lock on a
+     * worker thread. The caller must stay off the main thread.
      *
-     * Cancellation: Non-suspending; cancellation does not interrupt an in-flight file operation.
+     * Cancellation: The synchronous operation has no suspension point and does not interpret
+     * coroutine cancellation.
      *
-     * Error Handling: No unreadable ciphertext is reused and no plaintext key is logged.
+     * Error Handling: No unreadable ciphertext is reused and no plaintext key is logged. The caller
+     * receives a typed failure instead of a partial or unauthenticated key.
      *
      * Visibility: Public override of the kernel KeyProvider contract on an internal-API class.
      *
@@ -320,6 +327,9 @@ public class AndroidKeystoreKeyProvider internal constructor(
      *
      * Testing Support: JVM fakes cover first run, reopen, recovery and failed deletion; Robolectric
      * covers the production wrapper on supported API levels.
+     *
+     * Lifecycle: The provider uses the result for one operation and keeps no key cache between
+     * calls.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -452,7 +462,15 @@ public class AndroidKeystoreKeyProvider internal constructor(
      * - KEY_BYTES and BLOB_FILE_NAME: the database key's length and the blob's file name
      * - blobFile(dataDir): the blob path under the SDK's data directory
      *
+     * Construction Rules: Kotlin initializes one process lock alongside the fixed blob metadata.
+     *
+     * Visibility: The provider exposes the blob path for wiring while keeping its synchronization
+     * lock private.
+     *
      * Threading: The constants are immutable; LOCK serialises every first run in the process.
+     *
+     * Lifecycle: The shared lock outlives individual provider instances and never holds key
+     * material.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -464,19 +482,16 @@ public class AndroidKeystoreKeyProvider internal constructor(
      * Related_tickets: N/A
      */
     public companion object {
-        /** The database key's length in bytes. */
+        /** The number of bytes required for each raw database key. */
         public const val KEY_BYTES: Int = 32
 
         /** The blob's file name under the SDK's data directory. */
         public const val BLOB_FILE_NAME: String = "keystore.bin"
 
-        /** The core-owned directories a key recovery removes. */
+        /** The directories the provider removes during permanent key recovery. */
         private val STORE_DIRECTORIES: List<String> = listOf("sdk", "recordings", "queue")
 
-        /**
-         * A process-wide lock keeps concurrent first runs from replacing the wrapping key
-         * while another provider seals and writes the database key.
-         */
+        /** The process lock serializes wrapping key creation and blob replacement. */
         private val LOCK: Any = Any()
 
         /**
@@ -490,20 +505,34 @@ public class AndroidKeystoreKeyProvider internal constructor(
          * Parameters:
          * - `dataDir`: the app-private SDK data directory chosen by ConfigPhase
          *
-         * Returns: `{dataDir}/keystore.bin`, whether or not the file already exists.
+         * Returns: `{dataDir}/keystore.bin`, whether or not the file already exists. No file is
+         * opened or created.
          *
-         * Exceptions:
-         * - None: File construction performs no I/O
+         * Exceptions: None: File construction performs no I/O. The caller supplies an existing File
+         * value.
+         *
+         * Workflow Orchestration: Take the directory selected by the host, append the fixed blob
+         * name using the File constructor and return that path. Leave directory creation, existence
+         * checks and all file reads to the provider.
+         *
+         * Error Handling: Resolving a File performs no storage access. The provider handles missing
+         * files and access failures when it opens the resulting path.
          *
          * Side Effects:
          * - None: no directory is created and no blob is read or written
          *
-         * Threading: Pure and safe to call from any thread.
+         * Threading: The caller computes the path synchronously with no disk access. Concurrent
+         * callers share only the immutable name and need no lock.
+         *
+         * Cancellation: The synchronous operation has no suspension point and does not interpret
+         * coroutine cancellation.
          *
          * Visibility: Public on the companion so KeystorePhase and tests share the same path.
          *
          * Usage Context:
          * - KeystorePhase passes the answer to the production AndroidKeystoreKeyProvider
+         *
+         * Lifecycle: The returned path remains valid as a name independently of any open file.
          *
          * Created_on: 22nd-Oct-2026
          * Created_by: Rusty
@@ -536,7 +565,7 @@ deciding when a failed open requires recovery.
 - StrongBox first, then the ordinary Keystore, reporting the fallback to a callback
 - The only code in the SDK that names android.security.keystore
 
-## Architecture Layer: infrastructure (shared capability)
+## Architecture Layer: Infrastructure (shared capability)
 ## Bounded Context: keystore
 ## Gradle Project: :sdk:shared:keystore:infrastructure
 ## Team: {team}
@@ -593,9 +622,11 @@ import android.security.keystore.StrongBoxUnavailableException
  * Failures: `unwrap` throws a `GeneralSecurityException` only when the blob cannot be opened with
  * the stored key; any other Keystore failure may pass and is an `IllegalStateException`.
  *
- * Implements: `KeyWrapper`
+ * Implements: `KeyWrapper`. The wrapper seals database keys and authenticates stored blobs using
+ * the platform key assigned to the SDK.
  *
- * Threading: Blocking Keystore calls; never invoked on the main thread.
+ * Threading: Blocking Keystore calls; never invoked on the main thread. The provider serializes
+ * access to the shared alias with its process lock.
  *
  * Responsibilities:
  * - Seal and open the database key with an AES-GCM Keystore key
@@ -620,9 +651,9 @@ import android.security.keystore.StrongBoxUnavailableException
  * Related_tickets: N/A
  */
 internal class AndroidKeystoreKeyWrapper(
-    /** Creates a replacement AES wrapping key. */
+    /** The factory that generates a replacement AES wrapping key. */
     private val freshKey: () -> SecretKey,
-    /** Loads the existing wrapping key for decryption. */
+    /** The loader that retrieves the existing wrapping key for decryption. */
     private val currentKey: () -> SecretKey,
 ) : KeyWrapper {
     /** The production wrapper over the Android Keystore alias. */
@@ -720,25 +751,48 @@ internal class AndroidKeystoreKeyWrapper(
         }
     }
 
-    /** The Keystore names and the AES-GCM sizes the wrapper uses. */
+    /**
+     * Purpose: Keep the wrapping policy local to the implementation. Key creation, lookup and
+     * authenticated encryption need the same alias, transformation and provider. Retry limits bound
+     * the wait for a newly generated key. Only the wrapper may select an alias or create and load a
+     * wrapping key. Keeping this policy next to its consumers gives tests a single definition to
+     * exercise and leaves the public configuration unchanged.
+     *
+     * Construction Rules: Kotlin initializes the companion on first use without caller arguments.
+     *
+     * Visibility: Only the wrapper may select an alias or create and load a wrapping key.
+     *
+     * Threading: Class initialization publishes the fixed values safely to concurrent callers.
+     *
+     * Lifecycle: The companion lives with its enclosing class and requires no teardown.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     private companion object {
-        /** The Android Keystore provider name. */
+        /** The platform provider that stores the wrapping key for this SDK. */
         private const val ANDROID_KEYSTORE: String = "AndroidKeyStore"
-        /** The alias of the SDK's wrapping key. */
+        /** The Keystore alias identifying the wrapping key used by this SDK. */
         private const val WRAPPING_ALIAS: String = "{project}_sdk_db_key"
-        /** The cipher transformation, AES-GCM without padding. */
+        /** The AES transformation used for authenticated encryption without extra padding. */
         private const val TRANSFORMATION: String = "AES/GCM/NoPadding"
-        /** The wrapping key size, in bits. */
+        /** The number of bits in the generated AES wrapping key. */
         private const val KEY_BITS: Int = 256
-        /** The GCM nonce size, in bytes. */
+        /** The number of bytes reserved for the leading GCM nonce. */
         private const val NONCE_BYTES: Int = 12
-        /** The GCM tag size, in bits. */
+        /** The authentication tag length in bits passed to the GCM cipher. */
         private const val TAG_BITS: Int = 128
-        /** The GCM tag size, in bytes. */
+        /** The number of authentication bytes appended to the encrypted database key. */
         private const val TAG_BYTES: Int = 16
         /** How many times a key load is tried before it fails. */
         private const val LOAD_ATTEMPTS: Int = 3
-        /** The pause between two key load attempts. */
+        /** The delay between consecutive attempts to load the stored key. */
         private const val LOAD_RETRY_MILLIS: Long = 100
 
         /** Tries StrongBox first, then the TEE, and reports one fallback. */
@@ -766,18 +820,35 @@ internal class AndroidKeystoreKeyWrapper(
          * LOAD_ATTEMPTS times because on API 30 a failed Keystore service call can look empty; a
          * short pause separates attempts and an interrupt restores the thread's interrupt status.
          *
-         * Returns: The stored SecretKey; no plaintext database key is returned or retained.
+         * Parameters: None. The stored alias selects the wrapping key.
+         *
+         * Returns: The stored SecretKey; no plaintext database key is returned or retained. The
+         * calling provider owns the returned value.
          *
          * Exceptions:
          * - `IllegalStateException` when the Keystore cannot load or the read is interrupted
          * - `KeyStoreException` when every bounded read finds no wrapping key
          *
+         * Workflow Orchestration: Open the Android Keystore and look up the configured alias.
+         * Return a usable secret key immediately. When the key has not appeared yet, pause between
+         * attempts and stop at the configured retry limit.
+         *
+         * Error Handling: Report a failed Keystore operation separately from an absent key so
+         * transient platform problems do not trigger destructive store recovery.
+         *
          * Side Effects:
          * - Reads the Android Keystore and sleeps briefly between empty reads; writes and logs none
          *
-         * Threading: Blocking and called only by the provider's off-main wrapping operation.
+         * Threading: The provider serializes blocking Keystore operations under its process lock on
+         * a worker thread. The caller must stay off the main thread.
+         *
+         * Cancellation: The synchronous operation has no suspension point and does not interpret
+         * coroutine cancellation.
          *
          * Visibility: Private inside the private companion; production construction alone calls it.
+         *
+         * Lifecycle: The provider uses the result for one operation and keeps no key cache between
+         * calls.
          *
          * Created_on: 27th-Oct-2026
          * Created_by: Rusty
@@ -847,7 +918,7 @@ buffer under its control.
 - The one seam a unit test replaces, because Robolectric has no AndroidKeyStore provider
 - No key material in a log or a public type
 
-## Architecture Layer: infrastructure (shared capability)
+## Architecture Layer: Infrastructure (shared capability)
 ## Bounded Context: keystore
 ## Gradle Project: :sdk:shared:keystore:infrastructure
 ## Team: {team}
@@ -877,7 +948,8 @@ package {project_package}.sdk.shared.keystore.infrastructure
  * one only when the blob cannot be opened with the stored key, and an `IllegalStateException` when
  * the Keystore fails in a way that may pass.
  *
- * Threading: Blocking; called once by `KeystorePhase` off the main thread.
+ * Threading: Blocking; called once by `KeystorePhase` off the main thread. The provider serializes
+ * access to the shared alias with its process lock.
  *
  * Contract Obligations:
  * - `wrap` seals the key and returns the nonce, the ciphertext and the tag in one array
@@ -912,18 +984,35 @@ internal interface KeyWrapper {
      * Parameters:
      * - `key`: the raw database key supplied by the provider
      *
-     * Returns: The wrapped blob, ready for the provider's atomic file replacement.
+     * Returns: The wrapped blob, ready for the provider's atomic file replacement. The calling
+     * provider owns the returned value.
      *
      * Exceptions:
      * - `GeneralSecurityException` when the platform refuses or returns an invalid nonce
      *
+     * Workflow Orchestration: Ask the platform for a fresh wrapping key, encrypt the supplied
+     * database key once and verify the nonce length. Prefix the authenticated ciphertext with the
+     * nonce so the provider can store the complete blob atomically.
+     *
+     * Error Handling: Propagate a generation or encryption failure to the provider. Never supply a
+     * partial blob or substitute an unencrypted database key.
+     *
      * Side Effects:
      * - Replaces the alias's wrapping key and performs one encryption; writes no blob file
      *
-     * Threading: Blocking and called off the main thread under the provider's lock.
+     * Threading: The provider serializes blocking Keystore operations under its process lock on a
+     * worker thread. The caller must stay off the main thread.
      *
      * Usage Context:
      * - AndroidKeystoreKeyProvider calls this on first run and after unreadable-blob recovery
+     *
+     * Cancellation: The synchronous operation has no suspension point and does not interpret
+     * coroutine cancellation.
+     *
+     * Visibility: Only the provider and its test doubles use this internal contract.
+     *
+     * Lifecycle: The provider uses the result for one operation and keeps no key cache between
+     * calls.
      *
      * Created_on: 27th-Oct-2026
      * Created_by: Rusty
@@ -947,19 +1036,36 @@ internal interface KeyWrapper {
      * Parameters:
      * - `wrapped`: the nonce, ciphertext and authentication tag read from the app-private blob
      *
-     * Returns: The raw 32-byte database key for the provider's single use.
+     * Returns: The raw 32-byte database key for the provider's single use. The calling provider
+     * owns the returned value.
      *
      * Exceptions:
      * - `GeneralSecurityException` when the blob is malformed or cannot be opened with the key
      * - `IllegalStateException` when the Keystore fails in a way that may pass
      *
+     * Workflow Orchestration: Split the nonce from the encrypted bytes, load the existing key and
+     * authenticate the ciphertext before returning any plaintext. Leave the blob untouched so the
+     * provider can decide whether a failed read requires recovery.
+     *
+     * Error Handling: Distinguish failed authentication from temporary Keystore problems so the
+     * provider can preserve existing data when a later attempt might succeed.
+     *
      * Side Effects:
      * - Reads the wrapping key and performs one decryption; writes no file and logs nothing
      *
-     * Threading: Blocking and called off the main thread under the provider's lock.
+     * Threading: The provider serializes blocking Keystore operations under its process lock on a
+     * worker thread. The caller must stay off the main thread.
      *
      * Usage Context:
      * - AndroidKeystoreKeyProvider calls this for an existing blob before choosing recovery
+     *
+     * Cancellation: The synchronous operation has no suspension point and does not interpret
+     * coroutine cancellation.
+     *
+     * Visibility: Only the provider and its test doubles use this internal contract.
+     *
+     * Lifecycle: The provider uses the result for one operation and keeps no key cache between
+     * calls.
      *
      * Created_on: 27th-Oct-2026
      * Created_by: Rusty

@@ -213,7 +213,9 @@ import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.AudioCap
  */
 @OptIn({Project}InternalApi::class)
 internal class AudioRecordAdapter(
+    /** The dispatcher reserved for blocking recorder setup and teardown. */
     private val io: CoroutineDispatcher,
+    /** The audio port used to open, read and release the recorder. */
     private val audio: CoroutineDispatcher,
 ) : AudioCaptureContract {
     /** Check cancellation on the dedicated thread immediately before each platform read. */
@@ -238,7 +240,9 @@ import {project_package}.sdk.lending.infrastructure.models.config.NotificationCh
 /** Use the application context and the configured SDK channels for the foreground run. */
 @OptIn({Project}InternalApi::class)
 internal class ForegroundKeepAliveAdapter(
+    /** The application context used to manage the foreground service. */
     private val context: Context,
+    /** The notification channels selected for the foreground service. */
     private val channels: NotificationChannelConfig,
 ) : ForegroundKeepAliveContract { ... }
 """
@@ -267,7 +271,7 @@ line.
 - NotificationReplyContract in :sdk:kiosk:domain, the port it implements
 - components/DeviceComponentRegistry.kt, which holds the live notifications
 
-## Architecture Layer: infrastructure. May import the Android framework, the module's application
+## Architecture Layer: Infrastructure. May import the Android framework, the module's application
 service and domain types
 and the kernel; never the api layer, the composition root or another module.
 
@@ -396,9 +400,9 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ActionOutcom
  * Related_tickets: N/A
  */
 internal class NotificationReplyAdapter(
-    /** The application context `PendingIntent.send` needs. */
+    /** The application context supplied to PendingIntent.send for delivery. */
     private val context: Context,
-    /** The send's deadline, `GESTURE_TIMEOUT_MS`. */
+    /** The maximum send duration from the gesture timeout setting. */
     private val timeoutMs: Long,
     /** The injected `SdkDispatchers.io` the blocking listener lookup runs on. */
     private val io: CoroutineDispatcher,
@@ -420,11 +424,45 @@ internal class NotificationReplyAdapter(
      * .TargetMissing)` when the notification or its reply action is gone;
      * `Outcome.Err(PortError.TimedOut)` or `.Denied` when the platform refuses the send.
      *
+     * Exceptions: Cancellation propagates outside the bounded reply operation.
+     *
+     * Side Effects: A successful send delivers the approved text to the posting application.
+     *
+     * Preconditions: The caller supplies an approved reply and notification key.
+     *
+     * Postconditions: A missing target receives no reply or replacement action.
+     *
+     * Threading: The blocking notification lookup runs on the injected IO dispatcher before
+     * sending.
+     *
+     * Api Level: RemoteInput is available on every supported Android API level.
+     *
+     * Platform Policy: Only the notification reply action may deliver the approved text.
+     *
+     * Foreign Side: The adapter reads the live action and fires its PendingIntent.
+     *
      * Cancellation: Cancellation and the deadline stop delivery before `send`: the lookup's result
      * is dropped when the caller is cancelled or the deadline passes while it runs, and
      * `ensureActive` is checked immediately before `PendingIntent.send`, so a late reply is never
      * sent. They do not abort a send already in flight: the binder transaction runs to completion
      * and is not rolled back.
+     *
+     * Error Handling: Report TargetMissing for an absent action and map platform failures to port
+     * errors.
+     *
+     * Performance: One timeout bounds lookup and reply preparation.
+     *
+     * Visibility: The kiosk controller reaches the override through NotificationReplyContract.
+     *
+     * Concurrency: Each send owns its intent and result bundle.
+     *
+     * Usage Context: The controller supplies the selected notification and approved reply.
+     *
+     * Testing Support: Remove the notification before sending and assert TargetMissing.
+     *
+     * Related: DeviceComponentRegistry resolves the current notification by its key.
+     *
+     * Examples: Use adapter.send(key, text) after the user approves the reply.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -498,7 +536,7 @@ finally, so no platform object crosses the bridge or leaks.
 - services/factories/DeviceFactory.kt, whose screen reader and gesture delegates call it
 - ScreenTree and UiNode in :sdk:shared:core:domain, the values it builds
 
-## Architecture Layer: infrastructure. May import the Android framework, the module's application
+## Architecture Layer: Infrastructure. May import the Android framework, the module's application
 service and domain types
 and the kernel; never the api layer, the composition root or another module.
 
@@ -618,18 +656,20 @@ internal object TreeCopier {
      *
      * Parameters: root is caller owned. maxNodes and maxDepth cap the traversal.
      *
-     * Returns: ScreenTree with bounded nodes and child indices.
+     * Returns: ScreenTree with bounded nodes and child indices. The caller can use the result
+     * immediately.
      *
      * Exceptions: Unexpected defects propagate to the caller. Normal outcomes follow the return
      * contract.
      *
-     * Side Effects: Acquires and releases child handles.
+     * Side Effects: Acquires and releases child handles. No separate history is written to storage.
      *
      * Preconditions: The caller owns a live root.
      *
      * Postconditions: The caller still owns the root and the result contains no live nodes.
      *
-     * Threading: Access nodes on main.
+     * Threading: Access nodes on main. The caller must respect the owning component’s dispatcher
+     * during access.
      *
      * Api Level: This operation introduces no additional API level requirement beyond its
      * enclosing type.
@@ -653,9 +693,9 @@ internal object TreeCopier {
      *
      * Testing Support: Test empty limits and secret fields.
      *
-     * Related: TreeCopier.release.
+     * Related: TreeCopier.release. The caller owns the corresponding device operation.
      *
-     * Examples: TreeCopier.copy(root, maxNodes, maxDepth)
+     * Examples: Use TreeCopier.copy(root, maxNodes, maxDepth) in the calling device workflow.
      *
      * Created_on: 15th-Dec-2026
      * Created_by: Rusty
@@ -693,13 +733,15 @@ internal object TreeCopier {
      * Exceptions: Unexpected defects propagate to the caller. Normal outcomes follow the return
      * contract.
      *
-     * Side Effects: May perform one click. Releases acquired children.
+     * Side Effects: May perform one click. Releases acquired children. No separate history is
+     * written to storage.
      *
      * Preconditions: The expected node comes from a previous copy.
      *
      * Postconditions: No click is sent when the live shape differs.
      *
-     * Threading: Run on main for the entire traversal.
+     * Threading: Run on main for the entire traversal. The caller must respect the owning
+     * component’s dispatcher during access.
      *
      * Api Level: This operation introduces no additional API level requirement beyond its
      * enclosing type.
@@ -723,9 +765,11 @@ internal object TreeCopier {
      *
      * Testing Support: Move the target or disable it before clicking.
      *
-     * Related: TreeCopier.copy and NodeTreeReaderAdapter.tap.
+     * Related: TreeCopier.copy and NodeTreeReaderAdapter.tap. The caller owns the corresponding
+     * device operation.
      *
-     * Examples: TreeCopier.click(root, expected, maxNodes, maxDepth)
+     * Examples: Use TreeCopier.click(root, expected, maxNodes, maxDepth) in the calling device
+     * workflow.
      *
      * Created_on: 15th-Dec-2026
      * Created_by: Rusty
@@ -823,7 +867,8 @@ internal object TreeCopier {
      *
      * Postconditions: The caller holds no further reference it may use.
      *
-     * Threading: Call it on main; it neither suspends nor locks.
+     * Threading: Call it on main; it neither suspends nor locks. The caller must respect the owning
+     * component’s dispatcher during access.
      *
      * Api Level: Recycles only below API 33 (`TIRAMISU`); from API 33 it does nothing.
      *

@@ -169,7 +169,7 @@ type, because PermissionWatchService in the entry module does the probing.
 - The current snapshot, so a caller can name the missing permission to the user
 - No platform type: the implementing module probes the system, the gate stays domain-only
 
-## Architecture Layer: domain
+## Architecture Layer: Domain
 ## Bounded Context: shared (gate)
 ## Gradle Project: :sdk:shared:gate:domain
 ## Team: {team}
@@ -215,6 +215,9 @@ import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSn
  * - `check` reads the live platform state on every call; it never serves a cached grant
  * - The returned snapshot is taken at one instant, so two questions in one step agree
  * - A probe failure is a `PortError`, never `PermissionState.Denied`
+ *
+ * Implements: PermissionWatchService in entry must read live grants and delegate run admission to
+ * the entry specification.
  *
  * Implementation Responsibilities:
  * - `PermissionWatchService` in `:sdk:entry:application` is the only implementation
@@ -271,8 +274,8 @@ public interface PermissionGateContract {
      * Validation: No input validation: every `PermissionKind` is a valid question A probe that
      * cannot run answers `PortError.Unavailable`; a refused probe answers `PortError.Denied`
      *
-     * Exceptions:
-     * - None for an expected failure: a probe failure is an `Err`; only cancellation propagates
+     * Exceptions: None for an expected failure: a probe failure is an `Err`; only cancellation
+     * propagates. Callers must preserve this distinction when handling the result.
      *
      * Side Effects:
      * - None on the device: it only reads platform state and changes no permission or setting
@@ -312,24 +315,30 @@ public interface PermissionGateContract {
      * admission. Only a successful answer with no failed clause permits a run. This boundary
      * keeps the caller independent of the platform implementation.
      *
-     * Parameters: `consentGate: ConsentGateContract` supplied by StartRunHandler for this
-     * request.
+     * Parameters: `consentGate: ConsentGateContract` supplied by StartRunHandler for this request.
+     * The caller supplies the complete typed value.
      *
      * Returns: Ok(null) for admission, Ok(RunRefusal) for an unmet clause or Err(PortError) on
-     * probe failure.
+     * probe failure. The result belongs to this invocation and does not predict the outcome of a
+     * later request.
      *
      * Behaviour: Ask entry's RunGateService to evaluate device requirements and consult the
-     * supplied gate for the required purposes.
+     * supplied gate for the required purposes. A failed probe ends the evaluation before the caller
+     * can mistake a missing answer for permission to proceed.
      *
-     * Business Rules: Use the entry specification to select the first failed clause and retain
-     * the complete missing purpose set.
+     * Business Rules: Use the entry specification to select the first failed clause and retain the
+     * complete missing purpose set. The implementation must respect the original request and cannot
+     * substitute a different target or broaden its scope.
      *
-     * Validation: Check the configured permissions, conflicting host and required consent.
+     * Validation: Check the configured permissions, conflicting host and required consent. The
+     * implementation checks these conditions for this invocation and cannot reuse the successful
+     * result of an earlier request.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: Reads current access without requesting a grant.
+     * Side Effects: Reads current access without requesting a grant. The operation keeps no
+     * separate history of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The caller supplies the graph’s consent gate.
@@ -358,16 +367,51 @@ public interface PermissionGateContract {
      */
     public suspend fun checkRun(consentGate: ConsentGateContract): Outcome<RunRefusal?, PortError>
 
-    /** The cross-module projection of the entry specification's refusal. */
+    /**
+     * Purpose: Describes the first unmet condition in the entry specification using values that
+     * both the entry and lending modules can name. A successful probe can still reject a run. This
+     * result lets the caller distinguish a missing permission from a competing host or a missing
+     * consent grant and present the relevant next step to the user. A platform failure follows the
+     * separate PortError path. Keeping the refusal on the shared contract also lets tests exercise
+     * each decision without creating an Android service or importing the entry implementation.
+     *
+     * Entries: PermissionMissing identifies the access, HostConflict identifies the other package
+     * and ConsentRequired carries every outstanding purpose.
+     *
+     * Mapping: The entry service projects its first failed clause into this vocabulary. The handler
+     * uses the matching payload to explain why admission stopped.
+     *
+     * Recovery: Obtain the required grant or resolve the conflict before asking the gate again.
+     *
+     * Threading: The probe returns a value to the caller without retaining a live platform handle.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public sealed interface RunRefusal {
-        /** The required grant to request. */
-        public data class PermissionMissing(public val kind: PermissionKind) : RunRefusal
+        /** The gate identified a required permission the host still needs to request. */
+        public data class PermissionMissing(
+            /** The permission the caller must request before retrying run admission. */
+            public val kind: PermissionKind,
+        ) : RunRefusal
 
-        /** The other host holding the role. */
-        public data class HostConflict(public val packageName: String) : RunRefusal
+        /** Another host currently holds the role required to admit this run. */
+        public data class HostConflict(
+            /** The package holding the role required by the requesting host. */
+            public val packageName: String,
+        ) : RunRefusal
 
-        /** All required purposes without current consent. */
-        public data class ConsentRequired(public val purposes: Set<SharingPurpose>) : RunRefusal
+        /** The gate found one or more purposes without current consent. */
+        public data class ConsentRequired(
+            /** All purposes still missing a current grant for this run. */
+            public val purposes: Set<SharingPurpose>,
+        ) : RunRefusal
     }
 }
 """
@@ -394,7 +438,7 @@ implementation reads the recorded consent and never grants a purpose itself.
   check for missing purposes and isGranted for one
 - The second gate a run asks before startRun, beside the permission gate
 
-## Architecture Layer: domain
+## Architecture Layer: Domain
 ## Bounded Context: shared:gate
 ## Gradle Project: :sdk:shared:gate:domain
 ## Team: {team}
@@ -429,23 +473,28 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * - check(purposes): Ok with all missing purposes, or Err for a failed read
  * - isGranted(purpose): one purpose as a Boolean
  *
- * Threading: Main-safe suspend members; a cancelled caller abandons only that call.
+ * Threading: Main-safe suspend members; a cancelled caller abandons only that call. Each
+ * implementation owns the dispatch needed to access its dependencies safely.
  *
- * Business Rules:
- * - A run starts only when the user granted every purpose it needs
- * - A withdrawn consent blocks the next run at once
+ * Business Rules: A run starts only when the user granted every purpose it needs; A withdrawn
+ * consent blocks the next run at once. A grant for a previous notice version cannot authorize an
+ * operation that requires the current version.
  *
- * Contract Guarantees:
- * - `check` answers the purposes still missing, never throws
- * - `isGranted` is the passive relay shortcut. It applies the same checks as `check`.
+ * Contract Guarantees: `check` answers the purposes still missing, never throws; `isGranted` is the
+ * passive relay shortcut. It applies the same checks as `check`. The caller receives a domain
+ * answer without retaining a reference to the implementation or depending on its private state.
  *
- * Implementation Responsibilities:
- * - Read the user's current ConsentState
- * - Treat an unknown purpose as not granted
+ * Implements: ConsentService in entry must check recorded grants against the current notice
+ * versions and exclude withdrawn or unknown purposes from every answer.
  *
- * Usage Context:
- * - StartRunHandler, before startRun
- * - FakeConsentGate in tests
+ * Implementation Responsibilities: Read the user's current ConsentState; Treat an unknown purpose
+ * as not granted. The selected implementation must check recorded grants against the current notice
+ * versions and exclude withdrawn or unknown purposes from every answer. Every caller relies on this
+ * guarantee.
+ *
+ * Usage Context: The runtime supplies this port to the run gate, capture service and call screening
+ * relay so callers can check recorded grants against the current notice versions and exclude
+ * withdrawn or unknown purposes from every answer through a single injected dependency.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -465,22 +514,29 @@ public interface ConsentGateContract {
      * Capture needs a generation for each admitted purpose to distinguish those events. This
      * boundary keeps the caller independent of the platform implementation.
      *
-     * Parameters: `purposes: Set<SharingPurpose>` supplied by CaptureService for this request.
+     * Parameters: `purposes: Set<SharingPurpose>` supplied by CaptureService for this request. The
+     * caller supplies the complete typed value.
      *
-     * Returns: Ok with the valid generation map or Err with the read failure.
+     * Returns: Ok with the valid generation map or Err with the read failure. The result belongs to
+     * this invocation and does not predict the outcome of a later request.
      *
      * Behaviour: Obtain one consent snapshot and retain only valid requested grants with their
-     * original generations.
+     * original generations. Keep the generation attached to each valid purpose so a later
+     * withdrawal can identify the sessions admitted under that grant.
      *
-     * Business Rules: Notice versions are compared against current handshake facts. A missing
-     * entry gives no authority to proceed.
+     * Business Rules: Notice versions are compared against current handshake facts. A missing entry
+     * gives no authority to proceed. The implementation must respect the original request and
+     * cannot substitute a different target or broaden its scope.
      *
-     * Validation: Exclude absent, unknown, withdrawn and stale grants.
+     * Validation: Exclude absent, unknown, withdrawn and stale grants. The implementation checks
+     * these conditions for this invocation and cannot reuse the successful result of an earlier
+     * request.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: Reads consent without changing the recorded decisions.
+     * Side Effects: Reads consent without changing the recorded decisions. The operation keeps no
+     * separate history of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The requested set belongs to one admission attempt.
@@ -521,19 +577,26 @@ public interface ConsentGateContract {
      *
      * Parameters: `purposes: Set<SharingPurpose>` supplied by the run gate for this request.
      *
-     * Returns: Ok with the full missing set or Err with the original read failure.
+     * Returns: Ok with the full missing set or Err with the original read failure. The result
+     * belongs to this invocation and does not predict the outcome of a later request.
      *
      * Behaviour: Read the valid grant generations once and subtract their keys from the requested
-     * set.
+     * set. Compute the difference from the requested set only after a successful read, preserving
+     * every missing purpose for the refusal.
      *
-     * Business Rules: An unknown purpose cannot appear among the accepted generation keys.
+     * Business Rules: An unknown purpose cannot appear among the accepted generation keys. The
+     * implementation must respect the original request and cannot substitute a different target or
+     * broaden its scope.
      *
-     * Validation: Use grants current against the handshake notice versions.
+     * Validation: Use grants current against the handshake notice versions. The implementation
+     * checks these conditions for this invocation and cannot reuse the successful result of an
+     * earlier request.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: Reads consent without changing any grant.
+     * Side Effects: Reads consent without changing any grant. The operation keeps no separate
+     * history of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The requested set stays unchanged.
@@ -579,19 +642,26 @@ public interface ConsentGateContract {
      *
      * Parameters: `purpose: SharingPurpose` supplied by the screening relay for this request.
      *
-     * Returns: True for a current grant and false for every refusal or read failure.
+     * Returns: True for a current grant and false for every refusal or read failure. The result
+     * belongs to this invocation and does not predict the outcome of a later request.
      *
      * Behaviour: Read current consent for the supplied purpose and return a positive answer only
-     * for a valid grant.
+     * for a valid grant. Only a current grant permits screening. A failed lookup must never
+     * authorize disclosure of the incoming call.
      *
-     * Business Rules: A read failure must follow the same local denial path as a missing grant.
+     * Business Rules: A read failure must follow the same local denial path as a missing grant. The
+     * implementation must respect the original request and cannot substitute a different target or
+     * broaden its scope.
      *
-     * Validation: Reject unknown, missing, withdrawn and stale grants.
+     * Validation: Reject unknown, missing, withdrawn and stale grants. The implementation checks
+     * these conditions for this invocation and cannot reuse the successful result of an earlier
+     * request.
      *
      * Exceptions: Read errors produce false. A cancellation still propagates to the calling
-     * coroutine.
+     * coroutine. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: Reads the current grant without recording a decision.
+     * Side Effects: Reads the current grant without recording a decision. The operation keeps no
+     * separate history of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The caller knows the exact purpose.

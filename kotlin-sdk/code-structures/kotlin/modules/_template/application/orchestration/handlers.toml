@@ -193,7 +193,7 @@ It keeps no state between calls.
 - Both gates asked before the core is called, so a refusal costs no network call
 - A RunStartedDto carrying the correlation id the core used
 
-## Architecture Layer: application
+## Architecture Layer: Application
 ## Bounded Context: lending
 ## Gradle Project: :sdk:lending:application
 ## Team: {team}
@@ -283,9 +283,9 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class StartRunHandler(
-    /** The core the run starts in. */
+    /** The core port that receives the validated run request. */
     private val core: CirculationCoreContract,
-    /** The gate that checks the run's permissions. */
+    /** The gate that checks permissions before the run starts. */
     private val permissionGate: PermissionGateContract,
     /** The gate that checks the run's sharing purposes. */
     private val consentGate: ConsentGateContract,
@@ -315,8 +315,9 @@ public class StartRunHandler(
      * exactly the value the rule accepted.
      *
      * Workflow Orchestration: Validate, build the goal, ask `permissionGate.checkRun(consentGate)`,
-     * call `core.startRun(goal.value, command.correlationId)` and map with `RunStartedMapper`.
-     * Each step runs only after an `Ok`. No step is retried.
+     * call `core.startRun(goal.value, command.correlationId)` and map with `RunStartedMapper`. Each
+     * step runs only after an `Ok`. No step is retried. Stop at the first refusal and never issue a
+     * second core request.
      *
      * Error Handling: The chain short-circuits on the first `Err`, and each layer's error is
      * converted once with `ApplicationError.from`, keeping its registry code.
@@ -414,8 +415,11 @@ import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.Ca
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class StartVoiceNoteHandler(
+    /** The injected core contract used to reach the active session. */
     private val core: CirculationCoreContract,
+    /** The capture owner that coordinates admission, recording and resource cleanup. */
     private val captureControl: CaptureControlContract,
+    /** The shared mutex that serializes capture commands across both recording modes. */
     private val captureLock: kotlinx.coroutines.sync.Mutex,
 ) {
     /** The product's fixed kind for this operation. */
@@ -433,8 +437,11 @@ public class StartVoiceNoteHandler(
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class StopVoiceNoteHandler(
+    /** The injected core contract used to reach the active session. */
     private val core: CirculationCoreContract,
+    /** The capture owner that coordinates admission, recording and resource cleanup. */
     private val captureControl: CaptureControlContract,
+    /** The shared mutex that serializes capture commands across both recording modes. */
     private val captureLock: kotlinx.coroutines.sync.Mutex,
 ) { ... }
 
@@ -443,8 +450,11 @@ public class StopVoiceNoteHandler(
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class StartRecordingHandler(
+    /** The injected core contract used to reach the active session. */
     private val core: CirculationCoreContract,
+    /** The capture owner that coordinates admission, recording and resource cleanup. */
     private val captureControl: CaptureControlContract,
+    /** The shared mutex that serializes capture commands across both recording modes. */
     private val captureLock: kotlinx.coroutines.sync.Mutex,
 ) {
     /** The product's fixed kind for this operation. */
@@ -462,8 +472,11 @@ public class StartRecordingHandler(
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class StopRecordingHandler(
+    /** The injected core contract used to reach the active session. */
     private val core: CirculationCoreContract,
+    /** The capture owner that coordinates admission, recording and resource cleanup. */
     private val captureControl: CaptureControlContract,
+    /** The shared mutex that serializes capture commands across both recording modes. */
     private val captureLock: kotlinx.coroutines.sync.Mutex,
 ) { ... }
 """
@@ -561,9 +574,10 @@ owns no business rule and keeps no state between calls; its body is the generate
 template. A test drives it with the scriptable core fake.
 
 ## Provides
-- CancelTaskHandler in :sdk:lending:application
+CancelTaskHandler in :sdk:lending:application. The surface calls this handler with the selected task
+identifier.
 
-## Architecture Layer: application
+## Architecture Layer: Application
 ## Bounded Context: lending
 ## Gradle Project: :sdk:lending:application
 ## Team: {team}
@@ -600,7 +614,8 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
  *
  * Business Rules: none of its own: the core decides whether the task can still be cancelled.
  *
- * Threading: Main-safe suspend operation; it keeps no state between calls.
+ * Threading: Main-safe suspend operation; it keeps no state between calls. The adapter owns any
+ * dispatcher change for the core operation. The handler never holds a monitor while waiting.
  *
  * Responsibilities:
  * - Validate the command
@@ -611,10 +626,12 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
  * - `core`: the CirculationCoreContract the cancel goes through
  *
  * Workflow Description: `handle` validates the CancelTaskCommand, calls the core's cancel for its
- * loan and returns Ok, or the mapped ApplicationError.
+ * loan and returns Ok, or the mapped ApplicationError. A rejected command stops here without
+ * invoking the core or changing the current task.
  *
  * Error Handling: A refused command is ApplicationError.Validation; a core failure is
- * ApplicationError.Core; nothing is thrown.
+ * ApplicationError.Core; nothing is thrown. The surface receives the failure without a second
+ * conversion in this handler.
  *
  * Cancellation: Cooperative: the handler suspends only inside the core call, so a cancelled caller
  * stops there and the cancellation propagates unwrapped.
@@ -634,7 +651,7 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class CancelTaskHandler(
-    /** The CirculationCoreContract the cancel goes through. */
+    /** The core contract that receives the task cancellation request. */
     private val core: CirculationCoreContract,
 ) {
     /**
@@ -646,23 +663,26 @@ public class CancelTaskHandler(
      *
      * Parameters: `command: CancelTaskCommand` identifies the loan whose task the host selected.
      *
-     * Returns: Ok(Unit) on successful cancellation or Err with the mapped ApplicationError.
+     * Returns: Ok(Unit) on successful cancellation or Err with the mapped ApplicationError. No
+     * local task state is returned.
      *
      * Exceptions: Expected failures are typed. Coroutine cancellation propagates to the caller.
      *
-     * Input Validation: Validate the command before issuing any cancellation request.
+     * Input Validation: Validate the command before issuing any cancellation request. The typed
+     * identifier already represents the selected loan and needs no second parsing step.
      *
-     * Workflow Orchestration:
-     * 1. Check the command.
-     * 2. Ask the core to cancel the named task once.
-     * 3. Return success or map the refusal with its registry code.
+     * Workflow Orchestration: 1. Check the command. 2. Ask the core to cancel the named task once.
+     * 3. Return success or map the refusal with its registry code. Stop at the first refusal and
+     * never issue a second core request.
      *
      * Error Handling: Stop at the first refusal and retain the original code through the
-     * application mapping.
+     * application mapping. The surface receives the failure without a second conversion in this
+     * handler.
      *
      * Side Effects: A successful request cancels work in the core.
      *
-     * Threading: The caller suspends for the core response without blocking the calling thread.
+     * Threading: The caller suspends for the core response without blocking the calling thread. The
+     * adapter owns any dispatcher change for the core operation.
      *
      * Cancellation: Cancelling the coroutine abandons the wait and cannot undo an accepted
      * request.

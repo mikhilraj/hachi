@@ -363,7 +363,7 @@ shares one lookup.
 - `VersionCatalog.requiredVersion(alias)` and `VersionCatalog.requiredLibrary(alias)`: the
   catalog lookups that name a missing row
 
-## Architecture Layer: build logic
+## Architecture Layer: Composition Root
 ## Bounded Context: sdk (convention)
 ## Gradle Project: :build-logic:convention
 ## Team: {team}
@@ -396,10 +396,7 @@ private const val CATALOG: String = "android/gradle/libs.versions.toml"
 internal const val COROUTINES_INHERITANCE_OPT_IN: String =
     "kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi"
 
-/**
- * Resolves the shared `libs` catalog during project configuration. A missing catalog fails the
- * build at lookup, and each read uses the project's current VersionCatalogsExtension.
- */
+/** The project's current libs catalog, required during Gradle configuration. */
 internal val Project.libs: VersionCatalog
     get() = extensions
         .getByType(VersionCatalogsExtension::class.java)
@@ -413,6 +410,9 @@ internal val Project.libs: VersionCatalog
  * same `GradleException` style as the plugins' other checks. Consumers can then select a
  * toolchain without duplicating the catalog pin.
  *
+ * Signature: Internal VersionCatalog extension requiredVersion takes a String alias and returns the
+ * required version as a String.
+ *
  * Parameters:
  * - `alias`: the `[versions]` key of android/gradle/libs.versions.toml, such as `jvmTarget`
  *
@@ -420,6 +420,10 @@ internal val Project.libs: VersionCatalog
  *
  * Exceptions:
  * - `GradleException` naming the alias when the catalog has no such `[versions]` row
+ *
+ * Mapping: Read requiredVersion from the constraint returned by findVersion.
+ *
+ * Side Effects: The lookup leaves the catalog and project configuration unchanged.
  *
  * Threading: Read during Gradle configuration on the target project's configuration thread.
  *
@@ -446,6 +450,9 @@ internal fun VersionCatalog.requiredVersion(alias: String): String = findVersion
  * an anonymous `NoSuchElementException`. The caller can attach the provider to a configuration
  * and leave dependency resolution to Gradle.
  *
+ * Signature: Internal VersionCatalog extension requiredLibrary takes a String alias and returns a
+ * Provider of MinimalExternalModuleDependency.
+ *
  * Parameters:
  * - `alias`: the `[libraries]` key of android/gradle/libs.versions.toml, such as `junit4`
  *
@@ -453,6 +460,10 @@ internal fun VersionCatalog.requiredVersion(alias: String): String = findVersion
  *
  * Exceptions:
  * - `GradleException` naming the alias when the catalog has no such `[libraries]` row
+ *
+ * Mapping: Return the provider from findLibrary without resolving its dependency.
+ *
+ * Side Effects: The lookup leaves the catalog and project configuration unchanged.
  *
  * Threading: Read during Gradle configuration on the target project's configuration thread.
  *
@@ -486,7 +497,7 @@ no dependency and chooses no SDK level, and a JVM project never calls it.
 - `RobolectricTestHome.configure(project)`: a per-project test home and local Maven repository
 - The optional `robolectricOfflineDir` switch to Robolectric's offline android-all jars
 
-## Architecture Layer: build logic
+## Architecture Layer: Composition Root
 ## Bounded Context: sdk (convention)
 ## Gradle Project: :build-logic:convention
 ## Team: {team}
@@ -556,7 +567,8 @@ public object RobolectricTestHome {
      * Parameters:
      * - `target`: the Android library or fixture application project to configure
      *
-     * Returns: Unit; the Test tasks carry the resulting system properties.
+     * Returns: Unit; the Test tasks carry the resulting system properties. No separate result needs
+     * to be collected.
      *
      * Exceptions:
      * - `IllegalArgumentException` for a relative offline path during configuration or a
@@ -575,9 +587,11 @@ public object RobolectricTestHome {
      *   immediately before a test runs
      *
      * Threading: Configuration is on the Gradle configuration thread; directory creation and
-     * validation occur on the Test task's execution thread.
+     * validation occur on the Test task's execution thread. No work is dispatched to a background
+     * coroutine.
      *
-     * Cancellation: Gradle controls task cancellation. Configuration starts no background work.
+     * Cancellation: Gradle controls task cancellation. Configuration starts no background work. The
+     * operation starts no background coroutine.
      *
      * Visibility: Public so the Android and fixture convention plugins share this one policy.
      *
@@ -634,7 +648,7 @@ adds no library a project did not declare and makes no publishing or firewall de
 - The shared jvmToolchain and jvmTarget, read from the catalog, plus sources jar
 - JUnit 5 on the test task, with the catalog's matching JUnit Platform launcher on testRuntimeOnly
 
-## Architecture Layer: build logic
+## Architecture Layer: Composition Root
 ## Bounded Context: sdk (convention)
 ## Gradle Project: :build-logic:convention
 ## Team: {team}
@@ -676,6 +690,10 @@ import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
  *
  * Properties:
  * - None: the plugin is stateless; every value comes from the catalog when apply runs
+ *
+ * Workflow Description: Apply the JVM conventions and enable dependency locking before setting the
+ * Kotlin toolchain. Configure the test runner and its dependencies from the shared catalog for each
+ * project.
  *
  * Threading: Gradle calls apply on its configuration thread, once per project; every check the
  * plugin registers runs later on a Gradle worker during task execution, never at configuration
@@ -755,7 +773,7 @@ gets a BuildConfig field, the SDK version, read from the catalog.
 - BuildConfig.SDK_VERSION on :sdk:runtime only, from the catalog's sdk row the build publishes
 - JUnit 4 + Robolectric for unit tests, consumer rules where a module has them
 
-## Architecture Layer: build logic
+## Architecture Layer: Composition Root
 ## Bounded Context: sdk (convention)
 ## Gradle Project: :build-logic:convention
 ## Team: {team}
@@ -796,10 +814,15 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
  * Properties:
  * - None: the plugin is stateless; every pin comes from the catalog when apply runs
  *
+ * Workflow Description: Apply the Android library plugin, configure the common SDK levels and
+ * register the release variant. Use the shared test dependencies so each library receives the same
+ * unit test configuration.
+ *
  * Threading: Gradle calls apply on the configuration thread once per project; tests and other
  * registered work run later on their Gradle workers.
  *
- * Lifecycle: One plugin instance per applying project, with no state retained between builds.
+ * Lifecycle: One plugin instance per applying project, with no state retained between builds. No
+ * reference to a previous invocation is needed after completion.
  *
  * Error Handling: Missing catalog rows fail configuration with the alias named; an unsupported
  * project path derives a deterministic namespace rather than silently using the host package.
@@ -908,7 +931,7 @@ and fails on any difference from the committed files, so drift never ships.
   loadable, page-aligned ELF for every packaged .so, JNA's included
 - checkBindingsDrift: regenerates the Kotlin bindings under build/ and diffs the committed ones
 
-## Architecture Layer: build logic
+## Architecture Layer: Composition Root
 ## Bounded Context: sdk (convention)
 ## Gradle Project: :build-logic:convention
 ## Team: {team}
@@ -963,6 +986,10 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
  * Properties:
  * - None: the plugin is stateless; the artefacts file, jniLibs and the resolved AARs are task
  *   inputs
+ *
+ * Workflow Description: Configure the generated binding project, then register the native library
+ * checks against the budgeted architectures. Check packaged libraries as well as dependencies so
+ * the published artifact obeys the same limits.
  *
  * Threading: Gradle calls apply on its configuration thread, once per project; every check the
  * plugin registers runs later on a Gradle worker during task execution, never at configuration
@@ -1095,22 +1122,15 @@ private const val PHDR64_BYTES: Int = 56
 /** The size of one ELF32 program header entry. */
 private const val PHDR32_BYTES: Int = 32
 
-/**
- * Exclude these dependency ABIs from packaging and native checks. JNA ships all four.
- * The fixture repeats the exclusions because library filters do not propagate to hosts.
- */
+/** JNA targets excluded by both the library and fixture packaging checks. */
 internal val STRIPPED_ABIS: Set<String> = setOf("armeabi", "mips", "mips64", "x86")
 
-/**
- * The ABIs that have a core library, the keys of so_size_budget_bytes: the host filter the fixture
- * plugin sets as abiFilters. checkNativeLibraries fails when the budget table names other ABIs.
- */
+/** Core ABIs used by the fixture filters and checked against the size budget. */
 internal val BUDGETED_ABIS: Set<String> = setOf("arm64-v8a", "armeabi-v7a", "x86_64")
 
 /**
- * Every size, ABI, ELF or alignment failure of the packaged native libraries against the per-ABI
- * budget and page size of `generated/artefacts.toml`, skipping a `stripped` ABI, and a budget table
- * whose ABIs differ from the host filter BUDGETED_ABIS; empty on a pass.
+ * Check packaged ABIs, size budgets and ELF alignment, skipping stripped targets. Return an empty
+ * list when all checks pass.
  */
 private fun nativeLibraryFailures(
     artefacts: String,
@@ -1266,7 +1286,7 @@ declaration carrying the SDK's internal-API marker, so internal declarations nev
   with @{Project}InternalApi declarations excluded from the dump
 - No signing and no BOM yet
 
-## Architecture Layer: build logic
+## Architecture Layer: Composition Root
 ## Bounded Context: sdk (convention)
 ## Gradle Project: :build-logic:convention
 ## Team: {team}
@@ -1325,6 +1345,10 @@ import org.jetbrains.kotlin.gradle.dsl.abi.ExperimentalAbiValidation
  * Properties:
  * - None: the plugin is stateless; the version, the POM values and the ABI filters are read when
  *   apply runs
+ *
+ * Workflow Description: Derive the artifact identifier from the project path and assemble the
+ * release publication. Read the required project metadata and configure binary compatibility checks
+ * for the public projects.
  *
  * Threading: Gradle calls apply on its configuration thread, once per project; every check the
  * plugin registers runs later on a Gradle worker during task execution, never at configuration
@@ -1533,7 +1557,7 @@ check enforces the layer table and the shared-path rule. It changes no dependenc
 - checkLayerEdges: every project edge is in the §3.1 table, and every code-bearing or
   depended-on :sdk:shared: project ends in a layer
 
-## Architecture Layer: build logic
+## Architecture Layer: Composition Root
 ## Bounded Context: sdk (convention)
 ## Gradle Project: :build-logic:convention
 ## Team: {team}
@@ -1595,6 +1619,10 @@ import org.gradle.api.provider.Provider
  * Properties:
  * - None: the recorded dependencies, the catalog and the Android flag are providers read when the
  *   tasks run
+ *
+ * Workflow Description: Collect declared dependency edges and their owning configurations. Register
+ * separate checks for dependency ownership and layer boundaries so an invalid edge can be traced to
+ * the project that declared it.
  *
  * Threading: Gradle calls apply on its configuration thread, once per project; every check the
  * plugin registers runs later on a Gradle worker during task execution, never at configuration
@@ -1685,7 +1713,7 @@ private const val KEYSTORE_OWNER: String = ":sdk:shared:keystore:infrastructure"
 private const val FIXTURE: String = ":sdk:fixture"
 /** The path prefix of the shared observability projects. */
 private const val OBSERVABILITY: String = ":sdk:shared:observability:"
-/** The observability project that owns SdkLog. */
+/** The observability project that owns the shared SdkLog facade. */
 private const val OBSERVABILITY_APPLICATION: String = ":sdk:shared:observability:application"
 /** The four layer names a module project path may end in. */
 private val LAYERS: Set<String> = setOf("domain", "application", "infrastructure", "api")
@@ -1699,14 +1727,12 @@ private val PLATFORM_STD: Set<String> = setOf(
     "androidx.annotation:annotation",
     "androidx.core:core-ktx",
 )
-/** The libraries that need an Android project. */
+/** Dependencies that require an Android project for their platform APIs. */
 private val ANDROID_ONLY: Set<String> = setOf("org.jetbrains.kotlinx:kotlinx-coroutines-android")
 
 /**
- * Project inputs record configuration, kind, path, test status, compile exposure and
- * outgoing consumability.
- * Library and local inputs use
- * `configuration|module|g:a` or `configuration|files|local`. Only libraries skip duplicate checks.
+ * Record project edges with their test and exposure flags, plus module and file coordinates. Only
+ * library inputs skip duplicate checks.
  */
 private fun declaredDependencies(project: Project, android: Boolean): List<String> {
     val entries: List<Pair<String, String>> = project.configurations
@@ -1824,6 +1850,21 @@ private fun ownerFailures(
  * The class has no behaviour; it only carries the parse. The firewall uses these records when
  * checking a project's direct dependencies.
  *
+ * Responsibilities: Carry the parsed owner rows and the exceptions table to validation.
+ *
+ * Properties: Owners retain file order and exceptions retain their typed values.
+ *
+ * Threading: The configuration thread owns the reader and its tables throughout one check. It never
+ * shares a mutable cursor across projects.
+ *
+ * Lifecycle: One check parses one file. The task releases the input and its tables after evaluating
+ * the dependency rules.
+ *
+ * Error Handling: The reader rejects malformed tables before validation. A missing optional section
+ * contributes an empty collection to the result.
+ *
+ * Usage Context: The convention plugin validates dependency ownership from these tables.
+ *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
  * Updated_on: 9th-Dec-2026
@@ -1836,7 +1877,7 @@ private fun ownerFailures(
 private class OwnerTables(
     /** Every `[[owner]]` row, as typed values in file order. */
     val owners: List<Map<String, OwnerValue>>,
-    /** The `[exceptions]` table, as typed values. */
+    /** Typed values supplied by the dependency owner's exceptions table. */
     val exceptions: Map<String, OwnerValue>,
 )
 
@@ -1850,6 +1891,16 @@ private class OwnerTables(
  * Only `Text` items count as library coordinates, owners or projects; a `Bare` value, a nested
  * `Items` value or a `Table` where a list belongs is always a shape failure.
  *
+ * Entries: Text contains decoded characters, Bare keeps a token, Items holds array elements and
+ * Table stores named values.
+ *
+ * Mapping: The reader retains the original type of each value so the checker can distinguish an
+ * array of strings from a single scalar.
+ *
+ * Recovery: Reject invalid shapes and name the affected field.
+ *
+ * Threading: The Gradle check builds and consumes each tree on its own thread.
+ *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
  * Updated_on: 9th-Dec-2026
@@ -1860,21 +1911,21 @@ private class OwnerTables(
  * Related_tickets: N/A
  */
 private sealed interface OwnerValue {
-    /** A basic or literal string. */
+    /** A quoted string whose delimiter determines how the reader handles escapes. */
     data class Text(
-        /** The string's value, escapes decoded. */
+        /** The decoded string after the reader processes its escape sequences. */
         val value: String,
     ) : OwnerValue
 
-    /** A bare boolean or number, kept as written. */
+    /** A bare token preserves the original spelling of a number or boolean. */
     data class Bare(
-        /** The value as written. */
+        /** The original token before interpretation by the dependency checker. */
         val value: String,
     ) : OwnerValue
 
     /** An array, its items in order and each with its own type. */
     data class Items(
-        /** The items in order. */
+        /** The array elements in their original order in the file. */
         val items: List<OwnerValue>,
     ) : OwnerValue
 
@@ -1922,6 +1973,22 @@ private fun requiredString(row: Map<String, OwnerValue>, key: String): String =
  * ownership declarations needed during configuration so the plugin can check a build against the
  * same policy as the repository tools.
  *
+ * Responsibilities: Parse the owner rows and exceptions table in source order.
+ *
+ * Properties: The cursor and line number track progress through the source and the root stores
+ * parsed values.
+ *
+ * Threading: The configuration thread owns the reader and its tables throughout one check. It never
+ * shares a mutable cursor across projects.
+ *
+ * Lifecycle: One check parses one file. The task releases the input and its tables after evaluating
+ * the dependency rules.
+ *
+ * Error Handling: The reader rejects malformed tables before validation. A missing optional section
+ * contributes an empty collection to the result.
+ *
+ * Usage Context: The convention plugin validates dependency ownership from these tables.
+ *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
  * Updated_on: 9th-Dec-2026
@@ -1932,23 +1999,60 @@ private fun requiredString(row: Map<String, OwnerValue>, key: String): String =
  * Related_tickets: N/A
  */
 private class OwnerTomlReader(
-    /** The whole dependency-owners.toml text. */
+    /** The complete dependency owner file supplied to this reader. */
     private val text: String,
 ) {
-    /** The read position in `text`. */
+    /** The offset of the next source character to inspect. */
     private var index: Int = 0
-    /** The current line number, for error messages. */
+    /** The current source line used to locate parse errors. */
     private var line: Int = 1
-    /** The root table the reader fills. */
+    /** The root table that collects parsed keys and child tables. */
     private val root: OwnerValue.Table = OwnerValue.Table()
     /** Every table path a header declared, so a repeat fails. */
     private val declared: MutableSet<List<String>> = mutableSetOf()
     /** Every path declared as an array of tables. */
     private val tableArrays: MutableSet<List<String>> = mutableSetOf()
-    /** The table the next key belongs to. */
+    /** The active table that receives the next parsed key. */
     private var current: OwnerValue.Table = root
 
-    /** Parses the whole text into the owner rows and the exceptions table. */
+    /**
+     * Purpose: Read the dependency owner file into typed tables for the convention plugin.
+     * Processing the input in order lets the reader distinguish a repeated header from a new row
+     * and report the position of malformed text. Validation then sees the same structure that the
+     * author declared.
+     *
+     * Parameters: None. The constructor supplies the file text.
+     *
+     * Returns: OwnerTables with ordered rows and an exceptions map, both empty when absent.
+     *
+     * Exceptions: Malformed input fails the Gradle check with the reader’s source location.
+     *
+     * Workflow Orchestration: Skip blank lines, open an array or ordinary table for each header and
+     * parse the remaining assignments into the current table. At end of input verify both expected
+     * shapes and copy their entries into the result.
+     *
+     * Error Handling: Reject a scalar owner or a non-table exceptions value. Never hand a partially
+     * parsed file to the dependency ownership check.
+     *
+     * Threading: Each invocation reads its own cursor on the Gradle task thread. No shared reader
+     * or background coroutine participates in parsing.
+     *
+     * Cancellation: This synchronous loop has no suspension point or coroutine cancellation
+     * handler.
+     *
+     * Visibility: Only the convention plugin can construct the private reader.
+     *
+     * Lifecycle: Create a fresh reader for each input because parsing consumes its cursor once.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     fun read(): OwnerTables {
         while (true) {
             skipBlank(newlines = true)
@@ -2161,13 +2265,36 @@ private class OwnerTomlReader(
     private fun fail(reason: String): Nothing =
         throw GradleException("dependency-owners.toml line $line: $reason")
 
-    /** The characters the reader compares against. */
+    /**
+     * Purpose: Keep the scanner characters local to the implementation. A line feed advances the
+     * source position while backslash and single quote distinguish escapes and literal strings.
+     * Only the owner reader consumes these characters while scanning the input text. Keeping this
+     * policy next to its consumers gives tests a single definition to exercise and leaves the
+     * public configuration unchanged.
+     *
+     * Construction Rules: Kotlin initializes the companion on first use without caller arguments.
+     *
+     * Visibility: Only the owner reader consumes these characters while scanning the input text.
+     *
+     * Threading: Class initialization publishes the fixed values safely to concurrent callers.
+     *
+     * Lifecycle: The companion lives with its enclosing class and requires no teardown.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     private companion object {
-        /** The line feed character. */
+        /** The line feed character that advances the source line counter. */
         val NEWLINE: Char = Char(10)
-        /** The backslash character. */
+        /** The backslash that introduces escapes inside a basic string. */
         val BACKSLASH: Char = Char(92)
-        /** The single quote character. */
+        /** The single quote that marks a literal string boundary. */
         val SINGLE_QUOTE: Char = Char(39)
     }
 }
@@ -2321,7 +2448,7 @@ publishing plugin at all.
 - {project}.sdk.firewall, so checkLayerEdges refuses any fixture main edge but :sdk:runtime
 - AndroidJUnitRunner targeting the minified release APK with local debug signing
 
-## Architecture Layer: build logic
+## Architecture Layer: Composition Root
 ## Bounded Context: sdk (convention)
 ## Gradle Project: :build-logic:convention
 ## Team: {team}
@@ -2363,6 +2490,10 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
  *
  * Properties:
  * - None: the plugin is stateless; all versions and catalog values are read when apply runs
+ *
+ * Workflow Description: Apply the application plugin to the fixture and set its namespace and
+ * identity. Use the shared ABI filters and exclusions when packaging the SDK for integration
+ * checks.
  *
  * Threading: Gradle calls apply on the configuration thread; registered tests execute later on
  * their normal test workers.

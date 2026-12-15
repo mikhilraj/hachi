@@ -179,7 +179,7 @@ a fake.
   the posted entries right now as kernel snapshots
 - No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
-## Architecture Layer: domain
+## Architecture Layer: Domain
 ## Bounded Context: kiosk
 ## Gradle Project: :sdk:kiosk:domain
 ## Team: {team}
@@ -226,6 +226,9 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Notification
  * - Text fields are copied as data; the adapter parses none of them
  * - A removed notification is a snapshot with `removed = true`, never a silent drop
  *
+ * Implements: NotificationSnapshotAdapter in kiosk must convert posts and removals into detached
+ * snapshots without retaining platform objects.
+ *
  * Implementation Responsibilities:
  * - Register and unregister the observer with the collector's lifetime
  * - Map a SecurityException to PortError.Denied
@@ -254,10 +257,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Notification
  * Related_tickets: N/A
  */
 public interface NotificationSourceContract {
-    /**
-     * Every posted or removed notification as a snapshot, cold and collector-scoped; a collector
-     * that cannot keep up closes the flow.
-     */
+    /** Cold snapshots of posted and removed notifications, scoped to each collector. */
     public val snapshots: Flow<NotificationSnapshot>
 
     /**
@@ -344,7 +344,7 @@ dispatch while keeping Android and generated types outside the contract.
   close, the whole core seam
 - No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
-## Architecture Layer: domain (shared core)
+## Architecture Layer: Domain (shared core)
 ## Bounded Context: shared/core
 ## Gradle Project: :sdk:shared:core:domain
 ## Team: {team}
@@ -386,23 +386,29 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreeningDea
  * - startRun, cancelRun, language, handshake and screenCall: suspend calls failing as CoreError
  * - coreVersion and close: synchronous reads and the one release of the native handle
  *
+ * Implements: The UniFFI adapter in shared core infrastructure must translate generated records at
+ * the bridge and drain admitted operations before closing the native handle during shutdown.
+ *
  * Implementation Responsibilities: map every generated exception to a CoreError, let a
- * CancellationException propagate, and move each blocking UniFFI call off the caller's thread.
+ * CancellationException propagate, and move each blocking UniFFI call off the caller's thread. The
+ * selected implementation must translate generated records at the bridge and drain admitted
+ * operations before closing the native handle during shutdown. Every caller relies on this
+ * guarantee.
  *
  * Threading: Every suspend member is main-safe; the adapter, not the caller, picks the thread the
  * blocking call runs on.
  *
- * Technical Requirements:
- * - Every member maps a core error to CoreError
- * - Suspending members never block the caller
+ * Technical Requirements: Every member maps a core error to CoreError; Suspending members never
+ * block the caller. The implementation must translate generated records at the bridge and drain
+ * admitted operations before closing the native handle during shutdown. Only domain values cross
+ * the contract boundary, keeping platform details local to the implementation.
  *
- * Contract Guarantees:
- * - An expected failure is an Outcome error, never a thrown exception
- * - `close` is idempotent and releases the core once
+ * Contract Guarantees: An expected failure is an Outcome error, never a thrown exception; `close`
+ * is idempotent and releases the core once. The caller receives a domain answer without retaining a
+ * reference to the implementation or depending on its private state.
  *
- * Usage Context:
- * - The handlers and services of every module
- * - FakeCirculationCore in tests
+ * Usage Context: Bootstrap owns creation and shutdown. Application handlers use the guarded
+ * contract to request work without importing generated bindings.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -458,6 +464,9 @@ public interface CirculationCoreContract {
      *
      * Threading: Main-safe suspend member: the adapter moves the blocking UniFFI call off the
      * caller's thread and resumes the caller with the result.
+     *
+     * Cancellation: Propagate cancellation to the caller. Losing the reply cannot prove that the
+     * core rejected the run.
      *
      * Visibility: Public on the shared domain interface, so the application layer and the
      * infrastructure adapter both see it.
@@ -589,6 +598,9 @@ public interface CirculationCoreContract {
      * Threading: Main-safe suspend member: the adapter moves the blocking UniFFI call off the
      * caller's thread and resumes the caller with the result.
      *
+     * Cancellation: A cancelled read propagates CancellationException without replacing the
+     * previously published handshake.
+     *
      * Visibility: Public on the shared domain interface, so the application layer and the
      * infrastructure adapter both see it.
      *
@@ -650,6 +662,9 @@ public interface CirculationCoreContract {
      * Threading: Main-safe suspend member: the adapter moves the blocking UniFFI call off the
      * caller's thread and resumes the caller with the result.
      *
+     * Cancellation: Cancellation interrupts the wait for a reply and does not undo a cancellation
+     * accepted by the core.
+     *
      * Visibility: Public on the shared domain interface, so the application layer and the
      * infrastructure adapter both see it.
      *
@@ -698,10 +713,11 @@ public interface CirculationCoreContract {
      * Validation: The contract receives domain values that were validated at their own edge The
      * adapter adds no second check of the same rule
      *
-     * Exceptions:
-     * - None across the contract: a failure is a CoreError the caller turns into ALLOW
+     * Exceptions: None across the contract: a failure is a CoreError the caller turns into ALLOW.
+     * Callers must preserve this distinction when handling the result.
      *
-     * Cancellation: Propagate CancellationException after safely releasing any native work.
+     * Cancellation: Propagate CancellationException after safely releasing any native work. The
+     * caller never treats cancellation as a completed verdict.
      *
      * Side Effects:
      * - None on the device: the core may record the screening in its store
@@ -815,7 +831,9 @@ public interface CirculationCoreContract {
      * - A second call returns at once without effect
      * - Never a thrown exception: failures are typed values
      *
-     * Behaviour: Close the handle once. Ignore later close calls so shutdown can repeat.
+     * Behaviour: Close the handle once. Ignore later close calls so shutdown can repeat. Shut down
+     * only after the runtime has withdrawn the graph and waited for admitted operations to finish.
+     * Repeated cleanup must not close another handle.
      *
      * Business Rules:
      * - No core member may be called after close
@@ -894,10 +912,14 @@ public interface CaptureControlContract {
     /** Successful probes can still refuse admission. Failed probes return Err(PortError). */
     public sealed interface CaptureRefusal {
         /** The permission the host must request. */
-        public data class PermissionMissing(public val kind: PermissionKind) : CaptureRefusal
+        public data class PermissionMissing(
+            /** The permission that must be granted before capture can start. */
+            public val kind: PermissionKind,
+        ) : CaptureRefusal
 
         /** All missing purposes for this capture. */
         public data class ConsentRequired(
+            /** The purposes still missing valid consent for the requested capture. */
             public val purposes: Set<SharingPurpose>,
         ) : CaptureRefusal
     }
@@ -998,7 +1020,7 @@ adapter behind it stays replaceable by a fake.
 - KeyProvider with databaseKey(), the one read of the key that opens the core's encrypted store
 - No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
-## Architecture Layer: kernel
+## Architecture Layer: Domain (kernel)
 ## Bounded Context: kernel
 ## Gradle Project: :sdk:kernel
 ## Team: {team}
@@ -1027,27 +1049,35 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * the read separate from native creation gives bootstrap a place to clear those bytes even if
  * startup is cancelled.
  *
- * Methods:
- * - databaseKey(): the key, or a PortError when the keystore cannot unwrap it
+ * Methods: databaseKey(): the key, or a PortError when the keystore cannot unwrap it. The caller
+ * supplies the domain inputs and leaves the choice of platform implementation to the runtime
+ * wiring.
  *
  * Threading: Blocking; the keystore phase calls it once per start, on the SDK scope's injected io
  * dispatcher and before the core opens, never on the main thread or the default dispatcher.
  *
  * Since: 1.0.0
  *
- * Technical Requirements:
- * - The key is unwrapped off the main thread
+ * Technical Requirements: The key is unwrapped off the main thread. The implementation must
+ * serialize creation and recovery under one lock and supply authenticated key bytes for a single
+ * attempt to open the store. Only domain values cross the contract boundary, keeping platform
+ * details local to the implementation.
  *
- * Contract Guarantees:
- * - An expected failure is an Outcome error, never a thrown exception
- * - The returned bytes are a buffer the caller owns and zeroes
+ * Contract Guarantees: An expected failure is an Outcome error, never a thrown exception; The
+ * returned bytes are a buffer the caller owns and zeroes. The caller receives a domain answer
+ * without retaining a reference to the implementation or depending on its private state.
  *
- * Implementation Responsibilities:
- * - Never log or cache the key
- * - Recover a lost wrapping key with a fresh one
+ * Implements: AndroidKeystoreKeyProvider in the keystore project must serialize creation and
+ * recovery under one lock and supply authenticated key bytes for a single attempt to open the
+ * store.
  *
- * Usage Context:
- * - KeystorePhase, once per start
+ * Implementation Responsibilities: Never log or cache the key; Recover a lost wrapping key with a
+ * fresh one. The selected implementation must serialize creation and recovery under one lock and
+ * supply authenticated key bytes for a single attempt to open the store. Every caller relies on
+ * this guarantee.
+ *
+ * Usage Context: The keystore phase asks for the key before the native core opens its encrypted
+ * database during startup.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -1067,21 +1097,26 @@ public interface KeyProvider {
      * Clear them after use and keep them out of diagnostics. This boundary keeps the caller
      * independent of the platform implementation.
      *
-     * Parameters: None.
+     * Parameters: None. The implementation obtains its dependencies from the graph at construction
+     * time.
      *
      * Returns: Ok with the database key or Err with a PortError when the key is unavailable.
      *
-     * Behaviour: Open the sealed blob or create a fresh key under the provider lock.
+     * Behaviour: Open the sealed blob or create a fresh key under the provider lock. Verify
+     * authentication before releasing any key material and keep a temporary service outage distinct
+     * from a permanently unreadable blob.
      *
-     * Business Rules: The provider owns authentication and first use recovery under the same
-     * lock.
+     * Business Rules: The provider owns authentication and first use recovery under the same lock.
+     * Only authenticated bytes can be supplied to the native store.
      *
-     * Validation: Authenticate stored bytes before returning them.
+     * Validation: Authenticate stored bytes before returning them. The provider checks the stored
+     * representation and the key length before handing the bytes to its caller.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: May create or recover the sealed key file.
+     * Side Effects: May create or recover the sealed key file. The operation keeps no separate
+     * history of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The holder is empty on entry.
@@ -1123,7 +1158,7 @@ and expose no Android or generated types. The alias also preserves the complete 
 - AgentCoreContract, the typealias of CirculationCoreContract that handlers and their tests name
 - No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
-## Architecture Layer: domain
+## Architecture Layer: Domain
 ## Bounded Context: shared:core
 ## Gradle Project: :sdk:shared:core:domain
 ## Team: {team}
@@ -1179,7 +1214,7 @@ replaceable by a fake.
 - AgentEventSinkContract with onEvent(event), the non-blocking entry point of every core event
 - No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
-## Architecture Layer: domain
+## Architecture Layer: Domain
 ## Bounded Context: shared:core
 ## Gradle Project: :sdk:shared:core:domain
 ## Team: {team}
@@ -1208,23 +1243,33 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * ordinary event delivery lets the callback stay responsive even when a subscriber is slow or the
  * relay has yet to begin delivering events.
  *
- * Methods:
- * - onEvent(event): receives one CoreEvent and returns at once
- * - onWithdrawalCompleted: delivers a successful command directly to capture control
+ * Methods: onEvent(event): receives one CoreEvent and returns at once; onWithdrawalCompleted:
+ * delivers a successful command directly to capture control. The caller supplies the domain inputs
+ * and leaves the choice of platform implementation to the runtime wiring.
  *
- * Threading: Only onEvent runs on the callback thread. It must never block.
+ * Threading: Only onEvent runs on the callback thread. It must never block. Each implementation
+ * owns the dispatch needed to access its dependencies safely.
  *
- * Technical Requirements:
- * - onEvent never blocks the core's worker
+ * Technical Requirements: onEvent never blocks the core's worker. The implementation must preserve
+ * callback order while allowing a completed withdrawal to invalidate the matching capture
+ * generation independently of event collection. Only domain values cross the contract boundary,
+ * keeping platform details local to the implementation.
  *
- * Contract Guarantees:
- * - Every event is delivered in core order, none dropped
+ * Contract Guarantees: Every event is delivered in core order, none dropped. The caller receives a
+ * domain answer without retaining a reference to the implementation or depending on its private
+ * state.
  *
- * Implementation Responsibilities:
- * - Queue without blocking and deliver on the SDK scope
+ * Implements: CoreEventRelayService in lending must preserve callback order while allowing a
+ * completed withdrawal to invalidate the matching capture generation independently of event
+ * collection.
  *
- * Usage Context:
- * - The generated callback the core calls
+ * Implementation Responsibilities: Queue without blocking and deliver on the SDK scope. The
+ * selected implementation must preserve callback order while allowing a completed withdrawal to
+ * invalidate the matching capture generation independently of event collection. Every caller relies
+ * on this guarantee.
+ *
+ * Usage Context: The callback bridge enqueues each event here. The withdrawal command also waits
+ * for capture invalidation through this contract.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -1246,19 +1291,24 @@ public interface AgentEventSinkContract {
      *
      * Parameters: `event: CoreEvent` supplied by the native callback adapter for this request.
      *
-     * Returns: Unit after enqueueing, with delivery still pending.
+     * Returns: Unit after enqueueing, with delivery still pending. The result belongs to this
+     * invocation and does not predict the outcome of a later request.
      *
-     * Behaviour: Enqueue the event and return before delivering it on the SDK scope.
+     * Behaviour: Enqueue the event and return before delivering it on the SDK scope. Only the drain
+     * updates approval state, so a native worker never waits for a Kotlin collector to process the
+     * event.
      *
      * Business Rules: The bridge supplies a typed CoreEvent. Queuing performs no business
-     * validation.
+     * validation. No subscriber is required for the callback to return.
      *
-     * Validation: Accept the mapped event in callback order.
+     * Validation: Accept the mapped event in callback order. The bridge owns conversion from the
+     * generated record and the relay receives only its typed projection.
      *
      * Exceptions: Unexpected implementation defects propagate. There is no separate typed refusal
-     * for this notification.
+     * for this notification. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: Adds one item to the relay inbox.
+     * Side Effects: Adds one item to the relay inbox. The operation keeps no separate history of
+     * its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The relay must exist before core creation.
@@ -1296,20 +1346,24 @@ public interface AgentEventSinkContract {
      * Parameters: `purpose: SharingPurpose, closedGeneration: Long` supplied by the withdrawal
      * command bridge for this request.
      *
-     * Returns: Unit after the capture owner processes the withdrawal.
+     * Returns: Unit after the capture owner processes the withdrawal. The result belongs to this
+     * invocation and does not predict the outcome of a later request.
      *
-     * Behaviour: Call the bound capture owner directly and await invalidation separately from
-     * event delivery.
+     * Behaviour: Call the bound capture owner directly and await invalidation separately from event
+     * delivery. Pass the closed generation along with the purpose so an old completion cannot
+     * invalidate a newer grant for that purpose.
      *
      * Business Rules: A session records the generation of each admitted purpose, independently of
-     * wall clock time.
+     * wall clock time. A later grant must survive an earlier withdrawal.
      *
-     * Validation: Compare the purpose and generation with the current session.
+     * Validation: Compare the purpose and generation with the current session. A stale completion
+     * cannot close a session admitted under a later grant.
      *
      * Exceptions: Unexpected implementation defects propagate. There is no separate typed refusal
-     * for this notification.
+     * for this notification. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: May invalidate or terminate the matching capture.
+     * Side Effects: May invalidate or terminate the matching capture. The operation keeps no
+     * separate history of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The capture owner must be bound before commands begin.
@@ -1354,7 +1408,7 @@ infrastructure adapter behind it stays replaceable by a fake.
   may request
 - No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
-## Architecture Layer: domain
+## Architecture Layer: Domain
 ## Bounded Context: shared:core
 ## Gradle Project: :sdk:shared:core:domain
 ## Team: {team}
@@ -1389,26 +1443,32 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  * port lets the bridge present a single callback target to native creation. The application can
  * then enforce the same limits regardless of which Android service currently supplies the data.
  *
- * Methods:
- * - readScreen(): the capped screen tree
- * - takeScreenshot(maxLongEdge): a downscaled capture
- * - perform(action, notificationKey): one typed action and its ActionOutcome
+ * Methods: readScreen(): the capped screen tree; takeScreenshot(maxLongEdge): a downscaled capture;
+ * perform(action, notificationKey): one typed action and its ActionOutcome. The caller supplies the
+ * domain inputs and leaves the choice of platform implementation to the runtime wiring.
  *
- * Threading: Main-safe suspend member; a cancelled caller abandons only this call.
+ * Threading: Main-safe suspend member; a cancelled caller abandons only this call. Each
+ * implementation owns the dispatch needed to access its dependencies safely.
  *
- * Technical Requirements:
- * - Each member answers inside the core's budget
+ * Technical Requirements: Each member answers inside the core's budget. The implementation must
+ * route requests through the guarded ports on a phone and refuse unsupported operations before
+ * accessing any device service on a watch. Only domain values cross the contract boundary, keeping
+ * platform details local to the implementation.
  *
  * Contract Guarantees:
  * - An expected failure is an Outcome error, never a thrown exception
  * - A vanished tap target stays PortError.NotFound until the callback bridge maps it to
  *   ActionOutcome.TargetMissing. A missing reply target returns TargetMissing directly.
  *
- * Implementation Responsibilities:
- * - Hop to the main thread for every platform call
+ * Implements: KioskControllerService in kiosk must route requests through the guarded ports on a
+ * phone and refuse unsupported operations before accessing any device service on a watch.
  *
- * Usage Context:
- * - The generated callback the core drives
+ * Implementation Responsibilities: Hop to the main thread for every platform call. The selected
+ * implementation must route requests through the guarded ports on a phone and refuse unsupported
+ * operations before accessing any device service on a watch. Every caller relies on this guarantee.
+ *
+ * Usage Context: The core callback bridge requests a screen snapshot, screenshot or action through
+ * this single device controller.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -1427,26 +1487,31 @@ public interface KioskControllerContract {
      * active window for the next device operation. No live node or secret text may cross the
      * bridge. An unavailable window cannot be represented as a successful empty copy.
      *
-     * Parameters: None.
+     * Parameters: None. The implementation obtains its dependencies from the graph at construction
+     * time.
      *
      * Returns: Ok with ScreenTree or Err with a PortError when the service is unavailable or
      * unsupported.
      *
      * Behaviour: Request a detached copy from the reader and enforce the node, depth and text
-     * budgets.
+     * budgets. A watch refuses the request before any access to the platform. The core receives
+     * only detached data.
      *
-     * Business Rules: Protect fields during copying, before any text can reach the caller.
+     * Business Rules: Protect fields during copying, before any text can reach the caller. The
+     * implementation must respect the original request and cannot substitute a different target or
+     * broaden its scope.
      *
-     * Validation: Check device support and apply all tree limits.
+     * Validation: Check device support and apply all tree limits. The implementation checks these
+     * conditions for this invocation and cannot reuse the successful result of an earlier request.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: Reads the active screen through the device port.
+     * Side Effects: Reads the active screen through the device port. The operation keeps no
+     * separate history of its requests and never logs the supplied data.
      *
-     * Pre/Post Conditions:
-     * Pre: The device must support reading.
-     * Post: A successful result contains only detached values within the negotiated budgets.
+     * Pre/Post Conditions: Pre: The device must support reading. Post: A successful result contains
+     * only detached values within the negotiated budgets. The caller owns the returned result.
      *
      * Threading: The reader owns main thread access and detached work on the screen reader
      * dispatcher.
@@ -1481,19 +1546,25 @@ public interface KioskControllerContract {
      * Parameters: `maxLongEdge: Pixels` supplied by the core callback bridge for this request.
      *
      * Returns: Ok with ScreenCapture or Err with a PortError for unsupported or refused capture.
+     * The result belongs to this invocation and does not predict the outcome of a later request.
      *
-     * Behaviour: Pass the requested edge to the screenshot port and return the bounded buffer
-     * with its format.
+     * Behaviour: Pass the requested edge to the screenshot port and return the bounded buffer with
+     * its format. The adapter owns scaling. No encoding or disk write is necessary before the core
+     * receives the frame.
      *
      * Business Rules: Use physical pixels when comparing the requested edge with the returned
-     * dimensions.
+     * dimensions. The implementation must respect the original request and cannot substitute a
+     * different target or broaden its scope.
      *
-     * Validation: Honor the supplied maximum edge and the device cap.
+     * Validation: Honor the supplied maximum edge and the device cap. The implementation checks
+     * these conditions for this invocation and cannot reuse the successful result of an earlier
+     * request.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: Requests a fresh image from the device.
+     * Side Effects: Requests a fresh image from the device. The operation keeps no separate history
+     * of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The caller requests a bounded image.
@@ -1533,20 +1604,26 @@ public interface KioskControllerContract {
      * Parameters: `action: Action, notificationKey: NotificationKey?` supplied by the device
      * callback bridge for this request.
      *
-     * Returns: Ok with ActionOutcome or Err with a PortError when the device cannot act.
+     * Returns: Ok with ActionOutcome or Err with a PortError when the device cannot act. The result
+     * belongs to this invocation and does not predict the outcome of a later request.
      *
      * Behaviour: Select the device capability, check the request and forward the result of that
-     * single attempt.
+     * single attempt. A watch refuses the action without reaching any adapter. The controller never
+     * retries a potentially visible operation automatically.
      *
      * Business Rules: The text entry specification runs before strategy selection, including on
-     * devices using the fallback.
+     * devices using the fallback. The implementation must respect the original request and cannot
+     * substitute a different target or broaden its scope.
      *
-     * Validation: Check target safety for text and require a live key for replies.
+     * Validation: Check target safety for text and require a live key for replies. The
+     * implementation checks these conditions for this invocation and cannot reuse the successful
+     * result of an earlier request.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: May tap, enter text or send a reply.
+     * Side Effects: May tap, enter text or send a reply. The operation keeps no separate history of
+     * its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The action comes from the core.
@@ -1594,7 +1671,7 @@ replaceable by a fake.
 - ScreenReaderContract with readTree(), the copy of the active window's tree as a kernel ScreenTree
 - No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
-## Architecture Layer: domain
+## Architecture Layer: Domain
 ## Bounded Context: kiosk
 ## Gradle Project: :sdk:kiosk:domain
 ## Team: {team}
@@ -1625,23 +1702,30 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  * travels through the port error branch so the consumer can distinguish unavailable access from
  * an empty screen.
  *
- * Methods:
- * - readTree(): the copied tree, or Unavailable, Denied or Interrupted
+ * Methods: readTree(): the copied tree, or Unavailable, Denied or Interrupted. The caller supplies
+ * the domain inputs and leaves the choice of platform implementation to the runtime wiring.
  *
- * Threading: Main-safe suspend member; a cancelled caller abandons only this call.
+ * Threading: Main-safe suspend member; a cancelled caller abandons only this call. Each
+ * implementation owns the dispatch needed to access its dependencies safely.
  *
- * Technical Requirements:
- * - The tree is read on main and copied within its caps
+ * Technical Requirements: The tree is read on main and copied within its caps. The implementation
+ * must copy a bounded hierarchy on main and remove sensitive text before passing detached nodes to
+ * the screen reader dispatcher. Only domain values cross the contract boundary, keeping platform
+ * details local to the implementation.
  *
- * Contract Guarantees:
- * - An expected failure is an Outcome error, never a thrown exception
- * - No platform node escapes the adapter
+ * Contract Guarantees: An expected failure is an Outcome error, never a thrown exception; No
+ * platform node escapes the adapter. The caller receives a domain answer without retaining a
+ * reference to the implementation or depending on its private state.
  *
- * Implementation Responsibilities:
- * - Release every platform node it reads
+ * Implements: NodeTreeReaderAdapter in kiosk must copy a bounded hierarchy on main and remove
+ * sensitive text before passing detached nodes to the screen reader dispatcher.
  *
- * Usage Context:
- * - KioskControllerService
+ * Implementation Responsibilities: Release every platform node it reads. The selected
+ * implementation must copy a bounded hierarchy on main and remove sensitive text before passing
+ * detached nodes to the screen reader dispatcher. Every caller relies on this guarantee.
+ *
+ * Usage Context: KioskControllerService requests a new tree for the current window before passing
+ * bounded node data back to the core.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -1662,22 +1746,29 @@ public interface ScreenReaderContract {
      * caller must never retain live nodes. Text from a protected field has no place in a screen
      * snapshot. This boundary keeps the caller independent of the platform implementation.
      *
-     * Parameters: None.
+     * Parameters: None. The implementation obtains its dependencies from the graph at construction
+     * time.
      *
      * Returns: ScreenTree on success, Unavailable without a root, Denied on revoked access or
      * Interrupted for a stale window.
      *
      * Behaviour: Read the active root, copy bounded nodes, release live handles and process only
-     * the detached data.
+     * the detached data. Exclude protected text at the point of copying so it never enters a
+     * detached snapshot or diagnostic message.
      *
-     * Business Rules: The tree reader omits secret text while copying accessibility data.
+     * Business Rules: The tree reader omits secret text while copying accessibility data. The
+     * implementation must respect the original request and cannot substitute a different target or
+     * broaden its scope.
      *
-     * Validation: Check access and root availability before traversing within the caps.
+     * Validation: Check access and root availability before traversing within the caps. The
+     * implementation checks these conditions for this invocation and cannot reuse the successful
+     * result of an earlier request.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: Reads accessibility state and releases acquired nodes.
+     * Side Effects: Reads accessibility state and releases acquired nodes. The operation keeps no
+     * separate history of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: A live service supplies the root.
@@ -1721,7 +1812,7 @@ fake.
 - GestureContract with tap(target), one tap on a node of the last copied tree, by NodeId
 - No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
-## Architecture Layer: domain
+## Architecture Layer: Domain
 ## Bounded Context: kiosk
 ## Gradle Project: :sdk:kiosk:domain
 ## Team: {team}
@@ -1751,23 +1842,29 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * prepared. A failed attempt returns through the port so the service can report the outcome
  * without exposing the Android callback.
  *
- * Methods:
- * - tap(target): taps the node the core chose from the last copied tree
+ * Methods: tap(target): taps the node the core chose from the last copied tree. The caller supplies
+ * the domain inputs and leaves the choice of platform implementation to the runtime wiring.
  *
- * Threading: Main-safe suspend member; a cancelled caller abandons only this call.
+ * Threading: Main-safe suspend member; a cancelled caller abandons only this call. Each
+ * implementation owns the dispatch needed to access its dependencies safely.
  *
- * Technical Requirements:
- * - A tap runs on main
+ * Technical Requirements: A tap runs on main. The implementation must resolve the last observed
+ * target against the live tree before attempting a click and refuse a changed window or node. Only
+ * domain values cross the contract boundary, keeping platform details local to the implementation.
  *
- * Contract Guarantees:
- * - An expected failure is an Outcome error, never a thrown exception
- * - A tap targets only a node the core saw
+ * Contract Guarantees: An expected failure is an Outcome error, never a thrown exception; A tap
+ * targets only a node the core saw. The caller receives a domain answer without retaining a
+ * reference to the implementation or depending on its private state.
  *
- * Implementation Responsibilities:
- * - Map every platform refusal to a PortError
+ * Implements: GestureAdapter in kiosk must resolve the last observed target against the live tree
+ * before attempting a click and refuse a changed window or node.
  *
- * Usage Context:
- * - KioskControllerService
+ * Implementation Responsibilities: Map every platform refusal to a PortError. The selected
+ * implementation must resolve the last observed target against the live tree before attempting a
+ * click and refuse a changed window or node. Every caller relies on this guarantee.
+ *
+ * Usage Context: KioskControllerService passes the node identifier selected from the last snapshot
+ * when the core requests a tap.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -1787,23 +1884,29 @@ public interface GestureContract {
      * different widget after a layout change. A stale selection must never click its replacement.
      * This boundary keeps the caller independent of the platform implementation.
      *
-     * Parameters: `target: NodeId` supplied by KioskControllerService for this request.
+     * Parameters: `target: NodeId` supplied by KioskControllerService for this request. The caller
+     * supplies the complete typed value.
      *
      * Returns: Unit on success, NotFound on mismatch, Interrupted on failed click, Unavailable
      * without a root or Denied on refused access.
      *
      * Behaviour: Resolve the saved index, match the live node to its saved shape and request the
-     * click once.
+     * click once. When a comparison fails, stop before dispatching the click. Never choose a nearby
+     * node as a substitute.
      *
      * Business Rules: Compare the node with the recorded window, package, class, resource
-     * identifier and bounds.
+     * identifier and bounds. The implementation must respect the original request and cannot
+     * substitute a different target or broaden its scope.
      *
-     * Validation: Require matching identity and bounds on a visible, enabled, clickable node.
+     * Validation: Require matching identity and bounds on a visible, enabled, clickable node. The
+     * implementation checks these conditions for this invocation and cannot reuse the successful
+     * result of an earlier request.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: May invoke a click on the matched node.
+     * Side Effects: May invoke a click on the matched node. The operation keeps no separate history
+     * of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The target identifies a node in the last copy.
@@ -1847,7 +1950,7 @@ behind it stays replaceable by a fake.
 - TextInputContract with enter(entry), the one typing call behind both text-entry strategies
 - No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
-## Architecture Layer: domain
+## Architecture Layer: Domain
 ## Bounded Context: kiosk
 ## Gradle Project: :sdk:kiosk:domain
 ## Team: {team}
@@ -1877,23 +1980,31 @@ import {project_package}.sdk.kiosk.domain.models.valueobjects.TextEntry
  * delivery, the implementation can refuse the operation without redirecting that text to the
  * newly focused editor or disclosing its contents.
  *
- * Methods:
- * - enter(entry): types one validated TextEntry into the focused editor
+ * Methods: enter(entry): types one validated TextEntry into the focused editor. The caller supplies
+ * the domain inputs and leaves the choice of platform implementation to the runtime wiring.
  *
- * Threading: Main-safe suspend member; a cancelled caller abandons only this call.
+ * Threading: Main-safe suspend member; a cancelled caller abandons only this call. Each
+ * implementation owns the dispatch needed to access its dependencies safely.
  *
- * Technical Requirements:
- * - Text entry runs on main
+ * Technical Requirements: Text entry runs on main. The implementation must check the focused editor
+ * against the approved target before delegating to AccessibilityInputMethodAdapter or
+ * SetTextInputAdapter for a single write. Only domain values cross the contract boundary, keeping
+ * platform details local to the implementation.
  *
- * Contract Guarantees:
- * - An expected failure is an Outcome error, never a thrown exception
- * - Text goes only into the approved, non-secret field
+ * Contract Guarantees: An expected failure is an Outcome error, never a thrown exception; Text goes
+ * only into the approved, non-secret field. The caller receives a domain answer without retaining a
+ * reference to the implementation or depending on its private state.
  *
- * Implementation Responsibilities:
- * - Never log the text
+ * Implements: DeferredTextInput in DeviceFactory must check the focused editor against the approved
+ * target before delegating to AccessibilityInputMethodAdapter or SetTextInputAdapter for a single
+ * write.
  *
- * Usage Context:
- * - KioskControllerService
+ * Implementation Responsibilities: Never log the text. The selected implementation must check the
+ * focused editor against the approved target before delegating to AccessibilityInputMethodAdapter
+ * or SetTextInputAdapter for a single write. Every caller relies on this guarantee.
+ *
+ * Usage Context: KioskControllerService supplies a validated text entry after the domain guard
+ * checks the selected field and proposed text.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -1913,21 +2024,29 @@ public interface TextInputContract {
      * approval. Both input strategies must enforce the same target and secrecy checks. This
      * boundary keeps the caller independent of the platform implementation.
      *
-     * Parameters: `entry: TextEntry` supplied by KioskControllerService for this request.
+     * Parameters: `entry: TextEntry` supplied by KioskControllerService for this request. The
+     * caller supplies the complete typed value.
      *
-     * Returns: Unit on success or a PortError on target mismatch or platform refusal.
+     * Returns: Unit on success or a PortError on target mismatch or platform refusal. The result
+     * belongs to this invocation and does not predict the outcome of a later request.
      *
-     * Behaviour: Resolve the focused node and compare it with the approved target before
-     * selecting the input strategy.
+     * Behaviour: Resolve the focused node and compare it with the approved target before selecting
+     * the input strategy. If the focused editor has changed, return an error before sending any
+     * part of the approved text.
      *
-     * Business Rules: A matching index alone is insufficient when focus or the window changed.
+     * Business Rules: A matching index alone is insufficient when focus or the window changed. The
+     * implementation must respect the original request and cannot substitute a different target or
+     * broaden its scope.
      *
-     * Validation: Verify identity, visibility, editability and input type before entry.
+     * Validation: Verify identity, visibility, editability and input type before entry. The
+     * implementation checks these conditions for this invocation and cannot reuse the successful
+     * result of an earlier request.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: May update text in the matched editor.
+     * Side Effects: May update text in the matched editor. The operation keeps no separate history
+     * of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The request passed the domain guard.
@@ -1973,7 +2092,7 @@ fake.
   request
 - No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
-## Architecture Layer: domain
+## Architecture Layer: Domain
 ## Bounded Context: kiosk
 ## Gradle Project: :sdk:kiosk:domain
 ## Team: {team}
@@ -2004,23 +2123,30 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCaptur
  * subsequent processing belongs to the core. A caller can exercise the same size contract with a
  * fake buffer in a JVM test without opening an Android display.
  *
- * Methods:
- * - capture(maxLongEdge): a downscaled screenshot as raw pixels
+ * Methods: capture(maxLongEdge): a downscaled screenshot as raw pixels. The caller supplies the
+ * domain inputs and leaves the choice of platform implementation to the runtime wiring.
  *
- * Threading: Main-safe suspend member; a cancelled caller abandons only this call.
+ * Threading: Main-safe suspend member; a cancelled caller abandons only this call. Each
+ * implementation owns the dispatch needed to access its dependencies safely.
  *
- * Technical Requirements:
- * - The platform call runs on main and the copy off it
+ * Technical Requirements: The platform call runs on main and the copy off it. The implementation
+ * must scale the image within the requested bound and return the raw layout with the dimensions
+ * without persisting any frame. Only domain values cross the contract boundary, keeping platform
+ * details local to the implementation.
  *
- * Contract Guarantees:
- * - An expected failure is an Outcome error, never a thrown exception
- * - The long edge never exceeds the requested cap
+ * Contract Guarantees: An expected failure is an Outcome error, never a thrown exception; The long
+ * edge never exceeds the requested cap. The caller receives a domain answer without retaining a
+ * reference to the implementation or depending on its private state.
  *
- * Implementation Responsibilities:
- * - Never log pixel data
+ * Implements: ScreenshotAdapter in kiosk must scale the image within the requested bound and return
+ * the raw layout with the dimensions without persisting any frame.
  *
- * Usage Context:
- * - KioskControllerService
+ * Implementation Responsibilities: Never log pixel data. The selected implementation must scale the
+ * image within the requested bound and return the raw layout with the dimensions without persisting
+ * any frame. Every caller relies on this guarantee.
+ *
+ * Usage Context: KioskControllerService forwards the permitted edge length when the core requests a
+ * frame of the current display.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -2041,19 +2167,26 @@ public interface ScreenshotContract {
      *
      * Parameters: `maxLongEdge: Pixels` supplied by the kiosk controller for this request.
      *
-     * Returns: ScreenCapture with raw pixels or a PortError when the platform refuses.
+     * Returns: ScreenCapture with raw pixels or a PortError when the platform refuses. The result
+     * belongs to this invocation and does not predict the outcome of a later request.
      *
      * Behaviour: Capture the display, scale within the requested bound and return dimensions and
-     * pixel layout with the data.
+     * pixel layout with the data. Keep the aspect ratio and report the actual dimensions so the
+     * consumer can interpret the returned buffer correctly.
      *
-     * Business Rules: Preserve aspect ratio and identify the actual raw pixel format.
+     * Business Rules: Preserve aspect ratio and identify the actual raw pixel format. The
+     * implementation must respect the original request and cannot substitute a different target or
+     * broaden its scope.
      *
-     * Validation: Limit the longer dimension before returning the capture.
+     * Validation: Limit the longer dimension before returning the capture. The implementation
+     * checks these conditions for this invocation and cannot reuse the successful result of an
+     * earlier request.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: Obtains a fresh frame from the active display.
+     * Side Effects: Obtains a fresh frame from the active display. The operation keeps no separate
+     * history of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The caller supplies an edge in physical pixels.
@@ -2099,7 +2232,7 @@ stays replaceable by a fake.
   action
 - No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
-## Architecture Layer: domain
+## Architecture Layer: Domain
 ## Bounded Context: kiosk
 ## Gradle Project: :sdk:kiosk:domain
 ## Team: {team}
@@ -2130,24 +2263,32 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ActionOutcom
  * pending intent and remote input details on the platform side. A caller needs only the
  * notification identity and the intended reply.
  *
- * Methods:
- * - send(key, text): replies through the notification's free-form reply action
+ * Methods: send(key, text): replies through the notification's free-form reply action. The caller
+ * supplies the domain inputs and leaves the choice of platform implementation to the runtime
+ * wiring.
  *
- * Threading: Main-safe suspend member; a cancelled caller abandons only this call.
+ * Threading: Main-safe suspend member; a cancelled caller abandons only this call. Each
+ * implementation owns the dispatch needed to access its dependencies safely.
  *
- * Technical Requirements:
- * - The send is bounded by its deadline
+ * Technical Requirements: The send is bounded by its deadline. The implementation must find the
+ * current posted notification by its exact key and submit the text only through a live free-form
+ * reply action. Only domain values cross the contract boundary, keeping platform details local to
+ * the implementation.
  *
- * Contract Guarantees:
- * - An expected failure is an Outcome error, never a thrown exception
- * - A gone notification is TargetMissing, not a failure
+ * Contract Guarantees: An expected failure is an Outcome error, never a thrown exception; A gone
+ * notification is TargetMissing, not a failure. The caller receives a domain answer without
+ * retaining a reference to the implementation or depending on its private state.
  *
- * Implementation Responsibilities:
- * - Check the deadline before the send
- * - Never log the text or the key
+ * Implements: NotificationReplyAdapter in kiosk must find the current posted notification by its
+ * exact key and submit the text only through a live free-form reply action.
  *
- * Usage Context:
- * - KioskControllerService
+ * Implementation Responsibilities: Check the deadline before the send; Never log the text or the
+ * key. The selected implementation must find the current posted notification by its exact key and
+ * submit the text only through a live free-form reply action. Every caller relies on this
+ * guarantee.
+ *
+ * Usage Context: The controller passes the approved text with the original key so the adapter can
+ * locate the intended notification.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -2171,24 +2312,30 @@ public interface NotificationReplyContract {
      * Parameters: `key: NotificationKey, text: String` supplied by the kiosk controller for this
      * request.
      *
-     * Returns: ActionOutcome for the attempted reply or a PortError if sending fails.
+     * Returns: ActionOutcome for the attempted reply or a PortError if sending fails. The result
+     * belongs to this invocation and does not predict the outcome of a later request.
      *
      * Behaviour: Look up the posted entry by key and submit the supplied text through its live
-     * reply action.
+     * reply action. If the entry disappeared, report the failed lookup without forwarding the reply
+     * through another posted notification.
      *
-     * Business Rules: An action on another notification never satisfies a missing key.
+     * Business Rules: An action on another notification never satisfies a missing key. The
+     * implementation must respect the original request and cannot substitute a different target or
+     * broaden its scope.
      *
-     * Validation: Require a live matching entry and free-form reply action.
+     * Validation: Require a live matching entry and free-form reply action. The implementation
+     * checks these conditions for this invocation and cannot reuse the successful result of an
+     * earlier request.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: May send one reply through the platform.
+     * Side Effects: May send one reply through the platform. The operation keeps no separate
+     * history of its requests and never logs the supplied data.
      *
-     * Pre/Post Conditions:
-     * Pre: The caller supplies approved text.
-     * Post: Any reply sent uses the selected live action without substituting another
-     * destination.
+     * Pre/Post Conditions: Pre: The caller supplies approved text. Post: Any reply sent uses the
+     * selected live action without substituting another destination. The caller owns the returned
+     * result.
      *
      * Threading: The adapter owns the bounded wait for completion and resumes the calling
      * coroutine.
@@ -2233,7 +2380,7 @@ adapter behind it stays replaceable by a fake.
   implement
 - No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
-## Architecture Layer: domain
+## Architecture Layer: Domain
 ## Bounded Context: kiosk
 ## Gradle Project: :sdk:kiosk:domain
 ## Team: {team}
@@ -2263,25 +2410,32 @@ import {project_package}.sdk.kiosk.domain.models.valueobjects.OverlayState
  * each update and receives a typed outcome, while the infrastructure owns the resources that must
  * be released if the active accessibility service changes between successive updates.
  *
- * Methods:
- * - render(state): shows one validated OverlayState
- * - dismiss(): removes the overlay
- * - visible: whether the last render is still up
+ * Methods: render(state): shows one validated OverlayState; dismiss(): removes the overlay;
+ * visible: whether the last render is still up. The caller supplies the domain inputs and leaves
+ * the choice of platform implementation to the runtime wiring.
  *
- * Threading: Main-safe suspend member; a cancelled caller abandons only this call.
+ * Threading: Main-safe suspend member; a cancelled caller abandons only this call. Each
+ * implementation owns the dispatch needed to access its dependencies safely.
  *
- * Technical Requirements:
- * - Every window call runs on main
+ * Technical Requirements: Every window call runs on main. The implementation must choose the active
+ * window for each render and dismiss the other strategy so a fallback cannot obscure the current
+ * overlay. Only domain values cross the contract boundary, keeping platform details local to the
+ * implementation.
  *
- * Contract Guarantees:
- * - An expected failure is an Outcome error, never a thrown exception
- * - `visible` reflects the last successful render
+ * Contract Guarantees: An expected failure is an Outcome error, never a thrown exception; `visible`
+ * reflects the last successful render. The caller receives a domain answer without retaining a
+ * reference to the implementation or depending on its private state.
  *
- * Implementation Responsibilities:
- * - Release the window on dismiss
+ * Implements: DeferredOverlayHost in DeviceFactory must choose the active window for each render
+ * and dismiss the other strategy so a fallback cannot obscure the current overlay. WatchOverlay
+ * reports Unsupported on watches.
  *
- * Usage Context:
- * - OverlayService
+ * Implementation Responsibilities: Release the window on dismiss. The selected implementation must
+ * choose the active window for each render and dismiss the other strategy so a fallback cannot
+ * obscure the current overlay. Every caller relies on this guarantee.
+ *
+ * Usage Context: OverlayService submits a validated state when a run changes and dismisses the
+ * display after the run ends.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -2305,22 +2459,28 @@ public interface OverlayHostContract {
      * controls for a run. Recheck the live service because attachment can change between renders.
      * This boundary keeps the caller independent of the platform implementation.
      *
-     * Parameters: `state: OverlayState` supplied by OverlayService for this request.
+     * Parameters: `state: OverlayState` supplied by OverlayService for this request. The caller
+     * supplies the complete typed value.
      *
-     * Returns: Unit on successful display or a PortError if no window can be drawn.
+     * Returns: Unit on successful display or a PortError if no window can be drawn. The result
+     * belongs to this invocation and does not predict the outcome of a later request.
      *
      * Behaviour: Select the available host, dismiss the alternate window and present the supplied
-     * state.
+     * state. A watch returns PortError.Unsupported without creating a window. On a phone the
+     * selected adapter reports whether the display succeeded.
      *
-     * Business Rules: Window selection belongs to the host. The domain factory already checked
-     * the overlay fields.
+     * Business Rules: Window selection belongs to the host. The domain factory already checked the
+     * overlay fields. A successful display must reflect the supplied run state.
      *
-     * Validation: Use the validated state and check current drawing access.
+     * Validation: Use the validated state and check current drawing access. The implementation
+     * checks these conditions for this invocation and cannot reuse the successful result of an
+     * earlier request.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: Replaces the visible overlay and its controls.
+     * Side Effects: Replaces the visible overlay and its controls. The operation keeps no separate
+     * history of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: The state is ready for display.
@@ -2357,22 +2517,27 @@ public interface OverlayHostContract {
      * disconnect or an earlier dismissal already removed the window. This boundary keeps the
      * caller independent of the platform implementation.
      *
-     * Parameters: None.
+     * Parameters: None. The implementation obtains its dependencies from the graph at construction
+     * time.
      *
-     * Returns: Unit when the display is absent or a PortError if removal fails.
+     * Returns: Unit when the display is absent or a PortError if removal fails. The result belongs
+     * to this invocation and does not predict the outcome of a later request.
      *
-     * Behaviour: Ask the host to release its active window and treat an absent display as
-     * success.
+     * Behaviour: Ask the host to release its active window and treat an absent display as success.
+     * A watch can acknowledge the request immediately because it never allocates a window in the
+     * first place.
      *
      * Business Rules: The host owns the resources and can determine which window still needs
-     * releasing.
+     * releasing. An already absent display needs no further action.
      *
-     * Validation: No visible window is required to request dismissal.
+     * Validation: No visible window is required to request dismissal. There is no input payload to
+     * parse or device target to select.
      *
-     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate
-     * to the caller.
+     * Exceptions: Expected failures use the result. Unexpected implementation defects propagate to
+     * the caller. Callers must preserve this distinction when handling the result.
      *
-     * Side Effects: Releases the visible window if present.
+     * Side Effects: Releases the visible window if present. The operation keeps no separate history
+     * of its requests and never logs the supplied data.
      *
      * Pre/Post Conditions:
      * Pre: Any display state is valid on entry.
@@ -2386,8 +2551,8 @@ public interface OverlayHostContract {
      * Visibility: Public on the shared contract so OverlayService can use an injected
      * implementation.
      *
-     * Usage Context: Called by OverlayService. Invoke dismissal twice and repeat after the
-     * service disconnects.
+     * Usage Context: Called by OverlayService. Invoke dismissal twice and repeat after the service
+     * disconnects. The host may repeat cleanup safely.
      *
      * Created_on: 15th-Dec-2026
      * Created_by: Rusty
