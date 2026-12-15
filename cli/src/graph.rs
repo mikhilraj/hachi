@@ -1225,16 +1225,25 @@ impl Builder {
         self.edge(from, from, relation, Unresolved)
     }
 
-    // Active layouts and inactive target documents are not graph nodes.
-    fn resolves_by_existence(&self, path: &str, relation: &Relation) -> bool {
-        let Some((target, rest)) = path.split_once('/') else {
-            return false;
-        };
-        if self.target(target).is_some() {
+    // Product metadata, active layouts and inactive target documents have no nodes.
+    fn existence_root<'a>(
+        &self,
+        ctx: &'a QueryContext,
+        path: &str,
+        relation: &Relation,
+    ) -> Option<&'a QueryRoot> {
+        let (target, rest) = path.split_once('/')?;
+        if target == "product" {
+            return ctx.app.as_ref().filter(|_| {
+                *relation == Relation::MustRead && is_toml(rest) && !rest.starts_with("contracts/")
+            });
+        }
+        let eligible = if self.target(target).is_some() {
             *relation == Relation::MustRead && rest.starts_with("folder-structures/")
         } else {
             self.arch.registered_targets.contains(target) && is_toml(rest)
-        }
+        };
+        eligible.then_some(&ctx.stack)
     }
 
     fn connect(
@@ -1304,9 +1313,9 @@ impl Builder {
             if let Some(to) = dest {
                 record("declared", &path);
                 self.edge(from, to, relation, Declared)?;
-            } else if self.resolves_by_existence(&path, &relation)
+            } else if let Some(root) = self.existence_root(ctx, &path, &relation)
                 && let Some((folder, name)) = path.rsplit_once('/')
-                && let Some(dir) = watch.directory(&ctx.stack, folder)?
+                && let Some(dir) = watch.directory(root, folder)?
                 && dir.is_file(name)?
             {
                 record("present", &path);
@@ -1446,7 +1455,7 @@ impl<'a> CitationRoots<'a> {
             return None;
         }
         if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
-            return citation_path("", tail);
+            return anchored_citation(tail);
         }
         self.relative(source, &reference)
     }
@@ -1490,7 +1499,7 @@ fn resolve_path(
         return None;
     }
     if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
-        return citation_path("", tail.strip_prefix("stack/").unwrap_or(tail));
+        return anchored_citation(tail);
     }
     let relative = roots.relative(source, &reference);
     if let Some(path) = &relative
@@ -1502,12 +1511,20 @@ fn resolve_path(
         || reference.starts_with("stack/")
         || (!reference.starts_with('.') && reference.split('/').nth(1).is_some_and(is_content_dir))
     {
-        return citation_path("", reference.strip_prefix("stack/").unwrap_or(&reference));
+        return anchored_citation(&reference);
     }
     if reference.split('/').next().is_some_and(is_content_dir) {
         return citation_path(target, &reference);
     }
     relative
+}
+
+fn anchored_citation(tail: &str) -> Option<String> {
+    // Only app documents use the product/ namespace in the graph. Check the
+    // selected root before dropping stack/ and normalizing the remaining path.
+    let product = tail.starts_with("product/");
+    let path = citation_path("", tail.strip_prefix("stack/").unwrap_or(tail))?;
+    (path.starts_with("product/") == product).then_some(path)
 }
 
 fn citation_path(root: &str, tail: &str) -> Option<String> {

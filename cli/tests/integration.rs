@@ -11740,10 +11740,15 @@ fn contract_citations_track_removal_and_restoration_without_granting_ownership()
         "product/overrides/app/design-rules/anchored.toml",
         "product/overrides/app/design-rules/relative.toml",
     ];
-    for (rule, reference) in rules
-        .iter()
-        .zip([contract, "../../../contracts/market.toml"])
-    {
+    let stack_rule = "product/overrides/app/design-rules/stack.toml";
+    for (rule, reference) in [
+        (rules[0], contract),
+        (rules[1], "../../../contracts/market.toml"),
+        (
+            stack_rule,
+            ".code-generation-config/stack/product/contracts/market.toml",
+        ),
+    ] {
         write_file(
             &cfg.join(rule),
             &format!("[cross_cutting]\nmust_read=['{reference}']"),
@@ -11766,14 +11771,19 @@ fn contract_citations_track_removal_and_restoration_without_granting_ownership()
                 .to_string()
                 .contains("contract_without_target_changes")
         );
-        for rule in rules {
+        for rule in rules.into_iter().chain([stack_rule]) {
+            let unresolved = rule == stack_rule || !present;
             assert_eq!(
                 review["findings"].as_array().unwrap().iter().any(|f| {
                     f["code"] == "unresolved_rule" && f["message"].as_str().unwrap().contains(rule)
                 }),
-                !present,
+                unresolved,
                 "{review}"
             );
+            if unresolved {
+                let impact = depth_one_impact(&mut session, repo, json!({"rule":rule}));
+                assert_eq!(impact["affected_contracts"], json!([]));
+            }
         }
         if present {
             assert_contract_readers(&mut session, repo, &rules);
@@ -11782,11 +11792,6 @@ fn contract_citations_track_removal_and_restoration_without_granting_ownership()
             );
             assert_eq!(file["ownership"]["targets"], json!(["_cross_target"]));
             assert_eq!(file["ownership"]["provenance"], "Inferred");
-        } else {
-            for rule in rules {
-                let impact = depth_one_impact(&mut session, repo, json!({"rule":rule}));
-                assert_eq!(impact["affected_contracts"], json!([]));
-            }
         }
     }
     session.finish();

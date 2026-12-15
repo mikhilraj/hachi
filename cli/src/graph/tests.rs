@@ -1205,6 +1205,61 @@ fn inactive_target_citations_track_existence_without_adding_nodes() {
 }
 
 #[test]
+fn product_metadata_citations_track_existence_without_adding_nodes() {
+    let repo = Repo::backend_and_app();
+    let rule = "product/overrides/app/design-rules/presentation/index.toml";
+    let feature = "product/features/feature-scope.toml";
+    let anchored = ".code-generation-config/product/features/feature-scope.toml";
+    let relative = "../../../../features/feature-scope.toml";
+    repo.write(
+        rule,
+        &format!(
+            "must_read=['{anchored}','{relative}','.code-generation-config/product/product.toml']"
+        ),
+    );
+    let cache = GraphCache::default();
+    let missing = cache.snapshot(&repo.0).unwrap();
+    assert_eq!(missing.warnings.len(), 2, "{:?}", missing.warnings);
+    for reference in [anchored, relative] {
+        assert!(
+            missing
+                .warnings
+                .contains(&format!("unresolved MustRead in {rule}: {reference}"))
+        );
+    }
+    repo.write(feature, "");
+    let present = cache.snapshot(&repo.0).unwrap();
+    assert!(present.warnings.is_empty(), "{:?}", present.warnings);
+    assert_ne!(present.snapshot_id, missing.snapshot_id);
+    assert_eq!(present.graph.node_count(), missing.graph.node_count());
+    for path in [feature, "product/product.toml"] {
+        assert!(present.document_at(path).is_none());
+        let file = format!(".code-generation-config/{path}");
+        assert!(present.ownership(&file, true).targets.is_empty());
+    }
+    let file = repo.0.join(".code-generation-config").join(feature);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(
+        cache.snapshot(&repo.0).unwrap().snapshot_id,
+        missing.snapshot_id
+    );
+    repo.write(feature, "");
+    assert_eq!(
+        cache.snapshot(&repo.0).unwrap().snapshot_id,
+        present.snapshot_id
+    );
+    #[cfg(unix)]
+    {
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("../product.toml", file).unwrap();
+        assert!(matches!(
+            cache.snapshot(&repo.0),
+            Err(HachiError::PathEscape(_))
+        ));
+    }
+}
+
+#[test]
 fn override_relative_stack_citations_reach_the_canonical_rule() {
     let repo = Repo::backend_and_app();
     let rule = "product/overrides/rust-backend/design-rules/domain/invoices.toml";
