@@ -199,6 +199,22 @@ or a folder has no `config/project.toml`. It never recurses into itself; when th
 already an example, that one is checked by the parent run and the other examples are still
 checked.
 
+## What check 19 verifies
+
+Check 19 reads decoded TOML code fields and fenced samples, and reports their physical file
+lines. It skips marked wrong examples and placeholders. Excerpts still get name and member
+checks, but skip conformance. Inline descriptions in example notes and detail lists are prose.
+
+The check compares names and declaration shapes. It uses Python's syntax tree for imports,
+scopes and calls when a sample parses on its own, and a lexical scan for fragments. For
+TypeScript it follows lexical bindings, explicit exports, simple aliases and declared object
+and static members. It matches an imported module to a template by file stem when possible.
+When generated paths differ, callable evidence must agree across the candidate exports.
+
+Run the target checks on the generated project as well. `tsc`, `kotlinc`, `rustc`, `swiftc`
+and `mypy` resolve the project's dependencies and check type compatibility, generic constraints
+and signatures. A green snippet scan alone cannot establish those properties.
+
 ## What the stack expects of `product/`
 
 Every file below is read by `stack/scripts/check_config.py`. The check number is the one that
