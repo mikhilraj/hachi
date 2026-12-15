@@ -2570,7 +2570,7 @@ fn template_governance_requires_a_shared_active_binding() {
         );
         assert_eq!(
             impact["affected_templates"],
-            json!([{"path":audit,"provenance":"Derived"}])
+            json!([{"path":audit,"provenance":"Declared"}])
         );
         assert_eq!(
             impact["affected_rules"],

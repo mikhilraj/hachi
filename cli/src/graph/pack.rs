@@ -226,7 +226,9 @@ impl ArchGraph {
         let allowed = |i: NodeIndex| self.applicable(i, selection, |_| true);
         let matches_category = |n: &GraphNode| {
             category.as_ref().is_none_or(|cat| {
-                case_fold(&n.category).contains(cat) || case_fold(&n.path).contains(cat)
+                case_fold(&n.category).contains(cat)
+                    || case_fold(&n.path).contains(cat)
+                    || n.folder_check && case_fold(&n.id).contains(cat)
             })
         };
         let mut seeds = Vec::new();

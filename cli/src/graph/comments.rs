@@ -8,6 +8,23 @@ pub(super) struct CommentRef {
     elements: Option<Vec<String>>,
 }
 
+struct CommentDirectory {
+    path: String,
+    include_overrides: bool,
+    inactive: Option<Dir>,
+}
+
+impl CommentDirectory {
+    // A relative reference reads the stack template together with any product
+    // override. An anchored reference names just one physical layer.
+    fn layers(&self, path: String) -> impl Iterator<Item = String> {
+        let product = self
+            .include_overrides
+            .then(|| format!("product/overrides/{path}"));
+        std::iter::once(path).chain(product)
+    }
+}
+
 impl Builder {
     pub(super) fn includes(
         &mut self,
@@ -96,8 +113,7 @@ impl Builder {
                 reference,
                 elements,
             } = citation;
-            let candidates = roots.comment_folders(&source, &reference);
-            let Some((folder, inactive_dir)) = self.comment_directory(ctx, watch, candidates)?
+            let Some(directory) = self.comment_directory(ctx, watch, roots, &source, &reference)?
             else {
                 self.unresolved(
                     from,
@@ -109,39 +125,28 @@ impl Builder {
             };
             if let Some(names) = elements {
                 for name in names {
-                    let file = format!("{name}.toml");
-                    let path = format!("{folder}/{file}");
-                    if self.arch.filtered_documents.contains(&path) {
-                        continue;
-                    }
-                    if let Some(to) = self.comment_element(&folder, &name, &path) {
-                        self.edge(from, to, Relation::MustRead, Declared)?;
-                    } else if !inactive_dir
-                        .as_ref()
-                        .map(|dir| dir.is_file(&file))
-                        .transpose()?
-                        .unwrap_or(false)
-                    {
+                    if !self.connect_comment_element(from, &directory, &name)? {
                         self.unresolved(
                             from,
                             &source,
                             Relation::MustRead,
-                            &format!("comment_structure_ref {path}"),
+                            &format!("comment_structure_ref {}/{name}.toml", directory.path),
                         )?;
                     }
                 }
             } else {
                 // A directory reference without a selector covers its immediate templates.
-                let prefix = format!("{folder}/");
-                let members: Vec<_> = self
-                    .fingerprints
-                    .range(prefix.clone()..)
-                    .take_while(|(path, _)| path.starts_with(&prefix))
-                    .filter(|(path, _)| !path[prefix.len()..].contains('/'))
-                    .filter_map(|(path, _)| self.arch.document_at(path))
-                    .collect();
-                for to in members {
-                    self.edge(from, to, Relation::MustRead, Declared)?;
+                for prefix in directory.layers(format!("{}/", directory.path)) {
+                    let members: Vec<_> = self
+                        .fingerprints
+                        .range(prefix.clone()..)
+                        .take_while(|(path, _)| path.starts_with(&prefix))
+                        .filter(|(path, _)| !path[prefix.len()..].contains('/'))
+                        .filter_map(|(path, _)| self.arch.document_at(path))
+                        .collect();
+                    for to in members {
+                        self.edge(from, to, Relation::MustRead, Declared)?;
+                    }
                 }
             }
         }
@@ -154,8 +159,11 @@ impl Builder {
         &self,
         ctx: &QueryContext,
         watch: &mut Watch,
-        candidates: [Option<String>; 2],
-    ) -> Result<Option<(String, Option<Dir>)>> {
+        roots: &CitationRoots,
+        source: &str,
+        reference: &str,
+    ) -> Result<Option<CommentDirectory>> {
+        let candidates = roots.comment_folders(source, reference);
         for folder in candidates.into_iter().flatten() {
             let local = rel_below(&folder, "product/overrides");
             let Some((target, rest)) = local.split_once('/') else {
@@ -171,27 +179,66 @@ impl Builder {
                 &ctx.stack
             };
             if self.target(target).is_some() {
-                if watch.tracked_directory(root, &folder) {
-                    return Ok(Some((folder, None)));
+                let overrides = ctx.app.as_ref().filter(|_| {
+                    !reference.starts_with(".code-generation-config/") && !is_app_path(&folder)
+                });
+                if watch.tracked_directory(root, &folder)
+                    || overrides.is_some_and(|app| {
+                        watch.tracked_directory(app, &format!("product/overrides/{folder}"))
+                    })
+                {
+                    return Ok(Some(CommentDirectory {
+                        path: folder,
+                        include_overrides: overrides.is_some(),
+                        inactive: None,
+                    }));
                 }
             } else if self.arch.registered_targets.contains(target)
                 && let Some(dir) = watch.directory(root, &folder)?
             {
-                return Ok(Some((folder, Some(dir))));
+                return Ok(Some(CommentDirectory {
+                    path: folder,
+                    include_overrides: false,
+                    inactive: Some(dir),
+                }));
             }
         }
         Ok(None)
     }
 
-    fn comment_element(&self, folder: &str, name: &str, path: &str) -> Option<NodeIndex> {
-        if let Some(to) = self.arch.document_at(path) {
-            return Some(to);
+    fn connect_comment_element(
+        &mut self,
+        from: NodeIndex,
+        directory: &CommentDirectory,
+        name: &str,
+    ) -> Result<bool> {
+        if let Some(dir) = &directory.inactive {
+            return dir.is_file(&format!("{name}.toml"));
         }
-        let (target, _) = folder.split_once("/comment-structures")?;
+        let folder = &directory.path;
+        // Exhaust both layers at each spelling before trying a fallback.
+        let mut connect = |path: String| -> Result<bool> {
+            let mut found = false;
+            for path in directory.layers(path) {
+                if self.arch.filtered_documents.contains(&path) {
+                    found = true;
+                } else if let Some(to) = self.arch.document_at(&path) {
+                    self.edge(from, to, Relation::MustRead, Declared)?;
+                    found = true;
+                }
+            }
+            Ok(found)
+        };
+        if connect(format!("{folder}/{name}.toml"))? {
+            return Ok(true);
+        }
+        let Some((target, _)) = folder.split_once("/comment-structures") else {
+            return Ok(false);
+        };
         let root = format!("{target}/comment-structures");
         // Kotlin XML entries, including manifest elements, use the resources template.
         if name == "string-entry" {
-            return self.arch.document_at(&format!(
+            return connect(format!(
                 "{root}/features/_template/resources/strings/string-entry.toml"
             ));
         }
@@ -201,13 +248,10 @@ impl Builder {
         } else {
             name
         };
-        if stem != name
-            && let Some(to) = self.arch.document_at(&format!("{folder}/{stem}.toml"))
-        {
-            return Some(to);
+        if stem != name && connect(format!("{folder}/{stem}.toml"))? {
+            return Ok(true);
         }
-        self.arch
-            .document_at(&format!("{root}/composition_root/{stem}.toml"))
+        connect(format!("{root}/composition_root/{stem}.toml"))
     }
 }
 

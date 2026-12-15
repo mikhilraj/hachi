@@ -12480,6 +12480,174 @@ fn library_template_citations_have_declared_impact_in_both_directions() {
 }
 
 #[test]
+fn relative_comment_references_include_product_templates_and_respect_anchors() {
+    let tmp = TempDir::new("comment-overrides");
+    let repo = tmp.path();
+    write_legacy_app(repo, &[]);
+    let cfg = repo.join(".code-generation-config");
+    let code = "product/overrides/rust-backend/code-structures/rust/shared/_template/item.toml";
+    let shipped = "rust-backend/code-structures/app.toml";
+    let folder = "rust-backend/comment-structures/composition_root";
+    let class = "rust-backend/comment-structures/composition_root/class.toml";
+    let replacement =
+        "product/overrides/rust-backend/comment-structures/composition_root/class.toml";
+    let extra = "product/overrides/rust-backend/comment-structures/shared/_template/item/file.toml";
+    write_file(&cfg.join(format!("stack/{class}")), "");
+    write_file(
+        &cfg.join(replacement),
+        "[metadata]\nrule_id='product-class'",
+    );
+    write_file(&cfg.join(extra), "[metadata]\nrule_id='product-file'");
+    write_file(
+        &cfg.join(code),
+        "[metadata]\nrule_id='item'\n[documentation]\ncomment_structure_ref='comment-structures/item/'\nelements=['file']",
+    );
+    let mut session = McpSession::spawn(|_| {});
+    let mut check = |root: &str, source: &str, expected: &[&str]| {
+        let path = format!(".code-generation-config/{root}{source}");
+        let review =
+            tool_payload(&session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})));
+        assert_eq!(review["findings"], json!([]), "{review}");
+        assert_eq!(review["warnings"], json!([]), "{review}");
+        let forward = depth_one_impact(&mut session, repo, json!({"paths":[path]}));
+        let neighbors: Vec<_> = forward["declared_impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|hit| {
+                hit["kind"] == "template" && hit["depth"] == 1 && hit["provenance"] == "Declared"
+            })
+            .map(|hit| hit["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(neighbors, expected, "{forward}");
+        for comment in expected {
+            let reverse = depth_one_impact(&mut session, repo, json!({"paths":[comment]}));
+            assert!(
+                reverse["declared_impacts"].as_array().unwrap().contains(
+                    &json!({"kind":"template","path":source,"depth":1,"provenance":"Declared"})
+                ),
+                "{reverse}"
+            );
+        }
+    };
+    check("", code, &[extra]);
+    let stack_anchor = format!(".code-generation-config/stack/{folder}");
+    let app_anchor = format!(".code-generation-config/product/overrides/{folder}");
+    for (reference, selector, expected) in [
+        (
+            "comment-structures/composition_root",
+            "elements=['class']",
+            vec![replacement, class],
+        ),
+        (
+            "comment-structures/composition_root",
+            "",
+            vec![replacement, class],
+        ),
+        (&stack_anchor, "elements=['class']", vec![class]),
+        (&app_anchor, "", vec![replacement]),
+    ] {
+        write_file(
+            &cfg.join("stack").join(shipped),
+            &format!("comment_structure_ref='{reference}'\n{selector}"),
+        );
+        check("stack/", shipped, &expected);
+    }
+    session.finish();
+}
+
+#[test]
+fn template_override_impact_counts_document_hops_in_both_directions() {
+    let tmp = TempDir::new("override-impact");
+    let repo = tmp.path();
+    write_legacy_app(repo, &[]);
+    let cfg = repo.join(".code-generation-config");
+    let policy = "product/overrides/rust-backend/code-structures/policy.toml";
+    let code = "product/overrides/rust-backend/code-structures/item.toml";
+    let comment = "product/overrides/rust-backend/comment-structures/item/class.toml";
+    write_file(
+        &cfg.join(policy),
+        "[metadata]\nrule_id='items'\ncategory='policy'",
+    );
+    write_file(
+        &cfg.join(code),
+        "[metadata]\nrule_id='item'\ncategory='items'\n[documentation]\ncomment_structure_ref='.code-generation-config/product/overrides/rust-backend/comment-structures/item'\nelements=['class']",
+    );
+    write_file(&cfg.join(comment), "[metadata]\nrule_id='item-class'");
+    let mut session = McpSession::spawn(|_| {});
+    for seed in [policy, comment] {
+        let impact = tool_payload(&session.call(
+            "hachi_impact",
+            json!({"repo_dir":repo,"paths":[seed],"max_depth":2}),
+        ));
+        assert_eq!(impact["budget"]["truncated"], false);
+        assert_eq!(impact["warnings"], json!([]));
+        let hits = impact["declared_impacts"].as_array().unwrap();
+        let expected = if seed == policy {
+            [
+                (policy, "Declared"),
+                (code, "Derived"),
+                (comment, "Derived"),
+            ]
+        } else {
+            [
+                (comment, "Declared"),
+                (code, "Declared"),
+                (policy, "Derived"),
+            ]
+        };
+        for (depth, (path, provenance)) in expected.into_iter().enumerate() {
+            for (kind, field) in [
+                ("rule", "affected_rules"),
+                ("template", "affected_templates"),
+            ] {
+                assert!(
+                    impact[field]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!({"path":path,"provenance":provenance})),
+                    "{impact}"
+                );
+                assert!(
+                    hits.contains(
+                        &json!({"kind":kind,"path":path,"depth":depth,"provenance":provenance})
+                    ),
+                    "{impact}"
+                );
+            }
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn library_task_pack_matches_checklist_folder_and_keeps_heading() {
+    let repo = real_stack_root().join("examples/library");
+    let mut session = McpSession::spawn(|_| {});
+    let pack = tool_payload(&session.call(
+        "hachi_task_pack",
+        json!({
+            "repo_dir":repo,"task":"review","target":"kotlin-sdk","category":"comment-conventions"
+        }),
+    ));
+    assert_eq!(pack["budget"]["truncated"], false);
+    assert_eq!(pack["budget"]["total_matching_rules"], 5);
+    let rules = pack["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 5);
+    assert!(rules.iter().all(|r| {
+        r["path"]
+            .as_str()
+            .unwrap()
+            .contains("/comment-conventions/")
+    }));
+    let rows = pack["compliance"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{pack}");
+    assert_eq!(rows[0]["rule_id"], "comment-conventions");
+    assert_eq!(rows[0]["category"], "Rule Rows");
+    session.finish();
+}
+
+#[test]
 fn library_kotlin_checklist_impact_includes_shared_rules_at_depth_one() {
     let repo = real_stack_root().join("examples/library");
     let mut session = McpSession::spawn(|_| {});

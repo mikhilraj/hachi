@@ -193,6 +193,7 @@ enum Kind {
 #[derive(Clone, Debug)]
 struct GraphNode {
     kind: Kind,
+    folder_check: bool,
     target: String,
     path: String,
     id: String,
@@ -223,6 +224,7 @@ impl GraphNode {
     fn new(kind: Kind, target: &str, path: &str) -> Self {
         Self {
             kind,
+            folder_check: false,
             target: target.into(),
             path: path.into(),
             id: String::new(),
@@ -1302,6 +1304,7 @@ impl Builder {
         };
         let folder = entry.key == ChecklistKey::Folder;
         let members: Vec<_> = entry.members.iter().copied().collect();
+        self.arch.graph[row].folder_check = folder;
         for j in members {
             let rule = &self.arch.graph[j];
             let dest = &self.arch.graph[row];

@@ -33,12 +33,15 @@ impl Traversal {
         let graph = &arch.graph;
         while let Some((idx, role, evidence, depth)) = self.queue.pop_front() {
             check_cancelled()?;
-            if depth == max_depth || depth > self.visited[&(idx, role, evidence)] {
+            let node = &graph[idx];
+            if depth > self.visited[&(idx, role, evidence)]
+                || depth == max_depth && !node.path.starts_with("product/overrides/")
+            {
                 continue;
             }
-            let node = &graph[idx];
             // A template override that doubles as a rule uses the rule's AppliesTo bindings.
-            if matches!(node.kind, Kind::Template | Kind::FolderStructure)
+            if depth < max_depth
+                && matches!(node.kind, Kind::Template | Kind::FolderStructure)
                 && arch.document_at(&node.path) == Some(idx)
             {
                 let owner = arch.index[&key(Kind::Target, &node.target, "")];
@@ -57,6 +60,15 @@ impl Traversal {
                     } else {
                         edge.source()
                     };
+                    // The rule and template views of one override share the same
+                    // evidence and depth, even at the traversal boundary.
+                    if weight.relation == Relation::Governs && node.path == graph[next].path {
+                        self.visit(next, role, evidence, depth);
+                        continue;
+                    }
+                    if depth == max_depth {
+                        continue;
+                    }
                     let node = &graph[next];
                     let next_role = match weight.relation {
                         // A prefix is a self-edge. Only path selection can follow it.
