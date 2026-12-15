@@ -98,6 +98,12 @@ impl ArchGraph {
             }
         }
         targets.insert(ARBITER);
+        if target.is_some() {
+            // An explicit task target takes precedence over file selections.
+            selection
+                .nodes
+                .retain(|&i| self.graph[i].applies_to(targets));
+        }
         // A target name scopes the task. Its language and platform should
         // not give every file under that target a keyword match.
         let mut intent = task;
@@ -169,13 +175,13 @@ impl ArchGraph {
         Ok(ranks)
     }
 
-    pub(super) fn rank(
+    pub(super) fn rank<'t>(
         &self,
         selection: &Selection<'_>,
-        terms: &[String],
+        terms_for: impl Fn(&str) -> &'t [String],
         category: Option<String>,
     ) -> Result<Matches<'_>> {
-        let allowed = |i: NodeIndex| self.applicable(i, &selection.targets, |_| true);
+        let allowed = |i: NodeIndex| self.applicable(i, selection, |_| true);
         let matches_category = |n: &GraphNode| {
             category.as_ref().is_none_or(|cat| {
                 case_fold(&n.category).contains(cat) || case_fold(&n.path).contains(cat)
@@ -210,6 +216,7 @@ impl ArchGraph {
             // Exact document matches outrank keywords even when a checklist
             // and its governing rules have no words in common.
             const ID_MATCH: usize = 32;
+            let terms = terms_for(&node.target);
             let selected = selection.nodes.contains(&i);
             let mut score = if selected {
                 ID_MATCH * (terms.len() + 1)
@@ -265,7 +272,7 @@ impl ArchGraph {
             }
         }
         seeds.sort_by_key(|(i, r)| (Reverse(r.score), i.index()));
-        let ranks = self.traverse(seeds, terms, allowed)?;
+        let ranks = self.traverse(seeds, terms_for(ARBITER), allowed)?;
         let mut lists: [Vec<_>; 4] = Default::default();
         for (n, rank) in self.graph.node_weights().zip(ranks) {
             let Some(rank) = rank else { continue };
@@ -295,7 +302,11 @@ impl ArchGraph {
         hit: bool,
     ) -> Result<String> {
         let (selection, terms) = self.select(filter, files)?;
-        let lists = self.rank(&selection, &terms, nonblank(filter.category).map(case_fold))?;
+        let lists = self.rank(
+            &selection,
+            |_| &terms,
+            nonblank(filter.category).map(case_fold),
+        )?;
         let mut ordered: Vec<_> = selection.targets.into_iter().collect();
         ordered.sort_by_key(|&t| (t != ARBITER, t));
         let max = filter.max_bytes.unwrap_or(DEFAULT_BYTES);

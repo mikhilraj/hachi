@@ -57,7 +57,10 @@ impl ArchGraph {
 
     pub(crate) fn target_resource(&self, target: &str) -> Option<Value> {
         let &owner = self.index.get(&key(Kind::Target, target, ""))?;
-        let targets = BTreeSet::from([ARBITER, target]);
+        let selection = review::Selection {
+            targets: BTreeSet::from([ARBITER, target]),
+            ..Default::default()
+        };
         let mut rules = Vec::new();
         let mut templates = Vec::new();
         let mut compliance_count = 0;
@@ -69,7 +72,7 @@ impl ArchGraph {
         for &source in &precedence {
             for &i in self.index.values() {
                 let n = &self.graph[i];
-                if n.target != source || !self.applicable(i, &targets, |_| true) {
+                if n.target != source || !self.applicable(i, &selection, |_| true) {
                     continue;
                 }
                 match n.kind {

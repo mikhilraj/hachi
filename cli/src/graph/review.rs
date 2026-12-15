@@ -202,15 +202,18 @@ impl ArchGraph {
             result.targets.insert(ARBITER, Inferred);
             return result;
         }
-        // Longest component-aligned root wins. Preserve ties across target rows.
-        let mut best = 0;
+        // Target names are fallbacks. Within each class the longest
+        // component-aligned prefix wins, preserving ties across targets.
+        let mut best = (false, 0);
         for target in &self.scope.active_targets {
             let idx = self.index[&key(Kind::Target, target, "")];
             for edge in self.graph.edges(idx) {
                 let Relation::OwnsPath { prefix, layer } = &edge.weight().relation else {
                     continue;
                 };
-                if prefix.len() < best
+                let p = edge.weight().provenance;
+                let priority = (matches!(p, Declared | Derived), prefix.len());
+                if priority < best
                     || !(path == prefix
                         || path
                             .strip_prefix(prefix)
@@ -218,12 +221,11 @@ impl ArchGraph {
                 {
                     continue;
                 }
-                if prefix.len() > best {
-                    best = prefix.len();
+                if priority > best {
+                    best = priority;
                     result.targets.clear();
                     result.layer = None;
                 }
-                let p = edge.weight().provenance;
                 result
                     .targets
                     .entry(target)
@@ -245,7 +247,7 @@ impl ArchGraph {
                 "data",
                 "ui",
             ];
-            result.layer = path[best..]
+            result.layer = path[best.1..]
                 .split('/')
                 .rev()
                 .skip(1)
@@ -257,13 +259,19 @@ impl ArchGraph {
 }
 
 #[derive(Default)]
+struct SourceChanges<'a> {
+    layers: BTreeSet<&'a str>,
+    unlayered: bool,
+    confirmed: bool,
+}
+
+#[derive(Default)]
 pub(super) struct Review<'a> {
     selection: Selection<'a>,
     confirmed: BTreeSet<&'a str>,
-    sources: BTreeSet<&'a str>,
+    sources: BTreeMap<&'a str, SourceChanges<'a>>,
     contracts: BTreeSet<NodeIndex>,
-    layers: BTreeSet<&'a str>,
-    terms: BTreeSet<String>,
+    terms: BTreeMap<&'a str, BTreeSet<String>>,
     unowned: Vec<&'a str>,
     missing_contracts: Vec<&'a str>,
     missing_documents: Vec<&'a str>,
@@ -318,7 +326,12 @@ impl<'a> Review<'a> {
                 self.missing_contracts.push(path);
             }
         } else if missing.is_none() && owner.document.is_none() && owner.checklist.is_none() {
-            self.sources.extend(owner.targets.keys().copied());
+            for (&target, &provenance) in &owner.targets {
+                let changes = self.sources.entry(target).or_default();
+                changes.confirmed |= matches!(provenance, Declared | Derived);
+                changes.layers.extend(owner.layer);
+                changes.unlayered |= owner.layer.is_none();
+            }
             if owner.targets.is_empty()
                 && matches!(
                     path.rsplit_once('.').map(|(_, ext)| ext),
@@ -342,9 +355,14 @@ impl<'a> Review<'a> {
                 self.unowned.push(path);
             }
         }
-        self.layers.extend(owner.layer);
-        if self.terms.len() < 64 {
-            self.terms.extend(pack::words(path).take(16));
+        // Layer names also occur in path keywords. Keep both local to the
+        // owner while allowing shared guidance to match any changed file.
+        for target in owner.targets.keys().copied().chain([ARBITER]) {
+            let terms = self.terms.entry(target).or_default();
+            if terms.len() < 64 {
+                terms.extend(owner.layer.map(str::to_owned));
+                terms.extend(pack::words(path).take(16));
+            }
         }
         owner
     }
@@ -372,20 +390,19 @@ impl<'a> Review<'a> {
                 "{path} is absent. Ownership comes from its path, but historical governing relationships could not be recovered."
             )));
         }
-        let terms = self
-            .layers
-            .iter()
-            .map(|s| s.to_string())
-            .chain(self.terms.iter().cloned())
-            .take(64)
-            .collect::<Vec<_>>();
-        let [mut rules, mut templates, rows, _] = arch.rank(&self.selection, &terms, None)?;
+        let terms: BTreeMap<_, _> = std::mem::take(&mut self.terms)
+            .into_iter()
+            .map(|(target, words)| (target, words.into_iter().take(64).collect::<Vec<_>>()))
+            .collect();
+        let terms_for = |target: &str| terms.get(target).map_or(&[][..], Vec::as_slice);
+        let [mut rules, mut templates, rows, _] = arch.rank(&self.selection, terms_for, None)?;
         let relevant = |n: &GraphNode| {
             n.target == ARBITER
                 || n.layer.is_empty()
-                || self.layers.is_empty()
-                || self.layers.contains(n.layer.as_str())
                 || n.layer.starts_with('_')
+                || self.sources.get(n.target.as_str()).is_none_or(|changes| {
+                    changes.unlayered || changes.layers.contains(n.layer.as_str())
+                })
         };
         // An unrelated source layer cannot narrow an explicit document selection.
         let selected = &self.selection.nodes;
@@ -458,7 +475,7 @@ impl<'a> Review<'a> {
                 .edges_directed(i, petgraph::Incoming)
                 .filter(|e| matches!(e.weight().provenance, Declared | Derived))
                 .map(|e| arch.graph[e.source()].target.as_str())
-                .filter(|t| *t != ARBITER && !self.sources.contains(t))
+                .filter(|t| *t != ARBITER && !self.sources.get(t).is_some_and(|s| s.confirmed))
                 .collect();
             if !missing.is_empty() {
                 Self::finding(
@@ -549,7 +566,7 @@ impl<'a> Review<'a> {
         for i in arch.graph.node_indices() {
             let n = &arch.graph[i];
             if n.kind == Kind::ChecklistRow
-                && arch.applicable(i, &self.selection.targets, |rule| {
+                && arch.applicable(i, &self.selection, |rule| {
                     self.selection.nodes.contains(&i) || relevant(rule)
                 })
             {

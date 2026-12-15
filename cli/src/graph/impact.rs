@@ -13,23 +13,19 @@ pub(crate) struct ImpactFilter<'a> {
 
 #[derive(Default)]
 struct Traversal {
-    // Seeds start at different depths. Prefer the shortest path per role,
-    // breaking ties with the strongest evidence on that path.
-    visited: BTreeMap<(NodeIndex, &'static str), (usize, EdgeProvenance)>,
+    // A weaker path may have enough depth left to reach additional nodes.
+    visited: BTreeMap<(NodeIndex, &'static str, EdgeProvenance), usize>,
     queue: VecDeque<(NodeIndex, &'static str, EdgeProvenance, usize)>,
     checklist_owners: BTreeSet<NodeIndex>,
 }
 
 impl Traversal {
     fn visit(&mut self, idx: NodeIndex, role: &'static str, p: EdgeProvenance, depth: usize) {
-        if self
-            .visited
-            .get(&(idx, role))
-            .is_some_and(|&best| best <= (depth, p))
-        {
+        let key = (idx, role, p);
+        if self.visited.get(&key).is_some_and(|&best| best <= depth) {
             return;
         }
-        self.visited.insert((idx, role), (depth, p));
+        self.visited.insert(key, depth);
         self.queue.push_back((idx, role, p, depth));
     }
 
@@ -37,7 +33,7 @@ impl Traversal {
         let graph = &arch.graph;
         while let Some((idx, role, evidence, depth)) = self.queue.pop_front() {
             check_cancelled()?;
-            if depth == max_depth {
+            if depth == max_depth || depth > self.visited[&(idx, role, evidence)] {
                 continue;
             }
             for direction in [petgraph::Outgoing, petgraph::Incoming] {
@@ -83,13 +79,12 @@ impl Traversal {
         // A checklist identifies its owner, but only its rows lead to rules.
         // Expanding from the owner would pull in unrelated rules and targets.
         for owner in self.checklist_owners {
-            self.visited
-                .entry((owner, "owner"))
-                .and_modify(|hit| *hit = (*hit).min((1, Derived)))
-                .or_insert((1, Derived));
+            self.visited.entry((owner, "owner", Derived)).or_insert(1);
         }
+        // Map order puts the strongest reachable provenance first for each role.
         let mut hits: Vec<_> = self.visited.into_iter().collect();
-        hits.sort_by_key(|&((i, role), (depth, p))| {
+        hits.dedup_by_key(|&mut ((i, role, _), _)| (i, role));
+        hits.sort_by_key(|&((i, role, p), depth)| {
             let n = &arch.graph[i];
             (
                 n.kind != Kind::Target,
@@ -101,7 +96,7 @@ impl Traversal {
                 role,
             )
         });
-        for ((i, role), (depth, p)) in hits {
+        for ((i, role, p), depth) in hits {
             let n = &arch.graph[i];
             let (kind, field) = match n.kind {
                 Kind::Target => ("target", "affected_targets"),

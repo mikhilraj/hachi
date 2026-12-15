@@ -3090,7 +3090,6 @@ fn narrow_markdown_tables(body: &str, query: Option<&str>) -> Option<String> {
 /// Whether `row` (a `|`-led table line, trimmed) is the `|---|---|` separator under a header.
 fn is_markdown_separator_row(row: &str) -> bool {
     row.starts_with('|')
-        && row.ends_with('|')
         && row
             .chars()
             .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))

@@ -351,11 +351,16 @@ fn compact(text: &str) -> String {
 }
 
 fn compliance_id(cell: &str) -> String {
-    let text = cell.replace(['`', '*'], "");
-    let mut id = text.trim();
-    // Strip paired emphasis without changing underscores inside an identifier.
+    let mut id = cell.trim();
     loop {
-        if let Some(inner) = id.strip_prefix('_').and_then(|s| s.strip_suffix('_')) {
+        // Emphasis can wrap a code span, but its contents are literal.
+        if let Some(inner) = id.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+            return inner.trim_matches('`').trim().to_owned();
+        }
+        if let Some(inner) = ['*', '_']
+            .into_iter()
+            .find_map(|marker| id.strip_prefix(marker)?.strip_suffix(marker))
+        {
             id = inner.trim();
         } else if id.ends_with(')')
             && let Some((name, _)) = id.split_once('(')
@@ -389,11 +394,16 @@ impl ArchGraph {
     fn applicable(
         &self,
         i: NodeIndex,
-        targets: &BTreeSet<&str>,
+        selection: &review::Selection<'_>,
         relevant: impl Fn(&GraphNode) -> bool,
     ) -> bool {
+        // A selected rule stays in scope even if other files add product
+        // targets to an arbiter-only review. Its checks follow the same rule.
+        let applies = |j: NodeIndex| {
+            self.graph[j].applies_to(&selection.targets) || selection.nodes.contains(&j)
+        };
         let node = &self.graph[i];
-        if !node.applies_to(targets) {
+        if !applies(i) {
             return false;
         }
         if node.kind != Kind::ChecklistRow {
@@ -405,10 +415,7 @@ impl ArchGraph {
             // cross-target rule was filtered out during compilation.
             return node.target != ARBITER || !self.inactive_cross_rules.contains(&node.id);
         }
-        parents.any(|i| {
-            let rule = &self.graph[i];
-            rule.applies_to(targets) && relevant(rule)
-        })
+        parents.any(|i| applies(i) && relevant(&self.graph[i]))
     }
 
     fn contract_index(&self, reference: &str) -> Option<NodeIndex> {

@@ -12138,6 +12138,193 @@ fn custom_stack_rule_paths_agree_across_reviews_and_impact() {
 }
 
 #[test]
+fn mixed_review_preserves_explicit_arbiter_guidance() {
+    let tmp = TempDir::new("arbiter-guidance");
+    let repo = tmp.path();
+    let cfg = repo.join(".code-generation-config");
+    write_file(
+        &cfg.join("product/product.toml"),
+        "[targets]\nactive=['rust-backend']",
+    );
+    write_file(
+        &cfg.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.rust-backend]\nroots=['backend/']",
+    );
+    let rule = "_cross_target/design-rules/audit.toml";
+    let path = format!(".code-generation-config/stack/{rule}");
+    let checklist = ".code-generation-config/product/compliance/_cross_target.md";
+    let body = "[metadata]\nbinds=['_cross_target']";
+    write_file(&repo.join(&path), body);
+    write_file(
+        &cfg.join("stack/_cross_target/design-rules/unrelated.toml"),
+        body,
+    );
+    write_file(
+        &repo.join(checklist),
+        "| Rule ID | Test |\n|---|---|\n| audit | Verify isolation |",
+    );
+    init_review_repo(repo);
+    let mut base = review_revision(repo, None);
+    let mut session = McpSession::spawn(|_| {});
+    for document in [checklist, &path] {
+        write_file(&repo.join("backend/domain/item.rs"), document);
+        let file = repo.join(document);
+        let original = fs::read_to_string(&file).unwrap();
+        write_file(&file, &format!("{original}\n"));
+        let local = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
+        let tip = review_revision(repo, Some(&base));
+        let branch = tool_payload(&session.call(
+            "hachi_review_diff",
+            json!({"repo_dir":repo,"base_ref":base}),
+        ));
+        for review in [local, branch] {
+            assert_eq!(review["rules"].as_array().unwrap().len(), 1, "{review}");
+            assert_eq!(review["rules"][0]["path"], rule);
+            assert_eq!(review["compliance"][0]["rule_id"], "audit");
+        }
+        let pack = tool_payload(&session.call(
+            "hachi_task_pack",
+            json!({"repo_dir":repo,"task":"audit","target":"rust-backend","files":[document]}),
+        ));
+        assert_eq!(pack["rules"], json!([]));
+        assert_eq!(pack["compliance"], json!([]));
+        base = tip;
+    }
+    session.finish();
+}
+
+#[test]
+fn mixed_review_scopes_layers_to_each_source_target() {
+    let tmp = TempDir::new("target-layers");
+    let repo = tmp.path();
+    let cfg = repo.join(".code-generation-config");
+    write_file(
+        &cfg.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.rust-backend]\nroots=['backend/']\n[targets.app]\nroots=['android/']",
+    );
+    write_file(
+        &cfg.join("product/product.toml"),
+        "[targets]\nactive=['rust-backend','app']\n[[modules]]\nname='invoices'\ntarget='rust-backend'\nlayers=['domain']",
+    );
+    for (target, id) in [("app", "render"), ("rust-backend", "display")] {
+        write_file(
+            &cfg.join(format!("stack/{target}/design-rules/{id}.toml")),
+            "[metadata]\nlayer='presentation'",
+        );
+        write_file(
+            &cfg.join(format!("product/compliance/{target}.md")),
+            &format!("| Rule ID | Test |\n|---|---|\n| {id} | Verify display |"),
+        );
+    }
+    // The backend layer must not become an app search term, even when
+    // the unlayered app file leaves all of its own layers eligible.
+    write_file(
+        &cfg.join("stack/app/design-rules/ledger.toml"),
+        "[metadata]\nlayer='domain'",
+    );
+    init_review_repo(repo);
+    review_revision(repo, None);
+    let mut session = McpSession::spawn(|_| {});
+    let mut check = |expect_backend: bool| {
+        let result = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
+        assert!(
+            result["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["path"] == "app/design-rules/render.toml"),
+            "{result}"
+        );
+        for field in ["rules", "compliance"] {
+            let items = result[field].as_array().unwrap();
+            assert_eq!(
+                items.iter().filter(|v| v["target"] == "app").count(),
+                1,
+                "{result}"
+            );
+            assert_eq!(
+                items.iter().any(|v| v["target"] == "rust-backend"),
+                expect_backend,
+                "{result}"
+            );
+        }
+    };
+    write_file(&repo.join("android/render.kt"), "");
+    check(false);
+    write_file(&repo.join("backend/crates/invoices/domain/record.rs"), "");
+    check(false);
+    write_file(&repo.join("android/presentation/render.kt"), "");
+    check(false);
+    write_file(&repo.join("backend/display.rs"), "");
+    check(true);
+    session.finish();
+}
+
+#[test]
+fn mixed_review_requires_confirmed_source_owners_for_contract_coverage() {
+    let tmp = TempDir::new("contract-coverage");
+    let repo = tmp.path();
+    let cfg = repo.join(".code-generation-config");
+    write_file(
+        &cfg.join("product/product.toml"),
+        "[targets]\nactive=['rust-backend','app']",
+    );
+    write_file(
+        &cfg.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.rust-backend]\nroots=['app/', 'shared/']\n[targets.app]\nroots=['android/', 'shared/']",
+    );
+    init_review_repo(repo);
+    review_revision(repo, None);
+    write_file(
+        &cfg.join("product/contracts/wire.toml"),
+        "producer='rust-backend'\nconsumers=['app']",
+    );
+    let mut session = McpSession::spawn(|_| {});
+    let mut review = || tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
+    write_file(&repo.join("rust-backend/guess.rs"), "");
+    let inferred = review();
+    assert!(
+        inferred["findings"][0]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("in app, rust-backend"),
+        "{inferred}"
+    );
+    write_file(&repo.join("app/main.rs"), "");
+    let producer = review();
+    let file = producer["changed_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "app/main.rs")
+        .unwrap();
+    assert_eq!(file["targets"], json!(["rust-backend"]));
+    assert_eq!(file["provenance"], "Declared");
+    assert_eq!(
+        producer["findings"][0]["code"],
+        "contract_without_target_changes"
+    );
+    assert!(
+        producer["findings"][0]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("in app")
+    );
+    write_file(&repo.join("shared/types.rs"), "");
+    let both = review();
+    assert_eq!(both["findings"], json!([]));
+    assert!(
+        both["changed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "shared/types.rs"
+                && f["targets"] == json!(["app", "rust-backend"]))
+    );
+    session.finish();
+}
+
+#[test]
 fn checklist_paths_select_their_owner_and_governing_rules() {
     for (custom, stack_checklist) in [
         (false, None),

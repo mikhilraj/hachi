@@ -10,6 +10,19 @@ impl Repo {
         fs::write(file, text).unwrap();
     }
 
+    fn backend_and_app() -> Self {
+        let repo = Self(std::env::temp_dir().join(crate::pin::temp_name("graph")));
+        repo.write(
+            "stack/_cross_target/folder-structures/repo.toml",
+            "[targets.rust-backend]\nroots=['backend/']\n[targets.app]\nroots=['android/']",
+        );
+        repo.write(
+            "product/product.toml",
+            "[targets]\nactive=['rust-backend','app']",
+        );
+        repo
+    }
+
     fn new() -> Self {
         let repo = Self(std::env::temp_dir().join(crate::pin::temp_name("graph")));
         repo.write(
@@ -479,15 +492,7 @@ fn impact_honors_binds_contract_roles_and_inferred_paths() {
 
 #[test]
 fn impact_keeps_the_shorter_rule_path_when_a_source_owner_is_also_seeded() {
-    let repo = Repo::new();
-    repo.write(
-        "stack/_cross_target/folder-structures/repo.toml",
-        "[targets.rust-backend]\nroots=['backend/']\n[targets.app]",
-    );
-    repo.write(
-        "product/product.toml",
-        "[targets]\nactive=['rust-backend','app']",
-    );
+    let repo = Repo::backend_and_app();
     let start = "rust-backend/design-rules/start.toml";
     let bridge = "rust-backend/design-rules/bridge.toml";
     let end = "app/design-rules/end.toml";
@@ -514,16 +519,80 @@ fn impact_keeps_the_shorter_rule_path_when_a_source_owner_is_also_seeded() {
             DEFAULT_BYTES,
         );
         let hits = result["declared_impacts"].as_array().unwrap();
-        let evidence = if paths[0] == start {
-            "Declared"
+        // The checklist path still reaches the end when the stronger path
+        // from the source owner uses the entire depth budget at the bridge.
+        let (bridge_depth, end_evidence) = if paths[0] == start {
+            (1, "Declared")
         } else {
-            "Derived"
+            (2, "Derived")
         };
-        for (path, depth) in [(bridge, 1), (end, 2)] {
+        for (path, depth, evidence) in [(bridge, bridge_depth, "Declared"), (end, 2, end_evidence)]
+        {
             let hit = hits.iter().find(|hit| hit["path"] == path).unwrap();
             assert_eq!(hit["depth"], depth, "{result}");
             assert_eq!(hit["provenance"], evidence);
         }
+    }
+}
+
+#[test]
+fn impact_keeps_the_strongest_path_within_each_depth_limit() {
+    let repo = Repo::backend_and_app();
+    let start = "rust-backend/design-rules/start.toml";
+    let last = "app/design-rules/last.toml";
+    repo.write(&format!("stack/{start}"), "must_read='bridge.toml'");
+    repo.write(
+        "stack/rust-backend/design-rules/bridge.toml",
+        "must_read='next.toml'",
+    );
+    repo.write(
+        "stack/rust-backend/design-rules/next.toml",
+        &format!("must_read='{last}'"),
+    );
+    repo.write(&format!("stack/{last}"), "");
+    let cache = GraphCache::default();
+    let filter = ImpactFilter {
+        paths: &[start, "app/readme.kt"],
+        ..Default::default()
+    };
+    for limit in 2..=4 {
+        let result = bounded(
+            cache
+                .impact(&repo.0, &filter, limit, DEFAULT_BYTES)
+                .unwrap(),
+            DEFAULT_BYTES,
+        );
+        let impacts = |field: &str| {
+            result[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|hit| {
+                    hit["path"] == last || hit["target"] == "app" && hit["role"] == "governed"
+                })
+                .map(|hit| {
+                    (
+                        hit["kind"].as_str().unwrap(),
+                        hit["provenance"].as_str().unwrap(),
+                        hit["depth"].as_u64().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut declared = vec![];
+        let mut advisory = vec![];
+        if limit >= 3 {
+            declared.push(("rule", "Declared", 3));
+        } else {
+            advisory.push(("rule", "Inferred", 2));
+        }
+        if limit == 4 {
+            declared.insert(0, ("target", "Declared", 4));
+        } else if limit == 3 {
+            advisory.push(("target", "Inferred", 3));
+        }
+        assert_eq!(impacts("declared_impacts"), declared, "{result}");
+        assert_eq!(impacts("advisory_impacts"), advisory, "{result}");
     }
 }
 
@@ -914,6 +983,87 @@ fn checklist_governance_matches_across_pack_resource_and_file_review() {
         assert_eq!(
             result["affected_rules"][0]["path"],
             "_cross_target/design-rules/shared.toml"
+        );
+    }
+}
+
+#[test]
+fn code_span_preserves_literal_underscores_and_rule_bindings() {
+    let repo = Repo::backend_and_app();
+    let rule = "_cross_target/design-rules/shared.toml";
+    repo.write(
+        &format!("stack/{rule}"),
+        "[metadata]\nrule_id='_shared_'\nbinds=['rust-backend']",
+    );
+    let checklist = "product/compliance/_cross_target.md";
+    repo.write(
+        checklist,
+        "| Rule ID | Test |\n|---|---|\n| `_shared_` | Verify isolation |",
+    );
+    let cache = GraphCache::default();
+    let graph = cache.snapshot(&repo.0).unwrap();
+    for (target, file, count) in [
+        ("rust-backend", "backend/main.rs", 1),
+        ("app", "android/main.kt", 0),
+    ] {
+        assert_eq!(
+            graph.target_resource(target).unwrap()["compliance_count"],
+            count
+        );
+        let filter = TaskPackFilter {
+            task: "isolation",
+            target: Some(target),
+            ..Default::default()
+        };
+        for text in [
+            cache.pack(&repo.0, &filter).unwrap(),
+            cache.check_file(&repo.0, file, DEFAULT_BYTES).unwrap(),
+        ] {
+            let result = bounded(text, DEFAULT_BYTES);
+            assert_eq!(result["compliance"].as_array().unwrap().len(), count);
+            if count > 0 {
+                assert_eq!(result["compliance"][0]["rule_id"], "_shared_");
+            }
+        }
+    }
+    let filter = ImpactFilter {
+        paths: &[checklist],
+        ..Default::default()
+    };
+    let result = bounded(
+        cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(result["affected_rules"][0]["path"], rule);
+}
+
+#[test]
+fn checklist_tables_allow_optional_trailing_pipes() {
+    let repo = Repo::backend_and_app();
+    repo.write("stack/rust-backend/design-rules/audit.toml", "");
+    let checklist = "product/compliance/rust-backend.md";
+    let cache = GraphCache::default();
+    for end in ["", " |"] {
+        repo.write(checklist, &format!("| Rule ID | Test | Expected{end}\n|---|---|---\n| audit | Verify isolation | OK{end}"));
+        let result = bounded(
+            cache
+                .check_file(&repo.0, "backend/main.rs", DEFAULT_BYTES)
+                .unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(result["compliance"][0]["rule_id"], "audit");
+        assert_eq!(result["compliance"][0]["summary"], "Verify isolation");
+        let filter = ImpactFilter {
+            paths: &[checklist],
+            ..Default::default()
+        };
+        let impact = bounded(
+            cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(
+            impact["affected_rules"][0]["path"],
+            "rust-backend/design-rules/audit.toml"
         );
     }
 }
