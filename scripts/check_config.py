@@ -7257,7 +7257,8 @@ _DECL_TS_MODIFIERS = frozenset(
     "public private protected readonly static abstract override async get set accessor".split()
 )
 _DECL_TS_LITERAL_VALUES = frozenset({"false", "true", "null"})
-_DECL_TS_NON_FUNCTIONS = _DECL_TS_LITERAL_VALUES | {"NaN", "Infinity", "void", "this", "super"}
+_DECL_TS_NON_FUNCTIONS = _DECL_TS_LITERAL_VALUES | {"void", "this", "super"}
+_DECL_TS_NON_CALLABLE_GLOBALS = frozenset({"undefined", "NaN", "Infinity"})
 _DECL_TS_ESCAPE = re.compile(r"\\(?:u\{([\da-fA-F]+)\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|(.))", re.S)
 
 
@@ -8066,12 +8067,12 @@ class _DeclTsBindings:
         # Local declarations and imported aliases already publish their own
         # evidence. Only a default expression can read an ambient global.
         for name, position in self.local_exports:
-            if position in self.export_positions or (name != "undefined" and name not in allowed):
+            ambient_scalar = name in _DECL_TS_NON_CALLABLE_GLOBALS
+            if position in self.export_positions or (not ambient_scalar and name not in allowed):
                 continue
             pos = self.tokens.index[position]
             if self.tokens.block[pos] == -1 and name not in self.definitions and name not in self.aliases:
-                # Unlike null, undefined can be shadowed by a module binding.
-                evidence = False if name == "undefined" else ("value", (name,), False)
+                evidence = False if ambient_scalar else ("value", (name,), False)
                 symbol = _DeclTsSymbol(self, pos, "const", evidence)
                 self.published.setdefault("default", []).append((symbol, False))
 
@@ -9764,6 +9765,7 @@ class _DeclPythonScope:
         self.end = end
         self.kind = kind
         self.locals = set()
+        self.classes = set()
         self.bindings = set()
         self.globals = set()
         self.nonlocals = set()
@@ -9793,6 +9795,9 @@ class _DeclPythonScope:
                 self.locals.add(node.name)
                 pending.extend(node.decorator_list)
                 if isinstance(node, ast.ClassDef):
+                    # Inventory declarations cannot supply a binding before
+                    # the module has executed the corresponding class suite.
+                    self.classes.add(node.name)
                     pending.extend(node.bases)
                     pending.extend(node.keywords)
                 else:
@@ -9829,7 +9834,9 @@ class _DeclPythonScope:
 
     def lexical_owner(self, name, position):
         # Only an annotation scope can capture its enclosing class's locals.
-        direct = self.parent if self.kind == "type_params" else self
+        direct = self.parent if self.kind == "annotation" else self
+        if direct.kind == "type_params":
+            direct = direct.parent
         scope = self
         while scope.kind != "module":
             if scope.kind == "class" and scope is not direct:
@@ -9853,9 +9860,8 @@ class _DeclPythonScope:
         # intermediate function must not change which binding they affect.
         if owner is self:
             return self
-        if self.kind == "comprehension":
-            # Calls and assignment expressions share the enclosing suite's
-            # timeline. Only iteration targets are private to a comprehension.
+        if self.kind in ("comprehension", "annotation"):
+            # Calls and assignment expressions share the active suite's timeline.
             return (self.caller or self.parent).effect_target(owner)
         if owner not in self.effects:
             self.effects[owner] = _DeclPythonScope(0, 0, owner.kind)
@@ -9939,12 +9945,21 @@ class _DeclPythonScope:
 class _DeclPythonIterable:
     """Aliases share collection mutations and generator consumption."""
 
-    def __init__(self, count, node=None, parent=None, source=None, definition=None):
+    def __init__(self, count, node=None, parent=None, source=None, definition=None, keys=None):
         self.count = count
+        self.keys = keys
         self.node = node
         self.parent = parent
         self.source = source
         self.definition = definition
+        self.frame = None
+        self.offset = 0
+
+    def remove_one(self, key=NotImplemented):
+        self.count = max(0, self.count - 1)
+        if self.keys is not None:
+            self.keys = frozenset() if key is NotImplemented else self.keys - {key}
+            self.count = max(self.count, len(self.keys))
 
 
 # Standard-library exports and the backend types of the worker's explicitly
@@ -9978,7 +9993,6 @@ class _DeclPythonUses(ast.NodeVisitor):
         self.completed = {}
         self.reads = set()
         self.annotations = {}
-        self.defining_classes = set()
         self.pending_generators = set()
         self.repeating = False
         self.deferred = False
@@ -10019,29 +10033,36 @@ class _DeclPythonUses(ast.NodeVisitor):
     def call_state(self, parent):
         # A fresh caller's private locals are irrelevant. Its pending writes
         # to captured cells do matter, even before they reach the owner.
+        visible = set()
+
         def version(scope):
-            # Count aliases where they are visible, including a local alias
-            # of an outer collection. Private mutations stay in their scope.
-            counts = tuple(None if item.definition or item in self.pending_generators else item.count
-                           for item in scope.iterables.values())
-            return scope.version, counts
+            visible.update(scope.iterables.values())
+            return scope.version, tuple((item.count, item.keys, item.offset, item in self.pending_generators)
+                                        for item in scope.iterables.values())
 
         versions = []
         while parent:
             versions.append(version(parent))
             parent = parent.parent
+        # A private alias saved between calls can observe a fresh rebinding
+        # even if the collection's length stays the same.
+        aliases = set()
         scope = self.scope
-        while scope:
+        while scope and scope is not self.module:
             versions.extend(version(source) for source in scope.effects.values())
+            for item in scope.iterables.values():
+                aliases.add(item)
+                if item.source:
+                    aliases.add(item.source)
             scope = scope.caller or scope.parent
-        return tuple(versions)
+        return tuple(versions), frozenset(aliases & visible)
 
-    def invoke(self, definition, call=None):
+    def invoke(self, definition, call=None, gen=None, once=False):
         node, template = definition
         parent = template.parent
         if node in self.active:
             return
-        if call:
+        if call and not gen:
             state = self.call_state(parent)
             cached = self.completed.get(node)
             if cached and cached[0] == state:
@@ -10051,28 +10072,37 @@ class _DeclPythonUses(ast.NodeVisitor):
         self.active.add(node)
         self.checked.add(node)
         self.pending.pop(node, None)
-        # Each invocation has fresh locals, but captures the same lexical cells.
-        inner = _DeclPythonScope(0, 0, "def")
-        inner.parent = parent
+        # A resumed generator keeps its locals, but sees its current caller.
+        if gen and gen.frame:
+            inner = gen.frame
+        else:
+            inner = _DeclPythonScope(0, 0, "def")
+            inner.parent = parent
+            inner.bindings.update(template.bindings)
+            inner.locals = template.locals
+            inner.globals = template.globals
+            inner.nonlocals = template.nonlocals
         if call:
             inner.caller = self.scope
-        inner.bindings.update(template.bindings)
-        inner.locals = template.locals
-        inner.globals = template.globals
-        inner.nonlocals = template.nonlocals
         body = [node.body] if isinstance(node, ast.Lambda) else node.body
-        yield from self.visit_body(inner, body)
+        yield from self.visit_body(inner, body, gen, once)
         self.active.remove(node)
-        if call:
+        if gen:
+            self.scope.apply_effects(inner, call)
+            inner.effects.clear()
+            inner.caller = None
+            gen.frame = inner if gen.offset < len(body) else None
+        elif call:
             reads, self.reads = self.reads, caller_reads
             self.reads.update(reads)
             if inner.effects:
                 stable = state == self.call_state(parent)
                 changed = self.scope.apply_effects(inner, call)
-                # A plain write to an unread name cannot change any lookup
-                # in this call. Reuse it only while its result stays visible.
+                # Cache the post-write state for unread names, including
+                # plain collections. Lazy objects have their own execution state.
                 if (not stable or not changed.isdisjoint(reads)
-                        or (changed and any(s.functions or s.iterables or s.type_aliases
+                        or (changed and any(s.functions or s.type_aliases
+                                            or any(i.definition or i.node for i in s.iterables.values())
                                             for s in inner.effects.values()))):
                     return
                 state = self.call_state(parent)
@@ -10099,7 +10129,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         owner = scope.lexical_owner(name, position)
         owner, at = scope.visible_binding(owner, name, None if self.deferred else position)
         if (name in owner.bindings or name in owner.events or (owner.kind == "def" and name in owner.locals)
-                or (owner is self.module and name in self.defining_classes)):
+                or (owner is self.module and name in owner.classes)):
             return owner, at
         return None, at
 
@@ -10152,21 +10182,35 @@ class _DeclPythonUses(ast.NodeVisitor):
         # Its calls and mutations of shared objects require actual consumption.
         return self.executing and not self.deferred
 
-    def visit_body(self, scope, nodes):
+    def visit_body(self, scope, nodes, gen=None, once=False):
         outer, context = self.scope, self.context
         self.scope = scope
         if scope.kind != "def":
             scope.collect_locals(nodes)
         self.context = None
-        yield from self.statements(nodes)
+        yield from self.statements(nodes, gen, once)
         self.scope, self.context = outer, context
 
-    def statements(self, nodes):
-        for node in nodes:
+    def statements(self, nodes, gen=None, once=False):
+        # True means every path exits, None means only some paths do.
+        exits = False
+        for index in range(gen.offset if gen else 0, len(nodes)):
+            node = nodes[index]
             result = yield from self.visit(node)
             if isinstance(node, (ast.Return, ast.Raise)) or (isinstance(node, ast.If) and result):
+                if gen:
+                    gen.offset = len(nodes)
                 return True
-        return False
+            if isinstance(node, ast.If) and result is None:
+                exits = None
+            if gen:
+                gen.offset = index + 1
+                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Yield):
+                    # The yield expression has run. Its successor needs another request.
+                    gen.count += exits is False
+                    if once:
+                        break
+        return exits
 
     def visit_If(self, node):
         yield from self.visit(node.test)
@@ -10175,13 +10219,14 @@ class _DeclPythonUses(ast.NodeVisitor):
             return (yield from self.statements(node.body if condition else node.orelse))
         then_returns = yield from self.statements(node.body)
         else_returns = yield from self.statements(node.orelse)
-        return then_returns and else_returns
+        return then_returns if then_returns is else_returns else None
 
     def visit_For(self, node):
         source = yield from self.iterable(node.iter)
-        yield from self.consume(source, node.iter)
-        yield from self.visit(node.target)
-        yield from self.statements(node.body)
+        count = yield from self.consume(source, node.iter)
+        if not (self.running and source and source.definition and not count):
+            yield from self.visit(node.target)
+            yield from self.statements(node.body)
         yield from self.statements(node.orelse)
 
     def visit_Import(self, node):
@@ -10219,15 +10264,30 @@ class _DeclPythonUses(ast.NodeVisitor):
         if self.context and isinstance(node.ctx, ast.Load):
             self.record(node, node.id, self.context)
 
-    def assign(self, targets, value):
+    def assign(self, targets, value, *, named=False):
         result = yield from self.iterable(value)
+        scope = self.scope
+        if named:
+            if not self.executing:
+                return result
+            while scope.kind == "comprehension":
+                scope = scope.parent
+        alias = self.named_alias(value)
         for target in targets:
-            if isinstance(target, ast.Subscript):
+            if isinstance(target, ast.Name):
+                scope.bind(target.id, target)
+                owner = scope.target(target.id)
+                if result:
+                    owner.iterables[target.id] = result
+                if alias:
+                    owner.type_aliases[target.id] = alias
+            elif isinstance(target, ast.Subscript):
                 yield from self.visit_Subscript(target, result)
-                continue
-            yield from self.visit(target)
-            if result and isinstance(target, ast.Name):
-                self.scope.target(target.id).iterables[target.id] = result
+            else:
+                if isinstance(target, (ast.List, ast.Tuple)):
+                    yield from self.consume(result, target)
+                yield from self.visit(target)
+        return result
 
     def visit_Assign(self, node):
         yield from self.assign(node.targets, node.value)
@@ -10239,13 +10299,7 @@ class _DeclPythonUses(ast.NodeVisitor):
             yield from self.visit(value)
 
     def visit_NamedExpr(self, node):
-        yield from self.visit(node.value)
-        if not self.executing:
-            return
-        scope = self.scope
-        while scope.kind == "comprehension":
-            scope = scope.parent
-        scope.bind(node.target.id, node.target)
+        return (yield from self.assign((node.target,), node.value, named=True))
 
     def visit_MatchAs(self, node):
         yield from self.generic_visit(node)
@@ -10306,18 +10360,22 @@ class _DeclPythonUses(ast.NodeVisitor):
             self.defer_annotation(node.value)
             owner.type_aliases[node.name.id] = self.scope, node.value
 
+    def named_alias(self, node):
+        if isinstance(node, ast.Name):
+            owner, _ = self.owner(node.id, (node.lineno, node.col_offset))
+            return owner.type_aliases.get(node.id) if owner else None
+
     def visit_Attribute(self, node):
         yield from self.visit(node.value)
-        if (self.running and node.attr == "__value__" and isinstance(node.ctx, ast.Load)
-                and isinstance(node.value, ast.Name)):
-            name = node.value.id
-            owner, _ = self.owner(name, (node.lineno, node.col_offset))
-            alias = owner.type_aliases.get(name) if owner else None
+        if self.running and node.attr == "__value__" and isinstance(node.ctx, ast.Load):
+            alias = self.named_alias(node.value)
             if alias in self.annotations:
-                # The first explicit read evaluates and caches the alias in its defining scope.
+                # Resolve names lexically, but include writes pending at the first access.
                 context = self.annotations.pop(alias)
                 outer = self.scope
-                self.scope, value = alias
+                self.scope = _DeclPythonScope(0, 0, "annotation")
+                self.scope.parent, value = alias
+                self.scope.caller = outer
                 yield from self.annotation(value, context)
                 self.scope = outer
 
@@ -10333,10 +10391,10 @@ class _DeclPythonUses(ast.NodeVisitor):
             if not self.running or isinstance(node.ctx, ast.Load):
                 return
             collection = self.named_iterable(node.value)
-            if not collection:
-                return
             if isinstance(node.slice, ast.Slice):
                 added = yield from self.consume(replacement, node)
+                if not collection:
+                    return
                 bounds = [self.constant(part) if part else None
                           for part in (node.slice.lower, node.slice.upper, node.slice.step)]
                 # Unknown bounds may remove every element. Literal bounds use
@@ -10345,14 +10403,16 @@ class _DeclPythonUses(ast.NodeVisitor):
                 if all(b is None or isinstance(b, int) for b in bounds) and bounds[2] != 0:
                     remaining = collection.count - len(range(collection.count)[slice(*bounds)])
                 collection.count = min(sys.maxsize, remaining + added)
-            elif isinstance(node.ctx, ast.Del):
-                collection.count = max(0, collection.count - 1)
+            elif collection:
+                key = self.constant(node.slice)
+                if isinstance(node.ctx, ast.Del):
+                    collection.remove_one(key)
+                elif collection.keys is not None:
+                    if key is not NotImplemented:
+                        collection.keys = collection.keys | {key}
+                    collection.count = max(collection.count, len(collection.keys), 1)
 
     def visit_ClassDef(self, node):
-        # The inventory already contains this declaration, but its binding
-        # is unavailable until the module finishes executing the class suite.
-        if self.scope is self.module:
-            self.defining_classes.add(node.name)
         for decorator in node.decorator_list:
             yield from self.visit(decorator)
         self.declare(node.name, "class")
@@ -10365,8 +10425,6 @@ class _DeclPythonUses(ast.NodeVisitor):
             inner.parent = self.scope
             yield from self.visit_body(inner, node.body)
         self.scope.apply_effects(inner, node)
-        if self.scope is self.module:
-            self.defining_classes.remove(node.name)
         self.bind(node.name, node)
 
     def visit_FunctionDef(self, node):
@@ -10481,12 +10539,6 @@ class _DeclPythonUses(ast.NodeVisitor):
             return len(iterable.value)
         if isinstance(iterable, (ast.List, ast.Tuple)):
             return sum(not isinstance(item, ast.Starred) for item in iterable.elts)
-        if isinstance(iterable, (ast.Dict, ast.Set)):
-            items = iterable.keys if isinstance(iterable, ast.Dict) else iterable.elts
-            # Unknown keys may coincide. Only distinct constants prove repetition.
-            known = {self.constant(item) for item in items}
-            known.discard(NotImplemented)
-            return len(known) or int(self.truth(iterable) is True)
         return 0
 
     def named_iterable(self, node):
@@ -10500,6 +10552,12 @@ class _DeclPythonUses(ast.NodeVisitor):
             return self.named_iterable(node)
         if result:
             return result
+        if isinstance(node, (ast.Dict, ast.Set)):
+            # Unknown keys may coincide. Only distinct constants prove repetition.
+            items = node.keys if isinstance(node, ast.Dict) else node.elts
+            known = frozenset(self.constant(item) for item in items) - {NotImplemented}
+            count = len(known) or int(self.truth(node) is True)
+            return _DeclPythonIterable(count, keys=known if isinstance(node, ast.Dict) else None)
         count = self.iteration_count(node)
         return _DeclPythonIterable(count) if count or isinstance(node, ast.List) else None
 
@@ -10514,12 +10572,11 @@ class _DeclPythonUses(ast.NodeVisitor):
         if gen is None:
             return 0
         if gen.definition:
-            if self.running:
-                # Aliases share one first consumption. An unconsumed function
-                # is still checked by the ordinary pending-definition walk.
-                definition, gen.definition = gen.definition, None
-                yield definition, site
-            return 0
+            if not self.running or gen.offset >= len(gen.definition[0].body):
+                return 0
+            before = gen.count
+            yield gen.definition, site, gen, once
+            return gen.count - before
         if gen.node is None:
             return gen.count
         if not self.running or gen in self.active:
@@ -10582,7 +10639,7 @@ class _DeclPythonUses(ast.NodeVisitor):
             first, source = repeat
             # A generator's count was already consumed. A collection can
             # shrink through any alias during the first iteration.
-            if source.node is None and source.count < 2:
+            if source.node is None and not source.definition and source.count < 2:
                 break
             count = 1
         self.scope, self.executing, self.repeating = outer, executing, repeating
@@ -10598,12 +10655,17 @@ class _DeclPythonUses(ast.NodeVisitor):
             elif func.id in ("next", "list", "tuple", "set", "dict", "frozenset", "sum", "any", "all",
                              "sorted", "min", "max", "bytes", "bytearray"):
                 consumer = func.id
+                if consumer in ("min", "max") and (len(node.args) != 1 or isinstance(node.args[0], ast.Starred)):
+                    consumer = None
             self.record(func, func.id, "ctor")
-        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        elif isinstance(func, ast.Attribute):
             receiver = func.value
-            self.record(receiver, receiver.id, "receiver")
-            if self.running and func.attr in ("clear", "pop", "popitem", "remove", "discard",
-                                              "difference_update", "intersection_update",
+            if isinstance(receiver, ast.Name):
+                self.record(receiver, receiver.id, "receiver")
+            if func.attr == "extend":
+                consumer = func.attr
+            if self.running and func.attr in ("append", "insert", "extend", "clear", "pop", "popitem",
+                                              "remove", "discard", "difference_update", "intersection_update",
                                               "symmetric_difference_update"):
                 mutation = self.named_iterable(receiver)
         previous = self.context
@@ -10620,10 +10682,19 @@ class _DeclPythonUses(ast.NodeVisitor):
         for keyword in node.keywords:
             yield from self.visit(keyword)
         self.context = previous
-        if mutation and mutation.count:
-            mutation.count = mutation.count - 1 if func.attr in ("pop", "remove", "popitem") else 0
-        if gen:
-            yield from self.consume(gen, node, once=consumer == "next")
+        count = (yield from self.consume(gen, node, once=consumer == "next")) if gen else 0
+        if consumer == "list":
+            return _DeclPythonIterable(count)
+        if mutation:
+            if func.attr in ("append", "insert", "extend"):
+                added = count if func.attr == "extend" else 1
+                mutation.count = min(sys.maxsize, mutation.count + added)
+            elif func.attr in ("pop", "remove", "popitem", "discard"):
+                mutation.remove_one(self.constant(node.args[0]) if node.args else NotImplemented)
+            else:
+                mutation.count = 0
+                if mutation.keys is not None:
+                    mutation.keys = frozenset()
         if inner and self.running:
             if inner[1].generator:
                 return _DeclPythonIterable(0, definition=inner)
@@ -11420,7 +11491,8 @@ def _decl_ts_callable(evidence, bindings, pos):
             if kind == "assertion" and target not in visible:
                 continue
             # Only genuinely external references can borrow an annotation.
-            if (kind != "value" or parts[0] == "undefined" or parts[0] in visible or parts[0] in bindings.aliases
+            if (kind != "value" or parts[0] in _DECL_TS_NON_CALLABLE_GLOBALS
+                    or parts[0] in visible or parts[0] in bindings.aliases
                     or bindings.local(parts[0], pos) or bindings.owner(parts[0], pos) in bindings.definitions):
                 return False
             pending.append((evidence[2], bindings, pos, seen | {key}))
