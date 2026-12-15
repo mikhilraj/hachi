@@ -847,13 +847,7 @@ internal class SdkAccessTest {
             return id == "kotlin/Array" || descriptor != "L${id.replace('.', '$')};"
         }
 
-        fun canonical(name: String) = when {
-            name in declarations || name.substringBefore('.') in declarations -> name
-            name.endsWith(".Companion") -> standardType(name) ?: name
-            "kotlin.$name" in values || mappedBuiltin("kotlin/$name") -> "kotlin.$name"
-            mappedBuiltin("kotlin/collections/$name") -> "kotlin.collections.$name"
-            else -> name
-        }
+        fun canonical(name: String) = standardType(name) ?: name
 
         fun declaration(name: String?) = declarations[name]
 
@@ -1356,17 +1350,20 @@ internal class SdkAccessTest {
         fun directCallResult(call: org.jetbrains.kotlin.psi.KtCallExpression): ProjectionType? {
             val ref = call.calleeRef ?: return null
             val functions = if (ref.receiver == null) {
-                val binding = bindingOf(ref)
-                if (binding != null && binding !is org.jetbrains.kotlin.psi.KtNamedFunction) {
-                    return null
-                }
                 bareFunctions(call)
             } else {
                 packageCallables(ref).asSequence()
                     .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
             }
-            val target = functions.singleOrNull { acceptsArguments(it, call) }
-            return declaredType(target?.typeReference, this)
+            val target = functions.singleOrNull { acceptsArguments(it, call) } ?: return null
+            if (ref.receiver == null) {
+                val binding = bindingOf(ref)
+                if (binding != null && binding !is org.jetbrains.kotlin.psi.KtNamedFunction &&
+                    (binding !is org.jetbrains.kotlin.psi.KtCallableDeclaration ||
+                        !passiveBinding(binding, call))
+                ) return null
+            }
+            return declaredType(target.typeReference, this)
         }
 
         // A direct call selects an applicable member function before a property.
@@ -1484,12 +1481,14 @@ internal class SdkAccessTest {
                 binding is org.jetbrains.kotlin.psi.KtTypeAlias
         }
 
+        // Inferring an initializer can resolve another call back to the same property.
+        private val resolvingBindings = mutableSetOf<org.jetbrains.kotlin.psi.KtProperty>()
+
         // An explicit type takes precedence. For inferred aliases every producing
-        // alternative must leave the constructor visible, even across shared names.
+        // alternative must leave the call visible, even across shared names.
         private fun passiveBinding(
             binding: org.jetbrains.kotlin.psi.KtCallableDeclaration,
             call: org.jetbrains.kotlin.psi.KtCallExpression,
-            visiting: Set<org.jetbrains.kotlin.psi.KtProperty> = emptySet(),
         ): Boolean {
             val callback = functionType(binding, this)
             if (callback != null) {
@@ -1500,9 +1499,20 @@ internal class SdkAccessTest {
                 val type = userType(binding.typeReference)?.let(::resolve) ?: return false
                 return passiveBinding(type, call)
             }
-            if (binding !is org.jetbrains.kotlin.psi.KtProperty || binding in visiting) return false
+            if (binding !is org.jetbrains.kotlin.psi.KtProperty) return false
             val initial = binding.initializer?.unwrapped() ?: return false
-            val next = visiting + binding
+            if (!resolvingBindings.add(binding)) return false
+            try {
+                return passiveInitializer(initial, call)
+            } finally {
+                resolvingBindings.remove(binding)
+            }
+        }
+
+        private fun passiveInitializer(
+            initial: org.jetbrains.kotlin.psi.KtExpression,
+            call: org.jetbrains.kotlin.psi.KtCallExpression,
+        ): Boolean {
             val results = receiverResults(initial, false, this)
                 ?: listOf(ReceiverResult(initial, false))
             return results.isNotEmpty() && results.all {
@@ -1519,26 +1529,46 @@ internal class SdkAccessTest {
                         userType(leaf.right)?.let(::resolve)?.let { passiveBinding(it, call) }
                             ?: false
                     is org.jetbrains.kotlin.psi.KtNameReferenceExpression -> {
-                        val target = variable(leaf, this, next)?.field
+                        val target = variable(leaf, this, resolvingBindings)?.field
                         if (target is org.jetbrains.kotlin.psi.KtCallableDeclaration) {
-                            passiveBinding(target, call, next)
+                            passiveBinding(target, call)
                         } else {
                             singletonType(value)?.let { passiveBinding(it, call) } == true
                         }
                     }
-                    is org.jetbrains.kotlin.psi.KtCallExpression ->
-                        constructionType(leaf, allowStandard = true)
-                            ?.let { passiveBinding(it, call) } == true
-                    else -> false
+                    else -> {
+                        val constructor = (leaf as? org.jetbrains.kotlin.psi.KtCallExpression)
+                            ?.let { constructionType(it, allowStandard = true) }
+                        val type = constructor ?: inferType(value, this, forCoverage = true)
+                            ?.takeIf { !it.nullable && scalarFamily(it.name) != null }?.name
+                        type != null && passiveBinding(type, call)
+                    }
                 }
             }
         }
 
+        // A wildcard is harmless only when its scope is known and lacks this name.
         private fun competingImport(
             value: org.jetbrains.kotlin.psi.KtExpression,
             standard: String,
         ) = value.containingKtFile.importDirectives.any {
-            it.isAllUnder && it.importedFqName?.asString() != standard.substringBeforeLast('.')
+            if (!it.isAllUnder) return@any false
+            val source = it.importedFqName?.asString() ?: return@any true
+            if (source == standard.substringBeforeLast('.')) return@any false
+            val name = standard.substringAfterLast('.')
+            val candidate = "$source.$name"
+            val owner = declarations[source]
+            when {
+                candidate in declarations || candidate in topLevelNames ||
+                    candidate in callables -> true
+                owner != null -> owner.declarations.any { member ->
+                    member is org.jetbrains.kotlin.psi.KtNamedDeclaration && member.name == name
+                } || owner.primaryConstructorParameters.any { p ->
+                    p.hasValOrVar() && p.name == name
+                }
+                source in standardPackages -> standardType(candidate) != null
+                else -> files.none { file -> file.packageFqName.asString() == source }
+            }
         }
 
         // An entry has its enum's static type. Resolve only classifier paths so a
@@ -1568,10 +1598,8 @@ internal class SdkAccessTest {
         // Use the compiler's JVM mappings for built-ins (including primitive arrays)
         // and class resources for ordinary stdlib types. Never load application classes.
         private fun standardType(type: String): String? {
-            val name = type.substringAfterLast('.')
-            if (type in declarations || !type.all { it == '.' || it.isJavaIdentifierPart() } ||
-                name.startsWith("Function") || name.startsWith("KFunction") ||
-                name.startsWith("KProperty") || name.startsWith("KMutableProperty")
+            if (type in declarations || type.substringBefore('.') in declarations ||
+                !type.all { it == '.' || it.isJavaIdentifierPart() }
             ) return null
             val prefix = type.substringBeforeLast('.', "").split('.')
                 .takeWhile { it.firstOrNull()?.isLowerCase() == true }
@@ -1603,6 +1631,11 @@ internal class SdkAccessTest {
         ): Boolean {
             val standard = standardType(type)
             if (standard == null && !knownValue(type)) return false
+            // A known function classifier does not establish a non-callable value.
+            val name = standard?.substringAfterLast('.') ?: ""
+            if (name.startsWith("Function") || name.startsWith("KFunction") ||
+                name.startsWith("KProperty") || name.startsWith("KMutableProperty")
+            ) return false
             val ref = call.calleeRef ?: return false
             val candidates = members["invoke"].orEmpty() + extensions["invoke"].orEmpty()
             return candidates.none {
@@ -1614,8 +1647,7 @@ internal class SdkAccessTest {
                 val owner = it.getParentOfType<org.jetbrains.kotlin.psi.KtClassOrObject>(true)
                 val matches = when {
                     extension == null -> owner?.let(::classKey)?.let { subtype(type, it) } == true
-                    !acceptsReceiver(type, extension) &&
-                        (standard == null || standard != standardType(extension)) -> false
+                    extension != "<unbound>" && !acceptsReceiver(type, extension) -> false
                     it.isTopLevel ->
                         it.fqName?.asString() in lookupPaths(ref, "invoke", callables.keys)
                     it.isLocal -> it.parent in ref.parents && it.textOffset < ref.textOffset
@@ -8883,6 +8915,158 @@ internal class SdkAccessTest {
                 checkCoverageOperand(box, value, "kotlin.$name")
             }
             assertFalse(FeatureTypes(emptyList()).verifiedValue("kotlin.$name"))
+        }
+    }
+
+    @Test
+    fun `given default imports then standard classifiers keep their Kotlin identity`() {
+        val types = FeatureTypes(emptyList())
+        fun check(pkg: String, vararg names: String) {
+            for (name in names) {
+                val full = "$pkg.$name"
+                expectAllowed(types.canonical(name) == full, full)
+                expectAllowed(types.canonical(full) == full, full)
+            }
+        }
+        check("kotlin", "Lazy", "Result", "UByte", "UShort", "UInt", "ULong", "UByteArray",
+            "UShortArray", "UIntArray", "ULongArray", "Pair", "Triple", "Comparator",
+            "Exception", "RuntimeException", "IllegalArgumentException", "IllegalStateException",
+            "IndexOutOfBoundsException", "NoSuchElementException", "UnsupportedOperationException",
+            "NullPointerException", "ClassCastException", "NumberFormatException",
+            "ArithmeticException", "AssertionError", "Error", "Annotation", "Enum", "Function",
+            "DeprecationLevel", "LazyThreadSafetyMode")
+        check("kotlin.collections", "ArrayList", "HashMap", "LinkedHashMap", "HashSet",
+            "LinkedHashSet", "ArrayDeque", "Grouping", "IndexedValue")
+        check("kotlin.text", "Regex", "StringBuilder", "Appendable", "MatchResult", "RegexOption")
+        check("kotlin.ranges", "IntRange", "LongRange", "CharRange", "UIntRange", "ULongRange",
+            "IntProgression", "LongProgression", "CharProgression", "ClosedRange", "OpenEndRange")
+        check("kotlin.sequences", "Sequence")
+        check("kotlin.annotation", "AnnotationTarget", "AnnotationRetention")
+        check("kotlin.io", "FileSystemException")
+    }
+
+    @Test
+    fun `given mixed standard spellings then operands and receivers agree at every depth`() {
+        fun input(type: String) = "val input: $type = source(); val flag = "
+        fun box(type: String) = "class Box { infix fun matches(v: $type): Boolean = true }"
+        for (full in listOf(
+            "kotlin.text.Regex", "kotlin.Lazy<Int>", "kotlin.Result<Boolean>",
+            "kotlin.collections.ArrayList<String>", "kotlin.collections.HashMap<Int, String>",
+            "kotlin.ranges.IntRange", "kotlin.sequences.Sequence<Char>", "kotlin.UIntArray",
+            "kotlin.text.StringBuilder", "kotlin.Comparator<Int>", "kotlin.Exception",
+        )) {
+            val short = full.substringAfterLast('.')
+            for ((actual, expected) in listOf(short to full, full to short)) {
+                checkBooleanAssignment(input(actual) + "Box() matches input",
+                    declarations = box(expected))
+                checkBooleanAssignment(input("List<$actual>") + "Box() matches input",
+                    declarations = box("List<$expected>"))
+                checkBooleanAssignment(input(actual) + "input matches c",
+                    declarations = "infix fun $expected.matches(v: Boolean): Boolean = v")
+            }
+        }
+        val call = input("List<Regex>") + "Box() matches input"
+        val expected = box("List<kotlin.text.Regex>")
+        checkBooleanFallthrough("class Regex; $call", expected)
+        checkBooleanFallthrough(call, "class Regex" + Char(10) + expected)
+        checkBooleanFallthrough(call, box("MutableList<kotlin.text.Regex>"))
+        checkBooleanFallthrough(input("List<Sequence<*>>") + "Box() matches input",
+            box("List<kotlin.sequences.Sequence<*>>"))
+    }
+
+    @Test
+    fun `given inferred scalars then implicit Boolean calls still check invoke operators`() {
+        for ((name, args) in listOf("not" to "", "and" to "c")) {
+            val flag = "val flag = $name($args)"
+            val param = if (args.isEmpty()) "" else "other: Boolean"
+            for (value in listOf(
+                "!true", "-1", "1 == 2", "true.not()", "2 + 3", "'x'",
+                "${Char(34)}abc${Char(34)}", "false || true",
+            )) {
+                val field = "val $name = $value"
+                checkBooleanAssignment(flag, declarations = field, receiver = "Boolean")
+                checkBooleanAssignment("$field; $flag", receiver = "Boolean")
+            }
+            for ((value, type) in listOf("!true" to "Boolean", "-1" to "Int")) {
+                val invoke = "operator fun $type.invoke($param): Int = 1"
+                checkBooleanFallthrough("val $name = $value; $flag", invoke, receiver = "Boolean")
+            }
+            checkBooleanFallthrough("val $name = unknown(); $flag", receiver = "Boolean")
+            checkBooleanFallthrough(flag, "val $name = $name($args)", receiver = "Boolean")
+            checkBooleanFallthrough("val $name = !true; $flag",
+                "fun $name($param): Int = 1", receiver = "Boolean")
+        }
+    }
+
+    @Test
+    fun `given passive bindings then a unique function supplies the declared result`() {
+        val decide = "fun decide(): Boolean = true"
+        val flag = "val flag = decide()"
+        for (local in listOf("val decide = 42", "val decide: Int = 42", "val decide = -1")) {
+            checkBooleanAssignment("$local; $flag", declarations = decide)
+            checkBooleanAssignment("$local; $flag", declarations = "class Box { $decide }",
+                receiver = "Box")
+        }
+        val box = "class Box { infix fun matches(v: Int): Boolean = true }"
+        checkBooleanAssignment("val token = 42; val flag = Box() matches token()",
+            declarations = box + Char(10) + "fun token(): Int = 1")
+    }
+
+    @Test
+    fun `given a parameter then only a possible invocation hides a declared function`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val line = Char(10)
+        val source = "class Holder(var selected: NoticesUiState)" + line +
+            "fun decide(): Boolean = true" + line +
+            "fun show(model: NoticesViewModel, other: NoticesUiState, decide: Int) { " +
+            "val a = Holder(other); a.selected = model.uiState.value; " +
+            "val flag = decide(); val h: Holder; when (flag) { true -> h = a; false -> h = a }; " +
+            "println(h.selected.items[0]) }"
+        assertFalse(allowed(file, source))
+        expectAllowed(allowed(file, source.replace("[0]", "")))
+        for (type in listOf("() -> Int", "Function0<Int>", "Unknown")) {
+            expectAllowed(allowed(file, source.replace("decide: Int", "decide: $type")), type)
+        }
+    }
+
+    @Test
+    fun `given possible callable bindings then ordinary calls stay uncertain`() {
+        val decide = "fun decide(): Boolean = true" + Char(10)
+        val flag = "val flag = decide()"
+        for (local in listOf(
+            "val decide: () -> Int = { 1 }", "val decide = { 1 }",
+            "val decide: Unknown = source()", "val decide = unknown()",
+        )) checkBooleanFallthrough("$local; $flag", decide)
+        checkBooleanFallthrough("val decide = Action(); $flag",
+            decide + "class Action { operator fun invoke() = 1 }")
+        for (other in listOf(
+            "operator fun Int.invoke(): Int = 1", "operator fun <T> T.invoke(): Int = 1",
+            "fun decide(other: Int = 1): Int = other",
+        )) checkBooleanFallthrough("val decide = 42; $flag", decide + other)
+    }
+
+    @Test
+    fun `given wildcard imports then only known unrelated scopes leave singletons visible`() {
+        val line = Char(10)
+        checkHolderBinding(value = "Unit", extra = "import example.*")
+        for (name in listOf("Unit", "Boolean.Companion", "Int.Companion")) {
+            val classifier = name.substringBefore('.')
+            val box = "class Box { infix fun matches(v: kotlin.$name): kotlin.Boolean = true }"
+            val flag = "val flag = Box() matches $name"
+            fun source(pkg: String, member: String = "Other") =
+                "package sample" + line + "import $pkg.*" + line +
+                    "class Noise { class $member }" + line + box
+            for (pkg in listOf(
+                "sample.Noise", "kotlin.collections", "kotlin.text", "kotlin.ranges",
+                "kotlin.sequences", "kotlin.comparisons", "kotlin.annotation", "kotlin.io",
+            )) checkBooleanAssignment(flag, declarations = source(pkg))
+            checkBooleanFallthrough(flag, source("sample.Noise", classifier))
+            checkBooleanFallthrough(flag, source("sample.Noise")
+                .replace("class Other", "val $classifier = 42"))
+            checkBooleanFallthrough(flag, source("external"))
+            checkBooleanFallthrough(flag, source("sample.Missing"))
+            checkBooleanAssignment("val flag = Box() matches kotlin.$name",
+                declarations = source("external"))
         }
     }
 
