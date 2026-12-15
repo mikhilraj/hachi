@@ -2190,6 +2190,22 @@ class Example implements Spec { read = run; }"""
                 self.assertEqual([(f["kind"], f["name"]) for f in findings],
                                  [] if binding else [("K2", "read")])
 
+    def test_typescript_callable_fields_resolve_shadowed_undefined(self):
+        for binding in ("", "const undefined = () => {};", "const undefined = 1;"):
+            for imported in (False, True):
+                with self.subTest(binding=binding, imported=imported):
+                    field = "run" if imported else "undefined"
+                    code = ("interface Spec { read(): void; }\n"
+                            f"class Example implements Spec {{ read = {field}; }}")
+                    if imported:
+                        examples = (f"{binding} const alias = undefined; export default alias;",
+                                    'import run from "./example-0";\n' + code)
+                    else:
+                        examples = ("export {};\n" + binding + "\n" + code,)
+                    findings, _ = self.scan_targets("typescript", "source", (), examples, "")
+                    self.assertEqual([(f["kind"], f["name"]) for f in findings],
+                                     [] if "=>" in binding else [("K2", "read")])
+
     def test_typescript_angle_asserted_default_identifiers(self):
         consumer = 'import Value from "./example-0";'
         for expr in ("<unknown>MissingType", "(<unknown>(MissingType))", "<unknown>(MissingType as any)"):
@@ -3257,6 +3273,30 @@ Factory()"""
                     self.assertEqual(check_config._decl_type_uses("\n".join(lines), "python"), [])
                     self.assertEqual(visits.call_count, 14)
 
+    def test_python_repeated_calls_reuse_identical_iterable_bindings(self):
+        visitor = check_config._DeclPythonUses
+        for source in ("shared", "items"):
+            with self.subTest(source=source):
+                lines = ["items = shared = [1]", f"def leaf(): global items; items = {source}"]
+                name = "leaf"
+                for i in range(12):
+                    lines.append(f"def step{i}(): {name}(); {name}()")
+                    name = f"step{i}"
+                lines.append(f"{name}()")
+                with mock.patch.object(visitor, "visit_body", autospec=True,
+                                       side_effect=visitor.visit_body) as visits:
+                    self.assertEqual(check_config._decl_type_uses("\n".join(lines), "python"), [])
+                    self.assertEqual(visits.call_count, 14)
+        # Equal lengths do not imply that a rebinding preserves the old alias.
+        code = """items = [1]
+shared = [2]
+def change(): global items; items = shared
+change()
+shared.clear()
+[(Factory := int) for _ in items]
+Factory()"""
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [("Factory", 6, "ctor")])
+
     def test_python_repeated_calls_observe_shared_mutations_and_rebinding(self):
         for setup, body in (("items = [1, 2]", "items.pop()"),
                             ("items = [1, 2]", "alias = items; alias.pop()"),
@@ -3295,6 +3335,25 @@ Factory()"""
                 code = f"type Record = FilePath\n{binding}\nx = Record.__value__"
                 self.assertEqual(check_config._decl_type_uses(code, "python"),
                                  [("Path", 1, "import")] if binding else [("FilePath", 0, "type")])
+
+    @unittest.skipUnless(sys.version_info >= (3, 12), "requires type statement syntax")
+    def test_python_explicit_type_alias_reads_use_first_access(self):
+        for access in ("Record.__value__", "Record.__value__()"):
+            for before, after in (("", "from pathlib import Path as FilePath"),
+                                  ("from pathlib import Path as FilePath", "del FilePath")):
+                with self.subTest(access=access, before=before):
+                    code = f"{before}\ntype Record = FilePath\nx = {access}\n{after}\ny = {access}"
+                    self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                     [("Path", 0, "import")] if before else
+                                     [("FilePath", 1, "type"), ("Path", 3, "import")])
+
+    def test_python_module_class_cannot_supply_its_own_binding(self):
+        for prior in ("", "Factory = int"):
+            with self.subTest(prior=prior):
+                code = f"{prior}\nclass Factory:\n    instance = Factory()\nFactory()"
+                findings, _ = self.scan_targets("python", "source", (), (code,), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [] if prior else [("K1", "Factory", "ctor")])
 
     def test_python_class_name_binds_after_its_suite(self):
         for prior in ("", "Factory = int"):
@@ -3361,6 +3420,43 @@ g = (Fault.Path() for _ in [1])
 sum(g)
 import pathlib as Fault"""
         self.assertEqual(check_config._decl_type_uses(code, "python"), [])
+
+    def test_python_generator_local_assignment_expressions(self):
+        for consume in ("", "next(g)"):
+            for binding in ("(Factory := int)", "False and (Factory := int)"):
+                with self.subTest(consume=consume, binding=binding):
+                    code = f"def defer():\n    {binding}\n    yield Factory()\ng = defer()\n{consume}"
+                    self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                     [("Factory", 2, "ctor")] if binding.startswith("False") else [])
+
+    def test_python_generator_function_reads_at_consumption(self):
+        for consume in ("next(g)", "list(g)", "for x in g: pass"):
+            for before, after in (("", "import pathlib as Fault"), ("import pathlib as Fault", "del Fault")):
+                with self.subTest(consume=consume, before=before):
+                    code = f"{before}\ndef defer():\n    yield Fault.Path()\ng = defer()\n{after}\n{consume}"
+                    self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                     [("Fault", 2, "receiver")] if before else [])
+        for consume in ("", "next(g)"):
+            with self.subTest(consume=consume):
+                code = f"""def defer():
+    global Factory
+    (Factory := int)
+    yield Factory()
+g = defer()
+{consume}
+Factory()"""
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [] if consume else [("Factory", 6, "ctor")])
+
+    def test_python_eager_builtin_generator_reads_respect_shadowing(self):
+        for name in ("sorted", "min", "max", "frozenset", "dict", "bytes", "bytearray"):
+            for before, after, missing in (("", "import pathlib as Fault", True),
+                                           ("import pathlib as Fault", "del Fault", False),
+                                           (f"def {name}(values): pass", "import pathlib as Fault", False)):
+                with self.subTest(name=name, before=before):
+                    code = f"{before}\ng = (Fault.Path() for _ in [1])\n{name}(g)\n{after}"
+                    self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                     [("Fault", 1, "receiver")] if missing else [])
 
     def test_python_generator_construction_preserves_enclosing_iterables(self):
         for statement in ("yield", "return"):
@@ -3433,6 +3529,30 @@ Factory()"""
                 code = f"items = [1]\nalias = items\n{action}\n[(Factory := int) for _ in items]\nFactory()"
                 self.assertEqual(check_config._decl_type_uses(code, "python"),
                                  [] if runs else [("Factory", 4, "ctor")])
+
+    def test_python_subscript_mutations_update_shared_iteration_counts(self):
+        for values, action, runs in (("[1]", "items[:] = [2]", True),
+                                     ("[]", "alias[:] = [2]", True),
+                                     ("[1, 2]", "alias[:] = [2]; items.pop()", False),
+                                     ("[1, 2]", "del items[:1]", True),
+                                     ("[1]", "del alias[:1]", False),
+                                     ("[1, 2]", "del alias[0]", True),
+                                     ("[1]", "del items[0]", False),
+                                     ("[1, 2]", "items[::2] = [3]; items.pop()", True)):
+            with self.subTest(values=values, action=action):
+                code = f"items = alias = {values}\n{action}\n[(Factory := int) for _ in items]\nFactory()"
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [] if runs else [("Factory", 3, "ctor")])
+
+    def test_python_single_removals_preserve_remaining_iterations(self):
+        for method, one, two in (("remove(1)", "[1]", "[1, 2]"), ("popitem()", "{1: 0}", "{1: 0, 2: 0}")):
+            for values in (one, two):
+                for receiver in ("items", "alias"):
+                    with self.subTest(method=method, values=values, receiver=receiver):
+                        code = (f"items = alias = {values}\n{receiver}.{method}\n"
+                                "[(Factory := int) for _ in items]\nFactory()")
+                        self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                         [] if values == two else [("Factory", 3, "ctor")])
 
     def test_python_pop_removes_one_guaranteed_iteration(self):
         for values, pops, runs in (("[1]", 1, False), ("[1, 2]", 1, True), ("[1, 2]", 2, False)):
