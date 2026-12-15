@@ -234,9 +234,11 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  */
 @{Project}InternalApi
 public class AndroidKeystoreKeyProvider internal constructor(
-    /** The app-private file with the nonce and the sealed database key. */
+    /** The app-private file with the nonce and the sealed database key. The provider uses this path
+     * for each atomic replacement. */
     private val blobFile: File,
-    /** The wrapping strategy supplied by production wiring or a test. */
+    /** The wrapping strategy supplied by production wiring or a test. All reads and writes use this
+     * same strategy. */
     private val wrapper: KeyWrapper,
 ) : KeyProvider {
     /**
@@ -483,16 +485,20 @@ public class AndroidKeystoreKeyProvider internal constructor(
      * Related_tickets: N/A
      */
     public companion object {
-        /** The number of bytes required for each raw database key. */
+        /** The size of each raw database key in bytes - 32 bytes hold the full 256 bits.
+         * Used by: createWrapped and unwrapOrRecover. */
         public const val KEY_BYTES: Int = 32
 
-        /** The blob's file name under the SDK's data directory. */
+        /** The file name for the wrapped database key - a stable path lets later launches reuse it.
+         * Used by: blobFile and writeAtomically. */
         public const val BLOB_FILE_NAME: String = "keystore.bin"
 
-        /** The directories the provider removes during permanent key recovery. */
+        /** The directories the provider removes during permanent key recovery.
+         * Only the recovery path reads this fixed list. */
         private val STORE_DIRECTORIES: List<String> = listOf("sdk", "recordings", "queue")
 
-        /** The process lock serializes wrapping key creation and blob replacement. */
+        /** The process lock serializes wrapping key creation and blob replacement.
+         * All provider instances share this single monitor. */
         private val LOCK: Any = Any()
 
         /**
@@ -652,9 +658,11 @@ import android.security.keystore.StrongBoxUnavailableException
  * Related_tickets: N/A
  */
 internal class AndroidKeystoreKeyWrapper(
-    /** The factory that generates a replacement AES wrapping key. */
+    /** The factory that generates a replacement AES wrapping key. The wrapper invokes it when
+     * sealing a new key. */
     private val freshKey: () -> SecretKey,
-    /** The loader that retrieves the existing wrapping key for decryption. */
+    /** The loader that retrieves the existing wrapping key for decryption. The wrapper invokes it
+     * when opening a stored blob. */
     private val currentKey: () -> SecretKey,
 ) : KeyWrapper {
     /** The production wrapper over the Android Keystore alias. */
@@ -777,23 +785,32 @@ internal class AndroidKeystoreKeyWrapper(
      * Related_tickets: N/A
      */
     private companion object {
-        /** The platform provider that stores the wrapping key for this SDK. */
+        /** The Android provider that holds the database wrapping key - this name selects the
+         * platform keystore. Used by: generate, loadWrappingKey and replaceAlias. */
         private const val ANDROID_KEYSTORE: String = "AndroidKeyStore"
-        /** The Keystore alias identifying the wrapping key used by this SDK. */
+        /** The alias for the SDK's database wrapping key - a project prefix avoids unrelated key
+         * names. Used by: generate, loadWrappingKey and replaceAlias. */
         private const val WRAPPING_ALIAS: String = "{project}_sdk_db_key"
-        /** The AES transformation used for authenticated encryption without extra padding. */
+        /** The cipher transformation for the stored database key - GCM authenticates the ciphertext
+         * without extra padding. Used by: wrap and unwrap. */
         private const val TRANSFORMATION: String = "AES/GCM/NoPadding"
-        /** The number of bits in the generated AES wrapping key. */
+        /** The bit length of the AES wrapping key - selects AES-256 for the stored key.
+         * Used by: generate when building the key spec. */
         private const val KEY_BITS: Int = 256
-        /** The number of bytes reserved for the leading GCM nonce. */
+        /** Bytes reserved for the nonce before the encrypted key - the blob format uses a 96-bit
+         * nonce. Used by: wrap and unwrap. */
         private const val NONCE_BYTES: Int = 12
-        /** The authentication tag length in bits passed to the GCM cipher. */
+        /** The length in bits of the authentication tag - the blob ends in a 16-byte tag.
+         * Used by: unwrap when setting GCM parameters. */
         private const val TAG_BITS: Int = 128
-        /** The number of authentication bytes appended to the encrypted database key. */
+        /** Bytes following the encrypted key in the blob - the 128-bit tag takes sixteen bytes.
+         * Used by: unwrap to reject truncated blobs. */
         private const val TAG_BYTES: Int = 16
-        /** How many times a key load is tried before it fails. */
+        /** The maximum number of attempts to load a key - three attempts bound delays on transient
+         * failures. Used by: loadWrappingKey to stop retries. */
         private const val LOAD_ATTEMPTS: Int = 3
-        /** The delay between consecutive attempts to load the stored key. */
+        /** Time in milliseconds between attempts to load a key - spacing retries avoids a tight
+         * loop. Used by: pause after a failed load. */
         private const val LOAD_RETRY_MILLIS: Long = 100
 
         /** Tries StrongBox first, then the TEE, and reports one fallback. */

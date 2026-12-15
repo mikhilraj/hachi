@@ -196,15 +196,25 @@ import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.Ca
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class CoreEventRelayService(
+    /** The SDK scope for draining events and refreshing approvals - launch ties work to
+     * cancellation and the drain closes its inbox on exit. */
     private val scope: CoroutineScope,
+    /** The clock that timestamps new requests in the approval relay - now() supplies toPending with
+     * a timestamp without a typed failure. */
     private val clock: Clock,
 ) : AgentEventSinkContract, CirculationEventsContract {
     private sealed interface Input {
         data class Event(val value: CoreEvent) : Input
         class ReadStarted(val token: Any) : Input
         class ReadFinished(
+            /** The token that identifies the open approval read window - readInWindow sends it even
+             * when the read fails. */
             val token: Any,
+            /** The copied snapshot returned by the current approval read - readInWindow sends null
+             * when the read fails. */
             val values: List<PendingApprovalDto>?,
+            /** The acknowledgement for a reconciled list of pending approvals - await yields null
+             * when no answer was published. */
             val published: CompletableDeferred<List<PendingApprovalDto>?>,
         ) : Input
         data class Resolved(val id: ApprovalId) : Input
@@ -216,6 +226,8 @@ public class CoreEventRelayService(
     }
 
     // Invariant: a read's end marker the drain never takes (it stopped) still releases the read.
+    /** The unlimited queue for callbacks and approval read markers - trySend fails after shutdown
+     * and readInWindow cancels on a refused start. */
     private val inbox: Channel<Input> = Channel(
         capacity = Channel.UNLIMITED,
         onUndeliveredElement = { input: Input ->
@@ -223,42 +235,56 @@ public class CoreEventRelayService(
         },
     )
 
+    /** The delivery barrier for the mandatory capture control subscriber - await suspends until
+     * startDelivery succeeds or the drain is cancelled. */
     private val delivery: CompletableDeferred<CaptureControlContract> = CompletableDeferred()
 
-    /** Bound once during graph assembly, before any host command can run. */
+    /** The capture owner bound before any host command can run - bindCaptureControl rejects a
+     * second owner with IllegalStateException. */
     private val captureOwner = MutableStateFlow<CaptureControlContract?>(null)
 
-    /** The sole drain hands events to the sole emitter without waiting for collectors. */
+    /** The queue separating the relay drain from slow event collectors - emitEvents suspends on
+     * backpressure and propagates cancellation. */
     private val outbox: Channel<CoreEvent> = Channel(Channel.UNLIMITED)
 
-    /** The changes drained since each in-flight read started; touched by the drain only. */
+    /** The changes recorded by the drain for each active read - readInWindow sends a closing marker
+     * even on failure. */
     private val openReads: MutableMap<Any, MutableList<Change>> = HashMap()
 
-    /** Serialises the read windows; `onEvent` and `onApprovalResolved` never take it. */
+    /** The mutex that serializes approval reads without blocking event callbacks - withLock
+     * releases after acknowledgement even on cancellation. */
     private val readWindow: kotlinx.coroutines.sync.Mutex = kotlinx.coroutines.sync.Mutex()
 
-    /** Same order for snapshots, replay and live changes, even when the clock moves back. */
+    /** The ordering for pending approvals across reads and live changes - sortedWith breaks equal
+     * timestamps by approval ID without a failure result. */
     private val approvalOrder =
         compareByDescending<PendingApprovalDto> { it.requestedAt.unixMillis }
             .thenBy { it.approvalId.value }
 
+    /** The writable event stream shared by all live subscribers - emit suspends on overflow and
+     * propagates cancellation without replay. */
     private val _coreEvents: MutableSharedFlow<CoreEvent> = MutableSharedFlow(
         replay = 0,
         extraBufferCapacity = CirculationApplicationConstants.EVENT_BUFFER,
         onBufferOverflow = BufferOverflow.SUSPEND,
     )
 
+    /** The latest approval snapshot reconciled with changes during reads - readInWindow preserves
+     * the previous state when a read fails. */
     private val _pendingApprovals: MutableStateFlow<List<PendingApprovalDto>?> =
         MutableStateFlow(null)
 
-    /** The core events in core order, replay 0; `EventsWiring` subscribes, then delivers. */
+    /** The ordered live events consumed by the SDK wiring - asSharedFlow has zero replay and
+     * collector cancellation leaves delivery running. */
     public val coreEvents: SharedFlow<CoreEvent> = _coreEvents.asSharedFlow()
 
+    /** The ordered application events mapped from the shared core stream - toDto maps unknown
+     * events to Unknown without replay or failure. */
     public override val events: Flow<CirculationEventDto> =
         coreEvents.map(CirculationEventMapper::toDto)
 
-    /** Null until the first successful snapshot, then open approvals ordered newest first.
-     * The API maps these states to Loading and Loaded so application stays independent. */
+    /** The current pending approvals in descending order of request time - asStateFlow replays null
+     * until a read succeeds and retains state on failure. */
     public override val pendingApprovals: StateFlow<List<PendingApprovalDto>?> =
         _pendingApprovals.asStateFlow()
 

@@ -39,11 +39,15 @@ declaration = "object"
 name_pattern = "Bootstrap"
 body = """
 internal object Bootstrap {
+    /** The ordered list of phases for the single startup attempt. Bootstrap runs four synchronously
+     * and the last three asynchronously. */
     public val phases: List<BootstrapPhase> = listOf(
         ConfigPhase, ObservabilityPhase, ScopePhase, ComponentsPhase,
         KeystorePhase, NativeLibraryPhase, CorePhase,
     )
 
+    /** The graph installed for cleanup during publication of the SDK. Only Bootstrap writes this
+     * slot and gates require Ready. */
     public var graph: SdkGraph? = null
         private set
 
@@ -423,7 +427,8 @@ import {project_package}.sdk.wiring.SdkGraph
  */
 @OptIn({Project}InternalApi::class)
 internal object Bootstrap {
-    /** The ordered phases; the first four are synchronous, the last three asynchronous. */
+    /** The ordered list of phases for the single startup attempt. Bootstrap runs four synchronously
+     * and the last three asynchronously. */
     public val phases: List<BootstrapPhase> = listOf(
         ConfigPhase,
         ObservabilityPhase,
@@ -434,63 +439,78 @@ internal object Bootstrap {
         CorePhase,
     )
 
-    /** One start per process. Release signals the core owner even if detachment throws. */
+    /** The shutdown signal awaited by the native core owner. Release completes it even if detaching
+     * the graph fails. */
     private val closeRequested: CompletableDeferred<Unit> = CompletableDeferred()
 
-    /** One admission boundary for the single start attempt, including unpublished graphs. */
+    /** The admission boundary that guards the only startup attempt. Even an unpublished graph
+     * shares this instance. */
     private val calls = CoreCalls()
 
-    /** The monitor guards writes to this lifecycle flow, initially SdkState.Starting. */
+    /** The lifecycle state shared by gates and the entry object. Writes under the monitor move
+     * Starting to Ready or Failed. */
     private val stateFlow: MutableStateFlow<SdkState> = MutableStateFlow(SdkState.Starting)
 
     /** The read-only lifecycle flow starts at SdkState.Starting and publishes Ready or Failed.
      * Shutdown replaces any prior state with Failed(SdkError.ShutDown). */
     public val state: StateFlow<SdkState> = stateFlow.asStateFlow()
 
-    /** True once `start` reserved its one attempt, whatever it answered. */
+    /** Whether the process has reserved its only startup attempt. This volatile flag stays true
+     * after failure. */
     @Volatile
     private var started: Boolean = false
-    /** True once `start` returned Ok; false again after `shutdown`. */
+    /** Whether the synchronous part of startup has returned success. Shutdown clears this volatile
+     * flag even after success. */
     @Volatile
     private var initialized: Boolean = false
-    /** The core's reported version; empty until a core is published. */
+    /** The native version available for callers inspecting the SDK. This volatile string stays
+     * empty until publication. */
     @Volatile
     private var coreVersionValue: String = ""
 
-    /** The first-run tag ConfigPhase accepted; `und` before it. */
+    /** The language chosen for the first launch of the SDK. This volatile field holds und until
+     * ConfigPhase accepts a tag. */
     @Volatile
     private var configuredLanguageValue: LanguageTag =
         LanguageTag.parse("und").getOrElse { error("Invalid default language tag") }
 
-    /** The configured first-run language: `und` until `ConfigPhase` accepts the host's tag. */
+    /** The first language tag accepted from the host configuration. The getter reads und until
+     * ConfigPhase accepts the tag. */
     public val configuredLanguage: LanguageTag
         get() = configuredLanguageValue
 
-    /** The writable source of the stable account language flow. */
+    /** The writable language source for the stable account surface. Its initial und changes with
+     * configuration and accepted updates. */
     private val languageState: MutableStateFlow<LanguageTag> =
         MutableStateFlow(configuredLanguageValue)
 
-    /** Account language, initially und and then the configured tag until Ready. */
+    /** The language shared by all callers of the account surface. This read-only flow replays und,
+     * then the configured tag and accepted updates. */
     public val language: StateFlow<LanguageTag> = languageState.asStateFlow()
 
-    /** Installed during publication for cleanup ownership. Gates require Ready. */
+    /** The graph installed for cleanup during publication of the SDK. Only Bootstrap writes this
+     * slot and gates require Ready. */
     @Volatile
     public var graph: SdkGraph? = null
         private set
 
-    /** True once `initialize` returned `Ok`; false before and after `shutdown`. */
+    /** Whether initialize succeeded and the SDK has not shut down. The getter reads the current
+     * volatile flag. */
     public val isInitialized: Boolean
         get() = initialized
 
-    /** True after the first initialize attempt, including a failed attempt. */
+    /** Whether startup has already consumed its only allowed attempt. The getter stays true even
+     * when initialization failed. */
     public val hasStarted: Boolean
         get() = started
 
-    /** The published catalog version read from the generated BuildConfig.SDK_VERSION. */
+    /** The version that identifies this build to the host. This constant value comes from generated
+     * BuildConfig.SDK_VERSION. */
     public val version: SdkVersion =
         SdkVersion({project_package}.sdk.runtime.BuildConfig.SDK_VERSION)
 
-    /** The core's reported version; empty until a core phase records one. */
+    /** The native version that hosts can include in diagnostics. The getter returns an empty string
+     * until publication. */
     public val coreVersion: String
         get() = coreVersionValue
 
@@ -1008,11 +1028,14 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreeningDea
  */
 @OptIn({Project}InternalApi::class)
 internal class CoreCalls {
-    /** Independent of SDK cancellation so teardown can await the last caller. */
+    /** The signal that the last caller has left the graph. Teardown awaits it independently of SDK
+     * cancellation. */
     private val drained = CompletableDeferred<Unit>()
-    /** Once false, this core never accepts another operation. */
+    /** Whether the core may admit another operation on this graph. Closing admission sets this flag
+     * to false permanently. */
     private var accepting = true
-    /** The number of admitted operations still using the live graph. */
+    /** The number of admitted calls still using the live graph. Teardown waits until this count
+     * returns to zero. */
     private var active = 0
 
     /**
@@ -1311,17 +1334,23 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEnvironm
  */
 @OptIn({Project}InternalApi::class)
 internal data class BootstrapConfig(
-    /** The core environment selected by the host during initialization. */
+    /** The core environment selected by the host during initialization. The startup phases share
+     * this read-only configuration value. */
     val environment: CoreEnvironment,
-    /** The validated language tag to use on first launch. */
+    /** The validated language tag to use on first launch. The startup phases share this read-only
+     * configuration value. */
     val languageTag: LanguageTag,
-    /** The validated SemVer version of the host app. */
+    /** The validated SemVer version of the host app. The startup phases share this read-only
+     * configuration value. */
     val hostAppVersion: String,
-    /** The NotificationChannelConfig for the component services and lending. */
+    /** The NotificationChannelConfig for the component services and lending.
+     * The startup phases share this read-only configuration value. */
     val channels: NotificationChannelConfig,
-    /** The overlay appearance settings passed to DeviceFactory during wiring. */
+    /** The overlay appearance settings passed to DeviceFactory during wiring.
+     * The startup phases share this read-only configuration value. */
     val overlay: OverlayConfig,
-    /** Whether the host selected the watch implementation at startup. */
+    /** Whether the host selected the watch implementation at startup. The startup phases share this
+     * read-only configuration value. */
     val isWear: Boolean,
 ) {
     /** Never expose nested configuration. */
@@ -1407,9 +1436,11 @@ import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
  * Related_tickets: N/A
  */
 internal data class ScopeComponents(
-    /** The shared SDK coroutine scope that shutdown cancels for this process. */
+    /** The shared scope for the SDK services in this process. Shutdown cancels this scope and its
+     * children. */
     val scope: CoroutineScope,
-    /** The common set of dispatchers injected into every service. */
+    /** The set of dispatchers shared by SDK service implementations. Each service receives it
+     * during graph construction. */
     val dispatchers: SdkDispatchers,
 )
 
@@ -1544,7 +1575,8 @@ internal typealias BootstrapOutcome<T> = Outcome<T, BootstrapError>
 internal sealed class BootstrapError {
     /** A config field was invalid or the SDK directory unusable. INVALID_CONFIG. Fix the cause. */
     public data class InvalidConfig(
-        /** The SdkConfig field, or `dataDir`, that was refused. */
+        /** The field that caused refusal of the host configuration. Callers read the rejected
+         * SdkConfig key or dataDir. */
         public val field: String,
     ) : BootstrapError()
     /** A second init or a conflict creating the native core. CORE_ALREADY_CREATED. Check state. */
@@ -1555,7 +1587,8 @@ internal sealed class BootstrapError {
     public data object CoreIncompatible : BootstrapError()
     /** The core could not start or a startup phase threw. Report the payload `code` to support. */
     public data class CoreStartFailed(
-        /** The registry code the core's create refused with. */
+        /** The registry code returned when native core creation failed. Error mapping reads it
+         * without changing its identity. */
         public val code: ErrorCode,
     ) : BootstrapError()
 }
@@ -1699,7 +1732,8 @@ import {project_package}.sdk.shared.common.api.params.SdkConfig
  * Related_tickets: N/A
  */
 internal object ObservabilityPhase : BootstrapPhase {
-    /** The diagnostic name "observability" identifies this phase in startup reports. */
+    /** The diagnostic name "observability" identifies this phase in startup reports.
+     * Startup tracing reads this fixed name for each attempt. */
     public override val phaseName: String = "observability"
 
     /**
@@ -1840,7 +1874,8 @@ package {project_package}.sdk.bootstrap
  * Related_tickets: N/A
  */
 internal object ScopePhase : BootstrapPhase {
-    /** The diagnostic name "scope" identifies this phase in startup reports. */
+    /** The diagnostic name "scope" identifies this phase in startup reports. Startup tracing reads
+     * this fixed name for each attempt. */
     public override val phaseName: String = "scope"
 
     // Build the SDK scope and dispatchers from the structured-concurrency rule.
@@ -2039,7 +2074,8 @@ import {project_package}.sdk.lending.infrastructure.services.factories.Circulati
  */
 @OptIn({Project}InternalApi::class)
 internal object ComponentsPhase : BootstrapPhase {
-    /** The diagnostic name "components" identifies this phase in startup reports. */
+    /** The diagnostic name "components" identifies this phase in startup reports.
+     * Startup tracing reads this fixed name for each attempt. */
     public override val phaseName: String = "components"
 
     /**
@@ -2250,7 +2286,8 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * Related_tickets: N/A
  */
 internal object KeystorePhase : BootstrapPhase {
-    /** The diagnostic name "keystore" identifies this phase in startup reports. */
+    /** The diagnostic name "keystore" identifies this phase in startup reports.
+     * Startup tracing reads this fixed name for each attempt. */
     public override val phaseName: String = "keystore"
 
     /**
@@ -2401,7 +2438,8 @@ package {project_package}.sdk.bootstrap
  * Related_tickets: N/A
  */
 internal object NativeLibraryPhase : BootstrapPhase {
-    /** The diagnostic name "native_library" identifies this phase in startup reports. */
+    /** The diagnostic name "native_library" identifies this phase in startup reports.
+     * Startup tracing reads this fixed name for each attempt. */
     public override val phaseName: String = "native_library"
 
     /**
@@ -2556,7 +2594,8 @@ import {project_package}.sdk.wiring.SdkGraph
  */
 @OptIn({Project}InternalApi::class)
 internal object CorePhase : BootstrapPhase {
-    /** The diagnostic name "core" identifies this phase in startup reports. */
+    /** The diagnostic name "core" identifies this phase in startup reports. Startup tracing reads
+     * this fixed name for each attempt. */
     public override val phaseName: String = "core"
 
     /**
@@ -2766,7 +2805,8 @@ package {project_package}.sdk.bootstrap
  * Related_tickets: N/A
  */
 internal sealed interface BootstrapPhase {
-    /** The stable diagnostic name of the phase, such as "core". */
+    /** The stable diagnostic name of the phase, such as "core". Startup tracing reads this fixed
+     * name for each attempt. */
     public val phaseName: String
 }
 """

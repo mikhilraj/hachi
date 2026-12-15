@@ -37,7 +37,11 @@ declaration = "class"
 name_pattern = "{Name}Service"
 body = """
 public class {Name}Service(
+    /** The primary port used to perform the requested operation - {call} returns PortError to the
+     * caller on failure. */
     private val {port}: {PortContract},
+    /** The second port required to complete the requested operation - {otherCall} propagates
+     * PortError if the second step fails. */
     private val {other}: {OtherContract},
 ) : {Contract} {
     public override suspend fun {operation}({params}): Outcome<{Result}, PortError> { ... }
@@ -349,19 +353,26 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class KioskControllerService(
-    /** The device port that copies the current screen tree. */
+    /** The screen reader that supplies the current accessibility tree - readScreen caps readTree()
+     * results and passes PortError through unchanged. */
     private val screenReader: ScreenReaderContract,
-    /** The device port that captures a bounded screenshot. */
+    /** The screenshot port that captures pixels at the requested size - capture(maxLongEdge)
+     * returns PortError unchanged on failure. */
     private val screenshot: ScreenshotContract,
-    /** The gesture port that taps the selected live node. */
+    /** The gesture port that targets a live screen node - tap(action.target) passes PortError
+     * through without retrying. */
     private val gestures: GestureContract,
-    /** The text input port that receives the approved entry. */
+    /** The text input port for entries the guard permits - enter(entry) reports PortError without
+     * repeating a failed edit. */
     private val textInput: TextInputContract,
-    /** The port that sends an approved notification reply. */
+    /** The notification port that delivers a reply to its target - send(key, text) returns
+     * PortError on failed delivery. */
     private val reply: NotificationReplyContract,
-    /** The domain guard that checks every proposed text entry. */
+    /** The domain guard against secret fields and cross-app text entry - whyNot(candidate)
+     * identifies the refusal and prevents the write. */
     private val textEntryAllowed: TextEntryAllowedSpec,
-    /** The watch flag DeviceFactory resolved when assembling this controller. */
+    /** The device flag that disables controller operations on watches - readScreen, takeScreenshot
+     * and perform return Unsupported on Wear. */
     public val isWear: Boolean = false,
 ) : KioskControllerContract {
     /**
@@ -621,7 +632,8 @@ import {project_package}.sdk.shared.gate.domain.models.valueobjects.ConsentState
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class ConsentService(
-    /** The injected core contract used to reach the active session. */
+    /** The core port for reading current grants and notice versions - listConsents() failures
+     * become PortError and isGranted returns false. */
     private val core: CirculationCoreContract,
 ) : ConsentGateContract {
     // Generate grantConsent and withdrawConsent here as specified by [methods.access_handlers].
@@ -705,28 +717,37 @@ import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.Ca
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class CaptureService(
-    /** The SDK scope that owns the audio producer and recovery jobs. */
+    /** The SDK scope that owns capture and stop recovery jobs - launch ties retries to SDK
+     * cancellation and skips inactive scopes. */
     private val scope: CoroutineScope,
-    /** The injected core contract used to reach the active session. */
+    /** The guarded core port that ends native recording sessions - stopRecording treats NotFound as
+     * terminal and schedules recovery for other failures. */
     private val core: CirculationCoreContract,
-    /** The live permission probe used before opening any recording. */
+    /** The permission gate that probes microphone access before recording - check returns PortError
+     * unchanged and denial becomes PermissionMissing. */
     private val permissionGate: PermissionGateContract,
-    /** The gate that supplies current consent generations for capture admission. */
+    /** The consent gate that supplies grant generations for capture - grantedGenerations passes
+     * PortError through and missing grants become ConsentRequired. */
     private val consentGate: ConsentGateContract,
-    /** The audio port used to open, read and release the recorder. */
+    /** The audio port for opening and releasing the recorder - produce records release errors in
+     * audioFailure for closeAudio. */
     private val audio: AudioCaptureContract,
 ) : CaptureControlContract {
-    /** Also used by the handlers. Withdrawal invalidates without waiting for this lock. */
+    /** The shared mutex for capture handlers and stop recovery - withLock releases on failure while
+     * withdrawals bypass this lock. */
     public override val captureLock: kotlinx.coroutines.sync.Mutex = kotlinx.coroutines.sync.Mutex()
 
     private sealed interface Phase {
         /** Retain the highest withdrawal per purpose while the admission read is in flight. */
         data class Open(
-            /** The grant generations observed at admission, null until the gate answers. */
+            /** The grant generations accepted for the current capture attempt - bind records them
+             * only after a successful read. */
             val admitted: Map<SharingPurpose, Long>? = null,
-            /** The latest withdrawn generation observed for each affected purpose. */
+            /** The highest withdrawal generation seen for each sharing purpose - withdraw ignores
+             * stale generations and refusal reports missing consent. */
             val withdrawn: Map<SharingPurpose, Long> = emptyMap(),
-            /** The identifier of the committed recording, null while admission is pending. */
+            /** The committed identifier that enables this session's frame delivery - commit leaves
+             * it null if consent was withdrawn. */
             val recordingId: RecordingId? = null,
         ) : Phase {
             /** Bind the immutable grant snapshot and drop older events in the same CAS. */
@@ -751,7 +772,8 @@ public class CaptureService(
         }
         /** Capture is closing and keeps its last open state for cleanup. */
         data class Stopping(
-            /** The last open phase retained while shutdown is in progress. */
+            /** The last open phase kept while the session closes - cleanup retains this snapshot
+             * even if stopping fails. */
             val previous: Open,
         ) : Phase
         /** Delivery has stopped while the SDK awaits confirmation of native termination. */
@@ -760,26 +782,43 @@ public class CaptureService(
 
     /** Each reservation has its own identity, even for consecutive captures of one kind. */
     private inner class Session(
-        /** The recording mode reserved by this individual capture session. */
+        /** The recording mode that owns this reserved capture slot - activeRecordingId returns null
+         * for a different kind. */
         val kind: RecordingKind,
-        /** The consent purposes required to admit this recording mode. */
+        /** The sharing purposes needed before the recorder can open - prepare rejects missing
+         * grants and passes probe errors through. */
         val purposes: Set<SharingPurpose>,
     ) {
+        /** The phase that governs this session's admission and shutdown - settle records
+         * PendingCoreStop when native termination remains unconfirmed. */
         val phase = MutableStateFlow<Phase>(Phase.Open())
+        /** The lazy job that owns this session's audio stream - closeAudio cancels and joins it
+         * even on failure. */
         val producer = scope.launch(start = CoroutineStart.LAZY) { produce(this@Session) }
+        /** The mutex that gives one closer ownership of audio shutdown - withLock releases the lock
+         * even if cleanup fails. */
         val audioLock = kotlinx.coroutines.sync.Mutex()
+        /** The last audio cleanup error for this capture session - closeAudio returns that
+         * PortError or success when null. */
         val audioFailure = MutableStateFlow<PortError?>(null)
+        /** The completion signal for stopping and joining the producer - closeAudio completes it
+         * after join even if unblocking fails. */
         val audioQuiescent = CompletableDeferred<Unit>()
+        /** The completion signal for the first attempt to end capture - settle completes it even
+         * when recovery is still required. */
         val teardownComplete = CompletableDeferred<Unit>()
     }
 
-    /** Reserve before either probe so even a withdrawal during a stale read is observed. */
+    /** The current reservation across both modes, initially null - start reserves before probing
+     * and settle retains failed stops for recovery. */
     private val current = MutableStateFlow<Session?>(null)
 
     /** Read the commit itself, even without collectors or before delivery of the start result. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     public override fun activeRecordingId(kind: RecordingKind): StateFlow<RecordingId?> =
         object : StateFlow<RecordingId?> {
+            /** The live identifier of the committed session for this kind - reading current returns
+             * null outside a matching open session. */
             override val value: RecordingId?
                 get() {
                     val session = current.value ?: return null
@@ -787,6 +826,8 @@ public class CaptureService(
                     return (session.phase.value as? Phase.Open)?.recordingId
                 }
 
+            /** The single identifier replayed to collectors of this recording kind - listOf(value)
+             * holds null when no session matches. */
             override val replayCache: List<RecordingId?> get() = listOf(value)
 
             override suspend fun collect(
@@ -1029,7 +1070,8 @@ import {project_package}.sdk.lending.domain.interfaces.technicalcontracts.Foregr
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class AgentComponentService(
-    /** The foreground service port that keeps active work running. */
+    /** The foreground port that keeps active agent work running - foreground requests use this
+     * port, with no call or failure path during registration. */
     private val keepAlive: ForegroundKeepAliveContract,
 ) { ... }
 """
@@ -1158,16 +1200,20 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Handshake
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class SessionService(
-    /** The one port to the core every account call and fact read goes through. */
+    /** The guarded core port for account operations and session facts - handshake() maps CoreError
+     * through ApplicationError.from and retains prior state on failure. */
     private val core: CirculationCoreContract,
 ) {
-    /** The flags the core last listed; every flag view reads this one state. */
+    /** The shared set of enabled feature names, initially empty - publishFeatureFlags replaces it
+     * only after a successful handshake. */
     private val enabledFlags: MutableStateFlow<Set<String>> = MutableStateFlow(emptySet())
 
-    /** The writable latest account facts behind the public state. */
+    /** The writable account snapshot behind the public handshake flow - readHandshake preserves its
+     * previous value on a core error. */
     private val handshakeState: MutableStateFlow<HandshakeDto?> = MutableStateFlow(null)
 
-    /** The latest successful handshake, null until the first successful read. */
+    /** The read-only account facts shared across all session callers - asStateFlow replays null
+     * until readHandshake succeeds and retains the last success on errors. */
     public val handshake: StateFlow<HandshakeDto?> = handshakeState.asStateFlow()
 
     /**
@@ -1359,16 +1405,20 @@ public class SessionService(
      * Related_tickets: N/A
      */
     private class FlagState(
-        /** The shared set of enabled names published by the session. */
+        /** The session state that supplies all enabled feature names - collect observes
+         * replacements and propagates cancellation to the caller. */
         private val enabled: StateFlow<Set<String>>,
-        /** The feature name this view tests for exact membership. */
+        /** The exact feature name selected for this session view - value checks membership and
+         * returns false for unknown names. */
         private val flag: String,
     ) : StateFlow<Boolean> {
-        /** Whether the current set contains the selected feature name. */
+        /** The current availability of the requested feature in this session - reading
+         * enabled.value returns false for absent names. */
         public override val value: Boolean
             get() = flag in enabled.value
 
-        /** The one current value, as a `StateFlow` replays it. */
+        /** The single feature value replayed to new session collectors - listOf(value) includes
+         * false when the feature is absent. */
         public override val replayCache: List<Boolean>
             get() = listOf(value)
 
@@ -2212,10 +2262,12 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreeningDea
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class DeviceComponentService(
-    /** Supplied at registration, resolves only while the SDK is Ready. */
+    /** The provider that resolves the screening relay only while Ready - readyRelay() returns null
+     * outside Ready and screenCall falls back to ALLOW. */
     private val readyRelay: () -> CallScreeningRelayService?,
 ) {
-    /** Check before copying caller data or scheduling work. */
+    /** Whether screening can proceed before the caller copies any data - readyRelay() returning
+     * null makes this check false. */
     public val isReady: Boolean
         get() = readyRelay() != null
 
@@ -2405,11 +2457,14 @@ import {project_package}.sdk.shared.observability.application.SdkLog
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class CallScreeningRelayService(
-    /** The same guarded contract used by every graph consumer. */
+    /** The core port that supplies a verdict for eligible calls - screenCall returns ALLOW locally
+     * on any core error. */
     private val core: CirculationCoreContract,
-    /** The entry module reader that checks current consent grants. */
+    /** The consent gate that checks the configured screening purpose - isGranted returns false on
+     * failure so the relay answers ALLOW. */
     private val consentGate: ConsentGateContract,
-    /** The screening purpose from the product permission map, null when unconfigured. */
+    /** The sharing purpose assigned to screening by the product - screenCall returns ALLOW for a
+     * null or unknown purpose. */
     private val purpose: SharingPurpose?,
 ) {
     /**
@@ -2575,10 +2630,12 @@ import {project_package}.sdk.lending.application.dtos.PendingApprovalDto
  */
 @{Project}InternalApi
 public interface CirculationEventsContract {
-    /** Every core event as its DTO, in core order; replay 0, collector-scoped. */
+    /** The ordered application events available to each live subscriber - collect has no initial
+     * value or replay and propagates cancellation. */
     public val events: Flow<CirculationEventDto>
 
-    /** `null` until the core's first approval answer, then the open approvals, newest first. */
+    /** The latest pending requests ordered from newest to oldest - syncApprovals preserves null
+     * until the first successful read. */
     public val pendingApprovals: StateFlow<List<PendingApprovalDto>?>
 
     /**
@@ -2911,9 +2968,11 @@ import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.Ca
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class CoreEventRelayService(
-    /** The SDK scope the drain and background reads run on. */
+    /** The SDK scope for draining events and refreshing approvals - launch ties work to
+     * cancellation and the drain closes its inbox on exit. */
     private val scope: CoroutineScope,
-    /** The clock used to timestamp each new approval request. */
+    /** The clock that timestamps new requests in the approval relay - now() supplies toPending with
+     * a timestamp without a typed failure. */
     private val clock: Clock,
 ) : AgentEventSinkContract, CirculationEventsContract {
     /**
@@ -2954,26 +3013,32 @@ public class CoreEventRelayService(
     private sealed interface Input {
         /** A callback waiting for the drain in the original core event order. */
         data class Event(
-            /** The core event the relay must record and publish. */
+            /** The core event queued for ordered processing and delivery - onEvent refuses new
+             * input after the inbox closes. */
             val value: CoreEvent,
         ) : Input
         /** A marker that opens the change log for one pending read. */
         class ReadStarted(
-            /** The identity of the read window it opens. */
+            /** The unique token for opening one approval read window - readInWindow cancels if the
+             * start marker cannot enter the inbox. */
             val token: Any,
         ) : Input
         /** Closes a read window: publishes its answer and acknowledges it. */
         class ReadFinished(
-            /** The identity of the read window it closes. */
+            /** The token that identifies the open approval read window - readInWindow sends it even
+             * when the read fails. */
             val token: Any,
-            /** The read's answer, or null when the read failed. */
+            /** The copied snapshot returned by the current approval read - readInWindow sends null
+             * when the read fails. */
             val values: List<PendingApprovalDto>?,
-            /** This window's reconciled list, or null if no answer was published. */
+            /** The acknowledgement for a reconciled list of pending approvals - await yields null
+             * when no answer was published. */
             val published: CompletableDeferred<List<PendingApprovalDto>?>,
         ) : Input
         /** The drain must remove this approval after the core confirmed its resolution. */
         data class Resolved(
-            /** The identifier of the approval the core just resolved. */
+            /** The identifier of the approval the core just resolved - onApprovalResolved drops the
+             * marker after the inbox closes. */
             val id: ApprovalId,
         ) : Input
     }
@@ -3011,18 +3076,21 @@ public class CoreEventRelayService(
     private sealed interface Change {
         /** An approval request received while the snapshot read was in progress. */
         data class Requested(
-            /** The pending item to insert when replaying this request. */
+            /** The pending item to insert when replaying this request - applyChange restores it
+             * even if a snapshot omitted it. */
             val item: PendingApprovalDto,
         ) : Change
         /** An approval that the core resolved while a snapshot was pending. */
         data class Resolved(
-            /** The identifier of the approval the core just resolved. */
+            /** The identifier of the approval removed during change replay - applyChange ignores an
+             * ID missing from the snapshot. */
             val id: ApprovalId,
         ) : Change
     }
 
     // Invariant: a read's end marker the drain never takes (it stopped) still releases the read.
-    /** The unlimited FIFO the core's callback and the read windows send into. */
+    /** The unlimited queue for callbacks and approval read markers - trySend fails after shutdown
+     * and readInWindow cancels on a refused start. */
     private val inbox: Channel<Input> = Channel(
         capacity = Channel.UNLIMITED,
         onUndeliveredElement = { input: Input ->
@@ -3030,45 +3098,56 @@ public class CoreEventRelayService(
         },
     )
 
-    /** Completed by startDelivery once the mandatory subscriber is registered. */
+    /** The delivery barrier for the mandatory capture control subscriber - await suspends until
+     * startDelivery succeeds or the drain is cancelled. */
     private val delivery: CompletableDeferred<CaptureControlContract> = CompletableDeferred()
 
-    /** Bound once during graph assembly, before any host command can run. */
+    /** The capture owner bound before any host command can run - bindCaptureControl rejects a
+     * second owner with IllegalStateException. */
     private val captureOwner = MutableStateFlow<CaptureControlContract?>(null)
 
-    /** The sole drain hands events to the sole emitter without waiting for collectors. */
+    /** The queue separating the relay drain from slow event collectors - emitEvents suspends on
+     * backpressure and propagates cancellation. */
     private val outbox: Channel<CoreEvent> = Channel(Channel.UNLIMITED)
 
-    /** The changes drained since each in-flight read started; touched by the drain only. */
+    /** The changes recorded by the drain for each active read - readInWindow sends a closing marker
+     * even on failure. */
     private val openReads: MutableMap<Any, MutableList<Change>> = HashMap()
 
-    /** Serialises the read windows; `onEvent` and `onApprovalResolved` never take it. */
+    /** The mutex that serializes approval reads without blocking event callbacks - withLock
+     * releases after acknowledgement even on cancellation. */
     private val readWindow: kotlinx.coroutines.sync.Mutex = kotlinx.coroutines.sync.Mutex()
 
-    /** Same order for snapshots, replay and live changes, even when the clock moves back. */
+    /** The ordering for pending approvals across reads and live changes - sortedWith breaks equal
+     * timestamps by approval ID without a failure result. */
     private val approvalOrder =
         compareByDescending<PendingApprovalDto> { it.requestedAt.unixMillis }
             .thenBy { it.approvalId.value }
 
-    /** The writable stream that publishes new core events without replay. */
+    /** The writable event stream shared by all live subscribers - emit suspends on overflow and
+     * propagates cancellation without replay. */
     private val _coreEvents: MutableSharedFlow<CoreEvent> = MutableSharedFlow(
         replay = 0,
         extraBufferCapacity = CirculationApplicationConstants.EVENT_BUFFER,
         onBufferOverflow = BufferOverflow.SUSPEND,
     )
 
-    /** The writable state holding the latest reconciled approval list. */
+    /** The latest approval snapshot reconciled with changes during reads - readInWindow preserves
+     * the previous state when a read fails. */
     private val _pendingApprovals: MutableStateFlow<List<PendingApprovalDto>?> =
         MutableStateFlow(null)
 
-    /** The core events in core order, replay 0; `EventsWiring` subscribes, then delivers. */
+    /** The ordered live events consumed by the SDK wiring - asSharedFlow has zero replay and
+     * collector cancellation leaves delivery running. */
     public val coreEvents: SharedFlow<CoreEvent> = _coreEvents.asSharedFlow()
 
-    /** The stream of core events mapped into application DTOs. */
+    /** The ordered application events mapped from the shared core stream - toDto maps unknown
+     * events to Unknown without replay or failure. */
     public override val events: Flow<CirculationEventDto> =
         coreEvents.map(CirculationEventMapper::toDto)
 
-    /** Open approvals ordered newest first, null until the first successful snapshot. */
+    /** The current pending approvals in descending order of request time - asStateFlow replays null
+     * until a read succeeds and retains state on failure. */
     public override val pendingApprovals: StateFlow<List<PendingApprovalDto>?> =
         _pendingApprovals.asStateFlow()
 
@@ -3641,12 +3720,15 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class OverlayService(
-    /** The host that draws and dismisses the current overlay. */
+    /** The platform host that draws and dismisses the current overlay - render and dismiss failures
+     * stay local without retry. */
     private val host: OverlayHostContract,
-    /** The SDK coroutine scope that owns overlay rendering work. */
+    /** The SDK scope that owns work for the overlay host - onEvent propagates cancellation and the
+     * scope handler logs uncaught background failures. */
     private val scope: CoroutineScope,
 ) {
-    /** Whether the host's last render is still up. */
+    /** Whether the current overlay remains visible to the user - host.visible reports the live
+     * state without a typed failure. */
     public val visible: Boolean
         get() = host.visible
 
