@@ -182,6 +182,7 @@ impl TaskPackFilter<'_> {
 enum Kind {
     Target,
     Rule,
+    FolderStructure,
     Template,
     ChecklistRow,
     Contract,
@@ -608,6 +609,7 @@ impl ArchGraph {
                 let Some(root) = root else { continue };
                 for (folder, kind) in [
                     ("design-rules", Kind::Rule),
+                    ("folder-structures", Kind::FolderStructure),
                     ("code-structures", Kind::Template),
                     ("comment-structures", Kind::Template),
                 ] {
@@ -615,15 +617,13 @@ impl ArchGraph {
                 }
             }
             if let Some(app) = &ctx.app {
-                for folder in ["folder-structures", CHECKLIST] {
-                    builder.scan(
-                        watch,
-                        app,
-                        &format!("product/overrides/{t}/{folder}"),
-                        t,
-                        Kind::Rule,
-                    )?;
-                }
+                builder.scan(
+                    watch,
+                    app,
+                    &format!("product/overrides/{t}/{CHECKLIST}"),
+                    t,
+                    Kind::Rule,
+                )?;
             }
             builder.scan(
                 watch,
@@ -892,18 +892,31 @@ impl Builder {
 
     fn document(&mut self, kind: Kind, target: &str, path: &str, doc: &toml::Value) -> Result<()> {
         let meta = doc.get("metadata").unwrap_or(doc);
-        let template_rule = kind == Kind::Template
-            && path.starts_with("product/overrides/")
+        // Overrides with an explicit rule ID also govern checklist rows.
+        let is_override = path.starts_with("product/overrides/");
+        let override_rule = is_override
+            && matches!(kind, Kind::Template | Kind::FolderStructure)
             && doc
                 .get("metadata")
                 .is_some_and(|m| !field(m, "rule_id").is_empty());
-        let kind = if template_rule { Kind::Rule } else { kind };
+        let template_rule = override_rule && kind == Kind::Template;
+        let kind = if override_rule { Kind::Rule } else { kind };
         let mut node = GraphNode::new(kind, target, path);
         node.category = field(meta, "category").into();
         node.layer = field(meta, "layer").into();
         let stem = file_stem_string(path);
         node.id = stem.clone();
         if kind == Kind::Rule {
+            node.id = effective_rule_id_from_toml(doc, &stem).1;
+            if target == ARBITER {
+                self.budget
+                    .insert(&mut self.arch.cross_rule_ids, node.id.clone())?;
+            } else if node.id.contains("\\|") || node.id.starts_with('_') && node.id.ends_with('_')
+            {
+                self.budget.insert(&mut self.literal_ids, node.id.clone())?;
+            }
+        }
+        if kind == Kind::Rule || kind == Kind::FolderStructure && is_override {
             let binds =
                 RuleBindings::for_listing(target, doc, path, &mut self.budget, &mut self.warnings)?;
             let active = self
@@ -913,14 +926,6 @@ impl Builder {
                 .iter()
                 .map(String::as_str)
                 .collect();
-            node.id = effective_rule_id_from_toml(doc, &stem).1;
-            if target == ARBITER {
-                self.budget
-                    .insert(&mut self.arch.cross_rule_ids, node.id.clone())?;
-            } else if node.id.contains("\\|") || node.id.starts_with('_') && node.id.ends_with('_')
-            {
-                self.budget.insert(&mut self.literal_ids, node.id.clone())?;
-            }
             if !binds.applies(&active) {
                 return self
                     .budget
@@ -931,6 +936,8 @@ impl Builder {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
+        }
+        if kind == Kind::Rule {
             // Template lookup and rule governance share the override's scope.
             if template_rule {
                 self.node(GraphNode {
@@ -978,7 +985,8 @@ impl Builder {
                 .collect::<Vec<_>>()
                 .join(" ");
         }
-        if matches!(kind, Kind::Rule | Kind::Template) {
+        let cites = matches!(kind, Kind::Rule | Kind::Template | Kind::FolderStructure);
+        if cites {
             // The document's citations share one copy of its original path.
             self.budget.charge(path.len())?;
         }
@@ -998,7 +1006,7 @@ impl Builder {
             return self.citations(i, &Arc::from(path), doc, true);
         }
         let idx = self.node(node)?;
-        if matches!(kind, Kind::Rule | Kind::Template) {
+        if cites {
             self.citations(idx, &Arc::from(path), doc, true)?;
         }
         if kind == Kind::Rule {
@@ -1252,7 +1260,7 @@ impl Builder {
         self.edge(from, from, relation, Unresolved)
     }
 
-    // Application metadata, active layouts and inactive target documents have no nodes.
+    // Application metadata and inactive target documents have no nodes.
     fn existence_root<'a>(
         &self,
         ctx: &'a QueryContext,
@@ -1267,12 +1275,10 @@ impl Builder {
                 CitationKind::InheritFrom => false,
             });
         }
-        let eligible = if self.target(target).is_some() {
-            matches!(kind, CitationKind::MustRead) && rest.starts_with("folder-structures/")
-        } else {
-            self.arch.registered_targets.contains(target) && is_toml(rest)
-        };
-        eligible.then_some(&ctx.stack)
+        (self.target(target).is_none()
+            && self.arch.registered_targets.contains(target)
+            && is_toml(rest))
+        .then_some(&ctx.stack)
     }
 
     fn connect(
@@ -1328,10 +1334,10 @@ impl Builder {
             let dest = self.arch.document_at(&path).filter(|&i| {
                 let document = self.arch.graph[i].kind;
                 match kind {
-                    CitationKind::InheritFrom => document == Kind::Rule,
-                    CitationKind::MustRead => {
-                        matches!(document, Kind::Rule | Kind::Template | Kind::Contract)
+                    CitationKind::InheritFrom => {
+                        matches!(document, Kind::Rule | Kind::FolderStructure)
                     }
+                    CitationKind::MustRead => true,
                     CitationKind::Data => document == Kind::Contract,
                 }
             });
@@ -1521,12 +1527,10 @@ fn resolve_path(
         return None;
     }
     let anchor = reference.strip_prefix(".code-generation-config/");
-    let layout_path = is_app_path(&reference) || reference.starts_with("stack/");
-    // Validate data before a filtered document or an existence check can satisfy it.
+    // Data accepts only the explicit configuration anchor, never document shorthand.
     if matches!(kind, CitationKind::Data) {
         return match anchor {
             Some(tail) => roots.anchored(tail),
-            None if layout_path => roots.anchored(&reference),
             None => roots.relative(source, &reference),
         }
         .filter(|path| path.starts_with("product/"));
@@ -1540,7 +1544,8 @@ fn resolve_path(
     {
         return relative;
     }
-    if layout_path
+    if is_app_path(&reference)
+        || reference.starts_with("stack/")
         || (!reference.starts_with('.') && reference.split('/').nth(1).is_some_and(is_content_dir))
     {
         return roots.anchored(&reference);
@@ -1569,7 +1574,7 @@ fn normalize_citation(mut path: PathBuf, tail: &str) -> Option<PathBuf> {
 fn is_content_dir(part: &str) -> bool {
     matches!(
         part,
-        "design-rules" | "code-structures" | "comment-structures"
+        "design-rules" | "folder-structures" | "code-structures" | "comment-structures"
     )
 }
 

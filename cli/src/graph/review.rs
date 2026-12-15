@@ -100,10 +100,14 @@ impl<'a> Selection<'a> {
     // shared rule can govern several targets, including through a checklist.
     pub(super) fn add(&mut self, arch: &'a ArchGraph, owner: &Ownership<'a>) {
         self.targets.extend(owner.targets.keys().copied());
-        if let Some(i) = owner.document
-            && arch.graph[i].kind == Kind::Rule
-        {
-            self.add_rule(arch, i);
+        if let Some(i) = owner.document {
+            match arch.graph[i].kind {
+                Kind::Rule => self.add_rule(arch, i),
+                Kind::FolderStructure => {
+                    self.nodes.insert(i);
+                }
+                _ => {}
+            }
         }
         if let Some(checklist) = owner.checklist {
             for &row in &checklist.rows {
@@ -155,9 +159,8 @@ impl ArchGraph {
         if target != ARBITER && !self.registered_targets.contains(target) {
             return None;
         }
-        (folder == CHECKLIST && file.ends_with(".md")
-            || (is_content_dir(folder) || folder == "folder-structures") && is_toml(file))
-        .then_some(target)
+        (folder == CHECKLIST && file.ends_with(".md") || is_content_dir(folder) && is_toml(file))
+            .then_some(target)
     }
 
     // A physical path must be under the root that supplied that kind of document.
@@ -196,6 +199,7 @@ impl ArchGraph {
             .get(&key(Kind::Rule, target, path))
             .or_else(|| self.rule_aliases.get(path))
             .or_else(|| self.index.get(&key(Kind::Template, target, path)))
+            .or_else(|| self.index.get(&key(Kind::FolderStructure, target, path)))
             .copied()
     }
 
@@ -633,6 +637,7 @@ impl<'a> Review<'a> {
 
     fn diagnostics(&self, arch: &ArchGraph, rules: &[(&GraphNode, pack::Rank)], out: &mut Output) {
         let mut diagnostics = self.contracts.clone();
+        diagnostics.extend(&self.selection.nodes);
         diagnostics.extend(
             self.selection
                 .targets

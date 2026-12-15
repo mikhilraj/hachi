@@ -1193,6 +1193,70 @@ fn same_path_override_keeps_a_single_rule_only_for_matching_ids_and_bindings() {
 }
 
 #[test]
+fn folder_structures_connect_rules_layouts_and_active_overrides() {
+    let repo = Repo::backend_and_app();
+    let rule = "app/design-rules/formatting.toml";
+    let layout = "app/folder-structures/presentation/formatting.toml";
+    let base = "app/folder-structures/base.toml";
+    let local = "product/overrides/app/folder-structures/presentation/formatting.toml";
+    let contract = "product/contracts/market.toml";
+    repo.write(&format!("stack/{rule}"), &format!("must_read='{layout}'"));
+    repo.write(&format!("stack/{base}"), "");
+    repo.write(
+        &format!("stack/{layout}"),
+        &format!(
+            "[links]\ninherit_from='../base.toml'\nmust_read='.code-generation-config/{local}'"
+        ),
+    );
+    repo.write(
+        local,
+        "[metadata]\nrule_id='formatting'\n[data]\nmarket='../../../../contracts/market.toml'",
+    );
+    repo.write(contract, "");
+    repo.write(
+        "product/overrides/_cross_target/folder-structures/unused.toml",
+        "[metadata]\nbinds=['inactive']\n[data]\nbad='missing.toml'",
+    );
+    let cache = GraphCache::default();
+    let graph = cache.snapshot(&repo.0).unwrap();
+    assert!(graph.warnings.is_empty(), "{:?}", graph.warnings);
+    for (from, to, relation) in [
+        (rule, layout, Relation::MustRead),
+        (layout, base, Relation::InheritsFrom),
+        (layout, local, Relation::MustRead),
+        (local, contract, Relation::MustRead),
+    ] {
+        assert!(
+            graph
+                .graph
+                .edges_connecting(
+                    graph.document_at(from).unwrap(),
+                    graph.document_at(to).unwrap(),
+                )
+                .any(|edge| edge.weight().relation == relation
+                    && edge.weight().provenance == Declared),
+            "{from} -> {to}"
+        );
+    }
+    let filter = ImpactFilter {
+        contract: Some(contract),
+        ..Default::default()
+    };
+    let reverse = bounded(
+        cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(
+        reverse["affected_folder_structures"],
+        json!([{"path":local,"provenance":"Declared"}])
+    );
+    assert_eq!(
+        reverse["affected_rules"],
+        reverse["affected_folder_structures"]
+    );
+}
+
+#[test]
 fn citations_prefer_siblings_and_fall_back_to_shorthand_roots() {
     let repo = Repo::backend_and_app();
     let rule = "_cross_target/design-rules/index.toml";

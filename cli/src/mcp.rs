@@ -1962,6 +1962,11 @@ fn graph_fields(name: &str) -> Option<&'static [(&'static str, &'static str, &'s
             ),
             ("affected_contracts", "array", "Reached product contracts."),
             ("affected_rules", "array", "Reached design rules."),
+            (
+                "affected_folder_structures",
+                "array",
+                "Reached folder structures.",
+            ),
             ("affected_templates", "array", "Reached templates."),
             (
                 "declared_impacts",

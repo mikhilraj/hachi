@@ -251,6 +251,7 @@ impl ArchGraph {
                 continue;
             }
             if node.kind == Kind::Contract
+                || node.kind == Kind::FolderStructure && !selection.nodes.contains(&i)
                 || matches!(node.kind, Kind::Rule | Kind::ChecklistRow) && !matches_category(node)
             {
                 continue;
@@ -400,7 +401,7 @@ impl ArchGraph {
                             json!({"target":n.target,"path":n.path,"provenance":r.provenance})
                         }
                         Kind::Contract => self.contract_item(n, r.provenance),
-                        Kind::Target => unreachable!(),
+                        Kind::Target | Kind::FolderStructure => unreachable!(),
                     };
                     out.push(
                         ["rules", "templates", "compliance", "contracts"][idx],

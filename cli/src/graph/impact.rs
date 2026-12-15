@@ -98,29 +98,37 @@ impl Traversal {
         });
         for ((i, role, p), depth) in hits {
             let n = &arch.graph[i];
-            let (kind, field) = match n.kind {
-                Kind::Target => ("target", "affected_targets"),
-                Kind::Rule => ("rule", "affected_rules"),
-                Kind::Template => ("template", "affected_templates"),
-                Kind::Contract => ("contract", "affected_contracts"),
-                Kind::ChecklistRow => continue,
-            };
-            let mut item = if n.kind == Kind::Target {
-                json!({"target":n.target,"role":role,"provenance":p.label()})
-            } else {
-                json!({"path":n.path,"provenance":p.label()})
-            };
-            out.push(field, item.clone());
-            item["kind"] = json!(kind);
-            item["depth"] = json!(depth);
-            out.push(
-                if p == Inferred {
-                    "advisory_impacts"
+            // An override with a rule ID governs checks as well as defining a layout.
+            let local = rel_below(&n.path, "product/overrides");
+            let layout_rule = n.kind == Kind::Rule
+                && rel_below(local, &n.target).starts_with("folder-structures/");
+            for kind in std::iter::once(n.kind).chain(layout_rule.then_some(Kind::FolderStructure))
+            {
+                let (kind, field) = match kind {
+                    Kind::Target => ("target", "affected_targets"),
+                    Kind::Rule => ("rule", "affected_rules"),
+                    Kind::FolderStructure => ("folder_structure", "affected_folder_structures"),
+                    Kind::Template => ("template", "affected_templates"),
+                    Kind::Contract => ("contract", "affected_contracts"),
+                    Kind::ChecklistRow => continue,
+                };
+                let mut item = if n.kind == Kind::Target {
+                    json!({"target":n.target,"role":role,"provenance":p.label()})
                 } else {
-                    "declared_impacts"
-                },
-                item,
-            );
+                    json!({"path":n.path,"provenance":p.label()})
+                };
+                out.push(field, item.clone());
+                item["kind"] = json!(kind);
+                item["depth"] = json!(depth);
+                out.push(
+                    if p == Inferred {
+                        "advisory_impacts"
+                    } else {
+                        "declared_impacts"
+                    },
+                    item,
+                );
+            }
         }
     }
 }
@@ -176,6 +184,7 @@ impl GraphCache {
             json!({
                 "repo_dir":repo, "snapshot_id":arch.snapshot_id,"seeds":[],
                 "affected_targets":[],"affected_contracts":[],"affected_rules":[],"affected_templates":[],
+                "affected_folder_structures":[],
                 "declared_impacts":[],"advisory_impacts":[],"recommended_gates":["check","boundaries"]
             }),
             max,

@@ -12012,15 +12012,67 @@ fn data_contracts_can_reenter_configuration_from_the_repo_root() {
 
 #[test]
 fn anchored_data_contracts_resolve_after_physical_normalization() {
-    for anchor in [".code-generation-config/", ""] {
-        for (layer, traversal) in [
-            ("stack", "../"),
-            ("product", "../../.code-generation-config/"),
-        ] {
-            let prefix = format!("{anchor}{layer}/{traversal}");
-            assert_data_contract_lifecycle("product/contracts/billing/price.toml", &prefix);
-        }
+    for (layer, traversal) in [
+        ("stack", "../"),
+        ("product", "../../.code-generation-config/"),
+    ] {
+        let prefix = format!(".code-generation-config/{layer}/{traversal}");
+        assert_data_contract_lifecycle("product/contracts/billing/price.toml", &prefix);
     }
+}
+
+fn review_document_edit(
+    session: &mut McpSession,
+    repo: &Path,
+    path: &str,
+    parent: &mut String,
+) -> [Value; 3] {
+    let file =
+        tool_payload(&session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})));
+    let local = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
+    let tip = review_revision(repo, Some(parent));
+    let branch = tool_payload(&session.call(
+        "hachi_review_diff",
+        json!({"repo_dir":repo,"base_ref":parent}),
+    ));
+    *parent = tip;
+    [file, local, branch]
+}
+
+#[test]
+fn unanchored_data_paths_start_in_the_citing_directory() {
+    let contract = "product/contracts/billing/price.toml";
+    // Build traversal fixtures from parts so the stack's prose path check
+    // does not read them as references from the application root.
+    assert_data_contract_lifecycle(contract, concat!("product/", "../../../../"));
+    let tmp = TempDir::new("unanchored-data");
+    let repo = tmp.path();
+    write_legacy_app(repo, &[]);
+    write_file(&repo.join(".code-generation-config").join(contract), "");
+    init_review_repo(repo);
+    let mut parent = review_revision(repo, None);
+    let rule = "rust-backend/design-rules/formatting.toml";
+    let path = format!(".code-generation-config/stack/{rule}");
+    let mut session = McpSession::spawn(|_| {});
+    for prefix in [
+        "",
+        "config/../",
+        "stack/../",
+        concat!("product/", "../../.code-generation-config/"),
+    ] {
+        write_file(
+            &repo.join(&path),
+            &format!("[data]\nprice='{prefix}{contract}'"),
+        );
+        for review in review_document_edit(&mut session, repo, &path, &mut parent) {
+            assert_eq!(review["findings"][0]["code"], "unresolved_rule", "{review}");
+        }
+        let forward = depth_one_impact(&mut session, repo, json!({"rule":rule}));
+        let reverse = depth_one_impact(&mut session, repo, json!({"contract":contract}));
+        assert_eq!(forward["affected_contracts"], json!([]));
+        assert_eq!(reverse["affected_rules"], json!([]));
+    }
+    session.finish();
 }
 
 fn assert_data_contract_lifecycle(document: &str, prefix: &str) {
@@ -12170,6 +12222,86 @@ fn contract_citations_track_removal_and_restoration_without_granting_ownership()
         }
     }
     session.finish();
+}
+
+#[test]
+fn folder_structure_contract_edits_refresh_impact_and_reviews() {
+    for (folder, root) in [
+        (
+            "rust-backend/folder-structures",
+            ".code-generation-config/stack",
+        ),
+        (
+            "product/overrides/rust-backend/folder-structures",
+            ".code-generation-config",
+        ),
+    ] {
+        let tmp = TempDir::new("layout-contracts");
+        let repo = tmp.path();
+        write_legacy_app(repo, &[]);
+        let layout = format!("{folder}/presentation/formatting.toml");
+        let path = format!("{root}/{layout}");
+        let a = "product/contracts/a.toml";
+        let b = "product/contracts/b.toml";
+        for contract in [a, b] {
+            write_file(&repo.join(".code-generation-config").join(contract), "");
+        }
+        write_file(&repo.join(&path), "");
+        init_review_repo(repo);
+        let mut parent = review_revision(repo, None);
+        let mut session = McpSession::spawn(|_| {});
+        let mut snapshots = Vec::new();
+        for contract in [a, b, "product/contracts/missing.toml", a] {
+            let reference = format!(".code-generation-config/{contract}");
+            write_file(&repo.join(&path), &format!("[data]\nprice='{reference}'"));
+            let forward = depth_one_impact(&mut session, repo, json!({"paths":[path]}));
+            snapshots.push(forward["snapshot_id"].clone());
+            let missing = contract != a && contract != b;
+            for review in review_document_edit(&mut session, repo, &path, &mut parent) {
+                assert_eq!(review["snapshot_id"], forward["snapshot_id"]);
+                assert_eq!(review["budget"]["truncated"], false);
+                if missing {
+                    assert_eq!(review["findings"][0]["code"], "unresolved_rule", "{review}");
+                    assert!(
+                        review["findings"][0]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&layout)
+                    );
+                } else {
+                    assert_eq!(review["findings"], json!([]));
+                }
+            }
+            if missing {
+                assert_eq!(forward["affected_contracts"], json!([]));
+                assert_eq!(
+                    forward["warnings"],
+                    json!([format!("unresolved MustRead in {layout}: {reference}")])
+                );
+            } else {
+                assert_eq!(forward["warnings"], json!([]));
+                assert_eq!(
+                    forward["affected_contracts"],
+                    json!([{"path":contract,"provenance":"Declared"}])
+                );
+            }
+            for candidate in [a, b] {
+                let reverse = depth_one_impact(&mut session, repo, json!({"contract":candidate}));
+                assert_eq!(reverse["affected_rules"], json!([]));
+                assert_eq!(reverse["affected_templates"], json!([]));
+                assert_eq!(
+                    reverse["declared_impacts"].as_array().unwrap().contains(
+                        &json!({"kind":"folder_structure","path":layout,"depth":1,"provenance":"Declared"})
+                    ),
+                    contract == candidate, "{reverse}"
+                );
+            }
+        }
+        assert_ne!(snapshots[0], snapshots[1]);
+        assert_ne!(snapshots[1], snapshots[2]);
+        assert_eq!(snapshots[0], snapshots[3]);
+        session.finish();
+    }
 }
 
 #[test]
