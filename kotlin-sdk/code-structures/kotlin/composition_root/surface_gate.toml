@@ -1652,6 +1652,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.transformWhile
 
 import android.content.Context
 import android.content.Intent
@@ -1697,7 +1698,7 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  *
  * Error Handling: Before initialize return NotInitialised. During Starting only settings refuses
  * immediately. Consent waits for Ready or Failed. Preserve the failure, including ShutDown, and
- * keep observation silent outside Ready.
+ * keep observation silent outside Ready. A delivered probe error ends that collection.
  *
  * Usage Context:
  * - `SurfaceGates.access`, which creates it once
@@ -1717,9 +1718,17 @@ internal class AccessGate : Access {
     /** Access reads connect to the current graph while Ready and stay silent otherwise.
      * Cancellation: Each collector detaches independently without interrupting other probes. */
     public override val permissions: Flow<SdkResult<PermissionSnapshot>> =
-        Bootstrap.state.flatMapLatest { state ->
-            graph(state)?.entry?.access?.permissions ?: emptyFlow()
-        }
+        Bootstrap.state
+            .flatMapLatest { state -> graph(state)?.entry?.access?.permissions ?: emptyFlow() }
+            .transformWhile { result ->
+                // A queued probe can outlive Ready while the collector is suspended.
+                if (Bootstrap.state.value !is SdkState.Ready) return@transformWhile true
+                emit(result)
+                result !is Outcome.Err
+            }
+
+    /** The graph's real surface while Ready, read on every call; null otherwise. */
+    private val real: Access? get() = graph(Bootstrap.state.value)?.entry?.access
 
     /** Await startup only after initialize has begun. */
     private suspend fun ready(): Access? = awaitGraph()?.entry?.access
@@ -1735,9 +1744,6 @@ internal class AccessGate : Access {
     /** Return the result of the real withdrawal, including capture cleanup. */
     public override suspend fun withdrawConsent(purpose: SharingPurpose): SdkResult<Unit> =
         ready()?.withdrawConsent(purpose) ?: refusal()
-
-    /** The graph's real surface while Ready, read on every call; null otherwise. */
-    private val real: Access? get() = graph(Bootstrap.state.value)?.entry?.access
 
     /** Delegate only while Ready. Starting returns NotInitialised without waiting. */
     public override fun settingsIntent(context: Context, kind: PermissionKind): SdkResult<Intent> =

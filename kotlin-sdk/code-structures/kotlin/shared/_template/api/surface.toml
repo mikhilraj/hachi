@@ -4732,6 +4732,8 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.entry.api.surface
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 
@@ -4780,7 +4782,7 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * Error Handling:
  * - Before initialize, calls return NotInitialised. Only settings also refuses during Starting.
  * - A failed start returns its error and shutdown returns ShutDown. Observation is idle outside
- *   Ready and reports probe failures as values.
+ *   Ready. Each probe failure ends its collection with a mapped error.
  * - Older implementations without probe or consent support return Unavailable for those requests.
  *   The runtime and test surfaces override these defaults.
  *
@@ -4956,7 +4958,7 @@ public interface Access {
      * first failure.
      *
      * Exceptions:
-     * - CancellationException propagates when the caller cancels a suspended operation.
+     * - CancellationException propagates while waiting or before the next submission.
      *
      * Side Effects:
      * - Calls the single grant operation once for each attempted entry.
@@ -4968,7 +4970,8 @@ public interface Access {
      * Threading: Main-safe. The service dispatches core work and resumes the caller on its
      * original dispatcher.
      *
-     * Cancellation: Cancellation stops waiting without reversing a decision the core has accepted.
+     * Cancellation: Check before each grant. Cancellation leaves later items unsent and lets
+     * any mutation already admitted by the core finish.
      *
      * Error Handling: Before initialization return NotInitialised. After initialization wait for
      * Ready or return the startup failure. Shutdown returns ShutDown. Map a core refusal to its
@@ -5005,6 +5008,7 @@ public interface Access {
      */
     public suspend fun grantConsent(grants: List<ConsentGrant>): SdkResult<Unit> {
         for (grant in grants) {
+            currentCoroutineContext().ensureActive()
             val result = grantConsent(grant)
             if (result is Outcome.Err) return result
         }
@@ -5223,6 +5227,43 @@ internal class DefaultAccess(
 }
 
 // android/sdk/entry/api/src/main/kotlin/{project_package_path}/sdk/entry/api/surface/AccessSurfaceFactory.kt
+/*
+# AccessSurfaceFactory.kt (entry surface construction)
+AccessSurfaceFactory.kt gives the runtime a way to construct Access without exposing the internal
+DefaultAccess class outside :sdk:entry:api. The runtime passes the handlers and settings builder
+it received from the entry infrastructure factory. The handlers supply the permission flow and
+forward consent commands to the services that also answer gate checks. The builder accepts a
+context only when a host requests an intent. Keeping construction here lets the API project depend
+on the signatures of those operations while the runtime selects their implementations and controls
+when the host can use them.
+
+## Provides
+- AccessSurfaceFactory.create returns the public Access interface backed by the supplied entry
+  handlers.
+
+## Related Files
+- Access.kt defines the contract that the runtime gate presents to hosts.
+- DefaultAccess.kt maps application results and calls the settings builder.
+
+## Architecture Layer: api. Use entry application types and kernel contracts without importing
+infrastructure.
+
+## Bounded Context: entry owns permission checks, consent requests and access to system settings.
+
+## Gradle Project: :sdk:entry:api
+
+## Team: {team}
+
+Created_on: 9th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+
 package {project_package}.sdk.entry.api.surface
 
 import android.content.Context
@@ -5233,13 +5274,130 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.models.types.results.Outcome
 
-/** Builds Access from entry application handlers and a settings builder.
- * Since: 1.0.0, available to runtime wiring only. */
+/**
+ * Constructs the entry surface for runtime wiring.
+ *
+ * Purpose: AccessSurfaceFactory is a stateless object in :sdk:entry:api. Its create function lets
+ * the composition root obtain an Access reference while keeping the constructor of DefaultAccess
+ * inside the API project. The runtime already has the handlers for the current graph and a
+ * function that builds an intent from a settings destination. Passing both dependencies through
+ * the factory avoids creating another set of probes or consent services. DefaultAccess translates
+ * their results when the host makes a request. The runtime gate decides when to delegate each
+ * call and when to attach permission collectors.
+ *
+ * Implements:
+ * - None. The returned DefaultAccess instance implements the Access interface in this package.
+ *
+ * Responsibilities:
+ * - Bind the supplied entry handlers and intent builder to one surface for the graph.
+ *
+ * Constructor Dependencies:
+ * - None. The runtime supplies both dependencies directly to the create function.
+ *
+ * Properties:
+ * - None. Only the returned surface holds references to the supplied dependencies.
+ *
+ * Threading: Construction runs on the calling thread. It neither collects permissions nor calls
+ * Android services.
+ *
+ * Api Level: The same construction path applies on API 30 and every later release.
+ *
+ * Error Handling:
+ * - Construction needs no probe. DefaultAccess maps failures when a host invokes an operation.
+ *
+ * Invariants:
+ * - Only the Access interface crosses back to the runtime from this factory.
+ *
+ * Lifecycle: AccessWiring calls create once per graph. The factory retains nothing when the graph
+ * closes.
+ *
+ * Performance Characteristics: Each call allocates one surface and constructs its cold mapping
+ * flow.
+ *
+ * Testing Support: Supply scripted handlers and count builder calls before and after a settings
+ * request.
+ *
+ * Usage Context:
+ * - AccessWiring.build passes the handler and builder from the same entry bundle.
+ *
+ * Since: 1.0.0, available to runtime wiring through the internal API opt-in.
+ *
+ * Related Types:
+ * - SettingsTargetDto carries the destination that the injected builder accepts.
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public object AccessSurfaceFactory {
-    /** Bind the stateless builder without capturing a context.
-     * Since: 1.0.0, available to runtime wiring only. */
+    /**
+     * Binds the current graph's entry operations to Access.
+     *
+     * Purpose: This factory method constructs DefaultAccess from the handlers and intent builder
+     * selected by the runtime. It lets the composition root keep both gate contracts for other
+     * modules while giving the surface only the operations needed to observe permissions, submit
+     * decisions and request settings intents.
+     *
+     * Parameters:
+     * - access supplies the entry handler bundle for the current graph.
+     * - buildIntent maps a Context and SettingsTargetDto to an intent or a PortError.
+     *
+     * Returns: An Access instance backed by the supplied handlers and settings builder.
+     *
+     * Exceptions:
+     * - No expected exception arises while binding these references.
+     *
+     * Side Effects:
+     * - Allocates the surface without probing permissions or submitting a consent command.
+     *
+     * Preconditions: Both arguments must come from the same entry wiring operation.
+     *
+     * Postconditions: The runtime can store the returned surface behind its stable gate.
+     *
+     * Threading: Runs on the caller thread without launching work or switching dispatchers.
+     *
+     * Cancellation: Construction is synchronous. Permission collection later follows each
+     * collector's cancellation.
+     *
+     * Error Handling: DefaultAccess translates handler and builder failures when their operations
+     * run.
+     *
+     * Performance: The method constructs one wrapper without platform lookups.
+     *
+     * Visibility: Public for runtime wiring under the internal API opt-in.
+     *
+     * Concurrency: Separate calls create independent wrappers and share no factory state.
+     *
+     * Usage Context:
+     * - AccessWiring.build calls this method before publishing the graph.
+     *
+     * Testing Support: Use a recording builder to verify that construction makes no requests.
+     *
+     * Related:
+     * - DefaultAccess implements the operations declared by the Access interface.
+     *
+     * Since: 1.0.0, available to runtime wiring through the internal API opt-in.
+     *
+     * Examples:
+     * val access = AccessSurfaceFactory.create(services.access, services.buildIntent)
+     * val checks = access.permissions
+     *
+     * Created_on: 9th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun create(
         access: {AccessHandlers},
         buildIntent: (Context, SettingsTargetDto) -> Outcome<Intent, PortError>,
