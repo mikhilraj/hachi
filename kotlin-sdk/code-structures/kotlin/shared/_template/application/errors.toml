@@ -321,10 +321,14 @@ import {project_package}.sdk.shared.core.domain.errors.CoreError
  * `:sdk:kiosk:api` maps each variant to `SdkError` with `code` unchanged.
  *
  * Recovery Guidance:
- * - Domain: correct the input or wait for the run state the rule needs
- * - Port: retry the probe once; a denied port needs the user to grant the access
- * - Core: surface the mapped `SdkError`; after a `ShutDown` this process serves no further SDK call
- * - Gate: show the missing permission or consent, or resolve the conflicting host
+ * - Domain: correct the input or wait for the run state the rule requires.
+ * - Port: refresh missing or conflicting data. Resolve denied access in settings. Retry a
+ *   transient failure with backoff once the device is available.
+ * - Core: follow the mapped SdkError and retry only a transient Unavailable failure.
+ * - Validation: correct the named field or supply the missing purpose before resubmitting.
+ * - Lifecycle: for NotInitialised, call initialize once and wait for Ready. After ShutDown,
+ *   restart the process before initializing again.
+ * - Gate: obtain the missing permission or consent, or resolve the host conflict before retrying.
  *
  * Threading: Immutable data classes and data objects with read-only fields: a handler builds one on
  * the SDK scope, and any thread, the main thread included, may read it safely.
@@ -342,7 +346,7 @@ public sealed class ApplicationError(
     /** The registry code preserved when mapping the original failure. */
     public open val code: ErrorCode,
 ) {
-    /** A device domain refusal, never exposing `DeviceError` - code from the domain error. */
+    /** A device rule blocked the call and supplied its `code`. Meet the rule first. */
     public data class Domain(
         /** The registry code retained when mapping this Domain failure. */
         override val code: ErrorCode,
@@ -350,33 +354,33 @@ public sealed class ApplicationError(
         public val field: String? = null,
     ) : ApplicationError(code)
 
-    /** One of the technical ports called by the kiosk module failed. */
+    /** A port could not serve a call from the app. Base retries on `PortErrorCodes.of(error)`. */
     public data class Port(
         /** The typed failure returned by the selected technical port. */
         public val error: PortError,
     ) :
         ApplicationError(PortErrorCodes.of(error))
 
-    /** A bridge failure lifted to `CoreFailure` - code from the `CoreError` it maps. */
+    /** The core refused the call and sent its own error. Follow the remedy for `error.code`. */
     public data class Core(
         /** The application projection of the failure reported by the core. */
         public val error: CoreFailure,
     ) : ApplicationError(error.code)
 
-    /** The command failed validation before the handler could start its operation. */
+    /** A field failed a check before the call could run. VALIDATION_FAILED. Fix the bad field. */
     public data class Validation(
         /** The field failure the validator returned for this command. */
         public val error: ValidationError,
     ) :
         ApplicationError(error.code)
 
-    /** The caller requested an SDK operation before initialization had started. */
+    /** The app made a call before the SDK was ready. NOT_INITIALISED. Initialize once and wait. */
     public data object NotInitialised : ApplicationError(ErrorCodes.NOT_INITIALISED)
 
-    /** The SDK has shut down and will not serve another call. */
+    /** The SDK can serve no more calls in this process. SHUT_DOWN. Restart the app process. */
     public data object ShutDown : ApplicationError(ErrorCodes.SHUT_DOWN)
 
-    /** An admission check refused to start the requested run or capture. */
+    /** A gate blocked the start of a run or capture. Resolve the cause in `reason.code`. */
     public data class GateRefused(
         /** The specific condition that caused the gate to refuse admission. */
         public val reason: GateReason,
@@ -707,20 +711,20 @@ public sealed class GateReason(
     /** The registry code that identifies why admission was refused. */
     public val code: ErrorCode,
 ) {
-    /** The requested operation lacks consent for one or more required purposes. */
+    /** The user has yet to grant this use of data. CONSENT_REQUIRED. Ask for consent first. */
     public data class MissingConsent(
         /** The sharing purposes the user has not consented to. */
         public val purposes: Set<SharingPurpose>,
     ) : GateReason(ErrorCodes.CONSENT_REQUIRED)
 
-    /** The requested operation requires special access the host does not hold. */
+    /** The app lacks a grant it needs for this call. PERMISSION_REQUIRED. Open the OS settings. */
     public data class MissingPermission(
         /** The first missing permission the host needs to obtain. */
         public val kind: PermissionKind,
     ) :
         GateReason(ErrorCodes.PERMISSION_REQUIRED)
 
-    /** Another enabled host already controls the accessibility capability this operation needs. */
+    /** Two hosts now use the same access on one device. CONFLICTING_HOST. Turn one service off. */
     public data class ConflictingHost(
         /** The package of the other app with the same access. */
         public val packageName: String,
@@ -930,7 +934,7 @@ package {project_package}.sdk.shared.core.application.errors
  * name say what was refused, so no reason needs a code of its own. No input value becomes part of
  * the code.
  *
- * Mapping: The shared-core validators puts the reason into a ValidationError, which
+ * Mapping: A shared-core validator puts the reason into a ValidationError, which
  * ApplicationError.Validation carries; the api layer maps it to SdkError.InvalidInput with the
  * field. The caller can identify the failing field without inspecting its rejected value.
  *
@@ -948,17 +952,17 @@ package {project_package}.sdk.shared.core.application.errors
  * Related_tickets: N/A
  */
 public enum class ValidationReason {
-    /** The supplied field contains no nonblank characters after trimming its value. */
+    /** The field has no text left once you trim it. VALIDATION_FAILED. Enter a nonblank value. */
     EMPTY,
-    /** The supplied field contains more characters than its configured limit allows. */
+    /** The text is too long to fit in this field. VALIDATION_FAILED. Use a shorter value. */
     TOO_LONG,
-    /** The value holds a character that is not a digit. */
+    /** The field has a character that is not a digit. VALIDATION_FAILED. Use only digits here. */
     NOT_DIGITS,
-    /** The supplied value does not match the format required for this field. */
+    /** The text does not fit the format of this field. VALIDATION_FAILED. Use the right format. */
     INVALID_FORMAT,
-    /** The supplied number lies outside the permitted range for this field. */
+    /** The number is out of range for the given field. VALIDATION_FAILED. Use an allowed value. */
     OUT_OF_RANGE,
-    /** The caller omitted a sharing purpose required by the requested operation. */
+    /** A purpose is missing from the set for this call. VALIDATION_FAILED. Get consent for it. */
     MISSING_PURPOSE,
 }
 
@@ -1128,17 +1132,17 @@ package {project_package}.sdk.lending.application.errors
  * Related_tickets: N/A
  */
 public enum class ValidationReason {
-    /** The supplied field contains no nonblank characters after trimming its value. */
+    /** The field has no text left once you trim it. VALIDATION_FAILED. Enter a nonblank value. */
     EMPTY,
-    /** The supplied field contains more characters than its configured limit allows. */
+    /** The text is too long to fit in this field. VALIDATION_FAILED. Use a shorter value. */
     TOO_LONG,
-    /** The value holds a character that is not a digit. */
+    /** The field has a character that is not a digit. VALIDATION_FAILED. Use only digits here. */
     NOT_DIGITS,
-    /** The supplied value does not match the format required for this field. */
+    /** The text does not fit the format of this field. VALIDATION_FAILED. Use the right format. */
     INVALID_FORMAT,
-    /** The supplied number lies outside the permitted range for this field. */
+    /** The number is out of range for the given field. VALIDATION_FAILED. Use an allowed value. */
     OUT_OF_RANGE,
-    /** The caller omitted a sharing purpose required by the requested operation. */
+    /** A purpose is missing from the set for this call. VALIDATION_FAILED. Get consent for it. */
     MISSING_PURPOSE,
 }
 
@@ -1322,10 +1326,16 @@ import {project_package}.sdk.kernel.models.types.primitives.ErrorCode
  * `Reentrant`, `StoreLocked` and `StoreSchemaTooNew` become `Internal` with their code.
  *
  * Recovery Guidance:
- * - Input: correct the named field or grant the named purpose, then retry
- * - Session: sign in again with a new one-time code
- * - Compatibility: update the host app or the SDK
- * - Availability: retry later; `ShutDown` and `Internal` are final for the call
+ * - Input: correct the named field for Validation or InvalidConfig. For ConsentRequired, ask
+ *   for the named purpose and wait for a grant. Respect PolicyBlocked and show its safe reason
+ *   if present. For BudgetExhausted, stop until the allowance is replenished.
+ * - State: refresh the data after NotFound or Conflict and reconcile changes before resubmitting.
+ *   For Rejected, follow the mapped SdkError for the registry code. Never replay blindly.
+ * - Session: sign in again for Unauthenticated or request a fresh code for CodeRefused.
+ * - Compatibility: update the app or SDK to support the protocol or store schema. Install
+ *   matching native and SDK builds for Incompatible.
+ * - Availability and lifecycle: retry Unavailable with backoff. Stop after ShutDown until the
+ *   process restarts. For StoreLocked, Reentrant or Internal, report the code and end the call.
  *
  * Threading: Immutable data classes with read-only fields; a failure built on the SDK scope may be
  * read on any thread, including the main thread that shows the mapped error.
@@ -1343,7 +1353,7 @@ public sealed class CoreFailure(
     /** The registry code the core returned with the original failure. */
     public open val code: ErrorCode,
 ) {
-    /** A field the core rejected; `field` names the input, never its value. */
+    /** The core found a bad value in the named field. Use `code` to correct that field. */
     public data class Validation(
         /** The registry code retained when mapping this Validation failure. */
         override val code: ErrorCode,
@@ -1351,37 +1361,37 @@ public sealed class CoreFailure(
         public val field: String,
     ) : CoreFailure(code)
 
-    /** The requested record was absent when the core tried to read it. */
+    /** The core found no record for the key it received. Check `code` and refresh the list. */
     public data class NotFound(
         /** The registry code retained when mapping this NotFound failure. */
         override val code: ErrorCode,
     ) : CoreFailure(code)
 
-    /** The requested write conflicts with the current state of the record. */
+    /** The write clashes with the latest state of the record. Check `code` and reload it. */
     public data class Conflict(
         /** The registry code retained when mapping this Conflict failure. */
         override val code: ErrorCode,
     ) : CoreFailure(code)
 
-    /** The operation needs a session token that is present, valid and accepted. */
+    /** The core has no valid token for the current session. Check `code` and sign in again. */
     public data class Unauthenticated(
         /** The registry code retained when mapping this Unauthenticated failure. */
         override val code: ErrorCode,
     ) : CoreFailure(code)
 
-    /** The core refused the one-time code supplied for this sign-in attempt. */
+    /** The core refused the OTP sent for this sign-in attempt. Check `code` and get a new OTP. */
     public data class CodeRefused(
         /** The registry code retained when mapping this CodeRefused failure. */
         override val code: ErrorCode,
     ) : CoreFailure(code)
 
-    /** The core, the backend or the required device service is unavailable. */
+    /** The core or a service it needs cannot respond now. Check `code` and retry with backoff. */
     public data class Unavailable(
         /** The registry code retained when mapping this Unavailable failure. */
         override val code: ErrorCode,
     ) : CoreFailure(code)
 
-    /** A policy refuses the operation; `reason` is user-safe when present. */
+    /** A policy blocks this action and may supply a reason. Show `code` and respect the block. */
     public data class PolicyBlocked(
         /** The registry code retained when mapping this PolicyBlocked failure. */
         override val code: ErrorCode,
@@ -1389,13 +1399,13 @@ public sealed class CoreFailure(
         public val reason: String?,
     ) : CoreFailure(code)
 
-    /** The operation exhausted its available budget before it could finish the request. */
+    /** The run used up its budget before the work finished. Show `code` and stop the run. */
     public data class BudgetExhausted(
         /** The registry code retained when mapping this BudgetExhausted failure. */
         override val code: ErrorCode,
     ) : CoreFailure(code)
 
-    /** The requested operation needs consent for a purpose the user has not granted. */
+    /** The user has yet to grant the named sharing purpose. Check `code` and request consent. */
     public data class ConsentRequired(
         /** The registry code retained when mapping this ConsentRequired failure. */
         override val code: ErrorCode,
@@ -1403,7 +1413,7 @@ public sealed class CoreFailure(
         public val purpose: SharingPurpose,
     ) : CoreFailure(code)
 
-    /** The host must update its software before this operation can proceed. */
+    /** The host app is older than the minimum supported version. Show `code` and update the app. */
     public data class UpdateRequired(
         /** The registry code retained when mapping this UpdateRequired failure. */
         override val code: ErrorCode,
@@ -1411,7 +1421,7 @@ public sealed class CoreFailure(
         public val minAppVersion: String,
     ) : CoreFailure(code)
 
-    /** The server uses a protocol version that this client does not support. */
+    /** The server requires a protocol this app does not support. Show `code` and update the app. */
     public data class ProtocolMismatch(
         /** The registry code retained when mapping this ProtocolMismatch failure. */
         override val code: ErrorCode,
@@ -1419,31 +1429,31 @@ public sealed class CoreFailure(
         public val minAppVersion: String,
     ) : CoreFailure(code)
 
-    /** A backend rejection no closer variant names; the code stays verbatim. */
+    /** The backend refused the call without a more specific cause. Follow the remedy for `code`. */
     public data class Rejected(
         /** The registry code retained when mapping this Rejected failure. */
         override val code: ErrorCode,
     ) : CoreFailure(code)
 
-    /** The core has shut down and will not serve another call. */
+    /** The core no longer accepts calls in the current process. Log `code` and restart the app. */
     public data class ShutDown(
         /** The registry code retained when mapping this ShutDown failure. */
         override val code: ErrorCode,
     ) : CoreFailure(code)
 
-    /** The caller attempted to reenter the core from its own callback. */
+    /** A callback tried to enter the core on the same stack. Record `code` and defer the call. */
     public data class Reentrant(
         /** The registry code retained when mapping this Reentrant failure. */
         override val code: ErrorCode,
     ) : CoreFailure(code)
 
-    /** A failure with no closer variant; the code is kept. */
+    /** The core failed without a more specific cause to report. Report `code` to support. */
     public data class Internal(
         /** The registry code retained when mapping this Internal failure. */
         override val code: ErrorCode,
     ) : CoreFailure(code)
 
-    /** The root object refused its configuration; `field` names the setting. */
+    /** The core rejected a field in the app's startup config. Check `code` and fix that field. */
     public data class InvalidConfig(
         /** The registry code retained when mapping this InvalidConfig failure. */
         override val code: ErrorCode,
@@ -1451,19 +1461,19 @@ public sealed class CoreFailure(
         public val field: String,
     ) : CoreFailure(code)
 
-    /** Another process holds the store lock needed for the requested operation. */
+    /** Another process holds the lock needed to open the store. Report `code` and stop here. */
     public data class StoreLocked(
         /** The registry code retained when mapping this StoreLocked failure. */
         override val code: ErrorCode,
     ) : CoreFailure(code)
 
-    /** This build cannot read the newer schema used by the existing store. */
+    /** This build cannot read the newer schema in the store. Report `code` and upgrade the SDK. */
     public data class StoreSchemaTooNew(
         /** The registry code retained when mapping this StoreSchemaTooNew failure. */
         override val code: ErrorCode,
     ) : CoreFailure(code)
 
-    /** The native library and the bindings do not match (`SDK_API_MISMATCH`). */
+    /** The core API differs from the one the SDK needs. SDK_API_MISMATCH. Use a matching pair. */
     public data class Incompatible(
         /** The registry code retained when mapping this Incompatible failure. */
         override val code: ErrorCode,

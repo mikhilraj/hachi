@@ -52,12 +52,13 @@ process or SDK lifecycle it describes, the phases that produce each entry, the c
 it and what the hierarchy must never become (a bag of booleans, a second error type, a mutable
 status). Say whether it is public or internal and how many entries it has."""
 example = """/**
- * The SDK's observable lifecycle: Starting before and during initialization, Ready once the
- * core exists, and Failed(error) when a phase refused or the core could not start. The entry object
- * exposes a StateFlow of it, a host renders it, and every surface waits for Ready before doing any
- * work. It is public because a host observes it, and it is closed: a new state is a MAJOR
- * change. It carries three entries and no more — an SdkError is a payload of Failed, never a
- * sibling state, so `CoreIncompatible` is `Failed(SdkError.CoreIncompatible)`.
+ * Hosts observe the SDK lifecycle through the entry object's StateFlow. The initial state is
+ * Starting before initialization and throughout startup. Ready means that the core and graph
+ * are available. A startup failure or shutdown publishes Failed with the corresponding SdkError.
+ * Before initialization, NotInitialised is a surface call refusal. The lifecycle stays Starting.
+ * The public hierarchy has three states so a host can handle them exhaustively. Adding a state
+ * is a MAJOR change. For example, a library mismatch appears as Failed(SdkError.CoreIncompatible)
+ * within the existing failure state.
  */"""
 
 # Section 2: Entries
@@ -84,14 +85,15 @@ name = "Transitions"
 required = false
 type = "text"
 min_words = 25
-description = """Starting becomes Ready or Failed. Shutdown moves Starting or Ready to
-Failed(SdkError.ShutDown). A second initialize returns SdkError.Conflict without changing state.
-Discard phase results that arrive after shutdown."""
+description = """Startup moves Starting to Ready or Failed. From Starting, Ready or any Failed
+state other than Failed(SdkError.ShutDown), shutdown() publishes Failed(SdkError.ShutDown).
+Ignore repeated shutdown and late phase results. A second initialize returns SdkError.Conflict
+without changing state."""
 example = """/**
- * Transitions: Starting becomes Ready or Failed. Shutdown moves Starting or Ready to
- * `Failed(SdkError.ShutDown)` (a Kotlin `StateFlow` never completes). A second initialize answers
- * SdkError.Conflict and starts no phase. A phase result that arrives after shutdown is dropped,
- * never applied, so the flow never moves back to Ready after the host closed the SDK.
+ * Transitions: Startup moves Starting to Ready or Failed. From Starting, Ready or any Failed
+ * state other than `Failed(SdkError.ShutDown)`, `shutdown()` publishes `Failed(SdkError.ShutDown)`.
+ * Repeated shutdown has no effect. A second initialize returns SdkError.Conflict without changing
+ * the state. Late phase results cannot restore Ready after shutdown. The StateFlow stays open.
  */"""
 
 # Section 4: Mapping
@@ -102,15 +104,14 @@ required = true
 type = "text"
 min_words = 20
 description = """How each entry maps to a public result or a host action: Failed carries the same
-SdkError a surface returns; CoreIncompatible is the code of one such error; Ready means the
+SdkError a surface returns; CoreIncompatible carries SDK_API_MISMATCH, and Ready means the
 surfaces may be called. Say what is not carried (a phase's internal exception, a stack trace, a raw
 throwable) and where the mapping happens."""
 example = """/**
- * Mapping: `Failed` carries the same SdkError a surface returns, so a host reads one type; a
- * library whose SDK_API_VERSION differs produces `Failed(SdkError.CoreIncompatible)`, whose code
- * is `SDK_API_MISMATCH`; `Ready` needs no mapping. No phase's internal exception and no stack
- * trace is carried into the state: BootstrapError.toSdkError() builds the one SdkError, and the
- * phase logs the detail, redacted, through SdkLog.
+ * Mapping: BootstrapError.toSdkError() maps InvalidConfig to SdkError.InvalidInput and
+ * CoreIncompatible to SdkError.CoreIncompatible (SDK_API_MISMATCH). Failed carries the mapped
+ * error without a stack trace. A surface call before initialize returns NotInitialised while
+ * the state remains Starting. Phases log redacted details through SdkLog.
  */"""
 
 # Section 5: Recovery
@@ -129,7 +130,7 @@ example = """/**
  * - `Starting`: render a starting state and wait; do not call a surface
  * - `Ready`: call the surfaces
  * - `Failed(InvalidInput)`: fix SdkConfig in the next release; a later initialize answers Conflict
- * - `Failed(NotInitialised)`: initialize from Application.onCreate; there is no retry loop
+ * - `Failed(Internal)`: report the startup code and stop retrying in this process
  * - `Failed(ShutDown)`: restart the process before initializing again
  * - `Failed(CoreIncompatible)`: reinstall the library matching the SDK's version
  */"""
@@ -174,31 +175,34 @@ path = ".code-generation-config/stack/_cross_target/comment-structures/_stakehol
 [examples]
 complete = """
 /**
- * The SDK's observable lifecycle: Starting before and during initialization, Ready once the
- * core exists, and Failed(error) when a phase refused or the core could not start. The entry object
- * exposes a StateFlow of it, and every surface waits for Ready before doing any work. It is public
- * because a host observes it, and it is closed: a new state is a MAJOR change. It carries
- * three entries and no more — an SdkError is a payload of Failed, never a sibling state, so
- * `CoreIncompatible` is `Failed(SdkError.CoreIncompatible)`.
+ * Hosts observe the SDK lifecycle through the entry object's StateFlow. The initial state is
+ * Starting before initialization and throughout startup. Ready means that the core and graph
+ * are available. A startup failure or shutdown publishes Failed with the corresponding SdkError.
+ * Before initialization, NotInitialised is a surface call refusal. The lifecycle stays Starting.
+ * The public hierarchy has three states so a host can handle them exhaustively. Adding a state
+ * is a MAJOR change. For example, a library mismatch appears as Failed(SdkError.CoreIncompatible)
+ * within the existing failure state.
  *
  * Entries:
- * - `Starting`: the initial state before and during startup
- * - `Ready`: the core exists and every surface may be used
+ * - `Starting`: the initial state before and during startup, pending a result
+ * - `Ready`: every surface is available until shutdown
  * - `Failed(error: SdkError)`: startup failed or shutdown ended the session permanently
  *
- * Transitions: Starting becomes Ready or Failed. Shutdown moves Starting or Ready to
- * `Failed(SdkError.ShutDown)` (a Kotlin `StateFlow` never completes). A second initialize answers
- * SdkError.Conflict. A phase result that arrives after shutdown is dropped, never applied, so the
- * flow never moves back to Ready after the host closed the SDK.
+ * Transitions: Startup moves Starting to Ready or Failed. From Starting, Ready or any Failed
+ * state other than `Failed(SdkError.ShutDown)`, `shutdown()` publishes `Failed(SdkError.ShutDown)`.
+ * Repeated shutdown has no effect. A second initialize returns SdkError.Conflict without changing
+ * the state. Late phase results cannot restore Ready after shutdown. The StateFlow stays open.
  *
- * Mapping:
- * Failed carries the same SdkError a surface returns; a version mismatch is
- * Failed(SdkError.CoreIncompatible) with code SDK_API_MISMATCH; no stack trace enters the state.
+ * Mapping: BootstrapError.toSdkError() maps InvalidConfig to SdkError.InvalidInput and
+ * CoreIncompatible to SdkError.CoreIncompatible (SDK_API_MISMATCH). Failed carries the mapped
+ * error without a stack trace. A surface call before initialize returns NotInitialised while
+ * the state remains Starting. Phases log redacted details through SdkLog.
  *
  * Recovery:
- * - `Starting`: wait; do not call a surface
+ * - `Starting`: initialize once from Application.onCreate and wait for Ready or Failed
+ * - `Ready`: use the SDK surfaces until shutdown
  * - `Failed(InvalidInput)`: fix SdkConfig in the next release; initialize runs once per process
- * - `Failed(NotInitialised)`: initialize from Application.onCreate
+ * - `Failed(Internal)`: report the startup code and stop retrying in this process
  * - `Failed(ShutDown)`: restart the process before initializing again
  * - `Failed(CoreIncompatible)`: reinstall the matching library
  *
