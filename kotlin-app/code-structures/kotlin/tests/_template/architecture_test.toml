@@ -1334,6 +1334,18 @@ internal class SdkAccessTest {
         private fun bareFunctions(call: org.jetbrains.kotlin.psi.KtCallExpression) =
             bareCandidates(call).filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
 
+        private fun callableClassifier(
+            owner: org.jetbrains.kotlin.psi.KtClassOrObject,
+            call: org.jetbrains.kotlin.psi.KtCallExpression,
+        ): Boolean {
+            if (owner is org.jetbrains.kotlin.psi.KtClass && !owner.isEnum() &&
+                matchesConstructor(owner, call)
+            ) return true
+            val value = owner as? org.jetbrains.kotlin.psi.KtObjectDeclaration
+                ?: owner.companion() ?: return false
+            return !passiveBinding(classKey(value) ?: return true, call)
+        }
+
         fun competingBareCall(
             call: org.jetbrains.kotlin.psi.KtCallExpression,
             includeFunctions: Boolean,
@@ -1343,6 +1355,7 @@ internal class SdkAccessTest {
                     is org.jetbrains.kotlin.psi.KtNamedFunction ->
                         includeFunctions && applicableFunction(it, call, this)
                     is org.jetbrains.kotlin.psi.KtCallableDeclaration -> !passiveBinding(it, call)
+                    is org.jetbrains.kotlin.psi.KtClassOrObject -> callableClassifier(it, call)
                     else -> true
                 }
             }
@@ -1652,7 +1665,8 @@ internal class SdkAccessTest {
                     it.isTopLevel ->
                         it.fqName?.asString() in lookupPaths(ref, "invoke", callables.keys)
                     it.isLocal -> it.parent in ref.parents && it.textOffset < ref.textOffset
-                    else -> ref.lookupScopes().any { scope -> scope == owner }
+                    else -> owner != null && (owner in ref.lookupScopes() ||
+                        implicitReceivers(ref).any { key -> declarations[key] == owner })
                 }
                 matches && applicableFunction(it, call, this)
             }
@@ -2883,6 +2897,16 @@ internal class SdkAccessTest {
         }
     }
 
+    private fun projectedType(
+        projection: org.jetbrains.kotlin.psi.KtTypeProjection,
+        types: FeatureTypes,
+        parameters: Map<String, ProjectionType?> = emptyMap(),
+        expanding: Set<org.jetbrains.kotlin.psi.KtTypeAlias> = emptySet(),
+    ): ProjectionType? {
+        if (projection.projectionKind != org.jetbrains.kotlin.psi.KtProjectionKind.NONE) return null
+        return declaredType(projection.typeReference, types, parameters, expanding)
+    }
+
     // Evaluate arguments in the caller's scope, then interpret the alias body in
     // its declaring file. Its parameters can be reordered, nested or discarded.
     private fun declaredType(
@@ -2898,10 +2922,10 @@ internal class SdkAccessTest {
         if (type.qualifier == null && type.referencedName in parameters) {
             return annotated(parameters[type.referencedName])
         }
-        val arguments = type.typeArguments.map {
-            if (it.projectionKind != org.jetbrains.kotlin.psi.KtProjectionKind.NONE) null
-            else declaredType(it.typeReference, types, parameters, expanding)
-        }
+        // Inner types also carry their enclosing classifiers' arguments.
+        val arguments = generateSequence(type) { it.qualifier }
+            .flatMap { it.typeArguments }
+            .map { projectedType(it, types, parameters, expanding) }.toList()
         val alias = types.alias(type)
         if (alias != null) {
             if (alias in expanding || alias.typeParameters.size != arguments.size) return null
@@ -3099,7 +3123,10 @@ internal class SdkAccessTest {
                 "receiveAsFlow" -> flow(infer(receiver)?.element)
                 "toImmutableList" -> ProjectionType("kotlinx.collections.immutable.ImmutableList",
                     StreamInput.LIST, listOf(infer(receiver)?.element))
-                else -> types.constructorName(call)?.let(::ProjectionType)
+                else -> types.constructorName(call)?.let { name ->
+                    val arguments = call.typeArguments.map { projectedType(it, types) }
+                    ProjectionType(name, arguments = arguments)
+                }
             }
         }
 
@@ -9122,6 +9149,83 @@ internal class SdkAccessTest {
                 checkBooleanAssignment(input + call, declarations = bag + signature)
                 checkBooleanFallthrough(input.replace("Int", "*") + call,
                     bag + signature.replace("Int", "*"))
+            }
+        }
+    }
+
+    @Test
+    fun `given an implicit receiver then its member invoke can hide a function`() {
+        val flag = "val decide = getValue(); val flag = decide()"
+        val line = Char(10)
+        for (type in listOf("Token", "Regex", "Int?", "Token?")) {
+            val source = "class Token" + line + "fun getValue(): $type = TODO()" + line +
+                "fun decide(): Boolean = true" + line +
+                "class Box { operator fun $type.invoke(): Any = 1 }"
+            checkBooleanFallthrough(flag, source, receiver = "Box")
+            checkBooleanAssignment(flag, declarations = source)
+        }
+    }
+
+    @Test
+    fun `given explicit constructor arguments then only concrete types prove coverage`() {
+        val bag = "class Bag<T>" + Char(10)
+        for (argument in listOf("Int", "Bag<Int>", "List<Int>", "Int?", "*", "List<*>")) {
+            val type = "Bag<$argument>"
+            for (direct in listOf(true, false)) {
+                val input = if (direct) "$type()" else "input"
+                val start = if (direct) "" else "val input = $type(); "
+                for ((call, signature) in listOf(
+                    "Box() matches $input" to
+                        "class Box { infix fun matches(v: $type): Boolean = true }",
+                    "$input matches c" to "infix fun $type.matches(v: Boolean): Boolean = v",
+                )) {
+                    val flag = start + "val flag = $call"
+                    if ('*' in argument) checkBooleanFallthrough(flag, bag + signature)
+                    else checkBooleanAssignment(flag, declarations = bag + signature)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `given a classifier then only a callable competitor hides a function`() {
+        for (name in listOf("Decide", "decide")) {
+            val function = "fun $name(): Boolean = true" + Char(10)
+            val flag = "val flag = $name()"
+            for (other in listOf(
+                "interface $name", "enum class $name { YES }", "object $name",
+                "class $name(val n: Int)", "class $name { constructor(n: Int) }",
+                "object $name { operator fun invoke(n: Int): Any = n }",
+            )) checkBooleanAssignment(flag, declarations = function + other)
+            val invoke = "operator fun invoke(): Any = 1"
+            for (other in listOf(
+                "class $name", "class $name(val n: Int = 1)", "class $name(vararg n: Int)",
+                "class $name { constructor() }", "object $name { $invoke }",
+                "interface $name { companion object { $invoke } }",
+                "class $name(val n: Int) { companion object { $invoke } }",
+            )) checkBooleanFallthrough(flag, function + other)
+        }
+    }
+
+    @Test
+    fun `given qualified inner types then stars in any qualifier keep coverage uncertain`() {
+        for (type in listOf(
+            "Outer<Int>.Item", "Outer<List<Int>>.Item", "Outer<Int>.Item<Int>",
+            "Bag<Outer<Int>.Item>", "Outer<Int>.Middle<Boolean>.Item",
+        )) {
+            val item = if (type.endsWith("Item<Int>")) "Item<U>" else "Item"
+            val inner = if (".Middle" in type) "inner class Middle<V> { inner class $item }"
+                else "inner class $item"
+            val source = "class Bag<T>" + Char(10) + "class Outer<T> { $inner }" + Char(10)
+            val input = "val input: $type = source(); val flag = "
+            for ((call, signature) in listOf(
+                "Box() matches input" to
+                    "class Box { infix fun matches(v: $type): Boolean = true }",
+                "input matches c" to "infix fun $type.matches(v: Boolean): Boolean = v",
+            )) {
+                checkBooleanAssignment(input + call, declarations = source + signature)
+                checkBooleanFallthrough(input.replaceFirst("Int", "*") + call,
+                    source + signature.replaceFirst("Int", "*"))
             }
         }
     }
