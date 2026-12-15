@@ -12829,7 +12829,7 @@ fn filtered_architecture_documents_never_cover_source_changes() {
     let stack = repo.join("vendor");
     write_file(
         &stack.join("_cross_target/folder-structures/repo.toml"),
-        "[targets.rust-backend]\n[targets.app]\nroots=['vendor/', '.code-generation-config/product/']",
+        "[targets.rust-backend]\n[targets.app]\nroots=['vendor/', '.code-generation-config/']",
     );
     write_file(
         &repo.join(".code-generation-config/product/product.toml"),
@@ -12847,6 +12847,8 @@ fn filtered_architecture_documents_never_cover_source_changes() {
     for path in paths {
         write_file(&repo.join(path), "[metadata]\nbinds=['inactive']");
     }
+    let project = ".code-generation-config/config/project.toml";
+    write_file(&repo.join(project), "[project]");
     write_file(
         &repo.join(".code-generation-config/product/contracts/wire.toml"),
         "producer='app'",
@@ -12861,13 +12863,11 @@ fn filtered_architecture_documents_never_cover_source_changes() {
         json!({"repo_dir":repo,"base_ref":base}),
     ));
     for review in [local, branch] {
+        let files = review["changed_files"].as_array().unwrap();
+        let config = files.iter().find(|f| f["path"] == project).unwrap();
+        assert_eq!(config["targets"], json!([]), "{review}");
         for path in paths {
-            let file = review["changed_files"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|f| f["path"] == path)
-                .unwrap();
+            let file = files.iter().find(|f| f["path"] == path).unwrap();
             assert_eq!(file["targets"], json!(["_cross_target"]), "{review}");
         }
         assert_eq!(
@@ -12881,6 +12881,73 @@ fn filtered_architecture_documents_never_cover_source_changes() {
                 .ends_with("in app")
         );
     }
+    session.finish();
+}
+
+#[test]
+fn custom_stack_source_paths_keep_declared_ownership_and_cover_contracts() {
+    let tmp = TempDir::new("stack-source");
+    let repo = tmp.path();
+    let stack = repo.join("vendor");
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "[targets.app]\nroots=['vendor/']\n[targets.api]",
+    );
+    write_file(
+        &repo.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive=['app']",
+    );
+    init_review_repo(repo);
+    let base = review_revision(repo, None);
+    let sources = [
+        "vendor/lib/code-structures/main.rs",
+        "vendor/lib/folder-structures/scan.rs",
+        "vendor/lib/design-rules/options.toml",
+        "vendor/app/code-structures/main.rs",
+        "vendor/app/folder-structures/scan.rs",
+        "vendor/app/compliance-test-prompts-for-llm-agent/check.toml",
+        "vendor/app/src/options.toml",
+    ];
+    for path in sources {
+        write_file(&repo.join(path), "");
+    }
+    let inactive = "vendor/api/design-rules/policy.toml";
+    write_file(&repo.join(inactive), "");
+    write_file(
+        &repo.join(".code-generation-config/product/contracts/wire.toml"),
+        "producer='app'",
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", &stack);
+    });
+    let local = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
+    review_revision(repo, Some(&base));
+    let branch = tool_payload(&session.call(
+        "hachi_review_diff",
+        json!({"repo_dir":repo,"base_ref":base}),
+    ));
+    for review in [local, branch] {
+        let files = review["changed_files"].as_array().unwrap();
+        let changed = |path: &str| files.iter().find(|f| f["path"] == path).unwrap();
+        for path in sources {
+            assert_eq!(changed(path)["targets"], json!(["app"]), "{path}");
+            assert_eq!(changed(path)["provenance"], "Declared", "{path}");
+        }
+        assert_eq!(changed(inactive)["targets"], json!([]));
+        assert!(
+            !review["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "contract_without_target_changes"),
+            "{review}"
+        );
+    }
+    let file = tool_payload(&session.call(
+        "hachi_check_file",
+        json!({"repo_dir":repo,"path":sources[0]}),
+    ));
+    assert_eq!(file["ownership"]["targets"], json!(["app"]));
     session.finish();
 }
 

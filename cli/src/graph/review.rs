@@ -106,17 +106,29 @@ impl Ownership<'_> {
 }
 
 impl ArchGraph {
+    fn stack_document_target<'p>(&self, path: &'p str) -> Option<&'p str> {
+        let (target, rest) = path.split_once('/')?;
+        let (folder, file) = rest.split_once('/')?;
+        if target != ARBITER && !self.registered_targets.contains(target) {
+            return None;
+        }
+        (folder == CHECKLIST && file.ends_with(".md")
+            || (is_content_dir(folder) || folder == "folder-structures") && is_toml(file))
+        .then_some(target)
+    }
+
     // A physical path must be under the root that supplied that kind of document.
     fn physical_document_path<'p>(&self, path: &'p str) -> Option<&'p str> {
         if let Some(relative) = under_root(path, self.app_prefix.as_deref())
-            && (relative.starts_with("product/") || relative == "hachi.toml")
+            && (relative.starts_with("product/")
+                || relative.starts_with("config/")
+                || relative == "hachi.toml")
         {
             return Some(relative);
         }
         let relative = under_root(path, self.stack_prefix.as_deref())?;
-        let folder = relative.split('/').nth(1)?;
-        (matches!(folder, CHECKLIST | "folder-structures") || is_content_dir(folder))
-            .then_some(relative)
+        self.stack_document_target(relative)?;
+        Some(relative)
     }
 
     // Impact and task packs also accept shorthand graph references.
@@ -129,16 +141,12 @@ impl ArchGraph {
         if is_contract(path) {
             return self.index.get(&key(Kind::Contract, ARBITER, path)).copied();
         }
-        let target_path = rel_below(path, "product/overrides");
-        let (target, rest) = target_path.split_once('/')?;
-        let kind = match rest.split_once('/')?.0 {
-            "design-rules" => Kind::Rule,
-            "code-structures" | "comment-structures" => Kind::Template,
-            _ => return None,
-        };
+        let (target, _) = rel_below(path, "product/overrides").split_once('/')?;
+        // A template override can also govern checks and cite other rules.
         self.index
-            .get(&key(kind, target, path))
+            .get(&key(Kind::Rule, target, path))
             .or_else(|| self.rule_aliases.get(path))
+            .or_else(|| self.index.get(&key(Kind::Template, target, path)))
             .copied()
     }
 
@@ -149,14 +157,7 @@ impl ArchGraph {
         } else if let Some(rest) = path.strip_prefix("product/overrides/") {
             rest.split_once('/')?.0
         } else {
-            let (target, rest) = path.split_once('/')?;
-            let (folder, file) = rest.split_once('/')?;
-            if !(folder == CHECKLIST && file.ends_with(".md")
-                || is_content_dir(folder) && is_toml(file))
-            {
-                return None;
-            }
-            target
+            self.stack_document_target(path)?
         };
         let &i = self.index.get(&key(Kind::Target, target, ""))?;
         Some(&self.graph[i].target)

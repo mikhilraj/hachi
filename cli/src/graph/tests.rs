@@ -845,6 +845,41 @@ fn same_path_override_keeps_a_single_rule_only_for_matching_ids_and_bindings() {
 }
 
 #[test]
+fn product_citations_prefer_siblings_and_fall_back_to_root_overrides() {
+    let repo = Repo::backend_and_app();
+    let rule = "_cross_target/design-rules/index.toml";
+    let sibling = "_cross_target/design-rules/product/feature-scope.toml";
+    let fallback = "product/overrides/app/design-rules/local.toml";
+    let shadowed = "product/overrides/app/design-rules/shadowed.toml";
+    let nested = format!("_cross_target/design-rules/{shadowed}");
+    repo.write(
+        &format!("stack/{rule}"),
+        &format!("must_read=['product/feature-scope.toml','{fallback}','{shadowed}']"),
+    );
+    for path in [sibling, &nested] {
+        repo.write(&format!("stack/{path}"), "");
+    }
+    for path in [fallback, shadowed] {
+        repo.write(path, "");
+    }
+    let cache = GraphCache::default();
+    let filter = ImpactFilter {
+        rule: Some(rule),
+        ..Default::default()
+    };
+    let result = bounded(
+        cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(result["warnings"], json!([]));
+    let rules = result["affected_rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 4, "{result}");
+    for path in [rule, sibling, &nested, fallback] {
+        assert!(rules.iter().any(|r| r["path"] == path), "{result}");
+    }
+}
+
+#[test]
 fn matching_override_keeps_citations_relative_to_each_document() {
     let repo = Repo::new();
     let rule = "_cross_target/design-rules/verify.toml";
@@ -1075,6 +1110,152 @@ fn checklist_ids_prefer_declared_underscores_and_strip_code_span_annotations() {
     assert_eq!(rules.len(), 2);
     for path in [rule, "_cross_target/design-rules/audit.toml"] {
         assert!(rules.iter().any(|r| r["path"] == path));
+    }
+}
+
+#[test]
+fn checklist_prefers_literal_escaped_pipes_in_shared_and_local_ids() {
+    let repo = Repo::backend_and_app();
+    let rule = "product/overrides/_cross_target/design-rules/shared.toml";
+    repo.write(
+        rule,
+        "[metadata]\nrule_id='audit\\|prod'\nbinds=['rust-backend']",
+    );
+    repo.write(
+        "stack/_cross_target/design-rules/plain.toml",
+        "[metadata]\nrule_id='audit|prod'\nbinds=['app']",
+    );
+    repo.write(
+        "stack/rust-backend/design-rules/local.toml",
+        "[metadata]\nrule_id='local\\|id'",
+    );
+    repo.write(
+        "product/compliance/_cross_target.md",
+        "| Rule ID | Test |\n|---|---|\n| audit\\|prod | Check audit \\| logging |",
+    );
+    repo.write(
+        "product/compliance/rust-backend.md",
+        "| Rule ID | Test |\n|---|---|\n| local\\|id | Check local |\n| other\\|id | Check other |",
+    );
+    let cache = GraphCache::default();
+    let graph = cache.snapshot(&repo.0).unwrap();
+    assert_eq!(graph.target_resource("app").unwrap()["compliance_count"], 0);
+    let filter = ImpactFilter {
+        paths: &["product/compliance/_cross_target.md"],
+        ..Default::default()
+    };
+    let impact = bounded(
+        cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(
+        impact["affected_rules"],
+        json!([{"path":rule,"provenance":"Derived"}])
+    );
+    let review = bounded(
+        cache
+            .check_file(&repo.0, "backend/audit.rs", DEFAULT_BYTES)
+            .unwrap(),
+        DEFAULT_BYTES,
+    );
+    let rows = review["compliance"].as_array().unwrap();
+    assert!(
+        rows.iter().any(
+            |row| row["rule_id"] == "audit\\|prod" && row["summary"] == "Check audit | logging"
+        )
+    );
+    for id in ["local\\|id", "other|id"] {
+        assert!(rows.iter().any(|row| row["rule_id"] == id), "{review}");
+    }
+}
+
+#[test]
+fn product_overrides_govern_checks_in_every_rule_folder() {
+    for folder in [
+        "design-rules",
+        "folder-structures",
+        "code-structures",
+        "comment-structures",
+    ] {
+        let repo = Repo::backend_and_app();
+        let rule = format!("product/overrides/_cross_target/{folder}/nested/policy.toml");
+        repo.write(&rule, "[metadata]\nrule_id='audit'\nbinds=['rust-backend']");
+        let checklist = "product/compliance/_cross_target.md";
+        repo.write(
+            checklist,
+            "| Rule ID | Test |\n|---|---|\n| audit | Check audit |",
+        );
+        let cache = GraphCache::default();
+        let graph = cache.snapshot(&repo.0).unwrap();
+        let backend = graph.target_resource("rust-backend").unwrap();
+        assert_eq!(backend["rules"][0]["rule_id"], "audit", "{folder}");
+        assert_eq!(backend["rules"][0]["binds"], json!(["rust-backend"]));
+        assert_eq!(backend["compliance_count"], 1);
+        if matches!(folder, "code-structures" | "comment-structures") {
+            assert_eq!(backend["templates"][0]["path"], rule);
+        }
+        let app = graph.target_resource("app").unwrap();
+        assert_eq!(app["compliance_count"], 0, "{folder}");
+        assert_eq!(app["templates"], json!([]));
+        assert_eq!(app["rules"], json!([]));
+        let filter = ImpactFilter {
+            paths: &[checklist],
+            ..Default::default()
+        };
+        let result = bounded(
+            cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(
+            result["affected_rules"],
+            json!([{"path":rule,"provenance":"Derived"}])
+        );
+        assert_eq!(
+            graph.graph[graph.document_at(&rule).unwrap()].kind,
+            Kind::Rule
+        );
+    }
+}
+
+#[test]
+fn indented_tables_and_fence_examples_leave_only_the_real_checklist() {
+    let repo = Repo::backend_and_app();
+    for (id, target) in [("example", "app"), ("audit", "rust-backend")] {
+        repo.write(
+            &format!("stack/_cross_target/design-rules/{id}.toml"),
+            &format!("[metadata]\nbinds=['{target}']"),
+        );
+    }
+    let checklist = "product/compliance/_cross_target.md";
+    let cache = GraphCache::default();
+    for example in [
+        "    | Rule ID | Test |\n    |---|---|\n    | example | Ignored |",
+        "    ```markdown",
+    ] {
+        repo.write(
+            checklist,
+            &format!("{example}\n\n| Rule ID | Test |\n|---|---|\n| audit | Check audit |"),
+        );
+        let graph = cache.snapshot(&repo.0).unwrap();
+        assert_eq!(graph.target_resource("app").unwrap()["compliance_count"], 0);
+        assert_eq!(
+            graph.target_resource("rust-backend").unwrap()["compliance_count"],
+            1
+        );
+        let filter = ImpactFilter {
+            paths: &[checklist],
+            ..Default::default()
+        };
+        let impact = bounded(
+            cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(
+            impact["affected_rules"],
+            json!([{
+                "path":"_cross_target/design-rules/audit.toml","provenance":"Derived"
+            }])
+        );
     }
 }
 

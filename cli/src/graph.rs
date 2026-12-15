@@ -187,7 +187,7 @@ enum Kind {
     Contract,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct GraphNode {
     kind: Kind,
     target: String,
@@ -279,6 +279,7 @@ pub(crate) struct ArchGraph {
     repo_dir: String,
     app_prefix: Option<String>,
     stack_prefix: Option<String>,
+    registered_targets: BTreeSet<String>,
     inactive_roots: Vec<String>,
     rule_aliases: BTreeMap<String, NodeIndex>,
     checklists: BTreeMap<String, Checklist>,
@@ -358,18 +359,27 @@ fn compact(text: &str) -> String {
     value
 }
 
-fn markdown_cells(row: &str) -> impl Iterator<Item = String> {
+fn markdown_cells(row: &str) -> impl Iterator<Item = &str> {
     let mut escaped = false;
     row.split(move |c| {
         let separator = c == '|' && !escaped;
         escaped = c == '\\';
         separator
     })
-    .map(|cell| cell.trim().replace("\\|", "|"))
+    .map(str::trim)
 }
 
 fn compliance_id(cell: &str, declared: impl Fn(&str) -> bool) -> String {
     let text = cell.replace(['`', '*'], "");
+    // Prefer the checker's literal spelling before decoding Markdown escapes.
+    let id = strip_annotation(&text, &declared);
+    if !id.contains("\\|") || declared(id) {
+        return id.to_owned();
+    }
+    strip_annotation(&text.replace("\\|", "|"), &declared).to_owned()
+}
+
+fn strip_annotation<'a>(text: &'a str, declared: &impl Fn(&str) -> bool) -> &'a str {
     let mut id = text.trim();
     loop {
         if id.ends_with(')')
@@ -379,14 +389,13 @@ fn compliance_id(cell: &str, declared: impl Fn(&str) -> bool) -> String {
         }
         // Emphasis can wrap the annotation or the ID alone.
         let Some(inner) = id.strip_prefix('_').and_then(|s| s.strip_suffix('_')) else {
-            break;
+            return id;
         };
         if declared(id) {
-            break;
+            return id;
         }
         id = inner.trim();
     }
-    id.to_owned()
 }
 
 fn strings(value: Option<&toml::Value>) -> impl Iterator<Item = &str> {
@@ -503,6 +512,7 @@ impl ArchGraph {
                 repo_dir: ctx.resolved.repo_root.to_string_lossy().into_owned(),
                 app_prefix: repo_prefix(&ctx.resolved.repo_root, &ctx.resolved.app_root),
                 stack_prefix: stack_prefix(&ctx.resolved)?,
+                registered_targets: BTreeSet::new(),
                 inactive_roots: Vec::new(),
                 rule_aliases: BTreeMap::new(),
                 checklists: BTreeMap::new(),
@@ -531,10 +541,14 @@ impl ArchGraph {
                 check_cancelled()?;
                 if valid_target_identifier(target)
                     && !aliases_arbiter(target)
+                    && row.is_table()
                     && row
                         .get("status")
                         .is_none_or(|s| matches!(s.as_str(), Some("active" | "later")))
                 {
+                    builder
+                        .budget
+                        .insert(&mut builder.arch.registered_targets, target.clone())?;
                     builder.ownership(builder.target(target), target, row)?;
                 }
             }
@@ -565,6 +579,15 @@ impl ArchGraph {
                 ] {
                     builder.scan(watch, root, &format!("{base}/{folder}"), t, kind)?;
                 }
+            }
+            if let Some(app) = &ctx.app {
+                builder.scan(
+                    watch,
+                    app,
+                    &format!("product/overrides/{t}/folder-structures"),
+                    t,
+                    Kind::Rule,
+                )?;
             }
             builder.scan(
                 watch,
@@ -830,8 +853,14 @@ impl Builder {
     }
 
     fn document(&mut self, kind: Kind, target: &str, path: &str, doc: &toml::Value) -> Result<()> {
-        let mut node = GraphNode::new(kind, target, path);
         let meta = doc.get("metadata").unwrap_or(doc);
+        let template_rule = kind == Kind::Template
+            && path.starts_with("product/overrides/")
+            && doc
+                .get("metadata")
+                .is_some_and(|m| !field(m, "rule_id").is_empty());
+        let kind = if template_rule { Kind::Rule } else { kind };
+        let mut node = GraphNode::new(kind, target, path);
         node.category = field(meta, "category").into();
         node.layer = field(meta, "layer").into();
         let stem = file_stem_string(path);
@@ -850,9 +879,9 @@ impl Builder {
             if target == ARBITER {
                 self.budget
                     .insert(&mut self.arch.cross_rule_ids, node.id.clone())?;
-            } else if node.id.starts_with('_') && node.id.ends_with('_') {
-                self.budget.charge(node.id.len())?;
-                self.literal_ids.insert(node.id.clone());
+            } else if node.id.contains("\\|") || node.id.starts_with('_') && node.id.ends_with('_')
+            {
+                self.budget.insert(&mut self.literal_ids, node.id.clone())?;
             }
             if !binds.applies(&active) {
                 return Ok(());
@@ -862,6 +891,13 @@ impl Builder {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
+            // Template lookup and rule governance share the override's scope.
+            if template_rule {
+                self.node(GraphNode {
+                    kind: Kind::Template,
+                    ..node.clone()
+                })?;
+            }
             let rule = doc.get("rule").unwrap_or(doc);
             node.summary = compact(
                 [
@@ -1054,11 +1090,11 @@ impl Builder {
         let mut checklist_table = None;
         let mut heading = "";
         for (i, line) in body.lines().enumerate() {
-            let line = line.trim();
             if in_markdown_code(&mut fence, line) {
                 checklist_table = None;
                 continue;
             }
+            let line = line.trim();
             if line.starts_with('#') {
                 heading = line.trim_start_matches('#').trim();
             }
@@ -1079,10 +1115,10 @@ impl Builder {
                     continue;
                 }
                 (
-                    compliance_id(&first, |id| {
+                    compliance_id(first, |id| {
                         self.literal_ids.contains(id) || self.arch.cross_rule_ids.contains(id)
                     }),
-                    cells.next().unwrap_or_default(),
+                    cells.next().unwrap_or_default().replace("\\|", "|"),
                 )
             } else {
                 checklist_table = None;
@@ -1139,7 +1175,12 @@ impl Builder {
             reference,
         } in std::mem::take(&mut self.references)
         {
-            let path = resolve_path(&self.arch.graph[from].target, &source, &reference);
+            let path = resolve_path(
+                &self.arch,
+                &self.arch.graph[from].target,
+                &source,
+                &reference,
+            );
             let dest = path
                 .as_deref()
                 .and_then(|path| self.arch.document_at(path))
@@ -1271,31 +1312,38 @@ impl Builder {
     }
 }
 
-/// A relative citation may climb to a sibling folder but never above its
-/// source root. Normalizing it here does not grant any filesystem access.
-fn resolve_path(target: &str, source: &str, reference: &str) -> Option<String> {
+fn resolve_path(arch: &ArchGraph, target: &str, source: &str, reference: &str) -> Option<String> {
     let reference = reference.replace('\\', "/");
     if reference.starts_with('/') {
         return None;
     }
-    let (mut parts, tail) = if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
-        (vec![], tail.strip_prefix("stack/").unwrap_or(tail))
-    } else if reference.starts_with("stack/")
-        || reference.starts_with("product/")
+    if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
+        return citation_path(vec![], tail.strip_prefix("stack/").unwrap_or(tail));
+    }
+    let relative = || citation_path(path_components(source.rsplit_once('/')?.0), &reference);
+    // A rule can have a real product/ subdirectory beside it.
+    if reference.starts_with("product/") {
+        return relative()
+            .filter(|path| arch.document_at(path).is_some())
+            .or_else(|| citation_path(vec![], &reference));
+    }
+    if reference.starts_with("stack/")
         || (!reference.starts_with('.') && reference.split('/').nth(1).is_some_and(is_content_dir))
     {
-        (
+        return citation_path(
             vec![],
             reference.strip_prefix("stack/").unwrap_or(&reference),
-        )
-    } else if reference.split('/').next().is_some_and(is_content_dir) {
-        (vec![target], reference.as_str())
-    } else {
-        (
-            path_components(source.rsplit_once('/')?.0),
-            reference.as_str(),
-        )
-    };
+        );
+    }
+    if reference.split('/').next().is_some_and(is_content_dir) {
+        return citation_path(vec![target], &reference);
+    }
+    relative()
+}
+
+/// A relative citation may climb to a sibling folder but never above its
+/// source root. Normalizing it here does not grant any filesystem access.
+fn citation_path<'a>(mut parts: Vec<&'a str>, tail: &'a str) -> Option<String> {
     for part in path_components(tail) {
         if part == ".." {
             parts.pop()?;
