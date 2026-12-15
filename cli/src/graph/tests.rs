@@ -551,6 +551,42 @@ fn derived_source_ownership_takes_precedence_over_rule_shorthand() {
 }
 
 #[test]
+fn task_pack_keeps_zero_score_contract_citations_within_two_hops() {
+    let repo = Repo::backend_and_app();
+    // A summary match scores six, exhausted after two hops.
+    repo.write(
+        "stack/app/design-rules/start.toml",
+        "must_read='middle.toml'\n[metadata]\nsummary='Inventory'",
+    );
+    repo.write(
+        "stack/app/design-rules/middle.toml",
+        "must_read='end.toml'\ndata.market='.code-generation-config/product/contracts/market.toml'",
+    );
+    repo.write(
+        "stack/app/design-rules/end.toml",
+        "data.other='.code-generation-config/product/contracts/other.toml'",
+    );
+    for name in ["app-routes", "market", "other"] {
+        repo.write(&format!("product/contracts/{name}.toml"), "");
+    }
+    let filter = TaskPackFilter {
+        task: "inventory",
+        target: Some("app"),
+        ..Default::default()
+    };
+    let pack = bounded(
+        GraphCache::default().pack(&repo.0, &filter).unwrap(),
+        DEFAULT_BYTES,
+    );
+    let contracts = pack["contracts"].as_array().unwrap();
+    assert_eq!(contracts.len(), 2, "{pack}");
+    assert_eq!(contracts[0]["path"], "product/contracts/app-routes.toml");
+    assert_eq!(contracts[0]["provenance"], "inferred");
+    assert_eq!(contracts[1]["path"], "product/contracts/market.toml");
+    assert_eq!(contracts[1]["provenance"], "declared");
+}
+
+#[test]
 fn template_data_reads_only_top_level_contract_paths() {
     let repo = Repo::backend_and_app();
     repo.write("product/contracts/market.toml", "");

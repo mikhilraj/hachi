@@ -140,8 +140,11 @@ impl Builder {
                     }
                 }
             } else {
-                // A directory reference without a selector covers its immediate templates.
-                for prefix in directory.layers(format!("{}/", directory.path)) {
+                // A product-only directory can add templates to the source's mirror.
+                for prefix in directories
+                    .iter()
+                    .flat_map(|dir| dir.layers(format!("{}/", dir.path)))
+                {
                     let members: Vec<_> = self
                         .comment_members(&prefix)
                         .filter_map(|path| self.arch.document_at(path))
@@ -223,7 +226,7 @@ impl Builder {
                 });
                 // An explicit stack directory is authoritative. A product-only
                 // folder can supply just part of a mirrored selection.
-                if direct || citation.elements.is_none() {
+                if direct {
                     break;
                 }
             } else if self.arch.registered_targets.contains(target)

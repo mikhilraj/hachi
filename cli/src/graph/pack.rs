@@ -156,8 +156,6 @@ impl ArchGraph {
         Ok((selection, terms.ranked()))
     }
 
-    // Both views of an override have identical bindings. Enqueue them together
-    // so the same score and evidence reach both, even on the last frontier.
     fn rank_document(
         &self,
         i: NodeIndex,
@@ -166,6 +164,18 @@ impl ArchGraph {
         queue: &mut VecDeque<NodeIndex>,
     ) {
         let node = &self.graph[i];
+        // Contracts are leaves. A declared citation can outrank an inferred
+        // owner from an earlier frontier without changing traversal depth.
+        if node.kind == Kind::Contract {
+            let dest = &mut ranks[i.index()];
+            let priority = |r: Rank| (r.provenance, Reverse(r.score), r.hop);
+            if dest.is_none_or(|old| priority(rank) < priority(old)) {
+                *dest = Some(rank);
+            }
+            return;
+        }
+        // Both views of an override have identical bindings. Enqueue them together
+        // so the same score and evidence reach both, even on the last frontier.
         let peer = match node.kind {
             Kind::Rule => Some(Kind::Template),
             Kind::Template => Some(Kind::Rule),
@@ -173,12 +183,13 @@ impl ArchGraph {
         }
         .filter(|_| node.path.starts_with("product/overrides/"))
         .and_then(|kind| self.index.get(&key(kind, &node.target, &node.path)));
+        let priority = |r: Rank| (r.hop, Reverse(r.score), r.provenance);
         for j in std::iter::once(i).chain(peer.copied()) {
             let dest = &mut ranks[j.index()];
             if dest.is_none() {
                 queue.push_back(j);
             }
-            if dest.is_none_or(|r| r.hop == rank.hop && rank.score > r.score) {
+            if dest.is_none_or(|old| priority(rank) < priority(old)) {
                 *dest = Some(rank);
             }
         }
@@ -356,7 +367,7 @@ impl ArchGraph {
             lists[list].push((n, rank));
         }
         if lists[3].iter().any(|(_, rank)| rank.score > 0) {
-            lists[3].retain(|(_, rank)| rank.score > 0);
+            lists[3].retain(|(_, rank)| rank.score > 0 || rank.provenance == Declared);
         }
         for list in &mut lists {
             list.sort_by_key(|(n, r)| (n.target != ARBITER, Reverse(r.score), &n.target, &n.path));

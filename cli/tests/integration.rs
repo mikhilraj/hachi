@@ -12557,7 +12557,7 @@ fn relative_comment_references_include_product_templates_and_respect_anchors() {
 }
 
 #[test]
-fn unrelated_product_directories_preserve_library_event_mirrors() {
+fn product_additions_preserve_library_event_mirrors() {
     let tmp = TempDir::new("event-mirrors");
     let repo = tmp.path();
     let product = repo.join(".code-generation-config/product");
@@ -12568,42 +12568,72 @@ fn unrelated_product_directories_preserve_library_event_mirrors() {
     let mut session = McpSession::spawn(|cmd| {
         cmd.env("HACHI_LOCAL_PATH", real_stack_root());
     });
-    let extra =
+    let nested =
         product.join("overrides/kotlin-sdk/comment-structures/domain/events/extra/record.toml");
-    let mut check = || {
-        for group in ["modules", "shared"] {
-            let code =
-                format!("kotlin-sdk/code-structures/kotlin/{group}/_template/domain/events.toml");
-            let folder = format!("kotlin-sdk/comment-structures/{group}/_template/domain/events");
-            let forward = depth_one_impact(&mut session, repo, json!({"paths":[code]}));
-            assert_eq!(forward["warnings"], json!([]));
-            let neighbors: Vec<_> = forward["declared_impacts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|hit| hit["kind"] == "template" && hit["depth"] == 1)
-                .map(|hit| hit["path"].as_str().unwrap())
-                .collect();
-            assert_eq!(
-                neighbors,
-                ["class", "file", "function", "inline-property"]
-                    .map(|name| format!("{folder}/{name}.toml"))
+    let record = "product/overrides/rust-backend/comment-structures/domain/events/record.toml";
+    let direct = repo.join(".code-generation-config").join(record);
+    let mut check = |code: &str, expected: Vec<String>| {
+        let forward = depth_one_impact(&mut session, repo, json!({"paths":[code]}));
+        assert_eq!(forward["warnings"], json!([]));
+        let neighbors: Vec<_> = forward["declared_impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|hit| hit["kind"] == "template" && hit["depth"] == 1)
+            .map(|hit| {
+                assert_eq!(hit["provenance"], "Declared");
+                hit["path"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(neighbors, expected, "{code}");
+        for path in expected {
+            let reverse = depth_one_impact(&mut session, repo, json!({"paths":[path]}));
+            assert!(
+                reverse["declared_impacts"].as_array().unwrap().contains(
+                    &json!({"kind":"template","path":code,"depth":1,"provenance":"Declared"})
+                ),
+                "missing {code} from {path}"
             );
-            let reverse = depth_one_impact(
-                &mut session,
-                repo,
-                json!({"paths":[format!("{folder}/file.toml")]}),
-            );
-            assert!(reverse["declared_impacts"].as_array().unwrap().contains(
-                &json!({"kind":"template","path":code,"depth":1,"provenance":"Declared"})
-            ));
         }
     };
-    check();
-    write_file(&extra, "[metadata]\nrule_id='event-record'");
-    check();
-    fs::remove_file(extra).unwrap();
-    check();
+    let mut check_mirrors = |present: bool| {
+        for group in ["modules", "shared"] {
+            let folder = format!("kotlin-sdk/comment-structures/{group}/_template/domain/events");
+            check(
+                &format!("kotlin-sdk/code-structures/kotlin/{group}/_template/domain/events.toml"),
+                ["class", "file", "function", "inline-property"]
+                    .map(|name| format!("{folder}/{name}.toml"))
+                    .into(),
+            );
+            let folder = format!("rust-backend/comment-structures/{group}/_template/domain/events");
+            let mut expected = Vec::new();
+            if present {
+                expected.push(record.to_owned());
+            }
+            expected.extend(
+                [
+                    "function",
+                    "impl",
+                    "inline-field",
+                    "method",
+                    "module",
+                    "struct",
+                ]
+                .map(|name| format!("{folder}/{name}.toml")),
+            );
+            check(
+                &format!("rust-backend/code-structures/rust/{group}/_template/domain/events.toml"),
+                expected,
+            );
+        }
+    };
+    check_mirrors(false);
+    write_file(&nested, "[metadata]\nrule_id='event-record'");
+    write_file(&direct, "[metadata]\nrule_id='rust-event-record'");
+    check_mirrors(true);
+    fs::remove_file(nested).unwrap();
+    fs::remove_file(direct).unwrap();
+    check_mirrors(false);
     session.finish();
 }
 
@@ -12682,29 +12712,77 @@ fn template_override_task_pack_ranks_both_roles_within_two_hops() {
     let repo = tmp.path();
     let chain = write_template_override_chain(repo);
     let mut session = McpSession::spawn(|_| {});
+    let mut check = |code_provenance: &str| {
+        let pack = tool_payload(&session.call(
+            "hachi_task_pack",
+            json!({
+                "repo_dir":repo,"task":"inventory","target":"rust-backend","max_bytes":65536
+            }),
+        ));
+        assert_eq!(pack["budget"]["truncated"], false);
+        assert_eq!(pack["warnings"], json!([]));
+        for (hop, path) in chain.into_iter().enumerate() {
+            let rule = pack["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["path"] == path)
+                .unwrap_or_else(|| panic!("missing {path} in {pack}"));
+            assert_eq!(rule["hop"], hop, "{pack}");
+            if path == chain[1] {
+                assert_eq!(rule["provenance"], code_provenance, "{pack}");
+            }
+            assert!(
+                pack["templates"].as_array().unwrap().contains(
+                    &json!({"path":path,"target":"rust-backend","provenance":rule["provenance"]})
+                ),
+                "{pack}"
+            );
+        }
+    };
+    check("derived");
+    let policy = repo.join(".code-generation-config").join(chain[0]);
+    let body = fs::read_to_string(&policy).unwrap();
+    write_file(
+        &policy,
+        &format!("{body}\n[cross_cutting]\nmust_read=['item.toml']"),
+    );
+    check("declared");
+    session.finish();
+}
+
+#[test]
+fn library_annotations_task_pack_includes_declared_market_contract() {
+    let repo = real_stack_root().join("examples/library");
+    let mut session = McpSession::spawn(|_| {});
     let pack = tool_payload(&session.call(
         "hachi_task_pack",
         json!({
-            "repo_dir":repo,"task":"inventory","target":"rust-backend","max_bytes":65536
+            "repo_dir":repo,"task":"annotations","target":"kotlin-app","max_bytes":65536
         }),
     ));
     assert_eq!(pack["budget"]["truncated"], false);
     assert_eq!(pack["warnings"], json!([]));
-    for (hop, path) in chain.into_iter().enumerate() {
-        let rule = pack["rules"]
-            .as_array()
-            .unwrap()
+    let rules = pack["rules"].as_array().unwrap();
+    let rule = |path: &str| {
+        rules
             .iter()
-            .find(|r| r["path"] == path)
-            .unwrap_or_else(|| panic!("missing {path} in {pack}"));
-        assert_eq!(rule["hop"], hop, "{pack}");
-        assert!(
-            pack["templates"].as_array().unwrap().contains(
-                &json!({"path":path,"target":"rust-backend","provenance":rule["provenance"]})
-            ),
-            "{pack}"
-        );
-    }
+            .find(|item| item["path"] == path)
+            .unwrap_or_else(|| panic!("missing {path}"))
+    };
+    let annotations = rule("kotlin-app/design-rules/designsystem/annotations.toml");
+    let localization = rule("kotlin-app/design-rules/_cross_cutting/localization.toml");
+    assert_eq!(annotations["hop"], 0);
+    assert_eq!(localization["hop"], 1);
+    assert_eq!(localization["provenance"], "declared");
+    let contracts = pack["contracts"].as_array().unwrap();
+    assert!(
+        contracts
+            .iter()
+            .any(|item| item["path"] == "product/contracts/market.toml"
+                && item["provenance"] == "declared"),
+        "{contracts:?}"
+    );
     session.finish();
 }
 
