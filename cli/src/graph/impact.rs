@@ -16,7 +16,7 @@ struct Traversal {
     // A weaker path may have enough depth left to reach additional nodes.
     visited: BTreeMap<(NodeIndex, &'static str, EdgeProvenance), usize>,
     queue: VecDeque<(NodeIndex, &'static str, EdgeProvenance, usize)>,
-    checklist_owners: BTreeSet<NodeIndex>,
+    unexpanded_owners: BTreeSet<NodeIndex>,
 }
 
 impl Traversal {
@@ -76,9 +76,9 @@ impl Traversal {
     }
 
     fn write(mut self, arch: &ArchGraph, out: &mut Output) {
-        // A checklist identifies its owner, but only its rows lead to rules.
-        // Expanding from the owner would pull in unrelated rules and targets.
-        for owner in self.checklist_owners {
+        // Checklists and filtered documents identify an owner without
+        // selecting the owner's unrelated rules and targets.
+        for owner in self.unexpanded_owners {
             self.visited.entry((owner, "owner", Derived)).or_insert(1);
         }
         // Map order puts the strongest reachable provenance first for each role.
@@ -218,7 +218,7 @@ impl GraphCache {
             if let Some(i) = owner.document {
                 walk.visit(i, "", Declared, 0);
             } else if let Some(checklist) = owner.checklist {
-                walk.checklist_owners.insert(checklist.owner);
+                walk.unexpanded_owners.insert(checklist.owner);
                 for &row in &checklist.rows {
                     walk.visit(row, "", Declared, 0);
                 }
@@ -226,7 +226,12 @@ impl GraphCache {
                 out.push("warnings", json!(format!("No active target owns {path}")));
             } else {
                 for (t, p) in owner.targets {
-                    walk.visit(arch.index[&key(Kind::Target, t, "")], "owner", p, 1);
+                    let target = arch.index[&key(Kind::Target, t, "")];
+                    if owner.filtered {
+                        walk.unexpanded_owners.insert(target);
+                    } else {
+                        walk.visit(target, "owner", p, 1);
+                    }
                 }
             }
         }

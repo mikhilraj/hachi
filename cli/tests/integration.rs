@@ -12885,6 +12885,63 @@ fn filtered_architecture_documents_never_cover_source_changes() {
 }
 
 #[test]
+fn vendored_configuration_never_covers_contract_source_changes() {
+    let tmp = TempDir::new("vendored-config");
+    let repo = tmp.path();
+    let cfg = repo.join(".code-generation-config");
+    write_file(
+        &cfg.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.rust-backend]\nroots=['.code-generation-config/']",
+    );
+    write_file(
+        &cfg.join("product/product.toml"),
+        "[targets]\nactive=['rust-backend']",
+    );
+    init_review_repo(repo);
+    let base = review_revision(repo, None);
+    let paths = [
+        "stack/templates/onboarding.toml",
+        "stack/_blueprints/_cross_target.md",
+        "stack/STACK.md",
+        "stack/scripts/check_config.py",
+    ];
+    for path in paths {
+        write_file(&cfg.join(path), "");
+    }
+    write_file(
+        &cfg.join("product/contracts/wire.toml"),
+        "producer='rust-backend'",
+    );
+    let mut session = McpSession::spawn(|_| {});
+    let local = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
+    review_revision(repo, Some(&base));
+    let branch = tool_payload(&session.call(
+        "hachi_review_diff",
+        json!({"repo_dir":repo,"base_ref":base}),
+    ));
+    for review in [local, branch] {
+        let files = review["changed_files"].as_array().unwrap();
+        for path in paths {
+            let path = format!(".code-generation-config/{path}");
+            let file = files.iter().find(|f| f["path"] == path).unwrap();
+            assert_eq!(file["targets"], json!([]), "{review}");
+        }
+        assert_eq!(review["findings"].as_array().unwrap().len(), 1, "{review}");
+        assert_eq!(
+            review["findings"][0]["code"], "contract_without_target_changes",
+            "{review}"
+        );
+        assert!(
+            review["findings"][0]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("in rust-backend")
+        );
+    }
+    session.finish();
+}
+
+#[test]
 fn custom_stack_source_paths_keep_declared_ownership_and_cover_contracts() {
     let tmp = TempDir::new("stack-source");
     let repo = tmp.path();

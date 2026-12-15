@@ -845,23 +845,28 @@ fn same_path_override_keeps_a_single_rule_only_for_matching_ids_and_bindings() {
 }
 
 #[test]
-fn product_citations_prefer_siblings_and_fall_back_to_root_overrides() {
+fn citations_prefer_siblings_and_fall_back_to_shorthand_roots() {
     let repo = Repo::backend_and_app();
     let rule = "_cross_target/design-rules/index.toml";
-    let sibling = "_cross_target/design-rules/product/feature-scope.toml";
+    let siblings = [
+        "product/feature-scope.toml",
+        "stack/feature-scope.toml",
+        "design-rules/feature-scope.toml",
+        "nested/design-rules/feature-scope.toml",
+        "app/design-rules/item.toml",
+        "product/overrides/app/design-rules/shadowed.toml",
+    ];
     let fallback = "product/overrides/app/design-rules/local.toml";
-    let shadowed = "product/overrides/app/design-rules/shadowed.toml";
-    let nested = format!("_cross_target/design-rules/{shadowed}");
     repo.write(
         &format!("stack/{rule}"),
-        &format!("must_read=['product/feature-scope.toml','{fallback}','{shadowed}']"),
+        &format!("must_read=['{}','{fallback}']", siblings.join("','")),
     );
-    for path in [sibling, &nested] {
-        repo.write(&format!("stack/{path}"), "");
+    for path in siblings {
+        repo.write(&format!("stack/_cross_target/design-rules/{path}"), "");
     }
-    for path in [fallback, shadowed] {
-        repo.write(path, "");
-    }
+    repo.write(fallback, "");
+    repo.write("product/overrides/app/design-rules/shadowed.toml", "");
+    repo.write("stack/app/design-rules/item.toml", "");
     let cache = GraphCache::default();
     let filter = ImpactFilter {
         rule: Some(rule),
@@ -873,9 +878,85 @@ fn product_citations_prefer_siblings_and_fall_back_to_root_overrides() {
     );
     assert_eq!(result["warnings"], json!([]));
     let rules = result["affected_rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 4, "{result}");
-    for path in [rule, sibling, &nested, fallback] {
+    assert_eq!(rules.len(), siblings.len() + 2, "{result}");
+    for path in [rule, fallback] {
         assert!(rules.iter().any(|r| r["path"] == path), "{result}");
+    }
+    for sibling in siblings {
+        let path = format!("_cross_target/design-rules/{sibling}");
+        assert!(rules.iter().any(|r| r["path"] == path), "{result}");
+    }
+}
+
+#[test]
+fn citations_to_inactive_rules_resolve_without_traversal() {
+    let repo = Repo::backend_and_app();
+    repo.write("product/product.toml", "[targets]\nactive=['rust-backend']");
+    let dir = "_cross_target/design-rules/contracts";
+    let rule = format!("{dir}/error-code-registry.toml");
+    repo.write(
+        &format!("stack/{rule}"),
+        &format!(
+            "must_read=['.code-generation-config/stack/{dir}/c-abi-contract.toml']\ninherit_from='uniffi-contract.toml'"
+        ),
+    );
+    for name in ["c-abi-contract", "uniffi-contract"] {
+        repo.write(
+            &format!("stack/{dir}/{name}.toml"),
+            "[metadata]\nbinds=['rust-sdk']",
+        );
+    }
+    let cache = GraphCache::default();
+    let review = bounded(
+        cache
+            .check_file(
+                &repo.0,
+                &format!(".code-generation-config/stack/{rule}"),
+                DEFAULT_BYTES,
+            )
+            .unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(review["warnings"], json!([]));
+    assert_eq!(review["findings"], json!([]));
+    assert_eq!(review["rules"][0]["path"], rule);
+    let filter = ImpactFilter {
+        rule: Some(&rule),
+        ..Default::default()
+    };
+    let impact = bounded(
+        cache.impact(&repo.0, &filter, 4, DEFAULT_BYTES).unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(
+        impact["affected_rules"],
+        json!([{"path": rule, "provenance": "Declared"}])
+    );
+}
+
+#[test]
+fn filtered_rule_paths_report_only_the_owner_without_expanding_it() {
+    let repo = Repo::backend_and_app();
+    repo.write("stack/_cross_target/design-rules/other.toml", "");
+    let path = "stack/_cross_target/design-rules/desktop.toml";
+    repo.write(path, "[metadata]\nbinds=['desktop']");
+    let physical = format!(".code-generation-config/{path}");
+    let cache = GraphCache::default();
+    for selected in [physical.as_str(), path] {
+        let filter = ImpactFilter {
+            paths: &[selected],
+            ..Default::default()
+        };
+        let impact = bounded(
+            cache.impact(&repo.0, &filter, 4, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(
+            impact["affected_targets"],
+            json!([{"target": ARBITER, "role": "owner", "provenance": "Derived"}])
+        );
+        assert_eq!(impact["affected_rules"], json!([]));
+        assert_eq!(impact["warnings"], json!([]));
     }
 }
 
@@ -1176,6 +1257,7 @@ fn product_overrides_govern_checks_in_every_rule_folder() {
         "folder-structures",
         "code-structures",
         "comment-structures",
+        CHECKLIST,
     ] {
         let repo = Repo::backend_and_app();
         let rule = format!("product/overrides/_cross_target/{folder}/nested/policy.toml");
@@ -1213,6 +1295,50 @@ fn product_overrides_govern_checks_in_every_rule_folder() {
         assert_eq!(
             graph.graph[graph.document_at(&rule).unwrap()].kind,
             Kind::Rule
+        );
+    }
+}
+
+#[test]
+fn template_governance_requires_a_shared_active_binding() {
+    let repo = Repo::backend_and_app();
+    let folder = "product/overrides/_cross_target/code-structures";
+    let audit = format!("{folder}/audit.toml");
+    let mobile = format!("{folder}/mobile.toml");
+    for (path, id, target) in [
+        (&audit, "audit", "rust-backend"),
+        (&mobile, "mobile", "app"),
+    ] {
+        repo.write(
+            path,
+            &format!(
+                "[metadata]\nrule_id='{id}'\ncategory='logging'\nbinds=['{target}','inactive']"
+            ),
+        );
+    }
+    let cache = GraphCache::default();
+    let filter = ImpactFilter {
+        rule: Some(&audit),
+        ..Default::default()
+    };
+    for depth in 1..=3 {
+        let impact = bounded(
+            cache
+                .impact(&repo.0, &filter, depth, DEFAULT_BYTES)
+                .unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(
+            impact["affected_templates"],
+            json!([{"path":audit,"provenance":"Derived"}])
+        );
+        assert_eq!(
+            impact["affected_rules"],
+            json!([{"path":audit,"provenance":"Declared"}])
+        );
+        assert_eq!(
+            impact["affected_targets"],
+            json!([{"target":"rust-backend","role":"governed","provenance":"Declared"}])
         );
     }
 }

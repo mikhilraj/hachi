@@ -36,12 +36,17 @@ fn is_contract(path: &str) -> bool {
         .is_some_and(|name| !name.contains('/') && is_toml(name))
 }
 
+fn is_reserved_config(path: &str) -> bool {
+    path.starts_with(".code-generation-config/")
+}
+
 #[derive(Default)]
 pub(super) struct Ownership<'a> {
     pub(super) targets: BTreeMap<&'a str, EdgeProvenance>,
     pub(super) layer: Option<&'a str>,
     inferred_layer: bool,
     pub(super) document: Option<NodeIndex>,
+    pub(super) filtered: bool,
     pub(super) checklist: Option<&'a Checklist>,
     contract: bool,
 }
@@ -169,7 +174,11 @@ impl ArchGraph {
         }
         if !exists {
             let owner = self.document_ownership(self.reference_path(path));
-            if owner.document.is_some() || owner.checklist.is_some() || owner.contract {
+            if owner.document.is_some()
+                || owner.filtered
+                || owner.checklist.is_some()
+                || owner.contract
+            {
                 return owner;
             }
         }
@@ -186,6 +195,7 @@ impl ArchGraph {
         }
         let mut result = Ownership {
             document: self.document_at(path),
+            filtered: self.filtered_documents.contains(path),
             contract: is_contract(path),
             ..Default::default()
         };
@@ -219,6 +229,10 @@ impl ArchGraph {
 
     fn source_ownership(&self, path: &str) -> Ownership<'_> {
         let mut result = Ownership::default();
+        // Registry roots never cover the reserved configuration tree.
+        if is_reserved_config(path) {
+            return result;
+        }
         let matches = |root: &str| {
             path == root.trim_end_matches('/') || root.ends_with('/') && path.starts_with(root)
         };
@@ -352,7 +366,7 @@ impl<'a> Review<'a> {
             } else {
                 self.missing_contracts.push(path);
             }
-        } else if document_path.is_none() {
+        } else if document_path.is_none() && !is_reserved_config(path) {
             for (&target, &provenance) in &owner.targets {
                 let changes = self.sources.entry(target).or_default();
                 changes.confirmed |= matches!(provenance, Declared | Derived);

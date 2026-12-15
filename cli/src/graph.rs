@@ -201,6 +201,13 @@ struct GraphNode {
 }
 
 impl GraphNode {
+    // Nodes retain only active bindings. An empty list is unrestricted.
+    fn shares_scope_with(&self, other: &Self) -> bool {
+        self.binds.is_empty()
+            || other.binds.is_empty()
+            || self.binds.iter().any(|t| other.binds.contains(t))
+    }
+
     fn applies_to(&self, targets: &BTreeSet<&str>) -> bool {
         targets.contains(self.target.as_str())
             && (self.binds.is_empty()
@@ -282,6 +289,8 @@ pub(crate) struct ArchGraph {
     registered_targets: BTreeSet<String>,
     inactive_roots: Vec<String>,
     rule_aliases: BTreeMap<String, NodeIndex>,
+    // These paths resolve citations but have no traversable node.
+    filtered_documents: BTreeSet<String>,
     checklists: BTreeMap<String, Checklist>,
     // Includes filtered rules so their checks cannot become standalone guidance.
     cross_rule_ids: BTreeSet<String>,
@@ -515,6 +524,7 @@ impl ArchGraph {
                 registered_targets: BTreeSet::new(),
                 inactive_roots: Vec::new(),
                 rule_aliases: BTreeMap::new(),
+                filtered_documents: BTreeSet::new(),
                 checklists: BTreeMap::new(),
                 cross_rule_ids: BTreeSet::new(),
                 contract_ids: BTreeMap::new(),
@@ -581,13 +591,15 @@ impl ArchGraph {
                 }
             }
             if let Some(app) = &ctx.app {
-                builder.scan(
-                    watch,
-                    app,
-                    &format!("product/overrides/{t}/folder-structures"),
-                    t,
-                    Kind::Rule,
-                )?;
+                for folder in ["folder-structures", CHECKLIST] {
+                    builder.scan(
+                        watch,
+                        app,
+                        &format!("product/overrides/{t}/{folder}"),
+                        t,
+                        Kind::Rule,
+                    )?;
+                }
             }
             builder.scan(
                 watch,
@@ -884,7 +896,9 @@ impl Builder {
                 self.budget.insert(&mut self.literal_ids, node.id.clone())?;
             }
             if !binds.applies(&active) {
-                return Ok(());
+                return self
+                    .budget
+                    .insert(&mut self.arch.filtered_documents, path.into());
             }
             node.binds = binds
                 .active_targets(&active)
@@ -1181,6 +1195,12 @@ impl Builder {
                 &source,
                 &reference,
             );
+            if path
+                .as_deref()
+                .is_some_and(|p| self.arch.filtered_documents.contains(p))
+            {
+                continue;
+            }
             let dest = path
                 .as_deref()
                 .and_then(|path| self.arch.document_at(path))
@@ -1271,9 +1291,10 @@ impl Builder {
                     }
                     self.budget.charge(category.len())?;
                     self.arch.graph[i].category = category;
-                } else if !rule.layer.is_empty()
-                    && !dest.layer.is_empty()
-                    && rule.layer != dest.layer
+                } else if !rule.shares_scope_with(dest)
+                    || (!rule.layer.is_empty()
+                        && !dest.layer.is_empty()
+                        && rule.layer != dest.layer)
                 {
                     continue;
                 }
@@ -1320,14 +1341,14 @@ fn resolve_path(arch: &ArchGraph, target: &str, source: &str, reference: &str) -
     if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
         return citation_path(vec![], tail.strip_prefix("stack/").unwrap_or(tail));
     }
-    let relative = || citation_path(path_components(source.rsplit_once('/')?.0), &reference);
-    // A rule can have a real product/ subdirectory beside it.
-    if reference.starts_with("product/") {
-        return relative()
-            .filter(|path| arch.document_at(path).is_some())
-            .or_else(|| citation_path(vec![], &reference));
+    let relative = citation_path(path_components(source.rsplit_once('/')?.0), &reference);
+    if let Some(path) = &relative
+        && (arch.filtered_documents.contains(path) || arch.document_at(path).is_some())
+    {
+        return relative;
     }
-    if reference.starts_with("stack/")
+    if reference.starts_with("product/")
+        || reference.starts_with("stack/")
         || (!reference.starts_with('.') && reference.split('/').nth(1).is_some_and(is_content_dir))
     {
         return citation_path(
@@ -1338,7 +1359,7 @@ fn resolve_path(arch: &ArchGraph, target: &str, source: &str, reference: &str) -
     if reference.split('/').next().is_some_and(is_content_dir) {
         return citation_path(vec![target], &reference);
     }
-    relative()
+    relative
 }
 
 /// A relative citation may climb to a sibling folder but never above its
