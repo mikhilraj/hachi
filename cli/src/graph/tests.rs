@@ -1011,12 +1011,16 @@ fn checklist_ids_prefer_declared_underscores_and_strip_code_span_annotations() {
 | _shared_ | Verify isolation |
 | **_shared_** | Verify isolation |
 | `_shared_` | Verify isolation |
-| `audit (parity)` | Verify isolation |",
+| `audit (parity)` | Verify isolation |
+| audit (prod \\| staging) | Verify isolation \\| logging | Extra |
+| **audit** (read \\| write) | Verify isolation |
+| _audit (parity)_ | Verify isolation |
+| __audit (parity)__ | Verify isolation |",
     );
     let cache = GraphCache::default();
     let graph = cache.snapshot(&repo.0).unwrap();
     for (target, file, count) in [
-        ("rust-backend", "backend/main.rs", 4),
+        ("rust-backend", "backend/main.rs", 8),
         ("app", "android/main.kt", 0),
     ] {
         assert_eq!(
@@ -1042,7 +1046,20 @@ fn checklist_ids_prefer_declared_underscores_and_strip_code_span_annotations() {
                     .map(|row| row["rule_id"].as_str().unwrap())
                     .collect();
                 ids.sort();
-                assert_eq!(ids, ["_shared_", "_shared_", "_shared_", "audit"]);
+                assert_eq!(
+                    ids,
+                    [
+                        "_shared_", "_shared_", "_shared_", "audit", "audit", "audit", "audit",
+                        "audit"
+                    ]
+                );
+                assert!(
+                    result["compliance"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["summary"] == "Verify isolation | logging")
+                );
             }
         }
     }
@@ -1059,6 +1076,99 @@ fn checklist_ids_prefer_declared_underscores_and_strip_code_span_annotations() {
     for path in [rule, "_cross_target/design-rules/audit.toml"] {
         assert!(rules.iter().any(|r| r["path"] == path));
     }
+}
+
+#[test]
+fn target_checklist_prefers_local_ids_then_applicable_shared_rules() {
+    let repo = Repo::backend_and_app();
+    repo.write(
+        "stack/app/design-rules/local.toml",
+        "[metadata]\ncategory='audit'",
+    );
+    let audit = "stack/_cross_target/design-rules/audit.toml";
+    repo.write(audit, "[metadata]\nbinds=['app','rust-backend']");
+    for (id, target) in [
+        ("_shared_", "app"),
+        ("local", "app"),
+        ("backend", "rust-backend"),
+        ("disabled", "inactive"),
+    ] {
+        repo.write(
+            &format!("stack/_cross_target/design-rules/{id}.toml"),
+            &format!("[metadata]\nbinds=['{target}']"),
+        );
+    }
+    let checklist = "product/compliance/app.md";
+    repo.write(
+        checklist,
+        "| Rule ID | Test |
+|---|---|
+| audit | Shared check |
+| **_shared_** | Shared literal |
+| local | Local check |
+| backend | Other target |
+| disabled | Inactive target |",
+    );
+    let cache = GraphCache::default();
+    let filter = ImpactFilter {
+        paths: &[checklist],
+        ..Default::default()
+    };
+    let impact = bounded(
+        cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(
+        impact["affected_rules"],
+        json!([
+            {"path":"_cross_target/design-rules/_shared_.toml","provenance":"Derived"},
+            {"path":"_cross_target/design-rules/audit.toml","provenance":"Derived"},
+            {"path":"app/design-rules/local.toml","provenance":"Derived"}
+        ])
+    );
+    let review = bounded(
+        cache
+            .check_file(
+                &repo.0,
+                &format!(".code-generation-config/{checklist}"),
+                DEFAULT_BYTES,
+            )
+            .unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(
+        review["compliance"].as_array().unwrap().len(),
+        3,
+        "{review}"
+    );
+    assert_eq!(review["rules"].as_array().unwrap().len(), 3, "{review}");
+    for (files, targets) in [
+        (vec![checklist], json!([ARBITER, "app"])),
+        (
+            vec![checklist, audit],
+            json!([ARBITER, "app", "rust-backend"]),
+        ),
+        (
+            vec![audit, checklist],
+            json!([ARBITER, "app", "rust-backend"]),
+        ),
+    ] {
+        let filter = TaskPackFilter {
+            task: "review",
+            files: &files,
+            ..Default::default()
+        };
+        let pack = bounded(cache.pack(&repo.0, &filter).unwrap(), DEFAULT_BYTES);
+        assert_eq!(pack["targets"], targets, "{pack}");
+    }
+    assert_eq!(
+        cache
+            .snapshot(&repo.0)
+            .unwrap()
+            .target_resource("app")
+            .unwrap()["compliance_count"],
+        3
+    );
 }
 
 #[test]

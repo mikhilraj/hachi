@@ -78,11 +78,11 @@ impl GraphCache {
             None => crate::cache::resolve_stack_read_only(&discover_repo_root(repo_dir)?)?,
         };
         let repo = &resolved.repo_root;
+        let root = Dir::open(repo)?;
         let mut files = Vec::new();
         for file in filter.files {
             check_cancelled()?;
-            safe_join_under(repo, file)?;
-            files.push(path_components(&normalize_relative_input(file)?).join("/"));
+            files.push(review::checked_path(&root, file)?);
         }
         let (graph, hit) = self.load(&resolved)?;
         graph.pack(filter, &files, hit)
@@ -256,8 +256,8 @@ enum Relation {
     Governs,
     Produces,
     Consumes,
-    // A prefix is a property of its owner, not a sixth kind of node.
-    OwnsPath { prefix: String, layer: String },
+    // A trailing slash denotes a directory. Other roots name exact files.
+    OwnsPath { root: String, layer: String },
 }
 
 #[derive(Debug)]
@@ -279,9 +279,11 @@ pub(crate) struct ArchGraph {
     repo_dir: String,
     app_prefix: Option<String>,
     stack_prefix: Option<String>,
+    inactive_roots: Vec<String>,
     rule_aliases: BTreeMap<String, NodeIndex>,
     checklists: BTreeMap<String, Checklist>,
-    inactive_cross_rules: BTreeSet<String>,
+    // Includes filtered rules so their checks cannot become standalone guidance.
+    cross_rule_ids: BTreeSet<String>,
     contract_ids: BTreeMap<String, NodeIndex>,
     contract_resources: OnceLock<BTreeMap<String, NodeIndex>>,
     inherit_cycles: usize,
@@ -356,17 +358,30 @@ fn compact(text: &str) -> String {
     value
 }
 
-fn compliance_id(cell: &str, literal_ids: &BTreeSet<String>) -> String {
+fn markdown_cells(row: &str) -> impl Iterator<Item = String> {
+    let mut escaped = false;
+    row.split(move |c| {
+        let separator = c == '|' && !escaped;
+        escaped = c == '\\';
+        separator
+    })
+    .map(|cell| cell.trim().replace("\\|", "|"))
+}
+
+fn compliance_id(cell: &str, declared: impl Fn(&str) -> bool) -> String {
     let text = cell.replace(['`', '*'], "");
     let mut id = text.trim();
-    if id.ends_with(')')
-        && let Some((name, _)) = id.split_once('(')
-    {
-        id = name.trim_end();
-    }
-    // Underscores can be part of a declared ID, including an inactive rule.
-    while let Some(inner) = id.strip_prefix('_').and_then(|s| s.strip_suffix('_')) {
-        if literal_ids.contains(id) {
+    loop {
+        if id.ends_with(')')
+            && let Some((name, _)) = id.split_once('(')
+        {
+            id = name.trim_end();
+        }
+        // Emphasis can wrap the annotation or the ID alone.
+        let Some(inner) = id.strip_prefix('_').and_then(|s| s.strip_suffix('_')) else {
+            break;
+        };
+        if declared(id) {
             break;
         }
         id = inner.trim();
@@ -413,9 +428,7 @@ impl ArchGraph {
         }
         let mut parents = self.governing_rules(i).peekable();
         if parents.peek().is_none() {
-            // Unlinked checks apply to their owner, except when every governing
-            // cross-target rule was filtered out during compilation.
-            return node.target != ARBITER || !self.inactive_cross_rules.contains(&node.id);
+            return !self.cross_rule_ids.contains(&node.id);
         }
         parents.any(|rule| {
             applies(rule) && (selection.nodes.contains(&rule) || relevant(&self.graph[rule]))
@@ -479,7 +492,8 @@ impl ArchGraph {
             load_product_scope(ctx, true, &mut budget)?
         };
         let mut targets = scope.active_targets.clone();
-        targets.sort();
+        // Shared literal IDs must be known before normalizing local checklists.
+        targets.sort_by(|a, b| (a != ARBITER, a).cmp(&(b != ARBITER, b)));
         let mut builder = Builder {
             arch: Self {
                 graph: DiGraph::new(),
@@ -489,9 +503,10 @@ impl ArchGraph {
                 repo_dir: ctx.resolved.repo_root.to_string_lossy().into_owned(),
                 app_prefix: repo_prefix(&ctx.resolved.repo_root, &ctx.resolved.app_root),
                 stack_prefix: stack_prefix(&ctx.resolved)?,
+                inactive_roots: Vec::new(),
                 rule_aliases: BTreeMap::new(),
                 checklists: BTreeMap::new(),
-                inactive_cross_rules: BTreeSet::new(),
+                cross_rule_ids: BTreeSet::new(),
                 contract_ids: BTreeMap::new(),
                 contract_resources: OnceLock::new(),
                 inherit_cycles: 0,
@@ -507,6 +522,23 @@ impl ArchGraph {
         for t in &targets {
             builder.node(GraphNode::new(Kind::Target, t, ""))?;
         }
+        if let Some(registry) = roots
+            .as_ref()
+            .and_then(|doc| doc.get("targets"))
+            .and_then(toml::Value::as_table)
+        {
+            for (target, row) in registry {
+                check_cancelled()?;
+                if valid_target_identifier(target)
+                    && !aliases_arbiter(target)
+                    && row
+                        .get("status")
+                        .is_none_or(|s| matches!(s.as_str(), Some("active" | "later")))
+                {
+                    builder.ownership(builder.target(target), target, row)?;
+                }
+            }
+        }
         let arbiter = builder.target(ARBITER).unwrap();
         for t in &targets {
             check_cancelled()?;
@@ -515,12 +547,12 @@ impl ArchGraph {
             if t != ARBITER {
                 builder.edge(arbiter, owner, Relation::AppliesTo, Declared)?;
             }
-            for doc in [&roots, &manifest, &product].into_iter().flatten() {
+            for doc in [&manifest, &product].into_iter().flatten() {
                 if let Some(row) = doc.get("targets").and_then(|v| v.get(t)) {
-                    builder.ownership(owner, t, row)?;
+                    builder.ownership(Some(owner), t, row)?;
                 }
             }
-            builder.owns(owner, t.clone(), String::new(), Inferred)?;
+            builder.owns(owner, format!("{t}/"), String::new(), Inferred)?;
             for (root, base) in [
                 (Some(&ctx.stack), t.clone()),
                 (ctx.app.as_ref(), format!("product/overrides/{t}")),
@@ -650,20 +682,20 @@ impl Builder {
     fn owns(
         &mut self,
         owner: NodeIndex,
-        prefix: String,
+        root: String,
         layer: String,
         provenance: EdgeProvenance,
     ) -> Result<()> {
-        self.budget.charge(prefix.len() + layer.len())?;
-        self.edge(
-            owner,
-            owner,
-            Relation::OwnsPath { prefix, layer },
-            provenance,
-        )
+        self.budget.charge(root.len() + layer.len())?;
+        self.edge(owner, owner, Relation::OwnsPath { root, layer }, provenance)
     }
 
-    fn ownership(&mut self, owner: NodeIndex, target: &str, row: &toml::Value) -> Result<()> {
+    fn ownership(
+        &mut self,
+        owner: Option<NodeIndex>,
+        target: &str,
+        row: &toml::Value,
+    ) -> Result<()> {
         for root in strings(row.get("roots")) {
             let Ok(normal) = normalize_relative_input(root) else {
                 self.warnings.push(
@@ -672,11 +704,23 @@ impl Builder {
                 )?;
                 continue;
             };
-            let prefix = path_components(&normal).join("/");
+            let mut prefix = path_components(&normal).join("/");
             if prefix.is_empty() {
                 continue;
             }
+            if normal.ends_with('/') {
+                prefix.push('/');
+            }
+            let Some(owner) = owner else {
+                self.budget
+                    .charge(prefix.len() + std::mem::size_of::<String>())?;
+                self.arch.inactive_roots.push(prefix);
+                continue;
+            };
             self.owns(owner, prefix.clone(), String::new(), Declared)?;
+            let Some(prefix) = prefix.strip_suffix('/') else {
+                continue;
+            };
             // Registry roots and the product's module layers together identify
             // more specific prefixes than the target-wide default.
             for i in 0..self.arch.scope.modules.len() {
@@ -698,7 +742,7 @@ impl Builder {
                     } else {
                         format!("{base}/{layer}")
                     };
-                    self.owns(owner, path, layer, Derived)?;
+                    self.owns(owner, format!("{path}/"), layer, Derived)?;
                 }
             }
         }
@@ -803,15 +847,14 @@ impl Builder {
                 .map(String::as_str)
                 .collect();
             node.id = effective_rule_id_from_toml(doc, &stem).1;
-            if node.id.starts_with('_') && node.id.ends_with('_') {
+            if target == ARBITER {
+                self.budget
+                    .insert(&mut self.arch.cross_rule_ids, node.id.clone())?;
+            } else if node.id.starts_with('_') && node.id.ends_with('_') {
                 self.budget.charge(node.id.len())?;
                 self.literal_ids.insert(node.id.clone());
             }
             if !binds.applies(&active) {
-                if target == ARBITER {
-                    self.budget.charge(node.id.len())?;
-                    self.arch.inactive_cross_rules.insert(node.id);
-                }
                 return Ok(());
             }
             node.binds = binds
@@ -1020,7 +1063,7 @@ impl Builder {
                 heading = line.trim_start_matches('#').trim();
             }
             let (id, summary) = if let Some(row) = line.strip_prefix('|') {
-                let mut cells = row.split('|').map(str::trim);
+                let mut cells = markdown_cells(row);
                 let first = cells.next().unwrap_or_default();
                 // Only the first row of a table can identify a checklist.
                 let Some(checklist) = checklist_table else {
@@ -1036,7 +1079,9 @@ impl Builder {
                     continue;
                 }
                 (
-                    compliance_id(first, &self.literal_ids),
+                    compliance_id(&first, |id| {
+                        self.literal_ids.contains(id) || self.arch.cross_rule_ids.contains(id)
+                    }),
                     cells.next().unwrap_or_default(),
                 )
             } else {
@@ -1047,7 +1092,7 @@ impl Builder {
                 else {
                     continue;
                 };
-                (String::new(), item)
+                (String::new(), item.to_owned())
             };
             if id.is_empty() && summary.is_empty() {
                 continue;
@@ -1055,7 +1100,7 @@ impl Builder {
             let mut node =
                 GraphNode::new(Kind::ChecklistRow, target, &format!("{path}#L{}", i + 1));
             node.id = id;
-            node.summary = compact(summary);
+            node.summary = compact(&summary);
             node.category = compact(heading);
             rows.push(self.node(node)?);
         }
@@ -1150,7 +1195,16 @@ impl Builder {
             } else {
                 &n.category
             };
-            let Some(matched) = rules.get(&(n.target.clone(), name.clone())) else {
+            // Categories may select templates, but only a local ID can shadow a shared ID.
+            let mut matched = rules.get(&(n.target.clone(), name.clone()));
+            if row && n.target != ARBITER && self.arch.cross_rule_ids.contains(name) {
+                let local_id = matched
+                    .is_some_and(|indices| indices.iter().any(|&j| self.arch.graph[j].id == *name));
+                if !local_id {
+                    matched = rules.get(&(ARBITER.to_owned(), name.clone()));
+                }
+            }
+            let Some(matched) = matched else {
                 continue;
             };
             let mut prev = None;
@@ -1161,23 +1215,26 @@ impl Builder {
                 prev = Some(j);
                 let rule = &self.arch.graph[j];
                 let dest = &self.arch.graph[i];
-                if row && rule.id != dest.id
-                    || !row
-                        && !rule.layer.is_empty()
-                        && !dest.layer.is_empty()
-                        && rule.layer != dest.layer
-                {
-                    continue;
-                }
                 if row {
+                    let shared = rule.target != dest.target;
+                    if rule.id != dest.id
+                        || shared && !rule.binds.is_empty() && !rule.binds.contains(&dest.target)
+                    {
+                        continue;
+                    }
                     let category = rule.category.clone();
-                    if rule.summary == rule.id && !dest.summary.is_empty() {
+                    if !shared && rule.summary == rule.id && !dest.summary.is_empty() {
                         let summary = dest.summary.clone();
                         self.budget.charge(summary.len())?;
                         self.arch.graph[j].summary = summary;
                     }
                     self.budget.charge(category.len())?;
                     self.arch.graph[i].category = category;
+                } else if !rule.layer.is_empty()
+                    && !dest.layer.is_empty()
+                    && rule.layer != dest.layer
+                {
+                    continue;
                 }
                 self.edge(j, i, Relation::Governs, Derived)?;
             }

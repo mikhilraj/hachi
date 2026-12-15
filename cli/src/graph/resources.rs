@@ -93,8 +93,8 @@ impl ArchGraph {
             .graph
             .edges(owner)
             .filter_map(|edge| match &edge.weight().relation {
-                Relation::OwnsPath { prefix, .. } if edge.weight().provenance == Declared => {
-                    Some(prefix)
+                Relation::OwnsPath { root, .. } if edge.weight().provenance == Declared => {
+                    Some(root.trim_end_matches('/'))
                 }
                 _ => None,
             })

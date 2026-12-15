@@ -66,7 +66,13 @@ impl<'a> Selection<'a> {
             for &row in &checklist.rows {
                 if self.nodes.insert(row) {
                     for rule in arch.governing_rules(row) {
-                        self.add_rule(arch, rule);
+                        if arch.graph[row].target == ARBITER {
+                            self.add_rule(arch, rule);
+                        } else {
+                            // A local checklist selects its shared rules without
+                            // selecting every other target those rules govern.
+                            self.nodes.insert(rule);
+                        }
                     }
                 }
             }
@@ -74,14 +80,13 @@ impl<'a> Selection<'a> {
     }
 
     fn add_rule(&mut self, arch: &'a ArchGraph, rule: NodeIndex) {
-        if self.nodes.insert(rule) {
-            self.targets.extend(
-                arch.graph
-                    .edges(rule)
-                    .filter(|e| e.weight().relation == Relation::AppliesTo)
-                    .map(|e| arch.graph[e.target()].target.as_str()),
-            );
-        }
+        self.nodes.insert(rule);
+        self.targets.extend(
+            arch.graph
+                .edges(rule)
+                .filter(|e| e.weight().relation == Relation::AppliesTo)
+                .map(|e| arch.graph[e.target()].target.as_str()),
+        );
     }
 }
 
@@ -104,17 +109,14 @@ impl ArchGraph {
     // A physical path must be under the root that supplied that kind of document.
     fn physical_document_path<'p>(&self, path: &'p str) -> Option<&'p str> {
         if let Some(relative) = under_root(path, self.app_prefix.as_deref())
-            && let Some(product) = relative.strip_prefix("product/")
-            && matches!(
-                product.split('/').next(),
-                Some("contracts" | "compliance" | "overrides")
-            )
+            && (relative.starts_with("product/") || relative == "hachi.toml")
         {
             return Some(relative);
         }
         let relative = under_root(path, self.stack_prefix.as_deref())?;
         let folder = relative.split('/').nth(1)?;
-        (folder == CHECKLIST || is_content_dir(folder)).then_some(relative)
+        (matches!(folder, CHECKLIST | "folder-structures") || is_content_dir(folder))
+            .then_some(relative)
     }
 
     // Impact and task packs also accept shorthand graph references.
@@ -140,8 +142,7 @@ impl ArchGraph {
             .copied()
     }
 
-    // Deleted files have no graph node. Only repository paths under the
-    // configured roots can establish ownership without a document.
+    // Deleted or filtered documents may still have an active target.
     fn architecture_target(&self, path: &str) -> Option<&str> {
         let target = if let Some(name) = path.strip_prefix("product/compliance/") {
             name.strip_suffix(".md")?
@@ -161,12 +162,21 @@ impl ArchGraph {
         Some(&self.graph[i].target)
     }
 
-    pub(super) fn ownership(&self, path: &str) -> Ownership<'_> {
-        self.ownership_at(path, Some(self.reference_path(path)))
+    pub(super) fn ownership(&self, path: &str, exists: bool) -> Ownership<'_> {
+        if let Some(document) = self.physical_document_path(path) {
+            return self.document_ownership(document);
+        }
+        if !exists {
+            let owner = self.document_ownership(self.reference_path(path));
+            if owner.document.is_some() || owner.checklist.is_some() || owner.contract {
+                return owner;
+            }
+        }
+        self.source_ownership(path)
     }
 
-    fn ownership_at(&self, path: &str, document_path: Option<&str>) -> Ownership<'_> {
-        if let Some(checklist) = document_path.and_then(|p| self.checklists.get(p)) {
+    fn document_ownership(&self, path: &str) -> Ownership<'_> {
+        if let Some(checklist) = self.checklists.get(path) {
             return Ownership {
                 targets: BTreeMap::from([(self.graph[checklist.owner].target.as_str(), Derived)]),
                 checklist: Some(checklist),
@@ -174,8 +184,8 @@ impl ArchGraph {
             };
         }
         let mut result = Ownership {
-            document: document_path.and_then(|p| self.document_at(p)),
-            contract: document_path.is_some_and(is_contract),
+            document: self.document_at(path),
+            contract: is_contract(path),
             ..Default::default()
         };
         if let Some(i) = result.document {
@@ -200,30 +210,35 @@ impl ArchGraph {
         }
         if result.contract {
             result.targets.insert(ARBITER, Inferred);
-            return result;
+        } else if let Some(target) = self.architecture_target(path) {
+            result.targets.insert(target, Derived);
         }
-        self.source_ownership(path)
+        result
     }
 
     fn source_ownership(&self, path: &str) -> Ownership<'_> {
         let mut result = Ownership::default();
-        // Resolve registry ownership before considering any module layers.
-        let matches = |prefix: &str| {
-            path == prefix
-                || path
-                    .strip_prefix(prefix)
-                    .is_some_and(|s| s.starts_with('/'))
+        let matches = |root: &str| {
+            path == root.trim_end_matches('/') || root.ends_with('/') && path.starts_with(root)
         };
-        let mut best = (false, 0);
+        // Inactive owners participate in the longest match without becoming
+        // graph targets. Only an equally specific or longer declaration can win.
+        let mut best = self
+            .inactive_roots
+            .iter()
+            .filter(|root| matches(root))
+            .map(|root| (true, root.len()))
+            .max()
+            .unwrap_or_default();
         for target in &self.scope.active_targets {
             let idx = self.index[&key(Kind::Target, target, "")];
             for edge in self.graph.edges(idx) {
-                let Relation::OwnsPath { prefix, .. } = &edge.weight().relation else {
+                let Relation::OwnsPath { root, .. } = &edge.weight().relation else {
                     continue;
                 };
                 let p = edge.weight().provenance;
-                let priority = (p == Declared, prefix.len());
-                if p == Derived || priority < best || !matches(prefix) {
+                let priority = (p == Declared, root.len());
+                if p == Derived || priority < best || !matches(root) {
                     continue;
                 }
                 if priority > best {
@@ -240,12 +255,12 @@ impl ArchGraph {
             }
             let idx = self.index[&key(Kind::Target, target, "")];
             for edge in self.graph.edges(idx) {
-                if let Relation::OwnsPath { prefix, layer } = &edge.weight().relation
+                if let Relation::OwnsPath { root, layer } = &edge.weight().relation
                     && edge.weight().provenance == Derived
-                    && prefix.len() >= layer_len
-                    && matches(prefix)
+                    && root.len() >= layer_len
+                    && matches(root)
                 {
-                    layer_len = prefix.len();
+                    layer_len = root.len();
                     result.layer = Some(layer);
                     *provenance = Derived;
                 }
@@ -262,7 +277,7 @@ impl ArchGraph {
                 "data",
                 "ui",
             ];
-            result.layer = path[best.1..]
+            result.layer = path[best.1.min(path.len())..]
                 .split('/')
                 .rev()
                 .skip(1)
@@ -312,19 +327,14 @@ impl<'a> Review<'a> {
         removed: bool,
     ) -> Ownership<'a> {
         let document_path = arch.physical_document_path(path);
-        let missing = if removed {
-            document_path.and_then(|p| arch.architecture_target(p))
-        } else {
-            None
-        };
-        let owner = if let Some(target) = missing {
-            self.missing_documents.push(path);
-            Ownership {
-                targets: BTreeMap::from([(target, Derived)]),
-                ..Default::default()
+        let owner = if let Some(document) = document_path {
+            let owner = arch.document_ownership(document);
+            if removed && !owner.contract && !owner.targets.is_empty() {
+                self.missing_documents.push(path);
             }
+            owner
         } else {
-            arch.ownership_at(path, document_path)
+            arch.source_ownership(path)
         };
         self.selection.add(arch, &owner);
         self.confirmed.extend(
@@ -341,7 +351,7 @@ impl<'a> Review<'a> {
             } else {
                 self.missing_contracts.push(path);
             }
-        } else if missing.is_none() && owner.document.is_none() && owner.checklist.is_none() {
+        } else if document_path.is_none() {
             for (&target, &provenance) in &owner.targets {
                 let changes = self.sources.entry(target).or_default();
                 changes.confirmed |= matches!(provenance, Declared | Derived);

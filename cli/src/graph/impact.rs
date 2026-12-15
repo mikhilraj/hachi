@@ -167,7 +167,7 @@ impl GraphCache {
         let mut paths = BTreeSet::new();
         for raw in filter.paths {
             check_cancelled()?;
-            paths.insert(review::checked_path(&root, raw)?.0);
+            paths.insert(review::checked_path(&root, raw)?);
         }
         let rule = filter.rule.map(review::relative).transpose()?;
         let arch = self.snapshot(repo)?;
@@ -190,6 +190,8 @@ impl GraphCache {
             );
             out.push("seeds", json!(target));
         }
+        // An explicit document can share its name with an ordinary file in paths.
+        let mut seeds: BTreeSet<_> = paths.iter().map(|(path, _)| path.as_str()).collect();
         if let Some(path) = rule {
             let idx = arch
                 .document_at(arch.reference_path(&path))
@@ -197,18 +199,22 @@ impl GraphCache {
                 .ok_or_else(|| {
                     HachiError::InvalidArgument(format!("unknown active rule: {path}"))
                 })?;
-            paths.insert(arch.graph[idx].path.clone());
+            walk.visit(idx, "", Declared, 0);
+            seeds.insert(&arch.graph[idx].path);
         }
         if let Some(name) = filter.contract {
             let idx = arch
                 .contract_index(name)
                 .ok_or_else(|| HachiError::InvalidArgument(format!("unknown contract: {name}")))?;
-            paths.insert(arch.graph[idx].path.clone());
+            walk.visit(idx, "", Declared, 0);
+            seeds.insert(&arch.graph[idx].path);
         }
-        for path in paths {
-            check_cancelled()?;
+        for path in seeds {
             out.push("seeds", json!(path));
-            let owner = arch.ownership(&path);
+        }
+        for (path, exists) in paths {
+            check_cancelled()?;
+            let owner = arch.ownership(&path, exists);
             if let Some(i) = owner.document {
                 walk.visit(i, "", Declared, 0);
             } else if let Some(checklist) = owner.checklist {

@@ -65,7 +65,7 @@ impl ArchGraph {
     fn select<'a>(
         &'a self,
         filter: &'a TaskPackFilter<'_>,
-        files: &[String],
+        files: &[(String, bool)],
     ) -> Result<(Selection<'a>, Vec<String>)> {
         let target = filter.target.map(str::trim);
         if let Some(t) = target {
@@ -74,9 +74,9 @@ impl ArchGraph {
         let mut selection = Selection::default();
         let mut terms = Terms::default();
         let task = filter.task.to_lowercase();
-        for file in files {
+        for (file, exists) in files {
             check_cancelled()?;
-            let owner = self.ownership(file);
+            let owner = self.ownership(file, *exists);
             selection.add(self, &owner);
             terms.layers.extend(owner.layer);
             terms.keywords.extend(words(file).take(16));
@@ -325,7 +325,7 @@ impl ArchGraph {
     pub(super) fn pack(
         &self,
         filter: &TaskPackFilter<'_>,
-        files: &[String],
+        files: &[(String, bool)],
         hit: bool,
     ) -> Result<String> {
         let (selection, terms) = self.select(filter, files)?;
