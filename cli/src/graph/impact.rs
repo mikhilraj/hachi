@@ -16,7 +16,7 @@ struct Traversal {
     // A weaker path may have enough depth left to reach additional nodes.
     visited: BTreeMap<(NodeIndex, &'static str, EdgeProvenance), usize>,
     queue: VecDeque<(NodeIndex, &'static str, EdgeProvenance, usize)>,
-    unexpanded_owners: BTreeSet<NodeIndex>,
+    unexpanded_owners: BTreeSet<(NodeIndex, EdgeProvenance, usize)>,
 }
 
 impl Traversal {
@@ -35,6 +35,15 @@ impl Traversal {
             check_cancelled()?;
             if depth == max_depth || depth > self.visited[&(idx, role, evidence)] {
                 continue;
+            }
+            let node = &graph[idx];
+            // A template override that doubles as a rule uses the rule's AppliesTo bindings.
+            if matches!(node.kind, Kind::Template | Kind::FolderStructure)
+                && arch.document_at(&node.path) == Some(idx)
+            {
+                let owner = arch.index[&key(Kind::Target, &node.target, "")];
+                self.unexpanded_owners
+                    .insert((owner, evidence.max(Derived), depth + 1));
             }
             for direction in [petgraph::Outgoing, petgraph::Incoming] {
                 let forward = direction == petgraph::Outgoing;
@@ -77,8 +86,11 @@ impl Traversal {
 
     fn write(mut self, arch: &ArchGraph, out: &mut Output) {
         // Keep document ownership without selecting the owner's unrelated rules and targets.
-        for owner in self.unexpanded_owners {
-            self.visited.entry((owner, "owner", Derived)).or_insert(1);
+        for (owner, evidence, depth) in self.unexpanded_owners {
+            self.visited
+                .entry((owner, "owner", evidence))
+                .and_modify(|best| *best = (*best).min(depth))
+                .or_insert(depth);
         }
         // Map order puts the strongest reachable provenance first for each role.
         let mut hits: Vec<_> = self.visited.into_iter().collect();
@@ -226,13 +238,8 @@ impl GraphCache {
             let owner = arch.ownership(&path, exists).unwrap_or_default();
             if let Some(i) = owner.document {
                 walk.visit(i, "", Declared, 0);
-                let node = &arch.graph[i];
-                if matches!(node.kind, Kind::FolderStructure | Kind::Template) {
-                    walk.unexpanded_owners
-                        .insert(arch.index[&key(Kind::Target, &node.target, "")]);
-                }
             } else if let Some(checklist) = owner.checklist {
-                walk.unexpanded_owners.insert(checklist.owner);
+                walk.unexpanded_owners.insert((checklist.owner, Derived, 1));
                 for &row in &checklist.rows {
                     walk.visit(row, "", Declared, 0);
                 }
@@ -242,7 +249,7 @@ impl GraphCache {
                 for (t, p) in owner.targets {
                     let target = arch.index[&key(Kind::Target, t, "")];
                     if owner.filtered {
-                        walk.unexpanded_owners.insert(target);
+                        walk.unexpanded_owners.insert((target, Derived, 1));
                     } else {
                         walk.visit(target, "owner", p, 1);
                     }

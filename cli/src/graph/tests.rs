@@ -649,6 +649,94 @@ fn data_requires_product_files_even_when_must_read_accepts_other_documents() {
 const BASE_RULE: &str = "app/design-rules/common/base.toml";
 const PRICE_CONTRACT: &str = "product/contracts/billing/price.toml";
 
+#[test]
+fn contract_impact_reports_reader_owners_without_expanding_them() {
+    for (folder, field) in [
+        ("code-structures", "affected_templates"),
+        ("comment-structures", "affected_templates"),
+        ("folder-structures", "affected_folder_structures"),
+    ] {
+        let repo = Repo::backend_and_app();
+        repo.write(PRICE_CONTRACT, "producer='rust-backend'");
+        repo.write(&format!("stack/{BASE_RULE}"), "");
+        let reader = format!("app/{folder}/item.toml");
+        repo.write(
+            &format!("stack/{reader}"),
+            &format!("[data]\nprice='.code-generation-config/{PRICE_CONTRACT}'"),
+        );
+        let cache = GraphCache::default();
+        let filter = ImpactFilter {
+            contract: Some(PRICE_CONTRACT),
+            ..Default::default()
+        };
+        for depth in 1..=4 {
+            let impact = bounded(
+                cache
+                    .impact(&repo.0, &filter, depth, DEFAULT_BYTES)
+                    .unwrap(),
+                DEFAULT_BYTES,
+            );
+            assert_eq!(
+                impact[field],
+                json!([{"path":reader,"provenance":"Declared"}])
+            );
+            assert_eq!(impact["affected_rules"], json!([]), "{impact}");
+            let producer =
+                json!({"target":"rust-backend","role":"producer","provenance":"Declared"});
+            let mut owner = json!({"target":"app","role":"owner","provenance":"Derived"});
+            if depth == 1 {
+                assert_eq!(impact["affected_targets"], json!([producer]), "{impact}");
+            } else {
+                assert_eq!(
+                    impact["affected_targets"],
+                    json!([producer, owner]),
+                    "{impact}"
+                );
+                owner["kind"] = json!("target");
+                owner["depth"] = json!(2);
+                assert!(
+                    impact["declared_impacts"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&owner),
+                    "{impact}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn contract_impact_keeps_reader_ownership_advisory_after_an_inferred_producer() {
+    let repo = Repo::backend_and_app();
+    repo.write("product/contracts/rust-backend-other.toml", "");
+    repo.write(PRICE_CONTRACT, "producer='rust-backend'");
+    repo.write(
+        "stack/app/code-structures/item.toml",
+        &format!("[data]\nprice='.code-generation-config/{PRICE_CONTRACT}'"),
+    );
+    let filter = ImpactFilter {
+        contract: Some("rust-backend-other"),
+        ..Default::default()
+    };
+    let impact = bounded(
+        GraphCache::default()
+            .impact(&repo.0, &filter, 4, DEFAULT_BYTES)
+            .unwrap(),
+        DEFAULT_BYTES,
+    );
+    let owner = json!({
+        "kind":"target", "target":"app", "role":"owner", "provenance":"Inferred", "depth":4
+    });
+    assert!(
+        impact["advisory_impacts"]
+            .as_array()
+            .unwrap()
+            .contains(&owner),
+        "{impact}"
+    );
+}
+
 fn assert_document_citations(text: &str, expected: &[&str], unresolved: usize) {
     for folder in [
         "design-rules",
