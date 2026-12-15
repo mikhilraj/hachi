@@ -208,8 +208,10 @@ must_read = [
 comment_structure_ref = "comment-structures/application/orchestration/services/"
 use_comment_structure = true
 file_header_role = "comment-structures/application/orchestration/services/file.toml (this category's own file header)"
-elements = ["file", "class", "companion", "method", "inline-property"]
+elements = ["file", "class", "companion", "method", "enum", "inline-property"]
 notes = """
+This folder omits `enum.toml`. For enums and sealed hierarchies, use
+`comment-structures/composition_root/enum.toml`.
 The class takes `class.toml` with `Implements:`, `Use Case Responsibilities:` and `Threading:`;
 each override `method.toml`; a private trigger takes the one-line `[private_helpers]` form. A
 companion holding the required permission/purpose sets takes `companion.toml`.
@@ -370,7 +372,8 @@ public class KioskControllerService(
      * a tree larger than its budget. Oversized input therefore stays on the device side of the
      * bridge.
      *
-     * Parameters: None. The reader resolves the active window.
+     * Parameters:
+     * - None: the reader resolves the active window at the time of the call.
      *
      * Returns:
      * `Outcome.Ok(ScreenTree)` on success, `PortError.Unsupported` on a watch,
@@ -380,17 +383,17 @@ public class KioskControllerService(
      * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
      * defects propagate to the calling coroutine.
      *
-     * Workflow Orchestration: Refuse watch requests before calling the reader. On a phone, ask for
-     * one detached tree and cap its node count, depth and text length before returning the
-     * successful result. The service returns a typed failure when the reader cannot supply the
-     * tree.
+     * Workflow Orchestration: (1) Return Unsupported on a watch before accessing the window. (2) On
+     * a phone, await one tree from the reader. (3) Forward any port error immediately. (4) On
+     * success, cap node count, depth and text length before returning the detached tree.
      *
      * Domain Coordination: ScreenTree owns the shape and truncation rules of the copied hierarchy.
      * The service supplies the three domain limits and leaves live node access and redaction to the
      * reader.
      *
-     * Infrastructure Coordination: screenReader.readTree supplies one detached snapshot or a typed
-     * port error.
+     * Infrastructure Coordination:
+     * - `screenReader.readTree()`: on a phone, return a detached snapshot or forward the port
+     *   error.
      *
      * Ordering And Consistency: Each invocation uses the values available at that point. A later
      * change cannot retroactively alter the result of a completed call.
@@ -446,7 +449,8 @@ public class KioskControllerService(
      * Each call is a fresh capture. The returned format describes how to read the bytes.
      *
      * Parameters:
-     * - `maxLongEdge`: the pixel cap the core asks for; the adapter downscales to it
+     * - `maxLongEdge: Pixels`: the requested pixel cap. Pixels enforces a positive length and the
+     *   adapter scales the frame to fit.
      *
      * Returns:
      * `Outcome.Ok(ScreenCapture)` with RGBA_8888 or RGB_565 pixels; `PortError.Interrupted` for
@@ -456,15 +460,16 @@ public class KioskControllerService(
      * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
      * defects propagate to the calling coroutine.
      *
-     * Workflow Orchestration: Return Unsupported on a watch. On a phone, pass the requested edge to
-     * the injected capture port once and forward its result with the dimensions and raw pixel
-     * format intact.
+     * Workflow Orchestration: (1) Return Unsupported on a watch without attempting capture. (2) On
+     * a phone, await one capture at the requested long edge. (3) Forward any port error without
+     * retrying. (4) Otherwise return the frame with its dimensions and raw pixel format intact.
      *
      * Domain Coordination: Pixels carries a positive physical dimension. The screenshot port
      * preserves the image proportions and reports the final layout while the core remains
      * responsible for encoding the returned frame.
      *
-     * Infrastructure Coordination: screenshot.capture supplies the raw frame or a typed port error.
+     * Infrastructure Coordination:
+     * - `screenshot.capture(maxLongEdge)`: return the raw frame or propagate the capture error.
      *
      * Ordering And Consistency: Each invocation uses the values available at that point. A later
      * change cannot retroactively alter the result of a completed call.
@@ -516,8 +521,10 @@ public class KioskControllerService(
      * notification action; it is device-local, redacted and never logged.
      *
      * Parameters:
-     * - `action`: the kernel's sealed action mirror; `Action.Unknown` is refused
-     * - `notificationKey`: the key the core bound to a reply task, or `null`
+     * - `action: Action`: the kernel action to perform. The service rejects Action.Unknown before
+     *   calling a port.
+     * - `notificationKey: NotificationKey?`: the core supplies the device key for a reply only. The
+     *   service checks the reply target. Other actions take null.
      *
      * Returns:
      * `Outcome.Ok(ActionOutcome)` with `Done`, `TargetMissing` or `Failed`; a `PortError` for a
@@ -527,15 +534,17 @@ public class KioskControllerService(
      * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
      * defects propagate to the calling coroutine.
      *
-     * Workflow Orchestration: Refuse the request on a watch before dispatch. Match the action
-     * exhaustively and apply its guard before selecting a port. Return the corresponding action
-     * result or failure without a second attempt.
+     * Workflow Orchestration: (1) Return Unsupported on a watch. (2) Match the action and refuse
+     * Unknown with Unsupported. (3) For Done, return the completed outcome immediately. For a tap,
+     * await the gesture port once. (4) Map success to Done and preserve any port error, including
+     * NotFound, without retrying.
      *
      * Domain Coordination: The Action variant selects the operation. For a tap the domain passes
      * the saved node identifier and the gesture port verifies the live target before clicking.
      *
-     * Infrastructure Coordination: The selected device port reports the result of its single
-     * operation.
+     * Infrastructure Coordination:
+     * - `gestures.tap(action.target)`: for a tap, map success to Done and return any port error
+     *   unchanged.
      *
      * Ordering And Consistency: Each invocation uses the values available at that point. A later
      * change cannot retroactively alter the result of a completed call.
@@ -1171,22 +1180,24 @@ public class SessionService(
      * call over the one enabled set and nothing keeps it, so arbitrary names never accumulate.
      *
      * Parameters:
-     * - flag: the feature name as the core's handshake lists it
+     * - `flag: String`: the exact handshake name. The service accepts any string and checks
+     *   membership without normalising it.
      *
      * Returns: A read-only StateFlow of whether the flag is enabled, a fresh view per call.
      *
      * Exceptions: Creating a view requires no core call and raises no expected exception.
      *
-     * Workflow Orchestration: It wraps the enabled set in a view of `flag`: the view's value is
-     * whether the set holds the name, and a collector follows every later publishFeatureFlags write
-     * of the set, distinct values only.
+     * Workflow Orchestration: (1) Wrap the enabled set and flag in a fresh FlagState. (2) On each
+     * read, test membership and return false for an absent flag. (3) On collection, emit the
+     * current answer and later distinct changes. Cancellation stops only that collection. Creating
+     * the view cannot fail.
      *
      * Domain Coordination: The flag set comes from the shared core domain Handshake through
      * readHandshake; this member only exposes it and applies no rule of its own, so a flag means
      * exactly what the core's feature list says.
      *
      * Infrastructure Coordination:
-     * - None: no port or adapter is called; the state lives in the service
+     * - None: the view reads the shared set without calling a port.
      *
      * Ordering And Consistency: Every view reads the same atomically replaced set, so a view
      * created during a publish starts from the old or the new set, never a mix.
@@ -1230,21 +1241,24 @@ public class SessionService(
      * read can change the answer, so callers that need ongoing updates use featureFlag to observe
      * them.
      *
-     * Parameters: flag: String is the exact feature name.
+     * Parameters:
+     * - `flag: String`: the exact handshake name. The service accepts any string and checks
+     *   membership without normalising it.
      *
      * Returns: True when the latest published set contains the requested name and false otherwise.
      *
      * Exceptions: Set membership is a local read with no expected failure or suspension.
      *
-     * Workflow Orchestration: Read the current value of the shared flow once and check for the
-     * requested name in that snapshot. Return the Boolean directly without starting a collector or
-     * issuing a handshake.
+     * Workflow Orchestration: (1) Read the current enabled set once. (2) Test the supplied name
+     * against that snapshot. (3) Return true for a match or false for an absent name, including
+     * during startup. The lookup cannot fail and starts neither a collector nor a handshake.
      *
      * Domain Coordination: The handshake owns the list of enabled names. SessionService publishes
      * the names reported by a successful handshake. The view tests exact membership without
      * inferring a default from the account or the device.
      *
-     * Infrastructure Coordination: No device or core call.
+     * Infrastructure Coordination:
+     * - None: the membership test reads only local state.
      *
      * Ordering And Consistency: Membership reflects one published set. If a handshake replaces it
      * concurrently, the read sees either the previous set or the replacement.
@@ -1369,7 +1383,7 @@ public class SessionService(
      * initialize.
      *
      * Parameters:
-     * - None: the core supplies the handshake and the service publishes it
+     * - None: the core supplies the handshake and the service publishes it.
      *
      * Returns: Outcome.Ok with the published HandshakeDto, or Outcome.Err with the mapped
      * ApplicationError when the core read fails.
@@ -1377,16 +1391,17 @@ public class SessionService(
      * Exceptions: None thrown: a core failure is returned as ApplicationError; a cancellation
      * propagates unwrapped.
      *
-     * Workflow Orchestration: It calls core.handshake(), and on success maps the domain Handshake
-     * to the DTO, publishes the flags, sets the handshake state and returns the DTO; on failure it
-     * returns ApplicationError.from(error) and publishes nothing.
+     * Workflow Orchestration: (1) Await `core.handshake()` once. (2) On failure, return the mapped
+     * ApplicationError without publishing anything. (3) On success, convert the handshake to
+     * HandshakeDto. (4) Publish the enabled flags before replacing the handshake state, then return
+     * the same DTO to the caller.
      *
      * Domain Coordination: The shared core domain Handshake is converted to the application DTO
      * here, so no domain type crosses into the api layer and the flags come from its feature list.
      *
      * Infrastructure Coordination:
-     * - CirculationCoreContract.handshake, implemented over the UniFFI seam in
-     *   :sdk:shared:core:infrastructure
+     * - `core.handshake()`: read the handshake through the core adapter and map a refusal to
+     *   ApplicationError.
      *
      * Ordering And Consistency: Flags are published before the handshake state, so the two never
      * disagree for a collector of the handshake, and a later read replaces both together.
@@ -1447,23 +1462,27 @@ public class SessionService(
      * verification succeeds. The application returns the outcome of that single request so the
      * surface can report it to the host without interpreting native records.
      *
-     * Parameters: command: SignInCommand carries the phone number selected for sign-in.
+     * Parameters:
+     * - `command: SignInCommand`: the destination phone number. PhoneNumber validates its format
+     *   before the surface builds the command. The core checks eligibility.
      *
      * Returns: Ok with LoginDto with the challenge details, or Err with the application failure.
      *
      * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
      * defects propagate to the calling coroutine.
      *
-     * Workflow Orchestration: Request a challenge and map the response to LoginDto. Keep the
-     * challenge and its resend delay together so the host can present the verification screen
-     * without requesting a second code.
+     * Workflow Orchestration: (1) Read the parsed phone number from the command. (2) Await one
+     * challenge request from the core. (3) On refusal, map the failure to ApplicationError and
+     * return without resending. (4) On success, return LoginDto with the challenge and resend
+     * delay. Verification is still required.
      *
      * Domain Coordination: The sign-in command carries a parsed phone number. The core supplies the
      * challenge and resend delay. The service preserves this decision when projecting the response
      * for the account surface and never infers success from the request alone.
      *
-     * Infrastructure Coordination: The injected core contract owns the native call. The service
-     * uses no platform or binding types.
+     * Infrastructure Coordination:
+     * - Core sign-in request: the adapter returns challenge details or a refusal for the service to
+     *   map to ApplicationError.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1511,8 +1530,9 @@ public class SessionService(
      * can refuse an expired or incorrect code. The application returns the outcome of that single
      * request so the surface can report it to the host without interpreting native records.
      *
-     * Parameters: command: VerifyOtpCommand carries the original phone number and the received
-     * digits.
+     * Parameters:
+     * - `command: VerifyOtpCommand`: the original challenge phone and received digits. PhoneNumber
+     *   and OtpCode validate syntax. The core checks the match and expiry.
      *
      * Returns: Ok with Unit after verification, or Err with the application failure. The surface
      * receives exactly one outcome.
@@ -1520,16 +1540,18 @@ public class SessionService(
      * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
      * defects propagate to the calling coroutine.
      *
-     * Workflow Orchestration: Submit both values and preserve CodeRefused when verification fails.
-     * Keep the digits as text through the exchange so the core compares the complete code,
-     * including any leading zeroes, with the active challenge.
+     * Workflow Orchestration: (1) Take the challenge phone and code together, preserving leading
+     * zeroes. (2) Await one verification by the core. (3) On failure, return the mapped
+     * ApplicationError, preserving CodeRefused for an invalid challenge response. Never resubmit
+     * the code. (4) Return Ok(Unit) only after confirmation.
      *
      * Domain Coordination: The typed code preserves leading zeroes. Only the core decides whether
      * it matches the challenge. The service preserves this decision when projecting the response
      * for the account surface and never infers success from the request alone.
      *
-     * Infrastructure Coordination: The injected core contract owns the native call. The service
-     * uses no platform or binding types.
+     * Infrastructure Coordination:
+     * - Core verification: the adapter reports session establishment or a refusal mapped to
+     *   ApplicationError.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1579,23 +1601,27 @@ public class SessionService(
      * single request so the surface can report it to the host without interpreting native
      * records.
      *
-     * Parameters: command: SetLanguageCommand carries the parsed language tag selected by the user.
+     * Parameters:
+     * - `command: SetLanguageCommand`: the chosen language tag. LanguageTag checks syntax and the
+     *   server determines whether the account supports it.
      *
      * Returns: Ok with Unit after the change, or Err with the application failure.
      *
      * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
      * defects propagate to the calling coroutine.
      *
-     * Workflow Orchestration: Submit the tag and report the result before the runtime updates its
-     * language state. Wait for confirmation before reporting success. A syntactically correct tag
-     * can still be refused when the account does not support that language.
+     * Workflow Orchestration: (1) Take the parsed tag without consulting a local language list. (2)
+     * Await the core update once. (3) If the core refuses the tag, return the mapped
+     * ApplicationError and leave the displayed language unchanged. (4) Return Ok(Unit) so the
+     * surface can publish the accepted language.
      *
      * Domain Coordination: LanguageTag checks syntax while the server determines support. The
      * service preserves this decision when projecting the response for the account surface and
      * never infers success from the request alone.
      *
-     * Infrastructure Coordination: The injected core contract owns the native call. The service
-     * uses no platform or binding types.
+     * Infrastructure Coordination:
+     * - Core language update: the adapter reports acceptance or a refusal mapped to
+     *   ApplicationError.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1645,8 +1671,9 @@ public class SessionService(
      * of that single request so the surface can report it to the host without interpreting native
      * records.
      *
-     * Parameters: token: CompanionTokenDto carries the opaque handoff received from the paired
-     * phone.
+     * Parameters:
+     * - `token: CompanionTokenDto`: the paired phone's opaque credential and protocol version. The
+     *   core validates both together before accepting the handoff.
      *
      * Returns: Ok with Unit on adoption, or Err with the application failure. The surface receives
      * exactly one outcome.
@@ -1654,16 +1681,18 @@ public class SessionService(
      * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
      * defects propagate to the calling coroutine.
      *
-     * Workflow Orchestration: Submit the token for adoption and return the core response. Forward
-     * the original credential and protocol version together so the core can verify the handoff
-     * before the watch treats its session as authenticated.
+     * Workflow Orchestration: (1) Keep the credential and protocol version together. (2) Await one
+     * adoption request to the core. (3) If verification fails, return the mapped ApplicationError
+     * without attempting another exchange. (4) Return Ok(Unit) only after the core confirms
+     * adoption for this watch.
      *
      * Domain Coordination: The handoff uses the original opaque credential and protocol version.
      * The service preserves this decision when projecting the response for the account surface and
      * never infers success from the request alone.
      *
-     * Infrastructure Coordination: The injected core contract owns the native call. The service
-     * uses no platform or binding types.
+     * Infrastructure Coordination:
+     * - Core adoption request: the adapter reports acceptance or a refusal mapped to
+     *   ApplicationError.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1713,7 +1742,8 @@ public class SessionService(
      * outcome of that single request so the surface can report it to the host without
      * interpreting native records.
      *
-     * Parameters: None, because the authenticated session supplies the identity for this handoff.
+     * Parameters:
+     * - None: the core identifies the account from its authenticated session.
      *
      * Returns: Ok with CompanionTokenDto with the token and its protocol version, or Err with the
      * application failure.
@@ -1721,16 +1751,18 @@ public class SessionService(
      * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
      * defects propagate to the calling coroutine.
      *
-     * Workflow Orchestration: Request the handoff and project the answer without persisting it
-     * locally. Keep the protocol version with the credential and hand both back to the phone for
-     * transfer to its paired watch in one exchange.
+     * Workflow Orchestration: (1) Use the current session to request one handoff. (2) Await the
+     * core response and return a mapped ApplicationError on failure without retrying. (3) On
+     * success, return the credential and protocol version together in CompanionTokenDto. The phone
+     * handles transfer to the watch.
      *
      * Domain Coordination: The core issues the credential for the authenticated account. The
      * service preserves this decision when projecting the response for the account surface and
      * never infers success from the request alone.
      *
-     * Infrastructure Coordination: The injected core contract owns the native call. The service
-     * uses no platform or binding types.
+     * Infrastructure Coordination:
+     * - Core handoff request: the adapter returns the credential and version or a refusal mapped to
+     *   ApplicationError.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1778,7 +1810,9 @@ public class SessionService(
      * application returns the outcome of that single request so the surface can report it to the
      * host without interpreting native records.
      *
-     * Parameters: deviceLabel: String? carries an optional name for the requesting device.
+     * Parameters:
+     * - `deviceLabel: String?`: the requesting device's optional display name. Null omits the
+     *   label. The core checks the request with the supplied value unchanged.
      *
      * Returns: Ok with DeviceAuthorizationDto with display codes, expiry and polling interval, or
      * Err with the application failure.
@@ -1786,16 +1820,18 @@ public class SessionService(
      * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
      * defects propagate to the calling coroutine.
      *
-     * Workflow Orchestration: Request an authorization and return its display data and polling
-     * guidance together. Keep the deadline and suggested interval together so the requesting device
-     * can schedule the first status check without guessing how long approval remains possible.
+     * Workflow Orchestration: (1) Forward the optional device label unchanged. (2) Await one
+     * authorization request to the core. (3) On failure, return the mapped ApplicationError without
+     * scheduling a poll. (4) On success, return DeviceAuthorizationDto with the display codes,
+     * expiry and polling interval for this request.
      *
      * Domain Coordination: The core sets the expiry and the minimum time between polls. The service
      * preserves this decision when projecting the response for the account surface and never infers
      * success from the request alone.
      *
-     * Infrastructure Coordination: The injected core contract owns the native call. The service
-     * uses no platform or binding types.
+     * Infrastructure Coordination:
+     * - Core authorization request: the adapter returns display and polling data or a refusal
+     *   mapped to ApplicationError.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1844,7 +1880,8 @@ public class SessionService(
      * separately. The application returns the outcome of that single request so the surface can
      * report it to the host without interpreting native records.
      *
-     * Parameters: None, because the core tracks the pending device request.
+     * Parameters:
+     * - None: the core tracks the pending request for this device.
      *
      * Returns: Ok with DeviceAuthorizationStateDto with Pending or Authorized, or Err with the
      * application failure.
@@ -1852,16 +1889,18 @@ public class SessionService(
      * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
      * defects propagate to the calling coroutine.
      *
-     * Workflow Orchestration: Poll once and map the status without scheduling another attempt.
-     * Return a pending status as a successful observation. The caller uses the interval from the
-     * original authorization to decide when to ask again.
+     * Workflow Orchestration: (1) Ask the core for the current request's status and await one
+     * answer. (2) Map expiration or any other refusal to ApplicationError and return immediately.
+     * (3) Return Pending or Authorized as a successful observation. Leave the timing of another
+     * poll to the host.
      *
      * Domain Coordination: Pending and Authorized are successful status values. An expired request
      * follows the error path. The service preserves this decision when projecting the response for
      * the account surface and never infers success from the request alone.
      *
-     * Infrastructure Coordination: The injected core contract owns the native call. The service
-     * uses no platform or binding types.
+     * Infrastructure Coordination:
+     * - Core status query: the adapter returns a device authorization state or a refusal mapped to
+     *   ApplicationError.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1909,7 +1948,9 @@ public class SessionService(
      * payload. The application returns the outcome of that single request so the surface can
      * report it to the host without interpreting native records.
      *
-     * Parameters: qrPayload: String carries the original code scanned by the phone.
+     * Parameters:
+     * - `qrPayload: String`: the original scanned QR text. The SDK checks syntax locally and the
+     *   core validates the pending request.
      *
      * Returns: Ok with Unit after acceptance, or Err with the application failure. The surface
      * receives exactly one outcome.
@@ -1917,16 +1958,18 @@ public class SessionService(
      * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
      * defects propagate to the calling coroutine.
      *
-     * Workflow Orchestration: Send the original payload to the approval operation and return its
-     * result. Wait for the core to confirm the decision before reporting success to the phone. The
-     * requesting device learns the outcome on its next poll.
+     * Workflow Orchestration: (1) Reject malformed QR text locally before any network request. (2)
+     * Await one approval from the core for the signed-in phone. (3) On refusal, return the mapped
+     * ApplicationError without retrying. (4) Return Ok(Unit) only once the core confirms approval.
+     * The requesting device observes it on its next poll.
      *
      * Domain Coordination: The code identifies the request. Approval requires the signed-in account
      * on the phone. The service preserves this decision when projecting the response for the
      * account surface and never infers success from the request alone.
      *
-     * Infrastructure Coordination: The injected core contract owns the native call. The service
-     * uses no platform or binding types.
+     * Infrastructure Coordination:
+     * - Core approval: after local parsing, the adapter reports acceptance or a refusal mapped to
+     *   ApplicationError.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1976,7 +2019,9 @@ public class SessionService(
      * application returns the outcome of that single request so the surface can report it to the
      * host without interpreting native records.
      *
-     * Parameters: qrPayload: String carries the scanned code identifying the pending request.
+     * Parameters:
+     * - `qrPayload: String`: the original scanned QR text. The SDK checks syntax locally and the
+     *   core validates the pending request.
      *
      * Returns: Ok with DeviceAuthorizationRequestDto with creation time and optional label, or
      * Err with the application failure.
@@ -1984,16 +2029,18 @@ public class SessionService(
      * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
      * defects propagate to the calling coroutine.
      *
-     * Workflow Orchestration: Read the request and project its creation time and optional label.
-     * Return those details to the signed-in phone for user confirmation. Looking up the request
-     * must never perform the separate approval operation on behalf of the user.
+     * Workflow Orchestration: (1) Reject malformed QR text locally before any network request. (2)
+     * Await one lookup of the scanned request. (3) Map any refusal to ApplicationError and return
+     * without retrying. (4) Return the creation time and optional device label in
+     * DeviceAuthorizationRequestDto. Leave approval to a separate user action.
      *
      * Domain Coordination: The device label is optional. Creation time still identifies when the
      * request began. The service preserves this decision when projecting the response for the
      * account surface and never infers success from the request alone.
      *
-     * Infrastructure Coordination: The injected core contract owns the native call. The service
-     * uses no platform or binding types.
+     * Infrastructure Coordination:
+     * - Core lookup: after local parsing, the adapter returns request details or a refusal mapped
+     *   to ApplicationError.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -2144,23 +2191,30 @@ public class DeviceComponentService(
      * resolve the current graph again. A late worker must leave the call allowed even when the
      * earlier readiness check succeeded.
      *
-     * Parameters: call: IncomingCall supplies the caller facts. deadline: ScreeningDeadline is
-     * the original cutoff.
+     * Parameters:
+     * - `call: IncomingCall`: caller facts for this request alone. The relay checks consent before
+     *   disclosure to the core.
+     * - `deadline: ScreeningDeadline`: the component's original monotonic cutoff. This service
+     *   checks expiry before resolving the relay.
      *
      * Returns: The live relay's verdict or ALLOW after expiry or loss of readiness.
      *
      * Exceptions: Cancellation and unexpected implementation defects propagate to the coroutine
      * that initiated the call.
      *
-     * Workflow Orchestration: Compare the original deadline with the current monotonic time. Return
-     * ALLOW on expiry or when the provider supplies no relay. Otherwise pass both values to that
-     * relay for one verdict.
+     * Workflow Orchestration: (1) Check the original deadline and return ALLOW if it has passed.
+     * (2) Resolve the current relay and return ALLOW if the graph is no longer ready. (3) Otherwise
+     * await one relay verdict with the same call and deadline. Propagate cancellation without
+     * retrying.
      *
      * Domain Coordination: The relay checks current consent and the core decides the verdict. Only
      * a live graph can decide whether disclosure is allowed. The relay remains responsible for
      * checking the grant at the point of use.
      *
-     * Infrastructure Coordination: The component owns the platform response and its timer.
+     * Infrastructure Coordination:
+     * - `readyRelay()`: resolve the live relay after the deadline check. An absent relay means
+     *   ALLOW.
+     * - `screenCall(call, deadline)`: await the relay verdict once and propagate cancellation.
      *
      * Ordering And Consistency: Check the original deadline before resolving the provider.
      * Scheduling delay consumes the available budget and the worker cannot restart the clock.
@@ -2328,8 +2382,10 @@ public class CallScreeningRelayService(
      * screening.
      *
      * Parameters:
-     * - `call: IncomingCall` holds the facts for this request only.
-     * - `deadline: ScreeningDeadline` is the original cutoff supplied by the component.
+     * - `call: IncomingCall`: caller facts for this request alone. The relay requires a current
+     *   consent grant before forwarding them.
+     * - `deadline: ScreeningDeadline`: the original component cutoff. The relay checks expiry
+     *   before and after the consent lookup.
      *
      * Returns: The core verdict on success or CallVerdict.ALLOW when a prerequisite fails or the
      * core returns an error.
@@ -2337,16 +2393,19 @@ public class CallScreeningRelayService(
      * Exceptions: CancellationException propagates to the caller. Unexpected defects also
      * propagate without retry.
      *
-     * Workflow Orchestration: (1) Return ALLOW for a missing mapping. (2) Check cancellation, the
-     * mapped purpose and the deadline. (3) Await isGranted and log a denied lookup. (4) After a
-     * grant, check cancellation and time again before forwarding the call once.
+     * Workflow Orchestration: (1) Return ALLOW for a missing mapping. Check cancellation and return
+     * ALLOW for an unknown purpose or expired deadline. (2) Await consent and log a denial before
+     * returning ALLOW. (3) After a grant, check cancellation and expiry again. Return ALLOW if
+     * late. (4) Await one core verdict and fall back to ALLOW on error.
      *
      * Domain Coordination: The gate checks whether the mapped purpose has a current grant. The
      * supplied deadline determines whether time remains and the guarded core decides how to screen
      * the call.
      *
-     * Infrastructure Coordination: The component owns platform delivery and the core adapter owns
-     * dispatch.
+     * Infrastructure Coordination:
+     * - `consentGate.isGranted(mapped)`: a false result prevents disclosure and yields ALLOW.
+     * - `core.screenCall(call, deadline)`: after a timely grant, return the verdict or ALLOW on
+     *   error.
      *
      * Ordering And Consistency: Each invocation starts with its own deadline and reads consent
      * independently. A previous successful call never authorizes another caller's data.
@@ -2487,25 +2546,26 @@ public interface CirculationEventsContract {
      * received during the read.
      *
      * Parameters:
-     * - read: the core call that lists the open approvals; its error type is kept and returned
-     *   unchanged
+     * - `read: suspend () -> Outcome<List<PendingApprovalDto>, E>`: the API supplies a reader for
+     *   open approvals. The relay copies successful lists and preserves the reader's error type.
      *
      * Returns: The reconciled list published for this window, or the original read error.
      *
      * Exceptions: A refused start or unpublished success throws CancellationException. Cancellation
      * during an accepted read propagates after the end marker is acknowledged.
      *
-     * Workflow Orchestration: Take the window mutex, queue the start marker, run read, queue the
-     * end marker with the answer, then wait without being cancellable for the drain's
-     * acknowledgement before the mutex is released.
+     * Workflow Orchestration: (1) Take the window mutex and enqueue the start marker or throw
+     * CancellationException if refused. (2) Await the read once. (3) Always send the finish marker
+     * and await acknowledgement without cancellation before unlocking. (4) Return the original
+     * error or reconciled list. Propagate cancellation if a successful read went unpublished.
      *
      * Domain Coordination: The answer is sorted newest first and every approval change drained
      * during the read is applied over it by the relay, so a late answer never resurrects or erases
      * an approval.
      *
      * Infrastructure Coordination:
-     * - The read lambda reaches the core through the api layer's port; the window adds no other
-     *   call
+     * - `read()`: fetch open approvals through the API port inside the window and preserve any read
+     *   error.
      *
      * Ordering And Consistency: Windows are serialised, so an older read never publishes after a
      * newer one. Each window ends when its marker is acknowledged, even on failure.
@@ -2550,22 +2610,25 @@ public interface CirculationEventsContract {
      * is still null, and the read runs in the same window on the relay scope.
      *
      * Parameters:
-     * - read: the core call that lists the open approvals
+     * - `read: suspend () -> Outcome<List<PendingApprovalDto>, *>`: the API supplies the snapshot
+     *   reader. The relay checks that the state is still null before invoking it.
      *
      * Returns: Nothing; the result appears on pendingApprovals when the background read succeeds
      * and is published.
      *
      * Exceptions: None: the read runs on the relay scope and its failure publishes nothing.
      *
-     * Workflow Orchestration: Launch on the relay scope, take the window mutex and, only if the
-     * state is still null inside the window, run the same read window as syncApprovals, markers and
-     * acknowledgement included.
+     * Workflow Orchestration: (1) Launch on the relay scope and take the window mutex. (2) Stop if
+     * another read has already published a list. (3) Otherwise await one read between the same
+     * markers as syncApprovals. (4) Wait for acknowledgement. A successful read publishes the
+     * reconciled list. Failure leaves the state null for a later request.
      *
      * Domain Coordination: The answer is ordered newest first and merged with the changes drained
      * during the read exactly as a syncApprovals answer is, so both paths publish the same list.
      *
      * Infrastructure Coordination:
-     * - The read lambda reaches the core through the api layer's port; nothing else is called
+     * - `read()`: fetch pending approvals only while the state is null. A failure publishes
+     *   nothing.
      *
      * Ordering And Consistency: An earlier read that already published ends the request inside the
      * window, so no redundant read runs and no older answer is published.
@@ -2608,21 +2671,24 @@ public interface CirculationEventsContract {
      * an approve or deny for the id, and never for an unconfirmed one.
      *
      * Parameters:
-     * - id: the ApprovalId the core confirmed as resolved
+     * - `id: ApprovalId`: the resolved approval. The surface supplies this typed identifier only
+     *   after the core confirms the decision.
      *
      * Returns: Nothing; the change is applied by the relay's drain in core order.
      *
      * Exceptions: None: the change is queued with trySend and a closed inbox refuses it quietly.
      *
-     * Workflow Orchestration: Queue a resolution input; the drain removes the id from the published
-     * list and adds the change to every open read so it is applied again over that read's answer.
+     * Workflow Orchestration: (1) Try to enqueue the resolution without suspending. (2) If shutdown
+     * closed the inbox, drop the change and return. (3) Otherwise the drain removes the identifier
+     * from any published list and records the resolution in each open window so a late read cannot
+     * restore it.
      *
      * Domain Coordination: Nothing is decided here: the core already resolved the approval and the
      * relay only reflects it in the published list and in every change log of a read still in
      * flight.
      *
      * Infrastructure Coordination:
-     * - None: no port is called; the relay's inbox carries the change
+     * - None: the relay sends the change through its local inbox.
      *
      * Ordering And Consistency: The resolution is ordered with the core events in the same inbox,
      * so the published list matches the event order.
@@ -2805,14 +2871,20 @@ public class CoreEventRelayService(
      * the drain handle them exhaustively without making callbacks wait for the reader or letting
      * callers mutate the list of approvals directly.
      *
-     * Entries: Event carries a core callback, Resolved removes an approval, ReadStarted opens a
-     * window and ReadFinished supplies its result and acknowledgement.
+     * Entries:
+     * - `Event`: deliver the next core callback to the drain in arrival order.
+     * - `ReadStarted`: open a window for changes while a snapshot read runs.
+     * - `ReadFinished`: close the window and acknowledge the result to the reader.
+     * - `Resolved`: remove an approval once the core confirms its resolution.
      *
      * Mapping: The drain indexes open windows by token and records each relevant change before
      * applying the accumulated changes to a successful read.
      *
-     * Recovery: A failed read supplies null. An undelivered finish marker completes its
-     * acknowledgement with null to release the waiting reader.
+     * Recovery:
+     * - `Event` and `Resolved`: discard inputs refused after shutdown without retrying.
+     * - `ReadStarted`: cancel the read if the inbox refuses the marker.
+     * - `ReadFinished`: send null for a failed read. If delivery fails, complete the
+     *   acknowledgement with null to release the waiting reader.
      *
      * Threading: Producers enqueue from their own threads. Only the SDK drain updates the open
      * windows.
@@ -2861,12 +2933,16 @@ public class CoreEventRelayService(
      * the corresponding finish marker. The relay never needs to retain an entire core event to
      * reconstruct the current set of approvals.
      *
-     * Entries: Requested holds the new pending item. Resolved identifies the item to remove.
+     * Entries:
+     * - `Requested`: record the pending item when the core asks for approval.
+     * - `Resolved`: remove the matching item once the core confirms a decision.
      *
      * Mapping: The drain applies the recorded operations in order to the snapshot for the same
      * window and sorts the resulting approvals for publication.
      *
-     * Recovery: A failed read discards its window without publishing a replacement list.
+     * Recovery:
+     * - `Requested` and `Resolved`: discard the failed read's change log without replacing
+     *   the published list. The next read opens its own window.
      *
      * Threading: Only the drain accesses the lists. The reader sends results through the inbox.
      *
@@ -3010,7 +3086,9 @@ public class CoreEventRelayService(
      * waiting for the first UI event. Binding exactly once prevents a later installation from
      * redirecting a withdrawal to another session.
      *
-     * Parameters: captureControl: CaptureControlContract is the owner supplied by kiosk wiring.
+     * Parameters:
+     * - `captureControl: CaptureControlContract`: the single owner supplied by kiosk wiring. The
+     *   service checks that the slot is empty before installation.
      *
      * Returns: Unit after the first successful installation makes the owner available to withdrawal
      * callbacks.
@@ -3018,16 +3096,17 @@ public class CoreEventRelayService(
      * Exceptions: A duplicate binding throws IllegalStateException and leaves the original owner
      * installed.
      *
-     * Workflow Orchestration: Attempt to publish the supplied owner into the empty slot. Leave the
-     * installed reference intact if another binding already occupies it so withdrawal always
-     * reaches the owner chosen during assembly.
+     * Workflow Orchestration: (1) Attempt one atomic installation into the empty capture slot. (2)
+     * If the comparison succeeds, return with the owner available to withdrawal callbacks. (3)
+     * Otherwise throw IllegalStateException and retain the installed owner. No path suspends or
+     * redirects an existing session.
      *
      * Domain Coordination: The same contract receives command completion and event invalidation.
      * The capture owner compares grant generations during withdrawal. Both the command path and the
      * event path must reach the same owner so a late notification cannot revoke a new grant.
      *
-     * Infrastructure Coordination: The runtime supplies the existing service through the shared
-     * gate contract.
+     * Infrastructure Coordination:
+     * - None: the runtime supplies the owner through the shared gate contract.
      *
      * Ordering And Consistency: Publish the owner before delivery starts so even a withdrawal
      * arriving during graph assembly can reach the same capture session.
@@ -3084,7 +3163,8 @@ public class CoreEventRelayService(
      * changes nothing.
      *
      * Parameters:
-     * - captureControl: the same capture owner used by both pairs of recording handlers
+     * - `captureControl: CaptureControlContract`: the bound capture owner. The relay checks
+     *   reference identity against the owner installed during graph assembly.
      *
      * Returns: Nothing; the drain begins taking the queued inputs when it next runs on the SDK
      * scope.
@@ -3092,16 +3172,17 @@ public class CoreEventRelayService(
      * Exceptions: A different capture owner indicates a graph assembly defect and must be reported
      * to the caller.
      *
-     * Workflow Orchestration: It completes the delivery deferred the drain awaits; the drain then
-     * processes every queued input in order, events, markers and resolutions included, and
-     * continues with new ones as they arrive.
+     * Workflow Orchestration: (1) Compare the supplied owner with the installed reference. (2) On
+     * mismatch, throw IllegalStateException before releasing the drain. (3) Otherwise complete the
+     * delivery signal without suspending. A duplicate completion has no effect. (4) The drain
+     * processes queued events, markers and resolutions in arrival order.
      *
      * Domain Coordination: The drain passes withdrawn purposes directly to capture control. Only
      * capture control compares the bound generation and claims the affected session. Both paths
      * must observe the same generation for a withdrawal.
      *
      * Infrastructure Coordination:
-     * - None: no port is called; the inbox already holds the queued inputs
+     * - None: the delivery signal releases the drain without calling any port.
      *
      * Ordering And Consistency: Inputs queued before the call are delivered first and in core
      * order, so the subscriber sees no gap and no reordering.
@@ -3334,22 +3415,27 @@ public class NotificationService {
      * alone. Keeping the choice here gives the host one notification source even when no screen
      * is collecting events.
      *
-     * Parameters: event: CirculationEventDto is the current application event.
+     * Parameters:
+     * - `event: CirculationEventDto`: the event mapped by EventsWiring. The service checks that its
+     *   kind has a notification policy.
      *
      * Returns: Unit after handling the event, including events that require no local notification.
      *
      * Exceptions: Cancellation and unexpected implementation defects propagate to the coroutine
      * that initiated the call.
      *
-     * Workflow Orchestration: Read the event kind and choose the corresponding notification family
-     * when supported. Build the notification from the supplied data and submit it once to the
-     * adapter without requesting a second event.
+     * Workflow Orchestration: (1) Select the notification policy for the event. (2) Return
+     * immediately if no policy applies. (3) Build an approval prompt or desk digest and await one
+     * post through the adapter. (4) Handle a platform refusal locally without retrying or changing
+     * the core decision. Propagate cancellation.
      *
      * Domain Coordination: Use the mapped event without reclassifying its contents. The mapped
      * event already describes the business decision. Only the presentation belongs here, so
      * creating a notification can never approve a request or change a loan.
      *
-     * Infrastructure Coordination: The factory builds the notification and the adapter posts it.
+     * Infrastructure Coordination:
+     * - Notification factory: build the local notification for a supported event.
+     * - Notification adapter: post it once and keep a platform refusal local to the service.
      *
      * Ordering And Consistency: Handle each event in delivery order. Each invocation uses the
      * values available at that point. A later change cannot retroactively alter the result of a
@@ -3509,22 +3595,27 @@ public class OverlayService(
      * window. The application only needs to translate the event into a valid state or request
      * dismissal.
      *
-     * Parameters: event: CoreEvent carries the transition reported by the core.
+     * Parameters:
+     * - `event: CoreEvent`: the transition supplied by EventsWiring. The service selects relevant
+     *   run events and OverlayState validates the controls before rendering.
      *
      * Returns: Unit after the host handles the requested display change or the event is ignored.
      *
      * Exceptions: Cancellation and unexpected implementation defects propagate to the coroutine
      * that initiated the call.
      *
-     * Workflow Orchestration: Read the run transition and decide whether to keep the display. Build
-     * and validate the new state before rendering it, or ask the host to dismiss the existing
-     * window when appropriate.
+     * Workflow Orchestration: (1) Ignore unrelated events. (2) For a terminal transition, await
+     * dismissal. Otherwise build the requested overlay state. (3) If validation fails, skip
+     * rendering. For a valid state, await one render. (4) Handle any host refusal locally without
+     * retrying. Propagate cancellation to the event collector.
      *
      * Domain Coordination: Use OverlayState to check the combination of status and controls. The
      * service interprets the transition of the current run. The domain model checks the requested
      * controls and the host remains responsible for choosing an available window.
      *
-     * Infrastructure Coordination: The injected host selects the available Android window.
+     * Infrastructure Coordination:
+     * - `host.dismiss()`: close the current overlay at the end of a run and handle refusal locally.
+     * - `host.render(state)`: request one validated display update and handle refusal locally.
      *
      * Ordering And Consistency: The next event can replace the preceding display. Each invocation
      * uses the values available at that point. A later change cannot retroactively alter the result
