@@ -1,0 +1,455 @@
+//! Path ownership and guidance shared by single-file and diff reviews.
+use super::*;
+use serde_json::{Value, json};
+use std::cmp::Reverse;
+
+pub(super) fn relative(raw: &str) -> Result<String> {
+    let path = path_components(&normalize_relative_input(raw)?).join("/");
+    if path.trim().is_empty() {
+        return Err(HachiError::InvalidArgument(
+            "expected a non-empty relative path".into(),
+        ));
+    }
+    Ok(path)
+}
+
+pub(super) fn checked_path(root: &Dir, raw: &str) -> Result<(String, bool)> {
+    let path = relative(raw)?;
+    let parts = path_components(&path);
+    let (file, parents) = parts.split_last().unwrap();
+    let exists = match root.walk(parents)? {
+        Some(dir) => dir.is_file(file)?,
+        None => false,
+    };
+    Ok((path, exists))
+}
+
+fn config_path(path: &str) -> &str {
+    rel_below(rel_below(path, ".code-generation-config"), "stack")
+}
+
+fn is_contract(path: &str) -> bool {
+    path.strip_prefix("product/contracts/")
+        .is_some_and(|name| !name.contains('/') && is_toml(name))
+}
+
+#[derive(Default)]
+pub(super) struct Ownership<'a> {
+    pub(super) targets: BTreeMap<&'a str, EdgeProvenance>,
+    pub(super) layer: Option<&'a str>,
+    inferred_layer: bool,
+    pub(super) document: Option<NodeIndex>,
+    contract: bool,
+}
+
+impl Ownership<'_> {
+    fn provenance(&self) -> EdgeProvenance {
+        if self.inferred_layer {
+            Inferred
+        } else {
+            self.targets.values().copied().max().unwrap_or(Inferred)
+        }
+    }
+
+    pub(super) fn value(&self) -> Value {
+        json!({"targets":self.targets.keys().collect::<Vec<_>>(), "layer":self.layer,
+            "provenance":self.provenance().label(), "is_contract":self.contract})
+    }
+}
+
+impl ArchGraph {
+    pub(super) fn document_at(&self, path: &str) -> Option<NodeIndex> {
+        let path = config_path(path);
+        if is_contract(path) {
+            return self.index.get(&key(Kind::Contract, ARBITER, path)).copied();
+        }
+        let (target, rest) = rel_below(path, "product/overrides").split_once('/')?;
+        let kind = match rest.split_once('/')?.0 {
+            "design-rules" => Kind::Rule,
+            "code-structures" | "comment-structures" => Kind::Template,
+            _ => return None,
+        };
+        self.index.get(&key(kind, target, path)).copied()
+    }
+
+    pub(super) fn ownership(&self, path: &str) -> Ownership<'_> {
+        let mut result = Ownership {
+            document: self.document_at(path),
+            contract: is_contract(config_path(path)),
+            ..Default::default()
+        };
+        if let Some(i) = result.document {
+            let n = &self.graph[i];
+            if n.kind == Kind::Contract {
+                for edge in self.graph.edges_directed(i, petgraph::Incoming) {
+                    let p = edge.weight().provenance;
+                    if p != Unresolved {
+                        let target = self.graph[edge.source()].target.as_str();
+                        result
+                            .targets
+                            .entry(target)
+                            .and_modify(|v| *v = (*v).min(p))
+                            .or_insert(p);
+                    }
+                }
+            } else {
+                result.targets.insert(&n.target, Derived);
+                result.layer = nonblank(Some(&n.layer));
+            }
+            return result;
+        }
+        if result.contract {
+            result.targets.insert(ARBITER, Inferred);
+            return result;
+        }
+        // Longest component-aligned root wins. Preserve ties across target rows.
+        let mut best = 0;
+        for target in &self.scope.active_targets {
+            let idx = self.index[&key(Kind::Target, target, "")];
+            for edge in self.graph.edges(idx) {
+                let Relation::OwnsPath { prefix, layer } = &edge.weight().relation else {
+                    continue;
+                };
+                if prefix.len() < best
+                    || !(path == prefix
+                        || path
+                            .strip_prefix(prefix)
+                            .is_some_and(|s| s.starts_with('/')))
+                {
+                    continue;
+                }
+                if prefix.len() > best {
+                    best = prefix.len();
+                    result.targets.clear();
+                    result.layer = None;
+                }
+                let p = edge.weight().provenance;
+                result
+                    .targets
+                    .entry(target)
+                    .and_modify(|v| *v = (*v).min(p))
+                    .or_insert(p);
+                if !layer.is_empty() {
+                    result.layer = Some(layer);
+                }
+            }
+        }
+        if result.layer.is_none() {
+            // A familiar directory outside a declared module layout is only a hint.
+            const LAYERS: [&str; 7] = [
+                "domain",
+                "application",
+                "infrastructure",
+                "presentation",
+                "api",
+                "data",
+                "ui",
+            ];
+            result.layer = path[best..]
+                .split('/')
+                .rev()
+                .skip(1)
+                .find_map(|part| LAYERS.into_iter().find(|&layer| layer == part));
+            result.inferred_layer = result.layer.is_some();
+        }
+        result
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Review<'a> {
+    targets: BTreeSet<&'a str>,
+    confirmed: BTreeSet<&'a str>,
+    sources: BTreeSet<&'a str>,
+    contracts: BTreeSet<NodeIndex>,
+    layers: BTreeSet<&'a str>,
+    terms: BTreeSet<String>,
+    unowned: Vec<&'a str>,
+    missing_contracts: Vec<&'a str>,
+}
+
+impl<'a> Review<'a> {
+    fn finding(out: &mut Output, code: &str, message: String, p: EdgeProvenance, error: bool) {
+        let severity = if error && p != Inferred {
+            "error"
+        } else {
+            "warning"
+        };
+        out.push(
+            "findings",
+            json!({"code":code, "message":message, "severity":severity, "provenance":p.label()}),
+        );
+    }
+
+    pub(super) fn add(&mut self, arch: &'a ArchGraph, path: &'a str) -> Ownership<'a> {
+        let owner = arch.ownership(path);
+        self.targets.extend(owner.targets.keys().copied());
+        self.confirmed.extend(
+            owner
+                .targets
+                .iter()
+                .filter(|(_, p)| **p != Inferred)
+                .map(|(&t, _)| t),
+        );
+        if owner.contract {
+            self.targets.insert(ARBITER);
+            if let Some(i) = owner.document {
+                self.contracts.insert(i);
+            } else {
+                self.missing_contracts.push(path);
+            }
+        } else if owner.document.is_none() {
+            self.sources.extend(owner.targets.keys().copied());
+            if owner.targets.is_empty()
+                && matches!(
+                    path.rsplit_once('.').map(|(_, ext)| ext),
+                    Some(
+                        "rs" | "kt"
+                            | "kts"
+                            | "java"
+                            | "swift"
+                            | "ts"
+                            | "tsx"
+                            | "js"
+                            | "jsx"
+                            | "py"
+                            | "c"
+                            | "h"
+                            | "cpp"
+                            | "go"
+                    )
+                )
+            {
+                self.unowned.push(path);
+            }
+        }
+        self.layers.extend(owner.layer);
+        if self.terms.len() < 64 {
+            self.terms.extend(pack::words(path).take(16));
+        }
+        owner
+    }
+
+    pub(super) fn complete(
+        &mut self,
+        arch: &'a ArchGraph,
+        diff: bool,
+        out: &mut Output,
+    ) -> Result<()> {
+        if self.targets.is_empty()
+            && self.terms.is_empty()
+            && self.unowned.is_empty()
+            && self.missing_contracts.is_empty()
+        {
+            return Ok(());
+        }
+        self.targets.insert(ARBITER);
+        let reserve = out.remaining * 2 / 3;
+        if diff {
+            self.diff_summary(arch, out);
+        }
+        let terms = self
+            .layers
+            .iter()
+            .map(|s| s.to_string())
+            .chain(self.terms.iter().cloned())
+            .take(64)
+            .collect::<Vec<_>>();
+        let [mut rules, mut templates, rows, _] = arch.rank(&self.targets, &terms, None)?;
+        let relevant = |n: &GraphNode| {
+            n.target == ARBITER
+                || n.layer.is_empty()
+                || self.layers.is_empty()
+                || self.layers.contains(n.layer.as_str())
+                || n.layer.starts_with('_')
+        };
+        rules.retain(|(n, _)| relevant(n));
+        templates.retain(|(n, _)| relevant(n));
+        self.diagnostics(arch, &rules, out);
+        let tail = out.defer_tail("findings", reserve);
+        let checks = self.checklist(arch, &rows, relevant);
+        // Keep space for local guidance even when the arbiter has many matches.
+        let mut shared = if self.targets.len() > 1 { 8usize } else { 24 };
+        let mut rules = rules.into_iter().filter(|(n, _)| {
+            if n.target != ARBITER {
+                return true;
+            }
+            if shared == 0 {
+                return false;
+            }
+            shared -= 1;
+            true
+        });
+        let mut templates = templates.into_iter().take(if diff { 0 } else { 10 });
+        let mut checks = checks.into_iter().take(10);
+        for _ in 0..24 {
+            check_cancelled()?;
+            if let Some((n, r)) = rules.next() {
+                out.push("rules", json!({"path":n.path,"target":n.target,"category":n.category,"provenance":r.provenance.label()}));
+            }
+            if let Some(n) = checks.next() {
+                out.push(
+                    "compliance",
+                    json!({"path":n.path,"target":n.target,"rule_id":n.id,"summary":n.summary}),
+                );
+            }
+            if let Some((n, _)) = templates.next() {
+                out.push("templates", json!(n.path));
+            }
+        }
+        for item in tail.into_iter().rev() {
+            out.push("findings", item);
+        }
+        Ok(())
+    }
+
+    fn diff_summary(&self, arch: &ArchGraph, out: &mut Output) {
+        for target in &self.targets {
+            out.push("affected_targets", json!(target));
+        }
+        for &i in &self.contracts {
+            let contract = &arch.graph[i];
+            let missing: BTreeSet<_> = arch
+                .graph
+                .edges_directed(i, petgraph::Incoming)
+                .filter(|e| matches!(e.weight().provenance, Declared | Derived))
+                .map(|e| arch.graph[e.source()].target.as_str())
+                .filter(|t| *t != ARBITER && !self.sources.contains(t))
+                .collect();
+            if !missing.is_empty() {
+                Self::finding(
+                    out,
+                    "contract_without_target_changes",
+                    format!(
+                        "{} changed without changes in {}",
+                        contract.path,
+                        missing.into_iter().collect::<Vec<_>>().join(", ")
+                    ),
+                    Derived,
+                    false,
+                );
+            }
+        }
+    }
+
+    fn diagnostics(&self, arch: &ArchGraph, rules: &[(&GraphNode, pack::Rank)], out: &mut Output) {
+        let mut diagnostics = self.contracts.clone();
+        diagnostics.extend(
+            self.targets
+                .iter()
+                .map(|t| arch.index[&key(Kind::Target, t, "")]),
+        );
+        diagnostics.extend(
+            rules
+                .iter()
+                .map(|(n, _)| arch.index[&key(n.kind, &n.target, &n.path)]),
+        );
+        for i in diagnostics {
+            let n = &arch.graph[i];
+            if arch
+                .graph
+                .edges(i)
+                .any(|e| e.weight().provenance == Unresolved)
+            {
+                let (code, source) = match n.kind {
+                    Kind::Target => ("unresolved_contract", &n.target),
+                    Kind::Contract => ("unresolved_target", &n.path),
+                    _ => ("unresolved_rule", &n.path),
+                };
+                Self::finding(
+                    out,
+                    code,
+                    format!("{source} has unresolved references"),
+                    Derived,
+                    n.kind == Kind::Target && self.confirmed.contains(n.target.as_str()),
+                );
+            }
+        }
+        for path in &self.missing_contracts {
+            Self::finding(
+                out,
+                "unresolved_contract",
+                format!("{path} is not in the current contract index"),
+                Inferred,
+                false,
+            );
+        }
+        for path in &self.unowned {
+            if out.remaining < 64 {
+                out.value["budget"]["truncated"] = json!(true);
+                break;
+            }
+            Self::finding(
+                out,
+                "unowned_source",
+                format!("No active target owns {path}"),
+                Inferred,
+                false,
+            );
+        }
+    }
+
+    fn checklist(
+        &self,
+        arch: &'a ArchGraph,
+        rows: &[(&GraphNode, pack::Rank)],
+        relevant: impl Fn(&GraphNode) -> bool,
+    ) -> Vec<&'a GraphNode> {
+        // Rank linked and keyword-matched checks ahead of the target's other rows.
+        let scores: BTreeMap<_, _> = rows
+            .iter()
+            .map(|(n, r)| (n.path.as_str(), r.score))
+            .collect();
+        let mut checks = Vec::new();
+        for i in arch.graph.node_indices() {
+            let n = &arch.graph[i];
+            if n.kind != Kind::ChecklistRow || !self.targets.contains(n.target.as_str()) {
+                continue;
+            }
+            let mut parents = arch.graph.edges_directed(i, petgraph::Incoming).peekable();
+            if parents.peek().is_none()
+                || parents.any(|edge| {
+                    let rule = &arch.graph[edge.source()];
+                    relevant(rule) && rule.applies_to(&self.targets)
+                })
+            {
+                checks.push(n);
+            }
+        }
+        checks.sort_by_key(|n| {
+            (
+                Reverse(scores.get(n.path.as_str()).copied().unwrap_or(0)),
+                n.target == ARBITER,
+                &n.path,
+            )
+        });
+        checks
+    }
+}
+
+impl GraphCache {
+    pub(crate) fn check_file(
+        &self,
+        repo: &Path,
+        raw: &str,
+        max: usize,
+        offline: bool,
+    ) -> Result<String> {
+        let (path, exists) = checked_path(&Dir::open(repo)?, raw)?;
+        let arch = self.snapshot(repo, offline)?;
+        let mut review = Review::default();
+        let owner = review.add(&arch, &path);
+        let mut out = Output::response(
+            json!({
+                "snapshot_id":arch.snapshot_id,"repo_dir":repo,"path":path,"exists":exists,"ownership":owner.value(),
+                "findings":[],"rules":[],"templates":[],"compliance":[]
+            }),
+            max,
+        );
+        review.complete(&arch, false, &mut out)?;
+        for warning in &arch.warnings {
+            out.push("warnings", json!(warning));
+        }
+        Ok(out.finish())
+    }
+}

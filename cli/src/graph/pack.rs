@@ -4,13 +4,13 @@ use serde_json::{Value, json};
 use std::cmp::Reverse;
 
 #[derive(Clone, Copy)]
-struct Rank {
-    score: usize,
+pub(super) struct Rank {
+    pub(super) score: usize,
     hop: usize,
-    provenance: EdgeProvenance,
+    pub(super) provenance: EdgeProvenance,
 }
 
-fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+pub(super) fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|s| s.len() > 2)
         .map(|word| word.to_lowercase())
@@ -75,27 +75,12 @@ impl ArchGraph {
         }
         for file in files {
             check_cancelled()?;
-            let mut best = None;
-            for e in self.graph.edge_references() {
-                let Relation::OwnsPath { prefix, layer } = &e.weight().relation else {
-                    continue;
-                };
-                if (file == prefix
-                    || file
-                        .strip_prefix(prefix)
-                        .is_some_and(|s| s.starts_with('/')))
-                    && best.is_none_or(|(len, _, _)| prefix.len() > len)
-                {
-                    best = Some((prefix.len(), self.graph[e.source()].target.as_str(), layer));
-                }
+            let owner = self.ownership(file);
+            if target.is_none() {
+                targets.extend(owner.targets.keys().copied());
             }
-            if let Some((_, owner, layer)) = best {
-                if target.is_none() {
-                    targets.insert(owner);
-                }
-                if !layer.is_empty() {
-                    terms.insert(layer.clone());
-                }
+            if let Some(layer) = owner.layer {
+                terms.insert(layer.to_owned());
             }
             terms.extend(words(file).take(16));
         }
@@ -205,20 +190,13 @@ impl ArchGraph {
         Ok(ranks)
     }
 
-    fn rank(
+    pub(super) fn rank(
         &self,
         targets: &BTreeSet<&str>,
         terms: &[String],
         category: Option<String>,
     ) -> Result<Matches<'_>> {
-        let allowed = |i: NodeIndex| {
-            let n = &self.graph[i];
-            targets.contains(n.target.as_str())
-                && (n.binds.is_empty()
-                    || n.binds.iter().any(|t| {
-                        (t != ARBITER || targets.len() == 1) && targets.contains(t.as_str())
-                    }))
-        };
+        let allowed = |i: NodeIndex| self.graph[i].applies_to(targets);
         let matches_category = |n: &GraphNode| {
             category.as_ref().is_none_or(|cat| {
                 case_fold(&n.category).contains(cat) || case_fold(&n.path).contains(cat)
@@ -407,47 +385,7 @@ impl ArchGraph {
                 break;
             }
         }
+        out.count_rules();
         Ok(out.finish())
-    }
-}
-
-/// Start with upper bounds for both counters. Each append charges the
-/// encoded value (including JSON escapes) and its separating comma.
-struct Output {
-    value: Value,
-    remaining: usize,
-}
-
-impl Output {
-    fn new(mut value: Value, max: usize) -> Self {
-        if value.to_string().len() > max {
-            value["repo_dir"] = json!("…");
-            value["budget"]["truncated"] = json!(true);
-        }
-        Self {
-            remaining: max - value.to_string().len(),
-            value,
-        }
-    }
-    fn push(&mut self, name: &str, item: Value) {
-        let array = self.value[name].as_array_mut().unwrap();
-        let cost = item.to_string().len() + usize::from(!array.is_empty());
-        if cost <= self.remaining {
-            self.remaining -= cost;
-            array.push(item);
-        } else {
-            self.value["budget"]["truncated"] = json!(true);
-        }
-    }
-    fn finish(mut self) -> String {
-        self.value["budget"]["returned_rules"] =
-            json!(self.value["rules"].as_array().unwrap().len());
-        loop {
-            let text = self.value.to_string();
-            if self.value["budget"]["used_bytes"] == text.len() {
-                return text;
-            }
-            self.value["budget"]["used_bytes"] = json!(text.len());
-        }
     }
 }

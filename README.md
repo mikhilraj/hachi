@@ -150,9 +150,9 @@ args = ["mcp"]
 </details>
 
 <details>
-<summary><strong>MCP tools &amp; protocol details (7 tools)</strong></summary>
+<summary><strong>MCP tools &amp; protocol details (11 tools)</strong></summary>
 
-`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes seven target-scoped tools:
+`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes eleven target-scoped tools.
 
 | Tool | Read-Only | Purpose |
 |---|---|---|
@@ -162,7 +162,13 @@ args = ["mcp"]
 | `hachi_get_folder_structure` | Yes | Reads generated workspace folder specs |
 | `hachi_get_template` | Yes | Reads code-structure and comment-structure templates |
 | `hachi_get_compliance_checklist` | Yes | Reads compliance prompt checklists for active targets |
+| `hachi_task_pack` | Yes | Ranks rules, templates, checks, and contracts for a task |
+| `hachi_check_file` | Yes | Checks ownership, layer, and applicable guidance for an existing or proposed relative path |
+| `hachi_review_diff` | Yes | Reviews staged, unstaged, and untracked files or compares `base_ref...HEAD` |
+| `hachi_impact` | Yes | Traces declared and advisory dependencies from paths, a contract, a rule, or a target |
 | `hachi_run_gates` | No | Runs `todo`, `check`, `boundaries`, `module-files`, or `rename-check` against `repo_path` |
+
+The four graph tools take an absolute `repo_dir` and use a local stack or an already cached pin. Their compact JSON defaults to 16,384 bytes. Set `max_bytes` from 1,024 to 65,536 and check `budget.truncated` for omissions. Working-tree status preserves Git’s two columns for staged and unstaged changes. Branch status uses Git’s name-status codes.
 
 - Client setup, cache locks, offline mode (`HACHI_OFFLINE=1`), and security guarantees: [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md)
 - Reusable coding-agent workflow skill: [`skills/hachi/SKILL.md`](skills/hachi/SKILL.md)

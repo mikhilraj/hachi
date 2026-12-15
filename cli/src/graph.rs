@@ -8,6 +8,17 @@ use petgraph::visit::{EdgeFiltered, EdgeRef};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
+#[path = "graph/diff.rs"]
+mod diff;
+#[path = "graph/impact.rs"]
+mod impact;
+#[path = "graph/output.rs"]
+mod output;
+#[path = "graph/review.rs"]
+mod review;
+pub(crate) use impact::ImpactFilter;
+use output::Output;
+
 #[path = "graph/pack.rs"]
 mod pack;
 #[path = "graph/watch.rs"]
@@ -67,6 +78,22 @@ impl GraphCache {
             safe_join_under(repo, file)?;
             files.push(path_components(&normalize_relative_input(file)?).join("/"));
         }
+        let (graph, hit) = self.load(&resolved, offline)?;
+        graph.pack(&repo.to_string_lossy(), filter, &files, hit)
+    }
+
+    // These queries are rooted at the supplied directory, even within a larger checkout.
+    fn snapshot(&self, repo: &Path, offline: bool) -> Result<Arc<ArchGraph>> {
+        check_cancelled()?;
+        let resolved = match library_example(repo)? {
+            Some(example) => example,
+            None => crate::cache::resolve_stack_read_only(repo)?,
+        };
+        Ok(self.load(&resolved, offline)?.0)
+    }
+
+    fn load(&self, resolved: &ResolvedStack, offline: bool) -> Result<(Arc<ArchGraph>, bool)> {
+        let repo = &resolved.repo_root;
         // One bounded slot shared by all the session's worker snapshots. Never
         // retain the pin's shared lease while the session is idle.
         let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -75,13 +102,13 @@ impl GraphCache {
             && entry.repo == *repo
             && entry.offline == offline
             && entry.stack == resolved.stack_root
-            && entry.watch.current(&resolved)?
+            && entry.watch.current(resolved)?
         {
             (entry.graph.clone(), true)
         } else {
             *cached = None;
             let ctx = query_context(resolved.clone())?;
-            let mut watch = Watch::new(&resolved)?;
+            let mut watch = Watch::new(resolved)?;
             let graph = Arc::new(ArchGraph::compile(&ctx, &mut watch)?);
             *cached = Some(Cached {
                 repo: repo.clone(),
@@ -92,8 +119,7 @@ impl GraphCache {
             });
             (graph, false)
         };
-        drop(cached);
-        graph.pack(&repo.to_string_lossy(), filter, &files, hit)
+        Ok((graph, hit))
     }
 }
 
@@ -143,6 +169,15 @@ struct GraphNode {
 }
 
 impl GraphNode {
+    fn applies_to(&self, targets: &BTreeSet<&str>) -> bool {
+        targets.contains(self.target.as_str())
+            && (self.binds.is_empty()
+                || self
+                    .binds
+                    .iter()
+                    .any(|t| (t != ARBITER || targets.len() == 1) && targets.contains(t.as_str())))
+    }
+
     fn new(kind: Kind, target: &str, path: &str) -> Self {
         Self {
             kind,
@@ -158,7 +193,7 @@ impl GraphNode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum EdgeProvenance {
     Declared,
@@ -168,6 +203,18 @@ enum EdgeProvenance {
 }
 
 use EdgeProvenance::*;
+
+impl EdgeProvenance {
+    // The task pack retains its original lowercase wire format.
+    fn label(self) -> &'static str {
+        match self {
+            Declared => "Declared",
+            Derived => "Derived",
+            Inferred => "Inferred",
+            Unresolved => unreachable!("diagnostics are never traversed"),
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Relation {
@@ -253,6 +300,23 @@ fn strings(value: Option<&toml::Value>) -> impl Iterator<Item = &str> {
 }
 
 impl ArchGraph {
+    fn contract_index(&self, reference: &str) -> Option<NodeIndex> {
+        let reference = rel_below(reference, ".code-generation-config");
+        let stem = rel_below(reference, "product/contracts");
+        let path = format!(
+            "product/contracts/{}.toml",
+            stem.strip_suffix(".toml").unwrap_or(stem)
+        );
+        self.index
+            .get(&key(Kind::Contract, ARBITER, &path))
+            .copied()
+            .or_else(|| {
+                self.graph.node_indices().find(|&i| {
+                    self.graph[i].kind == Kind::Contract && self.graph[i].id == reference
+                })
+            })
+    }
+
     fn compile(ctx: &QueryContext, watch: &mut Watch) -> Result<Self> {
         let mut budget = ResponseBudget::new();
         let mut fingerprints = BTreeMap::new();
@@ -502,16 +566,7 @@ impl Builder {
                     } else {
                         Relation::Consumes
                     };
-                    let stem = reference
-                        .strip_prefix("product/contracts/")
-                        .unwrap_or(reference);
-                    let path = format!(
-                        "product/contracts/{}.toml",
-                        stem.strip_suffix(".toml").unwrap_or(stem)
-                    );
-                    if let Some(&contract) =
-                        self.arch.index.get(&key(Kind::Contract, ARBITER, &path))
-                    {
+                    if let Some(contract) = self.arch.contract_index(reference) {
                         self.edge(owner, contract, relation, Declared)?;
                     } else {
                         self.unresolved(owner, relation, reference)?;
@@ -622,6 +677,14 @@ impl Builder {
             }
         }
         if kind == Kind::Contract {
+            if let Some(id) = [doc.get("contract"), Some(doc), Some(meta)]
+                .into_iter()
+                .flatten()
+                .map(|row| field(row, "id"))
+                .find(|s| !s.is_empty())
+            {
+                node.id = id.into();
+            }
             node.summary = compact(field(doc, "description"));
             node.category = doc
                 .as_table()
@@ -637,6 +700,21 @@ impl Builder {
         let idx = self.node(node)?;
         if kind == Kind::Rule {
             self.citations(idx, doc)?;
+            let rule = &self.arch.graph[idx];
+            let applies = if target != ARBITER {
+                vec![self.target(target).unwrap()]
+            } else {
+                self.arch
+                    .scope
+                    .active_targets
+                    .iter()
+                    .filter(|t| rule.binds.is_empty() || rule.binds.contains(t))
+                    .filter_map(|t| self.target(t))
+                    .collect()
+            };
+            for owner in applies {
+                self.edge(idx, owner, Relation::AppliesTo, Declared)?;
+            }
         } else if kind == Kind::Contract {
             self.contract(idx, doc)?;
         }

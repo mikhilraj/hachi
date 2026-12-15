@@ -267,3 +267,242 @@ fn a_link_never_redirects_a_pack_or_retains_stale_nodes() {
         Err(HachiError::PathEscape(_))
     ));
 }
+
+fn bounded(text: String, max: usize) -> Value {
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert!(text.len() <= max, "{text}");
+    assert_eq!(value["budget"]["used_bytes"], text.len());
+    assert_eq!(value["budget"]["max_bytes"], max);
+    value
+}
+
+#[test]
+fn file_review_uses_the_longest_layout_and_ranks_bound_rules() {
+    let repo = Repo::new();
+    repo.write("product/product.toml",
+        "[targets]\nactive=['api','app']\n[[modules]]\nname='loans'\ntarget='api'\nlayers=['domain']");
+    repo.write(
+        "product/compliance/api.md",
+        &"- [ ] Check domain\n".repeat(12),
+    );
+    let path = "backend/loans/domain/needle.rs";
+    let file = repo.0.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "unchanged").unwrap();
+    let cache = GraphCache::default();
+    let run = |path, max| bounded(cache.check_file(&repo.0, path, max, true).unwrap(), max);
+    let full = run(path, DEFAULT_BYTES);
+    assert_eq!(full, run(path, DEFAULT_BYTES));
+    assert_eq!(full["exists"], true);
+    assert_eq!(
+        full["ownership"],
+        json!({"targets":["api"],"provenance":"Derived","layer":"domain","is_contract":false})
+    );
+    assert_eq!(full["rules"][0]["target"], ARBITER);
+    assert_eq!(full["rules"][1]["target"], "api");
+    assert!(full["templates"].to_string().contains("item.toml"));
+    assert_eq!(full["compliance"].as_array().unwrap().len(), 10);
+    assert!(full["findings"].to_string().contains("unresolved_rule"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "unchanged");
+    let contract = run(
+        ".code-generation-config/product/contracts/loans.toml",
+        DEFAULT_BYTES,
+    );
+    assert_eq!(contract["ownership"]["targets"], json!(["api", "app"]));
+    assert_eq!(contract["ownership"]["is_contract"], true);
+    assert_eq!(contract["ownership"]["provenance"], "Declared");
+    assert_eq!(contract["snapshot_id"], full["snapshot_id"]);
+    let unowned = run("backend-other/no.rs", DEFAULT_BYTES);
+    assert_eq!(unowned["exists"], false);
+    assert_eq!(unowned["findings"][0]["severity"], "warning");
+    assert_eq!(unowned["findings"][0]["provenance"], "Inferred");
+    assert_eq!(run(path, MIN_BYTES)["budget"]["truncated"], true);
+    assert_eq!(
+        run(&format!("missing/{}.rs", "🦀".repeat(400)), MIN_BYTES)["budget"]["truncated"],
+        true
+    );
+}
+
+#[test]
+fn review_rejects_unsafe_paths_including_missing_children() {
+    let repo = Repo::new();
+    let cache = GraphCache::default();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(repo.0.parent().unwrap(), repo.0.join("escape")).unwrap();
+    for path in [
+        "",
+        ".",
+        "../file",
+        "a\\..\\file",
+        "/tmp/file",
+        "x\0y",
+        "C:\\root",
+        #[cfg(unix)]
+        "escape/missing.rs",
+        #[cfg(unix)]
+        "escape",
+    ] {
+        assert!(
+            cache.check_file(&repo.0, path, MIN_BYTES, true).is_err(),
+            "{path}"
+        );
+        let paths = [path];
+        let filter = ImpactFilter {
+            paths: &paths,
+            ..Default::default()
+        };
+        assert!(
+            cache.impact(&repo.0, &filter, 2, MIN_BYTES, true).is_err(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn impact_honors_binds_contract_roles_and_inferred_paths() {
+    let repo = Repo::new();
+    repo.write(
+        "stack/_cross_target/design-rules/global.toml",
+        "[metadata]\nbinds=['api','app','_cross_target','inactive']",
+    );
+    repo.write(
+        "product/contracts/other.toml",
+        "[contract]\nid='wire-v2'\nproducer='api'\nconsumer='app'",
+    );
+    repo.write("product/contracts/api-inferred.toml", "");
+    let cache = GraphCache::default();
+    let run = |filter: ImpactFilter<'_>, depth, max| {
+        bounded(
+            cache.impact(&repo.0, &filter, depth, max, true).unwrap(),
+            max,
+        )
+    };
+    let all = run(
+        ImpactFilter {
+            rule: Some("_cross_target/design-rules/global.toml"),
+            ..Default::default()
+        },
+        1,
+        DEFAULT_BYTES,
+    );
+    assert_eq!(all["affected_targets"].as_array().unwrap().len(), 3);
+    assert!(
+        all["affected_targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["role"] == "governed" && v["provenance"] == "Declared")
+    );
+    let narrow = run(
+        ImpactFilter {
+            rule: Some("_cross_target/design-rules/shared.toml"),
+            ..Default::default()
+        },
+        2,
+        DEFAULT_BYTES,
+    );
+    assert_eq!(
+        narrow["affected_targets"],
+        json!([{"target":"api","role":"governed","provenance":"Declared"}])
+    );
+    let by_id = run(
+        ImpactFilter {
+            contract: Some("wire-v2"),
+            ..Default::default()
+        },
+        1,
+        DEFAULT_BYTES,
+    );
+    let by_path = run(
+        ImpactFilter {
+            paths: &["product/contracts/other.toml"],
+            ..Default::default()
+        },
+        1,
+        DEFAULT_BYTES,
+    );
+    assert_eq!(by_id, by_path);
+    assert_eq!(
+        by_id["affected_targets"],
+        json!([
+            {"target":"api","role":"producer","provenance":"Declared"},
+            {"target":"app","role":"consumer","provenance":"Declared"}
+        ])
+    );
+    let advisory = run(
+        ImpactFilter {
+            paths: &["api/src/new.rs"],
+            ..Default::default()
+        },
+        4,
+        DEFAULT_BYTES,
+    );
+    assert_eq!(advisory["declared_impacts"], json!([]));
+    assert!(
+        advisory["advisory_impacts"]
+            .to_string()
+            .contains("api-inferred.toml")
+    );
+    assert!(
+        advisory["advisory_impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["provenance"] == "Inferred")
+    );
+    let mixed = run(
+        ImpactFilter {
+            contract: Some("loans"),
+            paths: &["api/src/new.rs"],
+            ..Default::default()
+        },
+        3,
+        DEFAULT_BYTES,
+    );
+    assert!(
+        mixed["declared_impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["provenance"] != "Inferred")
+    );
+    assert!(!mixed["affected_targets"].to_string().contains("unknown"));
+}
+
+#[test]
+fn impact_depth_limits_cycles_and_citations_with_exact_budgets() {
+    let repo = Repo::new();
+    let cache = GraphCache::default();
+    let filter = ImpactFilter {
+        rule: Some("api/design-rules/a.toml"),
+        ..Default::default()
+    };
+    let run = |depth, max| {
+        bounded(
+            cache.impact(&repo.0, &filter, depth, max, true).unwrap(),
+            max,
+        )
+    };
+    for depth in 1..=4 {
+        let v = run(depth, DEFAULT_BYTES);
+        assert_eq!(
+            v["affected_rules"].as_array().unwrap().len(),
+            (depth + 1).min(4)
+        );
+        assert_eq!(v["affected_templates"].as_array().unwrap().len(), 1);
+        assert_eq!(v, run(depth, DEFAULT_BYTES));
+    }
+    assert_eq!(run(4, 1024)["budget"]["truncated"], true);
+    assert!(
+        cache
+            .impact(&repo.0, &ImpactFilter::default(), 2, DEFAULT_BYTES, true)
+            .is_err()
+    );
+    for depth in [0, 5] {
+        assert!(
+            cache
+                .impact(&repo.0, &filter, depth, DEFAULT_BYTES, true)
+                .is_err()
+        );
+    }
+}

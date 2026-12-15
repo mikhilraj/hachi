@@ -1,0 +1,212 @@
+//! Traverse dependency edges in both directions, keeping derived and inferred paths distinct.
+use super::*;
+use serde_json::json;
+use std::collections::VecDeque;
+
+#[derive(Default)]
+pub(crate) struct ImpactFilter<'a> {
+    pub paths: &'a [&'a str],
+    pub contract: Option<&'a str>,
+    pub rule: Option<&'a str>,
+    pub target: Option<&'a str>,
+}
+
+#[derive(Default)]
+struct Traversal {
+    // Keep the strongest evidence per role. A later, stronger path must also
+    // propagate to descendants, even if an advisory shortcut reached them first.
+    visited: BTreeMap<(NodeIndex, &'static str), (EdgeProvenance, usize)>,
+    queue: VecDeque<(NodeIndex, &'static str, EdgeProvenance, usize)>,
+}
+
+impl Traversal {
+    fn visit(&mut self, idx: NodeIndex, role: &'static str, p: EdgeProvenance, depth: usize) {
+        if self
+            .visited
+            .get(&(idx, role))
+            .is_some_and(|(best, _)| *best <= p)
+        {
+            return;
+        }
+        self.visited.insert((idx, role), (p, depth));
+        self.queue.push_back((idx, role, p, depth));
+    }
+
+    fn walk(&mut self, arch: &ArchGraph, max_depth: usize) -> Result<()> {
+        let graph = &arch.graph;
+        while let Some((idx, role, evidence, depth)) = self.queue.pop_front() {
+            check_cancelled()?;
+            if depth == max_depth {
+                continue;
+            }
+            for direction in [petgraph::Outgoing, petgraph::Incoming] {
+                let forward = direction == petgraph::Outgoing;
+                for edge in graph.edges_directed(idx, direction) {
+                    let weight = edge.weight();
+                    if weight.provenance == Unresolved {
+                        continue;
+                    }
+                    let next = if forward {
+                        edge.target()
+                    } else {
+                        edge.source()
+                    };
+                    let node = &graph[next];
+                    let next_role = match weight.relation {
+                        // A prefix is a self-edge. Only path selection can follow it.
+                        Relation::OwnsPath { .. } => continue,
+                        Relation::Produces if !forward => "producer",
+                        Relation::Consumes if !forward => "consumer",
+                        Relation::AppliesTo if forward => {
+                            // Reaching the arbiter as one bound target must not undo a rule's binds.
+                            if graph[idx].kind == Kind::Target && role != "owner" {
+                                continue;
+                            }
+                            "governed"
+                        }
+                        Relation::AppliesTo if role != "owner" || node.kind == Kind::Target => {
+                            continue;
+                        }
+                        Relation::AppliesTo if node.target != graph[idx].target => continue,
+                        _ => "",
+                    };
+                    if node.kind != Kind::ChecklistRow {
+                        self.visit(next, next_role, evidence.max(weight.provenance), depth + 1);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write(self, arch: &ArchGraph, out: &mut Output) {
+        let mut hits: Vec<_> = self.visited.into_iter().collect();
+        hits.sort_by_key(|&((i, role), (p, depth))| {
+            let n = &arch.graph[i];
+            (
+                n.kind != Kind::Target,
+                depth,
+                p,
+                n.target != ARBITER,
+                &n.target,
+                &n.path,
+                role,
+            )
+        });
+        for ((i, role), (p, depth)) in hits {
+            let n = &arch.graph[i];
+            let (kind, field) = match n.kind {
+                Kind::Target => ("target", "affected_targets"),
+                Kind::Rule => ("rule", "affected_rules"),
+                Kind::Template => ("template", "affected_templates"),
+                Kind::Contract => ("contract", "affected_contracts"),
+                Kind::ChecklistRow => continue,
+            };
+            let mut item = if n.kind == Kind::Target {
+                json!({"target":n.target,"role":role,"provenance":p.label()})
+            } else {
+                json!({"path":n.path,"provenance":p.label()})
+            };
+            out.push(field, item.clone());
+            item["kind"] = json!(kind);
+            item["depth"] = json!(depth);
+            out.push(
+                if p == Inferred {
+                    "advisory_impacts"
+                } else {
+                    "declared_impacts"
+                },
+                item,
+            );
+        }
+    }
+}
+
+impl GraphCache {
+    pub(crate) fn impact(
+        &self,
+        repo: &Path,
+        filter: &ImpactFilter<'_>,
+        depth: usize,
+        max: usize,
+        offline: bool,
+    ) -> Result<String> {
+        if filter.paths.is_empty()
+            && filter.target.is_none()
+            && filter.contract.is_none()
+            && filter.rule.is_none()
+        {
+            return Err(HachiError::InvalidArgument(
+                "provide at least one path, contract, rule or target".into(),
+            ));
+        }
+        if !(1..=4).contains(&depth) {
+            return Err(HachiError::InvalidArgument(
+                "max_depth must be in 1..=4".into(),
+            ));
+        }
+        let root = Dir::open(repo)?;
+        let mut paths = BTreeSet::new();
+        for raw in filter.paths {
+            check_cancelled()?;
+            paths.insert(review::checked_path(&root, raw)?.0);
+        }
+        let rule = filter.rule.map(review::relative).transpose()?;
+        let contract = filter.contract.map(review::relative).transpose()?;
+        let arch = self.snapshot(repo, offline)?;
+        let mut walk = Traversal::default();
+        let mut out = Output::response(
+            json!({
+                "repo_dir":repo, "snapshot_id":arch.snapshot_id,"seeds":[],
+                "affected_targets":[],"affected_contracts":[],"affected_rules":[],"affected_templates":[],
+                "declared_impacts":[],"advisory_impacts":[],"recommended_gates":["check","boundaries"]
+            }),
+            max,
+        );
+        if let Some(target) = filter.target {
+            ensure_active_target(target, &arch.scope)?;
+            walk.visit(
+                arch.index[&key(Kind::Target, target, "")],
+                "owner",
+                Declared,
+                0,
+            );
+            out.push("seeds", json!(target));
+        }
+        if let Some(path) = rule {
+            let idx = arch
+                .document_at(&path)
+                .filter(|&i| arch.graph[i].kind == Kind::Rule)
+                .ok_or_else(|| {
+                    HachiError::InvalidArgument(format!("unknown active rule: {path}"))
+                })?;
+            paths.insert(arch.graph[idx].path.clone());
+        }
+        if let Some(name) = contract {
+            let idx = arch
+                .contract_index(&name)
+                .ok_or_else(|| HachiError::InvalidArgument(format!("unknown contract: {name}")))?;
+            paths.insert(arch.graph[idx].path.clone());
+        }
+        for path in paths {
+            check_cancelled()?;
+            out.push("seeds", json!(path));
+            let owner = arch.ownership(&path);
+            if let Some(i) = owner.document {
+                walk.visit(i, "", Declared, 0);
+            } else if owner.targets.is_empty() {
+                out.push("warnings", json!(format!("No active target owns {path}")));
+            } else {
+                for (t, p) in owner.targets {
+                    walk.visit(arch.index[&key(Kind::Target, t, "")], "owner", p, 1);
+                }
+            }
+        }
+        walk.walk(&arch, depth)?;
+        walk.write(&arch, &mut out);
+        for warning in &arch.warnings {
+            out.push("warnings", json!(warning));
+        }
+        Ok(out.finish())
+    }
+}

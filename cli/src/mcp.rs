@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::error::{HachiError, Result};
-use crate::graph::{DEFAULT_BYTES, GraphCache, MAX_BYTES, MIN_BYTES};
+use crate::graph::{DEFAULT_BYTES, GraphCache, ImpactFilter, MAX_BYTES, MIN_BYTES};
 use crate::proc::CancelScope;
 use crate::query;
 
@@ -424,7 +424,7 @@ impl McpServer {
                             "name": "hachi",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. The seven query tools only read; hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
+                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. The ten query tools are read-only. hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
                     }),
                 ))
             }
@@ -588,7 +588,10 @@ impl McpServer {
         // `repo_path` selects the repository, so it is used byte-for-byte as given: trimming
         // would silently redirect `consumer ` to its sibling `consumer`. It must be absolute, as
         // advertised: a relative path would resolve against this server's working directory.
-        let repo_key = if name == "hachi_task_pack" {
+        let repo_key = if matches!(
+            name,
+            "hachi_task_pack" | "hachi_check_file" | "hachi_review_diff" | "hachi_impact"
+        ) {
             "repo_dir"
         } else {
             "repo_path"
@@ -650,6 +653,46 @@ impl McpServer {
             }
         };
 
+        let paths = |key: &str| -> std::result::Result<Vec<&str>, ToolCallError> {
+            match args.get(key) {
+                None => Ok(Vec::new()),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|v| {
+                        v.as_str().ok_or_else(|| {
+                            ToolCallError::InvalidParams(format!("{key} must contain only strings"))
+                        })
+                    })
+                    .collect(),
+                _ => Err(ToolCallError::InvalidParams(format!(
+                    "{key} must be an array of relative paths"
+                ))),
+            }
+        };
+        // Validate without trimming: a path's spaces are significant and control
+        // characters in a ref must be rejected before invoking Git.
+        let exact = |key: &str| -> std::result::Result<&str, ToolCallError> {
+            req_str(key)?;
+            Ok(args[key].as_str().unwrap())
+        };
+        let optional = |key: &str| args.contains_key(key).then(|| exact(key)).transpose();
+        let max_bytes = || {
+            let max = opt_uint("max_bytes", MIN_BYTES as u64)?.unwrap_or(DEFAULT_BYTES);
+            if max > MAX_BYTES {
+                return Err(ToolCallError::InvalidParams(format!(
+                    "max_bytes must be at most {MAX_BYTES}"
+                )));
+            }
+            Ok(max)
+        };
+        let review_result = |result: Result<String>| {
+            result.map(ToolBody::ok).map_err(|e| match e {
+                HachiError::InvalidArgument(_)
+                | HachiError::PathEscape(_)
+                | HachiError::InactiveTarget { .. } => ToolCallError::InvalidParams(e.to_string()),
+                _ => ToolCallError::ToolError(e),
+            })
+        };
         let offline = self.offline;
 
         match name {
@@ -676,24 +719,7 @@ impl McpServer {
             }
             "hachi_task_pack" => {
                 let repo = repo_path()?;
-                let files = match args.get("files") {
-                    None => Vec::new(),
-                    Some(Value::Array(items)) => items
-                        .iter()
-                        .map(|v| {
-                            v.as_str().ok_or_else(|| {
-                                ToolCallError::InvalidParams(
-                                    "files must contain only strings".into(),
-                                )
-                            })
-                        })
-                        .collect::<std::result::Result<Vec<_>, _>>()?,
-                    Some(_) => {
-                        return Err(ToolCallError::InvalidParams(
-                            "files must be an array of relative paths".into(),
-                        ));
-                    }
-                };
+                let files = paths("files")?;
                 let filter = query::TaskPackFilter {
                     task: req_str("task")?,
                     target: args
@@ -711,6 +737,49 @@ impl McpServer {
                     .pack(repo, &filter, offline)
                     .map(ToolBody::ok)
                     .map_err(ToolCallError::ToolError)
+            }
+            "hachi_check_file" => review_result(self.graphs.check_file(
+                repo_path()?,
+                exact("path")?,
+                max_bytes()?,
+                offline,
+            )),
+            "hachi_review_diff" => {
+                let untracked = match args.get("include_untracked") {
+                    None => true,
+                    Some(Value::Bool(b)) => *b,
+                    _ => {
+                        return Err(ToolCallError::InvalidParams(
+                            "include_untracked must be a boolean".into(),
+                        ));
+                    }
+                };
+                review_result(self.graphs.review_diff(
+                    repo_path()?,
+                    optional("base_ref")?,
+                    untracked,
+                    max_bytes()?,
+                    offline,
+                ))
+            }
+            "hachi_impact" => {
+                let files = paths("paths")?;
+                let filter = ImpactFilter {
+                    paths: &files,
+                    contract: optional("contract")?,
+                    rule: optional("rule")?,
+                    target: args
+                        .contains_key("target")
+                        .then(|| req_str("target"))
+                        .transpose()?,
+                };
+                review_result(self.graphs.impact(
+                    repo_path()?,
+                    &filter,
+                    opt_uint("max_depth", 1)?.unwrap_or(2),
+                    max_bytes()?,
+                    offline,
+                ))
             }
             "hachi_get_rule" => {
                 let target = req_str("target")?;
@@ -1809,6 +1878,17 @@ fn allowed_keys_for_tool(name: &str) -> Option<&'static [&'static str]> {
             "category",
             "max_bytes",
         ]),
+        "hachi_check_file" => Some(&["repo_dir", "path", "max_bytes"]),
+        "hachi_review_diff" => Some(&["repo_dir", "base_ref", "include_untracked", "max_bytes"]),
+        "hachi_impact" => Some(&[
+            "repo_dir",
+            "paths",
+            "contract",
+            "rule",
+            "target",
+            "max_depth",
+            "max_bytes",
+        ]),
         "hachi_get_rule" => Some(&["repo_path", "target", "rule_id"]),
         "hachi_get_folder_structure" => Some(&["repo_path", "target", "category"]),
         "hachi_get_template" => Some(&["repo_path", "target", "path"]),
@@ -1818,11 +1898,11 @@ fn allowed_keys_for_tool(name: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-/// JSON Schema definitions for all eight MCP tools exposed by `hachi mcp`.
+/// JSON Schema definitions for all eleven MCP tools exposed by `hachi mcp`.
 ///
 /// `offline` is the server's cache mode: an offline server never contacts a git remote.
 pub fn tool_definitions(offline: bool) -> Value {
-    // The seven query tools only read stack and product files. With a cold cache an online
+    // The remote-capable query tools only read stack and product files. With a cold cache an online
     // server fetches the pinned stack from its git remote first, so only an offline server
     // can promise a closed world.
     let query = json!({
@@ -1841,6 +1921,11 @@ pub fn tool_definitions(offline: bool) -> Value {
         "openWorldHint": true
     });
 
+    let local = json!({"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false});
+    let repo = json!({"type":"string","description":"Absolute path to the consumer repository or examples/library."});
+    let bytes =
+        json!({"type":"integer","minimum":MIN_BYTES,"maximum":MAX_BYTES,"default":DEFAULT_BYTES});
+    let path = json!({"type":"string","minLength":1,"description":"Nonblank repo-relative file path, without traversal or symlinks."});
     json!([
         {
             "name": "hachi_project_context",
@@ -1999,16 +2084,16 @@ pub fn tool_definitions(offline: bool) -> Value {
         {
             "name":"hachi_task_pack",
             "description":"Pack ranked rule summaries, templates, compliance rows and contracts for a task. Uses a local stack or an already cached pin. Inferred matches are advisory. The byte limit covers the compact JSON text.",
-            "annotations": {"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
+            "annotations": local,
             "inputSchema":{
                 "type":"object",
                 "properties":{
-                    "repo_dir":{"type":"string","description":"Absolute path to the consumer repository or examples/library."},
+                    "repo_dir":repo,
                     "task":{"type":"string","minLength":1,"description":"Nonblank task description."},
                     "target":{"type":"string","description":"Restrict to one active target and applicable cross-target rules."},
                     "files":{"type":"array","items":{"type":"string","minLength":1},"description":"Relative repository paths touched by the task."},
                     "category":{"type":"string","description":"Filter rules and checklist rows by category."},
-                    "max_bytes":{"type":"integer","minimum":MIN_BYTES,"maximum":MAX_BYTES,"default":DEFAULT_BYTES}
+                    "max_bytes":bytes
                 },
                 "required":["repo_dir","task"],
                 "additionalProperties":false
@@ -2033,6 +2118,43 @@ pub fn tool_definitions(offline: bool) -> Value {
                 },
                 "required": ["repo_path", "gate"],
                 "additionalProperties": false
+            }
+        },
+        {
+            "name":"hachi_check_file",
+            "description":"Check a file or proposed path against local architecture ownership, rules, templates and compliance rows. Inferred findings are advisory.",
+            "annotations":local,
+            "inputSchema":{
+                "type":"object","additionalProperties":false,"required":["repo_dir","path"],
+                "properties":{"repo_dir":repo,"path":path,"max_bytes":bytes}
+            }
+        },
+        {
+            "name":"hachi_review_diff",
+            "description":"Review staged, unstaged and untracked Git changes, or the branch diff from base_ref to HEAD. Returns affected targets, findings, rule pointers, checks and suggested gates.",
+            "annotations":local,
+            "inputSchema":{
+                "type":"object","additionalProperties":false,"required":["repo_dir"],
+                "properties":{"repo_dir":repo,"max_bytes":bytes,
+                    "base_ref":{"type":"string","minLength":1,"description":"Single Git ref or commit without a leading dash or control characters."},
+                    "include_untracked":{"type":"boolean","default":true,"description":"Include non-ignored untracked files in working-tree mode."}
+                }
+            }
+        },
+        {
+            "name":"hachi_impact",
+            "description":"Trace local architecture dependencies for paths, a contract, a rule or a target. Separates declared and derived impacts from advisory inferences.",
+            "annotations":local,
+            "inputSchema":{
+                "type":"object","additionalProperties":false,"required":["repo_dir"],
+                "anyOf":[{"required":["paths"],"properties":{"paths":{"minItems":1}}},{"required":["contract"]},{"required":["rule"]},{"required":["target"]}],
+                "properties":{"repo_dir":repo,"max_bytes":bytes,
+                    "paths":{"type":"array","items":path},
+                    "contract":{"type":"string","minLength":1,"description":"Contract ID or product/contracts path."},
+                    "rule":{"type":"string","minLength":1,"description":"Active rule path including the target directory."},
+                    "target":{"type":"string","minLength":1,"description":"Active target name."},
+                    "max_depth":{"type":"integer","minimum":1,"maximum":4,"default":2}
+                }
             }
         }
     ])

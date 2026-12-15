@@ -1,0 +1,242 @@
+//! Git's two NUL-delimited formats disagree on the order of rename paths.
+use super::*;
+use crate::proc;
+use serde_json::json;
+use std::process::Command;
+
+fn git(repo: &Path, args: &[&str], filters: &BTreeSet<&str>) -> Result<String> {
+    let mut cmd = Command::new("git");
+    proc::clear_git_repo_env(&mut cmd);
+    cmd.current_dir(repo)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "submodule.recurse=false",
+        ]);
+    // Even status can launch a clean filter with side effects. Override
+    // configured drivers only for this child, without reading their commands.
+    for driver in filters {
+        if driver.contains('=') {
+            return Err(HachiError::Git("unsupported Git filter name".into()));
+        }
+        for setting in ["clean=", "process=", "required=false"] {
+            cmd.arg("-c").arg(format!("{driver}.{setting}"));
+        }
+    }
+    cmd.args(args);
+    let out = proc::run_scoped_command(
+        &mut cmd,
+        proc::timeout_from_env(proc::ENV_GIT_TIMEOUT_SECS, proc::DEFAULT_TIMEOUT_SECS),
+        MAX_QUERY_RESPONSE_BYTES as usize,
+        |e| HachiError::Git(e.to_string()),
+    )?;
+    if out.timed_out {
+        return Err(HachiError::Git("diff review timed out".into()));
+    }
+    if args[0] == "config" && out.status.code() == Some(1) {
+        return Ok(String::new()); // No matching filter names.
+    }
+    if !out.status.success() {
+        return Err(HachiError::Git(
+            match args[0] {
+                "rev-parse" => "repo_dir is not a Git working tree",
+                "diff" => "cannot compare base_ref with HEAD, check the ref and merge base",
+                _ => "cannot read working tree status",
+            }
+            .into(),
+        ));
+    }
+    if out.stdout_truncated {
+        return Err(HachiError::Git(
+            "change list exceeds the capture limit".into(),
+        ));
+    }
+    String::from_utf8(out.stdout)
+        .map_err(|_| HachiError::Git("change list contains non-UTF-8 paths".into()))
+}
+
+#[derive(Debug)]
+struct Change<'a> {
+    path: &'a str,
+    status: &'a str,
+    old_path: Option<&'a str>,
+}
+
+fn parse<'a>(data: &'a str, prefix: &str, branch: bool) -> Result<Vec<Change<'a>>> {
+    let malformed = || HachiError::Git("malformed NUL-delimited change list".into());
+    if !data.is_empty() && !data.ends_with('\0') {
+        return Err(malformed());
+    }
+    let mut fields = data.split_terminator('\0');
+    let mut changes = Vec::new();
+    while let Some(record) = fields.next() {
+        check_cancelled()?;
+        let (status, first) = if branch {
+            (record, fields.next().ok_or_else(malformed)?)
+        } else {
+            let (xy, rest) = record.split_at_checked(2).ok_or_else(malformed)?;
+            (xy, rest.strip_prefix(' ').ok_or_else(malformed)?)
+        };
+        let (path, old_path) = if status.contains(['R', 'C']) {
+            let second = fields.next().ok_or_else(malformed)?;
+            if branch {
+                (second, Some(first))
+            } else {
+                (first, Some(second))
+            }
+        } else {
+            (first, None)
+        };
+        let path = path
+            .strip_prefix(prefix)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(malformed)?;
+        let old_path = old_path.and_then(|s| s.strip_prefix(prefix));
+        changes.push(Change {
+            path,
+            status,
+            old_path,
+        });
+    }
+    changes.sort_by_key(|c| (c.path, c.status, c.old_path));
+    Ok(changes)
+}
+
+impl GraphCache {
+    pub(crate) fn review_diff(
+        &self,
+        repo: &Path,
+        base: Option<&str>,
+        untracked: bool,
+        max: usize,
+        offline: bool,
+    ) -> Result<String> {
+        if let Some(name) = base
+            && (name.trim().is_empty()
+                || name.starts_with('-')
+                || name.contains(char::is_control)
+                || name.contains(".."))
+        {
+            return Err(HachiError::InvalidArgument(
+                "base_ref must be one nonblank ref without leading '-' or control characters"
+                    .into(),
+            ));
+        }
+        let empty = BTreeSet::new();
+        let prefix = git(repo, &["rev-parse", "--show-prefix"], &empty)?;
+        let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
+        // Porcelain paths are always relative to the Git root, even with a pathspec.
+        let mut filters = BTreeSet::new();
+        let names;
+        let data = if let Some(name) = base {
+            git(
+                repo,
+                &[
+                    "diff",
+                    "--name-status",
+                    "-z",
+                    "--no-relative",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--find-renames",
+                    "--ignore-submodules=dirty",
+                    &format!("{name}...HEAD"),
+                    "--",
+                    ".",
+                ],
+                &empty,
+            )?
+        } else {
+            names = git(
+                repo,
+                &[
+                    "config",
+                    "--null",
+                    "--name-only",
+                    "--get-regexp",
+                    r"^filter\..*\.(clean|process)$",
+                ],
+                &empty,
+            )?;
+            filters.extend(
+                names
+                    .split_terminator('\0')
+                    .filter_map(|s| s.rsplit_once('.').map(|(name, _)| name)),
+            );
+            git(
+                repo,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    if untracked { "-uall" } else { "-uno" },
+                    "--renames",
+                    "--ignore-submodules=dirty",
+                    "--",
+                    ".",
+                ],
+                &filters,
+            )?
+        };
+        let changes = parse(&data, prefix, base.is_some())?;
+        let arch = self.snapshot(repo, offline)?;
+        let mut out = Output::response(
+            json!({
+                "snapshot_id":arch.snapshot_id,"repo_dir":repo,"base_ref":base,
+                "mode":if base.is_some() {"base_ref"} else {"working_tree"},
+                "changed_files":[],"affected_targets":[],"findings":[],"rules":[],"compliance":[],
+                "recommended_gates":["check","boundaries"]
+            }),
+            max,
+        );
+        if !filters.is_empty() {
+            out.push("warnings", json!("Git clean filters were disabled for read-only review. Filtered files may appear modified."));
+        }
+        let mut review = review::Review::default();
+        for change in changes {
+            check_cancelled()?;
+            let owner = review.add(&arch, change.path);
+            let old = change.old_path.map(|path| review.add(&arch, path));
+            let mut item = owner.value();
+            item["path"] = json!(change.path);
+            item["status"] = json!(change.status);
+            if let Some(old) = old {
+                item["old_path"] = json!(change.old_path);
+                item["old_ownership"] = old.value();
+            }
+            out.push("changed_files", item);
+        }
+        let tail = out.defer_tail("changed_files", max / 2);
+        review.complete(&arch, true, &mut out)?;
+        for item in tail.into_iter().rev() {
+            out.push("changed_files", item);
+        }
+        for warning in &arch.warnings {
+            out.push("warnings", json!(warning));
+        }
+        Ok(out.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_order_and_literal_whitespace() {
+        let a = parse("RM dir/new\nname\0dir/ old\0", "dir/", false).unwrap();
+        let b = parse("R090\0dir/ old\0dir/new\nname\0", "dir/", true).unwrap();
+        for changes in [a, b] {
+            assert_eq!(changes[0].path, "new\nname");
+            assert_eq!(changes[0].old_path, Some(" old"));
+        }
+        assert!(parse("R  new\0", "", false).is_err());
+        assert!(parse("M\0cut", "", true).is_err());
+    }
+}

@@ -969,14 +969,14 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
     );
     assert!(ping.get("result").is_some());
 
-    // 2. tools/list exposes all 8 tools.
+    // 2. tools/list exposes all 11 tools.
     let listed = send_rpc(
         &mut stdin,
         &mut reader,
         json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
     );
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 11);
 
     let repo_str = app_repo.display().to_string();
 
@@ -2626,7 +2626,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         assert_eq!(init["result"]["protocolVersion"], supported);
     }
 
-    // 2. Tool annotations are emitted on all 8 tools (their values are checked further below).
+    // 2. Tool annotations are emitted on all 11 tools (their values are checked further below).
     let mut server = initialized_server(true);
     let tools_resp = server
         .handle_message(
@@ -2635,7 +2635,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         .expect("tools/list");
     assert_eq!(tools_resp["id"], "tools-req");
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 11);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         for hint in [
@@ -4917,7 +4917,7 @@ fn tool_annotations_match_what_the_tools_can_do() {
 
     for offline in [false, true] {
         let tools = annotations(offline);
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 11);
         for (name, ann) in &tools {
             if name == "hachi_run_gates" {
                 // A gate runs stack and consumer scripts with the server's permissions.
@@ -4939,7 +4939,7 @@ fn tool_annotations_match_what_the_tools_can_do() {
                         "readOnlyHint": true,
                         "destructiveHint": false,
                         "idempotentHint": true,
-                        "openWorldHint": !offline && name != "hachi_task_pack"
+                        "openWorldHint": !offline && !matches!(name.as_str(), "hachi_task_pack" | "hachi_check_file" | "hachi_review_diff" | "hachi_impact")
                     }),
                     "{name} annotations (offline={offline})"
                 );
@@ -5540,7 +5540,7 @@ fn batches_are_served_only_on_the_revision_that_requires_them() {
         "initialize must not be batched"
     );
     assert_eq!(entries[1]["id"], 8);
-    assert_eq!(entries[2]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(entries[2]["result"]["tools"].as_array().unwrap().len(), 11);
 
     // An empty or oversized batch is one invalid request.
     for invalid in [json!([]), Value::Array(vec![ping(json!(1)); 101])] {
@@ -7305,7 +7305,7 @@ fn relative_repo_paths_and_unissued_cursors_are_invalid_params() {
         json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
     ] {
         let resp = server.handle_message(&frame).expect("response");
-        assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 8);
+        assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 11);
     }
 }
 
@@ -7334,7 +7334,7 @@ fn explicit_null_params_are_invalid_params() {
     let listed = session.request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        8
+        11
     );
     session.finish();
 }
@@ -7409,7 +7409,7 @@ fn the_session_lifecycle_is_enforced() {
     let listed = session.request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        8
+        11
     );
     session.finish();
 }
@@ -11750,5 +11750,332 @@ fn task_pack_manifest_scope_and_declared_contract_references() {
     let next = tool_payload(&session.call("hachi_task_pack", args));
     assert_eq!(next["graph_stats"]["cache_hit"], false);
     assert_ne!(next["snapshot_id"], first["snapshot_id"]);
+    session.finish();
+}
+
+#[test]
+fn graph_review_protocol_revisions_and_strict_validation() {
+    let temp = TempDir::new("graph-protocol");
+    let repo = temp.path();
+    write_legacy_app(repo, &[]);
+    run_git(repo, &["init", "-q"]);
+    let cases = [
+        (
+            "hachi_check_file",
+            json!({"repo_dir":repo,"path":"rust-backend/file.rs"}),
+        ),
+        ("hachi_review_diff", json!({"repo_dir":repo})),
+        (
+            "hachi_impact",
+            json!({"repo_dir":repo,"target":"rust-backend"}),
+        ),
+    ];
+    for version in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
+        let mut session = McpSession::spawn_uninitialized(|_| {});
+        let init = session.request(
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":init_params(version)}),
+        );
+        assert_eq!(init["result"]["protocolVersion"], version);
+        let list = session.request(json!({"jsonrpc":"2.0","id":"list","method":"tools/list"}));
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 11);
+        let invalid = |session: &mut McpSession, name: &str, args: Value| {
+            let resp = session.call(name, args.clone());
+            if version == "2025-11-25" {
+                assert_eq!(resp["result"]["isError"], true, "{name} {args} {resp}");
+            } else {
+                assert_eq!(resp["error"]["code"], -32602, "{name} {args} {resp}");
+            }
+        };
+        let mut snapshot = None;
+        for (name, args) in &cases {
+            let definition = tools.iter().find(|t| t["name"] == *name).unwrap();
+            let schema = &definition["inputSchema"];
+            assert_eq!(definition["annotations"]["readOnlyHint"], true);
+            assert_eq!(schema["additionalProperties"], false);
+            assert_eq!(schema["properties"]["max_bytes"]["default"], 16384);
+            assert_eq!(schema["properties"]["max_bytes"]["minimum"], 1024);
+            assert_eq!(schema["properties"]["max_bytes"]["maximum"], 65536);
+            let resp = session.call(name, args.clone());
+            let payload = tool_payload(&resp);
+            assert_eq!(
+                snapshot.get_or_insert_with(|| payload["snapshot_id"].clone()),
+                &payload["snapshot_id"]
+            );
+            assert_eq!(payload["budget"]["used_bytes"], tool_text(&resp).len());
+            assert_eq!(
+                tool_text(&resp),
+                tool_text(&session.call(name, args.clone()))
+            );
+            for (key, bad) in [
+                ("repo_dir", json!(".")),
+                ("unknown", json!(true)),
+                ("max_bytes", json!(1023)),
+                ("max_bytes", json!(65537)),
+                ("max_bytes", Value::Null),
+                ("max_bytes", json!(1234.5)),
+            ] {
+                let mut bad_args = args.clone();
+                bad_args[key] = bad;
+                invalid(&mut session, name, bad_args);
+            }
+        }
+        for path in ["", " ", "../file", "x\0y", "/file", "a/../b"] {
+            invalid(
+                &mut session,
+                "hachi_check_file",
+                json!({"repo_dir":repo,"path":path}),
+            );
+        }
+        for base in [
+            "--exec=bad",
+            "-ccore.fsmonitor=true",
+            "HEAD\n",
+            "\0HEAD",
+            "x\u{7f}",
+            "",
+        ] {
+            invalid(
+                &mut session,
+                "hachi_review_diff",
+                json!({"repo_dir":repo,"base_ref":base}),
+            );
+        }
+        invalid(
+            &mut session,
+            "hachi_review_diff",
+            json!({"repo_dir":repo,"include_untracked":1}),
+        );
+        for mut args in [
+            json!({}),
+            json!({"paths":[]}),
+            json!({"paths":[1]}),
+            json!({"paths":["../x"]}),
+            json!({"contract":""}),
+            json!({"rule":true}),
+            json!({"target":" "}),
+            json!({"target":"rust-backend","max_depth":0}),
+            json!({"target":"rust-backend","max_depth":5}),
+        ] {
+            args["repo_dir"] = json!(repo);
+            invalid(&mut session, "hachi_impact", args);
+        }
+        session.finish();
+    }
+}
+
+#[test]
+fn review_diff_reads_both_git_formats_without_refreshing_the_index() {
+    let temp = TempDir::new("review-diff");
+    let repo = temp.path();
+    let mut session = McpSession::spawn(|_| {});
+    let err = session.call("hachi_review_diff", json!({"repo_dir":repo}));
+    assert_eq!(err["result"]["isError"], true);
+    assert!(tool_text(&err).contains("Git working tree"), "{err}");
+    write_legacy_app(repo, &[]);
+    let config = repo.join(".code-generation-config");
+    write_file(
+        &config.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.rust-backend]\nroots=['backend/']\n[targets.app]\nroots=['mobile/']",
+    );
+    write_file(
+        &config.join("product/product.toml"),
+        "[targets]\nactive=['rust-backend','app']\n[[modules]]\nname='loans'\ntarget='rust-backend'\nlayers=['domain']",
+    );
+    write_file(
+        &config.join("stack/_cross_target/design-rules/global.toml"),
+        "",
+    );
+    write_file(
+        &config.join("stack/rust-backend/design-rules/loans.toml"),
+        "",
+    );
+    write_file(
+        &config.join("product/compliance/rust-backend.md"),
+        &"- [ ] Verify loans\n".repeat(11),
+    );
+    let contract = config.join("product/contracts/loans.toml");
+    write_file(&contract, "producer='rust-backend'\nconsumers=['app']");
+    let domain = "backend/crates/loans/domain/loan.rs";
+    for path in [
+        domain,
+        "backend/staged.rs",
+        "backend/gone.rs",
+        "backend/old name.rs",
+    ] {
+        write_file(&repo.join(path), path);
+    }
+    write_file(&repo.join(".gitignore"), "ignored.rs\n");
+    run_git(repo, &["init", "-q"]);
+    run_git(repo, &["config", "user.name", "Test"]);
+    run_git(repo, &["config", "user.email", "test@example.invalid"]);
+    run_git(repo, &["add", "."]);
+    let tree = run_git(repo, &["write-tree"]);
+    let base = run_git(repo, &["commit-tree", &tree, "-m", "base"]);
+    run_git(repo, &["update-ref", "HEAD", &base]);
+    run_git(repo, &["branch", "baseline"]);
+    write_file(
+        &contract,
+        "producer='rust-backend'\nconsumers=['app']\n# updated",
+    );
+    let only = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
+    assert_eq!(
+        only["findings"][0]["code"],
+        "contract_without_target_changes"
+    );
+    assert_eq!(only["findings"][0]["provenance"], "Derived");
+
+    write_file(&repo.join("backend/staged.rs"), "staged");
+    run_git(repo, &["add", "backend/staged.rs"]);
+    fs::create_dir_all(repo.join("mobile")).unwrap();
+    run_git(repo, &["mv", "backend/old name.rs", "mobile/new name.kt"]);
+    fs::remove_file(repo.join("backend/gone.rs")).unwrap();
+    write_file(&repo.join(domain), "unstaged");
+    write_file(&repo.join("unowned.rs"), "untracked");
+    write_file(&repo.join("ignored.rs"), "ignored");
+    let index = repo.join(".git/index");
+    let before = fs::read(&index).unwrap();
+    let mtime = fs::metadata(&index).unwrap().modified().unwrap();
+    let review = |session: &mut McpSession, mut args: Value| {
+        args["repo_dir"] = json!(repo);
+        let resp = session.call("hachi_review_diff", args);
+        let body = tool_payload(&resp);
+        assert_eq!(body["budget"]["used_bytes"], tool_text(&resp).len());
+        assert!(tool_text(&resp).len() as u64 <= body["budget"]["max_bytes"].as_u64().unwrap());
+        body
+    };
+    let local = review(&mut session, json!({}));
+    assert_eq!(local["mode"], "working_tree");
+    assert_eq!(
+        local["affected_targets"],
+        json!(["_cross_target", "app", "rust-backend"])
+    );
+    assert_eq!(local["rules"][0]["target"], "_cross_target");
+    assert_eq!(local["compliance"].as_array().unwrap().len(), 10);
+    assert_eq!(local["recommended_gates"], json!(["check", "boundaries"]));
+    assert_eq!(local["findings"][0]["code"], "unowned_source");
+    assert_eq!(local["findings"].as_array().unwrap().len(), 1);
+    let files = local["changed_files"].as_array().unwrap();
+    assert_eq!(files.len(), 6, "{files:?}");
+    let file = |path: &str| files.iter().find(|v| v["path"] == path).unwrap();
+    assert_eq!(file(domain)["layer"], "domain");
+    assert_eq!(file(domain)["status"], " M");
+    assert_eq!(file("backend/staged.rs")["status"], "M ");
+    assert_eq!(file("backend/gone.rs")["status"], " D");
+    assert_eq!(file("unowned.rs")["status"], "??");
+    assert_eq!(
+        file("mobile/new name.kt")["old_path"],
+        "backend/old name.rs"
+    );
+    assert_eq!(file("mobile/new name.kt")["targets"], json!(["app"]));
+    assert_eq!(
+        file("mobile/new name.kt")["old_ownership"]["targets"],
+        json!(["rust-backend"])
+    );
+    let tracked = review(&mut session, json!({"include_untracked":false}));
+    assert_eq!(tracked["changed_files"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        review(&mut session, json!({"max_bytes":1024}))["budget"]["truncated"],
+        true
+    );
+    assert_eq!(fs::read(&index).unwrap(), before);
+    assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), mtime);
+
+    run_git(repo, &["add", "-u"]);
+    let tree = run_git(repo, &["write-tree"]);
+    let tip = run_git(repo, &["commit-tree", &tree, "-p", &base, "-m", "tip"]);
+    run_git(repo, &["update-ref", "HEAD", &tip]);
+    let branch = review(&mut session, json!({"base_ref":"baseline"}));
+    assert_eq!(branch["mode"], "base_ref");
+    assert_eq!(branch["base_ref"], "baseline");
+    let files = branch["changed_files"].as_array().unwrap();
+    assert_eq!(files.len(), 5);
+    let rename = files.iter().find(|v| v["status"] == "R100").unwrap();
+    assert_eq!(rename["path"], "mobile/new name.kt");
+    assert_eq!(rename["old_path"], "backend/old name.rs");
+    assert_eq!(
+        review(&mut session, json!({"base_ref":base,"max_bytes":1024}))["budget"]["truncated"],
+        true
+    );
+    session.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_review_diff_stops_git_and_suppresses_the_reply() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let tmp = TempDir::new("cancel-review");
+    let git = tmp.path().join("git");
+    let marker = tmp.path().join("pid");
+    write_file(
+        &git,
+        "#!/bin/sh\necho $$ > \"$MARKER\"\nexec /bin/sleep 30\n",
+    );
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let (mut session, mut stdin, mut reader) = McpChild::spawn(|cmd| {
+        cmd.env("PATH", tmp.path()).env("MARKER", &marker);
+    });
+    mcp_handshake(&mut stdin, &mut reader);
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"hachi_review_diff","arguments":{"repo_dir":tmp.path()}}});
+    writeln!(stdin, "{call}").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        if let Some(pid) = fs::read_to_string(&marker)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "Git did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+    writeln!(stdin, "{cancel}").unwrap();
+    assert!(wait_until_dead(pid));
+    drop(stdin);
+    assert!(session.child.take().unwrap().wait().unwrap().success());
+    assert!(read_mcp_line(&mut reader, Duration::ZERO).is_none());
+}
+
+#[test]
+fn review_diff_keeps_summary_for_large_diffs_and_disables_external_filters() {
+    let tmp = TempDir::new("large-review");
+    let repo = tmp.path();
+    write_legacy_app(repo, &[]);
+    run_git(repo, &["init", "-q"]);
+    run_git(
+        repo,
+        &["config", "filter.test.clean", "echo ran > filter-ran"],
+    );
+    write_file(&repo.join(".gitattributes"), "*.rs filter=test\n");
+    for i in 0..160 {
+        write_file(&repo.join(format!("file-{i}.rs")), "untracked");
+    }
+    write_file(&repo.join("rust-backend/end.rs"), "last");
+    write_file(
+        &repo.join(".code-generation-config/product/compliance/rust-backend.md"),
+        &"- [ ] Test the changes\n".repeat(8),
+    );
+    let mut session = McpSession::spawn(|_| {});
+    let result = session.call(
+        "hachi_review_diff",
+        json!({"repo_dir":repo,"max_bytes":4096}),
+    );
+    let value = tool_payload(&result);
+    assert_eq!(value["budget"]["truncated"], true);
+    assert_eq!(value["budget"]["used_bytes"], tool_text(&result).len());
+    assert!(tool_text(&result).len() <= 4096);
+    assert_eq!(
+        value["affected_targets"],
+        json!(["_cross_target", "rust-backend"])
+    );
+    assert!(!value["changed_files"].as_array().unwrap().is_empty());
+    assert!(!value["findings"].as_array().unwrap().is_empty());
+    assert!(!value["compliance"].as_array().unwrap().is_empty());
+    assert!(value["warnings"].to_string().contains("clean filters"));
+    assert!(!repo.join("filter-ran").exists());
     session.finish();
 }
