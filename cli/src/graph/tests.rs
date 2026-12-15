@@ -749,24 +749,106 @@ fn document_citations_reject_rooted_anchor_tails() {
 
 #[test]
 fn document_citations_report_non_strings_and_keep_valid_entries() {
-    for (key, destination) in [
-        ("must_read", BASE_RULE),
-        ("inherit_from", BASE_RULE),
-        ("data.price", PRICE_CONTRACT),
-    ] {
+    for key in ["must_read", "inherit_from"] {
         assert_document_citations(&format!("{key}=42"), &[], 1);
         assert_document_citations(
-            &format!("{key}=[false, '.code-generation-config/{destination}', 42]"),
-            &[destination],
+            &format!("{key}=[false, '.code-generation-config/{BASE_RULE}', 42]"),
+            &[BASE_RULE],
             2,
         );
     }
-    assert_document_citations("data.price=[]", &[], 1);
-    assert_document_citations(
-        &format!("data.price=['.code-generation-config/{PRICE_CONTRACT}']"),
-        &[PRICE_CONTRACT],
-        1,
-    );
+}
+
+#[test]
+fn data_requires_a_single_nonempty_path() {
+    let path = format!("'.code-generation-config/{PRICE_CONTRACT}'");
+    for value in [
+        "42",
+        "'  '",
+        "[]",
+        &format!("[{path}]"),
+        &format!("[false, {path}, 42]"),
+    ] {
+        assert_document_citations(&format!("[data]\nprice={value}"), &[], 1);
+    }
+    assert_document_citations(&format!("[data]\nprice={path}"), &[PRICE_CONTRACT], 0);
+}
+
+#[test]
+fn document_citations_reject_shorthand_roots() {
+    for key in ["must_read", "inherit_from"] {
+        for path in [
+            BASE_RULE,
+            &format!("stack/{BASE_RULE}"),
+            "design-rules/common/base.toml",
+        ] {
+            assert_document_citations(&format!("{key}='{path}'"), &[], 1);
+        }
+        assert_document_citations(
+            &format!("{key}='../design-rules/common/base.toml'"),
+            &[BASE_RULE],
+            0,
+        );
+    }
+    assert_document_citations(&format!("must_read='{PRICE_CONTRACT}'"), &[], 1);
+}
+
+#[test]
+fn document_citations_require_a_toml_suffix_before_normalization() {
+    for key in ["must_read", "inherit_from"] {
+        for suffix in ["/", "/."] {
+            assert_document_citations(
+                &format!("{key}='.code-generation-config/stack/{BASE_RULE}{suffix}'"),
+                &[],
+                1,
+            );
+            assert_document_citations(
+                &format!("{key}='../design-rules/common/base.toml{suffix}'"),
+                &[],
+                1,
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_contract_bindings_report_the_field_and_keep_valid_targets() {
+    let repo = Repo::backend_and_app();
+    let cache = GraphCache::default();
+    let path = "product/contracts/price.toml";
+    for (bindings, relation, location, consumers) in [
+        ("producer=42", "Produces", "producer", json!([])),
+        (
+            "consumers=['app',42]",
+            "Consumes",
+            "consumers[1]",
+            json!(["app"]),
+        ),
+    ] {
+        repo.write(path, bindings);
+        let review = bounded(
+            cache
+                .check_file(
+                    &repo.0,
+                    &format!(".code-generation-config/{path}"),
+                    DEFAULT_BYTES,
+                )
+                .unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(
+            review["findings"][0]["code"], "unresolved_target",
+            "{review}"
+        );
+        assert_eq!(
+            review["warnings"],
+            json!([format!("unresolved {relation} in {path}: {location}")])
+        );
+        let graph = cache.snapshot(&repo.0).unwrap();
+        let contract = graph.contract_resource("price").unwrap();
+        assert_eq!(contract["producers"], json!([]));
+        assert_eq!(contract["consumers"], consumers);
+    }
 }
 
 #[test]
@@ -929,7 +1011,10 @@ fn impact_keeps_the_shorter_rule_path_when_a_source_owner_is_also_seeded() {
     let bridge = "rust-backend/design-rules/bridge.toml";
     let end = "app/design-rules/end.toml";
     repo.write(&format!("stack/{start}"), "must_read='bridge.toml'");
-    repo.write(&format!("stack/{bridge}"), &format!("must_read='{end}'"));
+    repo.write(
+        &format!("stack/{bridge}"),
+        &format!("must_read='.code-generation-config/stack/{end}'"),
+    );
     repo.write(&format!("stack/{end}"), "");
     let cache = GraphCache::default();
     let checklist = "product/compliance/rust-backend.md";
@@ -979,7 +1064,7 @@ fn impact_keeps_the_strongest_path_within_each_depth_limit() {
     );
     repo.write(
         "stack/rust-backend/design-rules/next.toml",
-        &format!("must_read='{last}'"),
+        &format!("must_read='.code-generation-config/stack/{last}'"),
     );
     repo.write(&format!("stack/{last}"), "");
     let cache = GraphCache::default();
@@ -1323,7 +1408,10 @@ fn folder_structures_connect_rules_layouts_and_active_overrides() {
     let base = "app/folder-structures/base.toml";
     let local = "product/overrides/app/folder-structures/presentation/formatting.toml";
     let contract = "product/contracts/market.toml";
-    repo.write(&format!("stack/{rule}"), &format!("must_read='{layout}'"));
+    repo.write(
+        &format!("stack/{rule}"),
+        &format!("must_read='.code-generation-config/stack/{layout}'"),
+    );
     repo.write(&format!("stack/{base}"), "");
     repo.write(
         &format!("stack/{layout}"),
@@ -1380,7 +1468,7 @@ fn folder_structures_connect_rules_layouts_and_active_overrides() {
 }
 
 #[test]
-fn citations_prefer_siblings_and_fall_back_to_shorthand_roots() {
+fn citations_resolve_only_relative_to_the_declaration_or_explicit_anchor() {
     let repo = Repo::backend_and_app();
     let rule = "_cross_target/design-rules/index.toml";
     let siblings = [
@@ -1391,15 +1479,18 @@ fn citations_prefer_siblings_and_fall_back_to_shorthand_roots() {
         "app/design-rules/item.toml",
         "product/overrides/app/design-rules/shadowed.toml",
     ];
-    let fallback = "product/overrides/app/design-rules/local.toml";
+    let local = "product/overrides/app/design-rules/local.toml";
     repo.write(
         &format!("stack/{rule}"),
-        &format!("must_read=['{}','{fallback}']", siblings.join("','")),
+        &format!(
+            "must_read=['{}','.code-generation-config/{local}']",
+            siblings.join("','")
+        ),
     );
     for path in siblings {
         repo.write(&format!("stack/_cross_target/design-rules/{path}"), "");
     }
-    repo.write(fallback, "");
+    repo.write(local, "");
     repo.write("product/overrides/app/design-rules/shadowed.toml", "");
     repo.write("stack/app/design-rules/item.toml", "");
     let cache = GraphCache::default();
@@ -1414,13 +1505,34 @@ fn citations_prefer_siblings_and_fall_back_to_shorthand_roots() {
     assert_eq!(result["warnings"], json!([]));
     let rules = result["affected_rules"].as_array().unwrap();
     assert_eq!(rules.len(), siblings.len() + 2, "{result}");
-    for path in [rule, fallback] {
+    for path in [rule, local] {
         assert!(rules.iter().any(|r| r["path"] == path), "{result}");
     }
     for sibling in siblings {
         let path = format!("_cross_target/design-rules/{sibling}");
         assert!(rules.iter().any(|r| r["path"] == path), "{result}");
     }
+    let sibling = "app/design-rules/item.toml";
+    fs::remove_file(
+        repo.0
+            .join(".code-generation-config/stack/_cross_target/design-rules")
+            .join(sibling),
+    )
+    .unwrap();
+    let graph = cache.snapshot(&repo.0).unwrap();
+    assert_eq!(
+        graph.warnings,
+        [format!("unresolved MustRead in {rule}: {sibling}")]
+    );
+    assert!(
+        graph
+            .graph
+            .find_edge(
+                graph.document_at(rule).unwrap(),
+                graph.document_at(sibling).unwrap()
+            )
+            .is_none()
+    );
 }
 
 #[test]
@@ -1743,7 +1855,7 @@ fn matching_override_keeps_citations_relative_to_each_document() {
     );
     repo.write(
         &alias,
-        &format!("inherit_from='./parent.toml'\nmust_read=['app/design-rules/other.toml','missing.toml']\n{metadata}"),
+        &format!("inherit_from='./parent.toml'\nmust_read=['.code-generation-config/stack/app/design-rules/other.toml','missing.toml']\n{metadata}"),
     );
     repo.write("stack/app/design-rules/other.toml", "");
     let parent = "_cross_target/design-rules/parent.toml";

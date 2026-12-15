@@ -425,11 +425,19 @@ fn entries(value: &toml::Value) -> &[toml::Value] {
         .unwrap_or(std::slice::from_ref(value))
 }
 
-fn strings(value: Option<&toml::Value>) -> impl Iterator<Item = &str> {
-    value
-        .into_iter()
-        .flat_map(entries)
-        .filter_map(toml::Value::as_str)
+// Keep the location of each malformed entry without discarding valid siblings.
+fn string_entries<'a>(
+    key: &'a str,
+    value: &'a toml::Value,
+) -> impl Iterator<Item = std::result::Result<&'a str, String>> {
+    entries(value)
+        .iter()
+        .enumerate()
+        .map(move |(index, entry)| match entry.as_str() {
+            Some(s) if !s.trim().is_empty() => Ok(s),
+            _ if value.is_array() => Err(format!("{key}[{index}]")),
+            _ => Err(key.to_owned()),
+        })
 }
 
 impl ArchGraph {
@@ -608,11 +616,6 @@ impl ArchGraph {
             if t != ARBITER {
                 builder.edge(arbiter, owner, Relation::AppliesTo, Declared)?;
             }
-            for doc in [&manifest, &product].into_iter().flatten() {
-                if let Some(row) = doc.get("targets").and_then(|v| v.get(t)) {
-                    builder.ownership(Some(owner), t, row)?;
-                }
-            }
             builder.owns(owner, format!("{t}/"), String::new(), Inferred)?;
             for (root, base) in [
                 (Some(&ctx.stack), t.clone()),
@@ -666,7 +669,7 @@ impl ArchGraph {
             }
         }
         for doc in [&manifest, &product].into_iter().flatten() {
-            builder.contract_references(doc)?;
+            builder.target_declarations(doc)?;
         }
         // Infer ownership before connecting document reads to contracts.
         builder.infer_contract_owners()?;
@@ -772,7 +775,10 @@ impl Builder {
         target: &str,
         row: &toml::Value,
     ) -> Result<()> {
-        for root in strings(row.get("roots")) {
+        let Some(roots) = row.get("roots") else {
+            return Ok(());
+        };
+        for root in entries(roots).iter().filter_map(toml::Value::as_str) {
             let Ok(normal) = normalize_relative_input(root) else {
                 self.warnings.push(
                     &mut self.budget,
@@ -825,25 +831,38 @@ impl Builder {
         Ok(())
     }
 
-    fn contract_references(&mut self, doc: &toml::Value) -> Result<()> {
+    fn target_declarations(&mut self, doc: &toml::Value) -> Result<()> {
         let Some(rows) = doc.get("targets").and_then(toml::Value::as_table) else {
             return Ok(());
         };
         for (name, row) in rows {
-            let Some(owner) = self.target(name) else {
+            check_cancelled()?;
+            let owner = self.target(name);
+            if owner.is_none() && !self.arch.registered_targets.contains(name) {
                 continue;
-            };
+            }
+            // Inactive roots still compete for ownership, but only active
+            // targets can declare contract bindings.
+            self.ownership(owner, name, row)?;
+            let Some(owner) = owner else { continue };
             for field in ["produces", "consumes"] {
-                for reference in strings(row.get(field)) {
+                let Some(value) = row.get(field) else {
+                    continue;
+                };
+                for entry in string_entries(field, value) {
                     let relation = if field == "produces" {
                         Relation::Produces
                     } else {
                         Relation::Consumes
                     };
-                    if let Some(contract) = self.arch.contract_index(reference) {
-                        self.edge(owner, contract, relation, Declared)?;
-                    } else {
-                        self.unresolved(owner, name, relation, reference)?;
+                    let contract = entry.and_then(|reference| {
+                        self.arch
+                            .contract_index(reference)
+                            .ok_or_else(|| reference.to_owned())
+                    });
+                    match contract {
+                        Ok(idx) => self.edge(owner, idx, relation, Declared)?,
+                        Err(reference) => self.unresolved(owner, name, relation, &reference)?,
                     }
                 }
             }
@@ -1068,36 +1087,16 @@ impl Builder {
         from: NodeIndex,
         source: &Arc<str>,
         kind: CitationKind,
-        key: &str,
-        value: &toml::Value,
+        reference: &str,
     ) -> Result<()> {
-        let mut reported = false;
-        for (index, entry) in entries(value).iter().enumerate() {
-            let Some(reference) = entry.as_str().filter(|s| !s.trim().is_empty()) else {
-                let mut location = match kind {
-                    CitationKind::Data => format!("[data] {key}"),
-                    _ => key.to_owned(),
-                };
-                if value.is_array() {
-                    location.push_str(&format!("[{index}]"));
-                }
-                self.unresolved(from, source, kind.relation(), &location)?;
-                reported = true;
-                continue;
-            };
-            self.budget
-                .charge(reference.len() + std::mem::size_of::<Citation>())?;
-            self.references.push(Citation {
-                from,
-                source: source.clone(),
-                kind,
-                reference: reference.into(),
-            });
-        }
-        // The checker requires a single [data] path even if every entry is a string.
-        if matches!(kind, CitationKind::Data) && value.is_array() && !reported {
-            self.unresolved(from, source, kind.relation(), &format!("[data] {key}"))?;
-        }
+        self.budget
+            .charge(reference.len() + std::mem::size_of::<Citation>())?;
+        self.references.push(Citation {
+            from,
+            source: source.clone(),
+            kind,
+            reference: reference.into(),
+        });
         Ok(())
     }
 
@@ -1119,7 +1118,16 @@ impl Builder {
                             if key.starts_with("required_") {
                                 continue;
                             }
-                            self.cite(idx, source, CitationKind::Data, key, value)?;
+                            if let Some(path) = value.as_str().filter(|s| !s.trim().is_empty()) {
+                                self.cite(idx, source, CitationKind::Data, path)?;
+                            } else {
+                                self.unresolved(
+                                    idx,
+                                    source,
+                                    Relation::MustRead,
+                                    &format!("[data] {key}"),
+                                )?;
+                            }
                         }
                         continue;
                     }
@@ -1131,7 +1139,14 @@ impl Builder {
                             continue;
                         }
                     };
-                    self.cite(idx, source, kind, name, child)?;
+                    for entry in string_entries(name, child) {
+                        match entry {
+                            Ok(path) => self.cite(idx, source, kind, path)?,
+                            Err(location) => {
+                                self.unresolved(idx, source, kind.relation(), &location)?
+                            }
+                        }
+                    }
                 }
             }
             toml::Value::Array(items) => {
@@ -1157,16 +1172,19 @@ impl Builder {
                 ("consumers", false),
                 ("consumed_by", false),
             ] {
-                for target in strings(row.get(name)) {
+                let Some(value) = row.get(name) else { continue };
+                for entry in string_entries(name, value) {
                     let relation = if producer {
                         Relation::Produces
                     } else {
                         Relation::Consumes
                     };
-                    if let Some(owner) = self.target(target.trim()) {
-                        self.edge(owner, idx, relation, Declared)?;
-                    } else {
-                        self.unresolved(idx, path, relation, target)?;
+                    let owner = entry.and_then(|target| {
+                        self.target(target.trim()).ok_or_else(|| target.to_owned())
+                    });
+                    match owner {
+                        Ok(owner) => self.edge(owner, idx, relation, Declared)?,
+                        Err(target) => self.unresolved(idx, path, relation, &target)?,
                     }
                 }
             }
@@ -1323,14 +1341,7 @@ impl Builder {
         {
             check_cancelled()?;
             let relation = kind.relation();
-            let Some(path) = resolve_path(
-                &self.arch,
-                roots,
-                &self.arch.graph[from].target,
-                &source,
-                &reference,
-                kind,
-            ) else {
+            let Some(path) = resolve_path(roots, &source, &reference, kind) else {
                 record("unresolved", "");
                 self.unresolved(from, &source, relation, &reference)?;
                 continue;
@@ -1538,42 +1549,23 @@ fn graph_path(path: &Path) -> Option<String> {
 }
 
 fn resolve_path(
-    arch: &ArchGraph,
     roots: &CitationRoots,
-    target: &str,
     source: &str,
     reference: &str,
     kind: CitationKind,
 ) -> Option<String> {
-    if reference.starts_with(['/', '\\']) {
+    if reference.starts_with(['/', '\\'])
+        || !matches!(kind, CitationKind::Data) && !reference.ends_with(".toml")
+    {
         return None;
     }
     // Match the checker's literal anchor before interpreting native path separators.
-    let anchored = reference.strip_prefix(".code-generation-config/");
-    let resolved = match anchored {
+    let resolved = match reference.strip_prefix(".code-generation-config/") {
         Some(tail) => roots.anchored(tail),
         None => roots.relative(source, reference),
     };
     if matches!(kind, CitationKind::Data) {
         return resolved.filter(|path| path.starts_with("product/"));
-    }
-    if anchored.is_some()
-        || resolved.as_ref().is_some_and(|path| {
-            arch.filtered_documents.contains(path) || arch.document_at(path).is_some()
-        })
-    {
-        return resolved;
-    }
-    let mut parts = reference.split(std::path::is_separator);
-    let first = parts.next()?;
-    if is_app_path(reference)
-        || first == "stack"
-        || (!reference.starts_with('.') && parts.next().is_some_and(is_content_dir))
-    {
-        return roots.anchored(reference);
-    }
-    if is_content_dir(first) {
-        return roots.resolve(roots.stack.join(target), reference);
     }
     resolved
 }

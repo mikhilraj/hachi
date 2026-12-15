@@ -12596,7 +12596,7 @@ fn task_pack_manifest_scope_and_declared_contract_references() {
     fs::remove_file(cfg.join("product/product.toml")).unwrap();
     write_file(&cfg.join("product/contracts/routes.toml"), "[paths]");
     let manifest = cfg.join("hachi.toml");
-    let text = "[hachi]\nrepo='https://example.invalid/hachi.git'\nversion='v0.10.0'\n[targets]\nactive=['rust-backend']\n[targets.rust-backend]\nroots=['server/']\nproduces=['routes']\nconsumes=['missing']";
+    let text = "[hachi]\nrepo='https://example.invalid/hachi.git'\nversion='v0.10.0'\n[targets]\nactive=['rust-backend']\n[targets.rust-backend]\nroots=['server/']\nproduces=['routes',42]\nconsumes=['missing']";
     write_file(&manifest, text);
     let mut session = McpSession::spawn(|cmd| {
         cmd.env("HACHI_LOCAL_PATH", cfg.join("stack"));
@@ -12607,6 +12607,7 @@ fn task_pack_manifest_scope_and_declared_contract_references() {
     assert_eq!(first["contracts"][0]["producers"], json!(["rust-backend"]));
     assert_eq!(first["contracts"][0]["provenance"], "declared");
     assert!(first["warnings"].to_string().contains("missing"));
+    assert!(first["warnings"].to_string().contains("produces[1]"));
     write_file(&manifest, &text.replace("v0.10.0", "v0.10.1"));
     let next = tool_payload(&session.call("hachi_task_pack", args));
     assert_eq!(next["graph_stats"]["cache_hit"], false);
@@ -13575,17 +13576,39 @@ fn mixed_review_resolves_declared_roots_before_module_layers() {
 
 #[test]
 fn contract_coverage_respects_inactive_nested_targets_and_exact_file_roots() {
-    for (registry, active, producer, path, owners) in [
+    let registry = "[targets.app]\n[targets.paused]";
+    let nested = "[targets]\nactive=['app']\n[targets.app]\nroots=['src/']\n[targets.paused]\nroots=['src/paused/']";
+    let manifest =
+        format!("[hachi]\nrepo='https://example.invalid/hachi.git'\nversion='v0.10.0'\n{nested}");
+    for (registry, scope_file, scope, producer, path, owners) in [
         (
             include_str!("../../_cross_target/folder-structures/repo.toml"),
-            "['react-web']",
+            "product/product.toml",
+            "[targets]\nactive=['react-web']",
             "react-web",
             "web/extensions/browser-extension/worker.ts",
             json!([]),
         ),
         (
+            registry,
+            "product/product.toml",
+            nested,
+            "app",
+            "src/paused/main.rs",
+            json!([]),
+        ),
+        (
+            registry,
+            "hachi.toml",
+            &manifest,
+            "app",
+            "src/paused/main.rs",
+            json!([]),
+        ),
+        (
             "[targets.rust-backend]\nroots=['backend/']\n[targets.app]\nroots=['backend/Justfile']",
-            "['rust-backend','app']",
+            "product/product.toml",
+            "[targets]\nactive=['rust-backend','app']",
             "app",
             "backend/Justfile/main.rs",
             json!(["rust-backend"]),
@@ -13598,25 +13621,39 @@ fn contract_coverage_respects_inactive_nested_targets_and_exact_file_roots() {
             &cfg.join("stack/_cross_target/folder-structures/repo.toml"),
             registry,
         );
-        write_file(
-            &cfg.join("product/product.toml"),
-            &format!("[targets]\nactive={active}"),
-        );
+        write_file(&cfg.join(scope_file), scope);
         init_review_repo(repo);
         let base = review_revision(repo, None);
-        let mut session = McpSession::spawn(|_| {});
-        if producer == "app" {
+        let mut session = McpSession::spawn(|cmd| {
+            if scope_file == "hachi.toml" {
+                cmd.env("HACHI_LOCAL_PATH", cfg.join("stack"));
+            }
+        });
+        if path == "backend/Justfile/main.rs" {
             let exact = tool_payload(&session.call(
                 "hachi_check_file",
                 json!({"repo_dir":repo,"path":"backend/Justfile"}),
             ));
             assert_eq!(exact["ownership"]["targets"], json!(["app"]));
+        } else if path == "src/paused/main.rs" {
+            let sibling = tool_payload(&session.call(
+                "hachi_check_file",
+                json!({"repo_dir":repo,"path":"src/main.rs"}),
+            ));
+            assert_eq!(sibling["ownership"]["targets"], json!(["app"]));
         }
         write_file(
             &cfg.join("product/contracts/wire.toml"),
             &format!("producer='{producer}'"),
         );
         write_file(&repo.join(path), "");
+        let file =
+            tool_payload(&session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})));
+        assert_eq!(file["ownership"]["targets"], owners, "{file}");
+        if owners == json!([]) {
+            let impact = depth_one_impact(&mut session, repo, json!({"paths":[path]}));
+            assert_eq!(impact["affected_targets"], json!([]), "{impact}");
+        }
         let local = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
         review_revision(repo, Some(&base));
         let branch = tool_payload(&session.call(
