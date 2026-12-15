@@ -2715,6 +2715,8 @@ internal class SdkAccessTest {
         if (value in cache) return cache[value]
         cache[value] = null
         fun infer(input: org.jetbrains.kotlin.psi.KtExpression?) = inferType(input, types, cache)
+        fun nonNullBoolean(input: org.jetbrains.kotlin.psi.KtExpression?) =
+            infer(input)?.takeIf { it.name == "kotlin.Boolean" }?.copy(nullable = false)
         fun flow(element: ProjectionType?) =
             ProjectionType("kotlinx.coroutines.flow.Flow", StreamInput.FLOW, listOf(element))
         fun list(element: ProjectionType?) =
@@ -2846,7 +2848,7 @@ internal class SdkAccessTest {
             literal != null -> ProjectionType("kotlin.$literal")
             value is org.jetbrains.kotlin.psi.KtIsExpression -> ProjectionType("kotlin.Boolean")
             value is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS ->
-                value.castType(types)?.takeIf { it.name == "kotlin.Boolean" }
+                value.castType(types)?.takeIf { it.nullable || it.name == "kotlin.Boolean" }
             value is org.jetbrains.kotlin.psi.KtBlockExpression ->
                 infer(value.statements.lastOrNull())
             value is org.jetbrains.kotlin.psi.KtIfExpression ||
@@ -2854,10 +2856,14 @@ internal class SdkAccessTest {
                 value is org.jetbrains.kotlin.psi.KtTryExpression ->
                 resultsOf(value).map(::infer).distinct().singleOrNull()
             value is org.jetbrains.kotlin.psi.KtUnaryExpression ->
-                if (value.operationReference.text == "!") ProjectionType("kotlin.Boolean")
-                else arithmetic(infer(value.baseExpression))
+                when (value.operationReference.text) {
+                    "!" -> ProjectionType("kotlin.Boolean")
+                    "!!" -> nonNullBoolean(value.baseExpression)
+                    else -> arithmetic(infer(value.baseExpression))
+                }
             value is org.jetbrains.kotlin.psi.KtBinaryExpression ->
                 when (value.operationReference.text) {
+                    "?:" -> nonNullBoolean(value.left)?.takeIf { it == infer(value.right) }
                     "+", "-", "*", "/", "%" -> arithmetic(infer(value.left), infer(value.right))
                     "&&", "||", "==", "!=", "===", "!==", ">", "<", "<=", ">=", "in", "!in" ->
                         ProjectionType("kotlin.Boolean")
@@ -4032,11 +4038,9 @@ internal class SdkAccessTest {
         if (target == noReceiver) {
             // An untyped mutable initializer with no surviving value cannot establish
             // a receiver type by eliminating its arm from a surrounding selection.
-            if (mutableLocal && declared == null && initializer == field.initializer) {
-                val cast = initializer.unwrapped()
-                    as? org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS
-                if (cast?.castType(types)?.nullable != true) return direct
-            }
+            if (mutableLocal && declared == null && initializer == field.initializer &&
+                inferType(initializer, types)?.nullable != true
+            ) return direct
             return noReceiver
         }
         // Rebase each stable alias separately. Fresh results belong to this field,
@@ -4579,8 +4583,12 @@ internal class SdkAccessTest {
                 for (write in types.assignments[binding.name].orEmpty()) {
                     val ref = write.assignedName ?: continue
                     if (ref.receiver != null || types.valueBinding(ref) != binding) continue
+                    if (!evaluatedBefore(subject, write)) {
+                        val assigned = inferType(write.right, types)
+                        if (assigned != ProjectionType("kotlin.Boolean")) return null
+                        continue
+                    }
                     // A later write can precede this subject only on a shared back edge.
-                    if (!evaluatedBefore(subject, write)) return null
                     val sharedLoop = subject.parents.any {
                         it is org.jetbrains.kotlin.psi.KtLoopExpression &&
                             it.textRange.contains(write.textRange) &&
@@ -4589,19 +4597,11 @@ internal class SdkAccessTest {
                     if (sharedLoop) return null
                 }
             }
-            binding.initializer?.unwrapped()
+            binding.initializer
         } else subject
-        val type = when {
-            reference != null -> declaredType(reference, types)
-            source is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS ||
-                source is org.jetbrains.kotlin.psi.KtIsExpression ||
-                source is org.jetbrains.kotlin.psi.KtNameReferenceExpression ||
-                source is org.jetbrains.kotlin.psi.KtUnaryExpression ||
-                source is org.jetbrains.kotlin.psi.KtBinaryExpression ||
-                source is org.jetbrains.kotlin.psi.KtConstantExpression -> inferType(source, types)
-            else -> null
-        } ?: return null
-        if (type.name != "kotlin.Boolean" || type.arguments.isNotEmpty()) return null
+        val type = if (reference != null) declaredType(reference, types)
+            else inferType(source, types)
+        if (type?.name != "kotlin.Boolean" || type.arguments.isNotEmpty()) return null
         val literals = entries.filter { it.guard == null }.flatMap { it.conditions.toList() }
             .filterIsInstance<org.jetbrains.kotlin.psi.KtWhenConditionWithExpression>()
             .map { it.expression?.unwrapped()?.text }
@@ -4664,15 +4664,16 @@ internal class SdkAccessTest {
                 it.exceptionIdentity() == target.name.exceptionIdentity()
             }
         }
-        if (!verifyConstructor) return inferType(source, types)?.name
         if (source is org.jetbrains.kotlin.psi.KtNameReferenceExpression) {
             val alias = types.valueBinding(source) as? org.jetbrains.kotlin.psi.KtProperty
-                ?: return null
-            if (!alias.isLocal || alias.isVar) return null
-            val value = alias.initializer ?: return null
-            if (value.textRange.endOffset > source.textOffset) return null
-            return thrownType(value, types, verifyConstructor = true)
+            val value = alias?.initializer
+            if (alias != null && alias.isLocal && !alias.isVar && value != null &&
+                value.textRange.endOffset <= source.textOffset
+            ) {
+                thrownType(value, types, verifyConstructor = true)?.let { return it }
+            }
         }
+        if (!verifyConstructor) return inferType(source, types)?.takeUnless { it.nullable }?.name
         val selector = (source as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression)
             ?.selectorExpression ?: source
         val call = selector as? org.jetbrains.kotlin.psi.KtCallExpression ?: return null
@@ -7768,6 +7769,85 @@ internal class SdkAccessTest {
             checkReceiverRead("$start; $alias; " +
                 "when (flag) { true, false -> h = a; null -> return }; $read")
             checkReceiverRead("$start; $alias; when (flag) { true, false -> return }; h = a; $read")
+        }
+    }
+
+    @Test
+    fun `given a mutable copy of a typed null then only the other holder survives`() {
+        val write = "x?.selected = model.uiState.value; println(a.selected.items[0])"
+        val read = "a.selected = model.uiState.value; println(x?.selected?.items!![0])"
+        for (source in listOf("val n: Holder? = null", "val n = null as Holder?")) {
+            val start = "$source; var missing = n"
+            for (choice in listOf(
+                "if (b) a else missing", "when (b) { true -> a; else -> missing }", "missing ?: a",
+            )) {
+                checkReceiverRead("$start; val x = $choice; $write")
+                checkReceiverRead("$start; val x = $choice; $read")
+            }
+            checkReceiverRead("$start; val x = if (b) Holder(other) else missing; $write",
+                guarded = false)
+        }
+        checkReceiverRead("val n = null; var missing = n; val x = if (b) a else missing; $write",
+            guarded = false)
+    }
+
+    @Test
+    fun `given an identity cast in a local initializer then throws keep handlers separate`() {
+        val start = "a.selected = model.uiState.value; var h = Holder(other)"
+        val read = "println(h.selected.items[0])"
+        fun handler(value: String, caught: String) =
+            "$start; val problem = $value; try { throw if (b) { h = Holder(other); " +
+                "kotlin.Exception() } else { h = a; problem } } " +
+                "catch (e: kotlin.$caught) { $read } catch (t: Throwable) {}"
+        val error = "kotlin.Error() as kotlin.Error"
+        checkReceiverRead(handler(error, "Exception"), guarded = false)
+        checkReceiverRead(handler(error, "Error"))
+        checkReceiverRead(handler("unknown() as kotlin.Error", "Exception"))
+    }
+
+    private fun checkBooleanAssignment(declaration: String) {
+        val start = "a.selected = model.uiState.value; $declaration; val h: Holder"
+        val branch = "when (flag) { true -> h = a; false -> h = a }"
+        val read = "println(h.selected.items[0])"
+        checkReceiverRead("$start; $branch; $read")
+        val fresh = branch.replace("h = a", "h = Holder(other)")
+        checkReceiverRead("$start; $fresh; $read", guarded = false)
+    }
+
+    private fun checkBooleanFallthrough(declaration: String) {
+        checkReceiverRead("a.selected = model.uiState.value; $declaration; var h = a; " +
+            "when (flag) { true, false -> h = Holder(other) }; println(h.selected.items[0])")
+    }
+
+    @Test
+    fun `given a reassigned Boolean then only verified writes preserve coverage`() {
+        for (value in listOf("c", "!flag", "true")) {
+            checkBooleanAssignment("var flag = b; flag = $value")
+        }
+        checkBooleanFallthrough("var flag = b; flag = unknown()")
+        checkBooleanFallthrough("var flag = maybe; flag = maybe")
+    }
+
+    @Test
+    fun `given a Boolean selection then matching branch types establish coverage`() {
+        for (value in listOf(
+            "if (b) c else !c",
+            "when (b) { true -> c; else -> !c }",
+            "try { c } catch (e: Exception) { !c }",
+        )) checkBooleanAssignment("val flag = $value")
+        checkBooleanFallthrough("val flag = if (b) c else maybe")
+    }
+
+    @Test
+    fun `given Boolean null elimination then direct and copied results cover both literals`() {
+        for (value in listOf("maybe ?: b", "maybe!!")) {
+            checkBooleanAssignment("val flag = $value")
+            checkBooleanAssignment("val raw = $value; val flag = raw")
+        }
+        for (value in listOf(
+            "maybe ?: maybe", "maybe ?: unknown()", "unknown() ?: b", "unknown()!!",
+        )) {
+            checkBooleanFallthrough("val flag = $value")
         }
     }
 
