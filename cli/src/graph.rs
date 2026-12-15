@@ -19,8 +19,10 @@ mod output;
 mod resources;
 #[path = "graph/review.rs"]
 mod review;
+pub(crate) use diff::validate_base;
 pub(crate) use impact::ImpactFilter;
 use output::Output;
+pub(crate) use review::relative;
 
 #[path = "graph/pack.rs"]
 mod pack;
@@ -45,8 +47,9 @@ pub(crate) const MIN_BYTES: usize = 1024;
 pub(crate) const MAX_BYTES: usize = 65_536;
 
 /// Compact JSON, including its own exact encoded byte count.
-pub fn task_pack(repo_dir: &Path, filter: &TaskPackFilter<'_>, offline: bool) -> Result<String> {
-    GraphCache::default().pack(repo_dir, filter, offline)
+/// Graph queries always use local data, regardless of the caller's offline flag.
+pub fn task_pack(repo_dir: &Path, filter: &TaskPackFilter<'_>, _offline: bool) -> Result<String> {
+    GraphCache::default().pack(repo_dir, filter)
 }
 
 #[derive(Debug, Default)]
@@ -61,19 +64,13 @@ const MAX_SNAPSHOTS: usize = 8;
 #[derive(Debug)]
 struct Cached {
     repo: PathBuf,
-    offline: bool,
     stack: PathBuf,
     graph: Arc<ArchGraph>,
     watch: Watch,
 }
 
 impl GraphCache {
-    pub(crate) fn pack(
-        &self,
-        repo_dir: &Path,
-        filter: &TaskPackFilter<'_>,
-        offline: bool,
-    ) -> Result<String> {
+    pub(crate) fn pack(&self, repo_dir: &Path, filter: &TaskPackFilter<'_>) -> Result<String> {
         check_cancelled()?;
         filter.validate()?;
         let resolved = match library_example(repo_dir)? {
@@ -87,21 +84,24 @@ impl GraphCache {
             safe_join_under(repo, file)?;
             files.push(path_components(&normalize_relative_input(file)?).join("/"));
         }
-        let (graph, hit) = self.load(&resolved, offline)?;
+        let (graph, hit) = self.load(&resolved)?;
         graph.pack(filter, &files, hit)
     }
 
     // These queries are rooted at the supplied directory, even within a larger checkout.
-    fn snapshot(&self, repo: &Path, offline: bool) -> Result<Arc<ArchGraph>> {
+    fn resolve(repo: &Path) -> Result<ResolvedStack> {
         check_cancelled()?;
-        let resolved = match library_example(repo)? {
-            Some(example) => example,
-            None => crate::cache::resolve_stack_read_only(repo)?,
-        };
-        Ok(self.load(&resolved, offline)?.0)
+        match library_example(repo)? {
+            Some(example) => Ok(example),
+            None => crate::cache::resolve_stack_read_only(repo),
+        }
     }
 
-    fn load(&self, resolved: &ResolvedStack, offline: bool) -> Result<(Arc<ArchGraph>, bool)> {
+    fn snapshot(&self, repo: &Path) -> Result<Arc<ArchGraph>> {
+        Ok(self.load(&Self::resolve(repo)?)?.0)
+    }
+
+    fn load(&self, resolved: &ResolvedStack) -> Result<(Arc<ArchGraph>, bool)> {
         let repo = &resolved.repo_root;
         // One bounded slot shared by all the session's worker snapshots. Never
         // retain the pin's shared lease while the session is idle.
@@ -109,7 +109,6 @@ impl GraphCache {
         check_cancelled()?;
         let (graph, hit) = if let Some(entry) = cached.as_ref()
             && entry.repo == *repo
-            && entry.offline == offline
             && entry.stack == resolved.stack_root
             && entry.watch.current(resolved)?
         {
@@ -121,7 +120,6 @@ impl GraphCache {
             let graph = Arc::new(ArchGraph::compile(&ctx, &mut watch)?);
             *cached = Some(Cached {
                 repo: repo.clone(),
-                offline,
                 stack: resolved.stack_root.clone(),
                 graph: graph.clone(),
                 watch,
@@ -137,6 +135,14 @@ impl GraphCache {
         }
         snapshots.push_back(graph.clone());
         Ok((graph, hit))
+    }
+
+    pub(crate) fn resource_snapshot(&self, id: &str) -> Option<Arc<ArchGraph>> {
+        let mut snapshots = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = snapshots.iter().position(|g| g.snapshot_id == id)?;
+        let graph = snapshots.remove(pos)?;
+        snapshots.push_back(graph.clone());
+        Some(graph)
     }
 
     pub(crate) fn snapshots(&self) -> Vec<Arc<ArchGraph>> {
@@ -266,6 +272,9 @@ pub(crate) struct ArchGraph {
     scope: ProductScope,
     pub(crate) snapshot_id: String,
     repo_dir: String,
+    rule_aliases: BTreeMap<String, NodeIndex>,
+    inactive_cross_rules: BTreeSet<String>,
+    contract_ids: BTreeMap<String, NodeIndex>,
     contract_resources: OnceLock<BTreeMap<String, NodeIndex>>,
     inherit_cycles: usize,
     warnings: Vec<String>,
@@ -289,6 +298,7 @@ struct Builder {
     warnings: Warnings,
     references: Vec<(NodeIndex, Relation, String)>,
     fingerprints: BTreeMap<String, [u8; 32]>,
+    layouts: BTreeSet<String>,
 }
 
 fn field<'a>(value: &'a toml::Value, name: &str) -> &'a str {
@@ -328,21 +338,55 @@ fn strings(value: Option<&toml::Value>) -> impl Iterator<Item = &str> {
 }
 
 impl ArchGraph {
+    fn applicable(
+        &self,
+        i: NodeIndex,
+        targets: &BTreeSet<&str>,
+        relevant: impl Fn(&GraphNode) -> bool,
+    ) -> bool {
+        let node = &self.graph[i];
+        if !node.applies_to(targets) {
+            return false;
+        }
+        if node.kind != Kind::ChecklistRow {
+            return true;
+        }
+        let mut parents = self
+            .graph
+            .edges_directed(i, petgraph::Incoming)
+            .filter(|e| e.weight().relation == Relation::Governs)
+            .peekable();
+        if parents.peek().is_none() {
+            // Unlinked checks apply to their owner, except when every governing
+            // cross-target rule was filtered out during compilation.
+            return node.target != ARBITER || !self.inactive_cross_rules.contains(&node.id);
+        }
+        parents.any(|edge| {
+            let rule = &self.graph[edge.source()];
+            rule.applies_to(targets) && relevant(rule)
+        })
+    }
+
     fn contract_index(&self, reference: &str) -> Option<NodeIndex> {
-        let reference = rel_below(reference, ".code-generation-config");
-        let stem = rel_below(reference, "product/contracts");
-        let path = format!(
-            "product/contracts/{}.toml",
-            stem.strip_suffix(".toml").unwrap_or(stem)
-        );
+        // Determine intent before normalization removes an explicit "./".
+        if !reference.contains(['/', '\\']) && !reference.ends_with(".toml") {
+            return self
+                .contract_ids
+                .get(reference)
+                .copied()
+                .or_else(|| self.contract_file(reference));
+        }
+        let normalized = review::relative(reference).ok()?;
+        let path = rel_below(&normalized, ".code-generation-config");
+        let name = rel_below(path, "product/contracts");
+        self.contract_file(name.strip_suffix(".toml").unwrap_or(name))
+    }
+
+    fn contract_file(&self, stem: &str) -> Option<NodeIndex> {
+        let path = format!("product/contracts/{stem}.toml");
         self.index
             .get(&key(Kind::Contract, ARBITER, &path))
             .copied()
-            .or_else(|| {
-                self.graph.node_indices().find(|&i| {
-                    self.graph[i].kind == Kind::Contract && self.graph[i].id == reference
-                })
-            })
     }
 
     fn compile(ctx: &QueryContext, watch: &mut Watch) -> Result<Self> {
@@ -388,6 +432,9 @@ impl ArchGraph {
                 scope,
                 snapshot_id: String::new(),
                 repo_dir: ctx.resolved.repo_root.to_string_lossy().into_owned(),
+                rule_aliases: BTreeMap::new(),
+                inactive_cross_rules: BTreeSet::new(),
+                contract_ids: BTreeMap::new(),
                 contract_resources: OnceLock::new(),
                 inherit_cycles: 0,
                 warnings: Vec::new(),
@@ -396,6 +443,7 @@ impl ArchGraph {
             warnings: Warnings::new(),
             references: Vec::new(),
             fingerprints,
+            layouts: BTreeSet::new(),
         };
         for t in &targets {
             builder.node(GraphNode::new(Kind::Target, t, ""))?;
@@ -443,6 +491,16 @@ impl ArchGraph {
         }
         if let Some(app) = &ctx.app {
             builder.scan(watch, app, "product/contracts", ARBITER, Kind::Contract)?;
+            for (id, &i) in &builder.arch.contract_ids {
+                if let Some(other) = builder.arch.contract_file(id)
+                    && i != other
+                {
+                    builder.warnings.push(&mut builder.budget, format!(
+                        "ambiguous contract '{id}': declared ID in {} takes precedence over filename {}",
+                        builder.arch.graph[i].path, builder.arch.graph[other].path
+                    ))?;
+                }
+            }
         }
         for doc in [&manifest, &product].into_iter().flatten() {
             builder.contract_references(doc)?;
@@ -454,10 +512,16 @@ impl ArchGraph {
             digest.update(t.as_bytes());
             digest.update([0]);
         }
+        digest.update([0]);
         for (path, hash) in builder.fingerprints {
             digest.update(path.as_bytes());
             digest.update([0]);
             digest.update(hash);
+        }
+        digest.update([0]);
+        for path in builder.layouts {
+            digest.update(path.as_bytes());
+            digest.update([0]);
         }
         let mut arch = builder.arch;
         arch.snapshot_id = format!("{:x}", digest.finalize());
@@ -679,7 +743,12 @@ impl Builder {
                 .iter()
                 .map(String::as_str)
                 .collect();
+            node.id = effective_rule_id_from_toml(doc, &stem).1;
             if !binds.applies(&active) {
+                if target == ARBITER {
+                    self.budget.charge(node.id.len())?;
+                    self.arch.inactive_cross_rules.insert(node.id);
+                }
                 return Ok(());
             }
             node.binds = binds
@@ -687,7 +756,6 @@ impl Builder {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-            node.id = effective_rule_id_from_toml(doc, &stem).1;
             let rule = doc.get("rule").unwrap_or(doc);
             node.summary = compact(
                 [
@@ -706,13 +774,14 @@ impl Builder {
                 node.category = path.rsplit('/').nth(1).unwrap_or_default().into();
             }
         }
+        let mut declared_id = None;
         if kind == Kind::Contract {
-            if let Some(id) = [doc.get("contract"), Some(doc), Some(meta)]
+            declared_id = [doc.get("contract"), Some(doc), Some(meta)]
                 .into_iter()
                 .flatten()
                 .map(|row| field(row, "id"))
-                .find(|s| !s.is_empty())
-            {
+                .find(|s| !s.is_empty());
+            if let Some(id) = declared_id {
                 node.id = id.into();
             }
             node.summary = compact(field(doc, "description"));
@@ -726,6 +795,21 @@ impl Builder {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(" ");
+        }
+        // Stack rules are scanned first. Keep a shadowed override addressable
+        // by its own path without ranking or binding the rule twice.
+        if kind == Kind::Rule
+            && let Some(stack_path) = path.strip_prefix("product/overrides/")
+            && let Some(&i) = self.arch.index.get(&key(kind, target, stack_path))
+            && self.arch.graph[i].id == node.id
+            && self.arch.graph[i].binds == node.binds
+        {
+            let extra =
+                format!(" {} {} {}", node.category, node.layer, node.summary).to_lowercase();
+            self.budget.charge(path.len() + extra.len())?;
+            self.arch.graph[i].search.push_str(&extra);
+            self.arch.rule_aliases.insert(path.into(), i);
+            return Ok(());
         }
         let idx = self.node(node)?;
         if kind == Kind::Rule {
@@ -746,6 +830,20 @@ impl Builder {
                 self.edge(idx, owner, Relation::AppliesTo, Declared)?;
             }
         } else if kind == Kind::Contract {
+            if let Some(id) = declared_id {
+                if let Some(&first) = self.arch.contract_ids.get(id) {
+                    self.warnings.push(
+                        &mut self.budget,
+                        format!(
+                            "ambiguous contract ID '{id}' in {path}: using {}",
+                            self.arch.graph[first].path
+                        ),
+                    )?;
+                } else {
+                    self.budget.charge(id.len())?;
+                    self.arch.contract_ids.insert(id.into(), idx);
+                }
+            }
             self.contract(idx, doc)?;
         }
         Ok(())
@@ -905,21 +1003,13 @@ impl Builder {
         for (from, relation, reference) in std::mem::take(&mut self.references) {
             let node = &self.arch.graph[from];
             let path = resolve_path(node, &reference);
-            let dest = path.as_deref().and_then(|path| {
-                let target = path
-                    .strip_prefix("product/overrides/")
-                    .unwrap_or(path)
-                    .split('/')
-                    .next()?;
-                let lookup = |kind| self.arch.index.get(&key(kind, target, path)).copied();
-                lookup(Kind::Rule).or_else(|| {
-                    if relation == Relation::MustRead {
-                        lookup(Kind::Template)
-                    } else {
-                        None
-                    }
-                })
-            });
+            let dest = path
+                .as_deref()
+                .and_then(|path| self.arch.document_at(path))
+                .filter(|&i| {
+                    let kind = self.arch.graph[i].kind;
+                    kind == Kind::Rule || (relation == Relation::MustRead && kind == Kind::Template)
+                });
             if let Some(to) = dest {
                 self.edge(from, to, relation, Declared)?;
             } else if relation == Relation::MustRead
@@ -931,8 +1021,12 @@ impl Builder {
                 && let Some(dir) = watch.directory(&ctx.stack, folder)?
                 && dir.is_file(name)?
             {
-                // Layout documents are valid citations but are not templates.
-                continue;
+                // Only existence affects resolution. The citation itself is
+                // already covered by the referring rule's content hash.
+                if !self.layouts.contains(path) {
+                    self.budget.charge(path.len())?;
+                    self.layouts.insert(path.into());
+                }
             } else {
                 self.unresolved(from, relation, &reference)?;
             }

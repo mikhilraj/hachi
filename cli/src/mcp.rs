@@ -654,7 +654,12 @@ impl McpServer {
         let opt_uint = |key: &str, min: u64| -> std::result::Result<Option<usize>, ToolCallError> {
             match args.get(key) {
                 None => Ok(None),
-                Some(Value::Number(n)) => match n.as_u64() {
+                Some(Value::Number(n)) => match n.as_u64().or_else(|| {
+                    // JSON Schema also accepts integral decimal and exponent forms.
+                    let value = n.as_f64()?;
+                    (value.fract() == 0.0 && (0.0..u64::MAX as f64).contains(&value))
+                        .then_some(value as u64)
+                }) {
                     Some(value) if value >= min => {
                         Ok(Some(usize::try_from(value).map_err(|_| {
                             ToolCallError::InvalidParams(format!(
@@ -704,14 +709,11 @@ impl McpServer {
             }
             Ok(max)
         };
-        let review_result = |result: Result<String>| {
-            result.map(ToolBody::ok).map_err(|e| match e {
-                HachiError::InvalidArgument(_)
-                | HachiError::PathEscape(_)
-                | HachiError::InactiveTarget { .. } => ToolCallError::InvalidParams(e.to_string()),
-                _ => ToolCallError::ToolError(e),
-            })
-        };
+        // Only argument validation is a protocol error. Failures depending on
+        // the repository (including inactive targets) are tool errors.
+        let invalid = |e: HachiError| ToolCallError::InvalidParams(e.to_string());
+        let graph_result =
+            |result: Result<String>| result.map(ToolBody::ok).map_err(ToolCallError::ToolError);
         let offline = self.offline;
 
         match name {
@@ -749,20 +751,14 @@ impl McpServer {
                     category: opt_str("category")?,
                     max_bytes: opt_uint("max_bytes", MIN_BYTES as u64)?,
                 };
-                filter
-                    .validate()
-                    .map_err(|e| ToolCallError::InvalidParams(e.to_string()))?;
-                self.graphs
-                    .pack(repo, &filter, offline)
-                    .map(ToolBody::ok)
-                    .map_err(ToolCallError::ToolError)
+                filter.validate().map_err(invalid)?;
+                graph_result(self.graphs.pack(repo, &filter))
             }
-            "hachi_check_file" => review_result(self.graphs.check_file(
-                repo_path()?,
-                exact("path")?,
-                max_bytes()?,
-                offline,
-            )),
+            "hachi_check_file" => {
+                let path = exact("path")?;
+                crate::graph::relative(path).map_err(invalid)?;
+                graph_result(self.graphs.check_file(repo_path()?, path, max_bytes()?))
+            }
             "hachi_review_diff" => {
                 let untracked = match args.get("include_untracked") {
                     None => true,
@@ -773,13 +769,12 @@ impl McpServer {
                         ));
                     }
                 };
-                review_result(self.graphs.review_diff(
-                    repo_path()?,
-                    optional("base_ref")?,
-                    untracked,
-                    max_bytes()?,
-                    offline,
-                ))
+                let base = optional("base_ref")?;
+                crate::graph::validate_base(base).map_err(invalid)?;
+                graph_result(
+                    self.graphs
+                        .review_diff(repo_path()?, base, untracked, max_bytes()?),
+                )
             }
             "hachi_impact" => {
                 let files = paths("paths")?;
@@ -792,13 +787,12 @@ impl McpServer {
                         .then(|| req_str("target"))
                         .transpose()?,
                 };
-                review_result(self.graphs.impact(
-                    repo_path()?,
-                    &filter,
-                    opt_uint("max_depth", 1)?.unwrap_or(2),
-                    max_bytes()?,
-                    offline,
-                ))
+                let depth = opt_uint("max_depth", 1)?.unwrap_or(2);
+                filter.validate(depth).map_err(invalid)?;
+                graph_result(
+                    self.graphs
+                        .impact(repo_path()?, &filter, depth, max_bytes()?),
+                )
             }
             "hachi_get_rule" => {
                 let target = req_str("target")?;

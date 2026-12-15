@@ -10,7 +10,9 @@ pub(super) struct Output {
 impl Output {
     pub(super) fn response(mut value: Value, max: usize) -> Self {
         value["budget"] = json!({"max_bytes": max, "used_bytes": max, "truncated": false});
-        value["warnings"] = json!([]);
+        if value.get("warnings").is_none() {
+            value["warnings"] = json!([]);
+        }
         Self::new(value, max)
     }
 

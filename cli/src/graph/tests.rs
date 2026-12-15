@@ -68,7 +68,7 @@ inherit_from=["a.toml"]
             max_bytes: Some(max),
             ..Default::default()
         };
-        let text = cache.pack(&self.0, &filter, true).unwrap();
+        let text = cache.pack(&self.0, &filter).unwrap();
         let payload: Value = serde_json::from_str(&text).unwrap();
         assert!(text.len() <= max);
         assert_eq!(payload["budget"]["used_bytes"], text.len());
@@ -290,7 +290,7 @@ fn file_review_uses_the_longest_layout_and_ranks_bound_rules() {
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, "unchanged").unwrap();
     let cache = GraphCache::default();
-    let run = |path, max| bounded(cache.check_file(&repo.0, path, max, true).unwrap(), max);
+    let run = |path, max| bounded(cache.check_file(&repo.0, path, max).unwrap(), max);
     let full = run(path, DEFAULT_BYTES);
     assert_eq!(full, run(path, DEFAULT_BYTES));
     assert_eq!(full["exists"], true);
@@ -302,6 +302,7 @@ fn file_review_uses_the_longest_layout_and_ranks_bound_rules() {
     assert_eq!(full["rules"][1]["target"], "api");
     assert!(full["templates"].to_string().contains("item.toml"));
     assert_eq!(full["compliance"].as_array().unwrap().len(), 10);
+    assert_eq!(full["budget"]["truncated"], true);
     assert!(full["findings"].to_string().contains("unresolved_rule"));
     assert_eq!(fs::read_to_string(&file).unwrap(), "unchanged");
     let contract = run(
@@ -343,7 +344,7 @@ fn review_rejects_unsafe_paths_including_missing_children() {
         "escape",
     ] {
         assert!(
-            cache.check_file(&repo.0, path, MIN_BYTES, true).is_err(),
+            cache.check_file(&repo.0, path, MIN_BYTES).is_err(),
             "{path}"
         );
         let paths = [path];
@@ -352,7 +353,7 @@ fn review_rejects_unsafe_paths_including_missing_children() {
             ..Default::default()
         };
         assert!(
-            cache.impact(&repo.0, &filter, 2, MIN_BYTES, true).is_err(),
+            cache.impact(&repo.0, &filter, 2, MIN_BYTES).is_err(),
             "{path}"
         );
     }
@@ -372,10 +373,7 @@ fn impact_honors_binds_contract_roles_and_inferred_paths() {
     repo.write("product/contracts/api-inferred.toml", "");
     let cache = GraphCache::default();
     let run = |filter: ImpactFilter<'_>, depth, max| {
-        bounded(
-            cache.impact(&repo.0, &filter, depth, max, true).unwrap(),
-            max,
-        )
+        bounded(cache.impact(&repo.0, &filter, depth, max).unwrap(), max)
     };
     let all = run(
         ImpactFilter {
@@ -477,12 +475,7 @@ fn impact_depth_limits_cycles_and_citations_with_exact_budgets() {
         rule: Some("api/design-rules/a.toml"),
         ..Default::default()
     };
-    let run = |depth, max| {
-        bounded(
-            cache.impact(&repo.0, &filter, depth, max, true).unwrap(),
-            max,
-        )
-    };
+    let run = |depth, max| bounded(cache.impact(&repo.0, &filter, depth, max).unwrap(), max);
     for depth in 1..=4 {
         let v = run(depth, DEFAULT_BYTES);
         assert_eq!(
@@ -495,13 +488,13 @@ fn impact_depth_limits_cycles_and_citations_with_exact_budgets() {
     assert_eq!(run(4, 1024)["budget"]["truncated"], true);
     assert!(
         cache
-            .impact(&repo.0, &ImpactFilter::default(), 2, DEFAULT_BYTES, true)
+            .impact(&repo.0, &ImpactFilter::default(), 2, DEFAULT_BYTES)
             .is_err()
     );
     for depth in [0, 5] {
         assert!(
             cache
-                .impact(&repo.0, &filter, depth, DEFAULT_BYTES, true)
+                .impact(&repo.0, &filter, depth, DEFAULT_BYTES)
                 .is_err()
         );
     }
@@ -556,6 +549,8 @@ fn contract_resource_names_are_unique_safe_and_resolve_to_their_documents() {
     let repo = Repo::new();
     repo.write("product/contracts/second.toml", "id='loans'");
     repo.write("product/contracts/third.toml", "id='../loans'");
+    repo.write("product/contracts/duplicate.toml", "id='same'");
+    repo.write("product/contracts/other.toml", "id='same'");
     repo.write("product/contracts/fourth.toml", "id='~1'");
     let cache = GraphCache::default();
     repo.pack(&cache, MAX_BYTES);
@@ -566,10 +561,20 @@ fn contract_resource_names_are_unique_safe_and_resolve_to_their_documents() {
         let item = graph.contract_resource(name).unwrap();
         assert!(paths.insert(item["path"].as_str().unwrap().to_owned()));
     }
-    assert_eq!(paths.len(), 4);
+    assert_eq!(paths.len(), 6);
     assert_eq!(
         graph.contract_resource("loans").unwrap()["path"],
-        "product/contracts/loans.toml"
+        "product/contracts/second.toml"
+    );
+    assert_eq!(
+        graph.contract_resource("same").unwrap()["path"],
+        "product/contracts/duplicate.toml"
+    );
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|w| w.contains("ambiguous contract ID 'same'"))
     );
     assert!(graph.contract_resource("../loans").is_none());
 }
@@ -595,4 +600,186 @@ fn reloading_identical_content_refreshes_a_single_snapshot_slot() {
     assert!(!snapshots.iter().any(|g| ids[1] == g.snapshot_id));
     let saved = snapshots.iter().find(|g| ids[0] == g.snapshot_id).unwrap();
     assert_eq!(saved.summary()["repo_dir"], refreshed["repo_dir"]);
+}
+
+#[test]
+fn resource_access_refreshes_the_oldest_snapshot_before_eviction() {
+    let repo = Repo::new();
+    let cache = GraphCache::default();
+    let mut ids = Vec::new();
+    for i in 0..MAX_SNAPSHOTS {
+        repo.write("product/contracts/new.toml", &format!("id='name{i}'"));
+        ids.push(cache.snapshot(&repo.0).unwrap().snapshot_id.clone());
+    }
+    assert!(cache.resource_snapshot(&ids[0]).is_some());
+    repo.write("product/contracts/new.toml", "id='last'");
+    cache.snapshot(&repo.0).unwrap();
+    assert!(cache.resource_snapshot(&ids[0]).is_some());
+    assert!(cache.resource_snapshot(&ids[1]).is_none());
+    assert_eq!(cache.snapshots().len(), MAX_SNAPSHOTS);
+}
+
+#[test]
+fn contract_ids_win_over_stems_but_paths_select_the_named_file() {
+    let repo = Repo::new();
+    repo.write(
+        "product/contracts/wire.toml",
+        "id='billing'\nproducer='app'",
+    );
+    repo.write(
+        "product/contracts/invoice.toml",
+        "id='wire'\nproducer='api'",
+    );
+    repo.write("product/product.toml", "[targets]\nactive=['api','app']\n[targets.app]\nconsumes=['wire']\n[targets.api]\nconsumes=['wire.toml']");
+    let cache = GraphCache::default();
+    let graph = cache.snapshot(&repo.0).unwrap();
+    let wire = graph.contract_resource("wire").unwrap();
+    assert_eq!(wire["path"], "product/contracts/invoice.toml");
+    assert_eq!(wire["producers"], json!(["api"]));
+    assert_eq!(wire["consumers"], json!(["app"]));
+    let billing = graph.contract_resource("billing").unwrap();
+    assert_eq!(billing["path"], "product/contracts/wire.toml");
+    assert_eq!(billing["consumers"], json!(["api"]));
+    let impact = |name: &str| {
+        let filter = ImpactFilter {
+            contract: Some(name),
+            ..Default::default()
+        };
+        bounded(
+            cache.impact(&repo.0, &filter, 1, MAX_BYTES).unwrap(),
+            MAX_BYTES,
+        )
+    };
+    let by_id = impact("wire");
+    assert!(
+        by_id["warnings"]
+            .to_string()
+            .contains("ambiguous contract 'wire'")
+    );
+    assert_eq!(by_id["seeds"][0], wire["path"]);
+    assert_eq!(
+        by_id["affected_targets"][0],
+        json!({"target":"api","role":"producer","provenance":"Declared"})
+    );
+    assert_eq!(by_id, impact("invoice"));
+    for name in [
+        "billing",
+        "wire.toml",
+        "./wire",
+        "product/contracts/wire",
+        ".code-generation-config/product/contracts/wire.toml",
+    ] {
+        assert_eq!(impact(name)["seeds"][0], billing["path"]);
+    }
+}
+
+#[test]
+fn same_path_override_keeps_a_single_rule_only_for_matching_ids_and_bindings() {
+    let repo = Repo::new();
+    let path = "product/overrides/_cross_target/design-rules/shared.toml";
+    let cache = GraphCache::default();
+    for (id, binds, count) in [
+        ("shared", "'api','inactive'", 1),
+        ("different", "'api'", 2),
+        ("shared", "'app'", 2),
+    ] {
+        repo.write(
+            path,
+            &format!("[metadata]\nrule_id='{id}'\nbinds=[{binds}]"),
+        );
+        let graph = cache.snapshot(&repo.0).unwrap();
+        let original = graph
+            .document_at("_cross_target/design-rules/shared.toml")
+            .unwrap();
+        let product = graph.document_at(path).unwrap();
+        assert_eq!(original == product, count == 1);
+        assert_eq!(
+            graph
+                .graph
+                .node_weights()
+                .filter(|n| n.kind == Kind::Rule && n.target == ARBITER)
+                .count(),
+            count
+        );
+        if count == 1 {
+            assert_eq!(
+                graph.target_resource("api").unwrap()["rules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|n| n["target"] == ARBITER)
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn checklist_governance_matches_across_pack_resource_and_file_review() {
+    let repo = Repo::new();
+    repo.write(
+        "stack/_cross_target/design-rules/disabled.toml",
+        "[metadata]\nbinds=['disabled']",
+    );
+    repo.write("product/compliance/_cross_target.md", "| ID | Test |\n|---|---|\n| shared | Verify isolation |\n| disabled | Verify isolation |\n| standalone | Verify isolation |");
+    let cache = GraphCache::default();
+    for (target, file, expected) in [
+        ("api", "backend/isolation.rs", true),
+        ("app", "android/isolation.kt", false),
+    ] {
+        let filter = TaskPackFilter {
+            task: "isolation",
+            target: Some(target),
+            ..Default::default()
+        };
+        let pack = bounded(cache.pack(&repo.0, &filter).unwrap(), DEFAULT_BYTES);
+        let review = bounded(
+            cache.check_file(&repo.0, file, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        );
+        let resource = cache
+            .snapshot(&repo.0)
+            .unwrap()
+            .target_resource(target)
+            .unwrap();
+        assert_eq!(resource["compliance_count"], if expected { 3 } else { 1 });
+        for response in [pack, review] {
+            let checks = response["compliance"].as_array().unwrap();
+            let includes = |id: &str| checks.iter().any(|c| c["rule_id"] == id);
+            assert_eq!(includes("shared"), expected, "{response}");
+            assert!(!includes("disabled"));
+            assert!(includes("standalone"));
+        }
+    }
+}
+
+#[test]
+fn fixed_rule_selection_limits_report_omissions_even_with_room_left() {
+    for (target, limit) in [("_cross_target", 8), ("api", 24)] {
+        let repo = Repo::new();
+        let cache = GraphCache::default();
+        for i in 0..=limit {
+            repo.write(
+                &format!("stack/{target}/design-rules/isolation-{i}.toml"),
+                "",
+            );
+        }
+        let response = bounded(
+            cache
+                .check_file(&repo.0, "backend/isolation.rs", MAX_BYTES)
+                .unwrap(),
+            MAX_BYTES,
+        );
+        assert_eq!(response["budget"]["truncated"], true);
+        let rules = response["rules"].as_array().unwrap();
+        if target == ARBITER {
+            assert_eq!(
+                rules.iter().filter(|n| n["target"] == ARBITER).count(),
+                limit
+            );
+        } else {
+            assert_eq!(rules.len(), limit);
+        }
+    }
 }

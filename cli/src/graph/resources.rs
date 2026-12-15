@@ -29,7 +29,7 @@ impl ArchGraph {
                     || dir::component_problem(id).is_some()
                     || id.contains(char::is_control)
                     || id.starts_with('~')
-                    || contracts.contains_key(id)
+                    || self.contract_ids.get(id).is_some_and(|&owner| owner != i)
                 {
                     format!("~{}", contracts.len())
                 } else {
@@ -69,7 +69,7 @@ impl ArchGraph {
         for &source in &precedence {
             for &i in self.index.values() {
                 let n = &self.graph[i];
-                if n.target != source || !n.applies_to(&targets) {
+                if n.target != source || !self.applicable(i, &targets, |_| true) {
                     continue;
                 }
                 match n.kind {

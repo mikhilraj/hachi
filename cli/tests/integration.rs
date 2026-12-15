@@ -11893,6 +11893,13 @@ fn graph_review_protocol_revisions_and_strict_validation() {
                 assert_eq!(tool_text(&resp), tool_text(&warm));
             }
             assert_eq!(inventory, session.request(resources.clone()));
+            let mut integral = args.clone();
+            integral["max_bytes"] = json!(1024.0);
+            if *name == "hachi_impact" {
+                integral["max_depth"] = json!(2.0);
+            }
+            let result = tool_payload(&session.call(name, integral));
+            assert_eq!(result["budget"]["max_bytes"], 1024);
             for (key, bad) in [
                 ("repo_dir", json!(".")),
                 ("unknown", json!(true)),
@@ -11945,6 +11952,15 @@ fn graph_review_protocol_revisions_and_strict_validation() {
         ] {
             args["repo_dir"] = json!(repo);
             invalid(&mut session, "hachi_impact", args);
+        }
+        for name in ["hachi_task_pack", "hachi_impact"] {
+            let mut args = json!({"repo_dir":repo, "target":"inactive"});
+            if name == "hachi_task_pack" {
+                args["task"] = json!("review");
+            }
+            let response = session.call(name, args);
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            assert!(response["result"].get("structuredContent").is_none());
         }
         session.finish();
     }
@@ -12067,6 +12083,8 @@ fn review_diff_reads_both_git_formats_without_refreshing_the_index() {
     assert_eq!(fs::read(&index).unwrap(), before);
     assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), mtime);
 
+    write_file(&repo.join("backend/invoice.rs"), "invoice");
+    run_git(repo, &["add", "backend/invoice.rs"]);
     run_git(repo, &["add", "-u"]);
     let tree = run_git(repo, &["write-tree"]);
     let tip = run_git(repo, &["commit-tree", &tree, "-p", &base, "-m", "tip"]);
@@ -12075,7 +12093,20 @@ fn review_diff_reads_both_git_formats_without_refreshing_the_index() {
     assert_eq!(branch["mode"], "base_ref");
     assert_eq!(branch["base_ref"], "baseline");
     let files = branch["changed_files"].as_array().unwrap();
-    assert_eq!(files.len(), 5);
+    assert_eq!(files.len(), 6);
+    assert!(!branch["warnings"].to_string().contains("mixed_revision"));
+    let invoice = |body: &Value| {
+        body["changed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "backend/invoice.rs")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(invoice(&branch)["targets"], json!(["rust-backend"]));
+    assert_eq!(invoice(&branch)["status"], "A");
+
     let rename = files.iter().find(|v| v["status"] == "R100").unwrap();
     assert_eq!(rename["path"], "mobile/new name.kt");
     assert_eq!(rename["old_path"], "backend/old name.rs");
@@ -12083,6 +12114,68 @@ fn review_diff_reads_both_git_formats_without_refreshing_the_index() {
         review(&mut session, json!({"base_ref":base,"max_bytes":1024}))["budget"]["truncated"],
         true
     );
+    let scope = config.join("product/product.toml");
+    let saved = fs::read(&scope).unwrap();
+    write_file(&scope, "[targets]\nactive=['app']");
+    let mixed = review(&mut session, json!({"base_ref":"baseline"}));
+    assert_eq!(invoice(&mixed)["targets"], json!([]));
+    assert_eq!(invoice(&mixed)["status"], "A");
+    assert!(mixed["findings"].to_string().contains("unowned_source"));
+    let warning = mixed["warnings"][0].as_str().unwrap();
+    for term in ["mixed_revision", "base_ref...HEAD", "working-tree"] {
+        assert!(warning.contains(term), "{warning}");
+    }
+    fs::write(&scope, saved).unwrap();
+    for path in [
+        "product/contracts/extra.toml",
+        "product/overrides/app/design-rules/extra.toml",
+        "stack/app/design-rules/extra.toml",
+    ] {
+        write_file(&config.join(path), "");
+        let result = review(
+            &mut session,
+            json!({"base_ref":"baseline","include_untracked":false,"max_bytes":1024}),
+        );
+        assert_eq!(result["warnings"][0], warning, "{path}");
+        fs::remove_file(config.join(path)).unwrap();
+    }
+    assert_eq!(review(&mut session, json!({"base_ref":"baseline"})), branch);
+    session.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn review_diff_refuses_symlinked_directories_before_starting_git() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let tmp = TempDir::new("diff-links");
+    let repo = tmp.path().join("repo");
+    let link = tmp.path().join("link");
+    write_legacy_app(&repo, &[]);
+    symlink(&repo, &link).unwrap();
+    let git = tmp.path().join("git");
+    let marker = tmp.path().join("started");
+    write_file(&git, "#!/bin/sh\necho started > \"$MARKER\"\nexit 1\n");
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("PATH", tmp.path()).env("MARKER", &marker);
+    });
+    for initialized in [false, true] {
+        if initialized {
+            run_git(&repo, &["init", "-q"]);
+        }
+        for args in [
+            json!({"repo_dir":link}),
+            json!({"repo_dir":link,"base_ref":"HEAD"}),
+        ] {
+            let result = session.call("hachi_review_diff", args);
+            assert_eq!(result["result"]["isError"], true);
+            assert!(
+                tool_text(&result).contains("path escapes allowed root"),
+                "{result}"
+            );
+            assert!(!marker.exists());
+        }
+    }
     session.finish();
 }
 
@@ -12221,11 +12314,15 @@ fn resources_are_session_local_immutable_and_evicted_across_graph_tools() {
         assert!(listed.contains(&uri.as_str()));
         assert_eq!(inventory, session.request(list.clone()));
         uris.push(uri);
+        if i == 7 {
+            let first = resource_payload(&session.request(read(&uris[0])), &uris[0]);
+            assert_eq!(first["id"], "prêt #0");
+        }
     }
     // Reads must work after the underlying declaration disappears.
     fs::remove_file(contract).unwrap();
-    assert_eq!(session.request(read(&uris[0]))["error"]["code"], -32002);
-    for (i, uri) in uris.iter().enumerate().skip(1) {
+    assert_eq!(session.request(read(&uris[1]))["error"]["code"], -32002);
+    for (i, uri) in uris.iter().enumerate().filter(|(i, _)| *i != 1) {
         let value = resource_payload(&session.request(read(uri)), uri);
         assert_eq!(value["id"], format!("prêt #{i}"));
         assert_eq!(value["path"], "product/contracts/routes.toml");
@@ -12239,7 +12336,7 @@ fn resources_are_session_local_immutable_and_evicted_across_graph_tools() {
         json!([])
     );
     assert_eq!(
-        other.handle_message(&read(&uris[1])).unwrap()["error"]["code"],
+        other.handle_message(&read(&uris[0])).unwrap()["error"]["code"],
         -32002
     );
     session.finish();
@@ -12386,4 +12483,104 @@ fn library_snapshot_resources_over_serve_io() {
     }
     drop(client);
     server.join().unwrap();
+}
+
+#[test]
+fn changing_a_bound_rule_affects_its_target_without_changing_ownership() {
+    let tmp = TempDir::new("rule-ownership");
+    let repo = tmp.path();
+    write_legacy_app(repo, &[]);
+    run_git(repo, &["init", "-q"]);
+    let cfg = repo.join(".code-generation-config");
+    write_file(
+        &cfg.join("product/product.toml"),
+        "[targets]\nactive=['api','app']",
+    );
+    write_file(
+        &cfg.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.api]\nroots=['backend/']\n[targets.app]\nroots=['android/']",
+    );
+    write_file(
+        &cfg.join("product/compliance/_cross_target.md"),
+        "| ID | Test |\n|---|---|\n| shared | Verify isolation |",
+    );
+    let rule = "_cross_target/design-rules/shared.toml";
+    let file = cfg.join("stack").join(rule);
+    write_file(&file, "[metadata]\nbinds=['api']");
+    let mut session = McpSession::spawn(|_| {});
+    let review = json!({"repo_dir":repo,"include_untracked":false});
+    // Only the rule is staged in this new repository.
+    run_git(
+        repo,
+        &[
+            "add",
+            ".code-generation-config/stack/_cross_target/design-rules/shared.toml",
+        ],
+    );
+    let diff = tool_payload(&session.call("hachi_review_diff", review));
+    assert_eq!(
+        diff["changed_files"][0]["targets"],
+        json!(["_cross_target"])
+    );
+    assert_eq!(diff["affected_targets"], json!(["_cross_target", "api"]));
+    assert_eq!(diff["rules"][0]["path"], rule);
+    assert_eq!(diff["compliance"][0]["rule_id"], "shared");
+    for target in ["api", "app"] {
+        let result = tool_payload(&session.call(
+            "hachi_impact",
+            json!({"repo_dir":repo,"target":target,"max_depth":1}),
+        ));
+        let expected = if target == "api" {
+            json!([{"path":rule,"provenance":"Declared"}])
+        } else {
+            json!([])
+        };
+        assert_eq!(result["affected_rules"], expected);
+    }
+    session.finish();
+}
+
+#[test]
+fn referenced_layout_existence_changes_the_snapshot_and_preserves_prior_uris() {
+    let tmp = TempDir::new("layout-snapshot");
+    let repo = tmp.path();
+    write_legacy_app(repo, &[]);
+    let stack = repo.join(".code-generation-config/stack/rust-backend");
+    write_file(
+        &stack.join("design-rules/routes.toml"),
+        "must_read='../folder-structures/layout.toml'",
+    );
+    let layout = stack.join("folder-structures/layout.toml");
+    let mut session = McpSession::spawn(|_| {});
+    let snapshot = |session: &mut McpSession| {
+        let body = tool_payload(&session.call(
+            "hachi_check_file",
+            json!({"repo_dir":repo,"path":"rust-backend/main.rs"}),
+        ));
+        format!(
+            "hachi://snapshot/{}/summary",
+            body["snapshot_id"].as_str().unwrap()
+        )
+    };
+    let read = |session: &mut McpSession, uri: &str| {
+        resource_payload(
+            &session.request(
+                json!({"jsonrpc":"2.0","id":"read","method":"resources/read","params":{"uri":uri}}),
+            ),
+            uri,
+        )
+    };
+    let missing = snapshot(&mut session);
+    let before = read(&mut session, &missing);
+    assert!(before["warnings"].to_string().contains("layout.toml"));
+    write_file(&layout, "");
+    let present = snapshot(&mut session);
+    assert_ne!(present, missing);
+    let after = read(&mut session, &present);
+    assert!(!after["warnings"].to_string().contains("layout.toml"));
+    assert_eq!(read(&mut session, &missing), before);
+    fs::remove_file(layout).unwrap();
+    assert_eq!(snapshot(&mut session), missing);
+    assert_eq!(read(&mut session, &present), after);
+    session.finish();
 }

@@ -168,7 +168,11 @@ args = ["mcp"]
 | `hachi_impact` | Yes | Traces declared and advisory dependencies from paths, a contract, a rule, or a target |
 | `hachi_run_gates` | No | Runs `todo`, `check`, `boundaries`, `module-files`, or `rename-check` against `repo_path` |
 
-The four graph tools take an absolute `repo_dir` and use a local stack or an already cached pin. Their compact JSON defaults to 16,384 bytes. Set `max_bytes` from 1,024 to 65,536 and check `budget.truncated` for omissions. Working-tree status preserves Git’s two columns for staged and unstaged changes. Branch status uses Git’s name-status codes.
+The four graph tools take an absolute `repo_dir` and use a local stack or an already cached pin. Their compact JSON defaults to 16,384 bytes. Set `max_bytes` from 1,024 to 65,536 and check `budget.truncated` for omissions. File and diff reviews also flag truncation when selection limits omit guidance. They return up to 24 rules and 10 checks, with up to 8 shared rules when product targets are present. File reviews can also return up to 10 templates.
+
+Working-tree status preserves Git’s two columns for staged and unstaged changes. Branch reviews use Git’s name-status codes for `base_ref...HEAD` and evaluate ownership against local configuration. A `mixed_revision` warning indicates local architecture changes or a stack outside the checkout. In that case, ownership and findings may differ from a clean checkout of `HEAD`.
+
+Bare contract references select a declared ID first, then a filename stem. Use a filename ending in `.toml` or a path such as `product/contracts/wire.toml` to select a specific file when names overlap.
 
 On MCP `2025-06-18` and `2025-11-25`, `tools/list` includes an `outputSchema` for each graph tool. Successful calls return the same JSON object in `structuredContent` and as text in `content`. Earlier revisions return text only.
 

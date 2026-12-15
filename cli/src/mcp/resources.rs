@@ -142,9 +142,7 @@ impl McpServer {
         };
         let value = self
             .graphs
-            .snapshots()
-            .into_iter()
-            .find(|g| g.snapshot_id == snapshot)
+            .resource_snapshot(&snapshot)
             .and_then(|g| match resource {
                 Resource::Summary => Some(g.summary()),
                 Resource::Target(target) => g.target_resource(&target),

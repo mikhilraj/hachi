@@ -67,7 +67,6 @@ impl Traversal {
                         Relation::AppliesTo if role != "owner" || node.kind == Kind::Target => {
                             continue;
                         }
-                        Relation::AppliesTo if node.target != graph[idx].target => continue,
                         _ => "",
                     };
                     if node.kind != Kind::ChecklistRow {
@@ -122,19 +121,12 @@ impl Traversal {
     }
 }
 
-impl GraphCache {
-    pub(crate) fn impact(
-        &self,
-        repo: &Path,
-        filter: &ImpactFilter<'_>,
-        depth: usize,
-        max: usize,
-        offline: bool,
-    ) -> Result<String> {
-        if filter.paths.is_empty()
-            && filter.target.is_none()
-            && filter.contract.is_none()
-            && filter.rule.is_none()
+impl ImpactFilter<'_> {
+    pub(crate) fn validate(&self, depth: usize) -> Result<()> {
+        if self.paths.is_empty()
+            && self.target.is_none()
+            && self.contract.is_none()
+            && self.rule.is_none()
         {
             return Err(HachiError::InvalidArgument(
                 "provide at least one path, contract, rule or target".into(),
@@ -145,6 +137,28 @@ impl GraphCache {
                 "max_depth must be in 1..=4".into(),
             ));
         }
+        for path in self
+            .paths
+            .iter()
+            .copied()
+            .chain(self.rule)
+            .chain(self.contract)
+        {
+            review::relative(path)?;
+        }
+        Ok(())
+    }
+}
+
+impl GraphCache {
+    pub(crate) fn impact(
+        &self,
+        repo: &Path,
+        filter: &ImpactFilter<'_>,
+        depth: usize,
+        max: usize,
+    ) -> Result<String> {
+        filter.validate(depth)?;
         let root = Dir::open(repo)?;
         let mut paths = BTreeSet::new();
         for raw in filter.paths {
@@ -152,8 +166,7 @@ impl GraphCache {
             paths.insert(review::checked_path(&root, raw)?.0);
         }
         let rule = filter.rule.map(review::relative).transpose()?;
-        let contract = filter.contract.map(review::relative).transpose()?;
-        let arch = self.snapshot(repo, offline)?;
+        let arch = self.snapshot(repo)?;
         let mut walk = Traversal::default();
         let mut out = Output::response(
             json!({
@@ -182,9 +195,9 @@ impl GraphCache {
                 })?;
             paths.insert(arch.graph[idx].path.clone());
         }
-        if let Some(name) = contract {
+        if let Some(name) = filter.contract {
             let idx = arch
-                .contract_index(&name)
+                .contract_index(name)
                 .ok_or_else(|| HachiError::InvalidArgument(format!("unknown contract: {name}")))?;
             paths.insert(arch.graph[idx].path.clone());
         }

@@ -108,6 +108,59 @@ fn parse<'a>(data: &'a str, prefix: &str, branch: bool) -> Result<Vec<Change<'a>
     Ok(changes)
 }
 
+// Branch paths come from Git history, but the graph reads local configuration.
+// Include staged, unstaged, untracked and ignored inputs even when the caller
+// excludes untracked source files from working-tree reviews.
+fn mixed_revision(repo: &Path, resolved: &ResolvedStack, filters: &BTreeSet<&str>) -> Result<bool> {
+    let mut args = vec![
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "-unormal",
+        "--ignored=matching",
+        "--ignore-submodules=dirty",
+        "--",
+        ".code-generation-config/hachi.toml",
+        ".code-generation-config/product/product.toml",
+        ".code-generation-config/product/contracts",
+        ".code-generation-config/product/overrides",
+        ".code-generation-config/product/compliance",
+    ];
+    let stack;
+    match resolved.mode {
+        ResolutionMode::LegacySubtree => args.push(".code-generation-config/stack"),
+        ResolutionMode::CachedPin => {}
+        ResolutionMode::LocalOverride => {
+            let root = fs::canonicalize(repo).map_err(|e| HachiError::io(repo, e))?;
+            let Ok(relative) = resolved.stack_root.strip_prefix(root) else {
+                // A separate checkout cannot be verified against this HEAD.
+                return Ok(true);
+            };
+            stack = format!(
+                ":(literal){}",
+                relative.to_string_lossy().replace('\\', "/")
+            );
+            args.push(&stack);
+        }
+    }
+    Ok(!git(repo, &args, filters)?.is_empty())
+}
+
+pub(crate) fn validate_base(base: Option<&str>) -> Result<()> {
+    if let Some(name) = base
+        && (name.trim().is_empty()
+            || name.starts_with('-')
+            || name.contains(char::is_control)
+            || name.contains(".."))
+    {
+        return Err(HachiError::InvalidArgument(
+            "base_ref must be one nonblank ref without leading '-' or control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl GraphCache {
     pub(crate) fn review_diff(
         &self,
@@ -115,25 +168,28 @@ impl GraphCache {
         base: Option<&str>,
         untracked: bool,
         max: usize,
-        offline: bool,
     ) -> Result<String> {
-        if let Some(name) = base
-            && (name.trim().is_empty()
-                || name.starts_with('-')
-                || name.contains(char::is_control)
-                || name.contains(".."))
-        {
-            return Err(HachiError::InvalidArgument(
-                "base_ref must be one nonblank ref without leading '-' or control characters"
-                    .into(),
-            ));
-        }
+        validate_base(base)?;
+        Dir::open(repo)?;
         let empty = BTreeSet::new();
         let prefix = git(repo, &["rev-parse", "--show-prefix"], &empty)?;
         let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
         // Porcelain paths are always relative to the Git root, even with a pathspec.
-        let mut filters = BTreeSet::new();
-        let names;
+        let names = git(
+            repo,
+            &[
+                "config",
+                "--null",
+                "--name-only",
+                "--get-regexp",
+                r"^filter\..*\.(clean|process)$",
+            ],
+            &empty,
+        )?;
+        let filters = names
+            .split_terminator('\0')
+            .filter_map(|s| s.rsplit_once('.').map(|(name, _)| name))
+            .collect::<BTreeSet<_>>();
         let data = if let Some(name) = base {
             git(
                 repo,
@@ -150,25 +206,9 @@ impl GraphCache {
                     "--",
                     ".",
                 ],
-                &empty,
+                &filters,
             )?
         } else {
-            names = git(
-                repo,
-                &[
-                    "config",
-                    "--null",
-                    "--name-only",
-                    "--get-regexp",
-                    r"^filter\..*\.(clean|process)$",
-                ],
-                &empty,
-            )?;
-            filters.extend(
-                names
-                    .split_terminator('\0')
-                    .filter_map(|s| s.rsplit_once('.').map(|(name, _)| name)),
-            );
             git(
                 repo,
                 &[
@@ -185,11 +225,21 @@ impl GraphCache {
             )?
         };
         let changes = parse(&data, prefix, base.is_some())?;
-        let arch = self.snapshot(repo, offline)?;
+        let resolved = Self::resolve(repo)?;
+        let mixed = base.is_some() && mixed_revision(repo, &resolved, &filters)?;
+        let arch = self.load(&resolved)?.0;
+        drop(resolved);
+        let warnings = if mixed {
+            json!([
+                "mixed_revision: changed paths use base_ref...HEAD, but ownership and findings use working-tree configuration with local changes or an external stack."
+            ])
+        } else {
+            json!([])
+        };
         let mut out = Output::response(
             json!({
                 "snapshot_id":arch.snapshot_id,"repo_dir":repo,"base_ref":base,
-                "mode":if base.is_some() {"base_ref"} else {"working_tree"},
+                "warnings":warnings, "mode":if base.is_some() {"base_ref"} else {"working_tree"},
                 "changed_files":[],"affected_targets":[],"findings":[],"rules":[],"compliance":[],
                 "recommended_gates":["check","boundaries"]
             }),

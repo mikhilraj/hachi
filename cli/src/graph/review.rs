@@ -3,7 +3,7 @@ use super::*;
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 
-pub(super) fn relative(raw: &str) -> Result<String> {
+pub(crate) fn relative(raw: &str) -> Result<String> {
     let path = path_components(&normalize_relative_input(raw)?).join("/");
     if path.trim().is_empty() {
         return Err(HachiError::InvalidArgument(
@@ -69,7 +69,10 @@ impl ArchGraph {
             "code-structures" | "comment-structures" => Kind::Template,
             _ => return None,
         };
-        self.index.get(&key(kind, target, path)).copied()
+        self.index
+            .get(&key(kind, target, path))
+            .or_else(|| self.rule_aliases.get(path))
+            .copied()
     }
 
     pub(super) fn ownership(&self, path: &str) -> Ownership<'_> {
@@ -198,7 +201,16 @@ impl<'a> Review<'a> {
             } else {
                 self.missing_contracts.push(path);
             }
-        } else if owner.document.is_none() {
+        } else if let Some(i) = owner.document {
+            // The document keeps its source owner. Guidance also needs the
+            // product targets explicitly governed by the changed rule.
+            self.targets.extend(
+                arch.graph
+                    .edges(i)
+                    .filter(|e| e.weight().relation == Relation::AppliesTo)
+                    .map(|e| arch.graph[e.target()].target.as_str()),
+            );
+        } else {
             self.sources.extend(owner.targets.keys().copied());
             if owner.targets.is_empty()
                 && matches!(
@@ -269,20 +281,34 @@ impl<'a> Review<'a> {
         let tail = out.defer_tail("findings", reserve);
         let checks = self.checklist(arch, &rows, relevant);
         // Keep space for local guidance even when the arbiter has many matches.
-        let mut shared = if self.targets.len() > 1 { 8usize } else { 24 };
-        let mut rules = rules.into_iter().filter(|(n, _)| {
-            if n.target != ARBITER {
-                return true;
-            }
-            if shared == 0 {
-                return false;
-            }
-            shared -= 1;
-            true
-        });
-        let mut templates = templates.into_iter().take(if diff { 0 } else { 10 });
-        let mut checks = checks.into_iter().take(10);
-        for _ in 0..24 {
+        const RULE_LIMIT: usize = 24;
+        const CHECK_LIMIT: usize = 10;
+        const TEMPLATE_LIMIT: usize = 10;
+        let shared_limit = if self.targets.len() > 1 {
+            8
+        } else {
+            RULE_LIMIT
+        };
+        let shared = rules
+            .iter()
+            .take_while(|(n, _)| n.target == ARBITER)
+            .count();
+        if rules.len() > RULE_LIMIT
+            || shared > shared_limit
+            || checks.len() > CHECK_LIMIT
+            || (!diff && templates.len() > TEMPLATE_LIMIT)
+        {
+            out.value["budget"]["truncated"] = json!(true);
+        }
+        if shared > shared_limit {
+            rules.drain(shared_limit..shared);
+        }
+        let mut rules = rules.into_iter();
+        let mut templates = templates
+            .into_iter()
+            .take(if diff { 0 } else { TEMPLATE_LIMIT });
+        let mut checks = checks.into_iter().take(CHECK_LIMIT);
+        for _ in 0..RULE_LIMIT {
             check_cancelled()?;
             if let Some((n, r)) = rules.next() {
                 out.push("rules", json!({"path":n.path,"target":n.target,"category":n.category,"provenance":r.provenance.label()}));
@@ -403,16 +429,7 @@ impl<'a> Review<'a> {
         let mut checks = Vec::new();
         for i in arch.graph.node_indices() {
             let n = &arch.graph[i];
-            if n.kind != Kind::ChecklistRow || !self.targets.contains(n.target.as_str()) {
-                continue;
-            }
-            let mut parents = arch.graph.edges_directed(i, petgraph::Incoming).peekable();
-            if parents.peek().is_none()
-                || parents.any(|edge| {
-                    let rule = &arch.graph[edge.source()];
-                    relevant(rule) && rule.applies_to(&self.targets)
-                })
-            {
+            if n.kind == Kind::ChecklistRow && arch.applicable(i, &self.targets, &relevant) {
                 checks.push(n);
             }
         }
@@ -428,15 +445,9 @@ impl<'a> Review<'a> {
 }
 
 impl GraphCache {
-    pub(crate) fn check_file(
-        &self,
-        repo: &Path,
-        raw: &str,
-        max: usize,
-        offline: bool,
-    ) -> Result<String> {
+    pub(crate) fn check_file(&self, repo: &Path, raw: &str, max: usize) -> Result<String> {
         let (path, exists) = checked_path(&Dir::open(repo)?, raw)?;
-        let arch = self.snapshot(repo, offline)?;
+        let arch = self.snapshot(repo)?;
         let mut review = Review::default();
         let owner = review.add(&arch, &path);
         let mut out = Output::response(

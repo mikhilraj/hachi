@@ -174,7 +174,7 @@ impl ArchGraph {
         terms: &[String],
         category: Option<String>,
     ) -> Result<Matches<'_>> {
-        let allowed = |i: NodeIndex| self.graph[i].applies_to(targets);
+        let allowed = |i: NodeIndex| self.applicable(i, targets, |_| true);
         let matches_category = |n: &GraphNode| {
             category.as_ref().is_none_or(|cat| {
                 case_fold(&n.category).contains(cat) || case_fold(&n.path).contains(cat)
