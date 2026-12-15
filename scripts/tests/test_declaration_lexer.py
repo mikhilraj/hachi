@@ -951,6 +951,35 @@ class DeclarationVisibilityTests(unittest.TestCase):
                         match = check_config._DECL_FENCE.match(body + fence + char)
                         self.assertEqual(match["code"], f"first\n{invalid}\nsecond\n")
 
+    def test_toml_fences_use_decoded_strings_and_physical_lines(self):
+        sample = "~~~ts\nimport {MissingType} from './thing';\n~~~"
+        escaped = sample.replace("\n", r"\n")
+        unicode_escaped = sample.replace("\n", r"\u000A")
+        for key in ("description", '"description"', "'description'"):
+            for raw, line in ((f'"""\n{sample}\n"""', 3), (f"'''\n{sample}\n'''", 3),
+                              (f'"{escaped}"', 1), (f'"""\n{escaped}"""', 2),
+                              (f'"""Start\\n{sample}"""', 2),
+                              (f'"{unicode_escaped}"', 1)):
+                with self.subTest(key=key, raw=raw):
+                    content = (f"{key} = {raw}\n"
+                               f"literal = '''{escaped}'''\n"
+                               'notes = "MissingType.make() is prose"\n'
+                               'wrong = "~~~ts\\nMissingType()\\n~~~"\n')
+                    findings, stats = self.scan_targets("typescript", "source", (), (content,), "", key=None)
+                    self.assertEqual(stats["scanned"], 1)
+                    self.assertEqual([(f["kind"], f["name"], f["line"]) for f in findings],
+                                     [("K1", "MissingType", line)])
+
+    def test_toml_fences_map_each_decoded_line_to_its_source(self):
+        content = r'''"description" = """
+Prose\n~~~ts\nclass Known {}\nKnown();\nFirstMissing();
+Known();\nSecondMissing();
+~~~"""
+'''
+        findings, _ = self.scan_targets("typescript", "source", (), (content,), "", key=None)
+        self.assertEqual([(f["name"], f["line"]) for f in findings],
+                         [("FirstMissing", 2), ("SecondMissing", 3)])
+
     def test_typescript_lexical_namespace_survives_anonymous_classes(self):
         for head in ("const Bad = class", "class Bad"):
             for base in ("Reader", "Lib.Reader"):
@@ -1002,6 +1031,71 @@ namespace Local {
             ("K1", "Lib.OnlyLocal", "type"),
         ])
 
+    def test_typescript_inner_namespace_shadows_only_the_local_import_spelling(self):
+        library = "export namespace Lib { export interface Reader { read(): void; } }"
+        code = """import { Lib as Other } from './lib';
+namespace Local {
+    export namespace Other { export interface Reader { other(): void; } export class Known {} }
+    type Alias = Other.Reader;
+    class Bad implements Other.Reader { read() {} }
+    class Good implements Alias { other() {} }
+    let value: Other.Known;
+    new (Other.Missing)();
+}
+class Outside implements Other.Reader { read() {} }"""
+        findings, _ = self.scan_targets("typescript", "source", (), (library, code), "")
+        self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings], [
+            ("K2", "other", "Local.Bad conforms to Local.Other.Reader"),
+            ("K1", "Local.Other.Missing", "ctor"),
+        ])
+
+    def test_typescript_namespace_value_exports_and_expression_names(self):
+        code = """namespace Lib {
+    function secret() {}
+    const hidden = 42;
+    export function open() {}
+    export const build = function make() {};
+    export let ready = true, next = function internal() {};
+    export namespace More { export const visible = 1; }
+    namespace Private { export const value = 1; }
+}"""
+        for member in ("secret", "hidden", "make", "internal", "Private.value"):
+            with self.subTest(member=member):
+                queries = ("type Good = typeof Lib.open | typeof Lib.build | typeof Lib.next | typeof Lib.More.visible;"
+                           f" type Bad = typeof Lib.{member};")
+                findings, _ = self.scan_targets("typescript", "source", (), (code, queries), "")
+                self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "Lib." + member)])
+
+    def test_typescript_static_and_object_paths_survive_namespace_merges(self):
+        library = """export class Models { static make() {} static count = 1; instance() {} }
+export namespace Lib {
+    export const first = 1, second = 2,
+        options = { version: 1, nested: { name: 'v' } };
+    export class Factory { static create() {} private static hidden() {} }
+}"""
+        code = """import { Models, Lib } from './lib';
+interface Spec { make(): void; }
+class Bad extends Models implements Spec { other() {} }
+type Valid = typeof Models.make | typeof Models.count | typeof Lib.first | typeof Lib.second
+    | typeof Lib.Factory.create | typeof Lib.options.version | typeof Lib.options.nested.name;
+type Invalid = typeof Models.instance | typeof Lib.Factory.hidden | typeof Lib.options.unknown
+    | typeof Lib.options.nested.wrong;"""
+        namespace = "export namespace Models { export interface Shape {} }"
+        for declarations in ((library,), (library, namespace), (namespace, library)):
+            with self.subTest(declarations=declarations):
+                findings, _ = self.scan_targets("typescript", "sdk", ("app",), declarations, code)
+                self.assertCountEqual([(f["kind"], f["name"]) for f in findings], [
+                    ("K2", "make"), ("K1", "Models.instance"), ("K1", "Lib.Factory.hidden"),
+                    ("K1", "Lib.options.unknown"), ("K1", "Lib.options.nested.wrong")])
+
+    def test_typescript_quoted_enum_keys_only_at_member_heads(self):
+        code = """enum Color { /* note */ "Red", 'Green' = "Other", Blue, "Deep" = 3 }
+type Shade = Color.Red | Color.Green | Color.Blue | typeof Color.Deep;
+type Unknown = Color.Other | typeof Color.Missing;"""
+        findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+        self.assertCountEqual([(f["kind"], f["name"]) for f in findings],
+                              [("K1", "Color.Other"), ("K1", "Color.Missing")])
+
     def test_typescript_value_queries_and_enum_member_types(self):
         library = """export namespace Lib {
     export function make() { const privateValue = 1; }
@@ -1050,6 +1144,16 @@ let unqualified: Red;"""
                     findings, _ = self.scan_targets("typescript", "source", (), (library, code), "")
                     self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                      [("K1", root + ".MissingType", "ctor")])
+
+    def test_typescript_grouped_constructor_operands(self):
+        library = "export namespace Lib { export class Known {} } class MissingType {}"
+        for head, tail in (("(", ")()"), ("((", "))"), (" ( /* gap */ ", " )")):
+            with self.subTest(head=head, tail=tail):
+                code = (f"import {{ Lib as Api }} from './lib'; new{head}Api.Known{tail};"
+                        f"new{head}Api.MissingType{tail};")
+                findings, _ = self.scan_targets("typescript", "source", (), (library, code), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "Lib.MissingType", "ctor")])
 
     def test_typescript_namespace_type_positions_require_the_member(self):
         library = "namespace Lib { export interface Known { name: string; } } interface MissingType {}"
@@ -1194,6 +1298,75 @@ class Cycle implements First {}"""
                 findings, _ = self.scan_targets("typescript", "source", (), (library, code), "", allow)
                 self.assertEqual([(f["kind"], f["context"]) for f in findings], [("K2", "Bad conforms to Spec")])
 
+    def test_typescript_callable_bindings_are_lexical_and_module_local(self):
+        library = "export function fn() {}"
+        code = """import { fn as real } from './lib';
+export const fn = 42, bad = fn, good = real;
+interface Spec { read(): void; }
+class Bare implements Spec { read = fn; }
+class Annotated implements Spec { read: () => void = (bad); }
+class Bound implements Spec { read: () => void = fn.bind(this); }
+class Good implements Spec { read: () => void = (real).bind(this); }
+class Indirect implements Spec { read = good; }
+namespace Inner {
+    function fn() {}
+    class Local implements Spec { read = fn; }
+    const real = false;
+    class Shadow implements Spec { read: () => void = real; }
+}"""
+        other = "export class Missing implements Spec { read = fn; }"
+        for order in ((library, code, other), (other, code, library)):
+            with self.subTest(order=order):
+                findings, _ = self.scan_targets("typescript", "source", (), order, "")
+                self.assertCountEqual([(f["kind"], f["context"]) for f in findings], [
+                    ("K2", name + " conforms to Spec") for name in
+                    ("Bare", "Annotated", "Bound", "Inner.Shadow", "Missing")])
+
+    def test_typescript_distinct_import_sources_and_local_jsx_bindings(self):
+        code = """import { fn as real } from './example-0';
+import { fn as data } from './example-1';
+interface Spec { read(): void; }
+class Valid implements Spec { read = real; }
+class Invalid implements Spec { read: () => void = data; }
+function show() {
+    const Heading = 'h1';
+    const real = 0;
+    class Local implements Spec { read = real; }
+    return <Heading />;
+}"""
+        examples = ("export function fn() {}", "export const fn = 1;", code)
+        findings, _ = self.scan_targets("typescript", "source", (), examples, "")
+        self.assertCountEqual([(f["kind"], f["context"]) for f in findings],
+                              [("K2", "Invalid conforms to Spec"), ("K2", "Local conforms to Spec")])
+
+    def test_typescript_satisfies_preserves_only_the_constrained_operand(self):
+        for constraint in ("unknown", "() => void", "{ (): void }", "(unknown)", "unknown & {}"):
+            for operator in ("&& 1", "? 1 : 0", "+ 1", "|| 1"):
+                with self.subTest(constraint=constraint, operator=operator):
+                    expr = "function() {} satisfies " + constraint
+                    code = ("interface Spec { read(): void; }\n"
+                            f"class Good implements Spec {{ read = {expr}; }}\n"
+                            f"class Bad implements Spec {{ read = {expr} {operator}; }}")
+                    findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+                    self.assertEqual([(f["kind"], f["context"]) for f in findings],
+                                     [("K2", "Bad conforms to Spec")])
+
+    def test_typescript_callable_requirements_and_fields_resolve_the_same_aliases(self):
+        for signature in ("type Handler = () => void;", "interface Handler { (): void }",
+                          "interface Handler { label: string; (): void }"):
+            with self.subTest(signature=signature):
+                library = "export " + signature
+                code = """import { Handler as Action } from './lib';
+type Alias = Action;
+type Count = number;
+interface Spec { read: Alias; count: Count; }
+class Bad implements Spec { read = 123; count = 1; }
+class Good implements Spec { read: Action; count = 1; }
+class Method implements Spec { read() {} count = 1; }"""
+                findings, _ = self.scan_targets("typescript", "source", (), (library, code), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K2", "read", "Bad conforms to Spec")])
+
     def test_nested_generic_constructor_types(self):
         for lang, declaration in (("kotlin", "class Container<T>"), ("swift", "struct Container<T> {}")):
             for arg in ("String", "Container<String>"):
@@ -1229,6 +1402,16 @@ class Cycle implements First {}"""
                     self.assertEqual(check_config._decl_type_uses(code, lang),
                                      [("MissingType", 0, "receiver"), (f"Missing{mark}Type", 4, "receiver")])
 
+    def test_unicode_identifier_continuations_in_static_calls(self):
+        for lang in ("python", "typescript"):
+            chars = "\u203f\u00b7" + ("\u200c\u200d" if lang == "typescript" else "")
+            for char in chars:
+                with self.subTest(lang=lang, char=char):
+                    code = (f"MissingType.a{char}b()\nobj.MissingType.a{char}b()\n"
+                            f"prefix{char}Other.make()\nMissing{char}Type.make()")
+                    self.assertEqual(check_config._decl_type_uses(code, lang),
+                                     [("MissingType", 0, "receiver"), (f"Missing{char}Type", 3, "receiver")])
+
     def test_typescript_spread_does_not_qualify_calls(self):
         for gap in ("", " ", " /* gap */ ", "\n"):
             for call in ("MissingType.make()", "MissingType()"):
@@ -1263,6 +1446,42 @@ class Holder:
 System.exit()"""
         self.assertEqual(check_config._decl_type_uses(code, "python"),
                          [("Local", 11, "receiver"), ("System", 12, "receiver")])
+
+    def test_python_string_suites_end_before_module_imports(self):
+        for head in ("class Holder:", "def f():"):
+            for suite in (' "Documentation"', '\n    """Documentation\n    continued"""'):
+                with self.subTest(head=head, suite=suite):
+                    code = head + suite + "\nimport pathlib as Paths\nPaths.Path()\nMissingType.make()"
+                    self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                     [("MissingType", code.count("\n"), "receiver")])
+        code = 'def f():  # comment\n    "Documentation"\n    import pathlib as Paths\nPaths.Path()'
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [("Paths", 3, "receiver")])
+
+    def test_python_global_and_class_expression_import_scopes(self):
+        code = """def load():
+    global Paths
+    import pathlib as Paths
+load()
+Paths.Path()
+class Holder:
+    import pathlib as Local
+    build = lambda: Local.Path()
+    items = [Local.Path() for _ in range(2)]
+    valid = [Paths.Path() for _ in Local.Path()]
+    more = {x for x in range(2) if Local.Path()}
+    default = lambda value=Local.Path(): Paths.Path()
+    é = (Local.Path() for _ in range(2))
+    Local.Path()"""
+        self.assertEqual(check_config._decl_type_uses(code, "python"),
+                         [("Local", line, "receiver") for line in (7, 8, 10, 12)])
+
+    def test_python_slice_steps_are_unqualified(self):
+        for prefix in ("::", ":: ", "start::", "start:stop:"):
+            with self.subTest(prefix=prefix):
+                code = (f"data[{prefix}MissingType()]\ndata[{prefix}MissingType.make()]\n"
+                        f"data[{prefix}obj.MissingType()]")
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [("MissingType", 0, "ctor"), ("MissingType", 1, "receiver")])
 
     def test_python_from_imports_check_original_and_bind_alias(self):
         allow = '[language.python.stdlib]\nreason = "Standard library"\nnames = ["Path", "PurePath"]'
@@ -1312,8 +1531,8 @@ System.exit()"""
                                           [("K1", "MissingType"), ("K1", "Make")])
         for operator in (".", "?.", "::"):
             code = f"Factory{operator} /* note */ Make()\nMake()"
-            calls = list(check_config._decl_constructor_calls(check_config._decl_clean(code, "typescript"),
-                                                              r"[A-Z]\w*"))
+            calls = list(check_config._decl_constructor_calls(check_config._decl_clean(code, "kotlin"),
+                                                              r"[A-Z]\w*", "kotlin"))
             self.assertEqual([match.start() for match, _ in calls], [code.rindex("Make")])
 
     def test_qualified_constructor_sources_do_not_exempt_other_receivers(self):
@@ -1485,7 +1704,7 @@ MissingType.Failed("message")"""
             for target, snippets in examples.items():
                 for index, code in enumerate(snippets):
                     write(f"{target}/code-structures/{lang}/example-{index}.toml",
-                          f'{key} = """\n{code}\n"""\n')
+                          code if key is None else f'{key} = """\n{code}\n"""\n')
             return check_config._decl_scan(check_config.Context(root, stack_root=root))
 
     def test_worked_rust_declarations_are_checked_and_local_to_the_named_target(self):
@@ -3648,6 +3867,19 @@ class ManifestCoverageTests(unittest.TestCase):
                      "[L-125][] (see L-38)", "[L-125][pins] **and** later (L-38)"):
             line = f"[{marker}] {text}"
             self.assertEqual(check_config.marker_citations(line, check_config.CONFIRM_MARKER.search(line)), ["L-125"])
+
+    def test_confirmation_link_escapes_titles_and_styled_compound_connectors(self):
+        marker = "confirm"
+        for link in ("L-125", r"[L-125](docs/\(pins)", r"[L-125](docs/\)pins)",
+                     '[L-125](docs/pins "Version (draft")', "[L-125](url 'L-99 )')",
+                     r'[L-125](docs/(pins) "title \" (L-99")', "[L-125](<docs/(pins>)"):
+            for join in ("and", "**and** / **or**", "_and_ **/** `or`", "**and/or**", ", *and*/*or*"):
+                with self.subTest(link=link, join=join):
+                    line = f"[{marker}] {link} {join} L-38"
+                    match = check_config.CONFIRM_MARKER.search(line)
+                    self.assertEqual(check_config.marker_citations(line, match), ["L-125", "L-38"])
+                    self.assertEqual(check_config.marker_citations(line.replace(join + " L-38", "see L-38"), match),
+                                     ["L-125"])
 
     def test_confirmation_nested_groups_and_direct_lists(self):
         with tempfile.TemporaryDirectory() as tmp:
