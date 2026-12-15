@@ -11666,6 +11666,37 @@ fn task_pack_protocol_validation_and_cache_across_stdio_workers() {
 }
 
 #[test]
+fn library_template_citations_have_declared_impact_in_both_directions() {
+    let repo = real_stack_root().join("examples/library");
+    let template = "kotlin-sdk/code-structures/kotlin/modules/_template/domain/constants.toml";
+    let mut session = McpSession::spawn(|_| {});
+    let mut impact = |path: &str| {
+        let result = tool_payload(&session.call(
+            "hachi_impact",
+            json!({"repo_dir":repo, "paths":[path], "max_depth":1, "max_bytes":65536}),
+        ));
+        assert_eq!(result["budget"]["truncated"], false);
+        result
+    };
+    let forward = impact(template);
+    for name in ["shared-vocabularies", "error-code-registry"] {
+        let rule = format!("_cross_target/design-rules/contracts/{name}.toml");
+        for (result, kind, path) in [
+            (&forward, "rule", rule.as_str()),
+            (&impact(&rule), "template", template),
+        ] {
+            assert!(
+                result["declared_impacts"].as_array().unwrap().contains(
+                    &json!({"kind":kind, "path":path, "depth":1, "provenance":"Declared"})
+                ),
+                "missing {path} from {name} and constants.toml dependency"
+            );
+        }
+    }
+    session.finish();
+}
+
+#[test]
 fn library_kotlin_checklist_impact_includes_shared_rules_at_depth_one() {
     let repo = real_stack_root().join("examples/library");
     let mut session = McpSession::spawn(|_| {});
@@ -12086,6 +12117,130 @@ fn review_revision(repo: &Path, parent: Option<&str>) -> String {
     };
     run_git(repo, &["update-ref", "HEAD", &revision]);
     revision
+}
+
+#[test]
+fn feature_tests_keep_presentation_and_testing_guidance_across_reviews() {
+    let tmp = TempDir::new("feature-tests");
+    let repo = tmp.path();
+    write_file(
+        &repo.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive=['kotlin-app']\n[[modules]]\nname='shelving'\ntarget='kotlin-app'\nlayers=['presentation']",
+    );
+    init_review_repo(repo);
+    let base = review_revision(repo, None);
+    let path = "android/feature/shelving/src/test/kotlin/org/example/samplelib/feature/shelving/presentation/viewmodels/LoansViewModelTest.kt";
+    write_file(&repo.join(path), "");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", real_stack_root());
+    });
+    let file =
+        tool_payload(&session.call("hachi_check_file", json!({"repo_dir":repo, "path":path})));
+    assert_eq!(file["ownership"]["layer"], "presentation");
+    assert_eq!(file["ownership"]["targets"], json!(["kotlin-app"]));
+    let local = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
+    review_revision(repo, Some(&base));
+    let branch = tool_payload(&session.call(
+        "hachi_review_diff",
+        json!({"repo_dir":repo,"base_ref":base}),
+    ));
+    for review in [file, local, branch] {
+        let rules = review["rules"].as_array().unwrap();
+        for name in ["presentation/viewmodels", "testing/viewmodel_tests"] {
+            let rule = format!("kotlin-app/design-rules/{name}.toml");
+            assert!(rules.iter().any(|r| r["path"] == rule), "{review}");
+        }
+        assert!(
+            review["compliance"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["rule_id"] == "viewmodel-tests"),
+            "{review}"
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn relative_citations_use_the_opened_stack_and_product_roots() {
+    let tmp = TempDir::new("relative-citations");
+    let repo = tmp.path();
+    let config = repo.join(".code-generation-config");
+    let stack = config.join("vendor");
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "[targets.rust-backend]",
+    );
+    write_file(
+        &config.join("product/product.toml"),
+        "[targets]\nactive=['rust-backend']",
+    );
+    let parent = "rust-backend/design-rules/domain/_domain_layer_rules.toml";
+    let local = "product/overrides/rust-backend/design-rules/domain/invoices.toml";
+    write_file(&stack.join(parent), "");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", &stack);
+    });
+    let mut impact = |rule: &str| {
+        tool_payload(&session.call(
+            "hachi_impact",
+            json!({"repo_dir":repo, "rule":rule, "max_depth":1}),
+        ))
+    };
+    for prefix in ["../../../../../vendor", ".code-generation-config/stack"] {
+        write_file(
+            &config.join(local),
+            &format!("inherit_from='{prefix}/{parent}'"),
+        );
+        let result = impact(local);
+        assert_eq!(result["warnings"], json!([]), "{result}");
+        assert!(
+            result["affected_rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["path"] == parent)
+        );
+    }
+    write_file(
+        &config.join(local),
+        &format!("inherit_from='../../../../../stack/{parent}'"),
+    );
+    let missing = impact(local);
+    assert_eq!(missing["affected_rules"].as_array().unwrap().len(), 1);
+    assert!(
+        missing["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("unresolved InheritsFrom")
+    );
+    session.finish();
+
+    // Moving the same files to the legacy location makes that citation valid.
+    let legacy = config.join("stack");
+    fs::rename(stack, &legacy).unwrap();
+    let mut session = McpSession::spawn(|_| {});
+    let args = json!({"repo_dir":repo, "rule":parent, "max_depth":1});
+    let moved = tool_payload(&session.call("hachi_impact", args.clone()));
+    assert_ne!(moved["snapshot_id"], missing["snapshot_id"]);
+    assert_eq!(moved["warnings"], json!([]));
+    assert_eq!(moved["affected_rules"].as_array().unwrap().len(), 2);
+    write_file(&config.join(local), "");
+    write_file(
+        &legacy.join(parent),
+        &format!("must_read='../../../../{local}'"),
+    );
+    let reverse = tool_payload(&session.call("hachi_impact", args));
+    assert_eq!(reverse["warnings"], json!([]), "{reverse}");
+    assert!(
+        reverse["affected_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["path"] == local)
+    );
+    session.finish();
 }
 
 #[test]

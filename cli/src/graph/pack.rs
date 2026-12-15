@@ -40,8 +40,12 @@ pub(super) struct Terms<'a> {
 impl<'a> Terms<'a> {
     const LIMIT: usize = 64;
 
-    pub(super) fn add_review_file(&mut self, path: &str, layer: Option<&'a str>) {
-        self.layers.extend(layer);
+    pub(super) fn add_review_file(
+        &mut self,
+        path: &str,
+        layers: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.layers.extend(layers);
         if self.keywords.len() < Self::LIMIT {
             self.keywords.extend(words(path).take(16));
         }

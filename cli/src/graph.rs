@@ -318,13 +318,6 @@ fn repo_prefix(repo: &Path, root: &Path) -> Option<String> {
         .map(|relative| relative.to_string_lossy().replace('\\', "/"))
 }
 
-fn stack_prefix(resolved: &ResolvedStack) -> Result<Option<String>> {
-    let canonical = |path: &Path| fs::canonicalize(path).map_err(|e| HachiError::io(path, e));
-    let repo = canonical(&resolved.repo_root)?;
-    let stack = canonical(&resolved.stack_root)?;
-    Ok(repo_prefix(&repo, &stack))
-}
-
 struct Builder {
     arch: ArchGraph,
     budget: ResponseBudget,
@@ -513,6 +506,15 @@ impl ArchGraph {
         let mut targets = scope.active_targets.clone();
         // Shared literal IDs must be known before normalizing local checklists.
         targets.sort_by(|a, b| (a != ARBITER, a).cmp(&(b != ARBITER, b)));
+        let canonical = |path: &Path| fs::canonicalize(path).map_err(|e| HachiError::io(path, e));
+        let repo = canonical(&ctx.resolved.repo_root)?;
+        let stack = canonical(ctx.stack.path())?;
+        let app = ctx
+            .app
+            .as_ref()
+            .map(|root| canonical(root.path()))
+            .transpose()?;
+        let citation_roots = CitationRoots::new(app.as_deref(), &stack);
         let mut builder = Builder {
             arch: Self {
                 graph: DiGraph::new(),
@@ -521,7 +523,7 @@ impl ArchGraph {
                 snapshot_id: String::new(),
                 repo_dir: ctx.resolved.repo_root.to_string_lossy().into_owned(),
                 app_prefix: repo_prefix(&ctx.resolved.repo_root, &ctx.resolved.app_root),
-                stack_prefix: stack_prefix(&ctx.resolved)?,
+                stack_prefix: repo_prefix(&repo, &stack),
                 registered_targets: BTreeSet::new(),
                 inactive_roots: Vec::new(),
                 rule_aliases: BTreeMap::new(),
@@ -634,7 +636,7 @@ impl ArchGraph {
             builder.contract_references(doc)?;
         }
         builder.infer_contract_owners()?;
-        builder.connect(ctx, watch)?;
+        builder.connect(ctx, watch, &citation_roots)?;
         let mut digest = Sha256::new();
         for t in targets {
             digest.update(t.as_bytes());
@@ -650,6 +652,18 @@ impl ArchGraph {
         for path in builder.present_citations {
             digest.update(path.as_bytes());
             digest.update([0]);
+        }
+        // Identical files can declare different edges when the stack moves.
+        // Fingerprint the links without including machine-specific root paths.
+        for edge in builder.arch.graph.edge_references() {
+            if matches!(
+                edge.weight().relation,
+                Relation::MustRead | Relation::InheritsFrom
+            ) && edge.weight().provenance == Declared
+            {
+                digest.update((edge.source().index() as u64).to_le_bytes());
+                digest.update((edge.target().index() as u64).to_le_bytes());
+            }
         }
         let mut arch = builder.arch;
         arch.snapshot_id = format!("{:x}", digest.finalize());
@@ -953,7 +967,7 @@ impl Builder {
                 .collect::<Vec<_>>()
                 .join(" ");
         }
-        if kind == Kind::Rule {
+        if matches!(kind, Kind::Rule | Kind::Template) {
             // The document's citations share one copy of its original path.
             self.budget.charge(path.len())?;
         }
@@ -973,8 +987,10 @@ impl Builder {
             return self.citations(i, &Arc::from(path), doc);
         }
         let idx = self.node(node)?;
-        if kind == Kind::Rule {
+        if matches!(kind, Kind::Rule | Kind::Template) {
             self.citations(idx, &Arc::from(path), doc)?;
+        }
+        if kind == Kind::Rule {
             let rule = &self.arch.graph[idx];
             let applies = if target != ARBITER {
                 vec![self.target(target).unwrap()]
@@ -1194,7 +1210,12 @@ impl Builder {
         }
     }
 
-    fn connect(&mut self, ctx: &QueryContext, watch: &mut Watch) -> Result<()> {
+    fn connect(
+        &mut self,
+        ctx: &QueryContext,
+        watch: &mut Watch,
+        roots: &CitationRoots,
+    ) -> Result<()> {
         for Citation {
             from,
             source,
@@ -1205,6 +1226,7 @@ impl Builder {
             check_cancelled()?;
             let Some(path) = resolve_path(
                 &self.arch,
+                roots,
                 &self.arch.graph[from].target,
                 &source,
                 &reference,
@@ -1215,9 +1237,8 @@ impl Builder {
             if self.arch.filtered_documents.contains(&path) {
                 continue;
             }
-            // A stack rule may name a product override before the app supplies it.
-            if !source.starts_with("product/overrides/")
-                && reference.starts_with(".code-generation-config/product/overrides/")
+            // Root-anchored product overrides are optional until the app supplies them.
+            if reference.starts_with(".code-generation-config/product/overrides/")
                 && path.starts_with("product/overrides/")
                 && is_toml(&path)
                 && !self.fingerprints.contains_key(&path)
@@ -1345,23 +1366,68 @@ impl Builder {
     }
 }
 
-fn resolve_path(arch: &ArchGraph, target: &str, source: &str, reference: &str) -> Option<String> {
+// Keep both opened roots relative to their nearest common ancestor. Only
+// validated components below that boundary participate in lexical resolution.
+struct CitationRoots<'a> {
+    app: &'a Path,
+    stack: &'a Path,
+}
+
+impl<'a> CitationRoots<'a> {
+    fn new(app: Option<&'a Path>, stack: &'a Path) -> Self {
+        let app = app.unwrap_or(stack);
+        // Separate volumes have no shared prefix, so keep their distinct roots.
+        let Some(common) = stack.ancestors().find(|root| app.starts_with(root)) else {
+            return Self { app, stack };
+        };
+        Self {
+            app: app.strip_prefix(common).unwrap(),
+            stack: stack.strip_prefix(common).unwrap(),
+        }
+    }
+
+    fn relative(&self, source: &str, reference: &str) -> Option<String> {
+        let root = if source.starts_with("product/overrides/") {
+            self.app
+        } else {
+            self.stack
+        };
+        let base = root.join(source.rsplit_once('/')?.0);
+        let path = normalize_citation(base, reference)?;
+        // Product documents can only come from the app, and target documents
+        // only from the stack. Neither prefix is a graph path component.
+        if let Ok(local) = path.strip_prefix(self.app)
+            && local.starts_with("product")
+        {
+            return graph_path(local);
+        }
+        let local = path.strip_prefix(self.stack).ok()?;
+        if local.starts_with("product") {
+            return None;
+        }
+        graph_path(local)
+    }
+}
+
+fn graph_path(path: &Path) -> Option<String> {
+    Some(path.to_str()?.replace('\\', "/"))
+}
+
+fn resolve_path(
+    arch: &ArchGraph,
+    roots: &CitationRoots,
+    target: &str,
+    source: &str,
+    reference: &str,
+) -> Option<String> {
     let reference = reference.replace('\\', "/");
     if reference.starts_with('/') {
         return None;
     }
     if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
-        return citation_path(vec![], tail.strip_prefix("stack/").unwrap_or(tail));
+        return citation_path("", tail.strip_prefix("stack/").unwrap_or(tail));
     }
-    let relative = citation_path(path_components(source.rsplit_once('/')?.0), &reference);
-    // Overrides are relative to the config root. A path leaving product/ must
-    // enter stack/ before it can name a stack document.
-    if source.starts_with("product/overrides/")
-        && let Some(path) = &relative
-        && !path.starts_with("product/")
-    {
-        return path.strip_prefix("stack/").map(str::to_owned);
-    }
+    let relative = roots.relative(source, &reference);
     if let Some(path) = &relative
         && (arch.filtered_documents.contains(path) || arch.document_at(path).is_some())
     {
@@ -1371,30 +1437,31 @@ fn resolve_path(arch: &ArchGraph, target: &str, source: &str, reference: &str) -
         || reference.starts_with("stack/")
         || (!reference.starts_with('.') && reference.split('/').nth(1).is_some_and(is_content_dir))
     {
-        return citation_path(
-            vec![],
-            reference.strip_prefix("stack/").unwrap_or(&reference),
-        );
+        return citation_path("", reference.strip_prefix("stack/").unwrap_or(&reference));
     }
     if reference.split('/').next().is_some_and(is_content_dir) {
-        return citation_path(vec![target], &reference);
+        return citation_path(target, &reference);
     }
     relative
 }
 
-/// A relative citation may climb to a sibling folder but never above its
-/// source root. Normalizing it here does not grant any filesystem access.
-fn citation_path<'a>(mut parts: Vec<&'a str>, tail: &'a str) -> Option<String> {
+fn citation_path(root: &str, tail: &str) -> Option<String> {
+    graph_path(&normalize_citation(PathBuf::from(root), tail)?)
+}
+
+fn normalize_citation(mut path: PathBuf, tail: &str) -> Option<PathBuf> {
     for part in path_components(tail) {
         if part == ".." {
-            parts.pop()?;
+            if !path.pop() {
+                return None;
+            }
         } else if dir::component_problem(part).is_some() {
             return None;
         } else {
-            parts.push(part);
+            path.push(part);
         }
     }
-    Some(parts.join("/"))
+    Some(path)
 }
 
 fn is_content_dir(part: &str) -> bool {

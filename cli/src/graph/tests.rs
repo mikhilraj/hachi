@@ -381,6 +381,52 @@ fn feature_review_keeps_cross_cutting_rules_and_their_checks() {
 }
 
 #[test]
+fn test_paths_add_testing_guidance_without_changing_the_source_layer() {
+    let repo = Repo::backend_and_app();
+    repo.write(
+        "stack/app/design-rules/testing.toml",
+        "[metadata]\nlayer='testing'",
+    );
+    repo.write("stack/app/design-rules/ui.toml", "[metadata]\nlayer='ui'");
+    let cache = GraphCache::default();
+    for file in [
+        "src/test/Helper.kt",
+        "src/androidTest/Helper.kt",
+        "src/screenshotTest/Helper.kt",
+        "tests/helper.rs",
+        "__tests__/helper.ts",
+        "LoansTest.kt",
+        "LoansTests.swift",
+        "loans_test.rs",
+        "loans.test.ts",
+        "loans.spec.ts",
+        "test_loans.py",
+        "src/main/Contest.kt",
+        "latest/loans.test.ts.map",
+    ] {
+        let path = format!("android/ui/{file}");
+        let review = bounded(
+            cache.check_file(&repo.0, &path, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(review["ownership"]["layer"], "ui");
+        let rules = review["rules"].as_array().unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["path"] == "app/design-rules/ui.toml")
+        );
+        assert_eq!(
+            rules
+                .iter()
+                .any(|r| r["path"] == "app/design-rules/testing.toml"),
+            !matches!(file, "src/main/Contest.kt" | "latest/loans.test.ts.map"),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn review_rejects_unsafe_paths_including_missing_children() {
     let repo = Repo::new();
     let cache = GraphCache::default();
@@ -978,6 +1024,36 @@ fn citations_to_inactive_rules_resolve_without_traversal() {
 }
 
 #[test]
+fn comment_template_inheritance_respects_filtered_and_inactive_targets() {
+    let repo = Repo::backend_and_app();
+    repo.write("product/product.toml", "[targets]\nactive=['rust-backend']");
+    let template = "rust-backend/comment-structures/item.toml";
+    let active = "rust-backend/design-rules/parent.toml";
+    let inactive = "app/design-rules/other.toml";
+    let filtered = "_cross_target/design-rules/mobile.toml";
+    repo.write(&format!("stack/{active}"), "");
+    repo.write(&format!("stack/{inactive}"), "");
+    repo.write(&format!("stack/{filtered}"), "[metadata]\nbinds=['app']");
+    repo.write(&format!("stack/{template}"), &format!(
+        "[[sections]]\ninherit_from='../design-rules/parent.toml'\nmust_read=['../../{inactive}','../../{filtered}']"
+    ));
+    let cache = GraphCache::default();
+    let filter = ImpactFilter {
+        paths: &[template],
+        ..Default::default()
+    };
+    let result = bounded(
+        cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(result["warnings"], json!([]));
+    assert_eq!(
+        result["affected_rules"],
+        json!([{"path":active, "provenance":"Declared"}])
+    );
+}
+
+#[test]
 fn inactive_target_citations_track_existence_without_adding_nodes() {
     let repo = Repo::backend_and_app();
     repo.write("product/product.toml", "[targets]\nactive=['rust-backend']");
@@ -1048,43 +1124,41 @@ fn override_relative_stack_citations_reach_the_canonical_rule() {
 #[test]
 fn absent_root_anchored_product_overrides_are_optional() {
     let repo = Repo::backend_and_app();
-    let rule = "stack/rust-backend/design-rules/index.toml";
+    let sources = [
+        "stack/rust-backend/design-rules/index.toml",
+        "product/overrides/rust-backend/design-rules/other.toml",
+    ];
     let local = "product/overrides/rust-backend/design-rules/local.toml";
-    repo.write(
-        rule,
-        &format!("must_read='.code-generation-config/{local}'"),
-    );
     let cache = GraphCache::default();
-    let review = bounded(
-        cache
-            .check_file(
-                &repo.0,
-                &format!(".code-generation-config/{rule}"),
-                DEFAULT_BYTES,
-            )
-            .unwrap(),
-        DEFAULT_BYTES,
-    );
-    assert_eq!(review["warnings"], json!([]));
-    assert_eq!(review["findings"], json!([]));
-    repo.write(rule, &format!("must_read='{local}'"));
-    assert!(cache.snapshot(&repo.0).unwrap().warnings[0].contains("unresolved MustRead"));
-    repo.write(
-        rule,
-        &format!("must_read='.code-generation-config/{local}'"),
-    );
+    for rule in sources {
+        repo.write(rule, &format!("must_read='{local}'"));
+        assert!(cache.snapshot(&repo.0).unwrap().warnings[0].contains("unresolved MustRead"));
+        repo.write(
+            rule,
+            &format!("must_read='.code-generation-config/{local}'"),
+        );
+        let review = bounded(
+            cache
+                .check_file(
+                    &repo.0,
+                    &format!(".code-generation-config/{rule}"),
+                    DEFAULT_BYTES,
+                )
+                .unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(review["warnings"], json!([]));
+        assert_eq!(review["findings"], json!([]));
+    }
     repo.write(local, "");
     let graph = cache.snapshot(&repo.0).unwrap();
-    let from = graph
-        .document_at("rust-backend/design-rules/index.toml")
-        .unwrap();
     let to = graph.document_at(local).unwrap();
-    assert!(
-        graph
-            .graph
-            .edges_connecting(from, to)
-            .any(|edge| edge.weight().relation == Relation::MustRead)
-    );
+    for rule in sources {
+        let from = graph.document_at(rel_below(rule, "stack")).unwrap();
+        assert!(graph.graph.edges_connecting(from, to).any(|edge| {
+            edge.weight().relation == Relation::MustRead && edge.weight().provenance == Declared
+        }));
+    }
 }
 
 #[test]

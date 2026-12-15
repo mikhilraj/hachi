@@ -40,6 +40,36 @@ fn is_reserved_config(path: &str) -> bool {
     path.starts_with(".code-generation-config/")
 }
 
+fn is_test_path(path: &str) -> bool {
+    let mut parts = path.rsplit('/');
+    let file = parts.next().unwrap_or_default();
+    if parts.any(|part| {
+        matches!(
+            part,
+            "test"
+                | "tests"
+                | "Tests"
+                | "__tests__"
+                | "androidTest"
+                | "screenshotTest"
+                | "commonTest"
+                | "jvmTest"
+        )
+    }) {
+        return true;
+    }
+    match file.rsplit_once('.') {
+        Some((stem, "kt" | "java")) => stem.ends_with("Test"),
+        Some((stem, "swift")) => stem.ends_with("Tests"),
+        Some((stem, "rs" | "go")) => stem.ends_with("_test"),
+        Some((stem, "py")) => stem.starts_with("test_") || stem.ends_with("_test"),
+        Some((stem, "ts" | "tsx" | "js" | "jsx")) => {
+            stem.ends_with(".test") || stem.ends_with(".spec")
+        }
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Ownership<'a> {
     pub(super) targets: BTreeMap<&'a str, EdgeProvenance>,
@@ -351,6 +381,9 @@ impl<'a> Review<'a> {
         } else {
             arch.source_ownership(path)
         };
+        // Tests retain the layer of the code they exercise.
+        let testing = (document_path.is_none() && is_test_path(path)).then_some("testing");
+        let layers = owner.layer.into_iter().chain(testing);
         self.selection.add(arch, &owner);
         self.confirmed.extend(
             owner
@@ -370,7 +403,7 @@ impl<'a> Review<'a> {
             for (&target, &provenance) in &owner.targets {
                 let changes = self.sources.entry(target).or_default();
                 changes.confirmed |= matches!(provenance, Declared | Derived);
-                changes.layers.extend(owner.layer);
+                changes.layers.extend(layers.clone());
                 changes.unlayered |= owner.layer.is_none();
             }
             if owner.targets.is_empty()
@@ -402,7 +435,7 @@ impl<'a> Review<'a> {
             self.terms
                 .entry(target)
                 .or_default()
-                .add_review_file(path, owner.layer);
+                .add_review_file(path, layers.clone());
         }
         owner
     }
