@@ -380,8 +380,9 @@ public class KioskControllerService(
      * `.Unavailable` for a missing root, `.Denied` for revoked
      * access and `.Interrupted` when the window changes during the read.
      *
-     * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
-     * defects propagate to the calling coroutine.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Return Unsupported on a watch before accessing the window. (2) On
      * a phone, await one tree from the reader. (3) Forward any port error immediately. (4) On
@@ -392,8 +393,8 @@ public class KioskControllerService(
      * reader.
      *
      * Infrastructure Coordination:
-     * - `screenReader.readTree()`: on a phone, return a detached snapshot or forward the port
-     *   error.
+     * - `screenReader.readTree()`: after the Wear check, return `Outcome<ScreenTree, PortError>`.
+     *   Cap the snapshot on success and forward Err unchanged.
      *
      * Ordering And Consistency: Each invocation uses the values available at that point. A later
      * change cannot retroactively alter the result of a completed call.
@@ -457,8 +458,9 @@ public class KioskControllerService(
      * `ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT`, `.Unsupported` when the API level or the device
      * cannot capture, `.Unavailable` when no window is active.
      *
-     * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
-     * defects propagate to the calling coroutine.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Return Unsupported on a watch without attempting capture. (2) On
      * a phone, await one capture at the requested long edge. (3) Forward any port error without
@@ -469,7 +471,8 @@ public class KioskControllerService(
      * responsible for encoding the returned frame.
      *
      * Infrastructure Coordination:
-     * - `screenshot.capture(maxLongEdge)`: return the raw frame or propagate the capture error.
+     * - `screenshot.capture(maxLongEdge)`: after excluding Wear, forward the entire
+     *   `Outcome<ScreenCapture, PortError>`, including any capture failure.
      *
      * Ordering And Consistency: Each invocation uses the values available at that point. A later
      * change cannot retroactively alter the result of a completed call.
@@ -531,8 +534,9 @@ public class KioskControllerService(
      * refused permission or failed call. A tap preserves PortError.NotFound for the bridge
      * to return TargetMissing. `Action.Unknown` is refused with `PortError.Unsupported`.
      *
-     * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
-     * defects propagate to the calling coroutine.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Return Unsupported on a watch. (2) Match the action and refuse
      * Unknown with Unsupported. (3) For Done, return the completed outcome immediately. For a tap,
@@ -543,8 +547,8 @@ public class KioskControllerService(
      * the saved node identifier and the gesture port verifies the live target before clicking.
      *
      * Infrastructure Coordination:
-     * - `gestures.tap(action.target)`: for a tap, map success to Done and return any port error
-     *   unchanged.
+     * - `gestures.tap(action.target)`: after the Wear check, only the tap branch needs this
+     *   `Outcome<Unit, PortError>`. Map success to Done and pass Err through unchanged.
      *
      * Ordering And Consistency: Each invocation uses the values available at that point. A later
      * change cannot retroactively alter the result of a completed call.
@@ -743,10 +747,12 @@ public class CaptureService(
             fun refusal(): CaptureRefusal.ConsentRequired? =
                 if (withdrawn.isEmpty()) null else CaptureRefusal.ConsentRequired(withdrawn.keys)
         }
+        /** Capture is closing and keeps its last open state for cleanup. */
         data class Stopping(
             /** The last open phase retained while shutdown is in progress. */
             val previous: Open,
         ) : Phase
+        /** Delivery has stopped while the SDK awaits confirmation of native termination. */
         data object PendingCoreStop : Phase
     }
 
@@ -1186,6 +1192,8 @@ public class SessionService(
      * Returns: A read-only StateFlow of whether the flag is enabled, a fresh view per call.
      *
      * Exceptions: Creating a view requires no core call and raises no expected exception.
+     * Unexpected defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them
+     * through SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Wrap the enabled set and flag in a fresh FlagState. (2) On each
      * read, test membership and return false for an absent flag. (3) On collection, emit the
@@ -1197,7 +1205,8 @@ public class SessionService(
      * exactly what the core's feature list says.
      *
      * Infrastructure Coordination:
-     * - None: the view reads the shared set without calling a port.
+     * - `FlagState(enabledFlags, flag)`: construct the local StateFlow<Boolean> immediately. No
+     *   port runs and construction has no expected failure.
      *
      * Ordering And Consistency: Every view reads the same atomically replaced set, so a view
      * created during a publish starts from the old or the new set, never a mix.
@@ -1247,7 +1256,9 @@ public class SessionService(
      *
      * Returns: True when the latest published set contains the requested name and false otherwise.
      *
-     * Exceptions: Set membership is a local read with no expected failure or suspension.
+     * Exceptions: Set membership is a local read with no expected failure or suspension. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Read the current enabled set once. (2) Test the supplied name
      * against that snapshot. (3) Return true for a match or false for an absent name, including
@@ -1258,7 +1269,8 @@ public class SessionService(
      * inferring a default from the account or the device.
      *
      * Infrastructure Coordination:
-     * - None: the membership test reads only local state.
+     * - `flag in enabledFlags.value`: read the local set once and return a Boolean. An absent flag
+     *   yields false without a port call or failure.
      *
      * Ordering And Consistency: Membership reflects one published set. If a handshake replaces it
      * concurrently, the read sees either the previous set or the replacement.
@@ -1388,8 +1400,9 @@ public class SessionService(
      * Returns: Outcome.Ok with the published HandshakeDto, or Outcome.Err with the mapped
      * ApplicationError when the core read fails.
      *
-     * Exceptions: None thrown: a core failure is returned as ApplicationError; a cancellation
-     * propagates unwrapped.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Await `core.handshake()` once. (2) On failure, return the mapped
      * ApplicationError without publishing anything. (3) On success, convert the handshake to
@@ -1400,8 +1413,8 @@ public class SessionService(
      * here, so no domain type crosses into the api layer and the flags come from its feature list.
      *
      * Infrastructure Coordination:
-     * - `core.handshake()`: read the handshake through the core adapter and map a refusal to
-     *   ApplicationError.
+     * - `core.handshake()`: the first call returns `Outcome<Handshake, CoreError>`. Map Err with
+     *   `ApplicationError.from` before publishing any account state.
      *
      * Ordering And Consistency: Flags are published before the handshake state, so the two never
      * disagree for a collector of the handshake, and a later read replaces both together.
@@ -1468,8 +1481,9 @@ public class SessionService(
      *
      * Returns: Ok with LoginDto with the challenge details, or Err with the application failure.
      *
-     * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
-     * defects propagate to the calling coroutine.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Read the parsed phone number from the command. (2) Await one
      * challenge request from the core. (3) On refusal, map the failure to ApplicationError and
@@ -1481,8 +1495,9 @@ public class SessionService(
      * for the account surface and never infers success from the request alone.
      *
      * Infrastructure Coordination:
-     * - Core sign-in request: the adapter returns challenge details or a refusal for the service to
-     *   map to ApplicationError.
+     * - `core.login(command.phone)`: after reading the parsed number, await the challenge in
+     *   `Outcome<LoginRecord, CoreError>`. Project success to LoginDto and map Err to
+     *   ApplicationError without resending.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1537,8 +1552,9 @@ public class SessionService(
      * Returns: Ok with Unit after verification, or Err with the application failure. The surface
      * receives exactly one outcome.
      *
-     * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
-     * defects propagate to the calling coroutine.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Take the challenge phone and code together, preserving leading
      * zeroes. (2) Await one verification by the core. (3) On failure, return the mapped
@@ -1550,8 +1566,9 @@ public class SessionService(
      * for the account surface and never infers success from the request alone.
      *
      * Infrastructure Coordination:
-     * - Core verification: the adapter reports session establishment or a refusal mapped to
-     *   ApplicationError.
+     * - `core.verifyOtp(command.phone, command.code)`: after pairing the original digits with the
+     *   phone, await `Outcome<Unit, CoreError>`. Map Err to ApplicationError, preserving
+     *   CodeRefused.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1607,8 +1624,9 @@ public class SessionService(
      *
      * Returns: Ok with Unit after the change, or Err with the application failure.
      *
-     * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
-     * defects propagate to the calling coroutine.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Take the parsed tag without consulting a local language list. (2)
      * Await the core update once. (3) If the core refuses the tag, return the mapped
@@ -1620,8 +1638,8 @@ public class SessionService(
      * never infers success from the request alone.
      *
      * Infrastructure Coordination:
-     * - Core language update: the adapter reports acceptance or a refusal mapped to
-     *   ApplicationError.
+     * - `core.setLanguage(command.tag)`: after parsing the tag, await `Outcome<Unit, CoreError>`.
+     *   Map an unsupported tag to ApplicationError.Validation before publishing any change.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1678,8 +1696,9 @@ public class SessionService(
      * Returns: Ok with Unit on adoption, or Err with the application failure. The surface receives
      * exactly one outcome.
      *
-     * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
-     * defects propagate to the calling coroutine.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Keep the credential and protocol version together. (2) Await one
      * adoption request to the core. (3) If verification fails, return the mapped ApplicationError
@@ -1691,8 +1710,8 @@ public class SessionService(
      * never infers success from the request alone.
      *
      * Infrastructure Coordination:
-     * - Core adoption request: the adapter reports acceptance or a refusal mapped to
-     *   ApplicationError.
+     * - `core.adoptCompanionToken(token.value, token.protocolVersion)`: after pairing both fields,
+     *   await `Outcome<Unit, CoreError>`. Map Err to ApplicationError without a second exchange.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1748,8 +1767,9 @@ public class SessionService(
      * Returns: Ok with CompanionTokenDto with the token and its protocol version, or Err with the
      * application failure.
      *
-     * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
-     * defects propagate to the calling coroutine.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Use the current session to request one handoff. (2) Await the
      * core response and return a mapped ApplicationError on failure without retrying. (3) On
@@ -1761,8 +1781,8 @@ public class SessionService(
      * never infers success from the request alone.
      *
      * Infrastructure Coordination:
-     * - Core handoff request: the adapter returns the credential and version or a refusal mapped to
-     *   ApplicationError.
+     * - `core.createCompanionToken()`: request one token for the current session. Project the core
+     *   result to `Outcome<CompanionTokenDto, ApplicationError>`, mapping CoreError without retry.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1817,8 +1837,9 @@ public class SessionService(
      * Returns: Ok with DeviceAuthorizationDto with display codes, expiry and polling interval, or
      * Err with the application failure.
      *
-     * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
-     * defects propagate to the calling coroutine.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Forward the optional device label unchanged. (2) Await one
      * authorization request to the core. (3) On failure, return the mapped ApplicationError without
@@ -1830,8 +1851,9 @@ public class SessionService(
      * success from the request alone.
      *
      * Infrastructure Coordination:
-     * - Core authorization request: the adapter returns display and polling data or a refusal
-     *   mapped to ApplicationError.
+     * - `core.beginDeviceAuthorization(deviceLabel)`: pass the optional label unchanged on the
+     *   first call. Project the reply to `Outcome<DeviceAuthorizationDto, ApplicationError>`. Map
+     *   CoreError without starting a poll.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1886,8 +1908,9 @@ public class SessionService(
      * Returns: Ok with DeviceAuthorizationStateDto with Pending or Authorized, or Err with the
      * application failure.
      *
-     * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
-     * defects propagate to the calling coroutine.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Ask the core for the current request's status and await one
      * answer. (2) Map expiration or any other refusal to ApplicationError and return immediately.
@@ -1899,8 +1922,9 @@ public class SessionService(
      * the account surface and never infers success from the request alone.
      *
      * Infrastructure Coordination:
-     * - Core status query: the adapter returns a device authorization state or a refusal mapped to
-     *   ApplicationError.
+     * - `core.pollDeviceAuthorization()`: read the pending request once. Project its status to
+     *   `Outcome<DeviceAuthorizationStateDto, ApplicationError>`. Map expiry and other CoreError
+     *   refusals to Err without scheduling another read.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -1955,8 +1979,9 @@ public class SessionService(
      * Returns: Ok with Unit after acceptance, or Err with the application failure. The surface
      * receives exactly one outcome.
      *
-     * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
-     * defects propagate to the calling coroutine.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Reject malformed QR text locally before any network request. (2)
      * Await one approval from the core for the signed-in phone. (3) On refusal, return the mapped
@@ -1968,8 +1993,8 @@ public class SessionService(
      * account surface and never infers success from the request alone.
      *
      * Infrastructure Coordination:
-     * - Core approval: after local parsing, the adapter reports acceptance or a refusal mapped to
-     *   ApplicationError.
+     * - `core.approveDeviceAuthorization(userCode)`: only after local QR parsing, await
+     *   `Outcome<Unit, CoreError>`. Map Err to ApplicationError without repeating approval.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -2026,8 +2051,9 @@ public class SessionService(
      * Returns: Ok with DeviceAuthorizationRequestDto with creation time and optional label, or
      * Err with the application failure.
      *
-     * Exceptions: Expected refusals use typed results. Cancellation and unexpected implementation
-     * defects propagate to the calling coroutine.
+     * Exceptions: CancellationException propagates. Expected refusals use typed results. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Reject malformed QR text locally before any network request. (2)
      * Await one lookup of the scanned request. (3) Map any refusal to ApplicationError and return
@@ -2039,8 +2065,9 @@ public class SessionService(
      * account surface and never infers success from the request alone.
      *
      * Infrastructure Coordination:
-     * - Core lookup: after local parsing, the adapter returns request details or a refusal mapped
-     *   to ApplicationError.
+     * - `core.describeDeviceAuthorization(userCode)`: only after local QR parsing, project the
+     *   reply to `Outcome<DeviceAuthorizationRequestDto, ApplicationError>`. Map CoreError without
+     *   attempting approval.
      *
      * Ordering And Consistency: Each call awaits its own response and never replays a request
      * automatically. A later call observes the session state left by the core.
@@ -2199,8 +2226,9 @@ public class DeviceComponentService(
      *
      * Returns: The live relay's verdict or ALLOW after expiry or loss of readiness.
      *
-     * Exceptions: Cancellation and unexpected implementation defects propagate to the coroutine
-     * that initiated the call.
+     * Exceptions: CancellationException propagates to the calling coroutine. Unexpected defects
+     * propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through SdkLog with
+     * sensitive data redacted.
      *
      * Workflow Orchestration: (1) Check the original deadline and return ALLOW if it has passed.
      * (2) Resolve the current relay and return ALLOW if the graph is no longer ready. (3) Otherwise
@@ -2212,9 +2240,10 @@ public class DeviceComponentService(
      * checking the grant at the point of use.
      *
      * Infrastructure Coordination:
-     * - `readyRelay()`: resolve the live relay after the deadline check. An absent relay means
-     *   ALLOW.
-     * - `screenCall(call, deadline)`: await the relay verdict once and propagate cancellation.
+     * - `readyRelay()`: after checking expiry, resolve `CallScreeningRelayService?`. Return ALLOW
+     *   for null.
+     * - `relay.screenCall(call, deadline)`: only a live relay supplies a `CallVerdict`. Pass it
+     *   back unchanged and propagate cancellation.
      *
      * Ordering And Consistency: Check the original deadline before resolving the provider.
      * Scheduling delay consumes the available budget and the worker cannot restart the clock.
@@ -2390,8 +2419,9 @@ public class CallScreeningRelayService(
      * Returns: The core verdict on success or CallVerdict.ALLOW when a prerequisite fails or the
      * core returns an error.
      *
-     * Exceptions: CancellationException propagates to the caller. Unexpected defects also
-     * propagate without retry.
+     * Exceptions: CancellationException propagates to the calling coroutine. Unexpected defects
+     * propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through SdkLog with
+     * sensitive data redacted.
      *
      * Workflow Orchestration: (1) Return ALLOW for a missing mapping. Check cancellation and return
      * ALLOW for an unknown purpose or expired deadline. (2) Await consent and log a denial before
@@ -2403,9 +2433,12 @@ public class CallScreeningRelayService(
      * the call.
      *
      * Infrastructure Coordination:
-     * - `consentGate.isGranted(mapped)`: a false result prevents disclosure and yields ALLOW.
-     * - `core.screenCall(call, deadline)`: after a timely grant, return the verdict or ALLOW on
-     *   error.
+     * - `consentGate.isGranted(mapped)`: after the purpose and deadline checks, read a Boolean. A
+     *   failed read counts as false and prevents disclosure.
+     * - `SdkLog.info(LogEvent.PURPOSE_NOT_GRANTED, …)`: on denial, record only the purpose. This
+     *   Unit call has no failure result. Return ALLOW.
+     * - `core.screenCall(call, deadline)`: after a grant and fresh deadline check, read
+     *   `Outcome<CallVerdict, CoreError>`. Use ALLOW on Err.
      *
      * Ordering And Consistency: Each invocation starts with its own deadline and reads consent
      * independently. A previous successful call never authorizes another caller's data.
@@ -2552,7 +2585,9 @@ public interface CirculationEventsContract {
      * Returns: The reconciled list published for this window, or the original read error.
      *
      * Exceptions: A refused start or unpublished success throws CancellationException. Cancellation
-     * during an accepted read propagates after the end marker is acknowledged.
+     * during an accepted read propagates after the end marker is acknowledged. Unexpected defects
+     * propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through SdkLog with
+     * sensitive data redacted.
      *
      * Workflow Orchestration: (1) Take the window mutex and enqueue the start marker or throw
      * CancellationException if refused. (2) Await the read once. (3) Always send the finish marker
@@ -2564,8 +2599,8 @@ public interface CirculationEventsContract {
      * an approval.
      *
      * Infrastructure Coordination:
-     * - `read()`: fetch open approvals through the API port inside the window and preserve any read
-     *   error.
+     * - `read()`: after the start marker, obtain `Outcome<List<PendingApprovalDto>, E>`. Preserve
+     *   Err and close the window even on cancellation.
      *
      * Ordering And Consistency: Windows are serialised, so an older read never publishes after a
      * newer one. Each window ends when its marker is acknowledged, even on failure.
@@ -2616,7 +2651,9 @@ public interface CirculationEventsContract {
      * Returns: Nothing; the result appears on pendingApprovals when the background read succeeds
      * and is published.
      *
-     * Exceptions: None: the read runs on the relay scope and its failure publishes nothing.
+     * Exceptions: The read runs on the relay scope and its failure publishes nothing. Unexpected
+     * defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through
+     * SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Launch on the relay scope and take the window mutex. (2) Stop if
      * another read has already published a list. (3) Otherwise await one read between the same
@@ -2627,8 +2664,8 @@ public interface CirculationEventsContract {
      * during the read exactly as a syncApprovals answer is, so both paths publish the same list.
      *
      * Infrastructure Coordination:
-     * - `read()`: fetch pending approvals only while the state is null. A failure publishes
-     *   nothing.
+     * - `read()`: inside the read window, only while state is null, obtain
+     *   `Outcome<List<PendingApprovalDto>, *>`. Publish nothing on Err.
      *
      * Ordering And Consistency: An earlier read that already published ends the request inside the
      * window, so no redundant read runs and no older answer is published.
@@ -2676,7 +2713,9 @@ public interface CirculationEventsContract {
      *
      * Returns: Nothing; the change is applied by the relay's drain in core order.
      *
-     * Exceptions: None: the change is queued with trySend and a closed inbox refuses it quietly.
+     * Exceptions: The change is queued with trySend and a closed inbox refuses it quietly.
+     * Unexpected defects propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them
+     * through SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Try to enqueue the resolution without suspending. (2) If shutdown
      * closed the inbox, drop the change and return. (3) Otherwise the drain removes the identifier
@@ -2688,7 +2727,8 @@ public interface CirculationEventsContract {
      * flight.
      *
      * Infrastructure Coordination:
-     * - None: the relay sends the change through its local inbox.
+     * - `inbox.trySend(Input.Resolved(id))`: enqueue once before returning Unit. Ignore a failed
+     *   `ChannelResult<Unit>` after shutdown. No port runs.
      *
      * Ordering And Consistency: The resolution is ordered with the core events in the same inbox,
      * so the published list matches the event order.
@@ -3094,7 +3134,8 @@ public class CoreEventRelayService(
      * callbacks.
      *
      * Exceptions: A duplicate binding throws IllegalStateException and leaves the original owner
-     * installed.
+     * installed. Unexpected defects propagate uncaught. The SDK scope's CoroutineExceptionHandler
+     * logs them through SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Attempt one atomic installation into the empty capture slot. (2)
      * If the comparison succeeds, return with the owner available to withdrawal callbacks. (3)
@@ -3106,7 +3147,9 @@ public class CoreEventRelayService(
      * event path must reach the same owner so a late notification cannot revoke a new grant.
      *
      * Infrastructure Coordination:
-     * - None: the runtime supplies the owner through the shared gate contract.
+     * - `captureOwner.compareAndSet(null, captureControl)`: during assembly, check the Boolean
+     *   result. A false result raises IllegalStateException without replacing the owner. No port
+     *   runs.
      *
      * Ordering And Consistency: Publish the owner before delivery starts so even a withdrawal
      * arriving during graph assembly can reach the same capture session.
@@ -3170,7 +3213,8 @@ public class CoreEventRelayService(
      * scope.
      *
      * Exceptions: A different capture owner indicates a graph assembly defect and must be reported
-     * to the caller.
+     * to the caller. Unexpected defects propagate uncaught. The SDK scope's
+     * CoroutineExceptionHandler logs them through SdkLog with sensitive data redacted.
      *
      * Workflow Orchestration: (1) Compare the supplied owner with the installed reference. (2) On
      * mismatch, throw IllegalStateException before releasing the drain. (3) Otherwise complete the
@@ -3182,7 +3226,8 @@ public class CoreEventRelayService(
      * must observe the same generation for a withdrawal.
      *
      * Infrastructure Coordination:
-     * - None: the delivery signal releases the drain without calling any port.
+     * - `delivery.complete(captureControl)`: after verifying the owner, release the drain locally.
+     *   The Boolean result is false for an already completed signal and needs no retry.
      *
      * Ordering And Consistency: Inputs queued before the call are delivered first and in core
      * order, so the subscriber sees no gap and no reordering.
@@ -3421,8 +3466,9 @@ public class NotificationService {
      *
      * Returns: Unit after handling the event, including events that require no local notification.
      *
-     * Exceptions: Cancellation and unexpected implementation defects propagate to the coroutine
-     * that initiated the call.
+     * Exceptions: CancellationException propagates to the calling coroutine. Unexpected defects
+     * propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through SdkLog with
+     * sensitive data redacted.
      *
      * Workflow Orchestration: (1) Select the notification policy for the event. (2) Return
      * immediately if no policy applies. (3) Build an approval prompt or desk digest and await one
@@ -3434,8 +3480,12 @@ public class NotificationService {
      * creating a notification can never approve a request or change a loan.
      *
      * Infrastructure Coordination:
-     * - Notification factory: build the local notification for a supported event.
-     * - Notification adapter: post it once and keep a platform refusal local to the service.
+     * - `LocalNotificationFactory.createApproval(…)`: for an approval, the adapter first builds a
+     *   Notification. A missing tap intent leaves the prompt usable without a shortcut.
+     * - `LocalNotificationFactory.createDigest(…)`: for a digest, build the Notification instead. A
+     *   missing intent omits the shortcut without blocking delivery.
+     * - `LocalNotificationContract.post(…)`: for either supported event, the adapter posts the
+     *   built notification once. Handle Err from `Outcome<Unit, PortError>` locally without retry.
      *
      * Ordering And Consistency: Handle each event in delivery order. Each invocation uses the
      * values available at that point. A later change cannot retroactively alter the result of a
@@ -3601,8 +3651,9 @@ public class OverlayService(
      *
      * Returns: Unit after the host handles the requested display change or the event is ignored.
      *
-     * Exceptions: Cancellation and unexpected implementation defects propagate to the coroutine
-     * that initiated the call.
+     * Exceptions: CancellationException propagates to the calling coroutine. Unexpected defects
+     * propagate uncaught. The SDK scope's CoroutineExceptionHandler logs them through SdkLog with
+     * sensitive data redacted.
      *
      * Workflow Orchestration: (1) Ignore unrelated events. (2) For a terminal transition, await
      * dismissal. Otherwise build the requested overlay state. (3) If validation fails, skip
@@ -3614,8 +3665,10 @@ public class OverlayService(
      * controls and the host remains responsible for choosing an available window.
      *
      * Infrastructure Coordination:
-     * - `host.dismiss()`: close the current overlay at the end of a run and handle refusal locally.
-     * - `host.render(state)`: request one validated display update and handle refusal locally.
+     * - `host.dismiss()`: at run end, request removal once. Handle Err from `Outcome<Unit,
+     *   PortError>` locally without retry.
+     * - `host.render(state)`: after validating a display update, request one render. Handle Err
+     *   from `Outcome<Unit, PortError>` locally without retry.
      *
      * Ordering And Consistency: The next event can replace the preceding display. Each invocation
      * uses the values available at that point. A later change cannot retroactively alter the result
