@@ -289,8 +289,10 @@ impl GraphCache {
         let mut review = review::Review::default();
         for change in changes {
             check_cancelled()?;
-            let owner = review.add(&arch, change.path);
-            let old = change.old_path.map(|path| review.add(&arch, path));
+            let owner = review.add(&arch, change.path, change.status.contains('D'));
+            let old = change
+                .old_path
+                .map(|path| review.add(&arch, path, change.status.contains('R')));
             let mut item = owner.value();
             item["path"] = json!(change.path);
             item["status"] = json!(change.status);

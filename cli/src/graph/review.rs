@@ -131,6 +131,35 @@ impl ArchGraph {
             .copied()
     }
 
+    // Deleted files have no graph node. Only repository paths under the
+    // configured roots can establish ownership without a document.
+    fn architecture_target(&self, path: &str) -> Option<&str> {
+        let target = if let Some(name) =
+            path.strip_prefix(".code-generation-config/product/compliance/")
+        {
+            name.strip_suffix(".md")?
+        } else if let Some(rest) = path.strip_prefix(".code-generation-config/product/overrides/") {
+            rest.split_once('/')?.0
+        } else {
+            let prefix = self.stack_prefix.as_deref()?;
+            let relative = if prefix.is_empty() {
+                path
+            } else {
+                path.strip_prefix(prefix)?.strip_prefix('/')?
+            };
+            let (target, rest) = relative.split_once('/')?;
+            let (folder, file) = rest.split_once('/')?;
+            if !(folder == CHECKLIST && file.ends_with(".md")
+                || is_content_dir(folder) && is_toml(file))
+            {
+                return None;
+            }
+            target
+        };
+        let &i = self.index.get(&key(Kind::Target, target, ""))?;
+        Some(&self.graph[i].target)
+    }
+
     pub(super) fn ownership(&self, path: &str) -> Ownership<'_> {
         let relative = rel_below(path, self.stack_prefix.as_deref().unwrap_or_default());
         if let Some(checklist) = self
@@ -237,6 +266,7 @@ pub(super) struct Review<'a> {
     terms: BTreeSet<String>,
     unowned: Vec<&'a str>,
     missing_contracts: Vec<&'a str>,
+    missing_documents: Vec<&'a str>,
 }
 
 impl<'a> Review<'a> {
@@ -252,8 +282,26 @@ impl<'a> Review<'a> {
         );
     }
 
-    pub(super) fn add(&mut self, arch: &'a ArchGraph, path: &'a str) -> Ownership<'a> {
-        let owner = arch.ownership(path);
+    pub(super) fn add(
+        &mut self,
+        arch: &'a ArchGraph,
+        path: &'a str,
+        removed: bool,
+    ) -> Ownership<'a> {
+        let missing = if removed {
+            arch.architecture_target(path)
+        } else {
+            None
+        };
+        let owner = if let Some(target) = missing {
+            self.missing_documents.push(path);
+            Ownership {
+                targets: BTreeMap::from([(target, Derived)]),
+                ..Default::default()
+            }
+        } else {
+            arch.ownership(path)
+        };
         self.selection.add(arch, &owner);
         self.confirmed.extend(
             owner
@@ -269,7 +317,7 @@ impl<'a> Review<'a> {
             } else {
                 self.missing_contracts.push(path);
             }
-        } else if owner.document.is_none() && owner.checklist.is_none() {
+        } else if missing.is_none() && owner.document.is_none() && owner.checklist.is_none() {
             self.sources.extend(owner.targets.keys().copied());
             if owner.targets.is_empty()
                 && matches!(
@@ -319,6 +367,11 @@ impl<'a> Review<'a> {
         if diff {
             self.diff_summary(arch, out);
         }
+        for path in &self.missing_documents {
+            out.push("warnings", json!(format!(
+                "{path} is absent. Ownership comes from its path, but historical governing relationships could not be recovered."
+            )));
+        }
         let terms = self
             .layers
             .iter()
@@ -334,7 +387,13 @@ impl<'a> Review<'a> {
                 || self.layers.contains(n.layer.as_str())
                 || n.layer.starts_with('_')
         };
-        rules.retain(|(n, _)| relevant(n));
+        // An unrelated source layer cannot narrow an explicit document selection.
+        let selected = &self.selection.nodes;
+        rules.retain(|(n, _)| {
+            relevant(n)
+                || !selected.is_empty()
+                    && selected.contains(&arch.index[&key(n.kind, &n.target, &n.path)])
+        });
         templates.retain(|(n, _)| relevant(n));
         self.diagnostics(arch, &rules, out);
         let tail = out.defer_tail("findings", reserve);
@@ -490,7 +549,9 @@ impl<'a> Review<'a> {
         for i in arch.graph.node_indices() {
             let n = &arch.graph[i];
             if n.kind == Kind::ChecklistRow
-                && arch.applicable(i, &self.selection.targets, &relevant)
+                && arch.applicable(i, &self.selection.targets, |rule| {
+                    self.selection.nodes.contains(&i) || relevant(rule)
+                })
             {
                 checks.push(n);
             }
@@ -511,7 +572,7 @@ impl GraphCache {
         let (path, exists) = checked_path(&Dir::open(repo)?, raw)?;
         let arch = self.snapshot(repo)?;
         let mut review = Review::default();
-        let owner = review.add(&arch, &path);
+        let owner = review.add(&arch, &path, !exists);
         let mut out = Output::response(
             json!({
                 "snapshot_id":arch.snapshot_id,"repo_dir":repo,"path":path,"exists":exists,"ownership":owner.value(),

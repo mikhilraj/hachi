@@ -13,9 +13,9 @@ pub(crate) struct ImpactFilter<'a> {
 
 #[derive(Default)]
 struct Traversal {
-    // Keep the strongest evidence per role. A later, stronger path must also
-    // propagate to descendants, even if an advisory shortcut reached them first.
-    visited: BTreeMap<(NodeIndex, &'static str), (EdgeProvenance, usize)>,
+    // Seeds start at different depths. Prefer the shortest path per role,
+    // breaking ties with the strongest evidence on that path.
+    visited: BTreeMap<(NodeIndex, &'static str), (usize, EdgeProvenance)>,
     queue: VecDeque<(NodeIndex, &'static str, EdgeProvenance, usize)>,
     checklist_owners: BTreeSet<NodeIndex>,
 }
@@ -25,11 +25,11 @@ impl Traversal {
         if self
             .visited
             .get(&(idx, role))
-            .is_some_and(|(best, _)| *best <= p)
+            .is_some_and(|&best| best <= (depth, p))
         {
             return;
         }
-        self.visited.insert((idx, role), (p, depth));
+        self.visited.insert((idx, role), (depth, p));
         self.queue.push_back((idx, role, p, depth));
     }
 
@@ -85,11 +85,11 @@ impl Traversal {
         for owner in self.checklist_owners {
             self.visited
                 .entry((owner, "owner"))
-                .and_modify(|hit| *hit = (*hit).min((Derived, 1)))
-                .or_insert((Derived, 1));
+                .and_modify(|hit| *hit = (*hit).min((1, Derived)))
+                .or_insert((1, Derived));
         }
         let mut hits: Vec<_> = self.visited.into_iter().collect();
-        hits.sort_by_key(|&((i, role), (p, depth))| {
+        hits.sort_by_key(|&((i, role), (depth, p))| {
             let n = &arch.graph[i];
             (
                 n.kind != Kind::Target,
@@ -101,7 +101,7 @@ impl Traversal {
                 role,
             )
         });
-        for ((i, role), (p, depth)) in hits {
+        for ((i, role), (depth, p)) in hits {
             let n = &arch.graph[i];
             let (kind, field) = match n.kind {
                 Kind::Target => ("target", "affected_targets"),

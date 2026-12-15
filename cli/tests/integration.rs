@@ -12139,56 +12139,71 @@ fn custom_stack_rule_paths_agree_across_reviews_and_impact() {
 
 #[test]
 fn checklist_paths_select_their_owner_and_governing_rules() {
-    for custom in [false, true] {
+    for (custom, stack_checklist) in [
+        (false, None),
+        (true, Some("checks.md")),
+        (false, Some("logging/audit.md")),
+        (true, Some("logging/audit.md")),
+    ] {
         let tmp = TempDir::new("checklist-paths");
         let repo = tmp.path();
         let config = repo.join(".code-generation-config");
-        let stack = if custom {
-            repo.join("vendor")
+        let prefix = if custom {
+            "vendor"
         } else {
-            config.join("stack")
+            ".code-generation-config/stack"
         };
+        let stack = repo.join(prefix);
         write_file(
             &stack.join("_cross_target/folder-structures/repo.toml"),
-            "[targets.rust-backend]\n[targets.app]",
+            "[targets.rust-backend]\nroots=['backend/']\n[targets.app]",
         );
         write_file(
             &config.join("product/product.toml"),
-            "[targets]\nactive=['rust-backend','app']",
+            "[targets]\nactive=['rust-backend','app']\n[[modules]]\nname='invoices'\ntarget='rust-backend'\nlayers=['domain']",
         );
-        let (root, rule, path) = if custom {
+        let (root, rule, path) = if let Some(name) = stack_checklist {
             (
                 &stack,
                 "rust-backend/design-rules/audit.toml",
-                "vendor/rust-backend/compliance-test-prompts-for-llm-agent/checks.md",
+                format!("{prefix}/rust-backend/compliance-test-prompts-for-llm-agent/{name}"),
             )
         } else {
             (
                 &config,
                 "product/overrides/rust-backend/design-rules/audit.toml",
-                ".code-generation-config/product/compliance/rust-backend.md",
+                ".code-generation-config/product/compliance/rust-backend.md".to_owned(),
             )
         };
-        write_file(&root.join(rule), "[metadata]\nrule_id='product-audit-log'");
-        write_file(&stack.join("rust-backend/design-rules/compliance.toml"), "");
-        let checklist = repo.join(path);
+        write_file(
+            &root.join(rule),
+            "[metadata]\nrule_id='product-audit-log'\nlayer='infrastructure'",
+        );
+        write_file(
+            &stack.join("rust-backend/design-rules/compliance.toml"),
+            "[metadata]\nlayer='infrastructure'",
+        );
+        let checklist = repo.join(&path);
         write_file(
             &checklist,
             "| ID | Test |\n|---|---|\n| other | Check input |",
         );
         init_review_repo(repo);
         let base = review_revision(repo, None);
-        write_file(
-            &checklist,
-            "| ID | Test |\n|---|---|\n| other | Check input |\n| product-audit-log | Verify logging |",
-        );
         let mut session = McpSession::spawn(|cmd| {
             if custom {
                 cmd.env("HACHI_LOCAL_PATH", &stack);
             }
         });
+        let before =
+            tool_payload(&session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})));
+        write_file(
+            &checklist,
+            "| ID | Test |\n|---|---|\n| other | Check input |\n| product-audit-log | Verify logging |",
+        );
         let file =
             tool_payload(&session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})));
+        assert_ne!(before["snapshot_id"], file["snapshot_id"], "{path}");
         assert_eq!(file["ownership"]["targets"], json!(["rust-backend"]));
         assert_eq!(file["ownership"]["provenance"], "Derived");
         let pack = tool_payload(&session.call(
@@ -12197,6 +12212,14 @@ fn checklist_paths_select_their_owner_and_governing_rules() {
         ));
         let targets = json!(["_cross_target", "rust-backend"]);
         assert_eq!(pack["targets"], targets);
+        let alone = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
+        assert_eq!(alone["affected_targets"], targets);
+        assert_eq!(
+            alone["changed_files"][0]["targets"],
+            json!(["rust-backend"])
+        );
+        let source = "backend/crates/invoices/domain/test.rs";
+        write_file(&repo.join(source), "");
         let local = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
         review_revision(repo, Some(&base));
         let branch = tool_payload(&session.call(
@@ -12204,13 +12227,22 @@ fn checklist_paths_select_their_owner_and_governing_rules() {
             json!({"repo_dir":repo,"base_ref":base}),
         ));
         for review in [&local, &branch] {
-            assert_eq!(
-                review["changed_files"][0]["targets"],
-                json!(["rust-backend"])
+            let files = review["changed_files"].as_array().unwrap();
+            assert_eq!(files.len(), 2);
+            assert!(
+                files
+                    .iter()
+                    .all(|f| f["targets"] == json!(["rust-backend"]))
+            );
+            assert!(
+                files
+                    .iter()
+                    .any(|f| f["path"] == source && f["layer"] == "domain")
             );
             assert_eq!(review["affected_targets"], targets);
+            assert_eq!(review["rules"].as_array().unwrap().len(), 1, "{review}");
         }
-        for result in [file, pack, local, branch] {
+        for result in [file, pack, alone, local, branch] {
             assert_eq!(result["rules"][0]["path"], rule, "{result}");
             assert!(
                 result["compliance"]
@@ -12235,6 +12267,67 @@ fn checklist_paths_select_their_owner_and_governing_rules() {
         }
         session.finish();
     }
+}
+
+#[test]
+fn deleted_architecture_documents_keep_their_active_owner_in_both_diff_modes() {
+    let tmp = TempDir::new("deleted-documents");
+    let repo = tmp.path();
+    let stack = repo.join("vendor");
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "[targets.rust-backend]\n[targets.app]\nroots=['vendor/']",
+    );
+    write_file(
+        &repo.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive=['rust-backend','app']",
+    );
+    let paths = [
+        ".code-generation-config/product/compliance/rust-backend.md",
+        "vendor/rust-backend/compliance-test-prompts-for-llm-agent/audit.md",
+        ".code-generation-config/product/overrides/rust-backend/design-rules/audit.toml",
+        "vendor/rust-backend/design-rules/audit.toml",
+        "vendor/rust-backend/code-structures/logging/item.toml",
+        "vendor/rust-backend/comment-structures/note.toml",
+    ];
+    for path in paths {
+        write_file(&repo.join(path), "");
+    }
+    init_review_repo(repo);
+    let base = review_revision(repo, None);
+    for path in paths {
+        fs::remove_file(repo.join(path)).unwrap();
+    }
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", &stack);
+    });
+    let local = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
+    review_revision(repo, Some(&base));
+    let branch = tool_payload(&session.call(
+        "hachi_review_diff",
+        json!({"repo_dir":repo,"base_ref":base}),
+    ));
+    for review in [local, branch] {
+        assert_eq!(
+            review["affected_targets"],
+            json!(["_cross_target", "rust-backend"])
+        );
+        let files = review["changed_files"].as_array().unwrap();
+        let warnings = review["warnings"].as_array().unwrap();
+        for path in paths {
+            let file = files.iter().find(|f| f["path"] == path).unwrap();
+            assert_eq!(file["targets"], json!(["rust-backend"]), "{path}");
+            assert_eq!(file["provenance"], "Derived");
+            assert!(
+                warnings.iter().any(|w| {
+                    let message = w.as_str().unwrap();
+                    message.contains(path) && message.contains("governing")
+                }),
+                "{review}"
+            );
+        }
+    }
+    session.finish();
 }
 
 #[test]

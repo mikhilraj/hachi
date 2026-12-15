@@ -350,6 +350,23 @@ fn compact(text: &str) -> String {
     value
 }
 
+fn compliance_id(cell: &str) -> String {
+    let text = cell.replace(['`', '*'], "");
+    let mut id = text.trim();
+    // Strip paired emphasis without changing underscores inside an identifier.
+    loop {
+        if let Some(inner) = id.strip_prefix('_').and_then(|s| s.strip_suffix('_')) {
+            id = inner.trim();
+        } else if id.ends_with(')')
+            && let Some((name, _)) = id.split_once('(')
+        {
+            id = name.trim_end();
+        } else {
+            return id.to_owned();
+        }
+    }
+}
+
 fn strings(value: Option<&toml::Value>) -> impl Iterator<Item = &str> {
     value
         .into_iter()
@@ -727,8 +744,7 @@ impl Builder {
             let row = kind == Kind::ChecklistRow;
             if (row && !path.ends_with(".md"))
                 || (!row && !is_toml(&path))
-                || (matches!(kind, Kind::ChecklistRow | Kind::Contract)
-                    && rel_below(&path, folder).contains('/'))
+                || (kind == Kind::Contract && rel_below(&path, folder).contains('/'))
             {
                 continue;
             }
@@ -995,7 +1011,7 @@ impl Builder {
                 }
                 let mut cells = line.trim_matches('|').split('|').map(str::trim);
                 (
-                    cells.next().unwrap_or_default().trim_matches('`'),
+                    compliance_id(cells.next().unwrap_or_default()),
                     cells.next().unwrap_or_default(),
                 )
             } else {
@@ -1006,14 +1022,14 @@ impl Builder {
                 else {
                     continue;
                 };
-                ("", item)
+                (String::new(), item)
             };
             if id.is_empty() && summary.is_empty() {
                 continue;
             }
             let mut node =
                 GraphNode::new(Kind::ChecklistRow, target, &format!("{path}#L{}", i + 1));
-            node.id = id.into();
+            node.id = id;
             node.summary = compact(summary);
             node.category = compact(heading);
             rows.push(self.node(node)?);

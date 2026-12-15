@@ -465,6 +465,66 @@ fn impact_honors_binds_contract_roles_and_inferred_paths() {
             .all(|v| v["provenance"] != "Inferred")
     );
     assert!(!mixed["affected_targets"].to_string().contains("unknown"));
+    let same_depth = run(
+        ImpactFilter {
+            paths: &["api/src/new.rs", "backend/foo.rs"],
+            ..Default::default()
+        },
+        2,
+        DEFAULT_BYTES,
+    );
+    assert_eq!(same_depth["affected_targets"][0]["provenance"], "Declared");
+    assert_eq!(same_depth["affected_rules"][0]["provenance"], "Declared");
+}
+
+#[test]
+fn impact_keeps_the_shorter_rule_path_when_a_source_owner_is_also_seeded() {
+    let repo = Repo::new();
+    repo.write(
+        "stack/_cross_target/folder-structures/repo.toml",
+        "[targets.rust-backend]\nroots=['backend/']\n[targets.app]",
+    );
+    repo.write(
+        "product/product.toml",
+        "[targets]\nactive=['rust-backend','app']",
+    );
+    let start = "rust-backend/design-rules/start.toml";
+    let bridge = "rust-backend/design-rules/bridge.toml";
+    let end = "app/design-rules/end.toml";
+    repo.write(&format!("stack/{start}"), "must_read='bridge.toml'");
+    repo.write(&format!("stack/{bridge}"), &format!("must_read='{end}'"));
+    repo.write(&format!("stack/{end}"), "");
+    let cache = GraphCache::default();
+    let checklist = "product/compliance/rust-backend.md";
+    repo.write(
+        checklist,
+        "| ID | Test |\n|---|---|\n| bridge | Verify bridge |",
+    );
+    for paths in [
+        &[start][..],
+        &[start, "backend/foo.rs"],
+        &[checklist, "backend/foo.rs"],
+    ] {
+        let filter = ImpactFilter {
+            paths,
+            ..Default::default()
+        };
+        let result = bounded(
+            cache.impact(&repo.0, &filter, 2, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        );
+        let hits = result["declared_impacts"].as_array().unwrap();
+        let evidence = if paths[0] == start {
+            "Declared"
+        } else {
+            "Derived"
+        };
+        for (path, depth) in [(bridge, 1), (end, 2)] {
+            let hit = hits.iter().find(|hit| hit["path"] == path).unwrap();
+            assert_eq!(hit["depth"], depth, "{result}");
+            assert_eq!(hit["provenance"], evidence);
+        }
+    }
 }
 
 #[test]
@@ -800,35 +860,61 @@ fn checklist_governance_matches_across_pack_resource_and_file_review() {
         "stack/_cross_target/design-rules/disabled.toml",
         "[metadata]\nbinds=['disabled']",
     );
-    repo.write("product/compliance/_cross_target.md", "| ID | Test |\n|---|---|\n| shared | Verify isolation |\n| disabled | Verify isolation |\n| standalone | Verify isolation |");
+    let checklist = "product/compliance/_cross_target.md";
     let cache = GraphCache::default();
-    for (target, file, expected) in [
-        ("api", "backend/isolation.rs", true),
-        ("app", "android/isolation.kt", false),
+    for id in [
+        "shared",
+        "shared (parity)",
+        "**shared**",
+        "_shared_",
+        "__shared__ (parity)",
+        "*`shared`*",
     ] {
-        let filter = TaskPackFilter {
-            task: "isolation",
-            target: Some(target),
+        repo.write(checklist, &format!("| ID | Test |\n|---|---|\n| {id} | Verify isolation |\n| **disabled** (parity) | Verify isolation |\n| standalone | Verify isolation |"));
+        for (target, file, expected) in [
+            ("api", "backend/isolation.rs", true),
+            ("app", "android/isolation.kt", false),
+        ] {
+            let filter = TaskPackFilter {
+                task: "isolation",
+                target: Some(target),
+                ..Default::default()
+            };
+            let pack = bounded(cache.pack(&repo.0, &filter).unwrap(), DEFAULT_BYTES);
+            let review = bounded(
+                cache.check_file(&repo.0, file, DEFAULT_BYTES).unwrap(),
+                DEFAULT_BYTES,
+            );
+            let resource = cache
+                .snapshot(&repo.0)
+                .unwrap()
+                .target_resource(target)
+                .unwrap();
+            assert_eq!(
+                resource["compliance_count"],
+                if expected { 3 } else { 1 },
+                "{id}"
+            );
+            for response in [pack, review] {
+                let checks = response["compliance"].as_array().unwrap();
+                let includes = |id: &str| checks.iter().any(|c| c["rule_id"] == id);
+                assert_eq!(includes("shared"), expected, "{id}: {response}");
+                assert!(!includes("disabled"));
+                assert!(includes("standalone"));
+            }
+        }
+        let filter = ImpactFilter {
+            paths: &[checklist],
             ..Default::default()
         };
-        let pack = bounded(cache.pack(&repo.0, &filter).unwrap(), DEFAULT_BYTES);
-        let review = bounded(
-            cache.check_file(&repo.0, file, DEFAULT_BYTES).unwrap(),
+        let result = bounded(
+            cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
             DEFAULT_BYTES,
         );
-        let resource = cache
-            .snapshot(&repo.0)
-            .unwrap()
-            .target_resource(target)
-            .unwrap();
-        assert_eq!(resource["compliance_count"], if expected { 3 } else { 1 });
-        for response in [pack, review] {
-            let checks = response["compliance"].as_array().unwrap();
-            let includes = |id: &str| checks.iter().any(|c| c["rule_id"] == id);
-            assert_eq!(includes("shared"), expected, "{response}");
-            assert!(!includes("disabled"));
-            assert!(includes("standalone"));
-        }
+        assert_eq!(
+            result["affected_rules"][0]["path"],
+            "_cross_target/design-rules/shared.toml"
+        );
     }
 }
 
