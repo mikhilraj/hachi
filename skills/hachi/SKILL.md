@@ -16,7 +16,7 @@ Always query stack rules through the `hachi` MCP tools rather than guessing or s
 ## Required workflow
 
 1. **Discover project scope first**
-   Call `hachi_project_context(repo_path)` at the start of any architecture, scaffolding, or code-generation task, passing the repository's absolute path (every tool rejects a relative `repo_path`). This returns:
+   Call `hachi_project_context(repo_path)` at the start of any architecture, scaffolding, or code-generation task, passing the repository's absolute path (relative paths are rejected; note that the four graph tools — `hachi_task_pack`, `hachi_check_file`, `hachi_review_diff`, and `hachi_impact` — accept `repo_dir` instead of `repo_path`). This returns:
    - the pinned stack version and resolution mode (`cached-pin`, `local-override`, or `legacy-subtree`),
    - the authoritative `active_targets` list,
    - the required reading order,
@@ -33,7 +33,7 @@ Always query stack rules through the `hachi` MCP tools rather than guessing or s
    - One tool result carries at most 8 MiB of file text. If a call is refused as too large, narrow it (a `category`, one `rule_id` or one template `path`).
 
 4. **Run mechanical gates before compliance review**
-   Run deterministic gates through `hachi_run_gates(repo_path, gate)` (or the equivalent CLI commands). Unlike the six query tools, which only read, this tool executes the resolved stack's gate scripts as subprocesses, so an MCP client may ask for approval before it runs:
+   Run deterministic gates through `hachi_run_gates(repo_path, gate)` (or the equivalent CLI commands). Unlike the ten read-only query tools (including the four graph tools `hachi_task_pack`, `hachi_check_file`, `hachi_review_diff`, and `hachi_impact`), this tool executes the resolved stack's gate scripts as subprocesses, so an MCP client may ask for approval before it runs:
    - `check` (`hachi check`) — all 19 checks of `check_config.py`.
    - `todo` (`hachi check --todo`) — ordered onboarding fill checklist plus all 19 checks.
    - `boundaries` (`hachi boundaries`) — cross-target and 4-layer DDD boundary checks.
