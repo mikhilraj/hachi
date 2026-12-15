@@ -115,6 +115,15 @@ impl Watch {
         Ok(Some(dir))
     }
 
+    // Watching the parent catches creation and removal without reading the file.
+    pub(super) fn is_file(&mut self, root: &QueryRoot, path: &str) -> Result<bool> {
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let Some(dir) = self.directory(root, folder)? else {
+            return Ok(false);
+        };
+        Ok(!name.is_empty() && dir.is_file(name)?)
+    }
+
     pub(super) fn read(&mut self, root: &QueryRoot, path: &str) -> Result<Option<String>> {
         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
         let Some(dir) = self.directory(root, folder)? else {

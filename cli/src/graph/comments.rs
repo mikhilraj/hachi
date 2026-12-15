@@ -25,6 +25,11 @@ impl CommentDirectory {
     }
 }
 
+// Swift spells the element "static let" and the file "static-let.toml".
+fn comment_stems(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(name).chain((name == "static let").then_some("static-let"))
+}
+
 impl Builder {
     pub(super) fn includes(
         &mut self,
@@ -107,14 +112,14 @@ impl Builder {
     ) -> Result<()> {
         for citation in std::mem::take(&mut self.comment_refs) {
             check_cancelled()?;
+            let directories = self.comment_directories(ctx, watch, roots, &citation)?;
             let CommentRef {
                 from,
                 source,
                 reference,
                 elements,
             } = citation;
-            let Some(directory) = self.comment_directory(ctx, watch, roots, &source, &reference)?
-            else {
+            let Some(directory) = directories.first() else {
                 self.unresolved(
                     from,
                     &source,
@@ -125,7 +130,7 @@ impl Builder {
             };
             if let Some(names) = elements {
                 for name in names {
-                    if !self.connect_comment_element(from, &directory, &name)? {
+                    if !self.connect_comment_element(from, &directories, &name)? {
                         self.unresolved(
                             from,
                             &source,
@@ -138,11 +143,8 @@ impl Builder {
                 // A directory reference without a selector covers its immediate templates.
                 for prefix in directory.layers(format!("{}/", directory.path)) {
                     let members: Vec<_> = self
-                        .fingerprints
-                        .range(prefix.clone()..)
-                        .take_while(|(path, _)| path.starts_with(&prefix))
-                        .filter(|(path, _)| !path[prefix.len()..].contains('/'))
-                        .filter_map(|(path, _)| self.arch.document_at(path))
+                        .comment_members(&prefix)
+                        .filter_map(|path| self.arch.document_at(path))
                         .collect();
                     for to in members {
                         self.edge(from, to, Relation::MustRead, Declared)?;
@@ -153,17 +155,39 @@ impl Builder {
         Ok(())
     }
 
+    fn comment_members<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> {
+        self.fingerprints
+            .range(prefix.to_owned()..)
+            .map(|(path, _)| path.as_str())
+            .take_while(move |path| path.starts_with(prefix))
+            .filter(move |path| !path[prefix.len()..].contains('/'))
+    }
+
+    // A product-only parent may exist solely for an unrelated subtree.
+    fn supplies_comments(&self, folder: &str, elements: Option<&[String]>) -> bool {
+        let present = |path: &str| {
+            self.arch.filtered_documents.contains(path) || self.arch.document_at(path).is_some()
+        };
+        match elements {
+            Some(names) => names.iter().any(|name| {
+                comment_stems(name).any(|stem| present(&format!("{folder}/{stem}.toml")))
+            }),
+            None => self.comment_members(&format!("{folder}/")).any(present),
+        }
+    }
+
     // Active directories (including empty ones) were visited during the scan.
     // For inactive targets only check existence, without loading any documents.
-    fn comment_directory(
+    fn comment_directories(
         &self,
         ctx: &QueryContext,
         watch: &mut Watch,
         roots: &CitationRoots,
-        source: &str,
-        reference: &str,
-    ) -> Result<Option<CommentDirectory>> {
-        let candidates = roots.comment_folders(source, reference);
+        citation: &CommentRef,
+    ) -> Result<Vec<CommentDirectory>> {
+        let mut directories = Vec::new();
+        let reference = &citation.reference;
+        let candidates = roots.comment_folders(&citation.source, reference);
         for folder in candidates.into_iter().flatten() {
             let local = rel_below(&folder, "product/overrides");
             let Some((target, rest)) = local.split_once('/') else {
@@ -182,42 +206,52 @@ impl Builder {
                 let overrides = ctx.app.as_ref().filter(|_| {
                     !reference.starts_with(".code-generation-config/") && !is_app_path(&folder)
                 });
-                if watch.tracked_directory(root, &folder)
-                    || overrides.is_some_and(|app| {
-                        watch.tracked_directory(app, &format!("product/overrides/{folder}"))
-                    })
-                {
-                    return Ok(Some(CommentDirectory {
-                        path: folder,
-                        include_overrides: overrides.is_some(),
-                        inactive: None,
-                    }));
+                let direct = watch.tracked_directory(root, &folder);
+                if !direct {
+                    let Some(app) = overrides else { continue };
+                    let product = format!("product/overrides/{folder}");
+                    if !watch.tracked_directory(app, &product)
+                        || !self.supplies_comments(&product, citation.elements.as_deref())
+                    {
+                        continue;
+                    }
+                }
+                directories.push(CommentDirectory {
+                    path: folder,
+                    include_overrides: overrides.is_some(),
+                    inactive: None,
+                });
+                // An explicit stack directory is authoritative. A product-only
+                // folder can supply just part of a mirrored selection.
+                if direct || citation.elements.is_none() {
+                    break;
                 }
             } else if self.arch.registered_targets.contains(target)
                 && let Some(dir) = watch.directory(root, &folder)?
             {
-                return Ok(Some(CommentDirectory {
+                directories.push(CommentDirectory {
                     path: folder,
                     include_overrides: false,
                     inactive: Some(dir),
-                }));
+                });
+                break;
             }
         }
-        Ok(None)
+        Ok(directories)
     }
 
     fn connect_comment_element(
         &mut self,
         from: NodeIndex,
-        directory: &CommentDirectory,
+        directories: &[CommentDirectory],
         name: &str,
     ) -> Result<bool> {
+        let directory = &directories[0];
         if let Some(dir) = &directory.inactive {
             return dir.is_file(&format!("{name}.toml"));
         }
-        let folder = &directory.path;
         // Exhaust both layers at each spelling before trying a fallback.
-        let mut connect = |path: String| -> Result<bool> {
+        let mut connect = |directory: &CommentDirectory, path: String| -> Result<bool> {
             let mut found = false;
             for path in directory.layers(path) {
                 if self.arch.filtered_documents.contains(&path) {
@@ -229,29 +263,26 @@ impl Builder {
             }
             Ok(found)
         };
-        if connect(format!("{folder}/{name}.toml"))? {
-            return Ok(true);
+        for candidate in directories {
+            for stem in comment_stems(name) {
+                if connect(candidate, format!("{}/{stem}.toml", candidate.path))? {
+                    return Ok(true);
+                }
+            }
         }
-        let Some((target, _)) = folder.split_once("/comment-structures") else {
+        let Some((target, _)) = directory.path.split_once("/comment-structures") else {
             return Ok(false);
         };
         let root = format!("{target}/comment-structures");
         // Kotlin XML entries, including manifest elements, use the resources template.
         if name == "string-entry" {
-            return connect(format!(
-                "{root}/features/_template/resources/strings/string-entry.toml"
-            ));
+            return connect(
+                directory,
+                format!("{root}/features/_template/resources/strings/string-entry.toml"),
+            );
         }
-        // Swift spells the element "static let" and the file "static-let.toml".
-        let stem = if name == "static let" {
-            "static-let"
-        } else {
-            name
-        };
-        if stem != name && connect(format!("{folder}/{stem}.toml"))? {
-            return Ok(true);
-        }
-        connect(format!("{root}/composition_root/{stem}.toml"))
+        let stem = comment_stems(name).last().unwrap();
+        connect(directory, format!("{root}/composition_root/{stem}.toml"))
     }
 }
 

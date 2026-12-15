@@ -12557,9 +12557,57 @@ fn relative_comment_references_include_product_templates_and_respect_anchors() {
 }
 
 #[test]
-fn template_override_impact_counts_document_hops_in_both_directions() {
-    let tmp = TempDir::new("override-impact");
+fn unrelated_product_directories_preserve_library_event_mirrors() {
+    let tmp = TempDir::new("event-mirrors");
     let repo = tmp.path();
+    let product = repo.join(".code-generation-config/product");
+    copy_dir_recursive(
+        &real_stack_root().join("examples/library/product"),
+        &product,
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", real_stack_root());
+    });
+    let extra =
+        product.join("overrides/kotlin-sdk/comment-structures/domain/events/extra/record.toml");
+    let mut check = || {
+        for group in ["modules", "shared"] {
+            let code =
+                format!("kotlin-sdk/code-structures/kotlin/{group}/_template/domain/events.toml");
+            let folder = format!("kotlin-sdk/comment-structures/{group}/_template/domain/events");
+            let forward = depth_one_impact(&mut session, repo, json!({"paths":[code]}));
+            assert_eq!(forward["warnings"], json!([]));
+            let neighbors: Vec<_> = forward["declared_impacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|hit| hit["kind"] == "template" && hit["depth"] == 1)
+                .map(|hit| hit["path"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                neighbors,
+                ["class", "file", "function", "inline-property"]
+                    .map(|name| format!("{folder}/{name}.toml"))
+            );
+            let reverse = depth_one_impact(
+                &mut session,
+                repo,
+                json!({"paths":[format!("{folder}/file.toml")]}),
+            );
+            assert!(reverse["declared_impacts"].as_array().unwrap().contains(
+                &json!({"kind":"template","path":code,"depth":1,"provenance":"Declared"})
+            ));
+        }
+    };
+    check();
+    write_file(&extra, "[metadata]\nrule_id='event-record'");
+    check();
+    fs::remove_file(extra).unwrap();
+    check();
+    session.finish();
+}
+
+fn write_template_override_chain(repo: &Path) -> [&'static str; 3] {
     write_legacy_app(repo, &[]);
     let cfg = repo.join(".code-generation-config");
     let policy = "product/overrides/rust-backend/code-structures/policy.toml";
@@ -12567,13 +12615,21 @@ fn template_override_impact_counts_document_hops_in_both_directions() {
     let comment = "product/overrides/rust-backend/comment-structures/item/class.toml";
     write_file(
         &cfg.join(policy),
-        "[metadata]\nrule_id='items'\ncategory='policy'",
+        "[metadata]\nrule_id='items'\ncategory='policy'\nsummary='Inventory'",
     );
     write_file(
         &cfg.join(code),
         "[metadata]\nrule_id='item'\ncategory='items'\n[documentation]\ncomment_structure_ref='.code-generation-config/product/overrides/rust-backend/comment-structures/item'\nelements=['class']",
     );
     write_file(&cfg.join(comment), "[metadata]\nrule_id='item-class'");
+    [policy, code, comment]
+}
+
+#[test]
+fn template_override_impact_counts_document_hops_in_both_directions() {
+    let tmp = TempDir::new("override-impact");
+    let repo = tmp.path();
+    let [policy, code, comment] = write_template_override_chain(repo);
     let mut session = McpSession::spawn(|_| {});
     for seed in [policy, comment] {
         let impact = tool_payload(&session.call(
@@ -12615,6 +12671,74 @@ fn template_override_impact_counts_document_hops_in_both_directions() {
                     "{impact}"
                 );
             }
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn template_override_task_pack_ranks_both_roles_within_two_hops() {
+    let tmp = TempDir::new("override-pack");
+    let repo = tmp.path();
+    let chain = write_template_override_chain(repo);
+    let mut session = McpSession::spawn(|_| {});
+    let pack = tool_payload(&session.call(
+        "hachi_task_pack",
+        json!({
+            "repo_dir":repo,"task":"inventory","target":"rust-backend","max_bytes":65536
+        }),
+    ));
+    assert_eq!(pack["budget"]["truncated"], false);
+    assert_eq!(pack["warnings"], json!([]));
+    for (hop, path) in chain.into_iter().enumerate() {
+        let rule = pack["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == path)
+            .unwrap_or_else(|| panic!("missing {path} in {pack}"));
+        assert_eq!(rule["hop"], hop, "{pack}");
+        assert!(
+            pack["templates"].as_array().unwrap().contains(
+                &json!({"path":path,"target":"rust-backend","provenance":rule["provenance"]})
+            ),
+            "{pack}"
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn library_security_task_packs_include_checks_for_rules_in_security_folders() {
+    let repo = real_stack_root().join("examples/library");
+    let mut session = McpSession::spawn(|_| {});
+    let mut expected = vec!["redaction", "security-privacy"];
+    for target in ["_cross_target", "kotlin-sdk"] {
+        if target == "kotlin-sdk" {
+            expected.extend([
+                "model-opacity-and-single-client-path",
+                "secrets-and-keystore",
+                "text-entry-guard",
+            ]);
+        }
+        let pack = tool_payload(&session.call("hachi_task_pack", json!({
+            "repo_dir":repo,"task":"review","target":target,"category":"security","max_bytes":65536
+        })));
+        assert_eq!(pack["budget"]["truncated"], false);
+        assert_eq!(pack["warnings"], json!([]));
+        let rules = pack["rules"].as_array().unwrap();
+        let checks = pack["compliance"].as_array().unwrap();
+        assert_eq!(rules.len(), expected.len(), "{pack}");
+        assert_eq!(checks.len(), expected.len(), "{pack}");
+        for id in &expected {
+            let suffix = format!("/security/{id}.toml");
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r["path"].as_str().unwrap().ends_with(&suffix)),
+                "{pack}"
+            );
+            assert!(checks.iter().any(|row| row["rule_id"] == *id), "{pack}");
         }
     }
     session.finish();

@@ -873,6 +873,38 @@ path = "../group/"
 }
 
 #[test]
+fn markdown_section_includes_track_existence_across_snapshots() {
+    let repo = Repo::backend_and_app();
+    let cache = GraphCache::default();
+    let source = "product/overrides/app/comment-structures/class.toml";
+    let path = format!(".code-generation-config/{source}");
+    let include = "product/DECISIONS.md";
+    repo.write(source, &format!(
+        "[metadata]\nrule_id='class'\n[[sections]]\ntype='include'\npath='.code-generation-config/{include}'"
+    ));
+    let review = || {
+        bounded(
+            cache.check_file(&repo.0, &path, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        )
+    };
+    repo.write(include, "# Decisions");
+    let present = review();
+    assert_eq!(present["findings"], json!([]), "{present}");
+    assert_eq!(present["warnings"], json!([]));
+    fs::remove_file(repo.0.join(".code-generation-config").join(include)).unwrap();
+    let missing = review();
+    assert_eq!(missing["findings"][0]["code"], "unresolved_rule");
+    assert!(missing["warnings"][0].as_str().unwrap().contains(include));
+    assert_ne!(missing["snapshot_id"], present["snapshot_id"]);
+    repo.write(include, "# Decisions");
+    let restored = review();
+    assert_eq!(restored["findings"], json!([]));
+    assert_eq!(restored["warnings"], json!([]));
+    assert_eq!(restored["snapshot_id"], present["snapshot_id"]);
+}
+
+#[test]
 fn comment_references_select_elements_and_prefer_direct_folders_to_mirrors() {
     let repo = Repo::backend_and_app();
     let cache = GraphCache::default();
@@ -925,6 +957,75 @@ fn comment_references_select_elements_and_prefer_direct_folders_to_mirrors() {
             .map(|name| format!("{mirror}/{name}.toml"))
             .into()
     );
+}
+
+#[test]
+fn product_comment_elements_leave_unmatched_names_to_the_mirror() {
+    let repo = Repo::backend_and_app();
+    let cache = GraphCache::default();
+    let code = "app/code-structures/kotlin/shared/_template/domain/item.toml";
+    let mirror = "app/comment-structures/shared/_template/domain/item";
+    let product = "product/overrides/app/comment-structures/domain/item";
+    let reference = "comment_structure_ref='comment-structures/domain/item/'";
+    repo.write(&format!("stack/{code}"), reference);
+    repo.write(&format!("{product}/nested/other.toml"), "");
+    for name in ["file", "class"] {
+        repo.write(&format!("stack/{mirror}/{name}.toml"), "");
+    }
+    let neighbors = || template_neighbors(&cache, &repo.0, code);
+    let mirrored = [
+        format!("{mirror}/file.toml"),
+        format!("{mirror}/class.toml"),
+    ]
+    .into();
+    assert_eq!(neighbors(), mirrored);
+    repo.write(
+        &format!("stack/{code}"),
+        &format!("{reference}\nelements=['file','class']"),
+    );
+    repo.write(&format!("{product}/other.toml"), "");
+    repo.write(
+        "stack/app/comment-structures/composition_root/class.toml",
+        "",
+    );
+    assert_eq!(neighbors(), mirrored);
+    let replacement = format!("{product}/file.toml");
+    repo.write(&replacement, "[metadata]\nrule_id='local-file'");
+    assert_eq!(
+        neighbors(),
+        [replacement, format!("{mirror}/class.toml")].into()
+    );
+}
+
+#[test]
+fn checklist_category_matches_only_applicable_members_of_a_shared_folder() {
+    let repo = Repo::backend_and_app();
+    repo.write(
+        "product/compliance/_cross_target.md",
+        "# Shared checks\n| Rule ID | Test |\n|---|---|\n| audit | Review logs |",
+    );
+    for (target, category) in [("app", "mobile"), ("rust-backend", "server")] {
+        repo.write(
+            &format!("stack/_cross_target/design-rules/audit/{target}.toml"),
+            &format!("[metadata]\nbinds=['{target}']\ncategory='{category}'"),
+        );
+    }
+    let cache = GraphCache::default();
+    for category in ["mobile", "server"] {
+        let filter = TaskPackFilter {
+            task: "audit",
+            target: Some("app"),
+            category: Some(category),
+            ..Default::default()
+        };
+        let pack = bounded(cache.pack(&repo.0, &filter).unwrap(), DEFAULT_BYTES);
+        if category == "mobile" {
+            assert_eq!(pack["compliance"][0]["rule_id"], "audit");
+            assert_eq!(pack["compliance"][0]["category"], "Shared checks");
+        } else {
+            assert_eq!(pack["compliance"], json!([]), "{pack}");
+        }
+    }
 }
 
 #[test]

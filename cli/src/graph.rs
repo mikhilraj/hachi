@@ -1415,26 +1415,26 @@ impl Builder {
         self.edge(from, from, relation, Unresolved)
     }
 
-    // Application metadata and inactive target documents have no nodes.
+    // Includes may name any file within the resolved roots, even without a node.
     fn existence_root<'a>(
         &self,
         ctx: &'a QueryContext,
         path: &str,
         kind: CitationKind,
     ) -> Option<&'a QueryRoot> {
-        let (target, rest) = path.split_once('/')?;
+        let (target, rest) = path.split_once('/').unwrap_or((path, ""));
         if is_app_path(path) {
             return ctx.app.as_ref().filter(|_| match kind {
                 CitationKind::Data => !review::is_contract(path),
-                CitationKind::MustRead | CitationKind::Include => {
-                    is_toml(rest) && !path.starts_with("product/contracts/")
-                }
+                CitationKind::Include => true,
+                CitationKind::MustRead => is_toml(rest) && !path.starts_with("product/contracts/"),
                 CitationKind::InheritFrom => false,
             });
         }
-        (self.target(target).is_none()
-            && self.arch.registered_targets.contains(target)
-            && is_toml(rest))
+        (matches!(kind, CitationKind::Include)
+            || self.target(target).is_none()
+                && self.arch.registered_targets.contains(target)
+                && is_toml(rest))
         .then_some(&ctx.stack)
     }
 
@@ -1492,9 +1492,7 @@ impl Builder {
                 record("declared", &path);
                 self.edge(from, to, relation, Declared)?;
             } else if let Some(root) = self.existence_root(ctx, &path, kind)
-                && let Some((folder, name)) = path.rsplit_once('/')
-                && let Some(dir) = watch.directory(root, folder)?
-                && dir.is_file(name)?
+                && watch.is_file(root, &path)?
             {
                 record("present", &path);
             } else {
@@ -1649,7 +1647,8 @@ fn resolve_path(
     kind: CitationKind,
 ) -> Option<String> {
     if reference.starts_with(['/', '\\'])
-        || !matches!(kind, CitationKind::Data) && !reference.ends_with(".toml")
+        || matches!(kind, CitationKind::MustRead | CitationKind::InheritFrom)
+            && !reference.ends_with(".toml")
     {
         return None;
     }

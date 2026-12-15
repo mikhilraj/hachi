@@ -1,6 +1,5 @@
 use super::review::Selection;
 use super::*;
-use petgraph::visit::{Bfs, VisitMap, Visitable};
 use serde_json::json;
 use std::cmp::Reverse;
 
@@ -157,6 +156,34 @@ impl ArchGraph {
         Ok((selection, terms.ranked()))
     }
 
+    // Both views of an override have identical bindings. Enqueue them together
+    // so the same score and evidence reach both, even on the last frontier.
+    fn rank_document(
+        &self,
+        i: NodeIndex,
+        rank: Rank,
+        ranks: &mut [Option<Rank>],
+        queue: &mut VecDeque<NodeIndex>,
+    ) {
+        let node = &self.graph[i];
+        let peer = match node.kind {
+            Kind::Rule => Some(Kind::Template),
+            Kind::Template => Some(Kind::Rule),
+            _ => None,
+        }
+        .filter(|_| node.path.starts_with("product/overrides/"))
+        .and_then(|kind| self.index.get(&key(kind, &node.target, &node.path)));
+        for j in std::iter::once(i).chain(peer.copied()) {
+            let dest = &mut ranks[j.index()];
+            if dest.is_none() {
+                queue.push_back(j);
+            }
+            if dest.is_none_or(|r| r.hop == rank.hop && rank.score > r.score) {
+                *dest = Some(rank);
+            }
+        }
+    }
+
     fn traverse(
         &self,
         seeds: Vec<(NodeIndex, Rank)>,
@@ -164,30 +191,21 @@ impl ArchGraph {
         allowed: impl Fn(NodeIndex) -> bool,
     ) -> Result<Vec<Option<Rank>>> {
         let mut ranks = vec![None; self.graph.node_count()];
-        let mut bfs = Bfs {
-            stack: Default::default(),
-            discovered: self.graph.visit_map(),
-        };
+        let mut queue = VecDeque::new();
         for (i, rank) in seeds {
-            bfs.stack.push_back(i);
-            bfs.discovered.visit(i);
-            ranks[i.index()] = Some(rank);
+            self.rank_document(i, rank, &mut ranks, &mut queue);
         }
-        let edges = EdgeFiltered::from_fn(&self.graph, |e| {
-            e.weight().provenance != Unresolved
-                && !matches!(e.weight().relation, Relation::OwnsPath { .. })
-                && allowed(e.target())
-        });
-        // Stop before expanding the second frontier. Bfs owns the visited
-        // map, so parallel edges and cycles cannot re-enqueue a node.
         for depth in 0..2 {
             check_cancelled()?;
-            for _ in 0..bfs.stack.len() {
-                let i = bfs.next(&edges).unwrap();
-                let parent: Rank = ranks[i.index()].unwrap();
+            for _ in 0..queue.len() {
+                let i = queue.pop_front().unwrap();
+                let parent = ranks[i.index()].unwrap();
                 for e in self.graph.edges(i) {
                     let j = e.target();
-                    if !bfs.discovered.is_visited(&j) || e.weight().provenance == Unresolved {
+                    if e.weight().provenance == Unresolved
+                        || matches!(e.weight().relation, Relation::OwnsPath { .. })
+                        || !allowed(j)
+                    {
                         continue;
                     }
                     let child = &self.graph[j];
@@ -203,14 +221,12 @@ impl ArchGraph {
                             score += matched * 20;
                         }
                     }
-                    let dest = &mut ranks[j.index()];
-                    if dest.is_none_or(|r| r.hop == depth + 1 && score > r.score) {
-                        *dest = Some(Rank {
-                            score,
-                            hop: depth + 1,
-                            provenance: e.weight().provenance,
-                        });
-                    }
+                    let rank = Rank {
+                        score,
+                        hop: depth + 1,
+                        provenance: e.weight().provenance,
+                    };
+                    self.rank_document(j, rank, &mut ranks, &mut queue);
                 }
             }
         }
@@ -224,11 +240,18 @@ impl ArchGraph {
         category: Option<String>,
     ) -> Result<Matches<'_>> {
         let allowed = |i: NodeIndex| self.applicable(i, selection, |_| true);
-        let matches_category = |n: &GraphNode| {
+        let matches_category = |i: NodeIndex| {
+            let n = &self.graph[i];
             category.as_ref().is_none_or(|cat| {
-                case_fold(&n.category).contains(cat)
-                    || case_fold(&n.path).contains(cat)
+                let matches = |node: &GraphNode| {
+                    case_fold(&node.category).contains(cat) || case_fold(&node.path).contains(cat)
+                };
+                matches(n)
                     || n.folder_check && case_fold(&n.id).contains(cat)
+                    || n.kind == Kind::ChecklistRow
+                        && self
+                            .governing_rules(i)
+                            .any(|rule| allowed(rule) && matches(&self.graph[rule]))
             })
         };
         let mut seeds = Vec::new();
@@ -254,7 +277,7 @@ impl ArchGraph {
             }
             if node.kind == Kind::Contract
                 || node.kind == Kind::FolderStructure && !selection.nodes.contains(&i)
-                || matches!(node.kind, Kind::Rule | Kind::ChecklistRow) && !matches_category(node)
+                || matches!(node.kind, Kind::Rule | Kind::ChecklistRow) && !matches_category(i)
             {
                 continue;
             }
@@ -319,13 +342,14 @@ impl ArchGraph {
         seeds.sort_by_key(|(i, r)| (Reverse(r.score), i.index()));
         let ranks = self.traverse(seeds, terms_for(ARBITER), allowed)?;
         let mut lists: [Vec<_>; 4] = Default::default();
-        for (n, rank) in self.graph.node_weights().zip(ranks) {
+        for (i, rank) in self.graph.node_indices().zip(ranks) {
+            let n = &self.graph[i];
             let Some(rank) = rank else { continue };
             let list = match n.kind {
                 Kind::Target => continue,
-                Kind::Rule if matches_category(n) => 0,
+                Kind::Rule if matches_category(i) => 0,
                 Kind::Template => 1,
-                Kind::ChecklistRow if matches_category(n) => 2,
+                Kind::ChecklistRow if matches_category(i) => 2,
                 Kind::Contract => 3,
                 _ => continue,
             };
