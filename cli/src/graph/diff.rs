@@ -127,7 +127,7 @@ fn mixed_revision(
     let mut index = vec![
         "--literal-pathspecs",
         "ls-files",
-        "-t",
+        "-v",
         "--stage",
         "-z",
         "--",
@@ -151,11 +151,11 @@ fn mixed_revision(
         index.push(if relative.is_empty() { "." } else { relative });
         inputs.push(relative);
     }
-    // Status omits skip-worktree entries (S). Also avoid entering gitlinks,
-    // which may have their own clean filters and ignore settings.
+    // Status can miss skip-worktree (S) and assume-unchanged (lowercase) entries.
+    // Avoid entering gitlinks with their own clean filters and ignore settings.
     for entry in git(repo.path(), &index, filters)?.split_terminator('\0') {
         if let Some((tag, stage)) = entry.split_once(' ')
-            && (tag == "S" || stage.starts_with("160000 "))
+            && (matches!(tag.as_bytes(), [b'S' | b'a'..=b'z']) || stage.starts_with("160000 "))
             && let Some((_, path)) = stage.split_once('\t')
             && inputs.iter().any(|input| {
                 Path::new(path).starts_with(input) || Path::new(input).starts_with(path)

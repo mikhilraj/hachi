@@ -455,11 +455,7 @@ impl ArchGraph {
     fn contract_index(&self, reference: &str) -> Option<NodeIndex> {
         // Determine intent before normalization removes an explicit "./".
         if !reference.contains(['/', '\\']) && !reference.ends_with(".toml") {
-            return self
-                .contract_ids
-                .get(reference)
-                .copied()
-                .or_else(|| self.contract_file(reference));
+            return self.contract_by_name(reference);
         }
         let normalized = review::relative(reference).ok()?;
         let name = if normalized.contains('/') {
@@ -469,6 +465,13 @@ impl ArchGraph {
             &normalized
         };
         self.contract_file(name.strip_suffix(".toml").unwrap_or(name))
+    }
+
+    fn contract_by_name(&self, name: &str) -> Option<NodeIndex> {
+        self.contract_ids
+            .get(name)
+            .copied()
+            .or_else(|| self.contract_file(name))
     }
 
     fn contract_file(&self, stem: &str) -> Option<NodeIndex> {
@@ -851,10 +854,7 @@ impl Builder {
         for path in paths {
             check_cancelled()?;
             let row = kind == Kind::ChecklistRow;
-            if (row && !path.ends_with(".md"))
-                || (!row && !is_toml(&path))
-                || (kind == Kind::Contract && rel_below(&path, folder).contains('/'))
-            {
+            if (row && !path.ends_with(".md")) || (!row && !is_toml(&path)) {
                 continue;
             }
             let Some(text) = watch.read(root, &path)? else {

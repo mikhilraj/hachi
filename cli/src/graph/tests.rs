@@ -883,6 +883,10 @@ fn contract_resource_names_are_unique_safe_and_resolve_to_their_documents() {
     repo.write("product/contracts/duplicate.toml", "id='same'");
     repo.write("product/contracts/other.toml", "id='same'");
     repo.write("product/contracts/fourth.toml", "id='~1'");
+    repo.write("product/contracts/billing/market.toml", "");
+    repo.write("product/contracts/market.toml", "");
+    repo.write("product/contracts/billing/rates.toml", "");
+    repo.write("product/contracts/orders/rates.toml", "");
     let cache = GraphCache::default();
     repo.pack(&cache, MAX_BYTES);
     let graph = cache.snapshots().pop().unwrap();
@@ -892,7 +896,11 @@ fn contract_resource_names_are_unique_safe_and_resolve_to_their_documents() {
         let item = graph.contract_resource(name).unwrap();
         assert!(paths.insert(item["path"].as_str().unwrap().to_owned()));
     }
-    assert_eq!(paths.len(), 6);
+    assert_eq!(paths.len(), 10);
+    assert_eq!(
+        graph.contract_resource("market").unwrap()["path"],
+        "product/contracts/market.toml"
+    );
     assert_eq!(
         graph.contract_resource("loans").unwrap()["path"],
         "product/contracts/second.toml"

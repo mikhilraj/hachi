@@ -11674,18 +11674,15 @@ fn depth_one_impact(session: &mut McpSession, repo: &Path, mut args: Value) -> V
     result
 }
 
-fn assert_contract_readers(session: &mut McpSession, repo: &Path, rules: &[&str]) {
-    let reverse = depth_one_impact(session, repo, json!({"contract":"market"}));
+fn assert_contract_readers(session: &mut McpSession, repo: &Path, contract: &str, rules: &[&str]) {
+    let reverse = depth_one_impact(session, repo, json!({"contract":contract}));
     assert_eq!(
         reverse["affected_rules"].as_array().unwrap().len(),
         rules.len()
     );
     for rule in rules {
         let forward = depth_one_impact(session, repo, json!({"rule":rule}));
-        for (result, kind, path) in [
-            (&reverse, "rule", *rule),
-            (&forward, "contract", "product/contracts/market.toml"),
-        ] {
+        for (result, kind, path) in [(&reverse, "rule", *rule), (&forward, "contract", contract)] {
             assert!(
                 result["declared_impacts"]
                     .as_array()
@@ -11704,6 +11701,7 @@ fn library_market_contract_readers_have_bidirectional_impact() {
     assert_contract_readers(
         &mut session,
         &repo,
+        "product/contracts/market.toml",
         &[
             "_cross_target/design-rules/contracts/error-code-registry.toml",
             "_cross_target/design-rules/contracts/shared-vocabularies.toml",
@@ -11762,12 +11760,22 @@ fn explicit_stack_references_do_not_select_application_documents() {
 
 #[test]
 fn stack_source_roots_keep_proposed_and_deleted_files_owned() {
-    let tmp = TempDir::new("stack-sources");
+    assert_source_ownership("stack/", &["stack/config/Mode.kt", "stack/product/New.kt"]);
+}
+
+#[test]
+fn contract_shorthand_keeps_proposed_and_deleted_files_owned() {
+    let path = "product/contracts/custom.toml";
+    assert_source_ownership(path, &[path]);
+}
+
+fn assert_source_ownership(root: &str, paths: &[&str]) {
+    let tmp = TempDir::new("source-ownership");
     let repo = tmp.path();
     let cfg = repo.join(".code-generation-config");
     write_file(
         &cfg.join("stack/_cross_target/folder-structures/repo.toml"),
-        "[targets.app]\nroots=['stack/']\n[targets.api]",
+        &format!("[targets.app]\nroots=['{root}']\n[targets.api]"),
     );
     write_file(
         &cfg.join("product/product.toml"),
@@ -11780,9 +11788,8 @@ fn stack_source_roots_keep_proposed_and_deleted_files_owned() {
     init_review_repo(repo);
     let mut base = review_revision(repo, None);
     let mut session = McpSession::spawn(|_| {});
-    let paths = ["stack/config/Mode.kt", "stack/product/New.kt"];
-    for state in ["proposed", "added", "deleted"] {
-        for path in paths {
+    for state in ["proposed", "added", "deleted", "committed deletion"] {
+        for &path in paths {
             match state {
                 "added" => write_file(&repo.join(path), ""),
                 "deleted" => fs::remove_file(repo.join(path)).unwrap(),
@@ -11794,6 +11801,7 @@ fn stack_source_roots_keep_proposed_and_deleted_files_owned() {
             assert_eq!(file["exists"], state == "added");
             assert_eq!(file["ownership"]["targets"], json!(["app"]));
             assert_eq!(file["ownership"]["provenance"], "Declared");
+            assert_eq!(file["ownership"]["is_contract"], false);
             let impact = tool_payload(&session.call(
                 "hachi_impact",
                 json!({"repo_dir":repo,"paths":[path],"max_depth":2}),
@@ -11810,8 +11818,10 @@ fn stack_source_roots_keep_proposed_and_deleted_files_owned() {
                 json!({"repo_dir":repo,"task":"review","files":[path]}),
             ));
             assert_eq!(pack["targets"], json!(["_cross_target", "app"]), "{pack}");
+            assert_eq!(pack["rules"][0]["path"], rule);
+            assert_eq!(pack["contracts"][0]["path"], contract);
         }
-        if state == "proposed" {
+        if matches!(state, "proposed" | "committed deletion") {
             continue;
         }
         let local = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
@@ -11826,6 +11836,7 @@ fn stack_source_roots_keep_proposed_and_deleted_files_owned() {
                 assert_eq!(file["path"], *path);
                 assert_eq!(file["targets"], json!(["app"]));
                 assert_eq!(file["provenance"], "Declared");
+                assert_eq!(file["is_contract"], false);
             }
         }
         base = tip;
@@ -11835,23 +11846,33 @@ fn stack_source_roots_keep_proposed_and_deleted_files_owned() {
 
 #[test]
 fn missing_data_contracts_are_diagnosed_until_restored() {
+    assert_data_contract_lifecycle("product/contracts/market.toml");
+}
+
+#[test]
+fn nested_data_contracts_are_diagnosed_until_restored() {
+    assert_data_contract_lifecycle("product/contracts/billing/market.toml");
+}
+
+fn assert_data_contract_lifecycle(document: &str) {
     let tmp = TempDir::new("data-contracts");
     let repo = tmp.path();
     write_legacy_app(repo, &[]);
     init_review_repo(repo);
     let base = review_revision(repo, None);
-    let contract = ".code-generation-config/product/contracts/market.toml";
+    let contract = format!(".code-generation-config/{document}");
     let rule = "rust-backend/design-rules/formatting.toml";
     let path = format!(".code-generation-config/stack/{rule}");
     write_file(&repo.join(&path), &format!("[data]\nmarket='{contract}'"));
     let mut session = McpSession::spawn(|_| {});
     let mut parent = base.clone();
+    let mut snapshots = Vec::new();
     for branch in [false, true] {
         for present in [false, true] {
             if present {
-                write_file(&repo.join(contract), "");
+                write_file(&repo.join(&contract), "");
             } else if branch {
-                fs::remove_file(repo.join(contract)).unwrap();
+                fs::remove_file(repo.join(&contract)).unwrap();
             }
             let mut args = json!({"repo_dir":repo});
             if branch {
@@ -11862,7 +11883,16 @@ fn missing_data_contracts_are_diagnosed_until_restored() {
                 &session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})),
             );
             let diff = tool_payload(&session.call("hachi_review_diff", args));
+            let inspected = tool_payload(
+                &session.call("hachi_check_file", json!({"repo_dir":repo,"path":contract})),
+            );
+            assert_eq!(inspected["exists"], present);
+            assert_eq!(inspected["ownership"]["is_contract"], true);
+            let impact = depth_one_impact(&mut session, repo, json!({"rule":rule}));
+            assert_eq!(inspected["snapshot_id"], impact["snapshot_id"]);
+            snapshots.push(impact["snapshot_id"].clone());
             for review in [file, diff] {
+                assert_eq!(review["snapshot_id"], impact["snapshot_id"]);
                 assert_eq!(review["budget"]["truncated"], false);
                 assert_eq!(
                     review["findings"].as_array().unwrap().iter().any(|f| {
@@ -11873,10 +11903,9 @@ fn missing_data_contracts_are_diagnosed_until_restored() {
                     "{review}"
                 );
             }
-            let impact = depth_one_impact(&mut session, repo, json!({"rule":rule}));
             if present {
                 assert_eq!(impact["warnings"], json!([]));
-                assert_contract_readers(&mut session, repo, &[rule]);
+                assert_contract_readers(&mut session, repo, document, &[rule]);
             } else {
                 assert_eq!(impact["affected_contracts"], json!([]));
                 assert_eq!(
@@ -11886,6 +11915,14 @@ fn missing_data_contracts_are_diagnosed_until_restored() {
             }
         }
     }
+    assert_ne!(snapshots[0], snapshots[1]);
+    assert_eq!(snapshots[..2], snapshots[2..]);
+    write_file(&repo.join(&contract), "producer='rust-backend'");
+    let edited =
+        tool_payload(&session.call("hachi_check_file", json!({"repo_dir":repo,"path":contract})));
+    assert_ne!(edited["snapshot_id"], snapshots[3]);
+    assert_eq!(edited["ownership"]["targets"], json!(["rust-backend"]));
+    assert_eq!(edited["ownership"]["provenance"], "Declared");
     session.finish();
 }
 
@@ -11954,7 +11991,7 @@ fn contract_citations_track_removal_and_restoration_without_granting_ownership()
             }
         }
         if present {
-            assert_contract_readers(&mut session, repo, &rules);
+            assert_contract_readers(&mut session, repo, "product/contracts/market.toml", &rules);
             let file = tool_payload(
                 &session.call("hachi_check_file", json!({"repo_dir":repo,"path":contract})),
             );
@@ -12332,11 +12369,8 @@ fn branch_review_tracks_local_application_metadata() {
     let base = review_revision(repo, None);
     let feature = ".code-generation-config/product/features/feature-scope.toml";
     let mode = ".code-generation-config/config/mode.toml";
-    write_file(
-        &repo
-            .join(".code-generation-config/product/overrides/rust-backend/design-rules/scope.toml"),
-        &format!("must_read=['{feature}']"),
-    );
+    let rule = ".code-generation-config/product/overrides/rust-backend/design-rules/scope.toml";
+    write_file(&repo.join(rule), &format!("must_read=['{feature}']"));
     let tip = review_revision(repo, Some(&base));
     let mut session = McpSession::spawn(|_| {});
     let mut check = |mixed: bool, unresolved: bool| {
@@ -12356,6 +12390,13 @@ fn branch_review_tracks_local_application_metadata() {
             "{review}"
         );
     };
+    check(false, true);
+    run_git(repo, &["update-index", "--assume-unchanged", rule]);
+    write_file(&repo.join(rule), "");
+    assert!(run_git(repo, &["status", "--porcelain"]).is_empty());
+    check(true, false);
+    run_git(repo, &["update-index", "--no-assume-unchanged", rule]);
+    run_git(repo, &["restore", rule]);
     check(false, true);
     run_git(
         repo,
@@ -12391,8 +12432,14 @@ fn branch_review_tracks_local_application_metadata() {
     check(true, false);
     review_revision(repo, Some(&tip));
     check(false, false);
+    run_git(repo, &["update-index", "--assume-unchanged", feature]);
     fs::remove_file(repo.join(feature)).unwrap();
+    assert!(run_git(repo, &["status", "--porcelain"]).is_empty());
     check(true, true);
+    run_git(repo, &["update-index", "--no-assume-unchanged", feature]);
+    check(true, true);
+    run_git(repo, &["restore", feature]);
+    check(false, false);
     session.finish();
 }
 

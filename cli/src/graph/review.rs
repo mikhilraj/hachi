@@ -32,8 +32,7 @@ fn under_root<'a>(path: &'a str, prefix: Option<&str>) -> Option<&'a str> {
 }
 
 pub(super) fn is_contract(path: &str) -> bool {
-    path.strip_prefix("product/contracts/")
-        .is_some_and(|name| !name.contains('/') && is_toml(name))
+    path.starts_with("product/contracts/") && is_toml(path)
 }
 
 fn is_reserved_config(path: &str) -> bool {
@@ -217,30 +216,30 @@ impl ArchGraph {
         if let Some(document) = self.physical_document_path(path) {
             return Some(self.document_ownership(document));
         }
+        let source = self.source_ownership(path);
         if exists && !is_reserved_config(path) {
-            return Some(self.source_ownership(path));
+            return Some(source);
         }
+        // A declared root or module layer outweighs a filename hint for a
+        // proposed or deleted source. Inferred target names cannot disambiguate it.
+        let confirmed = source
+            .targets
+            .values()
+            .any(|p| matches!(p, Declared | Derived));
         let Some(reference) = Self::shorthand_path(path) else {
-            // A conflicting shorthand can still be a proposed or deleted source
-            // under a declared root. Inferred target names cannot disambiguate it.
-            let owner = self.source_ownership(path);
-            return owner
-                .targets
-                .values()
-                .any(|p| matches!(p, Declared | Derived))
-                .then_some(owner);
+            return confirmed.then_some(source);
         };
         if !exists {
             let owner = self.document_ownership(reference);
             if owner.document.is_some()
                 || owner.filtered
                 || owner.checklist.is_some()
-                || owner.contract
+                || (owner.contract && !confirmed)
             {
                 return Some(owner);
             }
         }
-        Some(self.source_ownership(path))
+        Some(source)
     }
 
     fn contract_owners(&self, contract: NodeIndex) -> impl Iterator<Item = (&str, EdgeProvenance)> {

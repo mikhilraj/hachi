@@ -29,7 +29,8 @@ impl ArchGraph {
                     || dir::component_problem(id).is_some()
                     || id.contains(char::is_control)
                     || id.starts_with('~')
-                    || self.contract_ids.get(id).is_some_and(|&owner| owner != i)
+                    || contracts.contains_key(id)
+                    || self.contract_by_name(id).is_some_and(|owner| owner != i)
                 {
                     format!("~{}", contracts.len())
                 } else {
