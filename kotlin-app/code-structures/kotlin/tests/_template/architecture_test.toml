@@ -850,8 +850,13 @@ internal class SdkAccessTest {
 
         fun constructorName(call: org.jetbrains.kotlin.psi.KtCallExpression): String? {
             val callee = call.calleeRef ?: return null
-            if (callee.getReferencedName().firstOrNull()?.isUpperCase() != true) return null
-            return callee.callPath()
+            if (callee.getReferencedName().firstOrNull()?.isUpperCase() == true) {
+                return callee.callPath()
+            }
+            // Infer a stored type only for a verified alias, never a lowercase factory.
+            val key = importedConstructorName(call) ?: return null
+            if (key !in declarations || !typePath(callee) || bareFunction(call) != null) return null
+            return key
         }
 
         private fun candidates(
@@ -1091,16 +1096,17 @@ internal class SdkAccessTest {
             return members.filter(::stored)
         }
 
-        fun importedConstructor(call: org.jetbrains.kotlin.psi.KtCallExpression): Boolean {
-            val ref = call.calleeRef ?: return false
+        fun importedConstructorName(call: org.jetbrains.kotlin.psi.KtCallExpression): String? {
+            val ref = call.calleeRef ?: return null
+            if (ref.receiver != null) return null
             val alias = ref.containingKtFile.findImportByAlias(ref.getReferencedName())
-                ?: return false
-            val key = alias.importedFqName?.asString() ?: return false
-            if (ref.callPath() != key) return false
+                ?: return null
+            val key = alias.importedFqName?.asString() ?: return null
+            if (ref.callPath() != key) return null
             // Without the declaring file use the same PascalCase rule as a qualified call.
             val owner = declarations[key]
-                ?: return key.substringAfterLast('.').firstOrNull()?.isUpperCase() == true
-            return matchesConstructor(owner, call)
+            if (owner != null) return key.takeIf { matchesConstructor(owner, call) }
+            return key.takeIf { it.substringAfterLast('.').firstOrNull()?.isUpperCase() == true }
         }
 
         fun valueBinding(
@@ -3247,7 +3253,7 @@ internal class SdkAccessTest {
             val type = types.resolveValue(ref).receiver?.substringAfterLast('.')
             if (type != null && outsideModel(type)) {
                 if (bareCall != null && types.bareFunction(bareCall) != null) return false
-                if (bareCall == null || !types.importedConstructor(bareCall)) {
+                if (bareCall == null || types.importedConstructorName(bareCall) == null) {
                     return ref.withParentheses().invocation() != null ||
                         flowValueInvoked(ref, type.takeIf { selector == "effects" }, types)
                 }
@@ -3274,9 +3280,10 @@ internal class SdkAccessTest {
             val segment = (path?.selectorExpression ?: part)
                 as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: break
             val name = segment.getReferencedName()
-            val type = types.resolve(segment, name).substringAfterLast('.')
+            // Only the leading identifier can be an import of a nested classifier.
+            val type = if (path == null) types.resolve(segment, name) else name
             val typeName = type != name || name.firstOrNull()?.isUpperCase() == true
-            if (typeName && outsideModel(type)) {
+            if (typeName && type.split('.').any(::outsideModel)) {
                 if (selector == "onEvent" &&
                     parent is org.jetbrains.kotlin.psi.KtCallableReferenceExpression
                 ) return false
@@ -3312,15 +3319,29 @@ internal class SdkAccessTest {
             if (type == "Any" || type?.endsWith("ViewModel") == true) return true
         }
         // Start at the whole construction, whether the nested type was imported or qualified.
-        var value = call.qualifiedAccess().withParentheses()
+        var value = call.qualifiedAccess()
         while (true) {
-            when (val use = value.parent) {
+            value = when (val use = value.parent) {
+                is org.jetbrains.kotlin.psi.KtParenthesizedExpression -> use
+                is org.jetbrains.kotlin.psi.KtPostfixExpression -> {
+                    if (use.operationToken != org.jetbrains.kotlin.lexer.KtTokens.EXCLEXCL) {
+                        return false
+                    }
+                    use
+                }
+                is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS ->
+                    if (use.left == value) use else return false
+                is org.jetbrains.kotlin.psi.KtBinaryExpression ->
+                    return use.left == value &&
+                        use.operationToken == org.jetbrains.kotlin.lexer.KtTokens.IDENTIFIER
+                is org.jetbrains.kotlin.psi.KtArrayAccessExpression ->
+                    return use.arrayExpression == value
                 is org.jetbrains.kotlin.psi.KtQualifiedExpression -> {
                     if (use.receiverExpression != value) return false
                     if (use.selectorExpression is org.jetbrains.kotlin.psi.KtCallExpression) {
                         return true
                     }
-                    value = use.withParentheses()
+                    use
                 }
                 is org.jetbrains.kotlin.psi.KtCallableReferenceExpression ->
                     return use.receiverExpression == value
@@ -6122,6 +6143,31 @@ internal class SdkAccessTest {
     }
 
     @Test
+    fun `given a lowercase constructor import then init reads respect statement order`() {
+        checkInitOrder(
+            "val h = makeHolder(other)",
+            directive = "import example.Holder as makeHolder",
+        )
+    }
+
+    @Test
+    fun `given a lowercase alias then only an indexed constructor supplies a stored type`() {
+        val line = Char(10)
+        val holder = parser.createFile("Holder.kt", "package example" + line + "class Holder")
+        fun inferred(indexed: Boolean, helper: String = ""): String? {
+            val tree = parser.createFile("Other.kt", "import example.Holder as makeHolder" +
+                line + "fun show() { $helper" + line + "val h = makeHolder() }")
+            val files = if (indexed) listOf(holder, tree) else listOf(tree)
+            val field = tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtProperty>()
+                .single()
+            return storedType(field, FeatureTypes(files))
+        }
+        expectAllowed(inferred(indexed = true) == "example.Holder")
+        expectAllowed(inferred(indexed = false) == null)
+        expectAllowed(inferred(true, "fun makeHolder() = Unit") == null)
+    }
+
+    @Test
     fun `given a val constructed in init then reads respect statement order`() {
         checkInitOrder("val h: Holder", assignment = "h = Holder(other); ")
     }
@@ -6130,10 +6176,11 @@ internal class SdkAccessTest {
         member: String,
         holder: String = "class Holder(var selected: NoticesUiState) { val read get() = selected }",
         assignment: String = "",
+        directive: String = "",
     ) {
         val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
         val line = Char(10)
-        val screen = "package example" + line + holder + line +
+        val screen = "package example" + line + directive + line + holder + line +
             "class Screen(val model: NoticesViewModel, other: NoticesUiState) { $member; "
         fun accepts(body: String) = allowed(file, "$screen$body }")
         fun inInit(body: String) = accepts("init { $assignment$body }")
@@ -6867,7 +6914,6 @@ internal class SdkAccessTest {
 
     @Test
     fun `given a nested value then only passive reads may follow its construction`() {
-        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
         val line = Char(10)
         val quote = Char(34)
         for (name in listOf("NoticesViewModel.Label", "Label", "state", "uiState", "effects")) {
@@ -6885,17 +6931,89 @@ internal class SdkAccessTest {
             }
             val source = "package example" + line + directive + line +
                 "fun NoticesViewModel.Label.approve(model: NoticesViewModel) = render(text)" +
-                line + "fun NoticesViewModel.show() = $name(${quote}ok$quote)"
-            for (indexed in listOf(false, true)) {
-                fun accepts(suffix: String): Boolean {
-                    val tree = parser.createFile("Other.kt", source + suffix)
-                    val files = if (indexed) listOf(model, tree) else listOf(tree)
-                    return allowed(file, tree, false, FeatureTypes(files))
-                }
-                expectAllowed(accepts(""), name)
-                expectAllowed(accepts(".text"), name)
-                assertFalse(accepts(".approve(this)"), name)
+                line + "fun NoticesViewModel.show() = "
+            val value = "$name(${quote}ok$quote)"
+            checkConstruction(
+                model,
+                source,
+                accepted = listOf(value, "$value.text"),
+                rejected = listOf("$value.approve(this)"),
+            )
+        }
+    }
+
+    @Test
+    fun `given an imported enclosing classifier then its nested values allow only reads`() {
+        val line = Char(10)
+        val quote = Char(34)
+        val model = parser.createFile("Model.kt", "package example" + line +
+            "class NoticesViewModel { sealed interface Kind { " +
+            "data class Label(val text: String) : Kind } }")
+        for (name in listOf("Kind", "UI")) {
+            val alias = if (name == "Kind") "" else " as $name"
+            val source = "package example" + line +
+                "import example.NoticesViewModel.Kind$alias" + line +
+                "fun NoticesViewModel.Kind.Label.approve(model: NoticesViewModel) = " +
+                "render(text)" + line + "fun NoticesViewModel.show() = "
+            val value = "$name.Label(${quote}ok$quote)"
+            checkConstruction(
+                model,
+                source,
+                accepted = listOf("$value.text"),
+                rejected = listOf("$value.approve(this)"),
+            )
+        }
+    }
+
+    @Test
+    fun `given a constructed receiver then wrappers and operators cannot hide a call`() {
+        val line = Char(10)
+        val quote = Char(34)
+        val model = parser.createFile("Model.kt", "package example" + line +
+            "class NoticesViewModel(val state: StateFlow<NoticesUiState>) { " +
+            "data class Label(val text: String) }")
+        val type = "NoticesViewModel.Label"
+        val source = "package example" + line + "import example.$type as state" + line +
+            "infix fun $type.approve(model: NoticesViewModel) = render(text)" + line +
+            "operator fun $type.get(model: NoticesViewModel) = render(text)" + line +
+            "fun NoticesViewModel.show() = "
+        val value = "state(${quote}ok$quote)"
+        checkConstruction(
+            model,
+            source,
+            accepted = listOf(
+                "$value!!.text",
+                "($value as? $type)?.text",
+                "render($value)",
+                "key to $value",
+                "labels[$value]",
+            ),
+            rejected = listOf(
+                "$value!!.approve(this)",
+                "($value as $type).approve(this)",
+                "($value as? $type)?.approve(this)",
+                "$value approve this",
+                "$value[this]",
+                "(($value as? $type)!!)[this]",
+            ),
+        )
+    }
+
+    private fun checkConstruction(
+        model: org.jetbrains.kotlin.psi.KtFile,
+        source: String,
+        accepted: List<String>,
+        rejected: List<String>,
+    ) {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        for (indexed in listOf(false, true)) {
+            fun accepts(expression: String): Boolean {
+                val tree = parser.createFile("Other.kt", source + expression)
+                val files = if (indexed) listOf(model, tree) else listOf(tree)
+                return allowed(file, tree, false, FeatureTypes(files))
             }
+            for (expression in accepted) expectAllowed(accepts(expression), expression)
+            for (expression in rejected) assertFalse(accepts(expression), expression)
         }
     }
 
