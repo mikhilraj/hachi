@@ -1511,7 +1511,7 @@ impl CitationRoots<'_> {
 }
 
 fn graph_path(path: &Path) -> Option<String> {
-    Some(path.to_str()?.replace('\\', "/"))
+    Some(path.to_str()?.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 fn resolve_path(
@@ -1522,20 +1522,19 @@ fn resolve_path(
     reference: &str,
     kind: CitationKind,
 ) -> Option<String> {
-    let reference = reference.replace('\\', "/");
-    if reference.starts_with('/') {
+    if reference.starts_with(['/', '\\']) {
         return None;
     }
-    let anchor = reference.strip_prefix(".code-generation-config/");
-    // Data accepts only the explicit configuration anchor, never document shorthand.
+    // Match the checker's literal anchor before interpreting native data path separators.
     if matches!(kind, CitationKind::Data) {
-        return match anchor {
+        return match reference.strip_prefix(".code-generation-config/") {
             Some(tail) => roots.anchored(tail),
-            None => roots.relative(source, &reference),
+            None => roots.relative(source, reference),
         }
         .filter(|path| path.starts_with("product/"));
     }
-    if let Some(tail) = anchor {
+    let reference = reference.replace('\\', "/");
+    if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
         return roots.anchored(tail);
     }
     let relative = roots.relative(source, &reference);
@@ -1557,8 +1556,10 @@ fn resolve_path(
 }
 
 fn normalize_citation(mut path: PathBuf, tail: &str) -> Option<PathBuf> {
-    for part in path_components(tail) {
-        if part == ".." {
+    for part in tail.split(std::path::is_separator) {
+        if part.is_empty() || part == "." {
+            continue;
+        } else if part == ".." {
             if !path.pop() {
                 return None;
             }

@@ -76,8 +76,7 @@ impl Traversal {
     }
 
     fn write(mut self, arch: &ArchGraph, out: &mut Output) {
-        // Checklists and filtered documents identify an owner without
-        // selecting the owner's unrelated rules and targets.
+        // Keep document ownership without selecting the owner's unrelated rules and targets.
         for owner in self.unexpanded_owners {
             self.visited.entry((owner, "owner", Derived)).or_insert(1);
         }
@@ -227,6 +226,11 @@ impl GraphCache {
             let owner = arch.ownership(&path, exists).unwrap_or_default();
             if let Some(i) = owner.document {
                 walk.visit(i, "", Declared, 0);
+                let node = &arch.graph[i];
+                if node.kind == Kind::FolderStructure {
+                    walk.unexpanded_owners
+                        .insert(arch.index[&key(Kind::Target, &node.target, "")]);
+                }
             } else if let Some(checklist) = owner.checklist {
                 walk.unexpanded_owners.insert(checklist.owner);
                 for &row in &checklist.rows {

@@ -103,7 +103,7 @@ impl<'a> Selection<'a> {
         if let Some(i) = owner.document {
             match arch.graph[i].kind {
                 Kind::Rule => self.add_rule(arch, i),
-                Kind::FolderStructure => {
+                Kind::FolderStructure | Kind::Template => {
                     self.nodes.insert(i);
                 }
                 _ => {}

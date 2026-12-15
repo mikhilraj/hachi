@@ -11716,6 +11716,16 @@ fn library_market_contract_readers_have_bidirectional_impact() {
             "kotlin-app/design-rules/testing/unit_tests.toml",
         ],
     );
+    let layout = "kotlin-app/folder-structures/presentation/formatting.toml";
+    let impact = depth_one_impact(&mut session, &repo, json!({"paths":[layout]}));
+    assert_eq!(
+        impact["affected_targets"],
+        json!([{"target":"kotlin-app","role":"owner","provenance":"Derived"}])
+    );
+    assert_eq!(
+        impact["affected_contracts"],
+        json!([{"path":"product/contracts/market.toml","provenance":"Declared"}])
+    );
     session.finish();
 }
 
@@ -12075,6 +12085,74 @@ fn unanchored_data_paths_start_in_the_citing_directory() {
     session.finish();
 }
 
+#[cfg(unix)]
+#[test]
+fn backslashes_in_data_paths_do_not_create_contract_dependencies() {
+    let contract = "product/contracts/billing/price.toml";
+    let mut session = McpSession::spawn(|_| {});
+    for folder in ["design-rules", "folder-structures"] {
+        let tmp = TempDir::new("data-separators");
+        let repo = tmp.path();
+        write_legacy_app(repo, &[]);
+        write_file(&repo.join(".code-generation-config").join(contract), "");
+        init_review_repo(repo);
+        let mut parent = review_revision(repo, None);
+        let document = format!("rust-backend/{folder}/formatting.toml");
+        let path = format!(".code-generation-config/stack/{document}");
+        for reference in [
+            r".code-generation-config\product/contracts/billing/price.toml",
+            r".code-generation-config\product\contracts\billing\price.toml",
+            r".code-generation-config/product/contracts\billing\price.toml",
+            r"..\..\..\product\contracts\billing\price.toml",
+        ] {
+            write_file(&repo.join(&path), &format!("[data]\nprice='{reference}'"));
+            for review in review_document_edit(&mut session, repo, &path, &mut parent) {
+                assert_eq!(review["findings"][0]["code"], "unresolved_rule", "{review}");
+                assert_eq!(
+                    review["warnings"],
+                    json!([format!("unresolved MustRead in {document}: {reference}")])
+                );
+            }
+            let forward = depth_one_impact(&mut session, repo, json!({"paths":[path]}));
+            let reverse = depth_one_impact(&mut session, repo, json!({"contract":contract}));
+            assert_eq!(forward["affected_contracts"], json!([]));
+            assert_eq!(reverse["affected_rules"], json!([]));
+            assert_eq!(reverse["affected_folder_structures"], json!([]));
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn explicit_template_reviews_report_missing_references() {
+    let tmp = TempDir::new("template-references");
+    let repo = tmp.path();
+    write_legacy_app(repo, &[]);
+    init_review_repo(repo);
+    let mut parent = review_revision(repo, None);
+    let mut session = McpSession::spawn(|_| {});
+    for folder in ["code-structures", "comment-structures"] {
+        let template = format!("rust-backend/{folder}/item.toml");
+        let path = format!(".code-generation-config/stack/{template}");
+        for text in [
+            "[data]\nprice='.code-generation-config/product/contracts/missing.toml'",
+            "must_read='missing.toml'",
+        ] {
+            write_file(&repo.join(&path), text);
+            for review in review_document_edit(&mut session, repo, &path, &mut parent) {
+                let findings = review["findings"].as_array().unwrap();
+                assert_eq!(findings.len(), 1, "{review}");
+                assert_eq!(findings[0]["code"], "unresolved_rule");
+                assert_eq!(
+                    findings[0]["message"],
+                    format!("{template} has unresolved references")
+                );
+            }
+        }
+    }
+    session.finish();
+}
+
 fn assert_data_contract_lifecycle(document: &str, prefix: &str) {
     let tmp = TempDir::new("data-contracts");
     let repo = tmp.path();
@@ -12219,6 +12297,70 @@ fn contract_citations_track_removal_and_restoration_without_granting_ownership()
             );
             assert_eq!(file["ownership"]["targets"], json!(["_cross_target"]));
             assert_eq!(file["ownership"]["provenance"], "Inferred");
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn folder_structure_impact_keeps_its_owner_through_creation_and_deletion() {
+    let tmp = TempDir::new("layout-owner");
+    let repo = tmp.path();
+    let cfg = repo.join(".code-generation-config");
+    write_file(
+        &cfg.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.app]\n[targets.api]",
+    );
+    write_file(
+        &cfg.join("product/product.toml"),
+        "[targets]\nactive=['app','api']",
+    );
+    let contract = "product/contracts/market.toml";
+    write_file(&cfg.join(contract), "producer='api'");
+    let mut session = McpSession::spawn(|_| {});
+    for (name, contents) in [
+        ("empty", ""),
+        (
+            "formatting",
+            "[data]\nmarket='.code-generation-config/product/contracts/market.toml'",
+        ),
+    ] {
+        let path = format!(".code-generation-config/stack/app/folder-structures/{name}.toml");
+        for state in ["proposed", "existing", "deleted"] {
+            match state {
+                "existing" => write_file(&repo.join(&path), contents),
+                "deleted" => fs::remove_file(repo.join(&path)).unwrap(),
+                _ => {}
+            }
+            let cited = state == "existing" && !contents.is_empty();
+            let direct = depth_one_impact(&mut session, repo, json!({"paths":[path]}));
+            let owner = json!({"target":"app","role":"owner","provenance":"Derived"});
+            assert_eq!(
+                direct["affected_targets"],
+                json!([owner]),
+                "{state}: {direct}"
+            );
+            let deeper = tool_payload(&session.call(
+                "hachi_impact",
+                json!({"repo_dir":repo,"paths":[path],"max_depth":2}),
+            ));
+            if cited {
+                assert_eq!(
+                    direct["affected_contracts"],
+                    json!([{"path":contract,"provenance":"Declared"}])
+                );
+                assert_eq!(
+                    deeper["affected_targets"],
+                    json!([owner, {"target":"api","role":"producer","provenance":"Declared"}])
+                );
+            } else {
+                assert_eq!(direct["affected_contracts"], json!([]));
+                assert_eq!(
+                    deeper["affected_targets"],
+                    json!([owner]),
+                    "{state}: {deeper}"
+                );
+            }
         }
     }
     session.finish();
