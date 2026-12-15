@@ -1761,6 +1761,23 @@ class Dynamic implements Spec { read = Holder[`${key}`]; }"""
         self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                               [("K2", "read", name + " conforms to Spec") for name in ("Numeric", "Data", "Dynamic")])
 
+    def test_typescript_const_asserted_property_keys(self):
+        for key in ('"read" as const', '`read` as const', '("read" as const)'):
+            with self.subTest(key=key):
+                code = f"""interface Spec {{ [{key}](): void; }}
+const Holder = {{ read() {{}}, 0: 1 }};
+class Empty implements Spec {{}}
+class Named implements Spec {{ read() {{}} }}
+class Indirect implements Spec {{ read = Holder?.[{key}]; }}
+class Wrong implements Spec {{ 0() {{}} }}
+Holder[{key}]();
+MissingType?.[{key}]();"""
+                findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+                self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                      [("K2", "Empty", "Empty conforms to Spec"),
+                                       ("K2", "read", "Wrong conforms to Spec"),
+                                       ("K1", "MissingType", "receiver")])
+
     def test_typescript_reexports_preserve_the_origin_through_each_hop(self):
         library = "export interface Spec { read(): void; } export function fn() {}"
         other = "export interface Spec { write(): void; } export const fn = 0;"
@@ -2148,6 +2165,39 @@ names = ["Uint8Array", "TextEncoder"]"""
                     findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
                     self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                      [] if prefix else [("K1", "MissingType", "export")])
+
+    def test_typescript_literal_default_imports(self):
+        consumer = 'import Enabled from "./example-0"; if (Enabled) {}'
+        for literal in ("true", "false", "null", "undefined"):
+            assertion = " as const" if literal in ("true", "false") else " as unknown"
+            for suffix in ("", assertion):
+                for exported in (False, True):
+                    with self.subTest(literal=literal, suffix=suffix, exported=exported):
+                        prefix = "export default" if exported else "export const flag ="
+                        provider = f"{prefix} {literal}{suffix};"
+                        findings, _ = self.scan_targets("typescript", "source", (), (provider, consumer), "")
+                        self.assertEqual([(f["kind"], f["name"]) for f in findings],
+                                         [] if exported else [("K1", "Enabled")])
+
+    def test_typescript_angle_asserted_default_identifiers(self):
+        consumer = 'import Value from "./example-0";'
+        for expr in ("<unknown>MissingType", "(<unknown>(MissingType))", "<unknown>(MissingType as any)"):
+            for prefix in ("", "class MissingType {}"):
+                with self.subTest(expr=expr, prefix=prefix):
+                    provider = f"{prefix} export default {expr};"
+                    findings, _ = self.scan_targets("typescript", "source", (), (provider, consumer), "")
+                    self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                          [] if prefix else [("K1", "MissingType", "export"),
+                                                             ("K1", "Value", "import")])
+
+    def test_typescript_grouped_receiver_calls(self):
+        for expr in ("(MissingType).make()", "(MissingType.make)()", "(MissingType?.make)?.()",
+                     '((MissingType))["make"]()', "(MissingType as any).make()",
+                     "((MissingType as any)?.make)?.<number>()"):
+            with self.subTest(expr=expr):
+                code = f"const Known = {{ make() {{}} }}; {expr.replace('MissingType', 'Known')}; {expr};"
+                self.assertEqual(check_config._decl_type_uses(code, "typescript"), [("MissingType", 0, "receiver")])
+        self.assertEqual(check_config._decl_type_uses("wrap(Input).make(); wrap((Input.make))();", "typescript"), [])
 
     def test_typescript_optional_and_literal_receiver_calls(self):
         for suffix in (".make?.()", '["make"]()', '?.["make"]()', '?.["make"]?.()',
@@ -3160,6 +3210,165 @@ run()
 Factory()"""
                 self.assertEqual(check_config._decl_type_uses(code, "python"),
                                  [("Factory", 8, "ctor")] if second == noop else [])
+
+    def test_python_repeated_call_graph_reuses_only_unchanged_bindings(self):
+        depth = 12
+        definitions = ["def leaf(): Fault.Path()"]
+        name = "leaf"
+        for i in range(depth):
+            definitions.append(f"def step{i}(): {name}(); {name}()")
+            name = f"step{i}"
+        visitor = check_config._DeclPythonUses
+        for change in ("pass", "del Fault"):
+            with self.subTest(change=change):
+                code = "\n".join([*definitions, "import pathlib as Fault", f"{name}()", change, f"{name}()"])
+                with mock.patch.object(visitor, "visit_body", autospec=True, side_effect=visitor.visit_body) as visits:
+                    self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                     [] if change == "pass" else [("Fault", 0, "receiver")])
+                    self.assertLessEqual(visits.call_count, 1 + (depth + 1) * (1 if change == "pass" else 2))
+
+    def test_python_deferred_annotations_use_completed_scopes(self):
+        for signature, context in (("(p: FilePath)", "type"), ("() -> FilePath", "return")):
+            for nested in (False, True):
+                for defined in (False, True):
+                    with self.subTest(signature=signature, nested=nested, defined=defined):
+                        lines = ["from __future__ import annotations"]
+                        if nested:
+                            lines.append("def outer():")
+                        indent = "    " if nested else ""
+                        lines.append(f"{indent}def use{signature}: pass")
+                        if defined:
+                            lines.append(indent + ("class FilePath: pass" if nested else
+                                                   "from pathlib import Path as FilePath"))
+                        if nested:
+                            lines.append("outer()")
+                        expected = [] if defined else [("FilePath", 1 + nested, context)]
+                        if defined and not nested:
+                            expected.append(("Path", 2, "import"))
+                        self.assertEqual(check_config._decl_type_uses("\n".join(lines), "python"), expected)
+
+    def test_python_generator_reads_at_consumption(self):
+        for consume in ("next(g)", "list(g)"):
+            for before, after in (("", "import pathlib as Fault"), ("import pathlib as Fault", "del Fault")):
+                with self.subTest(consume=consume, before=before):
+                    code = f"{before}\ng = (Fault.Path() for _ in [1])\n{after}\n{consume}"
+                    self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                     [("Fault", 1, "receiver")] if before else [])
+        code = """g = (Fault.Path() for _ in Source.items())
+import pathlib as Source, pathlib as Fault
+next(g)"""
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [("Source", 0, "receiver")])
+        for values in ("values", "[1, 2]"):
+            code = f"g = (Fault.Path() for _ in {values})\nnext(g)\nimport pathlib as Fault"
+            self.assertEqual(check_config._decl_type_uses(code, "python"), [("Fault", 0, "receiver")])
+        code = """import pathlib as Fault
+g = (Fault.Path() for _ in [1, 2])
+next(g)
+del Fault
+next(g)"""
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [("Fault", 1, "receiver")])
+
+    def test_python_dictionary_entries_run_in_pairs(self):
+        for entries in ("1: wipe(), Fault.Path(): 0", "Fault.Path(): 0, 1: wipe()"):
+            with self.subTest(entries=entries):
+                code = f"""import pathlib as Fault
+def wipe():
+    global Fault
+    del Fault
+d = {{{entries}}}"""
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [("Fault", 4, "receiver")] if entries.startswith("1") else [])
+
+    def test_python_constant_conditions_control_effects(self):
+        for expression, runs in (
+            ("not False and change()", True), ("not True and change()", False),
+            ("[1] and change()", True), ("[] and change()", False),
+            ("[] or change()", True), ("(1,) or change()", False),
+            ("(True and True) and change()", True), ("(False or False) and change()", False),
+            ("change() if not False else 0", True), ("change() if not {} else 0", True),
+            ("change() if not {1} else 0", False), ("[*values] and change()", False),
+        ):
+            with self.subTest(expression=expression):
+                code = f"""import pathlib as Fault
+def change():
+    global Fault, Factory
+    del Fault
+    def Factory(): pass
+[{expression} for _ in [1]]
+Fault.Path()
+Factory()"""
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [("Fault", 6, "receiver")] if runs else [("Factory", 7, "ctor")])
+
+    def test_python_collection_mutation_invalidates_iteration_evidence(self):
+        for method in ("items.clear()", "items.pop()", "items.remove(1)", "alias.clear()", "items.count(1)"):
+            with self.subTest(method=method):
+                code = f"""def install():
+    global Factory
+    def Factory(): pass
+items = [1 for x in [1]]
+alias = items
+{method}
+[install() for _ in items]
+Factory()"""
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [] if method == "items.count(1)" else [("Factory", 7, "ctor")])
+
+    def test_python_signed_range_iterations(self):
+        for args, runs in (("1, 0, -1", True), ("-1, 0", True), ("-1, -2", False),
+                           ("0, 1, -1", False), ("0, 1, 0", False), ("+1", True)):
+            with self.subTest(args=args):
+                code = f"[(Factory := int) for _ in range({args})]\nFactory()"
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [] if runs else [("Factory", 1, "ctor")])
+
+    def test_python_comprehension_calls_and_walrus_share_write_order(self):
+        for actions in ("wipe(), (Fault := int)", "(Fault := int), wipe()"):
+            with self.subTest(actions=actions):
+                code = f"""import pathlib as Fault
+def wipe():
+    global Fault
+    del Fault
+[({actions}) for _ in range(1)]
+Fault()"""
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [] if actions.startswith("wipe") else [("Fault", 5, "ctor")])
+
+    def test_python_unreachable_calls_do_not_install_bindings(self):
+        for statements, runs in (
+            ("if False: install()", False), ("if True: install()", True),
+            ("if True: pass\nelse: install()", False), ("if False: pass\nelse: install()", True),
+            ("def run(): return; install()\nrun()", False), ("def run(): install(); return\nrun()", True),
+            ("[3 < 2 < install() for _ in [1]]", False), ("[1 < 2 < install() for _ in [1]]", True),
+        ):
+            with self.subTest(statements=statements):
+                code = f"""def install():
+    global Factory
+    def Factory(): pass
+{statements}
+Factory()"""
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [] if runs else [("Factory", code.count("\n"), "ctor")])
+
+    def test_python_comprehension_rechecks_after_first_iteration(self):
+        for values, repeats in (("[1]", False), ("[1, 2]", True), ("range(2)", True), ("items", True),
+                                ("range(100000000000000000000)", True), ("(1, 2)", True), ("{1, 1}", False)):
+            with self.subTest(values=values):
+                code = f"""import pathlib as Fault
+def wipe():
+    global Fault
+    del Fault
+items = [1, 2]
+[(Fault.Path(), wipe()) for _ in {values}]"""
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [("Fault", 5, "receiver")] if repeats else [])
+
+    def test_python_annotated_assignment_reads_before_binding(self):
+        for value in ("Factory()", "int"):
+            with self.subTest(value=value):
+                code = f"Factory: object = {value}\nFactory()"
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [] if value == "int" else [("Factory", 0, "ctor")])
 
     def test_python_forward_calls_propagate_effects_through_long_chains(self):
         depth = 300

@@ -157,6 +157,7 @@ import argparse  # noqa: E402  (imported after the version guard on purpose)
 import ast  # noqa: E402
 import builtins  # noqa: E402
 import io  # noqa: E402
+import operator  # noqa: E402
 import os  # noqa: E402
 import posixpath  # noqa: E402
 import re  # noqa: E402
@@ -7245,6 +7246,7 @@ _DECL_TS_LEADING = frozenset(
 _DECL_TS_TRAILING = _DECL_TS_EXPRESSION_PREFIX | {
     "&&", "||", "??", "**", ".", "?.", "satisfies", "as", "extends", "implements",
 }
+_DECL_TS_GROUP_PREFIX = _DECL_TS_TRAILING | {";", "{", "}", "default"}
 
 
 _DECL_TS_TOKEN = re.compile(
@@ -7254,9 +7256,8 @@ _DECL_TS_TOKEN = re.compile(
 _DECL_TS_MODIFIERS = frozenset(
     "public private protected readonly static abstract override async get set accessor".split()
 )
-_DECL_TS_NON_FUNCTIONS = frozenset({
-    "false", "true", "null", "undefined", "NaN", "Infinity", "void", "this", "super",
-})
+_DECL_TS_LITERAL_VALUES = frozenset({"false", "true", "null", "undefined"})
+_DECL_TS_NON_FUNCTIONS = _DECL_TS_LITERAL_VALUES | {"NaN", "Infinity", "void", "this", "super"}
 _DECL_TS_ESCAPE = re.compile(r"\\(?:u\{([\da-fA-F]+)\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|(.))", re.S)
 
 
@@ -7475,6 +7476,8 @@ class _DeclTsTokens:
         if after is None or self[after - 1] != "]":
             return None
         start, end = self.ungroup(i + 1, after - 1)
+        if end - start >= 3 and self[end - 2] == "as" and self[end - 1] == "const":
+            start, end = self.ungroup(start, end - 2)
         sign = self[start] if self[start] in ("+", "-") else None
         if sign:
             start, end = self.ungroup(start + 1, end)
@@ -7527,7 +7530,7 @@ class _DeclTsTokens:
             j += 1
         return i, modifiers, self.skip_angles(j), optional
 
-    def path(self, i, end, *, value=False, stop_at_bind=False):
+    def path(self, i, end, *, value=False, stop_at_bind=False, call=False):
         """Read a grouped, qualified operand through type applications and assertions."""
         groups = []
         while i < end and self[i] == "(" and i in self.after:
@@ -7536,10 +7539,23 @@ class _DeclTsTokens:
         if i >= end or not self.identifier(i):
             return None
         root, parts = i, [self[i]]
+        # Call collection starts at the identifier, possibly inside groups.
+        # An argument list, as in wrap(Input).make(), is not a grouping.
+        if call:
+            opening = root - 1
+            while self[opening] == "(" and opening in self.after:
+                if opening and self[opening - 1] not in _DECL_TS_GROUP_PREFIX:
+                    break
+                groups.append(self.after[opening] - 1)
+                opening -= 1
+            groups.reverse()
         i += 1
         while i < end:
             if groups and i == groups[-1]:
                 groups.pop()
+            elif call and groups and i < groups[-1] and self[i] in ("as", "satisfies"):
+                i = self.type_end(i + 1, groups[-1])
+                continue
             elif self[i] == "<" and i in self.after:
                 i = self.after[i]
                 continue
@@ -7560,7 +7576,7 @@ class _DeclTsTokens:
             elif self[i] != "!":
                 break
             i += 1
-        if not groups:
+        if call or not groups:
             return (tuple(parts) if value else ".".join(parts)), root, i
         return None
 
@@ -7904,7 +7920,7 @@ class _DeclTsBindings:
             if t[i - 1] in (".", "?.", "#"):
                 continue
             if word.lstrip("$")[:1].isupper() and t.identifier(i):
-                parts, _, tail = t.path(i, t.size, value=True)
+                parts, _, tail = t.path(i, t.size, value=True, call=True)
                 if t[t.skip_angles(tail + (t[tail] == "?."))] == "(":
                     self.calls.append((word, t.pos[i], "receiver" if len(parts) > 1 else "call"))
             if word == "import":
@@ -8020,21 +8036,27 @@ class _DeclTsBindings:
         # Assertions preserve the source binding only when they wrap the
         # entire operand. Leave calls and binary expressions intact.
         root = start
-        while root < end and t[root] == "(":
-            root += 1
+        groups = []
+        while root < end:
+            if t[root] == "(" and root in t.after:
+                groups.append(t.after[root] - 1)
+                root += 1
+            elif t[root] == "<" and root in t.after:
+                root = t.after[root]
+            else:
+                break
         tail = root + 1
-        opening = root - 1
         while tail < end:
             if t[tail] == "!" and tail not in t.lines:
                 tail += 1
             elif t[tail] in ("as", "satisfies"):
                 tail = t.type_end(tail + 1, end)
-            elif opening >= start and t.opening.get(tail) == opening:
-                opening -= 1
+            elif groups and tail == groups[-1]:
+                groups.pop()
                 tail += 1
             else:
                 break
-        if tail == end and opening < start and t.identifier(root):
+        if tail == end and not groups and t.identifier(root) and t[root] not in _DECL_TS_LITERAL_VALUES:
             self.exports.setdefault((t.block[i], t[root]), {})["default"] = False
             self.local_exports.append((t[root], t.pos[root]))
         else:
@@ -9747,7 +9769,8 @@ class _DeclPythonScope:
         self.parent = None
         self.origins = {}
         self.caller = None
-        self.nonempty = set()
+        self.version = object()
+        self.iterables = {}
         self.events = {}
         self.functions = {}
         self.generator = False
@@ -9775,6 +9798,9 @@ class _DeclPythonScope:
             elif isinstance(node, ast.Lambda):
                 pending.append(node.args)
                 continue
+            elif isinstance(node, (ast.Yield, ast.YieldFrom)):
+                # Even an unreachable yield makes the entire function lazy.
+                self.generator = True
             elif isinstance(node, ast.comprehension):
                 # Iteration targets are private. Assignment expressions in
                 # the filters and result still bind in the enclosing suite.
@@ -9824,6 +9850,10 @@ class _DeclPythonScope:
         # intermediate function must not change which binding they affect.
         if owner is self:
             return self
+        if self.kind == "comprehension":
+            # Calls and assignment expressions share the enclosing suite's
+            # timeline. Only iteration targets are private to a comprehension.
+            return (self.caller or self.parent).effect_target(owner)
         if owner not in self.effects:
             self.effects[owner] = _DeclPythonScope(0, 0, owner.kind)
         return self.effects[owner]
@@ -9840,13 +9870,14 @@ class _DeclPythonScope:
         return self
 
     def set_binding(self, name, position, present, origin=None):
+        self.version = object()
         if position is None:
             self.bindings.add(name)
         else:
             self.events.setdefault(name, []).append((position, present))
         self.origins[name] = origin
         self.functions.pop(name, None)
-        self.nonempty.discard(name)
+        self.iterables.pop(name, None)
 
     def bind(self, name, node, origin=None):
         # Ordinary bindings apply to the suite. Exception targets and writes
@@ -9873,6 +9904,18 @@ class _DeclPythonScope:
                 target.set_binding(name, position, events[-1][1], source.origins.get(name))
                 if name in source.functions:
                     target.functions[name] = source.functions[name]
+                if name in source.iterables:
+                    target.iterables[name] = source.iterables[name]
+
+
+class _DeclPythonIterable:
+    """Aliases share collection mutations and generator consumption."""
+
+    def __init__(self, count, node=None, parent=None, source=None):
+        self.count = count
+        self.node = node
+        self.parent = parent
+        self.source = source
 
 
 # Standard-library exports and the backend types of the worker's explicitly
@@ -9903,6 +9946,11 @@ class _DeclPythonUses(ast.NodeVisitor):
         self.pending = {}
         self.active = set()
         self.checked = set()
+        self.completed = {}
+        self.annotations = []
+        self.pending_generators = set()
+        self.repeating = False
+        self.deferred = False
         self.executing = True
         self.uses = {}
         self.declarations = []
@@ -9912,21 +9960,51 @@ class _DeclPythonUses(ast.NodeVisitor):
         # A direct call suspends its caller until the callee's effects are
         # known. Keep call depth off the AST visitor's recursion stack.
         stack = [self.visit_body(self.module, nodes)]
-        while stack or self.pending:
+        while stack or self.pending or self.pending_generators or self.annotations:
             if not stack:
-                # Also check uncalled functions, without applying their effects.
-                _, definition = self.pending.popitem()
-                stack.append(self.invoke(definition))
+                self.executing = bool(self.pending)
+                self.deferred = not self.executing
+                if self.pending:
+                    # Also check uncalled functions, without applying their effects.
+                    _, definition = self.pending.popitem()
+                    stack.append(self.invoke(definition))
+                elif self.pending_generators:
+                    # Scan unconsumed bodies for references only.
+                    gen = self.pending_generators.pop()
+                    self.scope = gen.parent
+                    stack.append(self.comprehension(gen.node, gen.parent, 0))
+                else:
+                    # Declaration annotations see completed lexical scopes.
+                    self.scope, node, context = self.annotations.pop()
+                    stack.append(self.annotation(node, context))
             callee = next(stack[-1], None)
             if callee is None:
                 stack.pop()
             else:
                 stack.append(self.invoke(*callee))
+        self.scope = self.module
+
+    def call_state(self, parent):
+        # A fresh caller's private locals are irrelevant. Its pending writes
+        # to captured cells do matter, even before they reach the owner.
+        versions = []
+        while parent:
+            versions.append(parent.version)
+            parent = parent.parent
+        scope = self.scope
+        while scope:
+            versions.extend(source.version for source in scope.effects.values())
+            scope = scope.caller or scope.parent
+        return tuple(versions)
 
     def invoke(self, definition, call=None):
         node, parent, names = definition
         if node in self.active:
             return
+        if call:
+            state = self.call_state(parent)
+            if self.completed.get(node) == state:
+                return
         self.active.add(node)
         self.checked.add(node)
         self.pending.pop(node, None)
@@ -9939,8 +10017,13 @@ class _DeclPythonUses(ast.NodeVisitor):
         body = [node.body] if isinstance(node, ast.Lambda) else node.body
         yield from self.visit_body(inner, body)
         self.active.remove(node)
-        if call and not inner.generator:
-            self.scope.apply_effects(inner, call)
+        if call:
+            # Findings are already recorded. Only a call with no outgoing
+            # writes can be skipped without replaying its effects.
+            if not inner.effects:
+                self.completed[node] = state
+            elif not inner.generator:
+                self.scope.apply_effects(inner, call)
 
     def visit(self, node):
         # Leaf visitors bind or record a name without yielding any calls.
@@ -9968,7 +10051,7 @@ class _DeclPythonUses(ast.NodeVisitor):
             effects = scope.effects.get(owner)
             if effects and name in effects.events and (at is None or effects.events[name][0][0] <= at):
                 return effects, at
-            if scope.kind == "def" and scope.caller is None:
+            if scope.kind == "def" and scope.caller is None and not self.deferred:
                 at = position
             scope = scope.caller or scope.parent
         if name in owner.bindings or name in owner.events or (owner.kind == "def" and name in owner.locals):
@@ -10023,9 +10106,24 @@ class _DeclPythonUses(ast.NodeVisitor):
         self.scope = scope
         scope.collect_locals(nodes)
         self.context = None
-        for node in nodes:
-            yield from self.visit(node)
+        yield from self.statements(nodes)
         self.scope, self.context = outer, context
+
+    def statements(self, nodes):
+        for node in nodes:
+            result = yield from self.visit(node)
+            if isinstance(node, (ast.Return, ast.Raise)) or (isinstance(node, ast.If) and result):
+                return True
+        return False
+
+    def visit_If(self, node):
+        yield from self.visit(node.test)
+        condition = self.truth(node.test)
+        if condition is not None:
+            return (yield from self.statements(node.body if condition else node.orelse))
+        then_returns = yield from self.statements(node.body)
+        else_returns = yield from self.statements(node.orelse)
+        return then_returns and else_returns
 
     def visit_Import(self, node):
         for item in node.names:
@@ -10050,6 +10148,10 @@ class _DeclPythonUses(ast.NodeVisitor):
             yield from self.visit(node)
             self.context = previous
 
+    def defer_annotation(self, node, context="type"):
+        if node:
+            self.annotations.append((self.scope, node, context))
+
     def visit_Name(self, node):
         if isinstance(node.ctx, ast.Store):
             self.bind(node.id, node)
@@ -10058,12 +10160,21 @@ class _DeclPythonUses(ast.NodeVisitor):
         if self.context and isinstance(node.ctx, ast.Load):
             self.record(node, node.id, self.context)
 
-    def visit_Assign(self, node):
-        nonempty = yield from self.visit(node.value)
-        for target in node.targets:
+    def assign(self, targets, value):
+        result = yield from self.iterable(value)
+        for target in targets:
             yield from self.visit(target)
-            if nonempty and isinstance(target, ast.Name):
-                self.scope.target(target.id).nonempty.add(target.id)
+            if result and isinstance(target, ast.Name):
+                self.scope.target(target.id).iterables[target.id] = result
+
+    def visit_Assign(self, node):
+        yield from self.assign(node.targets, node.value)
+
+    def visit_Dict(self, node):
+        for key, value in zip(node.keys, node.values):
+            if key is not None:  # **mapping has no key expression.
+                yield from self.visit(key)
+            yield from self.visit(value)
 
     def visit_NamedExpr(self, node):
         yield from self.visit(node.value)
@@ -10098,8 +10209,7 @@ class _DeclPythonUses(ast.NodeVisitor):
             target = self.scope.target(node.name)
             first = node.body[0]
             target.set_binding(node.name, (first.lineno, first.col_offset), True)
-        for statement in node.body:
-            yield from self.visit(statement)
+        yield from self.statements(node.body)
         if node.name:
             target.set_binding(node.name, (node.end_lineno, node.end_col_offset), False)
 
@@ -10114,16 +10224,17 @@ class _DeclPythonUses(ast.NodeVisitor):
         return origin in ("TypeAlias", "typing.TypeAlias", "typing_extensions.TypeAlias")
 
     def visit_AnnAssign(self, node):
-        if node.value or not isinstance(node.target, ast.Name):
-            yield from self.visit(node.target)
-        yield from self.annotation(node.annotation)
         if node.value:
             if self.type_alias_marker(node.annotation):
+                yield from self.annotation(node.value)
+                yield from self.visit(node.target)
                 if isinstance(node.target, ast.Name):
                     self.declare(node.target.id, "type")
-                yield from self.annotation(node.value)
             else:
-                yield from self.visit(node.value)
+                yield from self.assign((node.target,), node.value)
+        elif not isinstance(node.target, ast.Name):
+            yield from self.visit(node.target)
+        self.defer_annotation(node.annotation)
 
     def visit_TypeAlias(self, node):
         self.bind(node.name.id, node.name)
@@ -10169,8 +10280,8 @@ class _DeclPythonUses(ast.NodeVisitor):
             self.bind(node.name, node)
         with self.type_parameters(node):
             for param in params:
-                yield from self.annotation(param.annotation)
-            yield from self.annotation(getattr(node, "returns", None), "return")
+                self.defer_annotation(param.annotation)
+            self.defer_annotation(getattr(node, "returns", None), "return")
             definition = (node, self.scope, tuple(p.arg for p in params))
             if node not in self.checked:
                 self.pending[node] = definition
@@ -10179,15 +10290,40 @@ class _DeclPythonUses(ast.NodeVisitor):
 
     visit_AsyncFunctionDef = visit_Lambda = visit_FunctionDef
 
-    def visit_Yield(self, node):
-        self.scope.generator = True
-        yield from self.generic_visit(node)
-
-    visit_YieldFrom = visit_Yield
-
     @staticmethod
-    def truth(node):
-        return bool(node.value) if isinstance(node, ast.Constant) else None
+    def constant(node):
+        if isinstance(node, ast.Constant):
+            return node.value
+        if (isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub))
+                and isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, (int, float))):
+            value = node.operand.value
+            return -value if isinstance(node.op, ast.USub) else value
+        return NotImplemented
+
+    @classmethod
+    def truth(cls, node):
+        value = cls.constant(node)
+        if value is not NotImplemented:
+            return bool(value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            value = cls.truth(node.operand)
+            return None if value is None else not value
+        if isinstance(node, ast.BoolOp):
+            stop = isinstance(node.op, ast.Or)
+            unknown = False
+            for operand in node.values:
+                value = cls.truth(operand)
+                if value is stop:
+                    return stop
+                unknown |= value is None
+            return None if unknown else not stop
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+            items = node.keys if isinstance(node, ast.Dict) else node.elts
+            if not items:
+                return False
+            if any(item is not None and not isinstance(item, ast.Starred) for item in items):
+                return True
+        return None
 
     def visit_BoolOp(self, node):
         outer = self.executing
@@ -10195,6 +10331,24 @@ class _DeclPythonUses(ast.NodeVisitor):
         for value in node.values:
             yield from self.visit(value)
             self.executing = self.executing and self.truth(value) is required
+        self.executing = outer
+
+    def visit_Compare(self, node):
+        outer = self.executing
+        yield from self.visit(node.left)
+        left = self.constant(node.left)
+        comparisons = {ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt,
+                       ast.GtE: operator.ge, ast.Eq: operator.eq, ast.NotEq: operator.ne}
+        for op, operand in zip(node.ops, node.comparators):
+            yield from self.visit(operand)
+            right = self.constant(operand)
+            compare = comparisons.get(type(op))
+            try:
+                self.executing = (self.executing and compare is not None and left is not NotImplemented
+                                  and right is not NotImplemented and compare(left, right))
+            except TypeError:
+                self.executing = False
+            left = right
         self.executing = outer
 
     def visit_IfExp(self, node):
@@ -10207,69 +10361,147 @@ class _DeclPythonUses(ast.NodeVisitor):
         yield from self.visit(node.orelse)
         self.executing = outer
 
-    def guaranteed_iteration(self, iterable):
-        if isinstance(iterable, ast.Name):
-            owner, _ = self.owner(iterable.id, (iterable.lineno, iterable.col_offset))
-            return owner is not None and iterable.id in owner.nonempty
+    def iteration_count(self, iterable):
+        """A lower bound on iterations, without materializing a range or unpacking."""
         if (isinstance(iterable, ast.Call) and isinstance(iterable.func, ast.Name)
                 and iterable.func.id == "range" and not iterable.keywords and 1 <= len(iterable.args) <= 3
-                and all(isinstance(arg, ast.Constant) and isinstance(arg.value, int) for arg in iterable.args)
                 and not self.owner("range", (iterable.lineno, iterable.col_offset))[0]):
-            args = [arg.value for arg in iterable.args]
-            return (len(args) < 3 or args[2] != 0) and bool(range(*args))
-        if isinstance(iterable, ast.Constant):
-            return isinstance(iterable.value, (str, bytes)) and bool(iterable.value)
-        # Unpacking alone can produce an empty collection.
-        if isinstance(iterable, ast.Dict):
-            return any(key is not None for key in iterable.keys)
-        return isinstance(iterable, (ast.List, ast.Tuple, ast.Set)) and any(
-            not isinstance(item, ast.Starred) for item in iterable.elts)
+            args = [self.constant(arg) for arg in iterable.args]
+            if all(isinstance(arg, int) for arg in args) and (len(args) < 3 or args[2]):
+                return len(range(*args)[:sys.maxsize])
+        if isinstance(iterable, ast.Constant) and isinstance(iterable.value, (str, bytes)):
+            return len(iterable.value)
+        if isinstance(iterable, (ast.List, ast.Tuple)):
+            return sum(not isinstance(item, ast.Starred) for item in iterable.elts)
+        if isinstance(iterable, (ast.Dict, ast.Set)):
+            items = iterable.keys if isinstance(iterable, ast.Dict) else iterable.elts
+            # Unknown keys may coincide. Only distinct constants prove repetition.
+            known = {self.constant(item) for item in items}
+            known.discard(NotImplemented)
+            return len(known) or int(self.truth(iterable) is True)
+        return 0
+
+    def iterable(self, node):
+        result = yield from self.visit(node)
+        if isinstance(node, ast.Name):
+            owner, _ = self.owner(node.id, (node.lineno, node.col_offset))
+            return owner.iterables.get(node.id) if owner else None
+        if result:
+            return result
+        count = self.iteration_count(node)
+        return _DeclPythonIterable(count) if count else None
+
+    def visit_GeneratorExp(self, node):
+        # Only the outermost iterable is evaluated at construction.
+        source = yield from self.iterable(node.generators[0].iter)
+        gen = _DeclPythonIterable(0, node, self.scope, source)
+        self.pending_generators.add(gen)
+        return gen
+
+    def consume(self, gen, once=False):
+        if gen is None:
+            return 0
+        if gen.node is None:
+            return gen.count
+        if not self.executing or gen in self.active:
+            return 0
+        if gen in self.pending_generators:
+            self.pending_generators.remove(gen)
+            gen.count = yield from self.consume(gen.source)
+        elif not gen.count:
+            return 0
+        count = min(1, gen.count) if once else gen.count
+        gen.count -= count
+        self.module.version = object()  # Aliases can live in other scopes.
+        self.active.add(gen)
+        emitted = yield from self.comprehension(gen.node, gen.parent, count)
+        self.active.remove(gen)
+        return emitted
 
     def visit_ListComp(self, node):
-        # Visit every expression for references, but propagate writes only
-        # along the guaranteed prefix of the first iteration.
-        outer, executing = self.scope, self.executing
-        inner = _DeclPythonScope(0, 0, "comprehension")
-        inner.parent = outer
-        for generator in node.generators:
-            # Only the first iterable executes outside the implicit function,
-            # even when creating an unconsumed generator.
-            nonempty = yield from self.visit(generator.iter)
-            self.executing = (self.executing and not isinstance(node, ast.GeneratorExp)
-                              and not generator.is_async and (nonempty or self.guaranteed_iteration(generator.iter)))
-            self.scope = inner
-            yield from self.visit(generator.target)
-            for test in generator.ifs:
-                yield from self.visit(test)
-                self.executing = self.executing and self.truth(test) is True
-        if isinstance(node, ast.DictComp):
-            yield from self.visit(node.key)
-            yield from self.visit(node.value)
-        else:
-            yield from self.visit(node.elt)
-        nonempty = self.executing
-        self.scope, self.executing = outer, executing
-        outer.apply_effects(inner, node)
-        return nonempty
+        source = yield from self.iterable(node.generators[0].iter)
+        count = yield from self.consume(source)
+        emitted = yield from self.comprehension(node, self.scope, count)
+        return _DeclPythonIterable(emitted) if emitted else None
 
-    visit_GeneratorExp = visit_SetComp = visit_DictComp = visit_ListComp
+    visit_SetComp = visit_DictComp = visit_ListComp
+
+    def comprehension(self, node, parent, count):
+        # Visit even uncertain paths for references. A second guaranteed
+        # iteration observes writes from the first, without unrolling ranges.
+        outer, executing, repeating = self.scope, self.executing, self.repeating
+        inner = _DeclPythonScope(0, 0, "comprehension")
+        inner.parent, inner.caller = parent, outer
+        self.scope = inner
+        first = 0
+        emitted = 0
+        # Do not multiply replays across nested comprehensions.
+        for iteration in range(1 if repeating else 2):
+            self.repeating = repeating or bool(iteration)
+            self.executing = executing
+            repeat = None
+            for index in range(first, len(node.generators)):
+                generator = node.generators[index]
+                if index != first:
+                    source = yield from self.iterable(generator.iter)
+                    count = yield from self.consume(source)
+                self.executing = self.executing and not generator.is_async and count > 0
+                if self.executing and count > 1:
+                    repeat = index
+                yield from self.visit(generator.target)
+                for test in generator.ifs:
+                    yield from self.visit(test)
+                    self.executing = self.executing and self.truth(test) is True
+            if isinstance(node, ast.DictComp):
+                yield from self.visit(node.key)
+                yield from self.visit(node.value)
+            else:
+                yield from self.visit(node.elt)
+            emitted += self.executing
+            if repeat is None:
+                break
+            # Resume the innermost repeating clause, reusing its iterator.
+            first, count = repeat, 1
+        self.scope, self.executing, self.repeating = outer, executing, repeating
+        return min(emitted, 1) if isinstance(node, (ast.SetComp, ast.DictComp)) else emitted
 
     def visit_Call(self, node):
         func = node.func
-        inner = None
+        inner = consumer = mutation = None
         if isinstance(func, ast.Name):
             owner, at = self.owner(func.id, (func.lineno, func.col_offset))
             if owner and owner.bound(func.id, at):
                 inner = owner.functions.get(func.id)
+            elif func.id in ("next", "list", "tuple", "set", "dict", "frozenset"):
+                consumer = func.id
             self.record(func, func.id, "ctor")
-            if func.id in ("isinstance", "issubclass") and len(node.args) >= 2:
-                yield from self.annotation(node.args[1], "isinstance")
         elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-            self.record(func.value, func.value.id, "receiver")
+            receiver = func.value
+            self.record(receiver, receiver.id, "receiver")
+            if self.executing and func.attr in ("clear", "pop", "popitem", "remove", "discard",
+                                                "difference_update", "intersection_update",
+                                                "symmetric_difference_update"):
+                owner, _ = self.owner(receiver.id, (receiver.lineno, receiver.col_offset))
+                mutation = owner.iterables.get(receiver.id) if owner else None
         previous = self.context
         self.context = None
-        yield from self.generic_visit(node)
+        yield from self.visit(func)
+        gen = None
+        for index, arg in enumerate(node.args):
+            if consumer and index == 0:
+                gen = yield from self.iterable(arg)
+            elif index == 1 and isinstance(func, ast.Name) and func.id in ("isinstance", "issubclass"):
+                yield from self.annotation(arg, "isinstance")
+            else:
+                yield from self.visit(arg)
+        for keyword in node.keywords:
+            yield from self.visit(keyword)
         self.context = previous
+        if mutation and mutation.count:
+            mutation.count = 0
+            self.module.version = object()
+        if gen:
+            yield from self.consume(gen, once=consumer == "next")
         if inner and self.executing:
             yield inner, node
 
