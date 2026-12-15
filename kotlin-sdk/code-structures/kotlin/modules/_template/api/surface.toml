@@ -3638,23 +3638,162 @@ public interface Receipts {
     public val activeRecordingId: StateFlow<RecordingId?>
 
     /**
-     * Start an ordinary recording and return its id.
-     * Threading: Main-safe. Capture uses the audio dispatcher. Resume on the caller's dispatcher.
-     * Cancellation: Compensate an abandoned start. After handoff, recover a lost result
-     * through activeRecordingId.value without collecting.
-     * Since: 1.0.0
+     * Purpose: Starts an ordinary recording from the host's receipts screen. This public surface
+     * member delegates to StartRecordingHandler, which checks permission and consent, opens the
+     * microphone and asks the core to start recording. The host uses the committed id to stop
+     * that recording or read its transcript.
+     *
+     * Parameters:
+     * - None. The SDK supplies the capture settings for ordinary recordings.
+     *
+     * Returns: On resumption, SdkResult<RecordingId> carries the id committed for this recording
+     * or the SdkError for a refusal, failed capture setup or failed core admission.
+     *
+     * Exceptions:
+     * - Adapters translate platform exceptions during permission checks and setup to PortError.
+     * - The SDK returns expected failures as SdkError and rethrows CancellationException unwrapped.
+     *
+     * Side Effects:
+     * - Commit publishes activeRecordingId and enables frame delivery to the core until stop,
+     *   consent withdrawal, the capture limit or shutdown.
+     *
+     * Preconditions: Before initialize the gate returns SdkError.NotInitialised. During startup
+     * it waits for Ready or returns the startup error. After shutdown it returns SdkError.ShutDown.
+     * Capture requires microphone permission and consent for all applicable purposes.
+     *
+     * Postconditions: Success identifies the committed session. A failed start releases any new
+     * recorder and producer and leaves an existing active recording untouched.
+     *
+     * Threading: Main-safe. The adapter opens the recorder on the injected io dispatcher and
+     * reads on the audio dispatcher. The call resumes on the caller's dispatcher.
+     *
+     * Cancellation: Before handoff the handler awaits rollback under NonCancellable, even after
+     * commit. It stops the core only if admitted. If cancellation interrupts delivery after
+     * handoff, read activeRecordingId.value without collecting to recover a still-active id.
+     *
+     * Error Handling: DefaultReceipts maps failures through ApplicationError.toSdkError.
+     * SdkError.PermissionRequired names MICROPHONE. SdkError.ConsentRequired lists all missing
+     * purposes, including withdrawals before commit. Failed probes retain their port mapping.
+     *
+     * Performance: One permission check and one consent snapshot precede a new core start.
+     * An unresolved prior stop adds one core stop attempt before capture can open.
+     *
+     * Visibility: Public on Receipts for hosts and :sdk:fixture. DefaultReceipts is internal.
+     *
+     * Concurrency: The capture mutex serializes both recording kinds. If a session is active or
+     * a prior core stop remains unresolved after one retry, start returns SdkError.Unavailable
+     * without opening another recorder or starting another core recording.
+     *
+     * Usage Context:
+     * - The host calls {Project}Sdk.receipts.start() when the user chooses Record.
+     * - :sdk:fixture saves the returned id for receipts.stop(recordingId).
+     *
+     * Testing Support: Script FakeReceipts in host tests. On device, cancel result delivery
+     * and verify that activeRecordingId.value still identifies the recording.
+     *
+     * Related:
+     * - RecordingId.kt defines the kernel id shared by stop and transcript.
+     * - SdkResult.kt carries the id or an error from SdkError.kt.
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * when (val result = {Project}Sdk.receipts.start()) {
+     *     is Outcome.Ok -> showRecording(result.value)
+     *     is Outcome.Err -> showError(result.error.code)
+     * }
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 9th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun start(): SdkResult<RecordingId>
 
     /**
-     * Stop the id returned at start or observed in activeRecordingId. Preserve it on retry.
-     * Threading: Main-safe. Suspend through cleanup and resume on the caller's dispatcher.
-     * Cancellation: Finish a claimed stop before propagating cancellation.
-     * Since: 1.0.0
+     * Purpose: Stops an ordinary recording only while the selected id is still active. This
+     * public surface member delegates to StopRecordingHandler, which asks the capture service
+     * to match the kind and id before releasing audio and asking the core to finalize the
+     * recording. A delayed request cannot stop a replacement.
+     *
+     * Parameters:
+     * - recordingId: the kernel-validated RecordingId from start or activeRecordingId.value.
+     *   Keep that original id for delayed calls and retries.
+     *
+     * Returns: On resumption, SdkResult<Unit> carries Unit after successful local and core
+     * teardown or the SdkError for a refusal, local failure or core failure.
+     *
+     * Exceptions:
+     * - The audio adapter translates platform exceptions during teardown to PortError.
+     * - The SDK returns expected failures as SdkError and rethrows CancellationException unwrapped.
+     *
+     * Side Effects:
+     * - A matching claim clears activeRecordingId immediately, cancels and joins the producer,
+     *   releases the recorder and attempts core finalization.
+     *
+     * Preconditions: Before initialize the gate returns SdkError.NotInitialised. During startup
+     * it waits for Ready or returns the startup error. After shutdown it returns SdkError.ShutDown.
+     * The named ordinary recording must be active. Stopping requires no new grants.
+     *
+     * Postconditions: Success ends the named session. A mismatch leaves audio and core untouched.
+     * An unresolved core stop keeps audio closed and blocks new capture.
+     *
+     * Threading: Main-safe. The SDK unblocks reads off the audio dispatcher and suspends until
+     * cleanup finishes. The call resumes on the caller's dispatcher.
+     *
+     * Cancellation: The handler checks cancellation before claiming. Under NonCancellable it
+     * awaits local teardown and the capture service's classification of the initial core result
+     * before propagating CancellationException. It does not wait for recovery retries.
+     *
+     * Error Handling: DefaultReceipts maps failures through ApplicationError.toSdkError.
+     * An idle session, stale id, wrong kind or prior claim returns SdkError.NotFound.
+     * A local teardown failure takes precedence even if the core stop also fails.
+     * Core success and CoreError.NotFound both release ownership. With successful local teardown,
+     * CoreError.NotFound still maps to SdkError.NotFound. Other core outcomes leave the stop
+     * pending regardless of the mapped error's retryable flag.
+     *
+     * Performance: A matching stop joins one producer and attempts one initial core stop.
+     *
+     * Visibility: Public on Receipts for hosts and :sdk:fixture. DefaultReceipts is internal.
+     *
+     * Concurrency: Only one caller can claim a recording. The SDK bounds its background retries
+     * and retries a pending core stop once before each new start under the capture mutex.
+     *
+     * Usage Context:
+     * - The host calls {Project}Sdk.receipts.stop(recordingId) when the user chooses Stop.
+     * - :sdk:fixture stops the recording recovered after a cancelled start delivery.
+     *
+     * Testing Support: Replay a stale id with FakeReceipts and verify the replacement survives.
+     * On device, cancel a claimed stop and verify release before cancellation propagates.
+     *
+     * Related:
+     * - RecordingId.kt defines the kernel id returned by start.
+     * - SdkResult.kt carries Unit or an error from SdkError.kt.
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * when (val result = {Project}Sdk.receipts.stop(recordingId)) {
+     *     is Outcome.Ok -> showStopped()
+     *     is Outcome.Err -> showError(result.error.code)
+     * }
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 9th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun stop(recordingId: RecordingId): SdkResult<Unit>
 
-    // Generate list() and transcript(receiptId) from the product's receipt types.
+    // Generate list() and transcript(recordingId: RecordingId) from the product's contracts.
     ...
 }
 """
