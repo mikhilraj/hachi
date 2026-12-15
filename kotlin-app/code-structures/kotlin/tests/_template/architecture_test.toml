@@ -1534,8 +1534,7 @@ internal class SdkAccessTest {
                 when (val leaf = access?.selectorExpression ?: value) {
                     is org.jetbrains.kotlin.psi.KtConstantExpression,
                     is org.jetbrains.kotlin.psi.KtStringTemplateExpression ->
-                        org.jetbrains.kotlin.psi.KtPsiUtil.isNullConstant(leaf) ||
-                            inferType(leaf, this)?.let { passiveBinding(it.name, call) } == true
+                        inferType(leaf, this)?.let { passiveBinding(it.name, call) } == true
                     is org.jetbrains.kotlin.psi.KtLambdaExpression ->
                         leaf.valueParameters.size != call.valueArguments.size
                     is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS ->
@@ -1657,11 +1656,16 @@ internal class SdkAccessTest {
                     !it.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.OPERATOR_KEYWORD) ||
                     !it.visibleFrom(ref, type)
                 ) return@none false
-                val extension = userType(it.receiverTypeReference)?.let(::resolve)
+                val receiver = it.receiverTypeReference
+                val extension = userType(receiver)?.let(::resolve)
                 val owner = it.getParentOfType<org.jetbrains.kotlin.psi.KtClassOrObject>(true)
                 val matches = when {
                     extension == null -> owner?.let(::classKey)?.let { subtype(type, it) } == true
-                    extension != "<unbound>" && !acceptsReceiver(type, extension) -> false
+                    // A null literal can call an extension on any nullable receiver.
+                    type == nullOnly.name &&
+                        declaredType(receiver, this)?.nullable == false -> false
+                    type != nullOnly.name && extension != "<unbound>" &&
+                        !acceptsReceiver(type, extension) -> false
                     it.isTopLevel ->
                         it.fqName?.asString() in lookupPaths(ref, "invoke", callables.keys)
                     it.isLocal -> it.parent in ref.parents && it.textOffset < ref.textOffset
@@ -3125,7 +3129,12 @@ internal class SdkAccessTest {
                     StreamInput.LIST, listOf(infer(receiver)?.element))
                 else -> types.constructorName(call)?.let { name ->
                     val arguments = call.typeArguments.map { projectedType(it, types) }
-                    ProjectionType(name, arguments = arguments)
+                    // Match declaredType's order from the innermost classifier outwards.
+                    val owner = types.declaration(name) as? org.jetbrains.kotlin.psi.KtClass
+                    val enclosing = if (receiver != null && owner?.isInner() == true) {
+                        infer(receiver)?.arguments ?: return null
+                    } else emptyList()
+                    ProjectionType(name, arguments = arguments + enclosing)
                 }
             }
         }
@@ -9226,6 +9235,51 @@ internal class SdkAccessTest {
                 checkBooleanAssignment(input + call, declarations = source + signature)
                 checkBooleanFallthrough(input.replaceFirst("Int", "*") + call,
                     source + signature.replaceFirst("Int", "*"))
+            }
+        }
+    }
+
+    @Test
+    fun `given a null local then visible nullable invoke operators can hide a function`() {
+        val flag = "val decide = null; val flag = decide()"
+        val line = Char(10)
+        val source = "class Token" + line + "fun decide(): Boolean = true" + line
+        for (type in listOf("Nothing?", "Any?", "Token?", "Int?")) {
+            val invoke = "operator fun $type.invoke(): Any = 1"
+            val box = source + "class Box { $invoke }"
+            checkBooleanFallthrough(flag, box, receiver = "Box")
+            checkBooleanAssignment(flag, declarations = box)
+        }
+        checkBooleanFallthrough(flag, source + "operator fun Token?.invoke(): Any = 1")
+        checkBooleanAssignment(flag, declarations = source + "operator fun Any.invoke(): Any = 1")
+        checkBooleanAssignment(flag, declarations = source +
+            "operator fun Any?.invoke(n: Int): Any = n")
+    }
+
+    @Test
+    fun `given inner constructors then coverage requires concrete enclosing arguments`() {
+        for ((type, inner) in listOf(
+            "Outer<Int>.Item" to "inner class Item",
+            "Outer<List<Int>>.Item" to "inner class Item",
+            "Outer<Int>.Mid<Boolean>.Item" to "inner class Mid<U> { inner class Item }",
+            "Outer<Int>.Item<String>" to "inner class Item<U>",
+        )) {
+            val source = "class Outer<T> { $inner }" + Char(10)
+            val constructor = type.replace(".", "().") + "()"
+            for (direct in listOf(true, false)) {
+                val input = if (direct) constructor else "input"
+                val start = if (direct) "" else "val input = $constructor; "
+                for ((call, signature) in listOf(
+                    "Box() matches $input" to
+                        "class Box { infix fun matches(v: $type): Boolean = true }",
+                    "$input matches c" to "infix fun $type.matches(v: Boolean): Boolean = v",
+                )) {
+                    val flag = start + "val flag = $call"
+                    checkBooleanAssignment(flag, declarations = source + signature)
+                    checkBooleanFallthrough(flag.replaceFirst("Int", "*"),
+                        source + signature.replaceFirst("Int", "*"))
+                    checkBooleanFallthrough(flag, source + signature.replaceFirst("Int", "Long"))
+                }
             }
         }
     }
