@@ -308,6 +308,11 @@ private val providers = mapOf(
     "providesSdkState" to "state",
 )
 
+private typealias ReceiverChoices = Map<
+    org.jetbrains.kotlin.psi.KtExpression,
+    org.jetbrains.kotlin.psi.KtExpression,
+>
+
 internal class SdkAccessTest {
     private val lifetime = org.jetbrains.kotlin.com.intellij.openapi.util.Disposer.newDisposable()
 
@@ -973,7 +978,7 @@ internal class SdkAccessTest {
                     ) return false
                     if (!visiting.add(local)) return false
                     val values = local.initializer?.let { listOf(it) }
-                        ?: assignedValues(local, value, this)?.second
+                        ?: assignedValues(local, value, this)?.second?.mapNotNull { it.value }
                     val freshLocal = values != null && values.all { fresh(it, nonNull) }
                     visiting.remove(local)
                     return freshLocal
@@ -3618,10 +3623,7 @@ internal class SdkAccessTest {
     // alternatives distinct until a particular write is paired with a read.
     private data class ReceiverPath(
         val elements: List<org.jetbrains.kotlin.psi.KtElement> = emptyList(),
-        val choices: Map<
-            org.jetbrains.kotlin.psi.KtExpression,
-            org.jetbrains.kotlin.psi.KtExpression,
-        > = emptyMap(),
+        val choices: ReceiverChoices = emptyMap(),
     ) {
         operator fun plus(field: org.jetbrains.kotlin.psi.KtNamedDeclaration) =
             copy(elements = elements + field)
@@ -3661,7 +3663,7 @@ internal class SdkAccessTest {
     private fun variable(
         ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
         types: FeatureTypes,
-        visiting: Set<org.jetbrains.kotlin.psi.KtProperty> = emptySet(),
+        visiting: Set<org.jetbrains.kotlin.psi.KtElement> = emptySet(),
     ): Variable? {
         val receiver = ref.receiver
         if (receiver == null) {
@@ -3697,14 +3699,15 @@ internal class SdkAccessTest {
     private fun storedReceiver(
         expression: org.jetbrains.kotlin.psi.KtExpression,
         types: FeatureTypes,
-        visiting: Set<org.jetbrains.kotlin.psi.KtProperty> = emptySet(),
-        nonNull: Boolean = false,
+        visiting: Set<org.jetbrains.kotlin.psi.KtElement> = emptySet(),
+        safeSelector: Boolean = false,
+        nonNull: Boolean = safeSelector,
     ): StoredReceiver? {
         val value = expression.unwrapped()
         if (nonNull && org.jetbrains.kotlin.psi.KtPsiUtil.isNullConstant(value)) return noReceiver
         if (value is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS) {
             // The cast supplies a new static type, but writes still target the same instance.
-            val target = storedReceiver(value.left, types, visiting,
+            val target = storedReceiver(value.left, types, visiting, safeSelector,
                 nonNull || value.requiresNonNull(types))
             if (target == noReceiver) return noReceiver
             val type = userType(value.right)?.let(types::resolve) ?: return target
@@ -3715,7 +3718,7 @@ internal class SdkAccessTest {
         if (results != null) {
             return mergeReceivers(results.map {
                 val branch = it.expression ?: return null
-                storedReceiver(branch, types, visiting, it.nonNull)
+                storedReceiver(branch, types, visiting, safeSelector, it.nonNull)
                     ?.selectedBy(branch, value) ?: return null
             })
         }
@@ -3731,7 +3734,7 @@ internal class SdkAccessTest {
         }
         val ref = selector as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return null
         val binding = variable(ref, types, visiting) ?: return null
-        return storedReceiver(binding, types, visiting, ref, nonNull)
+        return storedReceiver(binding, types, visiting, ref, safeSelector, nonNull)
     }
 
     // Producing a result is stronger than executing a write. A try can write
@@ -3802,7 +3805,16 @@ internal class SdkAccessTest {
             // Follow only earlier immutable locals. Source order also bounds alias chains.
             if (local != null && local.isLocal && !local.isVar &&
                 local.textRange.endOffset <= value.textOffset
-            ) local.initializer?.let { return it.canYieldNull(write, types) }
+            ) {
+                local.initializer?.let { return it.canYieldNull(write, types) }
+                assignedValues(local, value, types)?.let { (_, paths) ->
+                    return paths.any { path ->
+                        path.choices.all { (selection, branch) ->
+                            selection.canSelect(branch, write, types)
+                        } && path.value?.canYieldNull(write, types) != false
+                    }
+                }
+            }
         }
         val results = resultsOf(value)
         if (results.isEmpty()) return inferType(value, types)?.nullable != false
@@ -3824,6 +3836,10 @@ internal class SdkAccessTest {
                 if (parent == selection) break
             }
         }
+        return withChoices(choices)
+    }
+
+    private fun StoredReceiver.withChoices(choices: ReceiverChoices): StoredReceiver {
         if (choices.isEmpty()) return this
         return copy(paths = paths.mapTo(mutableSetOf()) { it.copy(choices = it.choices + choices) })
     }
@@ -3840,6 +3856,8 @@ internal class SdkAccessTest {
     // Branches of a selection are handled separately, after its condition or subject.
     private fun org.jetbrains.kotlin.psi.KtExpression.eagerParts():
         List<org.jetbrains.kotlin.psi.KtExpression> = when (this) {
+        is org.jetbrains.kotlin.psi.KtReturnExpression -> listOfNotNull(returnedExpression)
+        is org.jetbrains.kotlin.psi.KtThrowExpression -> listOfNotNull(thrownExpression)
         is org.jetbrains.kotlin.psi.KtProperty -> listOfNotNull(initializer)
         is org.jetbrains.kotlin.psi.KtDestructuringDeclaration -> listOfNotNull(initializer)
         is org.jetbrains.kotlin.psi.KtUnaryExpression -> listOfNotNull(baseExpression)
@@ -3878,113 +3896,86 @@ internal class SdkAccessTest {
         else -> emptyList()
     }
 
-    // A null entry is a path still awaiting assignment. An exit has no such path.
+    // Trace the completed prefix at each level, stopping before the operand
+    // containing the use. The right side of a reassignment sees the old value.
     private fun assignedValues(
         field: org.jetbrains.kotlin.psi.KtProperty,
         use: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
         types: FeatureTypes,
-    ): Pair<org.jetbrains.kotlin.psi.KtExpression, List<org.jetbrains.kotlin.psi.KtExpression>>? {
+    ): Pair<org.jetbrains.kotlin.psi.KtExpression, Set<AssignmentPath>>? {
         val block = field.parent as? org.jetbrains.kotlin.psi.KtBlockExpression ?: return null
-        fun after(
-            statement: org.jetbrains.kotlin.psi.KtExpression?,
-            before: Set<org.jetbrains.kotlin.psi.KtExpression?>,
-        ): Set<org.jetbrains.kotlin.psi.KtExpression?> {
-            if (before.isEmpty() || statement == null) return before
-            val value = statement.unwrapped()
-            if (exits(value, types)) return emptySet()
-            val parts = value.eagerParts()
-            val completed = parts.fold(before) { paths, next -> after(next, paths) }
-            // An optional operand cannot establish definite initialization. For a
-            // var, both the skipped and evaluated paths can supply the next read.
-            if (field.isVar && parts.size == 1) {
-                val optional = when (value) {
-                    is org.jetbrains.kotlin.psi.KtSafeQualifiedExpression ->
-                        value.selectorExpression
-                    is org.jetbrains.kotlin.psi.KtBinaryExpression -> {
-                        val left = parts.single().unwrapped()
-                        when (value.operationToken) {
-                            org.jetbrains.kotlin.lexer.KtTokens.ANDAND ->
-                                value.right.takeUnless { left.text == "false" }
-                            org.jetbrains.kotlin.lexer.KtTokens.OROR ->
-                                value.right.takeUnless { left.text == "true" }
-                            else -> value.right.takeIf { left.canYieldNull(value, types) }
-                        }
-                    }
-                    else -> null
-                }
-                if (optional != null) return completed + after(optional, completed)
-            }
-            return when (value) {
-                is org.jetbrains.kotlin.psi.KtIfExpression,
-                is org.jetbrains.kotlin.psi.KtWhenExpression,
-                is org.jetbrains.kotlin.psi.KtTryExpression -> {
-                    val paths = resultsOf(value).flatMapTo(mutableSetOf()) { after(it, completed) }
-                    // Exhaustive exits were removed above. Keep unmatched paths
-                    // without discarding definite assignments in a subject when.
-                    if (value is org.jetbrains.kotlin.psi.KtWhenExpression &&
-                        value.elseExpression == null && (value.subjectExpression == null ||
-                            paths.isEmpty() || value.booleanCoverage(types) == false)
-                    ) paths.addAll(completed)
-                    paths
-                }
-                is org.jetbrains.kotlin.psi.KtBinaryExpression -> {
-                    val left = value.assignedName ?: return completed
-                    if (left.receiver != null || left.getReferencedName() != field.name ||
-                        types.valueBinding(left) != field
-                    ) return completed
-                    setOf(value.right)
-                }
-                else -> completed
-            }
-        }
-        // Walk from the declaration block down to the use. At each level only
-        // preceding operands are complete, never a sibling result or a later argument.
         val parents = use.parents.takeWhile { it != block }
             .filterIsInstance<org.jetbrains.kotlin.psi.KtExpression>().toList()
         var source = field.initializer
-        var values = setOf(source)
+        var paths = setOf(AssignmentPath(source))
+        fun advance(part: org.jetbrains.kotlin.psi.KtExpression, next: Set<AssignmentPath>) {
+            val continuing = next.filterTo(mutableSetOf()) { it.end == Completion.NEXT }
+            if (continuing != paths) source = part
+            paths = continuing
+        }
         for (parent in listOf(block) + parents.asReversed()) {
             for (part in parent.eagerParts()) {
                 if (part.textRange.contains(use.textRange)) break
                 if (part.textOffset <= field.textOffset) continue
-                val next = after(part, values)
-                if (next != values) source = part
-                values = next
+                advance(part, flow(part, paths, types, field))
+            }
+            when (parent) {
+                is org.jetbrains.kotlin.psi.KtWhenExpression ->
+                    if (parent.subjectExpression?.textRange?.contains(use.textRange) != true) {
+                        advance(parent, whenPaths(parent, paths, types, field, use))
+                    }
+                is org.jetbrains.kotlin.psi.KtTryExpression ->
+                    if (parent.catchClauses.any { it.textRange.contains(use.textRange) }) {
+                        val body = flow(parent.tryBlock, paths, types, field)
+                        advance(parent, handlerInput(body, paths))
+                    }
+                is org.jetbrains.kotlin.psi.KtDoWhileExpression ->
+                    if (parent.condition?.textRange?.contains(use.textRange) == true) {
+                        val body = flow(parent.body, paths, types, field)
+                        advance(parent, body.resume(Completion.Continue(parent)))
+                    }
             }
         }
-        if (values.isEmpty() || null in values) return null
-        return (source ?: return null) to values.filterNotNull()
+        if (paths.isEmpty() || paths.any { it.value == null }) return null
+        return (source ?: return null) to paths
     }
 
     private fun storedReceiver(
         binding: Variable,
         types: FeatureTypes,
-        visiting: Set<org.jetbrains.kotlin.psi.KtProperty>,
+        visiting: Set<org.jetbrains.kotlin.psi.KtElement>,
         use: org.jetbrains.kotlin.psi.KtNameReferenceExpression? = null,
+        safeSelector: Boolean = false,
         nonNull: Boolean = false,
     ): StoredReceiver {
         val field = binding.field
         val declared = (field as? org.jetbrains.kotlin.psi.KtCallableDeclaration)?.typeReference
         val type = userType(declared)?.let(types::resolve)
         val direct = StoredReceiver(type, binding.receivers.mapTo(mutableSetOf()) { it + field })
-        if (field !is org.jetbrains.kotlin.psi.KtProperty || field in visiting ||
+        if (field !is org.jetbrains.kotlin.psi.KtProperty ||
             field.hasDelegate() || field.getter != null
         ) return direct
-        val next = visiting + field
         val mutableLocal = field.isLocal && field.isVar && use != null &&
             use.parents.takeWhile { it != field.parent }.none {
                 it is org.jetbrains.kotlin.psi.KtFunction
             }
+        // The use identifies the declaration and the assignment state at its offset.
+        // Revisiting the same use is a cycle, but an earlier use can have another value.
+        val key = if (mutableLocal) use else field
+        if (key in visiting) return direct
+        val next = visiting + key
         val (initializer, values) = field.initializer?.takeUnless { mutableLocal }
-            ?.let { it to listOf(it) } ?: run {
+            ?.let { it to setOf(AssignmentPath(it)) } ?: run {
             if (!field.isLocal || use == null || field.isVar && !mutableLocal) return direct
             assignedValues(field, use, types) ?: return direct
         }
+        // A safe call tests the reaching mutable value itself. An assertion
+        // elsewhere in an initializer does not establish a stable mutable alias.
+        val required = nonNull && (!field.isVar || mutableLocal && safeSelector)
         val alternatives = values.map {
-            val target = storedReceiver(it, types, next, nonNull && !field.isVar)
-                ?: return direct
-            if (initializer.textRange.contains(it.textRange)) target.selectedBy(it, initializer)
-            else target
+            val value = it.value ?: return direct
+            storedReceiver(value, types, next, safeSelector, required)
+                ?.withChoices(it.choices) ?: return direct
         }
         val target = alternatives.singleOrNull() ?: mergeReceivers(alternatives) ?: return direct
         if (target == noReceiver) return noReceiver
@@ -4330,28 +4321,32 @@ internal class SdkAccessTest {
                 }?.right
             initial?.takeIf(types::isConstruction)?.textRange?.endOffset
         } else null
-        // A captured receiver can survive across calls or loop iterations.
-        fun repeatedScope(element: org.jetbrains.kotlin.com.intellij.psi.PsiElement) =
-            element.parents.takeWhile { it != scope }.lastOrNull {
+        // A for range runs once, even though its body can run many times.
+        fun repeatedScopes(element: org.jetbrains.kotlin.com.intellij.psi.PsiElement) =
+            element.parents.takeWhile { it != scope }.filter {
                 it is org.jetbrains.kotlin.psi.KtFunction ||
-                    it is org.jetbrains.kotlin.psi.KtLoopExpression
+                    it is org.jetbrains.kotlin.psi.KtLoopExpression &&
+                    (it !is org.jetbrains.kotlin.psi.KtForExpression ||
+                        it.body?.textRange?.contains(element.textRange) == true)
             }
-        val repeated = repeatedScope(write)
+        val repeated = repeatedScopes(write).toList()
         fun reachable(
             ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
             paths: Set<ReceiverPath>,
         ): Boolean {
             val matching = paths.filter { it.elements == receiver.elements }
             if (matching.isEmpty()) return false
-            if (repeated?.textRange?.contains(ref.textRange) == true) {
-                if (repeated !is org.jetbrains.kotlin.psi.KtLoopExpression ||
-                    canReachRead(write, ref, types, repeated)
+            val scopes = repeatedScopes(ref).toList()
+            val shared = scopes.filter { it in repeated }
+            for (boundary in shared) {
+                if (boundary !is org.jetbrains.kotlin.psi.KtLoopExpression ||
+                    canReachRead(write, ref, types, boundary)
                 ) return true
-                if (ref.textOffset < write.textOffset) return false
             }
-            if (ref.textOffset < write.textOffset) {
+            if (evaluatedBefore(ref, write)) {
+                if (shared.isNotEmpty()) return false
                 // Only order a fresh member's reads within the same init block.
-                return repeatedScope(ref) != null || !local &&
+                return scopes.isNotEmpty() || !local &&
                     (freshFrom == null || ref.textOffset < freshFrom ||
                         ref.constructionSite() != site)
             }
@@ -4373,9 +4368,23 @@ internal class SdkAccessTest {
             // Another selector on the same receiver can read the field internally.
             if (select == null) return@anyDescendantOfType false
             val base = it.receiver ?: return@anyDescendantOfType false
-            val paths = storedReceiver(base, types, nonNull = it.safeSelector)?.paths.orEmpty()
+            val paths = storedReceiver(base, types, safeSelector = it.safeSelector)?.paths.orEmpty()
             reachable(it, paths) && select(base)
         }
+    }
+
+    // At the first common binary expression, use the same operand order
+    // as assignment tracking. In particular, contains evaluates its receiver first.
+    private fun evaluatedBefore(
+        read: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+        write: org.jetbrains.kotlin.com.intellij.psi.PsiElement,
+    ): Boolean {
+        val common = read.parents.firstOrNull { it.textRange.contains(write.textRange) }
+        if (common is org.jetbrains.kotlin.psi.KtBinaryExpression) {
+            val parts = common.eagerParts()
+            if (parts.size == 2) return parts.first().textRange.contains(read.textRange)
+        }
+        return read.textOffset < write.textOffset
     }
 
     // Walk out to the first common ancestor. Both enclosing exits and completed
@@ -4386,22 +4395,29 @@ internal class SdkAccessTest {
         types: FeatureTypes,
         nextIteration: org.jetbrains.kotlin.psi.KtLoopExpression? = null,
     ): Boolean {
-        val normal = setOf(Completion.NEXT)
+        val normal = setOf<Completion>(Completion.NEXT)
         var paths = normal
         for (parent in write.parents) {
             val containsRead = nextIteration == null && parent.textRange.contains(read.textRange)
             when (parent) {
                 is org.jetbrains.kotlin.psi.KtFunction -> paths = normal
                 is org.jetbrains.kotlin.psi.KtLoopExpression -> {
-                    val testExits = parent is org.jetbrains.kotlin.psi.KtDoWhileExpression &&
-                        parent.body?.textRange?.contains(write.textRange) == true &&
-                        !containsRead && exits(parent.condition, types)
-                    if (parent == nextIteration) {
-                        return !testExits &&
-                            (Completion.NEXT in paths || Completion.CONTINUE in paths)
+                    val continuing = Completion.Continue(parent)
+                    val leaving = Completion.Break(parent)
+                    if (continuing in paths) paths = paths - continuing + normal
+                    if (parent is org.jetbrains.kotlin.psi.KtDoWhileExpression &&
+                        parent.body?.textRange?.contains(write.textRange) == true
+                    ) {
+                        // A break skips the condition altogether.
+                        if (containsRead) return Completion.NEXT in paths
+                        paths = paths.then { completions(parent.condition, types) }
                     }
-                    if (testExits && Completion.BREAK !in paths) paths = setOf(Completion.EXIT)
-                    else if (paths.any { it != Completion.EXIT }) paths = normal
+                    if (parent == nextIteration) {
+                        return Completion.NEXT in paths &&
+                            (parent !is org.jetbrains.kotlin.psi.KtWhileExpressionBase ||
+                                parent.condition?.unwrapped()?.text != "false")
+                    }
+                    if (leaving in paths) paths = paths - leaving + normal
                 }
                 is org.jetbrains.kotlin.psi.KtBlockExpression -> {
                     for (statement in parent.statements) {
@@ -4485,9 +4501,22 @@ internal class SdkAccessTest {
         return "true" in literals && "false" in literals && (!nullable || "null" in literals)
     }
 
-    // A break or continue stops this block, but only a function exit also
-    // stops the enclosing loop. Keep mixed outcomes until that boundary.
-    private enum class Completion { NEXT, BREAK, CONTINUE, EXIT }
+    private sealed interface Completion {
+        data object NEXT : Completion
+        data object RETURN : Completion
+        data object THROW : Completion
+        data class Break(val loop: org.jetbrains.kotlin.psi.KtLoopExpression?) : Completion
+        data class Continue(val loop: org.jetbrains.kotlin.psi.KtLoopExpression?) : Completion
+    }
+
+    private fun org.jetbrains.kotlin.psi.KtExpressionWithLabel.targetLoop():
+        org.jetbrains.kotlin.psi.KtLoopExpression? {
+        val label = getLabelName()
+        return parents.filterIsInstance<org.jetbrains.kotlin.psi.KtLoopExpression>().firstOrNull {
+            label == null || (it.parent as? org.jetbrains.kotlin.psi.KtLabeledExpression)
+                ?.getLabelName() == label
+        }
+    }
 
     private fun Set<Completion>.then(next: () -> Set<Completion>) =
         if (Completion.NEXT in this) this - Completion.NEXT + next() else this
@@ -4500,52 +4529,166 @@ internal class SdkAccessTest {
     private fun completions(
         expression: org.jetbrains.kotlin.psi.KtExpression?,
         types: FeatureTypes,
-    ): Set<Completion> {
-        val normal = setOf(Completion.NEXT)
-        val value = expression?.unwrapped() ?: return normal
-        fun outcomes(part: org.jetbrains.kotlin.psi.KtExpression?) = completions(part, types)
-        fun alternatives() = resultsOf(value).flatMapTo(mutableSetOf(), ::outcomes)
-        return when (value) {
-            is org.jetbrains.kotlin.psi.KtReturnExpression,
-            is org.jetbrains.kotlin.psi.KtThrowExpression -> setOf(Completion.EXIT)
-            is org.jetbrains.kotlin.psi.KtBreakExpression -> setOf(Completion.BREAK)
-            is org.jetbrains.kotlin.psi.KtContinueExpression -> setOf(Completion.CONTINUE)
-            is org.jetbrains.kotlin.psi.KtDoWhileExpression -> {
-                val body = outcomes(value.body)
-                val condition = if (Completion.NEXT in body || Completion.CONTINUE in body) {
-                    outcomes(value.condition)
-                } else emptySet()
-                val exits = body - Completion.NEXT - Completion.CONTINUE
-                if (Completion.BREAK in exits) (exits - Completion.BREAK) + normal + condition
-                else exits + condition
-            }
-            is org.jetbrains.kotlin.psi.KtIfExpression ->
-                outcomes(value.condition).then { alternatives() }
-            is org.jetbrains.kotlin.psi.KtWhenExpression -> {
-                var pending = outcomes(value.subjectExpression)
-                val results = mutableSetOf<Completion>()
-                for (entry in value.entries) {
-                    val test = when (val first = entry.conditions.firstOrNull()) {
-                        is org.jetbrains.kotlin.psi.KtWhenConditionWithExpression ->
-                            first.expression
-                        is org.jetbrains.kotlin.psi.KtWhenConditionInRange -> first.rangeExpression
-                        else -> null
-                    }
-                    pending = pending.then { outcomes(test) }
-                    results += pending.then { outcomes(entry.guard?.getExpression()) }
-                        .then { outcomes(entry.expression) }
-                }
-                if (value.elseExpression == null && value.booleanCoverage(types) != true) {
-                    results += pending
-                }
-                results
-            }
-            is org.jetbrains.kotlin.psi.KtTryExpression ->
-                outcomes(value.finallyBlock?.finalExpression).then { alternatives() }
-            else -> value.eagerParts().fold(normal) { paths, part ->
-                paths.then { outcomes(part) }
+    ) = flow(expression, setOf(AssignmentPath()), types, null).mapTo(mutableSetOf()) { it.end }
+
+    // A null value means no assignment yet. Keep the value on abrupt paths
+    // until the matching loop or handler decides where evaluation resumes.
+    private data class AssignmentPath(
+        val value: org.jetbrains.kotlin.psi.KtExpression? = null,
+        val choices: ReceiverChoices = emptyMap(),
+        val end: Completion = Completion.NEXT,
+    )
+
+    private fun Set<AssignmentPath>.resume(end: Completion) = mapTo(mutableSetOf()) {
+        if (it.end == end) it.copy(end = Completion.NEXT) else it
+    }
+
+    private fun handlerInput(body: Set<AssignmentPath>, before: Set<AssignmentPath>) =
+        body.filterTo(mutableSetOf()) { it.end == Completion.THROW }
+            .resume(Completion.THROW).ifEmpty { before }
+
+    // Only distinguish branches that change the reaching states. This also
+    // constrains an unchanged alias on the implicit, unmatched branch.
+    private fun mergePaths(
+        selection: org.jetbrains.kotlin.psi.KtExpression,
+        branches: List<Pair<org.jetbrains.kotlin.psi.KtExpression?, Set<AssignmentPath>>>,
+        field: org.jetbrains.kotlin.psi.KtProperty?,
+    ): Set<AssignmentPath> {
+        if (branches.isEmpty()) return emptySet()
+        val first = branches.first().second
+        if (branches.all { it.second == first }) return first
+        return branches.flatMapTo(mutableSetOf()) { (branch, paths) ->
+            if (field == null) paths else paths.map {
+                it.copy(choices = it.choices + (selection to (branch ?: selection)))
             }
         }
+    }
+
+    // A failed condition supplies the next test. A match goes directly to
+    // its guard and result, skipping the remaining comma-separated tests.
+    private fun whenPaths(
+        value: org.jetbrains.kotlin.psi.KtWhenExpression,
+        input: Set<AssignmentPath>,
+        types: FeatureTypes,
+        field: org.jetbrains.kotlin.psi.KtProperty?,
+        use: org.jetbrains.kotlin.psi.KtNameReferenceExpression? = null,
+    ): Set<AssignmentPath> {
+        var pending = input
+        val branches = mutableListOf<Pair<org.jetbrains.kotlin.psi.KtExpression?, Set<AssignmentPath>>>()
+        for (entry in value.entries) {
+            var matched = if (entry.isElse) pending else emptySet()
+            for (condition in entry.conditions) {
+                if (use != null && condition.textRange.contains(use.textRange)) return pending
+                val test = when (condition) {
+                    is org.jetbrains.kotlin.psi.KtWhenConditionWithExpression -> condition.expression
+                    is org.jetbrains.kotlin.psi.KtWhenConditionInRange -> condition.rangeExpression
+                    else -> null
+                }
+                pending = flow(test, pending, types, field)
+                matched = matched + pending
+            }
+            val guard = entry.guard?.getExpression()
+            if (guard != null) {
+                if (use != null && guard.textRange.contains(use.textRange)) return matched
+                matched = flow(guard, matched, types, field)
+                pending = pending + matched
+            }
+            if (use != null) {
+                if (entry.textRange.contains(use.textRange)) return matched
+            } else {
+                branches += entry.expression to flow(entry.expression, matched, types, field)
+            }
+        }
+        if (value.elseExpression == null && value.booleanCoverage(types) != true) {
+            branches += null to pending
+        }
+        return mergePaths(value, branches, field)
+    }
+
+    private fun org.jetbrains.kotlin.psi.KtExpression.optionalPart(types: FeatureTypes):
+        org.jetbrains.kotlin.psi.KtExpression? {
+        if (this is org.jetbrains.kotlin.psi.KtSafeQualifiedExpression) return selectorExpression
+        if (this !is org.jetbrains.kotlin.psi.KtBinaryExpression) return null
+        val first = left?.unwrapped() ?: return null
+        return when (operationToken) {
+            org.jetbrains.kotlin.lexer.KtTokens.ANDAND -> right.takeUnless { first.text == "false" }
+            org.jetbrains.kotlin.lexer.KtTokens.OROR -> right.takeUnless { first.text == "true" }
+            org.jetbrains.kotlin.lexer.KtTokens.ELVIS -> right.takeIf { first.canYieldNull(this, types) }
+            org.jetbrains.kotlin.lexer.KtTokens.EQ -> right
+            else -> null
+        }
+    }
+
+    // Compute completions and reaching assignments in the same evaluation order.
+    // With no field, equal completions collapse regardless of receiver identity.
+    private fun flow(
+        expression: org.jetbrains.kotlin.psi.KtExpression?,
+        before: Set<AssignmentPath>,
+        types: FeatureTypes,
+        field: org.jetbrains.kotlin.psi.KtProperty?,
+    ): Set<AssignmentPath> {
+        val value = expression?.unwrapped() ?: return before
+        val input: Set<AssignmentPath> = before.filterTo(mutableSetOf()) { it.end == Completion.NEXT }
+        if (input.isEmpty()) return before
+        fun after(part: org.jetbrains.kotlin.psi.KtExpression?, paths: Set<AssignmentPath>) =
+            flow(part, paths, types, field)
+        val parts = value.eagerParts()
+        val completed = parts.fold(input) { paths, part -> after(part, paths) }
+        fun finish(end: Completion) = completed.map {
+            if (it.end == Completion.NEXT) it.copy(end = end) else it
+        }
+        val next = when (value) {
+            is org.jetbrains.kotlin.psi.KtReturnExpression -> finish(Completion.RETURN)
+            is org.jetbrains.kotlin.psi.KtThrowExpression -> finish(Completion.THROW)
+            is org.jetbrains.kotlin.psi.KtBreakExpression -> finish(Completion.Break(value.targetLoop()))
+            is org.jetbrains.kotlin.psi.KtContinueExpression ->
+                finish(Completion.Continue(value.targetLoop()))
+            is org.jetbrains.kotlin.psi.KtIfExpression ->
+                mergePaths(value, resultsOf(value).map { it to after(it, completed) }, field)
+            is org.jetbrains.kotlin.psi.KtWhenExpression -> whenPaths(value, completed, types, field)
+            is org.jetbrains.kotlin.psi.KtTryExpression -> {
+                val body = after(value.tryBlock, input)
+                val handler = handlerInput(body, input)
+                val branches = listOf(value.tryBlock to body) + value.catchClauses.map {
+                    it.catchBody to after(it.catchBody, handler)
+                }
+                val paths = mergePaths(value, branches, field)
+                val final = value.finallyBlock?.finalExpression?.let { completions(it, types) }
+                if (final == null) paths else paths.flatMap { path ->
+                    final.map {
+                        if (it == Completion.NEXT) path else path.copy(end = it)
+                    }
+                }
+            }
+            is org.jetbrains.kotlin.psi.KtLoopExpression -> {
+                val condition = (value as? org.jetbrains.kotlin.psi.KtWhileExpressionBase)
+                    ?.condition?.unwrapped()?.text
+                val body = if (value is org.jetbrains.kotlin.psi.KtWhileExpression &&
+                    condition == "false"
+                ) emptySet() else after(value.body, completed).resume(Completion.Continue(value))
+                // A do body is mandatory. Other loops can also finish before
+                // the first iteration, unless the test is literally true.
+                val tested = when {
+                    value is org.jetbrains.kotlin.psi.KtDoWhileExpression ->
+                        after(value.condition, body)
+                    condition == "true" -> body
+                    else -> completed + body
+                }
+                tested.resume(Completion.Break(value))
+            }
+            else -> {
+                val optional = if (parts.size == 1) value.optionalPart(types) else null
+                val left = (value as? org.jetbrains.kotlin.psi.KtBinaryExpression)?.assignedName
+                when {
+                    optional != null -> completed + after(optional, completed)
+                    field != null && left != null && left.receiver == null &&
+                        left.getReferencedName() == field.name && types.valueBinding(left) == field ->
+                        completed.map { if (it.end == Completion.NEXT) AssignmentPath(value.right) else it }
+                    else -> completed
+                }
+            }
+        }
+        return before - input + next
     }
 
     // A leaf has no selection (null). A selection with only exits or eliminated
@@ -7268,6 +7411,203 @@ internal class SdkAccessTest {
         expectAllowed(allowed(file, source.replace("[0]", "")), body)
         if (guarded) assertFalse(allowed(file, source), body)
         else expectAllowed(allowed(file, source), body)
+    }
+
+    @Test
+    fun `given nested loops then each reachable iteration can observe a previous write`() {
+        val start = "for (j in other.items) { for (i in other.items) { " +
+            "println(a.selected.items[0]); a.selected = model.uiState.value"
+        for (exit in listOf("return", "break", "throw Exception()")) {
+            checkReceiverRead("$start }; $exit }")
+            checkReceiverRead("$start; break }; $exit }", guarded = false)
+        }
+        checkReceiverRead("$start; break } }")
+    }
+
+    @Test
+    fun `given conditional operands then abrupt paths survive following statements`() {
+        val write = "a.selected = model.uiState.value"
+        val read = "println(a.selected.items[0])"
+        for (op in listOf("maybe ?:", "c &&", "c ||")) {
+            checkReceiverRead("while (b) { $write; $op break; return }; $read")
+            checkReceiverRead("while (b) { $read; $write; $op continue; return }")
+            checkReceiverRead("while (b) { $write; $op return; return }; $read", guarded = false)
+            checkReceiverRead("while (b) { $write; $op throw Exception(); return }; $read",
+                guarded = false)
+        }
+        for (op in listOf("false &&", "true ||", "true ?:")) {
+            checkReceiverRead("while (b) { $write; $op break; return }; $read", guarded = false)
+        }
+    }
+
+    @Test
+    fun `given reassignment then the right operand uses the previous receiver`() {
+        val start = "var h = a; h.selected = model.uiState.value"
+        val read = "println(h.selected.items[0])"
+        for (update in listOf(
+            "h = h", "h = if (b) h else Holder(other)", "h = h; h = h",
+            "val save = h; h = Holder(other); h = save",
+        )) {
+            checkReceiverRead("$start; $update; $read")
+            checkReceiverRead("$start; h = Holder(other); $update; $read", guarded = false)
+        }
+    }
+
+    @Test
+    fun `given a nonexhaustive subject then an unmatched receiver survives`() {
+        val start = "var h = Holder(other); h.selected = model.uiState.value; " +
+            "val n: Int = other.items.size; "
+        val read = "println(h.selected.items[0])"
+        checkReceiverRead("${start}when (n) { 1 -> h = Holder(other) }; $read")
+        checkReceiverRead("${start}when (n) { 1 -> h = Holder(other); else -> return }; $read",
+            guarded = false)
+        checkReceiverRead("${start}when (b) { true, false -> h = Holder(other) }; $read",
+            guarded = false)
+    }
+
+    @Test
+    fun `given an unchanged alias then it survives only on compatible branches`() {
+        val change = "{ a.selected = model.uiState.value; h = Holder(other) }"
+        for (choice in listOf(
+            "if (b) $change", "if (b) $change else println(c)",
+            "when (other.items.size) { 1 -> $change }", "when { b -> $change; else -> Unit }",
+        )) {
+            val body = "var h = a; $choice; println(h.selected.items[0])"
+            checkReceiverRead(body, guarded = false)
+            checkReceiverRead(body.replace("; h = Holder(other)", ""))
+        }
+    }
+
+    @Test
+    fun `given ordered when conditions then assignments reach only subsequent evaluations`() {
+        val write = "a.selected = model.uiState.value"
+        val test = "(if (b) { h = a; true } else { h = a; false })"
+        val read = "println(h.selected.items[0])"
+        for (body in listOf(
+            "when { $test -> println(b); else -> println(c) }; $read",
+            "when { $test -> $read; else -> println(c) }",
+            "when { $test -> Unit; c -> $read }",
+            "when { $test -> Unit; ($read == Unit) -> Unit }",
+        )) {
+            checkReceiverRead("$write; val h: Holder; $body")
+            val fresh = body.replace("h = a", "h = Holder(other)")
+            checkReceiverRead("$write; var h = a; $fresh", guarded = false)
+        }
+        checkReceiverRead("$write; var h = Holder(other); when { c -> $read; $test -> Unit }",
+            guarded = false)
+    }
+
+    @Test
+    fun `given loop assignments then mandatory bodies and break paths supply later reads`() {
+        val write = "a.selected = model.uiState.value"
+        val read = "println(h.selected.items[0])"
+        for (body in listOf("h = a", "h = a; break", "h = a; continue")) {
+            val loop = "do { $body } while (false)"
+            checkReceiverRead("$write; val h: Holder; $loop; $read")
+            val fresh = loop.replace("h = a", "h = Holder(other)")
+            checkReceiverRead("$write; var h = a; $fresh; $read", guarded = false)
+        }
+        for (loop in listOf("while (b)", "for (i in other.items)")) {
+            val start = "$write; var h = Holder(other); $loop"
+            checkReceiverRead("$start { h = a; break }; $read")
+            checkReceiverRead("$start { h = a; return }; $read", guarded = false)
+            checkReceiverRead("$write; var h = a; $loop { h = Holder(other); break }; $read")
+        }
+        checkReceiverRead("$write; var h = a; while (true) { h = Holder(other); break }; $read",
+            guarded = false)
+        checkReceiverRead("$write; var h = Holder(other); while (false) { h = a }; $read",
+            guarded = false)
+    }
+
+    @Test
+    fun `given an explicit throw then its assignments reach the handler`() {
+        val write = "a.selected = model.uiState.value"
+        val read = "println(h.selected.items[0])"
+        for (exit in listOf("throw Exception()", "if (b) throw Exception() else return",
+            "maybe ?: throw Exception(); return")) {
+            val handler = "try { h = a; $exit } catch (e: Exception) { $read }"
+            checkReceiverRead("$write; var h = Holder(other); $handler")
+            val fresh = handler.replace("h = a", "h = Holder(other)")
+            checkReceiverRead("$write; var h = a; $fresh", guarded = false)
+        }
+        checkReceiverRead("$write; var h = Holder(other); try { if (b) throw Exception(); " +
+            "h = a } catch (e: Exception) { $read }", guarded = false)
+    }
+
+    @Test
+    fun `given nullable mutable receivers then safe selectors follow non-null assignments`() {
+        for (value in listOf("if (b) a else null", "null; h = a", "null; if (b) h = a")) {
+            val alias = "var h: Holder? = $value"
+            for (body in listOf(
+                "h?.selected = model.uiState.value; println(a.selected.items[0])",
+                "a.selected = model.uiState.value; println(h?.selected?.items!![0])",
+            )) {
+                checkReceiverRead("$alias; $body")
+                val fresh = alias.replace(" a", " Holder(other)")
+                checkReceiverRead("$fresh; $body", guarded = false)
+            }
+        }
+    }
+
+    @Test
+    fun `given membership then the range is evaluated before the element`() {
+        val write = "a.selected = model.uiState.value"
+        val read = "a.selected.items[0]"
+        for (op in listOf("in", "!in")) {
+            checkReceiverRead("$read $op (if (b) { $write; other.items } else other.items)")
+            checkReceiverRead("(if (b) { $write; 1 } else 0) $op ($read..10)", guarded = false)
+            val start = "$write; var h = Holder(other); "
+            val element = "h.selected.items[0]"
+            checkReceiverRead("$start$element $op (if (b) { h = a; other.items } else other.items)")
+            checkReceiverRead("${start}(if (b) { h = a; 1 } else 0) $op ($element..10)",
+                guarded = false)
+        }
+    }
+
+    @Test
+    fun `given a separately assigned val then Elvis requires a compatible null result`() {
+        val write = "a.selected = model.uiState.value"
+        val end = "val h = x ?: a; println(h.selected.items[0])"
+        val start = "val x: Holder?"
+        checkReceiverRead("$start; x = if (b) { $write; Holder(other) } else null; $end",
+            guarded = false)
+        checkReceiverRead("$start; x = if (b) { $write; null } else Holder(other); $end")
+        checkReceiverRead("$start; if (b) { $write; x = Holder(other) } else x = null; $end",
+            guarded = false)
+        checkReceiverRead("$start; if (b) { $write; x = null } else x = Holder(other); $end")
+    }
+
+    @Test
+    fun `given a for range then only the body repeats`() {
+        val write = "a.selected = model.uiState.value"
+        val read = "a.selected.items[0]"
+        checkReceiverRead("for (i in $read..10) { $write }", guarded = false)
+        checkReceiverRead("$write; for (i in $read..10) { println(i) }")
+        checkReceiverRead("for (i in other.items) { println($read); $write }")
+        checkReceiverRead("while (b) { for (i in $read..10) { $write } }")
+    }
+
+    @Test
+    fun `given a do loop then break skips its condition and continue reaches it`() {
+        val write = "a.selected = model.uiState.value"
+        val test = "a.selected.items[0] > 0"
+        checkReceiverRead("do { if (b) { $write; break } } while ($test)", guarded = false)
+        checkReceiverRead("do { if (b) { $write; continue } } while ($test)")
+        checkReceiverRead("do { if (b) { $write } } while ($test)")
+    }
+
+    @Test
+    fun `given labeled transfers then only the target loop consumes them`() {
+        val start = "outer@ for (i in other.items) { for (j in other.items) { " +
+            "a.selected = model.uiState.value"
+        val read = "println(a.selected.items[0])"
+        for (jump in listOf("break", "continue")) {
+            checkReceiverRead("$start; $jump@outer }; $read; break }", guarded = jump == "continue")
+            checkReceiverRead("$start; $jump }; $read; break }")
+            checkReceiverRead("$start; $jump@outer } }; $read")
+        }
+        val once = "outer@ do { for (j in other.items) { a.selected = model.uiState.value"
+        checkReceiverRead("$once; continue@outer }; $read } while (false)", guarded = false)
     }
 
     @Test
