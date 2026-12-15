@@ -4015,7 +4015,11 @@ internal class SdkAccessTest {
         val required = nonNull && (!field.isVar || mutableLocal && directCheck)
         val alternatives = values.map {
             val value = it.value ?: return direct
-            val copy = value.unwrapped() is org.jetbrains.kotlin.psi.KtNameReferenceExpression
+            var source = value.unwrapped()
+            while (source is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS) {
+                source = source.left.unwrapped()
+            }
+            val copy = source is org.jetbrains.kotlin.psi.KtNameReferenceExpression
             storedReceiver(value, types, next, directCheck = required && copy, nonNull = required)
                 ?.withChoices(it.choices) ?: return direct
         }
@@ -4555,7 +4559,13 @@ internal class SdkAccessTest {
             subject is org.jetbrains.kotlin.psi.KtNameReferenceExpression -> {
                 val binding = types.valueBinding(subject)
                     as? org.jetbrains.kotlin.psi.KtCallableDeclaration
-                declaredType(binding?.typeReference, types)
+                if (binding is org.jetbrains.kotlin.psi.KtProperty && !binding.isVar &&
+                    binding.typeReference == null
+                ) {
+                    val source = binding.initializer?.unwrapped()
+                        as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
+                    inferType(source, types)
+                } else declaredType(binding?.typeReference, types)
             }
             subject is org.jetbrains.kotlin.psi.KtUnaryExpression ||
                 subject is org.jetbrains.kotlin.psi.KtBinaryExpression ||
@@ -4640,6 +4650,11 @@ internal class SdkAccessTest {
         }
     }
 
+    private fun String.exceptionIdentity() = when (substringBeforeLast('.', "")) {
+        "kotlin", "java.lang" -> substringAfterLast('.')
+        else -> this
+    }
+
     // Route explicit throws once, in catch order. A handler's own exits
     // are outputs of this try and cannot be caught by a sibling handler.
     private fun catchPaths(
@@ -4653,21 +4668,23 @@ internal class SdkAccessTest {
         val remaining = body.toMutableSet()
         val implicit = body.none { it.end is Completion.Throw }
         val handlers = value.catchClauses.map { clause ->
-            val caught = userType(clause.catchParameter?.typeReference)?.let(types::resolve)
+            val handler = userType(clause.catchParameter?.typeReference)?.let(types::resolve)
+            val caught = handler?.exceptionIdentity()
             val input = if (implicit) before else buildSet {
                 // A possible match enters this handler and remains available
                 // to later clauses. Only a definite match consumes the throw.
                 val pending = remaining.iterator()
                 while (pending.hasNext()) {
                     val path = pending.next()
-                    val type = (path.end as? Completion.Throw ?: continue).type
+                    val thrown = (path.end as? Completion.Throw ?: continue).type
+                    val type = thrown?.exceptionIdentity()
                     val matches = when (caught) {
-                        "Throwable", "kotlin.Throwable", "java.lang.Throwable" -> true
+                        "Throwable" -> true
                         null -> false
-                        else -> type != null && types.subtype(type, caught)
+                        else -> type == caught || thrown != null && types.subtype(thrown, handler)
                     }
                     if (matches) pending.remove()
-                    else if (types.declaration(type) != null ||
+                    else if (types.declaration(thrown) != null ||
                         type == "Exception" && caught == "Error" ||
                         type == "Error" && caught == "Exception"
                     ) continue
@@ -4869,10 +4886,10 @@ internal class SdkAccessTest {
                 val paths = catchPaths(value, body, input, types, field)
                 val final = value.finallyBlock?.finalExpression
                 if (final == null) paths else paths.flatMap { path ->
-                    // Finally can replace a var, but supplies no result for a val.
-                    // Normal completion resumes the pending transfer with updated values.
+                    // Finally assignments survive normal completion, but the block
+                    // never supplies the result of the try expression.
                     val entry = setOf(path.copy(end = Completion.NEXT))
-                    flow(final, entry, types, field?.takeIf { it.isVar }).map {
+                    after(final, entry).map {
                         if (it.end == Completion.NEXT) it.copy(end = path.end) else it
                     }
                 }
@@ -7550,6 +7567,7 @@ internal class SdkAccessTest {
             "when (b) { true -> $branch; else -> { h = z; Unit } }",
             "try { h = a } catch (e: Exception) { return }",
             "try { throw Exception() } catch (e: Exception) $branch finally { println(b) }",
+            "try { println(b) } finally { h = a }",
             "if (b) { if (b) $branch else return; Unit } else throw Exception()",
         )) {
             assertFalse(accepts("$write; $assign; $read"), assign)
@@ -7560,7 +7578,6 @@ internal class SdkAccessTest {
             "if (b) { h = a; return } else { h = z; Unit }",
             "if (b) { val h: Holder; h = a; Unit }; h = z",
             "try { h = z } finally { val h: Holder; h = a }",
-            "try { println(b) } finally { h = a }",
         )) expectAllowed(accepts("$write; $assign; $read"), assign)
     }
 
@@ -7620,6 +7637,72 @@ internal class SdkAccessTest {
         expectAllowed(allowed(file, source.replace("[0]", "")), body)
         if (guarded) assertFalse(allowed(file, source), body)
         else expectAllowed(allowed(file, source), body)
+    }
+
+    @Test
+    fun `given a nullable cast then a copy checks its source before reassignment`() {
+        val start = "var h: Holder? = if (b) a else null"
+        for (cast in listOf(
+            "h as Holder?", "h as? Holder", "((h) as Holder?)", "((h) as? Holder)",
+        )) {
+            for (body in listOf(
+                "x?.selected = model.uiState.value; println(a.selected.items[0])",
+                "a.selected = model.uiState.value; println(x?.selected?.items!![0])",
+            )) {
+                checkReceiverRead("$start; val x = $cast; $body")
+                checkReceiverRead("$start; val x = $cast; h = null; $body")
+                checkReceiverRead("$start; h = Holder(other); val x = $cast; h = a; $body",
+                    guarded = false)
+            }
+        }
+    }
+
+    @Test
+    fun `given qualified exceptions then handlers keep distinct receiver assignments`() {
+        val start = "a.selected = model.uiState.value; var h = Holder(other)"
+        val read = "println(h.selected.items[0])"
+        for (prefix in listOf("kotlin", "java.lang")) {
+            val choice = "if (b) { h = Holder(other); $prefix.Exception() } " +
+                "else { h = a; $prefix.Error() }"
+            val body = "$start; try { throw $choice }"
+            checkReceiverRead("$body catch (e: $prefix.Exception) { $read } " +
+                "catch (t: Throwable) { Unit }", guarded = false)
+            checkReceiverRead("$body catch (e: Exception) { Unit } " +
+                "catch (t: $prefix.Throwable) { $read }")
+            checkReceiverRead("$body catch (e: Error) { $read } catch (t: Throwable) { Unit }")
+            checkReceiverRead("$body catch (e: $prefix.Error) {} catch (t: Throwable) { $read }",
+                guarded = false)
+            checkReceiverRead("$start; try { h = a; throw $prefix.RuntimeException() } " +
+                "catch (e: RuntimeException) {} catch (t: Throwable) { $read }", guarded = false)
+            checkReceiverRead("$start; try { h = a; throw IllegalStateException() } " +
+                "catch (e: $prefix.IllegalStateException) {} catch (t: Throwable) { $read }",
+                guarded = false)
+        }
+    }
+
+    @Test
+    fun `given a val initialized in finally then only its assignment supplies the receiver`() {
+        val start = "a.selected = model.uiState.value; val h: Holder"
+        val read = "println(h.selected.items[0])"
+        checkReceiverRead("$start; try { println(b) } finally { h = a; println(c) }; $read")
+        checkReceiverRead("$start; try { println(b) } finally { h = Holder(other); a }; $read",
+            guarded = false)
+        checkReceiverRead("$start; val z = try { Holder(other) } finally { h = a }; " +
+            "println(z.selected.items[0])", guarded = false)
+    }
+
+    @Test
+    fun `given an inferred Boolean alias then coverage respects nullability`() {
+        val start = "a.selected = model.uiState.value; val h: Holder"
+        val read = "println(h.selected.items[0])"
+        val branch = "when (flag) { true -> h = a; false -> h = a }"
+        checkReceiverRead("$start; val flag = b; $branch; $read")
+        checkReceiverRead("$start; val flag = b; " +
+            branch.replace("h = a", "h = Holder(other)") + "; $read", guarded = false)
+        checkReceiverRead("$start; val flag = maybe; " +
+            "when (flag) { true, false -> return }; h = a; $read")
+        checkReceiverRead("$start; val flag = maybe; " +
+            "when (flag) { true, false -> h = a; null -> return }; $read")
     }
 
     @Test
