@@ -477,6 +477,37 @@ and testable (blueprint §4.1 `specifications`; business-validation rule [exampl
 """
 example = """
 // android/sdk/entry/domain/src/main/kotlin/{project_package_path}/sdk/entry/domain/specifications/RunMayStartSpec.kt
+/*
+# Entry Specification: RunMayStartSpec
+RunMayStartSpec defines the entry module's rule for starting a run. A host conflict takes
+priority over a missing permission, even when the snapshot lists that permission first. Only a
+candidate that passes both checks can be refused for missing consent. RunGateService uses the
+permission part of the rule before asking the consent gate for the outstanding purposes. It can
+then present all the facts together for a final decision. Both evaluations use the same
+permission order and snapshot. The specification operates on domain values and never reads live
+device state.
+
+## Provides
+- RunMayStartSpec takes the ordered set of permissions required for the installation.
+- isSatisfiedBy answers whether the complete candidate passes every check.
+- whyNot identifies the first refusal for a complete candidate.
+- permissionRefusal evaluates the host and permission checks before a consent read.
+
+## Architecture Layer: domain
+## Bounded Context: entry
+## Gradle Project: :sdk:entry:domain
+## Team: {team}
+
+Created_on: 15th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+
 package {project_package}.sdk.entry.domain.specifications
 
 import {project_package}.sdk.entry.domain.errors.EntryError
@@ -486,16 +517,226 @@ import {project_package}.sdk.kernel.models.types.enums.PermissionState
 import {project_package}.sdk.shared.gate.domain.models.valueobjects.HostConflict
 import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSnapshot
 
-/** Evaluates the complete run gate using the same ordered permissions as the live probe. */
+/**
+ * Evaluates run eligibility from a single set of domain facts.
+ *
+ * Purpose: RunMayStartSpec gives the entry service one rule for deciding whether a run may proceed
+ * and which refusal to report when it cannot. The service supplies the ordered permission set used
+ * by its live probe. The specification can reject a conflicting host or a missing grant without
+ * requiring the service to fetch consent first. With a complete input it also reports every
+ * missing purpose together so a caller can address them in one decision. A caller interested only
+ * in eligibility can ask for a Boolean and receive the same answer as a caller inspecting the
+ * refusal.
+ *
+ * Business Rules:
+ * - An explicit host conflict takes priority over any state in the snapshot.
+ * - A conflict on any required permission takes priority over missing grants.
+ * - Every required permission must be granted and every required purpose covered by consent.
+ *
+ * Evaluation Criteria:
+ * - Check the supplied host first, then scan all required states for a conflicting host.
+ * - Find the first missing grant in probe order before inspecting the missing purposes.
+ *
+ * Usage Context:
+ * - RunGateService checks device access before reading consent and then supplies both results for
+ *   the complete run decision.
+ *
+ * Composability: The complete evaluation reuses permissionRefusal and adds the consent clause only
+ * when the device checks pass.
+ *
+ * Properties:
+ * - The required set defines the probe order. Its contents and iteration order must remain stable
+ *   across evaluations.
+ *
+ * Threading: Any thread may evaluate stable inputs because the specification keeps no mutable
+ * evaluation state.
+ *
+ * Created_on: 15th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 @OptIn({Project}InternalApi::class)
-public class RunMayStartSpec(private val required: Set<PermissionKind>) {
+public class RunMayStartSpec(
+    /** Probe order used by permissionRefusal to select the first missing grant. */
+    private val required: Set<PermissionKind>
+) {
+    /**
+     * Reports whether a complete candidate passes the run gate.
+     *
+     * Purpose: Answer the eligibility question for callers that do not need to display a refusal.
+     * This method uses the same evaluation as whyNot so a successful check always agrees with the
+     * absence of a refusal for the same input. It does not start the run.
+     *
+     * Parameters:
+     * - `input: RunGateInput` holds the permission snapshot, any host conflict and the missing
+     *   purposes for this attempt.
+     *
+     * Returns: True when all required permissions are granted, the host is clear and no consent
+     * purpose is missing. Otherwise returns false.
+     *
+     * Behaviour: Evaluate whyNot once with the supplied facts. A null result means that every
+     * clause passed. Any refusal produces false regardless of the particular permission, host or
+     * purpose involved.
+     *
+     * Business Rules:
+     * - A positive decision requires all three checks to pass together. A grant for one purpose
+     *   cannot compensate for another missing purpose.
+     *
+     * Validation: The complete evaluation checks host conflicts and required permissions before
+     * consent. This predicate adds no exceptions to those rules for individual callers.
+     *
+     * Exceptions:
+     * - No expected exception escapes because the method only evaluates the supplied domain values
+     *   and represents refusal as false.
+     *
+     * Side Effects:
+     * - The method reads the candidate without changing it, requesting a permission or invoking
+     *   the core.
+     *
+     * Pre/Post Conditions: Supply facts from a single run attempt. The result describes only that
+     * snapshot and grants no continuing access to the device.
+     *
+     * Threading: Call from any thread while the input and required set remain stable.
+     *
+     * Visibility: Public within the domain project so application callers can test eligibility
+     * directly.
+     *
+     * Usage Context:
+     * - Use this predicate for a decision alone. A caller that must explain failure can call
+     *   whyNot directly instead.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun isSatisfiedBy(input: RunGateInput): Boolean = whyNot(input) == null
 
+    /**
+     * Returns the first reason a run cannot start.
+     *
+     * Purpose: Select the refusal that the entry service can present for a complete run attempt.
+     * Host conflicts and missing permissions keep their precedence when consent is also missing.
+     * After all device checks pass, return the entire set of missing purposes so the caller can
+     * request them together.
+     *
+     * Parameters:
+     * - `input: RunGateInput` combines one permission snapshot with the optional conflicting host
+     *   and all outstanding consent purposes.
+     *
+     * Returns: An EntryError describing a host conflict, the first missing permission or all
+     * missing purposes. Null means the run gate passed.
+     *
+     * Behaviour: Ask permissionRefusal for the device decision first. Return its error immediately
+     * when present. Otherwise inspect the missing purposes and construct ConsentRequired only for
+     * a nonempty set.
+     *
+     * Business Rules:
+     * - Missing consent cannot mask a device refusal. Once device access is sufficient, every
+     *   outstanding purpose contributes to the same consent refusal.
+     *
+     * Validation: Use the supplied host and snapshot for the permission check. Treat an empty set
+     * of missing purposes as satisfaction of the consent clause.
+     *
+     * Exceptions:
+     * - No expected exception escapes. A rejected candidate produces a domain error value that the
+     *   caller can map directly.
+     *
+     * Side Effects:
+     * - Evaluation uses the supplied facts without changing device settings, updating consent or
+     *   retaining the candidate for another attempt.
+     *
+     * Pre/Post Conditions: The caller supplies a complete set of outstanding purposes. After
+     * evaluation the candidate remains unchanged and a null result agrees with isSatisfiedBy.
+     *
+     * Threading: This synchronous evaluation can run on any thread with stable domain inputs.
+     *
+     * Visibility: Public so the entry application service can translate the refusal into its gate
+     * result.
+     *
+     * Usage Context:
+     * - RunGateService calls this after the consent read succeeds, reusing the permission snapshot
+     *   it checked before that read.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun whyNot(input: RunGateInput): EntryError? =
         permissionRefusal(input.permissions, input.hostConflict)
             ?: input.missingPurposes.takeIf { it.isNotEmpty() }
                 ?.let { EntryError.ConsentRequired(it) }
 
+    /**
+     * Checks host conflicts and grants before the consent lookup.
+     *
+     * Purpose: Identify a device refusal using only the permission snapshot and the optional host
+     * conflict. The entry service can complete a rejected check without asking the core for
+     * consent. The same helper also establishes the order of refusals when the caller already has
+     * the complete candidate.
+     *
+     * Parameters:
+     * - `snapshot: PermissionSnapshot` records the states returned by the live probe.
+     * - `conflict: HostConflict?` identifies a known competing host when one was supplied
+     *   separately.
+     *
+     * Returns: HostConflict with the competing package, PermissionMissing with the first ungranted
+     * kind, or null if the device checks pass.
+     *
+     * Behaviour: Return a supplied conflict immediately. Walk the required kinds once to find a
+     * conflicting host in the snapshot. If that pass succeeds, walk them again to find the first
+     * missing grant.
+     *
+     * Business Rules:
+     * - A later conflict outranks an earlier missing grant. Only required kinds participate in the
+     *   scan and their iteration order resolves ties.
+     *
+     * Validation: Check for ConflictingHost before testing isGranted for each required kind. A
+     * missing state cannot stand in for a positive grant.
+     *
+     * Exceptions:
+     * - No expected exception escapes. Both forms of device refusal are ordinary domain values
+     *   that the caller can inspect.
+     *
+     * Side Effects:
+     * - The helper reads existing states without probing the device again, fetching consent or
+     *   changing the required set.
+     *
+     * Pre/Post Conditions: Supply the snapshot for this attempt and a stable permission order. A
+     * null result permits the consent check but cannot authorize a run alone.
+     *
+     * Threading: Any thread may scan the snapshot while the supplied values remain stable.
+     *
+     * Visibility: Public so RunGateService can check permissions before requesting any consent
+     * data.
+     *
+     * Usage Context:
+     * - RunGateService calls this on a successful probe. The full evaluation reuses it when all
+     *   run facts are available.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun permissionRefusal(snapshot: PermissionSnapshot, conflict: HostConflict?): EntryError? {
         conflict?.let { return EntryError.HostConflict(it.packageName) }
         for (kind in required) {

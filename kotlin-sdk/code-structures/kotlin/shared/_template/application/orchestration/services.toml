@@ -53,6 +53,9 @@ or the caller's coroutine. A service exposes mutable state only through read-onl
 CoreEventRelayService and CaptureService own the private coordination state listed in [properties].
 Use-case methods return `Outcome` and name their `PortError` or `ApplicationError` in the KDoc.
 Event callbacks and delivery triggers return Unit. Screening returns a CallVerdict.
+Generate one perform branch per action in the app's [values.actions] vocabulary. The library
+shows tap and completion. For text entry use textEntryAllowed and textInput. Limit a wait to
+CoreConstants.MAX_WAIT_MS. Route replies through reply.send with notificationKey.
 """
 
 # ============================================================
@@ -463,13 +466,9 @@ public class KioskControllerService(
     ): Outcome<ActionOutcome, PortError> = if (isWear) {
         Outcome.Err(PortError.Unsupported)
     } else when (action) {
-        // one branch per value of the app's action vocabulary ([values.actions], when it defines
-        // it); each routes to its port. The library example's own two are shown here: an app adds
-        // its text-entry branch (through textInput and textEntryAllowed), its bounded wait
-        // (delay up to CoreConstants.MAX_WAIT_MS) and its reply branch (reply.send with
-        // notificationKey) the same way.
         is Action.Tap -> gestures.tap(action.target).map { ActionOutcome.Done }
         is Action.Done -> Outcome.Ok(ActionOutcome.Done)
+        // Edge case: An unknown action has no matching port in this build.
         is Action.Unknown -> Outcome.Err(PortError.Unsupported)
     }
 }
@@ -1367,6 +1366,36 @@ public class DeviceComponentService(
 }
 
 // android/sdk/kiosk/application/src/main/kotlin/{project_package_path}/sdk/kiosk/application/orchestration/services/CallScreeningRelayService.kt
+/*
+# CallScreeningRelayService
+CallScreeningRelayService coordinates a single incoming call for DeviceComponentService in the
+kiosk application layer. Each request carries the original screening deadline. The relay asks the
+entry consent gate about the purpose assigned to screening before allowing caller data to reach
+the core. A product without a mapping can therefore allow calls locally without submitting any
+caller data for a verdict. When a grant is available the relay checks the remaining time again
+before forwarding the request. It uses the caller's coroutine and leaves the screening decision
+to the core.
+
+## Provides
+- CallScreeningRelayService takes the guarded core, the entry consent gate and a nullable
+  purpose.
+- screenCall returns a verdict to DeviceComponentService within the supplied screening workflow.
+
+## Architecture Layer: application
+## Bounded Context: kiosk
+## Gradle Project: :sdk:kiosk:application
+## Team: {team}
+
+Created_on: 15th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+
 package {project_package}.sdk.kiosk.application.orchestration.services
 
 import kotlinx.coroutines.currentCoroutineContext
@@ -1385,19 +1414,61 @@ import {project_package}.sdk.shared.observability.application.LogEvent
 import {project_package}.sdk.shared.observability.application.SdkLog
 
 /**
- * Purpose: Forward caller data only with a fresh grant for the mapped screening purpose.
+ * Checks consent and the original deadline before forwarding an incoming call.
  *
- * Implements: No interface. DeviceComponentService is its only caller.
+ * Purpose: CallScreeningRelayService handles the interval between the component's readiness check
+ * and a request for a core verdict. DeviceComponentService can resolve the relay from the current
+ * graph without keeping the core alive after shutdown. The relay has no separate interface because
+ * that component is its only caller. It checks the product's screening purpose on each request and
+ * forwards the incoming call only after a fresh positive consent lookup. A missing mapping,
+ * unavailable grant or expired deadline leads to a local ALLOW verdict. The caller never needs to
+ * interpret a core error or manage a second timeout.
  *
- * Dependencies: The guarded core, the entry consent gate and the product's purpose mapping.
+ * Use Case Responsibilities:
+ * - Check the screening purpose and the time available for the request.
+ * - Obtain current consent before sending caller data to the guarded core.
+ * - Return a verdict to the component without retrying the request.
  *
- * Threading: Consent and screening run on the SDK scope within the component's deadline.
+ * Domain Coordination: IncomingCall carries the caller facts and ScreeningDeadline supplies the
+ * time check. The entry gate decides whether a grant is current for the mapped SharingPurpose.
+ * Only the core evaluates those facts for a screening verdict.
  *
- * Error Handling: Return ALLOW when either lookup fails. Cancellation propagates.
+ * Dependencies:
+ * - `core: CirculationCoreContract` accepts a call and the original deadline.
+ * - `consentGate: ConsentGateContract` answers isGranted for the mapped purpose.
+ * - `purpose: SharingPurpose?` comes from the product mapping and can be absent.
  *
- * Ordering And Consistency: Never cache a grant or retry a screening.
+ * Workflow Description: Allow an unmapped request immediately. Check cancellation, reject an
+ * unknown purpose or expired deadline locally, then await consent. On a positive answer check
+ * cancellation and the deadline again before requesting one verdict from the core.
  *
- * Testing Support: Assert zero screening calls for an absent mapping or failed consent check.
+ * Error Handling: An unreadable grant counts as absent and a core error yields ALLOW. Cancellation
+ * and unexpected defects propagate to the component without a retry.
+ *
+ * Ordering And Consistency: Each call performs its own consent lookup before screening. No request
+ * shares a grant with the next one and no attempt receives extra time after a slow lookup.
+ *
+ * Redaction: The denial event records only the mapped purpose under LogField.STATUS. Caller
+ * details never enter a log message, metric or error description.
+ *
+ * Threading: Work runs in the caller's coroutine on the SDK scope. The relay chooses no dispatcher
+ * and holds no lock across either suspension.
+ *
+ * Cancellation: The relay checks the coroutine before consent and again after a grant.
+ * Cancellation propagates without scheduling a replacement request.
+ *
+ * Testing Support: Use FakeConsentGate and FakeCirculationCore without a mocking library. Count
+ * screening requests for absent mappings and denied grants, then expire the deadline during a
+ * successful lookup and verify the count stays zero.
+ *
+ * Created_on: 15th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -1409,7 +1480,68 @@ public class CallScreeningRelayService(
     /** Generated from product/contracts/kotlin-sdk-permissions.toml [gates].purpose_map. */
     private val purpose: SharingPurpose?,
 ) {
-    /** Unmapped, unknown, absent, withdrawn, stale or unreadable consent means ALLOW. */
+    /**
+     * Returns a verdict for one incoming call.
+     *
+     * Purpose: Protect the caller's details while obtaining a screening verdict under the
+     * component's original deadline. A known purpose and a fresh grant are both required before
+     * the core may receive the call. Waiting for consent consumes part of the same time budget as
+     * screening.
+     *
+     * Parameters:
+     * - `call: IncomingCall` holds the facts for this request only.
+     * - `deadline: ScreeningDeadline` is the original cutoff supplied by the component.
+     *
+     * Returns: The core verdict on success or CallVerdict.ALLOW when a prerequisite fails or the
+     * core returns an error.
+     *
+     * Exceptions: CancellationException propagates to the caller. Unexpected defects also
+     * propagate without retry.
+     *
+     * Workflow Orchestration: (1) Return ALLOW for a missing mapping. (2) Check cancellation, the
+     * mapped purpose and the deadline. (3) Await isGranted and log a denied lookup. (4) After a
+     * grant, check cancellation and time again before forwarding the call once.
+     *
+     * Domain Coordination: The gate checks whether the mapped purpose has a current grant. The
+     * supplied deadline determines whether time remains and the guarded core decides how to screen
+     * the call.
+     *
+     * Infrastructure Coordination: The component owns platform delivery and the core adapter owns
+     * dispatch.
+     *
+     * Ordering And Consistency: Each invocation starts with its own deadline and reads consent
+     * independently. A previous successful call never authorizes another caller's data.
+     *
+     * Input Validation: An absent or unknown purpose prevents a consent lookup. Check the original
+     * deadline both before the lookup and after a grant.
+     *
+     * Error Handling: The gate returns false for unreadable or stale consent. A failed screening
+     * outcome also resolves to ALLOW without exposing the error or retrying.
+     *
+     * Side Effects: A negative consent lookup logs only PURPOSE_NOT_GRANTED and the purpose value.
+     * A valid grant permits one screening request.
+     *
+     * Threading: Runs in the component's coroutine without blocking a thread or retaining a
+     * platform object across suspension.
+     *
+     * Cancellation: Cancellation checks protect both calls and an interrupted operation propagates
+     * cancellation to the component.
+     *
+     * Visibility: Internal because only DeviceComponentService invokes this workflow after
+     * resolving the current relay.
+     *
+     * Testing Support: Script a slow positive grant and verify that expiry prevents forwarding.
+     * Return a core error with time remaining and assert one request and an ALLOW verdict.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     internal suspend fun screenCall(call: IncomingCall, deadline: ScreeningDeadline): CallVerdict {
         val mapped = purpose ?: return CallVerdict.ALLOW
         currentCoroutineContext().ensureActive()

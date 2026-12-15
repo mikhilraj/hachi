@@ -65,6 +65,10 @@ injected io dispatcher (an unusable directory fails `Starting` with `InvalidConf
 `ScopePhase` returns the `ScopeComponents`; `KeystorePhase`, `NativeLibraryPhase` and `CorePhase`
 return their own values, and `CorePhase` builds the `SdkGraph` only after `UniffiCoreFactory.create`
 returned a core.
+KeystorePhase places the sole plaintext key buffer in keyHolder on io before returning.
+Cancellation can discard the result of withContext. Until CorePhase takes the buffer for
+synchronous create, the outer finally clears it on every exit, including a cancelled read
+(secrets-and-keystore.toml [database_key].handover).
 `CorePhase` builds `BootstrapError.CoreStartFailed(code)` from a failed `create`'s `CoreError`:
 `InvalidConfig` -> `InvalidConfig(field)`, `Conflict` (`CORE_ALREADY_CREATED`) ->
 `AlreadyInitialised`, `Incompatible` -> `CoreIncompatible`, and `StoreLocked`, `StoreSchemaTooNew`
@@ -791,11 +795,8 @@ internal object Bootstrap {
         bootstrapConfig: BootstrapConfig,
         tokenHolder: AtomicReference<String?>,
     ) {
-        // Security rule: the one plaintext key buffer lives in this holder from the moment the
-        // provider returns it. KeystorePhase parks it here on io before its block returns, because
-        // withContext can discard the result on shutdown. CorePhase takes ownership only at
-        // create. Until then the outer finally protects every exit, including a cancelled read
-        // (secrets-and-keystore.toml [database_key].handover).
+        // Invariant: Keep the key reachable for cleanup even if cancellation discards
+        // the result of the keystore read.
         val keyHolder = AtomicReference<ByteArray?>(null)
         var ownedCore: CirculationCoreContract? = null
         try {
@@ -862,6 +863,38 @@ internal object Bootstrap {
 }
 
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/CoreCalls.kt
+/*
+# CoreCalls
+CoreCalls keeps the native core alive while a host or SDK operation is using it. The runtime can
+stop accepting work on the main thread even when an admitted operation is suspended in a
+different coroutine. A caller may also hold a surface after shutdown has removed the graph.
+Routing every operation through the same guard prevents that reference from starting new work on
+a closing core. The coroutine responsible for cleanup waits for admitted operations to finish
+before it closes the handle. The wait takes place outside the bootstrap monitor.
+
+## Provides
+- CoreCalls.guard supplies the contract used by every module in the graph.
+- CoreCalls.stop closes admission during failure or shutdown.
+- CoreCalls.awaitDrained lets the owner wait for the last operation to finish.
+
+## Phases
+- 7. CorePhase wraps the new core on the SDK scope before building the graph.
+
+## Architecture Layer: composition root
+## Bounded Context: runtime
+## Gradle Project: :sdk:runtime
+## Team: {team}
+
+Created_on: 15th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+
 package {project_package}.sdk.bootstrap
 
 import kotlinx.coroutines.CompletableDeferred
@@ -883,8 +916,51 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.RunStatus
 import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreeningDeadline
 
 /**
- * Counts calls across suspension, independent of the caller's job. The monitor protects only
- * admission and release. No native call, suspension or continuation runs under it.
+ * Coordinates call admission with native teardown.
+ *
+ * Purpose: CoreCalls tracks the lifetime of operations that can outlive the SDK job. Cancelling
+ * that job alone cannot tell the owner when a host coroutine has finished using the core. Each
+ * guarded operation reserves a place before entering the adapter and releases it when the adapter
+ * returns or unwinds. After admission closes, the last release signals that the owner can proceed
+ * with teardown. An idle core can signal immediately. The owner still controls when to read the
+ * version and when to close the handle, so neither operation participates in the count.
+ *
+ * Responsibilities:
+ * - Reject new work after stop and count admitted work across suspension.
+ * - Wake the owner once admission has stopped and the active count reaches zero.
+ *
+ * Properties: The accepting flag and active count share one monitor. The independent drained
+ * signal records completion even when the owner starts waiting later.
+ *
+ * Dependencies:
+ * - CorePhase supplies the native contract. The guard uses a CompletableDeferred independent of
+ *   the SDK job.
+ *
+ * Workflow Description: Wrap the contract before graph construction. Check admission and increment
+ * the count together. Invoke the adapter outside the monitor and release the reservation in a
+ * finally block. Signal completion outside the monitor so waiting code can resume safely.
+ *
+ * Threading: Host and SDK coroutines share the same short critical sections. No native call,
+ * suspension or continuation runs under the admission monitor.
+ *
+ * Lifecycle: Bootstrap owns one guard for the lifetime of the core. Admission closes permanently
+ * on failure or shutdown, before the owner waits for outstanding work.
+ *
+ * Error Handling: A refused operation returns CoreError.ShutDown. An admitted operation keeps its
+ * own result or exception, including cancellation, and releases its reservation on every exit.
+ *
+ * Usage Context:
+ * - CorePhase guards the graph during construction and drains a failed build.
+ * - Bootstrap stops calls and coordinates cleanup of a successfully built graph.
+ *
+ * Created_on: 15th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 internal class CoreCalls {
@@ -895,7 +971,49 @@ internal class CoreCalls {
     /** In-flight host and SDK operations. */
     private var active = 0
 
-    /** Stop new calls synchronously without waiting for existing ones on main. */
+    /**
+     * Closes admission without waiting for the core.
+     *
+     * Purpose: Prevent any later guarded operation from entering the native adapter while the
+     * runtime releases its graph. A host may still hold a reference obtained before shutdown.
+     * Closing admission makes that reference safe to refuse even if existing callers have yet to
+     * finish.
+     *
+     * Parameters: None. Admission belongs to this instance.
+     *
+     * Returns: Returns Unit as soon as admission closes, independently of any outstanding native
+     * work.
+     *
+     * Exceptions: Repeated calls are safe and no expected exception escapes this method.
+     *
+     * Workflow Orchestration: (1) Clear the accepting flag under the monitor. (2) Check the active
+     * count before releasing the monitor. (3) Signal completion outside the monitor if idle,
+     * otherwise leave that signal to the final caller.
+     *
+     * Error Handling: Admission remains closed even when another caller has already stopped it.
+     * Completing the same signal twice leaves its original result intact.
+     *
+     * Side Effects: Permanently closes admission and may wake the waiting owner.
+     *
+     * Threading: The shutdown path can call this on main because only the flag and count require
+     * synchronization. Native operations finish on their own threads.
+     *
+     * Cancellation: This synchronous transition never suspends or cancels an operation already in
+     * progress.
+     *
+     * Visibility: Internal so Bootstrap can stop calls from both shutdown and failure paths.
+     *
+     * Lifecycle: Call before waiting for the guard to drain. The same instance can never reopen.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     internal fun stop() {
         val idle = synchronized(this) {
             accepting = false
@@ -904,7 +1022,51 @@ internal class CoreCalls {
         if (idle) drained.complete(Unit)
     }
 
-    /** The sole owner awaits this after stop, outside the bootstrap monitor. */
+    /**
+     * Waits for all admitted operations to leave the adapter.
+     *
+     * Purpose: Give the owner a point at which closing the core cannot race a guarded operation.
+     * The owner waits after stopping admission, even if the SDK job has already been cancelled.
+     * The independent completion signal covers operations launched from host coroutines as well as
+     * SDK work.
+     *
+     * Parameters: None. The owner awaits this guard's completion signal.
+     *
+     * Returns: Returns Unit once admission is closed and no operation holds a reservation on this
+     * core.
+     *
+     * Exceptions: A cancellable waiter can receive CancellationException. The cleanup paths
+     * protect the wait from cancellation.
+     *
+     * Workflow Orchestration: (1) The owner arranges for admission to stop. (2) Await the
+     * independent deferred signal, which may already be complete. (3) Return control to the owner
+     * so it can close the core outside the monitor.
+     *
+     * Error Handling: An operation that fails still releases its reservation. The waiter observes
+     * completion independently of the result that went back to that operation's caller.
+     *
+     * Side Effects: Suspends the waiting coroutine without closing the native handle itself.
+     *
+     * Threading: Cleanup waits off the main thread and outside the bootstrap monitor. Suspension
+     * leaves the dispatcher free to run the remaining operations.
+     *
+     * Cancellation: The owner uses NonCancellable during cleanup so shutdown cannot interrupt this
+     * wait.
+     *
+     * Visibility: Internal to the runtime so only the cleanup paths need to wait.
+     *
+     * Lifecycle: The owner waits before closing either a core from a failed build or the core of a
+     * completed graph.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     internal suspend fun awaitDrained() = drained.await()
 
     /** Release admission on success, error or cancellation after the adapter is done. */
@@ -926,7 +1088,54 @@ internal class CoreCalls {
         }
     }
 
-    /** Wrap every export explicitly so a new operation cannot silently bypass admission. */
+    /**
+     * Wraps the native contract before the graph receives it.
+     *
+     * Purpose: Give every module the same admission policy for calls that may suspend. The wrapper
+     * explicitly covers each operation so adding a new export requires a decision about admission.
+     * Version lookup and close remain direct calls reserved for the owner before publication and
+     * after draining respectively.
+     *
+     * Parameters:
+     * - `core: CirculationCoreContract` is the newly created handle owned by CorePhase.
+     *
+     * Returns: A CirculationCoreContract whose guarded operations all count against this instance
+     * until their adapter calls finish.
+     *
+     * Exceptions: Wrapper construction has no expected failure. Later operations can propagate
+     * cancellation from their caller.
+     *
+     * Workflow Orchestration: (1) Capture the supplied contract in the wrapper. (2) Route each
+     * guarded call through the common admission check and release it on exit. (3) For screening,
+     * check the deadline before admission and again before forwarding the call.
+     *
+     * Error Handling: Closed admission returns CoreError.ShutDown. Expired screening requests
+     * return ALLOW at the deadline checks. Otherwise the wrapper passes through the adapter's
+     * outcome unchanged.
+     *
+     * Side Effects: Allocates a wrapper without calling the core or changing admission.
+     *
+     * Threading: CorePhase constructs the wrapper on the SDK scope. Callers share the monitor only
+     * while accounting for work and run the operation outside it.
+     *
+     * Cancellation: A cancelled operation releases its reservation when it leaves the guarded
+     * block.
+     *
+     * Visibility: CorePhase calls this internal method before handing the contract to
+     * SdkGraph.build.
+     *
+     * Lifecycle: The wrapper shares its guard with Bootstrap and cannot admit new operations after
+     * shutdown.
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     internal fun guard(core: CirculationCoreContract): CirculationCoreContract =
         object : CirculationCoreContract {
             override suspend fun startRun(

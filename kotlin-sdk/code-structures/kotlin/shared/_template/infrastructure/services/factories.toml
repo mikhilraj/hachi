@@ -55,6 +55,8 @@ or a small `Outcome` when a `POST_NOTIFICATIONS` denial can fail it; it never st
 and never stores the `Context` it was given. `{Module}Factory.create` returns
 `{Module}Components` with application services and domain contracts, never adapters. DeviceFactory
 also installs the early component service and builds the core-independent controller before create.
+Generate the screening purpose from product/contracts/kotlin-sdk-permissions.toml
+[gates].purpose_map. Never substitute a run purpose for a missing screening mapping.
 CirculationFactory installs the foreground binding. Each factory resets only its own registry.
 """
 
@@ -1053,9 +1055,7 @@ public object DeviceFactory {
         return DeviceComponents(
             controller = controller,
             captureControl = captureControl,
-            // Generate the call-screening purpose from the access map in
-            // product/contracts/kotlin-sdk-permissions.toml [gates].purpose_map.
-            // The library has no such mapping. Never substitute a run purpose.
+            // Business rule: Without a screening purpose the library allows calls locally.
             screening = CallScreeningRelayService(core, consentGate, purpose = null),
             overlayService = OverlayService(phoneHost ?: WatchOverlay, scope),
             closeOverlay = { phoneHost?.close() },
@@ -1228,6 +1228,41 @@ guarded core's consent operations and discard it together with the callbacks on 
 """
 example = """
 // android/sdk/shared/core/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/core/infrastructure/services/factories/UniffiCoreFactory.kt
+/*
+# UniffiCoreFactory.kt (native core construction)
+UniffiCoreFactory connects the runtime to the native library in :sdk:shared:core:infrastructure.
+Loading the library and checking its version happen before creation so an incompatible
+installation can fail without receiving any credentials. The runtime supplies a controller, an
+event relay and a log sink through their contracts. The factory adapts those three callbacks and
+returns a core contract the runtime can guard before building the graph. The factory borrows the
+caller's configuration only during creation. No callback or returned handle keeps the borrowed
+key buffer.
+
+## Provides
+- UniffiCoreFactory.load checks that the installed library matches the expected API version.
+- UniffiCoreFactory.create returns the core contract or a typed creation error.
+
+## Related Files
+- domain/interfaces/technicalcontracts/CirculationCoreContract.kt defines the operations the
+  runtime guards.
+- domain/models/valueobjects/CoreConfig.kt carries the inputs for native creation.
+
+## Architecture Layer: infrastructure. Only the bridge reaches the generated bindings through the
+FFI project.
+## Bounded Context: shared/core owns the native adapters and error mapping for runtime clients.
+## Gradle Project: :sdk:shared:core:infrastructure
+## Team: {team}
+
+Created_on: 15th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
 package {project_package}.sdk.shared.core.infrastructure.services.factories
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
@@ -1240,15 +1275,201 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ki
 import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreConfig
 import {project_package}.sdk.shared.observability.domain.LogSinkContract
 
-/** The sole native construction site.
- * Threading: Both calls run on the startup worker before the runtime publishes the graph. */
+/**
+ * Loads the native library and constructs the core behind its domain contract.
+ *
+ * Purpose: UniffiCoreFactory gives the runtime a single place to load a compatible library and
+ * create the native core. NativeLibraryPhase checks compatibility before CorePhase supplies the
+ * configuration and callbacks. The controller adapter uses the callback dispatcher while the event
+ * adapter shares a ConsentOrder with the core's consent operations. That shared state lets
+ * withdrawals observed through a callback agree with those reported to a command caller. CorePhase
+ * receives a domain contract and can protect it with the runtime admission guard. Generated
+ * records and native callback handles remain inside the bridge.
+ *
+ * Implements:
+ * - The factory implements no interface. Its successful result implements CirculationCoreContract
+ *   for the runtime.
+ *
+ * Responsibilities:
+ * - Check library compatibility and construct the three callback adapters for native creation.
+ * - Map native failures and release the callbacks when creation fails.
+ *
+ * Constructor Dependencies:
+ * - None. The runtime supplies all callback targets and configuration to create.
+ *
+ * Properties:
+ * - None. All callback and ordering state belongs to an individual core.
+ *
+ * Threading: Both methods run synchronously on the startup worker before the runtime publishes its
+ * graph.
+ *
+ * Api Level: The same library compatibility check applies from Android API 30 onward.
+ *
+ * Error Handling:
+ * - Both methods return a CoreError on expected failure and never expose generated exceptions.
+ *
+ * Invariants:
+ * - The bridge borrows credentials only during create and shares one ConsentOrder per core.
+ *
+ * Lifecycle: Successful creation keeps callbacks alive until close. A failed attempt releases them
+ * before returning.
+ *
+ * Performance Characteristics: Loading and creation can block, so the runtime performs both off
+ * main.
+ *
+ * Testing Support: Verify that a version mismatch prevents creation and a rejected configuration
+ * releases callbacks.
+ *
+ * Usage Context:
+ * - NativeLibraryPhase calls load before CorePhase supplies the callback targets to create.
+ *
+ * Related Types:
+ * - CoreConfig supplies the inputs and CirculationCoreContract represents the resulting handle.
+ *
+ * Created_on: 15th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public object UniffiCoreFactory {
-    /** Delegate loading and version checks to NativeCore and map a mismatch to Incompatible. */
+    /**
+     * Checks that the installed library can serve this SDK.
+     *
+     * Purpose: Ask NativeCore to load the library and compare its exported API version with the
+     * version expected by the SDK. A failed check ends startup before the runtime supplies
+     * credentials or allocates callback adapters. A successful check permits CorePhase to attempt
+     * construction.
+     *
+     * Parameters:
+     * - None. The bindings supply the expected version for this build.
+     *
+     * Returns: Outcome.Ok carrying Unit on compatibility or Outcome.Err carrying the library
+     * failure.
+     *
+     * Exceptions:
+     * - Expected loading failures return through the typed outcome.
+     *
+     * Side Effects:
+     * - Loads the native library into the process without creating a core.
+     *
+     * Preconditions: Run on the startup worker before calling create.
+     *
+     * Postconditions: Success establishes compatibility without transferring any handle to the
+     * caller.
+     *
+     * Threading: Library loading may block and must run off the main thread.
+     *
+     * Api Level: Check the library version on every supported Android release from API 30.
+     *
+     * Cancellation: This synchronous check has no suspension point during library loading.
+     *
+     * Error Handling: A version mismatch maps to CoreError.Incompatible and prevents native
+     * creation.
+     *
+     * Performance: Perform the blocking load once during initialization.
+     *
+     * Visibility: Public for the runtime under the internal API marker.
+     *
+     * Concurrency: NativeLibraryPhase completes this check before CorePhase starts creation.
+     *
+     * Usage Context:
+     * - Bootstrap runs NativeLibraryPhase after the keystore step succeeds.
+     *
+     * Testing Support: Supply a mismatched library and verify that creation never begins.
+     *
+     * Related:
+     * - NativeCore owns loading and the native version check.
+     *
+     * Examples:
+     * val loaded = UniffiCoreFactory.load()
+     * if (loaded is Outcome.Err) return Outcome.Err(BootstrapError.CoreIncompatible)
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Tech Lead
+     * Related_tickets: N/A
+     */
     public fun load(): Outcome<Unit, CoreError> { ... }
 
-    /** Borrow the config only for this synchronous call. Keep callbacks alive until close. */
+    /**
+     * Creates a core from a borrowed configuration and three callbacks.
+     *
+     * Purpose: Adapt the runtime's controller, event sink and logging contract to the three
+     * callbacks accepted by native creation. Give the event adapter and the resulting consent
+     * operations a single ordering record so that a withdrawal retains its generation across both
+     * delivery paths. Return the contract to its runtime owner.
+     *
+     * Parameters:
+     * - `config: CoreConfig` carries credentials borrowed only for this synchronous call.
+     * - `controller: KioskControllerContract` receives device requests from the core.
+     * - `eventRelay: AgentEventSinkContract` receives events in callback order.
+     * - `logSink: LogSinkContract` receives log records through the bridge.
+     * - `dispatchers: SdkDispatchers` supplies the callback dispatcher for the controller.
+     *
+     * Returns: An outcome containing the live CirculationCoreContract or a mapped CoreError.
+     *
+     * Exceptions:
+     * - Expected native refusals return as typed errors.
+     *
+     * Side Effects:
+     * - Registers three callbacks and establishes one ordering record for the new core.
+     *
+     * Preconditions: Complete the library version check and prepare all callback targets.
+     *
+     * Postconditions: The caller can erase the borrowed key on every return path.
+     *
+     * Threading: CorePhase invokes create off main and only the controller adapter needs the
+     * callback dispatcher.
+     *
+     * Api Level: Callback ownership is identical across supported Android releases from API 30.
+     *
+     * Cancellation: The synchronous call finishes before CorePhase clears the key in its finally
+     * block.
+     *
+     * Error Handling: Release callbacks on failure and return the mapped error to CorePhase.
+     *
+     * Performance: Native creation may block the startup worker.
+     *
+     * Visibility: Public for runtime callers with the internal API opt-in.
+     *
+     * Concurrency: Share one ConsentOrder between event ingress and consent operations for this
+     * core.
+     *
+     * Usage Context:
+     * - CorePhase guards the successful result before graph construction.
+     *
+     * Testing Support: Verify callback release on failure and matching withdrawal generations on
+     * success.
+     *
+     * Related:
+     * - CoreConfig carries the borrowed inputs and CoreError preserves typed failures.
+     *
+     * Examples:
+     * val result = UniffiCoreFactory.create(config, controller, relay, sink, dispatchers)
+     * val guarded = when (result) {
+     *     is Outcome.Ok -> calls.guard(result.value)
+     *     is Outcome.Err -> return result
+     * }
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Tech Lead
+     * Related_tickets: N/A
+     */
     public fun create(
         config: CoreConfig,
         controller: KioskControllerContract,
@@ -1373,6 +1594,9 @@ and kernel types only. Bind permissions and settingsTarget to PermissionWatchSer
 grantConsent and withdrawConsent to ConsentService. Use the instances exposed through
 PermissionGateContract and ConsentGateContract. Inject
 SettingsIntentAdapter as SettingsIntentContract. Keep both domain contracts out of api.
+Supply the host overlay declaration to RunGateService. Construct PermissionWatchService with
+the probes, settings adapter and run gate. Delegate checkRun(consentGate) to
+runGate.check(this, consentGate) so both paths read the same probes.
 The separate buildIntent function is a reference to the internal SettingsIntentFactory.create.
 It takes the caller's context per invocation and never captures the graph context. Follow
 permissions-and-consent.toml [settings] for role requests, listener details and failures.
@@ -1758,9 +1982,7 @@ public object AccessFactory {
         core: CirculationCoreContract,
         context: Context,
     ): AccessComponents {
-        // Supply the host overlay declaration to RunGateService. PermissionWatchService
-        // delegates checkRun(consentGate) to runGate.check(this, consentGate).
-        // Construct PermissionWatchService with probes and settings.
+        // Invariant: Run checks and the surface share one watcher and its probes.
         val permissionWatch = ...
         // ConsentService.grantedGenerations maps valid PurposeConsent entries to generation
         // from one ordered listConsents read. Preserve read failures as PortError.
@@ -1906,6 +2128,41 @@ public class AccessComponents(
 )
 
 // android/sdk/lending/infrastructure/src/main/kotlin/{project_package_path}/sdk/lending/infrastructure/services/factories/CirculationFactory.kt
+/*
+# CirculationFactory.kt (lending service assembly)
+CirculationFactory connects the runtime to :sdk:lending:infrastructure at two points in startup.
+ComponentsPhase installs the foreground service binding while the SDK is still starting. Once the
+core exists, CirculationWiring supplies the original event relay and the contracts for
+permissions, consent and capture. The factory builds the handlers from those dependencies and
+returns them together for the lending surfaces. Both kinds of recording use the same lock so they
+can coordinate access to capture. Detaching the foreground binding also covers a failed start
+that never produced a graph.
+
+## Provides
+- CirculationFactory.installComponents registers the foreground delegate with its scope.
+- CirculationFactory.detachComponents withdraws the binding and terminates any attached service.
+- CirculationFactory.create builds the lending handlers and returns the original relay.
+
+## Related Files
+- infrastructure/components/AgentComponentRegistry.kt owns the current foreground binding.
+- infrastructure/services/factories/CirculationComponents.kt groups the handlers and relay.
+
+## Architecture Layer: infrastructure. Assemble adapters and application handlers without
+importing the API project.
+## Bounded Context: lending coordinates run admission and both recording paths for the graph.
+## Gradle Project: :sdk:lending:infrastructure
+## Team: {team}
+
+Created_on: 15th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+
 package {project_package}.sdk.lending.infrastructure.services.factories
 
 import kotlinx.coroutines.CoroutineScope
@@ -1928,11 +2185,133 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Con
 import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.PermissionGateContract
 import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.CaptureControlContract
 
-/** Build lending handlers over the guarded core and the three shared gate contracts. */
+/**
+ * Assembles the lending module for component callbacks and graph construction.
+ *
+ * Purpose: CirculationFactory lets the runtime prepare the foreground delegate before a core
+ * exists and build the lending services once the graph has its dependencies. Registering the
+ * delegate with the SDK scope gives platform callbacks a consistent pair to read during startup.
+ * Later the factory connects the original event relay to kiosk capture control before the graph is
+ * exposed. The run handler receives both entry gates, while voice notes and ordinary recordings
+ * share the same capture lock for start and stop. The runtime receives the assembled handlers
+ * without constructing a platform adapter itself.
+ *
+ * Implements:
+ * - The factory implements no interface. It supplies concrete handlers and the existing event
+ *   relay.
+ *
+ * Responsibilities:
+ * - Install and detach the foreground delegate independently of graph construction.
+ * - Connect the relay to capture control and assemble the lending handlers.
+ *
+ * Constructor Dependencies:
+ * - None. ComponentsPhase and CirculationWiring provide dependencies for their respective calls.
+ *
+ * Properties:
+ * - None. AgentComponentRegistry owns the current binding and attached foreground instance.
+ *
+ * Threading: Registration runs on the initiating thread. The SDK startup worker constructs
+ * handlers after native creation.
+ *
+ * Api Level: The same registration sequence applies from Android API 30 onward.
+ *
+ * Error Handling:
+ * - Reset tolerates an absent binding. Run refusals belong to the application handler.
+ *
+ * Invariants:
+ * - Both recording paths share the lock supplied by the same capture control.
+ *
+ * Lifecycle: Registration precedes graph construction and teardown withdraws the binding even
+ * after a failed start.
+ *
+ * Performance Characteristics: Assembly creates handlers without starting a recording or waiting
+ * for events.
+ *
+ * Testing Support: Assert relay identity and exercise competing recording requests with a shared
+ * fake capture control.
+ *
+ * Usage Context:
+ * - ComponentsPhase controls registration and CirculationWiring supplies the guarded core during
+ *   construction.
+ *
+ * Related Types:
+ * - CirculationComponents carries the handlers and CoreEventRelayService to the runtime.
+ *
+ * Created_on: 15th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public object CirculationFactory {
-    /** Register before native creation. Build the platform port here without starting a run. */
+    /**
+     * Registers the foreground delegate during synchronous startup.
+     *
+     * Purpose: Prepare lending for foreground callbacks before the native core exists. The service
+     * needs a keep-alive adapter configured with the application's notification channels and a
+     * scope that belongs to the same SDK installation. Register both together so each callback can
+     * obtain a consistent binding.
+     *
+     * Parameters:
+     * - `context: Context` supplies the application context for the foreground adapter.
+     * - `channels: NotificationChannelConfig` contains the validated channel settings.
+     * - `scope: CoroutineScope` owns the work associated with this installation.
+     *
+     * Returns: Unit after publishing the delegate and its scope together.
+     *
+     * Exceptions:
+     * - Registration has no expected platform failure during construction.
+     *
+     * Side Effects:
+     * - Installs the registry binding without starting a foreground service or run.
+     *
+     * Preconditions: Complete configuration validation and create the SDK scope first.
+     *
+     * Postconditions: A component callback can resolve its delegate and scope together.
+     *
+     * Threading: ComponentsPhase invokes this synchronously on the caller's thread before
+     * initialization returns.
+     *
+     * Api Level: Registration needs no permission request from API 30 onward.
+     *
+     * Cancellation: Registration never suspends. Detachment clears the binding during startup
+     * failure or shutdown.
+     *
+     * Error Handling: Construction defects propagate to the caller before the new binding is
+     * published.
+     *
+     * Performance: Creates one adapter and one application delegate per installation.
+     *
+     * Visibility: Public for the runtime under the internal API marker.
+     *
+     * Concurrency: The registry publishes both values under one monitor.
+     *
+     * Usage Context:
+     * - ComponentsPhase installs this binding before native creation.
+     *
+     * Testing Support: Verify installation leaves the foreground service stopped until requested.
+     *
+     * Related:
+     * - AgentComponentRegistry stores the binding for platform callbacks.
+     *
+     * Examples:
+     * val scope = components.scope
+     * CirculationFactory.installComponents(context, config.channels, scope)
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun installComponents(
         context: Context,
         channels: NotificationChannelConfig,
@@ -1944,12 +2323,141 @@ public object CirculationFactory {
         AgentComponentRegistry.install(service, scope)
     }
 
-    /** Reset also terminates an attached foreground service. Safe before install and twice. */
+    /**
+     * Withdraws the foreground binding during teardown.
+     *
+     * Purpose: Release the lending component independently of the runtime graph. A failed start
+     * can leave a registered service even though graph construction never completed. Clearing the
+     * registry first prevents a late callback from attaching to that installation while the
+     * previous foreground instance is terminating.
+     *
+     * Parameters:
+     * - None. The registry identifies the binding and any attached service.
+     *
+     * Returns: Unit after reset requests termination of any attached foreground instance.
+     *
+     * Exceptions:
+     * - Missing and previously cleared bindings require no exception.
+     *
+     * Side Effects:
+     * - Clears both registry slots and terminates the attached service if present.
+     *
+     * Preconditions: Teardown may run before installation or after a previous reset.
+     *
+     * Postconditions: A late attachment cannot reuse the withdrawn service binding.
+     *
+     * Threading: Shutdown can reset on main and failed startup can reset on the worker.
+     *
+     * Api Level: Registry reset follows the same rules from API 30 onward.
+     *
+     * Cancellation: Reset runs synchronously even when the SDK scope has already been cancelled.
+     *
+     * Error Handling: An absent attachment needs no platform call. Cleanup can repeat safely.
+     *
+     * Performance: One registry reset handles at most one attached instance.
+     *
+     * Visibility: Public for the runtime under the internal API marker.
+     *
+     * Concurrency: The registry releases its monitor before calling the attached service.
+     *
+     * Usage Context:
+     * - ComponentsPhase detaches lending during failure or normal shutdown.
+     *
+     * Testing Support: Reset before installation and twice after attaching one service.
+     *
+     * Related:
+     * - AgentComponentRegistry.reset performs the synchronized withdrawal before termination.
+     *
+     * Examples:
+     * CirculationFactory.detachComponents()
+     * CirculationFactory.detachComponents()
+     * val binding = AgentComponentRegistry.binding
+     * check(binding == null)
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun detachComponents() {
         AgentComponentRegistry.reset()
     }
 
-    /** Return the start handler with the other lending services and the original relay. */
+    /**
+     * Connects the original relay and builds the lending handlers.
+     *
+     * Purpose: Build the lending services over the guarded core and the existing entry and kiosk
+     * contracts. Bind capture control before the runtime publishes Access so withdrawal can reach
+     * capture independently of event subscription. Give voice notes and ordinary recordings the
+     * same lock for admission, rollback and stop.
+     *
+     * Parameters:
+     * - `scope: CoroutineScope` owns lending work in this graph.
+     * - `core: CirculationCoreContract` guards calls to the active core.
+     * - `context: Context` supplies the application context for notifications.
+     * - `channels: NotificationChannelConfig` supplies the validated notification settings.
+     * - `relay: CoreEventRelayService` is the original native callback target.
+     * - `permissionGate: PermissionGateContract` checks the required device grants.
+     * - `consentGate: ConsentGateContract` checks the current consent purposes.
+     * - `captureControl: CaptureControlContract` coordinates both recording paths.
+     *
+     * Returns: CirculationComponents containing the assembled handlers and the original event
+     * relay.
+     *
+     * Exceptions:
+     * - Handler construction has no expected operational failure.
+     *
+     * Side Effects:
+     * - Binds capture control to the existing relay before returning the handlers.
+     *
+     * Preconditions: Provide the original relay and the graph's guarded core.
+     *
+     * Postconditions: Both recording paths use the lock owned by the supplied capture control.
+     *
+     * Threading: Runs synchronously on the graph construction worker without waiting for event
+     * delivery.
+     *
+     * Api Level: The same handler bindings apply from API 30 onward.
+     *
+     * Cancellation: Construction does not suspend. Subsequent service work uses the supplied
+     * scope.
+     *
+     * Error Handling: Construction defects propagate to CorePhase and prevent publication of a
+     * partial graph.
+     *
+     * Performance: Constructs a fixed set of handlers per graph.
+     *
+     * Visibility: Public for the runtime under the internal API marker.
+     *
+     * Concurrency: All four recording handlers coordinate through the same capture lock.
+     *
+     * Usage Context:
+     * - CirculationWiring supplies the returned handlers to the surface factory.
+     *
+     * Testing Support: Assert that both recording paths use the supplied capture control.
+     *
+     * Related:
+     * - StartRunHandler checks both entry gates before submitting a run.
+     *
+     * Examples:
+     * val services = CirculationFactory.create(
+     *     scope, core, context, channels, relay, permissionGate, consentGate, captureControl,
+     * )
+     * check(services.relay === relay)
+     *
+     * Created_on: 15th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun create(
         scope: CoroutineScope,
         core: CirculationCoreContract,
