@@ -192,7 +192,7 @@ impl GraphCache {
         }
         if let Some(path) = rule {
             let idx = arch
-                .repo_document_at(&path)
+                .document_at(arch.reference_path(&path))
                 .filter(|&i| arch.graph[i].kind == Kind::Rule)
                 .ok_or_else(|| {
                     HachiError::InvalidArgument(format!("unknown active rule: {path}"))

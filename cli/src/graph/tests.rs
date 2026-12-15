@@ -988,22 +988,35 @@ fn checklist_governance_matches_across_pack_resource_and_file_review() {
 }
 
 #[test]
-fn code_span_preserves_literal_underscores_and_rule_bindings() {
+fn checklist_ids_prefer_declared_underscores_and_strip_code_span_annotations() {
     let repo = Repo::backend_and_app();
     let rule = "_cross_target/design-rules/shared.toml";
     repo.write(
         &format!("stack/{rule}"),
         "[metadata]\nrule_id='_shared_'\nbinds=['rust-backend']",
     );
+    repo.write(
+        "stack/_cross_target/design-rules/audit.toml",
+        "[metadata]\nbinds=['rust-backend']",
+    );
+    repo.write(
+        "stack/_cross_target/design-rules/plain.toml",
+        "[metadata]\nrule_id='shared'\nbinds=['app']",
+    );
     let checklist = "product/compliance/_cross_target.md";
     repo.write(
         checklist,
-        "| Rule ID | Test |\n|---|---|\n| `_shared_` | Verify isolation |",
+        "| Rule ID | Test |
+|---|---|
+| _shared_ | Verify isolation |
+| **_shared_** | Verify isolation |
+| `_shared_` | Verify isolation |
+| `audit (parity)` | Verify isolation |",
     );
     let cache = GraphCache::default();
     let graph = cache.snapshot(&repo.0).unwrap();
     for (target, file, count) in [
-        ("rust-backend", "backend/main.rs", 1),
+        ("rust-backend", "backend/main.rs", 4),
         ("app", "android/main.kt", 0),
     ] {
         assert_eq!(
@@ -1022,7 +1035,14 @@ fn code_span_preserves_literal_underscores_and_rule_bindings() {
             let result = bounded(text, DEFAULT_BYTES);
             assert_eq!(result["compliance"].as_array().unwrap().len(), count);
             if count > 0 {
-                assert_eq!(result["compliance"][0]["rule_id"], "_shared_");
+                let mut ids: Vec<_> = result["compliance"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["rule_id"].as_str().unwrap())
+                    .collect();
+                ids.sort();
+                assert_eq!(ids, ["_shared_", "_shared_", "_shared_", "audit"]);
             }
         }
     }
@@ -1034,7 +1054,48 @@ fn code_span_preserves_literal_underscores_and_rule_bindings() {
         cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
         DEFAULT_BYTES,
     );
-    assert_eq!(result["affected_rules"][0]["path"], rule);
+    let rules = result["affected_rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 2);
+    for path in [rule, "_cross_target/design-rules/audit.toml"] {
+        assert!(rules.iter().any(|r| r["path"] == path));
+    }
+}
+
+#[test]
+fn checklist_ignores_unrelated_tables_even_when_a_cell_names_a_rule() {
+    let repo = Repo::backend_and_app();
+    for (rule, target) in [("audit", "rust-backend"), ("legacy", "app")] {
+        repo.write(
+            &format!("stack/_cross_target/design-rules/{rule}.toml"),
+            &format!("[metadata]\nbinds=['{target}']"),
+        );
+    }
+    let checklist = "product/compliance/_cross_target.md";
+    let cache = GraphCache::default();
+    for header in ["**Rule ID**", "`ID`", "Rule"] {
+        repo.write(checklist, &format!(
+            "| Version | Notes |\n| --- | --- |\n| legacy | Former layout |\n| rule | Old name |\n| legacy | Old format |\n\n| {header} | Test |\n|---|---|\n| audit | Verify isolation |"
+        ));
+        let graph = cache.snapshot(&repo.0).unwrap();
+        assert_eq!(graph.target_resource("app").unwrap()["compliance_count"], 0);
+        assert_eq!(
+            graph.target_resource("rust-backend").unwrap()["compliance_count"],
+            1
+        );
+        let filter = ImpactFilter {
+            paths: &[checklist],
+            ..Default::default()
+        };
+        let impact = bounded(
+            cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(impact["affected_rules"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            impact["affected_rules"][0]["path"],
+            "_cross_target/design-rules/audit.toml"
+        );
+    }
 }
 
 #[test]

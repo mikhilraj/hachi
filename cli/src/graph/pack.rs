@@ -11,7 +11,7 @@ pub(super) struct Rank {
     pub(super) provenance: EdgeProvenance,
 }
 
-pub(super) fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|s| s.len() > 2)
         .map(|word| word.to_lowercase())
@@ -31,6 +31,36 @@ pub(super) fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 
 type Matches<'a> = [Vec<(&'a GraphNode, Rank)>; 4];
 
+#[derive(Default)]
+pub(super) struct Terms<'a> {
+    layers: BTreeSet<&'a str>,
+    keywords: BTreeSet<String>,
+}
+
+impl<'a> Terms<'a> {
+    const LIMIT: usize = 64;
+
+    pub(super) fn add_review_file(&mut self, path: &str, layer: Option<&'a str>) {
+        self.layers.extend(layer);
+        if self.keywords.len() < Self::LIMIT {
+            self.keywords.extend(words(path).take(16));
+        }
+    }
+
+    pub(super) fn ranked(mut self) -> Vec<String> {
+        // Only ordinary keywords can be dropped when the budget fills up.
+        for &layer in &self.layers {
+            self.keywords.remove(layer);
+        }
+        let remaining = Self::LIMIT.saturating_sub(self.layers.len());
+        self.layers
+            .into_iter()
+            .map(str::to_owned)
+            .chain(self.keywords.into_iter().take(remaining))
+            .collect()
+    }
+}
+
 impl ArchGraph {
     fn select<'a>(
         &'a self,
@@ -42,16 +72,14 @@ impl ArchGraph {
             ensure_active_target(t, &self.scope)?;
         }
         let mut selection = Selection::default();
-        let mut terms = BTreeSet::new();
+        let mut terms = Terms::default();
         let task = filter.task.to_lowercase();
         for file in files {
             check_cancelled()?;
             let owner = self.ownership(file);
             selection.add(self, &owner);
-            if let Some(layer) = owner.layer {
-                terms.insert(layer.to_owned());
-            }
-            terms.extend(words(file).take(16));
+            terms.layers.extend(owner.layer);
+            terms.keywords.extend(words(file).take(16));
         }
         let targets = &mut selection.targets;
         if let Some(t) = target {
@@ -84,7 +112,7 @@ impl ArchGraph {
                 else {
                     continue;
                 };
-                terms.insert(best.to_owned());
+                terms.keywords.insert(best.to_owned());
                 targets.extend(
                     rules
                         .iter()
@@ -110,9 +138,8 @@ impl ArchGraph {
         for t in targets.iter() {
             intent = intent.replace(t, " ");
         }
-        terms.extend(words(&intent).take(32));
-        let terms = terms.into_iter().take(64).collect::<Vec<_>>();
-        Ok((selection, terms))
+        terms.keywords.extend(words(&intent).take(32));
+        Ok((selection, terms.ranked()))
     }
 
     fn traverse(

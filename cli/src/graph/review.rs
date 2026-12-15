@@ -24,8 +24,11 @@ pub(super) fn checked_path(root: &Dir, raw: &str) -> Result<(String, bool)> {
     Ok((path, exists))
 }
 
-fn config_path(path: &str) -> &str {
-    rel_below(rel_below(path, ".code-generation-config"), "stack")
+fn under_root<'a>(path: &'a str, prefix: Option<&str>) -> Option<&'a str> {
+    match prefix? {
+        "" => Some(path),
+        root => path.strip_prefix(root)?.strip_prefix('/'),
+    }
 }
 
 fn is_contract(path: &str) -> bool {
@@ -98,27 +101,33 @@ impl Ownership<'_> {
 }
 
 impl ArchGraph {
-    // Git and callers can name a document from the repository root. Citations
-    // already use graph paths and must not lose a matching target component.
-    pub(super) fn repo_document_at(&self, path: &str) -> Option<NodeIndex> {
-        let relative = rel_below(path, self.stack_prefix.as_deref().unwrap_or_default());
-        if relative != path
-            && let Some(i) = self.target_document(relative, relative)
+    // A physical path must be under the root that supplied that kind of document.
+    fn physical_document_path<'p>(&self, path: &'p str) -> Option<&'p str> {
+        if let Some(relative) = under_root(path, self.app_prefix.as_deref())
+            && let Some(product) = relative.strip_prefix("product/")
+            && matches!(
+                product.split('/').next(),
+                Some("contracts" | "compliance" | "overrides")
+            )
         {
-            return Some(i);
+            return Some(relative);
         }
-        self.document_at(path)
+        let relative = under_root(path, self.stack_prefix.as_deref())?;
+        let folder = relative.split('/').nth(1)?;
+        (folder == CHECKLIST || is_content_dir(folder)).then_some(relative)
+    }
+
+    // Impact and task packs also accept shorthand graph references.
+    pub(super) fn reference_path<'p>(&self, path: &'p str) -> &'p str {
+        self.physical_document_path(path)
+            .unwrap_or_else(|| rel_below(rel_below(path, ".code-generation-config"), "stack"))
     }
 
     pub(super) fn document_at(&self, path: &str) -> Option<NodeIndex> {
-        let path = config_path(path);
         if is_contract(path) {
             return self.index.get(&key(Kind::Contract, ARBITER, path)).copied();
         }
-        self.target_document(path, rel_below(path, "product/overrides"))
-    }
-
-    fn target_document(&self, path: &str, target_path: &str) -> Option<NodeIndex> {
+        let target_path = rel_below(path, "product/overrides");
         let (target, rest) = target_path.split_once('/')?;
         let kind = match rest.split_once('/')?.0 {
             "design-rules" => Kind::Rule,
@@ -134,20 +143,12 @@ impl ArchGraph {
     // Deleted files have no graph node. Only repository paths under the
     // configured roots can establish ownership without a document.
     fn architecture_target(&self, path: &str) -> Option<&str> {
-        let target = if let Some(name) =
-            path.strip_prefix(".code-generation-config/product/compliance/")
-        {
+        let target = if let Some(name) = path.strip_prefix("product/compliance/") {
             name.strip_suffix(".md")?
-        } else if let Some(rest) = path.strip_prefix(".code-generation-config/product/overrides/") {
+        } else if let Some(rest) = path.strip_prefix("product/overrides/") {
             rest.split_once('/')?.0
         } else {
-            let prefix = self.stack_prefix.as_deref()?;
-            let relative = if prefix.is_empty() {
-                path
-            } else {
-                path.strip_prefix(prefix)?.strip_prefix('/')?
-            };
-            let (target, rest) = relative.split_once('/')?;
+            let (target, rest) = path.split_once('/')?;
             let (folder, file) = rest.split_once('/')?;
             if !(folder == CHECKLIST && file.ends_with(".md")
                 || is_content_dir(folder) && is_toml(file))
@@ -161,12 +162,11 @@ impl ArchGraph {
     }
 
     pub(super) fn ownership(&self, path: &str) -> Ownership<'_> {
-        let relative = rel_below(path, self.stack_prefix.as_deref().unwrap_or_default());
-        if let Some(checklist) = self
-            .checklists
-            .get(relative)
-            .or_else(|| self.checklists.get(config_path(path)))
-        {
+        self.ownership_at(path, Some(self.reference_path(path)))
+    }
+
+    fn ownership_at(&self, path: &str, document_path: Option<&str>) -> Ownership<'_> {
+        if let Some(checklist) = document_path.and_then(|p| self.checklists.get(p)) {
             return Ownership {
                 targets: BTreeMap::from([(self.graph[checklist.owner].target.as_str(), Derived)]),
                 checklist: Some(checklist),
@@ -174,8 +174,8 @@ impl ArchGraph {
             };
         }
         let mut result = Ownership {
-            document: self.repo_document_at(path),
-            contract: is_contract(config_path(path)),
+            document: document_path.and_then(|p| self.document_at(p)),
+            contract: document_path.is_some_and(is_contract),
             ..Default::default()
         };
         if let Some(i) = result.document {
@@ -202,37 +202,52 @@ impl ArchGraph {
             result.targets.insert(ARBITER, Inferred);
             return result;
         }
-        // Target names are fallbacks. Within each class the longest
-        // component-aligned prefix wins, preserving ties across targets.
+        self.source_ownership(path)
+    }
+
+    fn source_ownership(&self, path: &str) -> Ownership<'_> {
+        let mut result = Ownership::default();
+        // Resolve registry ownership before considering any module layers.
+        let matches = |prefix: &str| {
+            path == prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|s| s.starts_with('/'))
+        };
         let mut best = (false, 0);
         for target in &self.scope.active_targets {
             let idx = self.index[&key(Kind::Target, target, "")];
             for edge in self.graph.edges(idx) {
-                let Relation::OwnsPath { prefix, layer } = &edge.weight().relation else {
+                let Relation::OwnsPath { prefix, .. } = &edge.weight().relation else {
                     continue;
                 };
                 let p = edge.weight().provenance;
-                let priority = (matches!(p, Declared | Derived), prefix.len());
-                if priority < best
-                    || !(path == prefix
-                        || path
-                            .strip_prefix(prefix)
-                            .is_some_and(|s| s.starts_with('/')))
-                {
+                let priority = (p == Declared, prefix.len());
+                if p == Derived || priority < best || !matches(prefix) {
                     continue;
                 }
                 if priority > best {
                     best = priority;
                     result.targets.clear();
-                    result.layer = None;
                 }
-                result
-                    .targets
-                    .entry(target)
-                    .and_modify(|v| *v = (*v).min(p))
-                    .or_insert(p);
-                if !layer.is_empty() {
+                result.targets.insert(target, p);
+            }
+        }
+        let mut layer_len = best.1;
+        for (&target, provenance) in &mut result.targets {
+            if *provenance != Declared {
+                continue;
+            }
+            let idx = self.index[&key(Kind::Target, target, "")];
+            for edge in self.graph.edges(idx) {
+                if let Relation::OwnsPath { prefix, layer } = &edge.weight().relation
+                    && edge.weight().provenance == Derived
+                    && prefix.len() >= layer_len
+                    && matches(prefix)
+                {
+                    layer_len = prefix.len();
                     result.layer = Some(layer);
+                    *provenance = Derived;
                 }
             }
         }
@@ -271,7 +286,7 @@ pub(super) struct Review<'a> {
     confirmed: BTreeSet<&'a str>,
     sources: BTreeMap<&'a str, SourceChanges<'a>>,
     contracts: BTreeSet<NodeIndex>,
-    terms: BTreeMap<&'a str, BTreeSet<String>>,
+    terms: BTreeMap<&'a str, pack::Terms<'a>>,
     unowned: Vec<&'a str>,
     missing_contracts: Vec<&'a str>,
     missing_documents: Vec<&'a str>,
@@ -296,8 +311,9 @@ impl<'a> Review<'a> {
         path: &'a str,
         removed: bool,
     ) -> Ownership<'a> {
+        let document_path = arch.physical_document_path(path);
         let missing = if removed {
-            arch.architecture_target(path)
+            document_path.and_then(|p| arch.architecture_target(p))
         } else {
             None
         };
@@ -308,7 +324,7 @@ impl<'a> Review<'a> {
                 ..Default::default()
             }
         } else {
-            arch.ownership(path)
+            arch.ownership_at(path, document_path)
         };
         self.selection.add(arch, &owner);
         self.confirmed.extend(
@@ -358,11 +374,10 @@ impl<'a> Review<'a> {
         // Layer names also occur in path keywords. Keep both local to the
         // owner while allowing shared guidance to match any changed file.
         for target in owner.targets.keys().copied().chain([ARBITER]) {
-            let terms = self.terms.entry(target).or_default();
-            if terms.len() < 64 {
-                terms.extend(owner.layer.map(str::to_owned));
-                terms.extend(pack::words(path).take(16));
-            }
+            self.terms
+                .entry(target)
+                .or_default()
+                .add_review_file(path, owner.layer);
         }
         owner
     }
@@ -392,7 +407,7 @@ impl<'a> Review<'a> {
         }
         let terms: BTreeMap<_, _> = std::mem::take(&mut self.terms)
             .into_iter()
-            .map(|(target, words)| (target, words.into_iter().take(64).collect::<Vec<_>>()))
+            .map(|(target, terms)| (target, terms.ranked()))
             .collect();
         let terms_for = |target: &str| terms.get(target).map_or(&[][..], Vec::as_slice);
         let [mut rules, mut templates, rows, _] = arch.rank(&self.selection, terms_for, None)?;

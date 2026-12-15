@@ -277,6 +277,7 @@ pub(crate) struct ArchGraph {
     scope: ProductScope,
     pub(crate) snapshot_id: String,
     repo_dir: String,
+    app_prefix: Option<String>,
     stack_prefix: Option<String>,
     rule_aliases: BTreeMap<String, NodeIndex>,
     checklists: BTreeMap<String, Checklist>,
@@ -299,14 +300,17 @@ fn key(kind: Kind, target: &str, path: &str) -> String {
     format!("{kind:?}:{target}:{path}")
 }
 
+fn repo_prefix(repo: &Path, root: &Path) -> Option<String> {
+    root.strip_prefix(repo)
+        .ok()
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+}
+
 fn stack_prefix(resolved: &ResolvedStack) -> Result<Option<String>> {
     let canonical = |path: &Path| fs::canonicalize(path).map_err(|e| HachiError::io(path, e));
     let repo = canonical(&resolved.repo_root)?;
     let stack = canonical(&resolved.stack_root)?;
-    Ok(stack
-        .strip_prefix(repo)
-        .ok()
-        .map(|relative| relative.to_string_lossy().replace('\\', "/")))
+    Ok(repo_prefix(&repo, &stack))
 }
 
 struct Builder {
@@ -316,6 +320,8 @@ struct Builder {
     references: Vec<Citation>,
     fingerprints: BTreeMap<String, [u8; 32]>,
     layouts: BTreeSet<String>,
+    // Rules for the current target are scanned before its checklists.
+    literal_ids: BTreeSet<String>,
 }
 
 struct Citation {
@@ -350,26 +356,22 @@ fn compact(text: &str) -> String {
     value
 }
 
-fn compliance_id(cell: &str) -> String {
-    let mut id = cell.trim();
-    loop {
-        // Emphasis can wrap a code span, but its contents are literal.
-        if let Some(inner) = id.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
-            return inner.trim_matches('`').trim().to_owned();
-        }
-        if let Some(inner) = ['*', '_']
-            .into_iter()
-            .find_map(|marker| id.strip_prefix(marker)?.strip_suffix(marker))
-        {
-            id = inner.trim();
-        } else if id.ends_with(')')
-            && let Some((name, _)) = id.split_once('(')
-        {
-            id = name.trim_end();
-        } else {
-            return id.to_owned();
-        }
+fn compliance_id(cell: &str, literal_ids: &BTreeSet<String>) -> String {
+    let text = cell.replace(['`', '*'], "");
+    let mut id = text.trim();
+    if id.ends_with(')')
+        && let Some((name, _)) = id.split_once('(')
+    {
+        id = name.trim_end();
     }
+    // Underscores can be part of a declared ID, including an inactive rule.
+    while let Some(inner) = id.strip_prefix('_').and_then(|s| s.strip_suffix('_')) {
+        if literal_ids.contains(id) {
+            break;
+        }
+        id = inner.trim();
+    }
+    id.to_owned()
 }
 
 fn strings(value: Option<&toml::Value>) -> impl Iterator<Item = &str> {
@@ -415,7 +417,9 @@ impl ArchGraph {
             // cross-target rule was filtered out during compilation.
             return node.target != ARBITER || !self.inactive_cross_rules.contains(&node.id);
         }
-        parents.any(|i| applies(i) && relevant(&self.graph[i]))
+        parents.any(|rule| {
+            applies(rule) && (selection.nodes.contains(&rule) || relevant(&self.graph[rule]))
+        })
     }
 
     fn contract_index(&self, reference: &str) -> Option<NodeIndex> {
@@ -483,6 +487,7 @@ impl ArchGraph {
                 scope,
                 snapshot_id: String::new(),
                 repo_dir: ctx.resolved.repo_root.to_string_lossy().into_owned(),
+                app_prefix: repo_prefix(&ctx.resolved.repo_root, &ctx.resolved.app_root),
                 stack_prefix: stack_prefix(&ctx.resolved)?,
                 rule_aliases: BTreeMap::new(),
                 checklists: BTreeMap::new(),
@@ -497,6 +502,7 @@ impl ArchGraph {
             references: Vec::new(),
             fingerprints,
             layouts: BTreeSet::new(),
+            literal_ids: BTreeSet::new(),
         };
         for t in &targets {
             builder.node(GraphNode::new(Kind::Target, t, ""))?;
@@ -504,6 +510,7 @@ impl ArchGraph {
         let arbiter = builder.target(ARBITER).unwrap();
         for t in &targets {
             check_cancelled()?;
+            builder.literal_ids.clear();
             let owner = builder.target(t).unwrap();
             if t != ARBITER {
                 builder.edge(arbiter, owner, Relation::AppliesTo, Declared)?;
@@ -796,6 +803,10 @@ impl Builder {
                 .map(String::as_str)
                 .collect();
             node.id = effective_rule_id_from_toml(doc, &stem).1;
+            if node.id.starts_with('_') && node.id.ends_with('_') {
+                self.budget.charge(node.id.len())?;
+                self.literal_ids.insert(node.id.clone());
+            }
             if !binds.applies(&active) {
                 if target == ARBITER {
                     self.budget.charge(node.id.len())?;
@@ -997,32 +1008,39 @@ impl Builder {
     fn rows(&mut self, target: &str, path: &str, body: &str) -> Result<()> {
         let mut rows = Vec::new();
         let mut fence = None;
-        let mut table = false;
+        let mut checklist_table = None;
         let mut heading = "";
         for (i, line) in body.lines().enumerate() {
             let line = line.trim();
             if in_markdown_code(&mut fence, line) {
-                table = false;
+                checklist_table = None;
                 continue;
             }
             if line.starts_with('#') {
                 heading = line.trim_start_matches('#').trim();
             }
-            let (id, summary) = if line.starts_with('|') {
-                if is_markdown_separator_row(line) {
-                    table = true;
+            let (id, summary) = if let Some(row) = line.strip_prefix('|') {
+                let mut cells = row.split('|').map(str::trim);
+                let first = cells.next().unwrap_or_default();
+                // Only the first row of a table can identify a checklist.
+                let Some(checklist) = checklist_table else {
+                    let header = first.trim_matches(['`', '*', ' ']);
+                    checklist_table = Some(
+                        ["rule id", "id", "rule"]
+                            .iter()
+                            .any(|h| header.eq_ignore_ascii_case(h)),
+                    );
+                    continue;
+                };
+                if !checklist || is_markdown_separator_row(line) {
                     continue;
                 }
-                if !table {
-                    continue;
-                }
-                let mut cells = line.trim_matches('|').split('|').map(str::trim);
                 (
-                    compliance_id(cells.next().unwrap_or_default()),
+                    compliance_id(first, &self.literal_ids),
                     cells.next().unwrap_or_default(),
                 )
             } else {
-                table = false;
+                checklist_table = None;
                 let Some(item) = line
                     .strip_prefix("- [ ] ")
                     .or_else(|| line.strip_prefix("- [x] "))
