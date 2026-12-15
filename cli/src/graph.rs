@@ -295,6 +295,8 @@ pub(crate) struct ArchGraph {
     // Includes filtered rules so their checks cannot become standalone guidance.
     cross_rule_ids: BTreeSet<String>,
     contract_ids: BTreeMap<String, NodeIndex>,
+    // None marks a shared stem, which requires an explicit contract path.
+    contract_stems: BTreeMap<String, Option<NodeIndex>>,
     contract_resources: OnceLock<BTreeMap<String, NodeIndex>>,
     inherit_cycles: usize,
     warnings: Vec<String>,
@@ -454,31 +456,35 @@ impl ArchGraph {
 
     fn contract_index(&self, reference: &str) -> Option<NodeIndex> {
         // Determine intent before normalization removes an explicit "./".
-        if !reference.contains(['/', '\\']) && !reference.ends_with(".toml") {
-            return self.contract_by_name(reference);
+        if !reference.contains(['/', '\\']) {
+            return match reference.strip_suffix(".toml") {
+                Some(stem) => self.unique_contract_stem(stem),
+                None => self.contract_by_name(reference),
+            };
         }
         let normalized = review::relative(reference).ok()?;
-        let name = if normalized.contains('/') {
-            self.reference_path(&normalized)?
-                .strip_prefix("product/contracts/")?
-        } else {
-            &normalized
+        let path = self.reference_path(&normalized)?;
+        let name = match path.strip_prefix("product/contracts/") {
+            Some(name) => name,
+            None if path == normalized => path,
+            None => return None,
         };
-        self.contract_file(name.strip_suffix(".toml").unwrap_or(name))
+        self.contract_at(name.strip_suffix(".toml").unwrap_or(name))
     }
 
     fn contract_by_name(&self, name: &str) -> Option<NodeIndex> {
         self.contract_ids
             .get(name)
             .copied()
-            .or_else(|| self.contract_file(name))
+            .or_else(|| self.unique_contract_stem(name))
     }
 
-    fn contract_file(&self, stem: &str) -> Option<NodeIndex> {
-        let path = format!("product/contracts/{stem}.toml");
-        self.index
-            .get(&key(Kind::Contract, ARBITER, &path))
-            .copied()
+    fn unique_contract_stem(&self, stem: &str) -> Option<NodeIndex> {
+        self.contract_stems.get(stem).copied().flatten()
+    }
+
+    fn contract_at(&self, relative_stem: &str) -> Option<NodeIndex> {
+        self.document_at(&format!("product/contracts/{relative_stem}.toml"))
     }
 
     fn compile(ctx: &QueryContext, watch: &mut Watch) -> Result<Self> {
@@ -526,7 +532,10 @@ impl ArchGraph {
             .as_ref()
             .map(|root| canonical(root.path()))
             .transpose()?;
-        let citation_roots = CitationRoots::new(app.as_deref(), &stack);
+        let citation_roots = CitationRoots {
+            app: app.as_deref().unwrap_or(&stack),
+            stack: &stack,
+        };
         let mut builder = Builder {
             arch: Self {
                 graph: DiGraph::new(),
@@ -543,6 +552,7 @@ impl ArchGraph {
                 checklists: BTreeMap::new(),
                 cross_rule_ids: BTreeSet::new(),
                 contract_ids: BTreeMap::new(),
+                contract_stems: BTreeMap::new(),
                 contract_resources: OnceLock::new(),
                 inherit_cycles: 0,
                 warnings: Vec::new(),
@@ -633,7 +643,7 @@ impl ArchGraph {
         if let Some(app) = &ctx.app {
             builder.scan(watch, app, "product/contracts", ARBITER, Kind::Contract)?;
             for (id, &i) in &builder.arch.contract_ids {
-                if let Some(other) = builder.arch.contract_file(id)
+                if let Some(other) = builder.arch.unique_contract_stem(id)
                     && i != other
                 {
                     builder.warnings.push(&mut builder.budget, format!(
@@ -1008,6 +1018,12 @@ impl Builder {
                 self.edge(idx, owner, Relation::AppliesTo, Declared)?;
             }
         } else if kind == Kind::Contract {
+            self.budget.charge(stem.len())?;
+            self.arch
+                .contract_stems
+                .entry(stem)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(idx));
             if let Some(id) = declared_id {
                 if let Some(&first) = self.arch.contract_ids.get(id) {
                     self.warnings.push(
@@ -1060,11 +1076,18 @@ impl Builder {
                         && let Some(entries) = child.as_table()
                     {
                         for (key, value) in entries {
-                            if !key.starts_with("required_")
-                                && let Some(path) = value.as_str()
-                                && !path.trim().is_empty()
-                            {
+                            if key.starts_with("required_") {
+                                continue;
+                            }
+                            if let Some(path) = value.as_str().filter(|s| !s.trim().is_empty()) {
                                 self.cite(idx, source, CitationKind::Data, path)?;
+                            } else {
+                                self.unresolved(
+                                    idx,
+                                    source,
+                                    Relation::MustRead,
+                                    &format!("[data] {key}"),
+                                )?;
                             }
                         }
                         continue;
@@ -1234,18 +1257,18 @@ impl Builder {
         &self,
         ctx: &'a QueryContext,
         path: &str,
-        relation: &Relation,
+        kind: CitationKind,
     ) -> Option<&'a QueryRoot> {
         let (target, rest) = path.split_once('/')?;
         if is_app_path(path) {
-            return ctx.app.as_ref().filter(|_| {
-                *relation == Relation::MustRead
-                    && is_toml(rest)
-                    && !path.starts_with("product/contracts/")
+            return ctx.app.as_ref().filter(|_| match kind {
+                CitationKind::Data => !review::is_contract(path),
+                CitationKind::MustRead => is_toml(rest) && !path.starts_with("product/contracts/"),
+                CitationKind::InheritFrom => false,
             });
         }
         let eligible = if self.target(target).is_some() {
-            *relation == Relation::MustRead && rest.starts_with("folder-structures/")
+            matches!(kind, CitationKind::MustRead) && rest.starts_with("folder-structures/")
         } else {
             self.arch.registered_targets.contains(target) && is_toml(rest)
         };
@@ -1276,23 +1299,14 @@ impl Builder {
                 CitationKind::InheritFrom => Relation::InheritsFrom,
                 CitationKind::MustRead | CitationKind::Data => Relation::MustRead,
             };
-            let path = if matches!(kind, CitationKind::Data) {
-                // Other product data, such as feature scope, has no graph node.
-                let path = roots.data_path(&source, &reference);
-                if !path.as_deref().is_some_and(review::is_contract) {
-                    continue;
-                }
-                path
-            } else {
-                resolve_path(
-                    &self.arch,
-                    roots,
-                    &self.arch.graph[from].target,
-                    &source,
-                    &reference,
-                )
-            };
-            let Some(path) = path else {
+            let Some(path) = resolve_path(
+                &self.arch,
+                roots,
+                &self.arch.graph[from].target,
+                &source,
+                &reference,
+                kind,
+            ) else {
                 record("unresolved", "");
                 self.unresolved(from, &source, relation, &reference)?;
                 continue;
@@ -1302,7 +1316,8 @@ impl Builder {
                 continue;
             }
             // Root-anchored product overrides are optional until the app supplies them.
-            if reference.starts_with(".code-generation-config/product/overrides/")
+            if !matches!(kind, CitationKind::Data)
+                && reference.starts_with(".code-generation-config/product/overrides/")
                 && path.starts_with("product/overrides/")
                 && is_toml(&path)
                 && !self.fingerprints.contains_key(&path)
@@ -1311,15 +1326,19 @@ impl Builder {
                 continue;
             }
             let dest = self.arch.document_at(&path).filter(|&i| {
-                let kind = self.arch.graph[i].kind;
-                kind == Kind::Rule
-                    || (relation == Relation::MustRead
-                        && matches!(kind, Kind::Template | Kind::Contract))
+                let document = self.arch.graph[i].kind;
+                match kind {
+                    CitationKind::InheritFrom => document == Kind::Rule,
+                    CitationKind::MustRead => {
+                        matches!(document, Kind::Rule | Kind::Template | Kind::Contract)
+                    }
+                    CitationKind::Data => document == Kind::Contract,
+                }
             });
             if let Some(to) = dest {
                 record("declared", &path);
                 self.edge(from, to, relation, Declared)?;
-            } else if let Some(root) = self.existence_root(ctx, &path, &relation)
+            } else if let Some(root) = self.existence_root(ctx, &path, kind)
                 && let Some((folder, name)) = path.rsplit_once('/')
                 && let Some(dir) = watch.directory(root, folder)?
                 && dir.is_file(name)?
@@ -1439,38 +1458,14 @@ fn is_app_path(path: impl AsRef<Path>) -> bool {
     path.starts_with("product") || path.starts_with("config")
 }
 
-// Keep both opened roots relative to their nearest common ancestor. Only
-// validated components below that boundary participate in lexical resolution.
+// Keep the physical roots so a relative citation may leave and re-enter
+// configuration. Only the normalized destination is mapped into the graph.
 struct CitationRoots<'a> {
     app: &'a Path,
     stack: &'a Path,
 }
 
-impl<'a> CitationRoots<'a> {
-    fn new(app: Option<&'a Path>, stack: &'a Path) -> Self {
-        let app = app.unwrap_or(stack);
-        // Separate volumes have no shared prefix, so keep their distinct roots.
-        let Some(common) = stack.ancestors().find(|root| app.starts_with(root)) else {
-            return Self { app, stack };
-        };
-        Self {
-            app: app.strip_prefix(common).unwrap(),
-            stack: stack.strip_prefix(common).unwrap(),
-        }
-    }
-
-    // [data] accepts anchored or physical paths, without rule citation shorthands.
-    fn data_path(&self, source: &str, reference: &str) -> Option<String> {
-        let reference = reference.replace('\\', "/");
-        if reference.starts_with('/') {
-            return None;
-        }
-        if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
-            return anchored_citation(tail);
-        }
-        self.relative(source, &reference)
-    }
-
+impl CitationRoots<'_> {
     fn relative(&self, source: &str, reference: &str) -> Option<String> {
         let root = if source.starts_with("product/overrides/") {
             self.app
@@ -1504,6 +1499,7 @@ fn resolve_path(
     target: &str,
     source: &str,
     reference: &str,
+    kind: CitationKind,
 ) -> Option<String> {
     let reference = reference.replace('\\', "/");
     if reference.starts_with('/') {
@@ -1513,6 +1509,10 @@ fn resolve_path(
         return anchored_citation(tail);
     }
     let relative = roots.relative(source, &reference);
+    // [data] accepts anchored or physical paths, without rule shorthands.
+    if matches!(kind, CitationKind::Data) {
+        return relative;
+    }
     if let Some(path) = &relative
         && (arch.filtered_documents.contains(path) || arch.document_at(path).is_some())
     {

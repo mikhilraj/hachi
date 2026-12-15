@@ -535,10 +535,27 @@ fn review_rejects_unsafe_paths_including_missing_children() {
 }
 
 #[test]
+fn derived_source_ownership_takes_precedence_over_rule_shorthand() {
+    let repo = Repo::backend_and_app();
+    repo.write(
+        "product/product.toml",
+        "[targets]\nactive=['rust-backend','app']\n[targets.app]\nroots=['rust-backend/']\n[[modules]]\nname='design-rules'\ntarget='app'\nlayers=['domain']",
+    );
+    let path = "rust-backend/design-rules/domain/formatting.toml";
+    repo.write(&format!("stack/{path}"), "");
+    let graph = GraphCache::default().snapshot(&repo.0).unwrap();
+    let owner = graph.ownership(path, false).unwrap();
+    assert_eq!(owner.targets, BTreeMap::from([("app", Derived)]));
+    assert!(owner.document.is_none());
+    assert_eq!(owner.layer, Some("domain"));
+}
+
+#[test]
 fn template_data_reads_only_top_level_contract_paths() {
     let repo = Repo::backend_and_app();
     repo.write("product/contracts/market.toml", "");
     repo.write("product/contracts/other.toml", "");
+    repo.write("product/features/feature-scope.toml", "");
     let template = "app/code-structures/item.toml";
     repo.write(
         &format!("stack/{template}"),
@@ -571,6 +588,41 @@ other = ".code-generation-config/product/contracts/other.toml"
     assert_eq!(
         market["bindings"],
         json!([{"target":ARBITER,"role":"producer","provenance":"inferred"}])
+    );
+}
+
+#[test]
+fn data_references_report_invalid_destinations_and_missing_metadata() {
+    let repo = Repo::backend_and_app();
+    let rule = "app/design-rules/data.toml";
+    let outside = "../../../../product/contracts/price.toml";
+    let feature = ".code-generation-config/product/features/scope.toml";
+    let missing = ".code-generation-config/product/overrides/app/design-rules/local.toml";
+    repo.write("product/contracts/price.toml", "");
+    repo.write(
+        &format!("stack/{rule}"),
+        &format!("[data]\nprice='{outside}'\nfeature='{feature}'\nlocal='{missing}'\nempty=''\ninvalid=42"),
+    );
+    let cache = GraphCache::default();
+    let graph = cache.snapshot(&repo.0).unwrap();
+    for reference in [outside, feature, missing, "[data] empty", "[data] invalid"] {
+        assert!(
+            graph
+                .warnings
+                .contains(&format!("unresolved MustRead in {rule}: {reference}")),
+            "{:?}",
+            graph.warnings
+        );
+    }
+    repo.write("product/features/scope.toml", "");
+    let present = cache.snapshot(&repo.0).unwrap();
+    assert_ne!(present.snapshot_id, graph.snapshot_id);
+    assert_eq!(present.warnings.len(), 4);
+    assert!(
+        !present
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(feature))
     );
 }
 
@@ -897,6 +949,15 @@ fn contract_resource_names_are_unique_safe_and_resolve_to_their_documents() {
         assert!(paths.insert(item["path"].as_str().unwrap().to_owned()));
     }
     assert_eq!(paths.len(), 10);
+    assert_eq!(graph.contract_index("market"), None);
+    assert_eq!(graph.contract_index("rates"), None);
+    for path in ["market", "billing/market", "billing/rates", "orders/rates"] {
+        let document = format!("product/contracts/{path}.toml");
+        assert_eq!(
+            graph.contract_index(&document),
+            graph.document_at(&document)
+        );
+    }
     assert_eq!(
         graph.contract_resource("market").unwrap()["path"],
         "product/contracts/market.toml"
@@ -956,6 +1017,28 @@ fn resource_access_refreshes_the_oldest_snapshot_before_eviction() {
     assert!(cache.resource_snapshot(&ids[0]).is_some());
     assert!(cache.resource_snapshot(&ids[1]).is_none());
     assert_eq!(cache.snapshots().len(), MAX_SNAPSHOTS);
+}
+
+#[test]
+fn declared_ids_outrank_nested_stems_but_filenames_select_the_file() {
+    let repo = Repo::backend_and_app();
+    let billing = "product/contracts/billing/invoice.toml";
+    let orders = "product/contracts/orders/purchase.toml";
+    repo.write(billing, "id='billing'");
+    repo.write(orders, "id='invoice'");
+    let graph = GraphCache::default().snapshot(&repo.0).unwrap();
+    assert_eq!(graph.contract_index("invoice"), graph.document_at(orders));
+    assert_eq!(
+        graph.contract_index("invoice.toml"),
+        graph.document_at(billing)
+    );
+    assert_eq!(graph.contract_index("billing"), graph.document_at(billing));
+    assert_eq!(graph.contract_index("purchase"), graph.document_at(orders));
+    assert!(
+        graph
+            .contract_index("product/contracts/invoice.toml")
+            .is_none()
+    );
 }
 
 #[test]

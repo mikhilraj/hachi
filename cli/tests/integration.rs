@@ -11760,16 +11760,30 @@ fn explicit_stack_references_do_not_select_application_documents() {
 
 #[test]
 fn stack_source_roots_keep_proposed_and_deleted_files_owned() {
-    assert_source_ownership("stack/", &["stack/config/Mode.kt", "stack/product/New.kt"]);
+    assert_source_ownership(
+        "stack/",
+        &["stack/config/Mode.kt", "stack/product/New.kt"],
+        None,
+    );
 }
 
 #[test]
 fn contract_shorthand_keeps_proposed_and_deleted_files_owned() {
     let path = "product/contracts/custom.toml";
-    assert_source_ownership(path, &[path]);
+    assert_source_ownership(path, &[path], None);
 }
 
-fn assert_source_ownership(root: &str, paths: &[&str]) {
+#[test]
+fn indexed_contracts_do_not_displace_declared_sources() {
+    for path in [
+        "product/contracts/custom.toml",
+        "product/contracts/billing/custom.toml",
+    ] {
+        assert_source_ownership(path, &[path], Some(path));
+    }
+}
+
+fn assert_source_ownership(root: &str, paths: &[&str], matching_contract: Option<&str>) {
     let tmp = TempDir::new("source-ownership");
     let repo = tmp.path();
     let cfg = repo.join(".code-generation-config");
@@ -11785,6 +11799,9 @@ fn assert_source_ownership(root: &str, paths: &[&str]) {
     let contract = "product/contracts/market.toml";
     write_file(&cfg.join("stack").join(rule), "");
     write_file(&cfg.join(contract), "producer='app'");
+    if let Some(document) = matching_contract {
+        write_file(&cfg.join(document), "producer='api'");
+    }
     init_review_repo(repo);
     let mut base = review_revision(repo, None);
     let mut session = McpSession::spawn(|_| {});
@@ -11820,6 +11837,14 @@ fn assert_source_ownership(root: &str, paths: &[&str]) {
             assert_eq!(pack["targets"], json!(["_cross_target", "app"]), "{pack}");
             assert_eq!(pack["rules"][0]["path"], rule);
             assert_eq!(pack["contracts"][0]["path"], contract);
+            if let Some(document) = matching_contract {
+                let physical = format!(".code-generation-config/{document}");
+                for selector in [json!({"contract":document}), json!({"paths":[physical]})] {
+                    let explicit = depth_one_impact(&mut session, repo, selector);
+                    assert_eq!(explicit["affected_contracts"][0]["path"], document);
+                    assert_eq!(explicit["affected_targets"][0]["target"], "api");
+                }
+            }
         }
         if matches!(state, "proposed" | "committed deletion") {
             continue;
@@ -11845,16 +11870,94 @@ fn assert_source_ownership(root: &str, paths: &[&str]) {
 }
 
 #[test]
+fn nested_contract_stems_match_resources_and_declared_consumers() {
+    let tmp = TempDir::new("nested-contracts");
+    let repo = tmp.path();
+    let cfg = repo.join(".code-generation-config");
+    write_file(
+        &cfg.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.app]\nroots=['src/']\n[targets.api]",
+    );
+    let product = cfg.join("product/product.toml");
+    let consumes = |name: &str| {
+        write_file(
+            &product,
+            &format!("[targets]\nactive=['app','api']\n[targets.app]\nconsumes=['{name}']"),
+        )
+    };
+    consumes("invoice");
+    let billing = "product/contracts/billing/invoice.toml";
+    write_file(&cfg.join(billing), "producer='api'");
+    let mut session = McpSession::spawn(|_| {});
+    let source = json!({"repo_dir":repo,"path":"src/main.rs"});
+    let file = tool_payload(&session.call("hachi_check_file", source.clone()));
+    assert_eq!(file["ownership"]["targets"], json!(["app"]));
+    assert_eq!(file["findings"], json!([]));
+    let id = file["snapshot_id"].as_str().unwrap();
+    let uri = format!("hachi://snapshot/{id}/contract/invoice");
+    let resource = read_resource(&mut session, &uri);
+    assert_eq!(resource["path"], billing);
+    assert_eq!(resource["id"], "invoice");
+    assert_eq!(resource["consumers"], json!(["app"]));
+    assert_eq!(resource["producers"], json!(["api"]));
+    let bindings = json!([
+        {"target":"api","role":"producer","provenance":"Declared"},
+        {"target":"app","role":"consumer","provenance":"Declared"}
+    ]);
+    for name in ["invoice", "invoice.toml", billing] {
+        let impact = depth_one_impact(&mut session, repo, json!({"contract":name}));
+        assert_eq!(impact["warnings"], json!([]));
+        assert_eq!(impact["seeds"], json!([billing]));
+        assert_eq!(impact["affected_targets"], bindings);
+    }
+
+    let orders = "product/contracts/orders/invoice.toml";
+    write_file(&cfg.join(orders), "producer='api'");
+    let ambiguous = tool_payload(&session.call("hachi_check_file", source));
+    assert_eq!(ambiguous["findings"][0]["code"], "unresolved_contract");
+    for name in ["invoice", "invoice.toml"] {
+        let result = session.call("hachi_impact", json!({"repo_dir":repo,"contract":name}));
+        assert_eq!(result["result"]["isError"], true);
+    }
+    consumes("billing/invoice.toml");
+    for (name, path) in [
+        ("billing/invoice.toml", billing),
+        (billing, billing),
+        (orders, orders),
+    ] {
+        let impact = depth_one_impact(&mut session, repo, json!({"contract":name}));
+        assert_eq!(impact["warnings"], json!([]));
+        assert_eq!(impact["seeds"], json!([path]));
+        if path == billing {
+            assert_eq!(impact["affected_targets"], bindings);
+        } else {
+            assert_eq!(impact["affected_targets"], json!([bindings[0]]));
+        }
+    }
+    session.finish();
+}
+
+#[test]
 fn missing_data_contracts_are_diagnosed_until_restored() {
-    assert_data_contract_lifecycle("product/contracts/market.toml");
+    assert_data_contract_lifecycle("product/contracts/market.toml", ".code-generation-config/");
 }
 
 #[test]
 fn nested_data_contracts_are_diagnosed_until_restored() {
-    assert_data_contract_lifecycle("product/contracts/billing/market.toml");
+    assert_data_contract_lifecycle(
+        "product/contracts/billing/market.toml",
+        ".code-generation-config/",
+    );
 }
 
-fn assert_data_contract_lifecycle(document: &str) {
+#[test]
+fn data_contracts_can_reenter_configuration_from_the_repo_root() {
+    for prefix in ["../../../../.code-generation-config/", "../../../"] {
+        assert_data_contract_lifecycle("product/contracts/billing/price.toml", prefix);
+    }
+}
+
+fn assert_data_contract_lifecycle(document: &str, prefix: &str) {
     let tmp = TempDir::new("data-contracts");
     let repo = tmp.path();
     write_legacy_app(repo, &[]);
@@ -11863,7 +11966,8 @@ fn assert_data_contract_lifecycle(document: &str) {
     let contract = format!(".code-generation-config/{document}");
     let rule = "rust-backend/design-rules/formatting.toml";
     let path = format!(".code-generation-config/stack/{rule}");
-    write_file(&repo.join(&path), &format!("[data]\nmarket='{contract}'"));
+    let reference = format!("{prefix}{document}");
+    write_file(&repo.join(&path), &format!("[data]\nmarket='{reference}'"));
     let mut session = McpSession::spawn(|_| {});
     let mut parent = base.clone();
     let mut snapshots = Vec::new();
@@ -11910,7 +12014,7 @@ fn assert_data_contract_lifecycle(document: &str) {
                 assert_eq!(impact["affected_contracts"], json!([]));
                 assert_eq!(
                     impact["warnings"],
-                    json!([format!("unresolved MustRead in {rule}: {contract}")])
+                    json!([format!("unresolved MustRead in {rule}: {reference}")])
                 );
             }
         }
@@ -14319,10 +14423,14 @@ fn changing_a_bound_rule_affects_its_target_without_changing_ownership() {
 fn single_target_products_resolve_citations_across_the_shipped_stack() {
     let tmp = TempDir::new("single-target");
     let repo = tmp.path();
-    copy_dir_recursive(
-        &real_stack_root().join("examples/library/product/contracts"),
-        &repo.join(".code-generation-config/product/contracts"),
-    );
+    for folder in ["contracts", "features"] {
+        copy_dir_recursive(
+            &real_stack_root()
+                .join("examples/library/product")
+                .join(folder),
+            &repo.join(".code-generation-config/product").join(folder),
+        );
+    }
     let mut session = McpSession::spawn(|cmd| {
         cmd.env("HACHI_LOCAL_PATH", real_stack_root());
     });

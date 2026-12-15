@@ -172,7 +172,7 @@ The four graph tools take an absolute `repo_dir` and use a local stack or an alr
 
 Working-tree status preserves Git’s two columns for staged and unstaged changes. Branch reviews use Git’s name-status codes for `base_ref...HEAD` and evaluate ownership against local configuration. A `mixed_revision` warning indicates local architecture changes, configuration files skipped by Git (including sparse checkout), or a stack outside the checkout. In that case, ownership and findings may differ from a clean checkout of `HEAD`.
 
-Bare contract references select a declared ID first, then a filename stem. Use a filename ending in `.toml` or a path such as `product/contracts/wire.toml` to select a specific file when names overlap.
+Bare contract references select a declared ID first, then a unique filename stem anywhere under `product/contracts/`. Use `invoice.toml` to bypass a matching declared ID. If several files share a stem, use a path such as `billing/invoice.toml` or `product/contracts/billing/invoice.toml`.
 
 On MCP `2025-06-18` and `2025-11-25`, `tools/list` includes an `outputSchema` for each graph tool. Successful calls return the same JSON object in `structuredContent` and as text in `content`. Earlier revisions return text only.
 

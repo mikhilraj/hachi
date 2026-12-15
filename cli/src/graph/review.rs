@@ -217,24 +217,22 @@ impl ArchGraph {
             return Some(self.document_ownership(document));
         }
         let source = self.source_ownership(path);
-        if exists && !is_reserved_config(path) {
-            return Some(source);
-        }
-        // A declared root or module layer outweighs a filename hint for a
-        // proposed or deleted source. Inferred target names cannot disambiguate it.
+        // A declared root or module layer identifies a source even when only
+        // the matching shorthand document exists. Inferred names cannot do so.
         let confirmed = source
             .targets
             .values()
             .any(|p| matches!(p, Declared | Derived));
-        let Some(reference) = Self::shorthand_path(path) else {
-            return confirmed.then_some(source);
-        };
+        if (exists || confirmed) && !is_reserved_config(path) {
+            return Some(source);
+        }
+        let reference = Self::shorthand_path(path)?;
         if !exists {
             let owner = self.document_ownership(reference);
             if owner.document.is_some()
                 || owner.filtered
                 || owner.checklist.is_some()
-                || (owner.contract && !confirmed)
+                || owner.contract
             {
                 return Some(owner);
             }

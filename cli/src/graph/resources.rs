@@ -30,7 +30,9 @@ impl ArchGraph {
                     || id.contains(char::is_control)
                     || id.starts_with('~')
                     || contracts.contains_key(id)
-                    || self.contract_by_name(id).is_some_and(|owner| owner != i)
+                    // Keep the flat document's existing URI if a nested file
+                    // makes its stem ambiguous. Other duplicates use aliases.
+                    || self.contract_by_name(id).or_else(|| self.contract_at(id)) != Some(i)
                 {
                     format!("~{}", contracts.len())
                 } else {
