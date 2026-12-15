@@ -960,23 +960,24 @@ internal class SdkAccessTest {
                 memberCallables(callee, null).any { it.receiverTypeReference != null }
         }
 
-        fun standardWithContext(
+        fun standardCoroutineCall(
             callee: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+            target: String,
         ): Boolean {
-            val pkg = "kotlinx.coroutines"
+            val pkg = target.substringBeforeLast('.')
+            val expected = target.substringAfterLast('.')
             val name = callee.getReferencedName()
             val receiver = callee.receiver
             if (receiver != null) {
-                return name == "withContext" && resolvePath(receiver) == pkg &&
+                return name == expected && resolvePath(receiver) == pkg &&
                     typePath(receiver) && topLevelCallables(callee).isEmpty()
             }
             val imports = callee.containingKtFile.importDirectives
             val explicit = imports.filter { it.visibleName == name }
-            val target = "$pkg.withContext"
             val imported = if (explicit.isNotEmpty()) {
                 explicit.all { it.importedFqName?.asString() == target }
             } else {
-                name == "withContext" && imports.any {
+                name == expected && imports.any {
                     it.isAllUnder && it.importedFqName?.asString() == pkg
                 }
             }
@@ -1036,14 +1037,8 @@ internal class SdkAccessTest {
             return key
         }
 
-        fun constructorName(call: org.jetbrains.kotlin.psi.KtCallExpression): String? {
-            val callee = call.calleeRef ?: return null
-            if (callee.getReferencedName().firstOrNull()?.isUpperCase() == true) {
-                return callee.callPath(call)
-            }
-            // Infer a stored type only for a verified alias, never a lowercase factory.
-            return importedConstructorName(call)?.takeIf { it in declarations }
-        }
+        fun constructorName(call: org.jetbrains.kotlin.psi.KtCallExpression) =
+            constructionType(call, allowUnresolved = true)
 
         private fun candidates(
             owner: org.jetbrains.kotlin.psi.KtClassOrObject,
@@ -1087,6 +1082,7 @@ internal class SdkAccessTest {
         fun constructionType(
             call: org.jetbrains.kotlin.psi.KtCallExpression,
             allowStandard: Boolean = false,
+            allowUnresolved: Boolean = false,
         ): String? {
             // An inferred property can itself shadow the call in its initializer.
             if (!resolvingCalls.add(call)) return null
@@ -1095,6 +1091,10 @@ internal class SdkAccessTest {
                 val key = ref.callPath(call) ?: return null
                 val owner = declarations[key]
                 if (owner != null) return key.takeIf { matchesConstructor(owner, call) }
+                // Only unindexed classifiers need the capitalization heuristic.
+                if (allowUnresolved) {
+                    return key.takeIf { ref.getReferencedName().firstOrNull()?.isUpperCase() == true }
+                }
                 // A standard classifier can establish a passive type, but cannot
                 // prove fresh construction of an indexed application member.
                 if (!allowStandard) return null
@@ -3088,7 +3088,20 @@ internal class SdkAccessTest {
                     if (it.getSpreadElement() != null) null else infer(it.getArgumentExpression())
                 }.distinct().singleOrNull()
             }
-            if (types.standardWithContext(callee)) {
+            val constructor = types.constructorName(call)
+            fun constructed(name: String): ProjectionType? {
+                val arguments = call.typeArguments.map { projectedType(it, types) }
+                // Match declaredType's order from the innermost classifier outwards.
+                val owner = types.declaration(name) as? org.jetbrains.kotlin.psi.KtClass
+                val enclosing = if (receiver != null && owner?.isInner() == true) {
+                    infer(receiver)?.arguments ?: return null
+                } else emptyList()
+                return ProjectionType(name, arguments = arguments + enclosing)
+            }
+            if (constructor != null && types.declaration(constructor) != null) {
+                return constructed(constructor)
+            }
+            if (types.standardCoroutineCall(callee, "kotlinx.coroutines.withContext")) {
                 if (call.lambdaArguments.isNotEmpty()) return transform()
                 val argument = call.valueArguments.singleOrNull {
                     it.getArgumentName()?.asName?.asString() == "block"
@@ -3097,10 +3110,19 @@ internal class SdkAccessTest {
                 return transform(block as? org.jetbrains.kotlin.psi.KtLambdaExpression)
             }
             return when (val operation = callee.getReferencedName()) {
-                "MutableStateFlow" -> ProjectionType("kotlinx.coroutines.flow.MutableStateFlow",
-                    StreamInput.MUTABLE_STATE, listOf(elements()))
-                "Channel" -> ProjectionType("kotlinx.coroutines.channels.Channel",
-                    StreamInput.CHANNEL, listOf(argument()))
+                "MutableStateFlow", "Channel" -> {
+                    val channel = operation == "Channel"
+                    val target = if (channel) "kotlinx.coroutines.channels.Channel"
+                        else "kotlinx.coroutines.flow.MutableStateFlow"
+                    // ViewModel projections also accept unqualified standard calls without imports.
+                    val projection = !forCoverage && receiver == null && bindingOf(callee) == null &&
+                        call.getParentOfType<org.jetbrains.kotlin.psi.KtClass>(true)
+                            ?.let(::isViewModel) == true &&
+                        types.standardCall(call, target.substringBeforeLast('.'))
+                    if (!projection && !types.standardCoroutineCall(callee, target)) return null
+                    if (channel) ProjectionType(target, StreamInput.CHANNEL, listOf(argument()))
+                    else ProjectionType(target, StreamInput.MUTABLE_STATE, listOf(elements()))
+                }
                 "listOf", "persistentListOf" -> list(elements())
                 "flowOf" -> flow(elements())
                 "isEnabled", "planUpdates" -> {
@@ -3127,15 +3149,7 @@ internal class SdkAccessTest {
                 "receiveAsFlow" -> flow(infer(receiver)?.element)
                 "toImmutableList" -> ProjectionType("kotlinx.collections.immutable.ImmutableList",
                     StreamInput.LIST, listOf(infer(receiver)?.element))
-                else -> types.constructorName(call)?.let { name ->
-                    val arguments = call.typeArguments.map { projectedType(it, types) }
-                    // Match declaredType's order from the innermost classifier outwards.
-                    val owner = types.declaration(name) as? org.jetbrains.kotlin.psi.KtClass
-                    val enclosing = if (receiver != null && owner?.isInner() == true) {
-                        infer(receiver)?.arguments ?: return null
-                    } else emptyList()
-                    ProjectionType(name, arguments = arguments + enclosing)
-                }
+                else -> constructor?.let(::constructed)
             }
         }
 
@@ -9281,6 +9295,62 @@ internal class SdkAccessTest {
                     checkBooleanFallthrough(flag, source + signature.replaceFirst("Int", "Long"))
                 }
             }
+        }
+    }
+
+    @Test
+    fun `given classes named like coroutine factories then their constructors keep their types`() {
+        for (name in listOf("Channel", "MutableStateFlow")) {
+            fun box(type: String) = "class Box { infix fun matches(v: $type): Boolean = true }"
+            val flag = "val flag = Box() matches $name()"
+            checkBooleanAssignment(flag, declarations = "class $name" + Char(10) + box(name))
+            checkBooleanAssignment("class $name; ${box(name)}; $flag")
+            val nested = "class Network { class $name }" + Char(10) + box("Network.$name")
+            checkBooleanAssignment("val flag = Box() matches Network.$name()", declarations = nested)
+            checkBooleanAssignment("val input = Network.$name(); val flag = Box() matches input",
+                declarations = nested)
+        }
+    }
+
+    @Test
+    fun `given coroutine factory names then only standard calls supply stream types`() {
+        fun inferred(call: String, header: String = ""): ProjectionType? {
+            val tree = parser.createFile("Factory.kt", header + Char(10) + "val result = $call")
+            val value = (tree.declarations.last() as org.jetbrains.kotlin.psi.KtProperty).initializer
+            val types = FeatureTypes(listOf(tree))
+            val result = inferType(value, types, forCoverage = true)
+            expectAllowed(inferType(value, types) == result, call)
+            return result
+        }
+        for ((target, kind) in listOf(
+            "kotlinx.coroutines.channels.Channel" to StreamInput.CHANNEL,
+            "kotlinx.coroutines.flow.MutableStateFlow" to StreamInput.MUTABLE_STATE,
+        )) {
+            val name = target.substringAfterLast('.')
+            val call = if (kind == StreamInput.CHANNEL) "$name<Int>()" else "$name(0)"
+            val expected = ProjectionType(target, kind, listOf(ProjectionType("kotlin.Int")))
+            val pkg = target.substringBeforeLast('.')
+            expectAllowed(inferred("$pkg.$call") == expected)
+            expectAllowed(inferred(call, "import $target") == expected)
+            expectAllowed(inferred(call, "import $pkg.*") == expected)
+            val shadow = "import $target" + Char(10) + "fun <T> $name(n: T? = null) = n"
+            expectAllowed(inferred(call, shadow) == null)
+            expectAllowed(inferred("Network.$call") == null)
+            expectAllowed(inferred(call, "import other.$name") == null)
+            expectAllowed(inferred(call) == null)
+        }
+    }
+
+    @Test
+    fun `given lowercase indexed constructors then coverage retains their declared types`() {
+        for ((source, type) in listOf(
+            "class envelope<T>" to "envelope<Int>",
+            "class Network { class envelope }" to "Network.envelope",
+        )) {
+            val box = "class Box { infix fun matches(v: $type): Boolean = true }"
+            val flag = "val flag = Box() matches $type()"
+            checkBooleanAssignment(flag, declarations = source + Char(10) + box)
+            checkBooleanFallthrough(flag, box)
         }
     }
 
