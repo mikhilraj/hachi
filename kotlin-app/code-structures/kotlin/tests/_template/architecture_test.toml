@@ -411,9 +411,26 @@ internal class SdkAccessTest {
     private val org.jetbrains.kotlin.psi.KtCallExpression.calleeName
         get() = calleeRef?.getReferencedName()
 
+    // A cast or non-null assertion changes the static type, but preserves the instance.
+    private fun org.jetbrains.kotlin.psi.KtExpression.receiverBase():
+        org.jetbrains.kotlin.psi.KtExpression {
+        var value = unwrapped()
+        while (true) {
+            val inner = when (value) {
+                is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS -> value.left
+                is org.jetbrains.kotlin.psi.KtPostfixExpression ->
+                    if (value.operationToken == org.jetbrains.kotlin.lexer.KtTokens.EXCLEXCL) {
+                        value.baseExpression
+                    } else null
+                else -> null
+            } ?: return value
+            value = inner.unwrapped()
+        }
+    }
+
     private fun org.jetbrains.kotlin.psi.KtExpression.directCall():
         org.jetbrains.kotlin.psi.KtCallExpression? {
-        val value = unwrapped()
+        val value = receiverBase()
         val access = value as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
         return (access?.selectorExpression ?: value) as? org.jetbrains.kotlin.psi.KtCallExpression
     }
@@ -652,8 +669,11 @@ internal class SdkAccessTest {
             return lookupPaths(context, name, emptySet()).first()
         }
 
-        fun resolve(context: org.jetbrains.kotlin.psi.KtElement, name: String): String {
-            var key = qualifiedName(context, name)
+        fun resolve(context: org.jetbrains.kotlin.psi.KtElement, name: String) =
+            expandAliases(qualifiedName(context, name))
+
+        private fun expandAliases(qualified: String): String {
+            var key = qualified
             val seen = mutableSetOf<String>()
             while (seen.add(key)) {
                 val type = aliases[key]?.typeElement ?: break
@@ -1101,7 +1121,7 @@ internal class SdkAccessTest {
             if (ref.receiver != null) return null
             val alias = ref.containingKtFile.findImportByAlias(ref.getReferencedName())
                 ?: return null
-            val key = alias.importedFqName?.asString() ?: return null
+            val key = expandAliases(alias.importedFqName?.asString() ?: return null)
             if (ref.callPath() != key) return null
             // Without the declaring file use the same PascalCase rule as a qualified call.
             val owner = declarations[key]
@@ -1167,7 +1187,9 @@ internal class SdkAccessTest {
             if (root !is org.jetbrains.kotlin.psi.KtNameReferenceExpression ||
                 topLevelCallables(root).any(::stored)
             ) return false
-            val binding = valueBinding(root)
+            val value = resolveValue(root)
+            if (value.receiver != null) return false
+            val binding = value.declaration
             return binding == null || binding is org.jetbrains.kotlin.psi.KtClassOrObject ||
                 binding is org.jetbrains.kotlin.psi.KtTypeAlias
         }
@@ -3284,6 +3306,7 @@ internal class SdkAccessTest {
             val type = if (path == null) types.resolve(segment, name) else name
             val typeName = type != name || name.firstOrNull()?.isUpperCase() == true
             if (typeName && type.split('.').any(::outsideModel)) {
+                if (path == null && !types.typePath(segment)) break
                 if (selector == "onEvent" &&
                     parent is org.jetbrains.kotlin.psi.KtCallableReferenceExpression
                 ) return false
@@ -3319,21 +3342,28 @@ internal class SdkAccessTest {
             if (type == "Any" || type?.endsWith("ViewModel") == true) return true
         }
         // Start at the whole construction, whether the nested type was imported or qualified.
-        var value = call.qualifiedAccess()
+        var value: org.jetbrains.kotlin.com.intellij.psi.PsiElement = call.qualifiedAccess()
+        var direct = true
         while (true) {
-            value = when (val use = value.parent) {
-                is org.jetbrains.kotlin.psi.KtParenthesizedExpression -> use
-                is org.jetbrains.kotlin.psi.KtPostfixExpression -> {
-                    if (use.operationToken != org.jetbrains.kotlin.lexer.KtTokens.EXCLEXCL) {
-                        return false
-                    }
-                    use
-                }
+            value = resultWrapper(value) ?: when (val use = value.parent) {
+                is org.jetbrains.kotlin.psi.KtUnaryExpression ->
+                    if (use.operationToken == org.jetbrains.kotlin.lexer.KtTokens.EXCLEXCL) use
+                    else return direct && use.baseExpression == value
                 is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS ->
                     if (use.left == value) use else return false
-                is org.jetbrains.kotlin.psi.KtBinaryExpression ->
-                    return use.left == value &&
-                        use.operationToken == org.jetbrains.kotlin.lexer.KtTokens.IDENTIFIER
+                is org.jetbrains.kotlin.psi.KtBinaryExpression -> {
+                    val operator = use.operationReference
+                    // Comparing with null never calls equals.
+                    if (operator.text in setOf("==", "!=") &&
+                        use.right?.unwrapped()?.text == "null"
+                    ) return false
+                    // Kotlin dispatches in and !in on the right operand.
+                    return operator.getReceiverExpression() == value &&
+                        (use.operationToken == org.jetbrains.kotlin.lexer.KtTokens.IDENTIFIER ||
+                            direct && operator.isConventionOperator())
+                }
+                is org.jetbrains.kotlin.psi.KtWhenConditionInRange ->
+                    return direct && use.rangeExpression == value
                 is org.jetbrains.kotlin.psi.KtArrayAccessExpression ->
                     return use.arrayExpression == value
                 is org.jetbrains.kotlin.psi.KtQualifiedExpression -> {
@@ -3341,6 +3371,8 @@ internal class SdkAccessTest {
                     if (use.selectorExpression is org.jetbrains.kotlin.psi.KtCallExpression) {
                         return true
                     }
+                    // A symbolic operation on a passive property dispatches on that property.
+                    direct = false
                     use
                 }
                 is org.jetbrains.kotlin.psi.KtCallableReferenceExpression ->
@@ -3406,14 +3438,11 @@ internal class SdkAccessTest {
         types: FeatureTypes,
         visiting: Set<org.jetbrains.kotlin.psi.KtProperty> = emptySet(),
     ): StoredReceiver? {
-        val value = expression.unwrapped()
+        val value = expression.receiverBase()
         if (value is org.jetbrains.kotlin.psi.KtThisExpression) {
             val type = thisType(value, types) ?: return null
             return StoredReceiver(type, emptyList())
         }
-        if (value is org.jetbrains.kotlin.psi.KtPostfixExpression &&
-            value.operationToken == org.jetbrains.kotlin.lexer.KtTokens.EXCLEXCL
-        ) return value.baseExpression?.let { storedReceiver(it, types, visiting) }
         val access = value as? org.jetbrains.kotlin.psi.KtQualifiedExpression
         val selector = access?.selectorExpression ?: value
         if (selector is org.jetbrains.kotlin.psi.KtCallExpression) {
@@ -6151,6 +6180,24 @@ internal class SdkAccessTest {
     }
 
     @Test
+    fun `given a lowercase import of a type alias then init reads track the expanded class`() {
+        checkInitOrder(
+            "val h = makeHolder(other)",
+            directive = "import example.Box as makeHolder",
+            holder = "class Holder(var selected: NoticesUiState) { val read get() = selected }" +
+                Char(10) + "typealias Box = Holder",
+        )
+    }
+
+    @Test
+    fun `given a wrapped constructor then fresh member reads respect statement order`() {
+        val call = "makeHolder(other)"
+        for (value in listOf("$call!!", "$call as example.Holder", "(($call) as? Holder)!!")) {
+            checkInitOrder("val h = $value", directive = "import example.Holder as makeHolder")
+        }
+    }
+
+    @Test
     fun `given a lowercase alias then only an indexed constructor supplies a stored type`() {
         val line = Char(10)
         val holder = parser.createFile("Holder.kt", "package example" + line + "class Holder")
@@ -6913,6 +6960,34 @@ internal class SdkAccessTest {
     }
 
     @Test
+    fun `given a nested import then visible values still own their property reads`() {
+        val line = Char(10)
+        val model = parser.createFile("Model.kt", "package example" + line +
+            "class NoticesViewModel(val uiState: StateFlow<NoticesUiState>) { " +
+            "data class Label(val text: String) }")
+        val source = "package example" + line +
+            "import example.NoticesViewModel.Label as uiState" + line +
+            "fun NoticesViewModel.Label.approve(model: NoticesViewModel) = render(text)" + line +
+            "fun label(text: String) = uiState(text)" + line
+        checkConstruction(
+            model,
+            source,
+            accepted = listOf(
+                "fun NoticesViewModel.show() = uiState.value",
+                "fun show(uiState: NoticesUiState) = uiState.items",
+                "fun show(other: NoticesUiState) { val uiState = other; render(uiState.items) }",
+                "fun NoticesViewModel.show(text: String) = uiState(text).text",
+            ),
+            rejected = listOf(
+                "fun NoticesViewModel.show() = uiState.value.items[0]",
+                "fun show(uiState: NoticesViewModel) = uiState.approve()",
+                "fun show(other: NoticesViewModel) { val uiState = other; uiState.approve() }",
+                "fun NoticesViewModel.show(text: String) = uiState(text).approve(this)",
+            ),
+        )
+    }
+
+    @Test
     fun `given a nested value then only passive reads may follow its construction`() {
         val line = Char(10)
         val quote = Char(34)
@@ -6995,6 +7070,76 @@ internal class SdkAccessTest {
                 "$value approve this",
                 "$value[this]",
                 "(($value as? $type)!!)[this]",
+            ),
+        )
+    }
+
+    @Test
+    fun `given a wrapped or selected construction then only its result reaches a call`() {
+        val line = Char(10)
+        val quote = Char(34)
+        val model = parser.createFile("Model.kt", "package example" + line +
+            "class NoticesViewModel { data class Label(val text: String) }")
+        val type = "NoticesViewModel.Label"
+        val source = "package example" + line + "import example.$type as state" + line +
+            "fun $type.approve(model: NoticesViewModel) = render(text)" + line +
+            "fun NoticesViewModel.show(b: Boolean, other: $type) = "
+        val value = "state(${quote}ok$quote)"
+        val results = listOf(
+            "@Suppress(${quote}UNUSED_EXPRESSION$quote) $value",
+            "mark@ $value",
+            "if (b) $value else other",
+            "if (b) other else { $value }",
+            "null ?: $value",
+            "$value ?: other",
+            "when (b) { true -> other; else -> $value }",
+            "try { $value } catch (e: Exception) { other }",
+            "try { other } catch (e: Exception) { $value }",
+        )
+        checkConstruction(
+            model,
+            source,
+            accepted = results.map { "($it).text" } + listOf(
+                "(try { other } finally { $value }).approve(this)",
+                "(if (b) { $value; other } else other).approve(this)",
+            ),
+            rejected = results.map { "($it).approve(this)" },
+        )
+    }
+
+    @Test
+    fun `given a symbolic operation then only a constructed receiver invokes the operator`() {
+        val line = Char(10)
+        val quote = Char(34)
+        val model = parser.createFile("Model.kt", "package example" + line +
+            "class NoticesViewModel { data class Label(val text: String) }")
+        val type = "NoticesViewModel.Label"
+        val source = "package example" + line + "import example.$type as state" + line +
+            "operator fun $type.plus(model: NoticesViewModel) = text" + line +
+            "operator fun $type.contains(model: NoticesViewModel) = text.isEmpty()" + line +
+            "operator fun $type.unaryMinus() = text" + line +
+            "fun NoticesViewModel.show(labels: List<$type>) = "
+        val value = "state(${quote}ok$quote)"
+        checkConstruction(
+            model,
+            source,
+            accepted = listOf(
+                "labels + $value",
+                "$value in labels",
+                "$value !in labels",
+                "$value.text + this",
+                "-$value.text.length",
+                "$value === labels[0]",
+                "($value as? $type) != null",
+            ),
+            rejected = listOf(
+                "$value + this",
+                "$value == labels[0]",
+                "this in $value",
+                "this !in ($value)",
+                "when (this) { in $value -> true; else -> false }",
+                "-$value",
+                "-(example.$type(${quote}ok$quote)!!)",
             ),
         )
     }
