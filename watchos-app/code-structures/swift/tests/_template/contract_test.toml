@@ -288,7 +288,7 @@ snapshot = "duplicate approval ids are malformed at construction and decoding. R
 caps = "16 KiB + 1 is tooLarge before decode; a 65-character label is caught by the vocabulary test"
 store = "save, load and delete in a temporary directory; a missing file is nil"
 write_budget = "the write time is measured and asserted with a generous bound"
-log = "emitted keys equal the watch-supported subset of fields in [log_field_allowlist]. Decode escapes in basic strings for table names, keys and field values. Ignore comments, other tables and table text inside multiline strings. Unregistered codes render INTERNAL and invalid correlation strings render unknown"
+log = "emitted keys equal the watch-supported subset of log_field_allowlist.fields. Resolve quoted and dotted keys, read all four TOML string forms and decode basic escapes once. Ignore comments and apparent headers in strings, arrays and inline tables. Unregistered codes render INTERNAL and invalid correlation strings render unknown"
 
 [concurrency]
 isolation = "the suite is nonisolated; a store test may be main-actor isolated"
@@ -737,6 +737,54 @@ struct LogFieldParityTests {
         #expect(Self.allowList(in: text) == ["status", "error_code"])
     }
 
+    @Test("given multiline field values then both string forms supply supported keys")
+    func multilineFields() {
+        let values = [
+            "\\"\\"\\"action\\\\u005fkind\\"\\"\\"",
+            "\\"\\"\\"\\naction\\\\ \\n  \\n  _kind\\"\\"\\"",
+            "'''action_kind'''",
+            "'''\\naction_kind'''",
+        ]
+        for value in values {
+            let text = [
+                "[log_field_allowlist]",
+                #"fields = ["correlation_id", "status", "duration_ms", "error_code","#,
+                "  \\(value)]",
+            ].joined(separator: "\\n")
+            #expect(Self.allowList(in: text) == [
+                "correlation_id", "status", "duration_ms", "error_code", "action_kind",
+            ])
+        }
+    }
+
+    @Test("given a nested array resembling a header then the enclosing table stays active")
+    func nestedArrayIsNotAHeader() {
+        let text = [
+            "[other]",
+            "rows = [",
+            #"  ["log_field_allow\\u006cist"]"#,
+            "]",
+            #"fields = ["unrelated"]"#,
+            "[log_field_allowlist]",
+            #"fields = ["correlation_id", "status", "duration_ms", "error_code"]"#,
+        ].joined(separator: "\\n")
+        #expect(Self.allowList(in: text) == [
+            "correlation_id", "status", "duration_ms", "error_code",
+        ])
+    }
+
+    @Test("given dotted keys then only the exact allow-list path supplies fields")
+    func dottedAllowList() {
+        let text = [
+            #""log_field_allowlist.fields" = ["wrong"]"#,
+            #"other = { rows = [["log_field_allowlist"]], fields = ["wrong"] }"#,
+            #"log_field_allowlist . "fi\\u0065lds" = ['status']"#,
+        ].joined(separator: "\\n")
+        #expect(Self.allowList(in: text) == ["status"])
+        let inline = #"log_field_allowlist = { rows = [{ fields = ["wrong"] }], fields = ['ok'] }"#
+        #expect(Self.allowList(in: inline) == ["ok"])
+    }
+
     @Test("given a directly built correlation field then only a hyphenated UUID renders")
     func renderedCorrelationId() {
         let id = "cb000000-0000-4000-8000-000000000001"
@@ -756,65 +804,150 @@ struct LogFieldParityTests {
         #expect(AppLogField.errorCode("OFFLINE").text == "OFFLINE")
     }
 
-    /// Decode escapes in a single pass so an escaped backslash stays literal.
-    private static func decodeBasicString(_ value: Substring) -> String {
-        let escape = #/\\\\(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|["\\\\btnfr])/#
-        return String(value).replacing(escape) { match in
-            switch match.1 {
-            case "\\"", "\\\\": return String(match.1)
-            case "b": return "\\u{08}"
-            case "t": return "\\t"
-            case "n": return "\\n"
-            case "f": return "\\u{0C}"
-            case "r": return "\\r"
-            default:
-                guard let code = UInt32(match.1.dropFirst(), radix: 16) else { return "?" }
-                return String(decoding: [code], as: UTF32.self)
+    /// Consume one TOML string. Decoded punctuation never re-enters the scanner.
+    private static func readString(_ input: inout Substring.UnicodeScalarView) -> String? {
+        guard let quote = input.popFirst(), quote == "\\"" || quote == "'" else { return nil }
+        let multiline = input.starts(with: [quote, quote])
+        if multiline {
+            input.removeFirst(2)
+            if input.first == "\\n" { input.removeFirst() }
+        }
+
+        var value = ""
+        while let c = input.popFirst() {
+            if c == quote {
+                if !multiline { return value }
+                if input.starts(with: [quote, quote]) {
+                    input.removeFirst(2)
+                    // A fourth or fifth closing quote belongs to the value.
+                    while input.first == quote {
+                        value.unicodeScalars.append(input.removeFirst())
+                    }
+                    return value
+                }
+            }
+            guard quote == "\\"", c == "\\\\" else {
+                value.unicodeScalars.append(c)
+                continue
+            }
+            guard let escape = input.popFirst() else { return nil }
+            switch escape {
+            case "\\"", "\\\\": value.unicodeScalars.append(escape)
+            case "b": value.append("\\u{08}")
+            case "t": value.append("\\t")
+            case "n": value.append("\\n")
+            case "f": value.append("\\u{0C}")
+            case "r": value.append("\\r")
+            case "u", "U":
+                let count = escape == "u" ? 4 : 8
+                let hex = input.prefix(count)
+                guard hex.count == count, let code = UInt32(String(hex), radix: 16),
+                    code <= 0x10FFFF, !(0xD800...0xDFFF).contains(code)
+                else { return nil }
+                value += String(decoding: [code], as: UTF32.self)
+                input.removeFirst(count)
+            case " ", "\\t", "\\n":
+                guard multiline else { return nil }
+                if escape != "\\n" {
+                    input = input.drop(while: { $0 == " " || $0 == "\\t" })
+                    guard input.popFirst() == "\\n" else { return nil }
+                }
+                input = input.drop(while: { $0 == " " || $0 == "\\t" || $0 == "\\n" })
+            default: return nil
             }
         }
+        return nil
     }
 
-    /// Match whole strings before inspecting lines so embedded TOML cannot supply fields.
+    /// Scan valid TOML one statement at a time, keeping quoted key segments intact.
     private static func allowList(in text: String) -> Set<String> {
-        let token = #/
-            "{3} (?: \\\\ [\\s\\S] | (?! "{3} ) [^\\\\] )* "{3,5}
-          | '{3} [\\s\\S]*? '{3,5}
-          | " (?: \\\\ . | [^"\\\\] )* "
-          | ' [^']* '
-          | \\x23 [^\\r\\n]*
-        /#
-        let source = text.replacing(token.matchingSemantics(.unicodeScalar)) { match in
-            let value = match.output
-            if value.first == "#" { return "" }
-            let basic = value.first == "\\"" && !value.hasPrefix("\\"\\"\\"")
-            let name = basic ? decodeBasicString(value) : String(value)
-            // Keep decoded punctuation and newlines out of the table and array syntax.
-            return name.wholeMatch(of: /["'][A-Za-z0-9_-]+["']/) == nil ? "?" : name
+        var input = text.replacingOccurrences(of: "\\r\\n", with: "\\n").unicodeScalars[...]
+        let allowListTable = ["log_field_allowlist"]
+
+        let nameCharacters = CharacterSet(
+            charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+        )
+
+        func skipSpace() {
+            input = input.drop(while: { $0 == " " || $0 == "\\t" })
+            if input.first == "#" { input = input.drop(while: { $0 != "\\n" }) }
         }
-        var inTable = false
-        var array: String?
-        for line in source.split(whereSeparator: \\.isNewline) {
-            let code = line.trimmingCharacters(in: .whitespaces)
-            if array == nil {
-                if code.hasPrefix("[") {
-                    let header = #/\\[\\s*["']?log_field_allowlist["']?\\s*\\]/#
-                    inTable = code.wholeMatch(of: header) != nil
-                    continue
+
+        func take(_ token: String) -> Bool {
+            guard input.starts(with: token.unicodeScalars) else { return false }
+            input.removeFirst(token.unicodeScalars.count)
+            return true
+        }
+
+        func keyPath() -> [String] {
+            var path: [String] = []
+            repeat {
+                skipSpace()
+                if input.first == "\\"" || input.first == "'" {
+                    guard let name = readString(&input) else { return [] }
+                    path.append(name)
+                } else {
+                    let name = input.prefix(while: nameCharacters.contains)
+                    guard !name.isEmpty else { return [] }
+                    path.append(String(name))
+                    input.removeFirst(name.count)
                 }
-                let fields = /["']?fields["']?\\s*=\\s*\\[/
-                guard inTable, let start = code.prefixMatch(of: fields) else {
-                    continue
-                }
-                array = String(code[start.range.upperBound...])
-            } else {
-                array?.append(code)
+                skipSpace()
+            } while take(".")
+            return path
+        }
+
+        func assignment(in table: [String]?) -> Set<String>? {
+            let key = keyPath()
+            guard !key.isEmpty, take("=") else { return nil }
+            let path = table.map { $0 + key }
+            skipSpace()
+            if path == allowListTable, take("{") {
+                repeat {
+                    if let fields = assignment(in: path) { return fields }
+                } while take(",")
+                _ = take("}")
+                return nil
             }
-            guard let array, let end = array.firstIndex(of: "]") else { continue }
-            return Set(array[..<end].split(separator: ",").compactMap { item in
-                let key = item.trimmingCharacters(in: .whitespaces)
-                guard key.wholeMatch(of: /["'][A-Za-z0-9_-]+["']/) != nil else { return nil }
-                return String(key.dropFirst().dropLast())
-            })
+
+            // Only direct string elements of the target array can supply field names.
+            let collect = path == allowListTable + ["fields"] && input.first == "["
+            var fields: Set<String> = []
+            var depth = 0
+            while !input.isEmpty {
+                skipSpace()
+                guard let c = input.first else { break }
+                if depth == 0 && (c == "\\n" || c == "," || c == "}") { break }
+                if c == "\\"" || c == "'" {
+                    guard let value = readString(&input) else { return nil }
+                    if collect, depth == 1, !value.isEmpty,
+                        value.unicodeScalars.allSatisfy(nameCharacters.contains)
+                    {
+                        fields.insert(value)
+                    }
+                } else {
+                    if c == "[" || c == "{" { depth += 1 }
+                    if c == "]" || c == "}" { depth -= 1 }
+                    input.removeFirst()
+                }
+            }
+            return collect && depth == 0 ? fields : nil
+        }
+
+        var table: [String]? = []
+        while !input.isEmpty {
+            skipSpace()
+            if take("\\n") || input.isEmpty { continue }
+            if take("[") {
+                let arrayOfTables = take("[")
+                let header = keyPath()
+                guard take("]"), !arrayOfTables || take("]") else { return [] }
+                table = arrayOfTables ? nil : header
+            } else if let fields = assignment(in: table) {
+                return fields
+            }
+            skipSpace()
+            guard input.isEmpty || take("\\n") else { return [] }
         }
         return []
     }
