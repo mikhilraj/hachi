@@ -155,6 +155,7 @@ if sys.version_info < MIN_PYTHON:
 
 import argparse  # noqa: E402  (imported after the version guard on purpose)
 import ast  # noqa: E402
+import builtins  # noqa: E402
 import io  # noqa: E402
 import os  # noqa: E402
 import posixpath  # noqa: E402
@@ -163,6 +164,7 @@ import stat  # noqa: E402
 import tokenize  # noqa: E402
 import tomllib  # noqa: E402
 import unicodedata  # noqa: E402
+from contextlib import contextmanager  # noqa: E402
 from pathlib import Path  # noqa: E402
 from urllib.parse import urlparse  # noqa: E402
 
@@ -7273,6 +7275,7 @@ class _DeclTsTokens:
     def __init__(self, source):
         self.literals = {}
         self.binding_positions = set()
+        self.class_expressions = {}
         self.text = _decl_clean(source, "typescript", literals=self.literals)
         self.words, self.pos, self.block = [], [], []
         self.index, self.after, self.opening, self.lines = {}, {}, {}, set()
@@ -7370,6 +7373,42 @@ class _DeclTsTokens:
         first = self.index.get(_DECL_SPACE.match(self.text, start).end(), 0)
         return following < self.size and not self.boundary(first, following)
 
+    def statement_end(self, start, end):
+        """Return the first token after a loop body, including a single unbraced statement."""
+        if start >= end:
+            return end
+        if self[start] == "{":
+            return self.after.get(start, end)
+        if self[start] == "try" and self[start + 1] == "{":
+            after = self.after[start + 1]
+            if self[after] == "catch":
+                after += 1
+                if self[after] == "(":
+                    after = self.after[after]
+                after = self.after.get(after, end)
+            if self[after] == "finally":
+                after = self.after.get(after + 1, end)
+            return after
+        if self[start] == "do":
+            after = self.statement_end(start + 1, end)
+            if self[after] == "while" and self[after + 1] == "(":
+                after = self.after[after + 1]
+            return after
+        if self.identifier(start) and self[start + 1] == ":":
+            return self.statement_end(start + 2, end)
+        header = start + 1 + (self[start] == "for" and self[start + 1] == "await")
+        if self[start] in ("if", "while", "for", "with", "switch") and self[header] == "(":
+            after = self.statement_end(self.after[header], end)
+            if self[start] == "if" and self[after] == "else":
+                after = self.statement_end(after + 1, end)
+            return after
+        for i in self.top(start, end):
+            if self[i] == ";":
+                return i + 1
+            if self.boundary(start, i):
+                return i
+        return end
+
     def parts(self, start, end, separators, *, lines=False, methods=False):
         """Split class and object members, parameters and variable declarations alike."""
         for i in self.top(start, end):
@@ -7396,17 +7435,27 @@ class _DeclTsTokens:
     def member(self, start, end):
         i = start
         while i + 1 < end and self[i] in _DECL_TS_MODIFIERS and (
-                self.key(i + 1) or self.literal_key(i + 1)):
+                self.key(i + 1) or self[i + 1] in ("[", "#", "*")):
             i += 1
-        computed = self.literal_key(i)
-        key = i + int(computed)
-        if key >= end or self.key(key) is None:
+        modifiers = set(self.words[start:i])
+        i += self[i] == "*"
+        # Private and dynamic keys still introduce method scopes. Keep the
+        # punctuation as the key token so they have no public spelling.
+        key = i + self.literal_key(i)
+        if i >= end:
             return None
-        j = self.after[i] if computed else i + 1
+        if self[i] == "[" and i in self.after:
+            j = self.after[i]
+        elif self[i] == "#" and self.identifier(i + 1):
+            j = i + 2
+        elif self.key(i) is not None:
+            j = i + 1
+        else:
+            return None
         optional = self[j] == "?"
         if optional or self[j] == "!":
             j += 1
-        return key, set(self.words[start:i]), self.skip_angles(j), optional
+        return key, modifiers, self.skip_angles(j), optional
 
     def path(self, i, end, *, value=False):
         """Read a grouped, qualified operand through type applications and assertions."""
@@ -7504,7 +7553,10 @@ class _DeclTsTokens:
         if start >= end:
             return False
         i = start + (self[start] == "async" and self[start + 1] != "=>")
-        if self[i] == "function":
+        if i in self.class_expressions:
+            i, symbol = self.class_expressions[i]
+            evidence = ("class", symbol)
+        elif self[i] == "function":
             i += 1
             i += self[i] == "*"
             i += bool(self.identifier(i))
@@ -7605,7 +7657,7 @@ class _DeclTsTokens:
             separators = {",", ";"} if annotation else {","}
             for a, b in self.parts(start + 1, self.after.get(start, end) - 1, separators, lines=annotation):
                 head = self.member(a, b)
-                if not head:
+                if not head or self.key(head[0]) is None:
                     continue
                 key, modifiers, i, _ = head
                 name = (self.key(key),)
@@ -7632,6 +7684,8 @@ class _DeclTsTokens:
             after = self.after.get(a, a + 1)
             if self.key(key) is not None:
                 yield (self.key(key),), after + 1 if self[after] == ":" else a, b
+            elif self[a] == "[" and self[after] == ":":
+                yield (), after + 1, b
 
     def binding_entries(self, start, end):
         """Parameters and variable declarators use the same binding grammar."""
@@ -7649,16 +7703,20 @@ class _DeclTsTokens:
         pending = [(start, evidence, members)]
         while pending:
             opening, source, fields = pending.pop()
+            selected = set()
             for path, a, b in self.pattern(opening):
                 if self[a] == "...":
                     a += 1
                     value, children = False, {}
+                    if self[opening] == "{" and () not in selected:
+                        children = {k: v for k, v in fields.items() if k[:1] not in selected}
                 else:
+                    selected.add(path)
                     value = fields.get(path, False)
                     children = {k[1:]: v for k, v in fields.items() if len(k) > 1 and k[:1] == path}
-                    if path not in fields and isinstance(source, tuple) and source[0] == "value":
+                    if path and path not in fields and isinstance(source, tuple) and source[0] == "value":
                         value = ("value", source[1] + path, False)
-                    elif path not in fields and self[a + 1] == "=":
+                    elif path and path not in fields and self[a + 1] == "=":
                         value, children = self.field(a + 1, b)
                 if self[a] in ("{", "[") and a in self.after:
                     pending.append((a, value, children))
@@ -7727,6 +7785,18 @@ class _DeclTsSymbol:
         self.superclass = None
         self.module_path = None
 
+    def value(self):
+        # An assigned class keeps its own lexical environment and static members.
+        if isinstance(self.evidence, tuple) and self.evidence[0] == "class":
+            return self.evidence[1]
+        return self
+
+    def member_reference(self, path):
+        prefix = path
+        while prefix and prefix not in self.members:
+            prefix = prefix[:-1]
+        return prefix, self.members[prefix] if prefix else self.evidence
+
 
 class _DeclTsBindings:
     """Index the token stream once for declaration, use and conformance checks."""
@@ -7737,6 +7807,7 @@ class _DeclTsBindings:
         self.tokens = t = _DeclTsTokens(source)
         self.imports = []
         self.import_at = {}
+        self.local_type_exports = []
         self.aliases, self.exports, self.forwards = {}, {}, {}
         self.published, self.definitions = {}, {}
         self.modules, self.visible = {}, {}
@@ -7747,6 +7818,7 @@ class _DeclTsBindings:
         self.method_names, self.method_params = set(), set()
         self.values, self.local_types, self.nominals = {}, {}, {}
         self.heritage, self.constructors, self.calls = [], [], []
+        self.superclass_positions = set()
         self.export_positions, self.type_initializers = set(), set()
         self._declarations = None
         self.module = False
@@ -7766,6 +7838,11 @@ class _DeclTsBindings:
                 start = i + 1 + type_only
                 if t[start] == "{" and start in t.after:
                     tail = t.after[start]
+                    # In an exported type alias, {Project}Props is a single
+                    # template name. Leave its prefix for placeholder expansion.
+                    if (type_only and t.identifier(tail) and t[tail] != "from"
+                            and t.pos[tail] == t.pos[tail - 1] + 1):
+                        continue
                     for name, alias, pos, typed in t.specifiers(start, type_only):
                         self.export_positions.add(pos)
                         if t[tail] == "from":
@@ -7774,6 +7851,8 @@ class _DeclTsBindings:
                             self.forward(alias or name, name, module, typed)
                         else:
                             self.exports.setdefault((t.block[i], name), {})[alias or name] = typed
+                            if typed:
+                                self.local_type_exports.append((name, pos))
                 elif t[start] == "*" and t[start + 1] == "as" and t[start + 3] == "from":
                     self.export_positions.add(t.pos[start])
                     self.forward(t[start + 2], None, t.key(start + 4) or "", type_only)
@@ -7791,8 +7870,12 @@ class _DeclTsBindings:
                 name = t[i + 1] if named else _DECL_TS_ANONYMOUS
                 opening, bases = t.header(i + 1 + bool(named))
                 self.heritage.extend((base, pos) for base, pos, _ in bases)
+                if word == "class":
+                    self.superclass_positions.update(pos for _, pos, clause in bases if clause == "extends")
                 if opening is not None:
                     self.nominals[i] = (name, opening, bases)
+                    if word == "class" and self.expression_name(i):
+                        t.class_expressions[i] = (t.after[opening], _DeclTsSymbol(self, i + 1, word))
             elif word == "new":
                 path = t.path(i + 1, t.size)
                 if path:
@@ -7830,13 +7913,20 @@ class _DeclTsBindings:
                 if provider is origin or (provider, name) in seen:
                     continue
                 seen.add((provider, name))
-                for source, typed in provider.published.get(name, ()):
+                published = provider.published.get(name, ())
+                # A provider that exports only the type disagrees with a
+                # runtime candidate, even if both paths end at the same symbol.
+                if runtime and published and not any(
+                        not typed and s.kind in _DECL_TS_VALUES for s, typed in published):
+                    return []
+                for source, typed in published:
                     if not (runtime and typed):
                         sources[source] = None
                 if name in provider.forwards:
                     original, path, typed = provider.forwards[name]
-                    if not (runtime and typed):
-                        pending.append((provider, original, path))
+                    if runtime and typed:
+                        return []
+                    pending.append((provider, original, path))
         return list(sources)
 
     def default_export(self, i):
@@ -7911,7 +8001,7 @@ class _DeclTsBindings:
         symbol.block = block
         symbol.declaration = declaration
         declaration.ts_sources.append(symbol)
-        expression = symbol.kind == "class" and self.expression_name(i)
+        expression = i in t.class_expressions
         if expression or (block != -1 and block not in self.namespaces):
             # A local conformer still needs K2, but does not enter the template
             # inventory. Expression names belong to the expression itself.
@@ -8002,6 +8092,7 @@ class _DeclTsBindings:
         block = t.block[i]
         kind = t[i]
         end = t.after.get(block, t.size + 1) - 1
+        loop_end = None
         if kind == "function":
             first = i + 1 + (t[i + 1] == "*")
             params = t.skip_angles(first + bool(t.identifier(first)))
@@ -8021,13 +8112,22 @@ class _DeclTsBindings:
             if kind == "var":
                 while block != -1 and block not in self.function_bodies and block not in self.namespaces:
                     block = t.block[block]
-            items = t.parts(i + 1, end, {",", ";"}, lines=True)
+            header = i - 1
+            if t[header] == "(" and (t[i - 2] == "for" or (t[i - 2] == "await" and t[i - 3] == "for")):
+                body = t.after[header]
+                if kind != "var":
+                    loop_end = t.statement_end(body, end)
+                items = t.parts(i + 1, body - 1, {",", ";", "in", "of"})
+            else:
+                items = t.parts(i + 1, end, {",", ";"}, lines=True)
         for a, b in items:
             entries = [(a, True, {})] if kind == "function" else t.binding_entries(a, b)
             for key, evidence, members in entries:
                 name = t[key]
                 symbol = _DeclTsSymbol(self, key, kind, evidence, members)
-                if block != -1 and block not in self.namespaces:
+                if loop_end is not None:
+                    self.bind(name, header, symbol, end=loop_end)
+                elif block != -1 and block not in self.namespaces:
                     self.bind(name, block, symbol)
                 else:
                     # Module and namespace values share lexical precedence with
@@ -8045,7 +8145,7 @@ class _DeclTsBindings:
                 self.function_bodies.add(a + 1)
                 continue
             head = t.member(a, b)
-            if not head:
+            if not head or t.key(head[0]) is None:
                 continue
             key, modifiers, pos, optional = head
             if parameter and not modifiers.intersection({"public", "private", "protected", "readonly", "override"}):
@@ -8119,6 +8219,10 @@ class _DeclTsBindings:
                 yield from self.publish(_DeclType("default", "const", "typescript", ""), i, symbol,
                                         implicit=True)
                 continue
+            if kind == "catch" and t[i + 1] == "(":
+                body = t.after[i + 1]
+                if t[body] == "{":
+                    self.parameters(i + 1, t.after[body] - 1)
             if kind == ")" and i in t.opening:
                 arrow = i + 1
                 if t[arrow] == ":":
@@ -8141,7 +8245,8 @@ class _DeclTsBindings:
                 continue
             if i in self.nominals:
                 name, opening, bases = self.nominals[i]
-                if name == _DECL_TS_ANONYMOUS and not bases and t[i - 1] != "default":
+                if (name == _DECL_TS_ANONYMOUS and not bases and t[i - 1] != "default"
+                        and i not in t.class_expressions):
                     continue
             elif kind in ("type", "enum") and t.identifier(i + 1):
                 name = t[i + 1]
@@ -8151,10 +8256,11 @@ class _DeclTsBindings:
                 bases = []
             else:
                 continue
-            if name != _DECL_TS_ANONYMOUS and not re.fullmatch(_DECL_TS_TYPE_NAME, name):
+            if (i not in t.class_expressions and name != _DECL_TS_ANONYMOUS
+                    and not re.fullmatch(_DECL_TS_TYPE_NAME, name)):
                 continue
             d = _DeclType(name, kind, "typescript", "")
-            symbol = _DeclTsSymbol(self, i, kind)
+            symbol = t.class_expressions[i][1] if i in t.class_expressions else _DeclTsSymbol(self, i, kind)
             if kind == "type":
                 start = opening + 1
                 self.type_initializers.add(t.pos[start])
@@ -9529,22 +9635,34 @@ class _DeclPythonScope:
         self.nonlocals = set()
         self.parent = None
         self.origins = {}
-        self.handler_events = {}
+        self.events = {}
+        self.functions = {}
+        self.generator = False
 
     def bind(self, name, node, origin=None):
-        # Ordinary bindings apply to the suite. An exception target is deleted
-        # on exit, so later rebindings of that name also need a position.
-        if name in self.handler_events:
-            self.handler_events[name].append(((node.lineno, node.col_offset), True))
+        # Ordinary bindings apply to the suite. Exception targets and writes
+        # to an enclosing name take effect at a particular statement.
+        if name in self.events or name in self.globals or name in self.nonlocals:
+            self.events.setdefault(name, []).append(((node.lineno, node.col_offset), True))
         else:
             self.bindings.add(name)
         self.origins[name] = origin
+        self.functions.pop(name, None)
 
     def bound(self, name, position):
-        for start, present in reversed(self.handler_events.get(name, ())):
+        for start, present in reversed(self.events.get(name, ())):
             if start <= position:
                 return present
         return name in self.bindings
+
+    def apply_effects(self, inner, node):
+        """Apply enclosing writes at a direct call or an immediately executed class suite."""
+        names = inner.globals if self.kind == "module" else inner.nonlocals | (inner.globals & self.globals)
+        for target in names & inner.events.keys():
+            present = inner.events[target][-1][1]
+            self.events.setdefault(target, []).append(((node.end_lineno, node.end_col_offset), present))
+            self.origins[target] = inner.origins.get(target)
+            self.functions.pop(target, None)
 
 
 # Standard-library exports and the backend types of the worker's explicitly
@@ -9580,38 +9698,45 @@ class _DeclPythonUses(ast.NodeVisitor):
         if self.scope is self.module and re.fullmatch(_DECL_TYPE_NAME, name):
             self.declarations.append(_DeclType(name, kind, "python", ""))
 
-    def binding_scope(self, name, scope=None):
-        scope = scope or self.scope
-        if name in scope.globals:
-            return self.module
-        if name in scope.nonlocals and scope.parent:
-            return self.owner(scope.parent, name, (sys.maxsize, 0)) or scope.parent
-        return scope
-
     def bind(self, name, node, origin=None):
-        self.binding_scope(name).bind(name, node, origin)
+        self.scope.bind(name, node, origin)
 
     def record(self, node, name, context):
         if _decl_type_ok(name, "python") and name not in DECLARATIONS_PRIMITIVES["python"]:
             self.uses[node.lineno, node.col_offset] = (name, context, self.scope)
 
     def owner(self, scope, name, position):
+        # An annotation scope can see its enclosing class. The body of a
+        # method or nested class can only capture the type parameters.
+        direct = scope.parent if scope.kind == "type_params" else scope
         while scope:
-            if name in scope.globals:
-                scope = self.module
-            if name not in scope.nonlocals:
-                if scope.bound(name, position):
+            if scope.kind == "class" and scope is not direct:
+                scope = scope.parent
+                continue
+            # Before the first write, follow the directive to the enclosing
+            # name. Later reads see this suite's writes and handler deletions.
+            if scope is not self.module and (name in scope.globals or name in scope.nonlocals):
+                events = scope.events.get(name)
+                if events and events[0][0] <= position:
                     return scope
-                # A function-local exception target still owns its name after
-                # deletion. Class suites alone can resume outer lookup.
-                if scope.kind != "class" and name in scope.handler_events:
-                    return scope
+                scope = self.module if name in scope.globals else scope.parent
+                continue
+            if scope.bound(name, position):
+                return scope
+            # A function-local exception target still owns its name after
+            # deletion. Class suites alone can resume outer lookup.
+            if scope.kind != "class" and name in scope.events:
+                return scope
             scope = scope.parent
         return None
 
     def results(self, *, scoped=False):
         for position, (name, context, scope) in sorted(self.uses.items()):
             owner = self.owner(scope, name, position)
+            if owner is None and context in ("type", "base"):
+                builtin = getattr(builtins, name, None)
+                if isinstance(builtin, type) and issubclass(builtin, BaseException):
+                    continue
             if context == "import" or owner is None:
                 yield name, position[0] - 1, context
             elif not owner.bound(name, position):
@@ -9619,15 +9744,32 @@ class _DeclPythonUses(ast.NodeVisitor):
                 use = (name, position[0] - 1, context)
                 yield (*use, True) if scoped else use
 
+    @contextmanager
+    def type_parameters(self, node):
+        params = getattr(node, "type_params", ())
+        if not params:
+            yield
+            return
+        # A generic class's parameters remain visible to its methods even
+        # though the methods do not capture the class's ordinary bindings.
+        outer = self.scope
+        self.scope = _DeclPythonScope(0, 0, "type_params")
+        self.scope.parent = outer
+        self.scope.bindings.update(param.name for param in params)
+        try:
+            yield
+        finally:
+            self.scope = outer
+
     def suite(self, kind, names, nodes):
         outer = self.scope
-        self.scope = _DeclPythonScope(0, 0, kind)
-        # Functions and nested classes don't capture class locals.
-        self.scope.parent = outer.parent if outer.kind == "class" else outer
+        inner = self.scope = _DeclPythonScope(0, 0, kind)
+        self.scope.parent = outer
         self.scope.bindings.update(names)
         for node in nodes:
             self.visit(node)
         self.scope = outer
+        return inner
 
     def visit_Global(self, node):
         self.scope.globals.update(node.names)
@@ -9670,7 +9812,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         scope = self.scope
         while scope.kind == "comprehension":
             scope = scope.parent
-        self.binding_scope(node.target.id, scope).bind(node.target.id, node.target)
+        scope.bind(node.target.id, node.target)
 
     def visit_MatchAs(self, node):
         self.generic_visit(node)
@@ -9679,21 +9821,25 @@ class _DeclPythonUses(ast.NodeVisitor):
 
     visit_MatchStar = visit_MatchAs
 
+    def visit_MatchClass(self, node):
+        self.annotation(node.cls)
+        for pattern in (*node.patterns, *node.kwd_patterns):
+            self.visit(pattern)
+
     def visit_MatchMapping(self, node):
         self.generic_visit(node)
         if node.rest:
             self.bind(node.rest, node)
 
     def visit_ExceptHandler(self, node):
-        if node.type:
-            self.visit(node.type)
+        self.annotation(node.type)
         if node.name:
             # The body shares its enclosing suite. Only the target is temporary.
-            owner = self.binding_scope(node.name)
-            events = owner.handler_events.setdefault(node.name, [])
+            events = self.scope.events.setdefault(node.name, [])
             first = node.body[0]
             events.append(((first.lineno, first.col_offset), True))
-            owner.origins.pop(node.name, None)
+            self.scope.origins.pop(node.name, None)
+            self.scope.functions.pop(node.name, None)
         for statement in node.body:
             self.visit(statement)
         if node.name:
@@ -9724,7 +9870,8 @@ class _DeclPythonUses(ast.NodeVisitor):
     def visit_TypeAlias(self, node):
         self.bind(node.name.id, node.name)
         self.declare(node.name.id, "type")
-        self.annotation(node.value)
+        with self.type_parameters(node):
+            self.annotation(node.value)
 
     def visit_Subscript(self, node):
         # Generic aliases may also appear on the RHS of plain assignments.
@@ -9739,13 +9886,15 @@ class _DeclPythonUses(ast.NodeVisitor):
     def visit_ClassDef(self, node):
         for decorator in node.decorator_list:
             self.visit(decorator)
-        for base in node.bases:
-            self.annotation(base, "base")
-        for keyword in node.keywords:
-            self.visit(keyword)
         self.bind(node.name, node)
         self.declare(node.name, "class")
-        self.suite("class", (), node.body)
+        with self.type_parameters(node):
+            for base in node.bases:
+                self.annotation(base, "base")
+            for keyword in node.keywords:
+                self.visit(keyword)
+            inner = self.suite("class", (), node.body)
+        self.scope.apply_effects(inner, node)
 
     def visit_FunctionDef(self, node):
         for decorator in getattr(node, "decorator_list", ()):
@@ -9753,18 +9902,27 @@ class _DeclPythonUses(ast.NodeVisitor):
         args = node.args
         params = [*args.posonlyargs, *args.args, *args.kwonlyargs]
         params.extend(arg for arg in (args.vararg, args.kwarg) if arg)
-        for param in params:
-            self.annotation(param.annotation)
-        self.annotation(getattr(node, "returns", None), "return")
         for default in (*args.defaults, *args.kw_defaults):
             if default:
                 self.visit(default)
         if not isinstance(node, ast.Lambda):
             self.bind(node.name, node)
         body = [node.body] if isinstance(node, ast.Lambda) else node.body
-        self.suite("def", (p.arg for p in params), body)
+        with self.type_parameters(node):
+            for param in params:
+                self.annotation(param.annotation)
+            self.annotation(getattr(node, "returns", None), "return")
+            inner = self.suite("def", (p.arg for p in params), body)
+        if isinstance(node, ast.FunctionDef) and not inner.generator and (inner.globals or inner.nonlocals):
+            self.scope.functions[node.name] = inner
 
     visit_AsyncFunctionDef = visit_Lambda = visit_FunctionDef
+
+    def visit_Yield(self, node):
+        self.scope.generator = True
+        self.generic_visit(node)
+
+    visit_YieldFrom = visit_Yield
 
     def visit_ListComp(self, node):
         # Only the first iterable is evaluated outside the implicit function.
@@ -9794,6 +9952,8 @@ class _DeclPythonUses(ast.NodeVisitor):
         self.context = None
         self.generic_visit(node)
         self.context = previous
+        if isinstance(func, ast.Name) and func.id in self.scope.functions:
+            self.scope.apply_effects(self.scope.functions[func.id], node)
 
 
 def _decl_python_imports(text):
@@ -9936,7 +10096,8 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
                 return
             if context == "generic" and re.search(r"(?<![\w$])typeof\s*$", cleaned[:position]):
                 context = "typeof"
-            value_use = context in ("call", "receiver", "ctor", "jsx", "typeof", "alias")
+            value_use = context in ("call", "receiver", "ctor", "jsx", "typeof", "alias") or (
+                context == "heritage" and position in ts.superclass_positions)
             local = ts.local(root, site, type_use=not value_use)
             owner = root if local else ts.owner(root, site, type_use=not value_use)
             if value_use and not dot and (local or any(
@@ -9972,7 +10133,8 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
             # Framework paths and JSX members resolve through their root.
             # An enum or namespace owns the actual qualified type.
             name = owner + dot + member if qualified else owner
-        if not _decl_type_ok(name, lang):
+        if not _decl_type_ok(name, lang) and not (
+                lang == "typescript" and context == "import" and name == "default"):
             return
         if name in DECLARATIONS_PRIMITIVES.get(lang, ()):
             return
@@ -10116,9 +10278,13 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
     elif lang == "typescript":
         type_name = "(" + _DECL_TS_TYPE_NAME + ")"
         # An import alias binds the local name. Check the original at the import site.
-        for position, (name, _, alias) in ts.import_at.items():
+        for position, (name, module, alias) in ts.import_at.items():
             if name:
-                add(alias if name == "default" else name, position, "import")
+                if name == "default" and not alias and Path(module).stem not in ts.modules:
+                    continue  # No local provider or alias to validate for an external default.
+                add(alias if name == "default" and alias else name, position, "import")
+        for name, position in ts.local_type_exports:
+            add(name, position, "export")
         for name, position in ts.constructors:
             add(name, position, "ctor")
         for name, position in ts.heritage:
@@ -10379,8 +10545,6 @@ def _decl_ts_superclasses(source, *, query=False):
     parents = set()
     while pending:
         origin, path, seen = pending.pop()
-        if origin in seen:
-            return []
         # Find the constructor before looking for inherited members. Invoking
         # member lookup here could follow an unresolved base back into itself.
         candidates = _decl_ts_sources(path, origin.bindings, origin.pos, type_use=False,
@@ -10391,10 +10555,13 @@ def _decl_ts_superclasses(source, *, query=False):
         for parent, rest in candidates:
             if parent.kind == "class" and not rest:
                 parents.add(parent)
-            elif isinstance(parent.evidence, tuple) and parent.evidence[0] == "value" and not rest:
-                pending.append((parent, parent.evidence[1], seen | {origin}))
-            elif parent.kind != "namespace" or parent.bindings not in classes:
+                continue
+            if parent.kind == "namespace" and parent.bindings in classes:
+                continue
+            prefix, ref = parent.member_reference(rest)
+            if not isinstance(ref, tuple) or ref[0] != "value" or (parent, prefix) in seen:
                 return []
+            pending.append((parent, ref[1] + rest[len(prefix):], seen | {(parent, prefix)}))
     return parents
 
 
@@ -10420,7 +10587,7 @@ def _decl_ts_sources(parts, bindings, pos, *, type_use, heritage, runtime):
     root, rest = parts[0], parts[1:]
     local = bindings.local(root, pos, type_use=type_use)
     if local:
-        return [(local, rest)]
+        return [(local.value(), rest)]
     visible = bindings.visible
     owner = bindings.owner(root, pos, type_use=type_use)
     if owner == root and root in bindings.aliases:
@@ -10466,9 +10633,9 @@ def _decl_ts_sources(parts, bindings, pos, *, type_use, heritage, runtime):
         if not children:
             break  # A merged class may own a static member of this spelling.
         if runtime:
-            candidates.extend((s, rest) for s in values if s.bindings not in owners)
+            candidates.extend((s.value(), rest) for s in values if s.bindings not in owners)
         sources, rest = children, rest[1:]
-    leaves = [(s, rest) for s in sources if s.kind in kinds and not (rest and s.kind == "namespace")]
+    leaves = [(s.value(), rest) for s in sources if s.kind in kinds and not (rest and s.kind == "namespace")]
     return candidates + leaves if leaves else []
 
 
@@ -10505,10 +10672,7 @@ def _decl_ts_lookup(parts, bindings, pos, *, type_use=False, heritage=False, que
                         return []
                     candidates.extend((base, rest, seen | {source}) for base in bases)
                     continue
-            prefix = rest
-            while prefix and prefix not in source.members:
-                prefix = prefix[:-1]
-            ref = source.members[prefix] if prefix else source.evidence
+            prefix, ref = source.member_reference(rest)
             if prefix == rest:
                 resolved.append((source, ref))
             elif isinstance(ref, tuple) and ref[0] == "value" and (source, prefix) not in seen:
@@ -10558,6 +10722,8 @@ def _decl_ts_callable(evidence, bindings, pos):
                 return False
             continue
         kind, target = evidence[:2]
+        if kind == "class":
+            return False
         key = (bindings, pos, target, kind)
         if key in seen:
             return False
@@ -10941,10 +11107,14 @@ def _decl_scan(ctx):
                         elif Path(module).stem in ts.modules:
                             block_fallback = True
                             source = None
+                    elif context == "export":
+                        block_fallback = True
+                        source = ts.location if name in ts.definitions or ts.local(spelling, pos, type_use=True) else None
                     elif context == "typeof" or "." in name:
+                        superclass = context == "heritage" and ts.tokens.pos[pos] in ts.superclass_positions
                         owners = _decl_ts_lookup(tuple(spelling.split(".")), ts, pos,
-                                                 type_use=context not in ("ctor", "typeof"),
-                                                 heritage=context == "heritage", query=context == "typeof")
+                                                 type_use=not superclass and context not in ("ctor", "typeof"),
+                                                 heritage=context == "heritage", query=superclass or context == "typeof")
                         source = owners[0][0].bindings.location if owners else None
                     elif spelling in ts.definitions or ts.local(spelling, pos, type_use=True):
                         source = ts.location
