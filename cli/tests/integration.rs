@@ -11967,20 +11967,35 @@ fn graph_review_protocol_revisions_and_strict_validation() {
 }
 
 #[test]
-fn branch_review_detects_dirty_stack_submodules() {
+fn branch_review_detects_dirty_architecture_submodules() {
     let tmp = TempDir::new("stack-submodule");
-    let origin = tmp.path().join("origin");
+    let legacy = ".code-generation-config/stack";
+    let product = ".code-generation-config/product";
     let registry = "_cross_target/folder-structures/repo.toml";
-    write_file(&origin.join(registry), "[targets.api]\nroots=['backend/']");
-    init_review_repo(&origin);
-    review_revision(&origin, None);
-
-    for location in ["vendor", ".code-generation-config/stack"] {
+    for (location, input) in [
+        ("vendor", registry),
+        (legacy, registry),
+        ("vendor/_cross_target", "folder-structures/repo.toml"),
+        (
+            ".code-generation-config/stack/_cross_target",
+            "folder-structures/repo.toml",
+        ),
+        (product, "product.toml"),
+    ] {
         let repo = tmp.path().join(location.replace('/', "-"));
-        write_file(
-            &repo.join(".code-generation-config/product/product.toml"),
-            "[targets]\nactive=['api']",
-        );
+        let origin = repo.with_extension("origin");
+        let scope = "[targets]\nactive=['api']\n";
+        let prefix = if location == product {
+            write_file(&repo.join(legacy).join(registry), "[targets.api]");
+            scope
+        } else {
+            write_file(&repo.join(product).join("product.toml"), scope);
+            ""
+        };
+        let roots = |dir: &str| format!("{prefix}[targets.api]\nroots=['{dir}/']");
+        write_file(&origin.join(input), &roots("backend"));
+        init_review_repo(&origin);
+        review_revision(&origin, None);
         init_review_repo(&repo);
         run_git(
             &repo,
@@ -11998,18 +12013,24 @@ fn branch_review_detects_dirty_stack_submodules() {
         write_file(&repo.join("backend/invoice.rs"), "");
         review_revision(&repo, Some(&base));
 
-        let stack = repo.join(location);
         let mut session = McpSession::spawn(|cmd| {
-            if location == "vendor" {
-                cmd.env("HACHI_LOCAL_PATH", &stack);
+            if location.starts_with("vendor") {
+                cmd.env("HACHI_LOCAL_PATH", repo.join("vendor"));
             }
         });
         let args = json!({"repo_dir":repo,"base_ref":base});
         let clean = tool_payload(&session.call("hachi_review_diff", args.clone()));
         assert_eq!(clean["changed_files"][0]["targets"], json!(["api"]));
-        write_file(&stack.join(registry), "[targets.api]\nroots=['server/']");
+        let checkout = repo.join(location);
+        run_git(
+            &checkout,
+            &["config", "filter.test.clean", "echo ran > filter-ran"],
+        );
+        write_file(&checkout.join(".gitattributes"), "*.toml filter=test\n");
+        write_file(&checkout.join(input), &roots("server"));
         let dirty = tool_payload(&session.call("hachi_review_diff", args));
         assert_eq!(dirty["changed_files"][0]["targets"], json!([]));
+        assert!(!checkout.join("filter-ran").exists());
         assert!(
             dirty["warnings"].to_string().contains("mixed_revision"),
             "{dirty}"
@@ -12042,11 +12063,15 @@ fn custom_stack_rule_paths_agree_across_reviews_and_impact() {
     let stack = repo.join("vendor");
     write_file(
         &repo.join(".code-generation-config/product/product.toml"),
-        "[targets]\nactive=['api']",
+        "[targets]\nactive=['api','app']",
+    );
+    write_file(
+        &repo.join(".code-generation-config/product/compliance/_cross_target.md"),
+        "| ID | Test |\n|---|---|\n| shared | Check isolation |",
     );
     write_file(
         &stack.join("_cross_target/folder-structures/repo.toml"),
-        "[targets.api]\nroots=['backend/']",
+        "[targets.api]\nroots=['backend/']\n[targets.app]",
     );
     init_review_repo(repo);
     let base = review_revision(repo, None);
@@ -12072,6 +12097,31 @@ fn custom_stack_rule_paths_agree_across_reviews_and_impact() {
         tool_payload(&session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})));
     assert_eq!(file["ownership"]["targets"], json!(["_cross_target"]));
     assert_eq!(file["rules"][0]["path"], rule);
+    let checklist = ".code-generation-config/product/compliance/_cross_target.md";
+    for (selected, target) in [
+        (path.as_str(), None),
+        (path.as_str(), Some("api")),
+        (path.as_str(), Some("app")),
+        (checklist, None),
+        (checklist, Some("app")),
+    ] {
+        let mut args = json!({"repo_dir":repo,"task":"update shared rule","files":[selected]});
+        if let Some(target) = target {
+            args["target"] = json!(target);
+        }
+        let pack = tool_payload(&session.call("hachi_task_pack", args));
+        assert_eq!(
+            pack["targets"],
+            json!(["_cross_target", target.unwrap_or("api")])
+        );
+        if target == Some("app") {
+            assert_eq!(pack["rules"], json!([]));
+            assert_eq!(pack["compliance"], json!([]));
+        } else {
+            assert_eq!(pack["rules"][0]["path"], rule);
+            assert_eq!(pack["compliance"][0]["rule_id"], "shared");
+        }
+    }
     for args in [
         json!({"repo_dir":repo,"paths":[path]}),
         json!({"repo_dir":repo,"rule":path}),
@@ -12085,6 +12135,106 @@ fn custom_stack_rule_paths_agree_across_reviews_and_impact() {
         );
     }
     session.finish();
+}
+
+#[test]
+fn checklist_paths_select_their_owner_and_governing_rules() {
+    for custom in [false, true] {
+        let tmp = TempDir::new("checklist-paths");
+        let repo = tmp.path();
+        let config = repo.join(".code-generation-config");
+        let stack = if custom {
+            repo.join("vendor")
+        } else {
+            config.join("stack")
+        };
+        write_file(
+            &stack.join("_cross_target/folder-structures/repo.toml"),
+            "[targets.rust-backend]\n[targets.app]",
+        );
+        write_file(
+            &config.join("product/product.toml"),
+            "[targets]\nactive=['rust-backend','app']",
+        );
+        let (root, rule, path) = if custom {
+            (
+                &stack,
+                "rust-backend/design-rules/audit.toml",
+                "vendor/rust-backend/compliance-test-prompts-for-llm-agent/checks.md",
+            )
+        } else {
+            (
+                &config,
+                "product/overrides/rust-backend/design-rules/audit.toml",
+                ".code-generation-config/product/compliance/rust-backend.md",
+            )
+        };
+        write_file(&root.join(rule), "[metadata]\nrule_id='product-audit-log'");
+        write_file(&stack.join("rust-backend/design-rules/compliance.toml"), "");
+        let checklist = repo.join(path);
+        write_file(
+            &checklist,
+            "| ID | Test |\n|---|---|\n| other | Check input |",
+        );
+        init_review_repo(repo);
+        let base = review_revision(repo, None);
+        write_file(
+            &checklist,
+            "| ID | Test |\n|---|---|\n| other | Check input |\n| product-audit-log | Verify logging |",
+        );
+        let mut session = McpSession::spawn(|cmd| {
+            if custom {
+                cmd.env("HACHI_LOCAL_PATH", &stack);
+            }
+        });
+        let file =
+            tool_payload(&session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})));
+        assert_eq!(file["ownership"]["targets"], json!(["rust-backend"]));
+        assert_eq!(file["ownership"]["provenance"], "Derived");
+        let pack = tool_payload(&session.call(
+            "hachi_task_pack",
+            json!({"repo_dir":repo,"task":"review compliance","files":[path]}),
+        ));
+        let targets = json!(["_cross_target", "rust-backend"]);
+        assert_eq!(pack["targets"], targets);
+        let local = tool_payload(&session.call("hachi_review_diff", json!({"repo_dir":repo})));
+        review_revision(repo, Some(&base));
+        let branch = tool_payload(&session.call(
+            "hachi_review_diff",
+            json!({"repo_dir":repo,"base_ref":base}),
+        ));
+        for review in [&local, &branch] {
+            assert_eq!(
+                review["changed_files"][0]["targets"],
+                json!(["rust-backend"])
+            );
+            assert_eq!(review["affected_targets"], targets);
+        }
+        for result in [file, pack, local, branch] {
+            assert_eq!(result["rules"][0]["path"], rule, "{result}");
+            assert!(
+                result["compliance"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["rule_id"] == "product-audit-log"),
+                "{result}"
+            );
+        }
+        for depth in [1, 2] {
+            let impact = tool_payload(&session.call(
+                "hachi_impact",
+                json!({"repo_dir":repo,"paths":[path],"max_depth":depth}),
+            ));
+            assert_eq!(impact["warnings"], json!([]));
+            assert_eq!(impact["affected_targets"][0]["target"], "rust-backend");
+            assert_eq!(
+                impact["affected_rules"],
+                json!([{"path":rule,"provenance":"Derived"}])
+            );
+        }
+        session.finish();
+    }
 }
 
 #[test]

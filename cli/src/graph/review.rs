@@ -39,7 +39,47 @@ pub(super) struct Ownership<'a> {
     pub(super) layer: Option<&'a str>,
     inferred_layer: bool,
     pub(super) document: Option<NodeIndex>,
+    pub(super) checklist: Option<&'a Checklist>,
     contract: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Selection<'a> {
+    pub(super) targets: BTreeSet<&'a str>,
+    pub(super) nodes: BTreeSet<NodeIndex>,
+}
+
+impl<'a> Selection<'a> {
+    // Keep source ownership separate from the scope of the guidance. A
+    // shared rule can govern several targets, including through a checklist.
+    pub(super) fn add(&mut self, arch: &'a ArchGraph, owner: &Ownership<'a>) {
+        self.targets.extend(owner.targets.keys().copied());
+        if let Some(i) = owner.document
+            && arch.graph[i].kind == Kind::Rule
+        {
+            self.add_rule(arch, i);
+        }
+        if let Some(checklist) = owner.checklist {
+            for &row in &checklist.rows {
+                if self.nodes.insert(row) {
+                    for rule in arch.governing_rules(row) {
+                        self.add_rule(arch, rule);
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_rule(&mut self, arch: &'a ArchGraph, rule: NodeIndex) {
+        if self.nodes.insert(rule) {
+            self.targets.extend(
+                arch.graph
+                    .edges(rule)
+                    .filter(|e| e.weight().relation == Relation::AppliesTo)
+                    .map(|e| arch.graph[e.target()].target.as_str()),
+            );
+        }
+    }
 }
 
 impl Ownership<'_> {
@@ -92,6 +132,18 @@ impl ArchGraph {
     }
 
     pub(super) fn ownership(&self, path: &str) -> Ownership<'_> {
+        let relative = rel_below(path, self.stack_prefix.as_deref().unwrap_or_default());
+        if let Some(checklist) = self
+            .checklists
+            .get(relative)
+            .or_else(|| self.checklists.get(config_path(path)))
+        {
+            return Ownership {
+                targets: BTreeMap::from([(self.graph[checklist.owner].target.as_str(), Derived)]),
+                checklist: Some(checklist),
+                ..Default::default()
+            };
+        }
         let mut result = Ownership {
             document: self.repo_document_at(path),
             contract: is_contract(config_path(path)),
@@ -177,7 +229,7 @@ impl ArchGraph {
 
 #[derive(Default)]
 pub(super) struct Review<'a> {
-    targets: BTreeSet<&'a str>,
+    selection: Selection<'a>,
     confirmed: BTreeSet<&'a str>,
     sources: BTreeSet<&'a str>,
     contracts: BTreeSet<NodeIndex>,
@@ -202,7 +254,7 @@ impl<'a> Review<'a> {
 
     pub(super) fn add(&mut self, arch: &'a ArchGraph, path: &'a str) -> Ownership<'a> {
         let owner = arch.ownership(path);
-        self.targets.extend(owner.targets.keys().copied());
+        self.selection.add(arch, &owner);
         self.confirmed.extend(
             owner
                 .targets
@@ -211,22 +263,13 @@ impl<'a> Review<'a> {
                 .map(|(&t, _)| t),
         );
         if owner.contract {
-            self.targets.insert(ARBITER);
+            self.selection.targets.insert(ARBITER);
             if let Some(i) = owner.document {
                 self.contracts.insert(i);
             } else {
                 self.missing_contracts.push(path);
             }
-        } else if let Some(i) = owner.document {
-            // The document keeps its source owner. Guidance also needs the
-            // product targets explicitly governed by the changed rule.
-            self.targets.extend(
-                arch.graph
-                    .edges(i)
-                    .filter(|e| e.weight().relation == Relation::AppliesTo)
-                    .map(|e| arch.graph[e.target()].target.as_str()),
-            );
-        } else {
+        } else if owner.document.is_none() && owner.checklist.is_none() {
             self.sources.extend(owner.targets.keys().copied());
             if owner.targets.is_empty()
                 && matches!(
@@ -264,14 +307,14 @@ impl<'a> Review<'a> {
         diff: bool,
         out: &mut Output,
     ) -> Result<()> {
-        if self.targets.is_empty()
+        if self.selection.targets.is_empty()
             && self.terms.is_empty()
             && self.unowned.is_empty()
             && self.missing_contracts.is_empty()
         {
             return Ok(());
         }
-        self.targets.insert(ARBITER);
+        self.selection.targets.insert(ARBITER);
         let reserve = out.remaining * 2 / 3;
         if diff {
             self.diff_summary(arch, out);
@@ -283,7 +326,7 @@ impl<'a> Review<'a> {
             .chain(self.terms.iter().cloned())
             .take(64)
             .collect::<Vec<_>>();
-        let [mut rules, mut templates, rows, _] = arch.rank(&self.targets, &terms, None)?;
+        let [mut rules, mut templates, rows, _] = arch.rank(&self.selection, &terms, None)?;
         let relevant = |n: &GraphNode| {
             n.target == ARBITER
                 || n.layer.is_empty()
@@ -300,7 +343,7 @@ impl<'a> Review<'a> {
         const RULE_LIMIT: usize = 24;
         const CHECK_LIMIT: usize = 10;
         const TEMPLATE_LIMIT: usize = 10;
-        let shared_limit = if self.targets.len() > 1 {
+        let shared_limit = if self.selection.targets.len() > 1 {
             8
         } else {
             RULE_LIMIT
@@ -346,7 +389,7 @@ impl<'a> Review<'a> {
     }
 
     fn diff_summary(&self, arch: &ArchGraph, out: &mut Output) {
-        for target in &self.targets {
+        for target in &self.selection.targets {
             out.push("affected_targets", json!(target));
         }
         for &i in &self.contracts {
@@ -377,7 +420,8 @@ impl<'a> Review<'a> {
     fn diagnostics(&self, arch: &ArchGraph, rules: &[(&GraphNode, pack::Rank)], out: &mut Output) {
         let mut diagnostics = self.contracts.clone();
         diagnostics.extend(
-            self.targets
+            self.selection
+                .targets
                 .iter()
                 .map(|t| arch.index[&key(Kind::Target, t, "")]),
         );
@@ -445,7 +489,9 @@ impl<'a> Review<'a> {
         let mut checks = Vec::new();
         for i in arch.graph.node_indices() {
             let n = &arch.graph[i];
-            if n.kind == Kind::ChecklistRow && arch.applicable(i, &self.targets, &relevant) {
+            if n.kind == Kind::ChecklistRow
+                && arch.applicable(i, &self.selection.targets, &relevant)
+            {
                 checks.push(n);
             }
         }

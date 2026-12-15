@@ -266,6 +266,11 @@ struct GraphEdge {
     provenance: EdgeProvenance,
 }
 
+struct Checklist {
+    owner: NodeIndex,
+    rows: Vec<NodeIndex>,
+}
+
 pub(crate) struct ArchGraph {
     graph: DiGraph<GraphNode, GraphEdge>,
     index: BTreeMap<String, NodeIndex>,
@@ -274,6 +279,7 @@ pub(crate) struct ArchGraph {
     repo_dir: String,
     stack_prefix: Option<String>,
     rule_aliases: BTreeMap<String, NodeIndex>,
+    checklists: BTreeMap<String, Checklist>,
     inactive_cross_rules: BTreeSet<String>,
     contract_ids: BTreeMap<String, NodeIndex>,
     contract_resources: OnceLock<BTreeMap<String, NodeIndex>>,
@@ -356,6 +362,13 @@ fn strings(value: Option<&toml::Value>) -> impl Iterator<Item = &str> {
 }
 
 impl ArchGraph {
+    fn governing_rules(&self, row: NodeIndex) -> impl Iterator<Item = NodeIndex> + '_ {
+        self.graph
+            .edges_directed(row, petgraph::Incoming)
+            .filter(|edge| edge.weight().relation == Relation::Governs)
+            .map(|edge| edge.source())
+    }
+
     fn applicable(
         &self,
         i: NodeIndex,
@@ -369,18 +382,14 @@ impl ArchGraph {
         if node.kind != Kind::ChecklistRow {
             return true;
         }
-        let mut parents = self
-            .graph
-            .edges_directed(i, petgraph::Incoming)
-            .filter(|e| e.weight().relation == Relation::Governs)
-            .peekable();
+        let mut parents = self.governing_rules(i).peekable();
         if parents.peek().is_none() {
             // Unlinked checks apply to their owner, except when every governing
             // cross-target rule was filtered out during compilation.
             return node.target != ARBITER || !self.inactive_cross_rules.contains(&node.id);
         }
-        parents.any(|edge| {
-            let rule = &self.graph[edge.source()];
+        parents.any(|i| {
+            let rule = &self.graph[i];
             rule.applies_to(targets) && relevant(rule)
         })
     }
@@ -452,6 +461,7 @@ impl ArchGraph {
                 repo_dir: ctx.resolved.repo_root.to_string_lossy().into_owned(),
                 stack_prefix: stack_prefix(&ctx.resolved)?,
                 rule_aliases: BTreeMap::new(),
+                checklists: BTreeMap::new(),
                 inactive_cross_rules: BTreeSet::new(),
                 contract_ids: BTreeMap::new(),
                 contract_resources: OnceLock::new(),
@@ -962,6 +972,7 @@ impl Builder {
     }
 
     fn rows(&mut self, target: &str, path: &str, body: &str) -> Result<()> {
+        let mut rows = Vec::new();
         let mut fence = None;
         let mut table = false;
         let mut heading = "";
@@ -1005,8 +1016,17 @@ impl Builder {
             node.id = id.into();
             node.summary = compact(summary);
             node.category = compact(heading);
-            self.node(node)?;
+            rows.push(self.node(node)?);
         }
+        self.budget.charge(
+            path.len()
+                + std::mem::size_of::<Checklist>()
+                + rows.len() * std::mem::size_of::<NodeIndex>(),
+        )?;
+        let owner = self.target(target).unwrap();
+        self.arch
+            .checklists
+            .insert(path.into(), Checklist { owner, rows });
         Ok(())
     }
 

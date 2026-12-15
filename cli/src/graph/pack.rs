@@ -1,3 +1,4 @@
+use super::review::Selection;
 use super::*;
 use petgraph::visit::{Bfs, VisitMap, Visitable};
 use serde_json::json;
@@ -35,32 +36,32 @@ impl ArchGraph {
         &'a self,
         filter: &'a TaskPackFilter<'_>,
         files: &[String],
-    ) -> Result<(BTreeSet<&'a str>, Vec<String>)> {
+    ) -> Result<(Selection<'a>, Vec<String>)> {
         let target = filter.target.map(str::trim);
         if let Some(t) = target {
             ensure_active_target(t, &self.scope)?;
         }
-        let mut targets = BTreeSet::new();
+        let mut selection = Selection::default();
         let mut terms = BTreeSet::new();
         let task = filter.task.to_lowercase();
-        if let Some(t) = target {
-            targets.insert(t);
-        }
-        for t in &self.scope.active_targets {
-            if target.is_none() && task.contains(&t.to_lowercase()) {
-                targets.insert(t);
-            }
-        }
         for file in files {
             check_cancelled()?;
             let owner = self.ownership(file);
-            if target.is_none() {
-                targets.extend(owner.targets.keys().copied());
-            }
+            selection.add(self, &owner);
             if let Some(layer) = owner.layer {
                 terms.insert(layer.to_owned());
             }
             terms.extend(words(file).take(16));
+        }
+        let targets = &mut selection.targets;
+        if let Some(t) = target {
+            *targets = BTreeSet::from([t]);
+        } else {
+            for t in &self.scope.active_targets {
+                if task.contains(&t.to_lowercase()) {
+                    targets.insert(t);
+                }
+            }
         }
         if targets.is_empty() {
             // A type such as LoansViewModel can identify a target even without
@@ -100,12 +101,12 @@ impl ArchGraph {
         // A target name scopes the task. Its language and platform should
         // not give every file under that target a keyword match.
         let mut intent = task;
-        for t in &targets {
+        for t in targets.iter() {
             intent = intent.replace(t, " ");
         }
         terms.extend(words(&intent).take(32));
         let terms = terms.into_iter().take(64).collect::<Vec<_>>();
-        Ok((targets, terms))
+        Ok((selection, terms))
     }
 
     fn traverse(
@@ -170,11 +171,11 @@ impl ArchGraph {
 
     pub(super) fn rank(
         &self,
-        targets: &BTreeSet<&str>,
+        selection: &Selection<'_>,
         terms: &[String],
         category: Option<String>,
     ) -> Result<Matches<'_>> {
-        let allowed = |i: NodeIndex| self.applicable(i, targets, |_| true);
+        let allowed = |i: NodeIndex| self.applicable(i, &selection.targets, |_| true);
         let matches_category = |n: &GraphNode| {
             category.as_ref().is_none_or(|cat| {
                 case_fold(&n.category).contains(cat) || case_fold(&n.path).contains(cat)
@@ -206,11 +207,19 @@ impl ArchGraph {
             {
                 continue;
             }
-            let mut score = 0;
+            // Exact document matches outrank keywords even when a checklist
+            // and its governing rules have no words in common.
+            const ID_MATCH: usize = 32;
+            let selected = selection.nodes.contains(&i);
+            let mut score = if selected {
+                ID_MATCH * (terms.len() + 1)
+            } else {
+                0
+            };
             let suffix = node.id.strip_suffix('s').unwrap_or(&node.id);
             for term in terms {
                 if suffix.len() >= 5 && term.ends_with(suffix) {
-                    score += 32;
+                    score += ID_MATCH;
                 } else if node.search.contains(term) {
                     score += if node.category.contains(term) || node.id.contains(term) {
                         24
@@ -233,7 +242,7 @@ impl ArchGraph {
                     Rank {
                         score,
                         hop: 0,
-                        provenance: Inferred,
+                        provenance: if selected { Derived } else { Inferred },
                     },
                 ));
             }
@@ -285,9 +294,9 @@ impl ArchGraph {
         files: &[String],
         hit: bool,
     ) -> Result<String> {
-        let (targets, terms) = self.select(filter, files)?;
-        let lists = self.rank(&targets, &terms, nonblank(filter.category).map(case_fold))?;
-        let mut ordered: Vec<_> = targets.into_iter().collect();
+        let (selection, terms) = self.select(filter, files)?;
+        let lists = self.rank(&selection, &terms, nonblank(filter.category).map(case_fold))?;
+        let mut ordered: Vec<_> = selection.targets.into_iter().collect();
         ordered.sort_by_key(|&t| (t != ARBITER, t));
         let max = filter.max_bytes.unwrap_or(DEFAULT_BYTES);
         let mut out = Output::new(

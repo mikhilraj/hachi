@@ -17,6 +17,7 @@ struct Traversal {
     // propagate to descendants, even if an advisory shortcut reached them first.
     visited: BTreeMap<(NodeIndex, &'static str), (EdgeProvenance, usize)>,
     queue: VecDeque<(NodeIndex, &'static str, EdgeProvenance, usize)>,
+    checklist_owners: BTreeSet<NodeIndex>,
 }
 
 impl Traversal {
@@ -78,7 +79,15 @@ impl Traversal {
         Ok(())
     }
 
-    fn write(self, arch: &ArchGraph, out: &mut Output) {
+    fn write(mut self, arch: &ArchGraph, out: &mut Output) {
+        // A checklist identifies its owner, but only its rows lead to rules.
+        // Expanding from the owner would pull in unrelated rules and targets.
+        for owner in self.checklist_owners {
+            self.visited
+                .entry((owner, "owner"))
+                .and_modify(|hit| *hit = (*hit).min((Derived, 1)))
+                .or_insert((Derived, 1));
+        }
         let mut hits: Vec<_> = self.visited.into_iter().collect();
         hits.sort_by_key(|&((i, role), (p, depth))| {
             let n = &arch.graph[i];
@@ -207,6 +216,11 @@ impl GraphCache {
             let owner = arch.ownership(&path);
             if let Some(i) = owner.document {
                 walk.visit(i, "", Declared, 0);
+            } else if let Some(checklist) = owner.checklist {
+                walk.checklist_owners.insert(checklist.owner);
+                for &row in &checklist.rows {
+                    walk.visit(row, "", Declared, 0);
+                }
             } else if owner.targets.is_empty() {
                 out.push("warnings", json!(format!("No active target owns {path}")));
             } else {

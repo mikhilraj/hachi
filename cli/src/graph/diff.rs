@@ -117,28 +117,28 @@ fn mixed_revision(
     stack_prefix: Option<&str>,
     filters: &BTreeSet<&str>,
 ) -> Result<bool> {
-    let mut args = vec![
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--no-renames",
-        "-unormal",
-        "--ignored=matching",
-        "--ignore-submodules=dirty",
-        "--",
+    let mut inputs = vec![
         ".code-generation-config/hachi.toml",
         ".code-generation-config/product/product.toml",
         ".code-generation-config/product/contracts",
         ".code-generation-config/product/overrides",
         ".code-generation-config/product/compliance",
     ];
-    let stack;
+    // Include the configuration root so a gitlink above a product input
+    // (including product itself) is visible before passing paths to status.
+    let mut index = vec![
+        "--literal-pathspecs",
+        "ls-files",
+        "--stage",
+        "-z",
+        "--",
+        ".code-generation-config",
+    ];
     if mode != ResolutionMode::CachedPin {
         let Some(relative) = stack_prefix else {
             return Ok(true);
         };
-        // A gitlink alone cannot attest to the files being read. Treat nested
-        // checkouts as external to avoid running their clean filters.
+        // The stack itself may be inside a separate checkout.
         let mut dir = repo.try_clone()?;
         for part in path_components(relative) {
             let Some(child) = dir.open_dir(part)? else {
@@ -149,9 +149,37 @@ fn mixed_revision(
             }
             dir = child;
         }
-        stack = format!(":(literal){relative}");
-        args.push(&stack);
+        index.push(if relative.is_empty() { "." } else { relative });
+        inputs.push(relative);
     }
+    // A nested checkout may have its own clean filters and ignore settings.
+    // Warn conservatively for intersecting gitlinks without entering them.
+    for entry in git(repo.path(), &index, filters)?.split_terminator('\0') {
+        if entry.starts_with("160000 ")
+            && let Some((_, path)) = entry.split_once('\t')
+            && inputs.iter().any(|input| {
+                Path::new(path).starts_with(input) || Path::new(input).starts_with(path)
+            })
+        {
+            return Ok(true);
+        }
+    }
+    let mut args = vec![
+        "--literal-pathspecs",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "-unormal",
+        "--ignored=matching",
+        "--ignore-submodules=none",
+        "--",
+    ];
+    args.extend(
+        inputs
+            .into_iter()
+            .map(|path| if path.is_empty() { "." } else { path }),
+    );
     Ok(!git(repo.path(), &args, filters)?.is_empty())
 }
 
@@ -241,7 +269,7 @@ impl GraphCache {
             base.is_some() && mixed_revision(&root, mode, arch.stack_prefix.as_deref(), &filters)?;
         let warnings = if mixed {
             json!([
-                "mixed_revision: changed paths use base_ref...HEAD, but ownership and findings use working-tree configuration with local changes or a separate stack checkout."
+                "mixed_revision: changed paths use base_ref...HEAD, but ownership and findings use working-tree configuration with local changes or a separate checkout."
             ])
         } else {
             json!([])
