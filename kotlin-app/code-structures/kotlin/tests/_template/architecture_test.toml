@@ -403,11 +403,19 @@ internal class SdkAccessTest {
                 .flatMap { it.declarations }
                 .filterIsInstance<org.jetbrains.kotlin.psi.KtCallableDeclaration>()
 
+        // A companion member is reachable both through its own name and through the class.
         private val callables = (files.flatMap { it.declarations }
             .filterIsInstance<org.jetbrains.kotlin.psi.KtCallableDeclaration>() + objectMembers)
-            .groupBy { it.fqName?.asString() }
+            .flatMap { member ->
+                val path = member.fqName ?: return@flatMap emptyList()
+                val owner = member.parent.parent as? org.jetbrains.kotlin.psi.KtObjectDeclaration
+                val paths = if (owner?.isCompanion() == true) {
+                    listOf(path, path.parent().parent().child(path.shortName()))
+                } else listOf(path)
+                paths.map { it.asString() to member }
+            }.groupBy({ it.first }, { it.second })
 
-        fun topLevelCallables(ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression):
+        fun topLevelCallables(ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression):
             List<org.jetbrains.kotlin.psi.KtCallableDeclaration> {
             val name = ref.getReferencedName()
             val receiver = ref.getReceiverExpression()
@@ -482,8 +490,21 @@ internal class SdkAccessTest {
             yield(name)
         }
 
-        private fun qualifiedName(context: org.jetbrains.kotlin.psi.KtElement, name: String) =
-            lookupPaths(context, name, emptySet()).first()
+        // A lexical type parameter has no concrete identity until explicitly substituted.
+        private fun qualifiedName(
+            context: org.jetbrains.kotlin.psi.KtElement,
+            name: String,
+        ): String {
+            if (context is org.jetbrains.kotlin.psi.KtUserType) {
+                val first = name.substringBefore('.')
+                if (context.parents.any { owner ->
+                        owner is org.jetbrains.kotlin.psi.KtTypeParameterListOwner &&
+                            owner.typeParameters.any { it.name == first }
+                    }
+                ) return "<unbound>"
+            }
+            return lookupPaths(context, name, emptySet()).first()
+        }
 
         fun resolve(context: org.jetbrains.kotlin.psi.KtElement, name: String): String {
             var key = qualifiedName(context, name)
@@ -536,11 +557,8 @@ internal class SdkAccessTest {
                 val base = (type as? org.jetbrains.kotlin.psi.KtNullableType)?.innerType ?: type
                 if (base !is org.jetbrains.kotlin.psi.KtUserType) return@any true
                 val target = resolve(base)
-                val generic = base.parents
-                    .filterIsInstance<org.jetbrains.kotlin.psi.KtTypeParameterListOwner>()
-                    .any { owner -> owner.typeParameters.any { it.name == base.referencedName } }
                 val scope = receiver == "kotlinx.coroutines.CoroutineScope"
-                generic || target in setOf("Any", "kotlin.Any", "java.lang.Object") ||
+                target in setOf("<unbound>", "Any", "kotlin.Any", "java.lang.Object") ||
                     scope && target == "CoroutineScope" ||
                     (!exactAllowed || target != receiver) && subtype(receiver, target)
             }
@@ -578,12 +596,16 @@ internal class SdkAccessTest {
         }
 
         fun standardPair(expression: org.jetbrains.kotlin.psi.KtBinaryExpression): Boolean {
-            if (members["to"].orEmpty().isNotEmpty() || extensions["to"].orEmpty().isNotEmpty()) {
-                return false
+            // The map checks the key's value contract, which excludes executable members.
+            // Only an extension in scope can replace kotlin.to on such a receiver.
+            val ref = expression.operationReference
+            val candidates = bindingsOf(ref, allScopes = true) + topLevelCallables(ref)
+            return candidates.none {
+                it is org.jetbrains.kotlin.psi.KtNamedFunction && it.receiverTypeReference != null
+            } && expression.containingKtFile.importDirectives.none {
+                it.isAllUnder || it.importedName?.asString() == "to" &&
+                    it.importedFqName?.asString() != "kotlin.to"
             }
-            val name = qualifiedName(expression, "to")
-            return name in setOf("to", "kotlin.to") && name !in topLevelNames &&
-                expression.containingKtFile.importDirectives.none { it.isAllUnder }
         }
 
         fun standardCall(
@@ -730,12 +752,30 @@ internal class SdkAccessTest {
         private fun payloadTypes(owner: org.jetbrains.kotlin.psi.KtClassOrObject) =
             typeReferences.getOrPut(owner) { references(owner) }
 
+        // Never reinterpret a bound value as an imported classifier or package prefix.
+        fun typePath(expression: org.jetbrains.kotlin.psi.KtExpression): Boolean {
+            var root = expression
+            while (root is org.jetbrains.kotlin.psi.KtDotQualifiedExpression) {
+                val part = root.selectorExpression
+                    as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return false
+                if (topLevelCallables(part).isNotEmpty()) return false
+                root = root.receiverExpression
+            }
+            if (root !is org.jetbrains.kotlin.psi.KtNameReferenceExpression ||
+                topLevelCallables(root).isNotEmpty()
+            ) return false
+            return bindingsOf(root).all {
+                it is org.jetbrains.kotlin.psi.KtClassOrObject ||
+                    it is org.jetbrains.kotlin.psi.KtTypeAlias
+            }
+        }
+
         private fun defaultTarget(expression: org.jetbrains.kotlin.psi.KtExpression) =
             declarations[resolve(expression, expression.text)]?.takeIf {
                 it is org.jetbrains.kotlin.psi.KtEnumEntry ||
                     (it is org.jetbrains.kotlin.psi.KtObjectDeclaration &&
                         it.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.DATA_KEYWORD))
-            }
+            }?.takeIf { typePath(expression) }
 
         private fun enumArguments(entry: org.jetbrains.kotlin.psi.KtEnumEntry) =
             entry.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtValueArgument>()
@@ -837,11 +877,17 @@ internal class SdkAccessTest {
             add("$sdk.shared.core.domain.errors.CoreError")
         }
 
-        fun kernelIdentifier(call: org.jetbrains.kotlin.psi.KtCallExpression): Boolean {
-            val key = constructorName(call) ?: return false
-            return key.startsWith("{project_package}.sdk.kernel.models.types.identifiers.") &&
-                key in values && key !in topLevelNames && call.valueArguments.size == 1 &&
-                call.typeArguments.isEmpty()
+        fun kernelIdentifier(
+            key: String,
+            call: org.jetbrains.kotlin.psi.KtCallExpression,
+        ): Boolean {
+            if (!key.startsWith("{project_package}.sdk.kernel.models.types.identifiers.") ||
+                key !in values || key in topLevelNames
+            ) return false
+            val raw = call.valueArguments.singleOrNull() ?: return false
+            return raw.getSpreadElement() == null &&
+                (!raw.isNamed() || raw.getArgumentName()?.asName?.asString() == "value") &&
+                inferType(raw.getArgumentExpression(), this) == ProjectionType("kotlin.String")
         }
 
         private fun knownValue(name: String): Boolean =
@@ -925,15 +971,22 @@ internal class SdkAccessTest {
             return safeTypes(references(type))
         }
 
-        // Reading a stored object field initializes the entire singleton. Constants
-        // are inlined and never trigger that initialization.
+        // A stored read can initialize an entire singleton or JVM file facade. The
+        // caller checks the selected initializer separately. Constants are inlined.
         fun safeInitialization(property: org.jetbrains.kotlin.psi.KtProperty): Boolean {
-            val owner = property.parent.parent as? org.jetbrains.kotlin.psi.KtObjectDeclaration
-                ?: return true
             if (property.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.CONST_KEYWORD)) return true
-            return owner.superTypeListEntries.isEmpty() && owner.declarations.none { member ->
+            val owner = property.parent.parent as? org.jetbrains.kotlin.psi.KtObjectDeclaration
+            val declarations = when {
+                property.isTopLevel -> property.containingKtFile.declarations
+                owner == null -> return true
+                owner.superTypeListEntries.isNotEmpty() -> return false
+                else -> owner.declarations
+            }
+            return declarations.none { member ->
                 member is org.jetbrains.kotlin.psi.KtAnonymousInitializer ||
                     member is org.jetbrains.kotlin.psi.KtProperty &&
+                    (member != property || owner != null) &&
+                    !member.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.CONST_KEYWORD) &&
                     (member.hasDelegate() || member.initializer?.let {
                         !inert(it, false) || defaultTarget(it)?.let(::validValue) == false
                     } == true)
@@ -1600,6 +1653,20 @@ internal class SdkAccessTest {
             types.competingExtension(ref, "kotlinx.coroutines.CoroutineScope")
     }
 
+    private fun callbackType(
+        call: org.jetbrains.kotlin.psi.KtCallExpression,
+        argument: org.jetbrains.kotlin.psi.KtValueArgument,
+        function: org.jetbrains.kotlin.psi.KtNamedFunction,
+    ): org.jetbrains.kotlin.psi.KtFunctionType? {
+        val name = argument.getArgumentName()?.asName?.asString()
+        val parameter = when {
+            name != null -> function.valueParameters.singleOrNull { it.name == name }
+            argument in call.lambdaArguments -> function.valueParameters.lastOrNull()
+            else -> function.valueParameters.getOrNull(call.valueArguments.indexOf(argument))
+        }
+        return parameter?.typeReference?.typeElement as? org.jetbrains.kotlin.psi.KtFunctionType
+    }
+
     // A receiver lambda adds members to implicit lookup without introducing a local
     // declaration. Trust a plain function parameter or a known non-shadowing callback.
     private fun plainCallback(
@@ -1620,14 +1687,7 @@ internal class SdkAccessTest {
         } else qualifiedCallables(receiver, ref, types)
         if (targets.isNotEmpty()) return targets.all { target ->
             val function = target as? org.jetbrains.kotlin.psi.KtNamedFunction ?: return@all false
-            val name = argument.getArgumentName()?.asName?.asString()
-            val parameter = when {
-                name != null -> function.valueParameters.singleOrNull { it.name == name }
-                argument in call.lambdaArguments -> function.valueParameters.lastOrNull()
-                else -> function.valueParameters.getOrNull(call.valueArguments.indexOf(argument))
-            }
-            val type = parameter?.typeReference?.typeElement
-                as? org.jetbrains.kotlin.psi.KtFunctionType
+            val type = callbackType(call, argument, function)
             type != null && type.receiverTypeReference == null
         }
         return when (ref.getReferencedName()) {
@@ -1747,7 +1807,10 @@ internal class SdkAccessTest {
                 binding.parent.parent is org.jetbrains.kotlin.psi.KtFunctionLiteral
         ) return true
         val write = ref.parent.parent as? org.jetbrains.kotlin.psi.KtBinaryExpression
-        if (write?.left == ref.parent && refreshesState(write)) return true
+        // dataOperation checks the only permitted assignment and its state contract.
+        if (write?.left == ref.parent &&
+            write.operationToken == org.jetbrains.kotlin.lexer.KtTokens.EQ
+        ) return true
         if (binding != null && binding !is org.jetbrains.kotlin.psi.KtClassOrObject) return false
         val access = ref.parent as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
         if (access != null && types.constant(access) != null) return true
@@ -1820,6 +1883,7 @@ internal class SdkAccessTest {
         val name: String,
         val kind: StreamInput? = null,
         val arguments: List<ProjectionType?> = emptyList(),
+        val nullable: Boolean = false,
     ) {
         val element get() = arguments.singleOrNull()
         val isFlow get() = kind == StreamInput.FLOW || kind == StreamInput.MUTABLE_STATE
@@ -1842,8 +1906,11 @@ internal class SdkAccessTest {
         expanding: Set<org.jetbrains.kotlin.psi.KtTypeAlias> = emptySet(),
     ): ProjectionType? {
         val type = userType(reference) ?: return null
+        // A type alias can introduce nullability at either the declaration or the use.
+        val nullable = reference?.typeElement is org.jetbrains.kotlin.psi.KtNullableType
+        fun annotated(base: ProjectionType?) = if (nullable) base?.copy(nullable = true) else base
         if (type.qualifier == null && type.referencedName in parameters) {
-            return parameters[type.referencedName]
+            return annotated(parameters[type.referencedName])
         }
         val arguments = type.typeArguments.map {
             if (it.projectionKind != org.jetbrains.kotlin.psi.KtProjectionKind.NONE) null
@@ -1853,11 +1920,13 @@ internal class SdkAccessTest {
         if (alias != null) {
             if (alias in expanding || alias.typeParameters.size != arguments.size) return null
             val names = alias.typeParameters.map { it.name ?: return null }
-            return declaredType(alias.getTypeReference(), types, names.zip(arguments).toMap(),
-                expanding + alias)
+            val expanded = declaredType(alias.getTypeReference(), types,
+                names.zip(arguments).toMap(), expanding + alias)
+            return annotated(expanded)
         }
         val name = types.canonical(types.resolve(type))
-        if (types.declaration(name) != null) return ProjectionType(name)
+        if (name == "<unbound>") return null
+        if (types.declaration(name) != null) return ProjectionType(name, nullable = nullable)
         val kind = when (name) {
             "kotlinx.coroutines.flow.Flow", "kotlinx.coroutines.flow.StateFlow",
             "kotlinx.coroutines.flow.SharedFlow", "kotlinx.coroutines.flow.MutableSharedFlow" ->
@@ -1869,13 +1938,20 @@ internal class SdkAccessTest {
             "kotlinx.collections.immutable.PersistentList" -> StreamInput.LIST
             else -> null
         }
-        return ProjectionType(name, kind, arguments)
+        return ProjectionType(name, kind, arguments, nullable)
     }
 
-    private fun projectionType(
-        expression: org.jetbrains.kotlin.psi.KtExpression,
-        types: FeatureTypes,
-    ) = inferType(expression, types)?.name
+    // Built-in signed arithmetic widens at least to Int, including unary +/-.
+    private val numbers = listOf("kotlin.Byte", "kotlin.Short", "kotlin.Int", "kotlin.Long",
+        "kotlin.Float", "kotlin.Double")
+
+    private fun arithmetic(left: ProjectionType?, right: ProjectionType? = left): ProjectionType? {
+        if (left == null || right == null || left.nullable || right.nullable) return null
+        val a = numbers.indexOf(left.name)
+        val b = numbers.indexOf(right.name)
+        if (a < 0 || b < 0) return null
+        return ProjectionType(numbers[maxOf(a, b, numbers.indexOf("kotlin.Int"))])
+    }
 
     // Calls are validated separately. Cache both unknown and established types so
     // tracing a callback back to its input cannot recurse through a stored cycle.
@@ -1924,14 +2000,15 @@ internal class SdkAccessTest {
                 return results.distinct().singleOrNull()
             }
             fun argument() = declaredType(call.typeArguments.singleOrNull()?.typeReference, types)
-            fun elements() = argument() ?: call.valueArguments.map {
-                if (it.getSpreadElement() != null) null else infer(it.getArgumentExpression())
-            }.distinct().singleOrNull()
-            fun initial() = argument()
-                ?: infer(call.valueArguments.singleOrNull()?.getArgumentExpression())
+            fun elements(): ProjectionType? {
+                if (call.typeArguments.isNotEmpty()) return argument()
+                return call.valueArguments.map {
+                    if (it.getSpreadElement() != null) null else infer(it.getArgumentExpression())
+                }.distinct().singleOrNull()
+            }
             return when (callee.text) {
                 "MutableStateFlow" -> ProjectionType("kotlinx.coroutines.flow.MutableStateFlow",
-                    StreamInput.MUTABLE_STATE, listOf(initial()))
+                    StreamInput.MUTABLE_STATE, listOf(elements()))
                 "Channel" -> ProjectionType("kotlinx.coroutines.channels.Channel",
                     StreamInput.CHANNEL, listOf(argument()))
                 "listOf", "persistentListOf" -> list(elements())
@@ -1943,14 +2020,19 @@ internal class SdkAccessTest {
                 "withContext" -> transform()
                 "map", "mapNotNull", "filter" -> {
                     val source = infer(receiver) ?: return null
-                    val output = if (callee.text == "filter") source.element else transform()
+                    val output = when (callee.text) {
+                        "filter" -> source.element
+                        "mapNotNull" -> transform()?.copy(nullable = false)
+                        else -> transform()
+                    }
                     when {
                         source.kind == StreamInput.LIST -> list(output)
                         source.isFlow -> flow(output)
                         else -> null
                     }
                 }
-                "distinctUntilChanged", "filterNotNull", "stateIn", "asStateFlow",
+                "filterNotNull" -> flow(infer(receiver)?.element?.copy(nullable = false))
+                "distinctUntilChanged", "stateIn", "asStateFlow",
                 "receiveAsFlow" -> flow(infer(receiver)?.element)
                 "toImmutableList" -> ProjectionType("kotlinx.collections.immutable.ImmutableList",
                     StreamInput.LIST, listOf(infer(receiver)?.element))
@@ -2012,20 +2094,25 @@ internal class SdkAccessTest {
             ?.selectorExpression ?: value
         val inferred = when {
             literal != null -> ProjectionType("kotlin.$literal")
+            value is org.jetbrains.kotlin.psi.KtBlockExpression ->
+                infer(value.statements.lastOrNull())
+            value is org.jetbrains.kotlin.psi.KtIfExpression ||
+                value is org.jetbrains.kotlin.psi.KtWhenExpression ||
+                value is org.jetbrains.kotlin.psi.KtTryExpression ->
+                resultsOf(value).map(::infer).distinct().singleOrNull()
             value is org.jetbrains.kotlin.psi.KtUnaryExpression ->
                 if (value.operationReference.text == "!") ProjectionType("kotlin.Boolean")
-                else infer(value.baseExpression)
+                else arithmetic(infer(value.baseExpression))
             value is org.jetbrains.kotlin.psi.KtBinaryExpression ->
                 when (value.operationReference.text) {
-                    "+", "-", "*", "/", "%" ->
-                        infer(value.left)?.takeIf { it == infer(value.right) }
+                    "+", "-", "*", "/", "%" -> arithmetic(infer(value.left), infer(value.right))
                     "&&", "||", "==", "!=", "===", "!==", ">", "<", "<=", ">=", "in", "!in" ->
                         ProjectionType("kotlin.Boolean")
                     else -> null
                 }
             selector is org.jetbrains.kotlin.psi.KtCallExpression -> result(selector)
             selector is org.jetbrains.kotlin.psi.KtNameReferenceExpression ->
-                types.constant(value)?.let(::ProjectionType) ?: reference(selector)
+                reference(selector) ?: types.constant(value)?.let(::ProjectionType)
             else -> null
         }
         cache[value] = inferred
@@ -2042,25 +2129,17 @@ internal class SdkAccessTest {
         return inferType(value, types)?.verified(types) == true
     }
 
-    // A token such as + or ! is a method call unless the operand types prove otherwise.
+    // Keep operators and competing callables on the same closed set of scalar types.
+    private fun scalarFamily(name: String?) = when (name) {
+        in numbers -> "Number"
+        "kotlin.String", "kotlin.Boolean", "kotlin.Char" -> name
+        else -> null
+    }
+
     private fun scalar(
         expression: org.jetbrains.kotlin.psi.KtExpression,
         types: FeatureTypes,
-    ): String? {
-        when (expression.node.elementType) {
-            org.jetbrains.kotlin.KtNodeTypes.BOOLEAN_CONSTANT -> return "Boolean"
-            org.jetbrains.kotlin.KtNodeTypes.INTEGER_CONSTANT,
-            org.jetbrains.kotlin.KtNodeTypes.FLOAT_CONSTANT -> return "Number"
-        }
-        val ref = expression as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return null
-        val type = bindingType(ref) as? org.jetbrains.kotlin.psi.KtUserType
-            ?: return null
-        return when (types.resolve(type).removePrefix("kotlin.")) {
-            "Boolean" -> "Boolean"
-            "Int", "Long", "Float", "Double", "Byte", "Short" -> "Number"
-            else -> null
-        }
-    }
+    ) = scalarFamily(inferType(expression, types)?.takeUnless { it.nullable }?.name)
 
     private fun dataOperation(
         expression: org.jetbrains.kotlin.psi.KtUnaryExpression,
@@ -2069,12 +2148,7 @@ internal class SdkAccessTest {
         val input = expression.baseExpression ?: return false
         return when (expression.operationReference.text) {
             "+", "-" -> scalar(input, types) == "Number"
-            "!" -> {
-                val source = combinedSource(input)
-                    as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
-                val factory = source?.selectorExpression as? org.jetbrains.kotlin.psi.KtCallExpression
-                scalar(input, types) == "Boolean" || factory?.calleeExpression?.text == "isEnabled"
-            }
+            "!" -> scalar(input, types) == "kotlin.Boolean"
             else -> false
         }
     }
@@ -2086,7 +2160,7 @@ internal class SdkAccessTest {
         val left = expression.left ?: return false
         val right = expression.right ?: return false
         return when (expression.operationReference.text) {
-            "=" -> refreshesState(expression)
+            "=" -> refreshesState(expression, types)
             "&&", "||", "?:", "===", "!==" -> true
             "+", "-", "*", "/", "%", "<", ">", "<=", ">=" ->
                 scalar(left, types) == "Number" && scalar(right, types) == "Number"
@@ -2145,23 +2219,42 @@ internal class SdkAccessTest {
     }
 
     // A fresh renewal emission replaces the editable review and returns that same state flow.
-    private fun refreshesState(write: org.jetbrains.kotlin.psi.KtBinaryExpression): Boolean {
-        if (write.operationToken != org.jetbrains.kotlin.lexer.KtTokens.EQ) return false
+    private fun refreshesState(
+        write: org.jetbrains.kotlin.psi.KtBinaryExpression,
+        types: FeatureTypes,
+    ): Boolean {
+        val owner = write.getParentOfType<org.jetbrains.kotlin.psi.KtClass>(true) ?: return false
+        if (owner.name != "RenewalDetailViewModel") return false
+        val state = "{project_package}.feature.renewals.presentation.state.RenewalDetailUiState"
+        val projection = write.getParentOfType<org.jetbrains.kotlin.psi.KtProperty>(true)
+            ?: return false
+        val output = declaredType(projection.typeReference, types) ?: return false
+        if (projection.parent != owner.body || output.nullable ||
+            output.name != "kotlinx.coroutines.flow.Flow" ||
+            output.element != ProjectionType(state) || !types.verifiedValue(state)
+        ) return false
         val left = write.left as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression ?: return false
         val ref = left.receiverExpression as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
             ?: return false
         val target = bindingOf(ref) as? org.jetbrains.kotlin.psi.KtProperty ?: return false
         val factory = target.initializer as? org.jetbrains.kotlin.psi.KtCallExpression
             ?: return false
-        val lambda = write.getParentOfType<org.jetbrains.kotlin.psi.KtLambdaExpression>(true)
+        val chain = projection.initializer as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
             ?: return false
-        val call = lambda.getParentOfType<org.jetbrains.kotlin.psi.KtCallExpression>(true)
+        val call = chain.selectorExpression as? org.jetbrains.kotlin.psi.KtCallExpression
+            ?: return false
+        val lambda = call.lambdaArguments.singleOrNull()?.getLambdaExpression() ?: return false
         val parameter = lambda.valueParameters.singleOrNull() ?: return false
         val body = lambda.bodyExpression?.statements ?: return false
-        return call?.calleeExpression?.text == "flatMapLatest" && body.size == 2 &&
-            body.first() == write && body.last().text == ref.text && !target.isLocal &&
+        val returned = body.lastOrNull() as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
+            ?: return false
+        val assigned = write.right as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
+            ?: return false
+        return call.calleeExpression?.text == "flatMapLatest" && body.size == 2 &&
+            body.first() == write && bindingOf(returned) == target && target.parent == owner.body &&
             factory.calleeExpression?.text == "MutableStateFlow" &&
-            left.selectorExpression?.text == "value" && write.right?.text == parameter.name
+            inferType(factory, types)?.element == output.element &&
+            left.selectorExpression?.text == "value" && bindingOf(assigned) == parameter
     }
 
     private fun generatedCopy(
@@ -2203,24 +2296,17 @@ internal class SdkAccessTest {
         argument: org.jetbrains.kotlin.psi.KtExpression,
         types: FeatureTypes,
     ): Boolean {
-        val expected = userType(field.typeReference) ?: return false
-        val target = types.resolve(expected)
+        val required = declaredType(field.typeReference, types) ?: return false
         val value = org.jetbrains.kotlin.psi.KtPsiUtil.safeDeparenthesize(argument)
-        val nullable = field.typeReference?.typeElement is org.jetbrains.kotlin.psi.KtNullableType
-        if (value.text == "null") return nullable
-        val source = (value as? org.jetbrains.kotlin.psi.KtNameReferenceExpression)
-            ?.let(::bindingType)
-        if (!nullable && source is org.jetbrains.kotlin.psi.KtNullableType) return false
+        if (value.text == "null") return required.nullable
         // The empty persistent list is inferred from the decision's actions field.
         if (value is org.jetbrains.kotlin.psi.KtCallExpression &&
             value.calleeExpression?.text == "persistentListOf" && value.valueArguments.isEmpty() &&
             value.typeArguments.isEmpty()
-        ) return target in setOf(
-            "List", "kotlin.collections.List", "kotlinx.collections.immutable.ImmutableList",
-            "kotlinx.collections.immutable.PersistentList",
-        ) && types.standardCall(value, "kotlinx.collections.immutable")
+        ) return required.kind == StreamInput.LIST &&
+            types.standardCall(value, "kotlinx.collections.immutable")
         val actual = inferType(value, types) ?: return false
-        val required = declaredType(field.typeReference, types) ?: return false
+        if (actual.nullable && !required.nullable) return false
         if (actual.kind == StreamInput.LIST && required.kind == StreamInput.LIST) {
             if (required.name !in setOf("List", "kotlin.collections.List", actual.name)) {
                 return false
@@ -2248,8 +2334,8 @@ internal class SdkAccessTest {
         return types.subtype(actual.name, required.name) && actual.arguments == required.arguments
     }
 
-    // An unresolved overload may still win. Discard only provably inapplicable
-    // functions, including a different final scalar parameter at the call site.
+    // Discard only disjoint scalar families. Numeric context, generic parameters
+    // and unknown arguments cannot rule out a competing overload.
     private fun competingFunction(
         target: org.jetbrains.kotlin.psi.KtCallableDeclaration,
         call: org.jetbrains.kotlin.psi.KtCallExpression,
@@ -2259,19 +2345,14 @@ internal class SdkAccessTest {
         if (!acceptsArity(target, call)) return false
         val fields = target.valueParameters
         if (fields.any { it.isVarArg }) return true
-        val scalars = setOf("kotlin.String", "kotlin.Boolean", "kotlin.Char", "kotlin.Int",
-            "kotlin.Long", "kotlin.Double", "kotlin.Float", "kotlin.Short", "kotlin.Byte")
         for ((position, arg) in call.valueArguments.withIndex()) {
             val name = arg.getArgumentName()?.asName?.asString()
             val field = if (name == null) fields[position]
                 else fields.singleOrNull { it.name == name } ?: return false
-            val expected = declaredType(field.typeReference, types)?.name ?: continue
+            val expected = scalarFamily(declaredType(field.typeReference, types)?.name) ?: continue
             val value = arg.getArgumentExpression() ?: continue
-            val actual = projectionType(value, types) ?: continue
-            if (actual in scalars && expected in scalars && actual != expected &&
-                !(actual == "kotlin.Int" && expected in setOf("kotlin.Long", "kotlin.Short",
-                    "kotlin.Byte"))
-            ) return false
+            val actual = scalar(value, types) ?: continue
+            if (actual != expected) return false
         }
         return true
     }
@@ -2368,7 +2449,9 @@ internal class SdkAccessTest {
         val zone = method(zoned, "atZone")?.valueArguments?.singleOrNull()?.getArgumentExpression()
             as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return false
         val field = bindingOf(zone) as? org.jetbrains.kotlin.psi.KtProperty ?: return false
-        if (field.isVar || field.getter != null || field.hasDelegate()) return false
+        if (field.isVar || field.getter != null || field.hasDelegate() ||
+            !types.safeInitialization(field)
+        ) return false
         val initializer = field.initializer as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
             ?: return false
         val id = method(initializer, "of")?.valueArguments?.singleOrNull()?.getArgumentExpression()
@@ -2389,7 +2472,7 @@ internal class SdkAccessTest {
         types: FeatureTypes,
     ): Boolean {
         val receiver = callee.getReceiverExpression() ?: return false
-        val name = projectionType(receiver, types) ?: return false
+        val name = inferType(receiver, types)?.name ?: return false
         if (types.competingExtension(callee, name, exactAllowed = true)) return false
         val extensions = types.topLevelCallables(callee).filter { target ->
             userType(target.receiverTypeReference)?.let(types::resolve) == name
@@ -2424,24 +2507,19 @@ internal class SdkAccessTest {
     ): Boolean {
         val callee = call.calleeExpression as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
             ?: return false
-        var root = callee.getReceiverExpression() ?: callee
-        while (root is org.jetbrains.kotlin.psi.KtDotQualifiedExpression) {
-            val part = root.selectorExpression
-                as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return false
-            if (types.topLevelCallables(part).isNotEmpty()) return false
-            root = root.receiverExpression
-        }
-        if (root !is org.jetbrains.kotlin.psi.KtNameReferenceExpression ||
-            bindingsOf(root).any {
+        val receiver = callee.getReceiverExpression()
+        if (call.typeArguments.isNotEmpty() || receiver != null && !types.typePath(receiver) ||
+            receiver == null && bindingsOf(callee).any {
                 it !is org.jetbrains.kotlin.psi.KtClassOrObject &&
                     it !is org.jetbrains.kotlin.psi.KtTypeAlias
-            } || root != callee && types.topLevelCallables(root).isNotEmpty() ||
+            } ||
             types.topLevelCallables(callee).any { competingFunction(it, call, types) }
         ) return false
-        val owner = types.declaration(types.constructorName(call))
+        val key = types.constructorName(call) ?: return false
+        if (types.kernelIdentifier(key, call)) return true
+        val owner = types.declaration(key)
             as? org.jetbrains.kotlin.psi.KtClass ?: return false
         return owner.isData() && owner in types.contracts && types.validValue(owner) &&
-            call.typeArguments.isEmpty() &&
             valueArguments(call, owner.primaryConstructorParameters, types)
     }
 
@@ -2497,7 +2575,8 @@ internal class SdkAccessTest {
                 types.resolve(receiver, receiver.text) in setOf(
                     "SharingStarted", "kotlinx.coroutines.flow.SharingStarted",
                 ) && types.topLevelCallables(callee).isEmpty()
-            "MutableStateFlow", "flowOf" -> receiver == null && types.standardCall(call) && !mapping
+            "MutableStateFlow", "flowOf" -> receiver == null && !mapping &&
+                (name == "flowOf" || args.size == 1) && types.standardCall(call)
             "Channel" -> receiver == null && args.size <= 1 && !mapping &&
                 types.standardCall(call, "kotlinx.coroutines.channels")
             "isEnabled", "planUpdates" -> {
@@ -2543,7 +2622,7 @@ internal class SdkAccessTest {
             }
             "now", "createdOn", "copy", "withDecision" ->
                 !mapping && valueMethod(callee, call, types)
-            else -> !mapping && (types.kernelIdentifier(call) || valueConstructor(call, types))
+            else -> !mapping && valueConstructor(call, types)
         }
     }
 
@@ -2707,6 +2786,17 @@ internal class SdkAccessTest {
         }
     }
 
+    // Only these branches supply the value. Conditions, subjects and finally never do.
+    private fun resultsOf(expression: org.jetbrains.kotlin.com.intellij.psi.PsiElement) =
+        when (expression) {
+            is org.jetbrains.kotlin.psi.KtIfExpression ->
+                listOf(expression.then, expression.`else`)
+            is org.jetbrains.kotlin.psi.KtWhenExpression -> expression.entries.map { it.expression }
+            is org.jetbrains.kotlin.psi.KtTryExpression ->
+                listOf(expression.tryBlock) + expression.catchClauses.map { it.catchBody }
+            else -> emptyList()
+        }
+
     private fun flowValueInvoked(
         property: org.jetbrains.kotlin.com.intellij.psi.PsiElement,
         effectModel: String?,
@@ -2735,24 +2825,15 @@ internal class SdkAccessTest {
             if (use is org.jetbrains.kotlin.psi.KtParenthesizedExpression) {
                 return follow(use, inspect)
             }
-            // Only result positions carry the selected value. In particular an if
-            // condition and a when subject are not aliases of the expression.
             if (use is org.jetbrains.kotlin.psi.KtBinaryExpression &&
                 use.operationToken == org.jetbrains.kotlin.lexer.KtTokens.ELVIS
             ) return follow(use, inspect)
             val branch = if (use is org.jetbrains.kotlin.psi.KtBlockExpression &&
                 use.statements.lastOrNull() == value
             ) use else value
-            when (val selection = branch.parent.parent) {
-                is org.jetbrains.kotlin.psi.KtIfExpression ->
-                    if (branch == selection.then || branch == selection.`else`) {
-                        return follow(selection, inspect)
-                    }
-                is org.jetbrains.kotlin.psi.KtWhenExpression ->
-                    if (selection.entries.any { it.expression == branch }) {
-                        return follow(selection, inspect)
-                    }
-            }
+            val selection = branch.parent as? org.jetbrains.kotlin.psi.KtTryExpression
+                ?: branch.parent.parent
+            if (resultsOf(selection).any { it == branch }) return follow(selection, inspect)
             if (use is org.jetbrains.kotlin.psi.KtPostfixExpression &&
                 use.operationToken == org.jetbrains.kotlin.lexer.KtTokens.EXCLEXCL
             ) return follow(use, inspect)
@@ -2768,7 +2849,10 @@ internal class SdkAccessTest {
                         ?.selectorExpression ?: left
                     val ref = target as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
                         ?: return false
-                    listOfNotNull(variable(ref) as? org.jetbrains.kotlin.psi.KtProperty)
+                    val binding = variable(ref)
+                    if (binding is org.jetbrains.kotlin.psi.KtProperty ||
+                        binding is org.jetbrains.kotlin.psi.KtParameter && binding.hasValOrVar()
+                    ) listOf(binding) else emptyList()
                 }
                 is org.jetbrains.kotlin.psi.KtProperty ->
                     if (use.initializer == value || use.delegate == value) {
@@ -2782,6 +2866,9 @@ internal class SdkAccessTest {
                 if (!expanded.add(use)) return false
                 return aliases.any { alias ->
                     val scope = when (alias) {
+                        is org.jetbrains.kotlin.psi.KtParameter ->
+                            alias.getParentOfType<org.jetbrains.kotlin.psi.KtClassOrObject>(true)
+                                ?: return@any false
                         is org.jetbrains.kotlin.psi.KtDestructuringDeclarationEntry ->
                             alias.parent.parent
                         else -> alias.parent
@@ -2830,15 +2917,40 @@ internal class SdkAccessTest {
             }
         }
 
+        fun callback(argument: org.jetbrains.kotlin.psi.KtExpression):
+            org.jetbrains.kotlin.psi.KtLambdaExpression? {
+            val seen = mutableSetOf<org.jetbrains.kotlin.psi.KtProperty>()
+            var value = org.jetbrains.kotlin.psi.KtPsiUtil.safeDeparenthesize(argument)
+            while (value !is org.jetbrains.kotlin.psi.KtLambdaExpression) {
+                val access = value as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
+                val ref = (access?.selectorExpression ?: value)
+                    as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return null
+                val receiver = access?.receiverExpression
+                val target = variable(ref) ?: if (receiver == null || types.typePath(receiver)) {
+                    types.topLevelCallables(ref).singleOrNull()
+                } else null
+                val field = target as? org.jetbrains.kotlin.psi.KtProperty ?: return null
+                if (!seen.add(field) || field.isVar || field.hasDelegate() ||
+                    field.getter != null
+                ) return null
+                value = org.jetbrains.kotlin.psi.KtPsiUtil.safeDeparenthesize(
+                    field.initializer ?: return null,
+                )
+            }
+            return value
+        }
+
         fun invokedParameter(call: org.jetbrains.kotlin.psi.KtCallExpression): Boolean {
-            val lambda = call.valueArguments.lastOrNull()?.getArgumentExpression()
-                as? org.jetbrains.kotlin.psi.KtLambdaExpression ?: return false
+            val argument = call.valueArguments.lastOrNull()?.getArgumentExpression() ?: return false
+            val lambda = callback(argument)
+                ?: return call.calleeExpression?.text in elementCallbacks
             val literal = lambda.functionLiteral
             val parameters = if (literal.hasParameterSpecification()) {
                 lambda.valueParameters.flatMap(::bindings)
             } else listOf(literal)
             return lambda.anyDescendantOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression> {
-                it.getReceiverExpression() == null && bindingOf(it) in parameters &&
+                it.getReceiverExpression() == null &&
+                    bindingsOf(it, elementCallback = literal).firstOrNull() in parameters &&
                     follow(it, ::invoked)
             }
         }
@@ -2942,13 +3054,47 @@ internal class SdkAccessTest {
     private fun bindingOf(ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression) =
         bindingsOf(ref).firstOrNull()
 
+    private val elementCallbacks = setOf(
+        "collect", "collectLatest", "ObserveEffects", "map", "mapNotNull", "flatMapLatest",
+        "filter", "filterNot", "onEach", "first", "firstOrNull", "single", "singleOrNull",
+        "last", "lastOrNull",
+    )
+
+    // Only a known one-argument callback can hide an outer it. A receiver alone
+    // (as in launch or withContext) supplies this. Unknown callbacks may capture it.
+    private fun implicitParameter(literal: org.jetbrains.kotlin.psi.KtFunctionLiteral): Boolean {
+        val owner = literal.parent.parents.firstOrNull {
+            it !is org.jetbrains.kotlin.psi.KtLabeledExpression &&
+                it !is org.jetbrains.kotlin.psi.KtParenthesizedExpression
+        }
+        if (owner is org.jetbrains.kotlin.psi.KtProperty) {
+            val type = owner.typeReference?.typeElement as? org.jetbrains.kotlin.psi.KtFunctionType
+            return type?.parameters?.size == 1
+        }
+        val argument = owner as? org.jetbrains.kotlin.psi.KtValueArgument ?: return false
+        val call = argument.getParentOfType<org.jetbrains.kotlin.psi.KtCallExpression>(true)
+            ?: return false
+        val ref = call.calleeExpression as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
+            ?: return false
+        val functions = bindingsOf(ref, allScopes = true)
+            .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
+            .filter { ref.getReceiverExpression() == null || it.receiverTypeReference != null }
+        if (functions.isNotEmpty()) return functions.all {
+            callbackType(call, argument, it)?.parameters?.size == 1
+        }
+        return ref.text in elementCallbacks || ref.text in setOf(
+            "let", "also", "forEach", "takeIf", "takeUnless", "repeat",
+        )
+    }
+
     // Ordinary reads bind to the nearest declaration. A call can fall back to
     // another scope if no overload here is applicable.
     // Lambda parameters belong to the function literal. An init block sees the
     // enclosing class constructor after its own block declarations.
     private fun bindingsOf(
-        ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+        ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
         allScopes: Boolean = false,
+        elementCallback: org.jetbrains.kotlin.psi.KtFunctionLiteral? = null,
     ): List<org.jetbrains.kotlin.psi.KtNamedDeclaration> {
         val result = mutableListOf<org.jetbrains.kotlin.psi.KtNamedDeclaration>()
         val name = ref.getReferencedName()
@@ -2972,8 +3118,9 @@ internal class SdkAccessTest {
                             ?: listOfNotNull(scope.loopParameter)
                     } else emptyList()
                 is org.jetbrains.kotlin.psi.KtFunction -> {
-                    if (scope is org.jetbrains.kotlin.psi.KtFunctionLiteral &&
-                        !scope.hasParameterSpecification() && name == "it"
+                    if (scope is org.jetbrains.kotlin.psi.KtFunctionLiteral && name == "it" &&
+                        !scope.hasParameterSpecification() &&
+                        (scope == elementCallback || implicitParameter(scope))
                     ) {
                         if (!allScopes) return listOf(scope)
                         result += scope
@@ -4047,6 +4194,30 @@ internal class SdkAccessTest {
     }
 
     @Test
+    fun `given a companion factory then shorthand and explicit paths reach its body`() {
+        val path = "feature/notices/src/main/kotlin/presentation/viewmodels/NoticesViewModel.kt"
+        val line = Char(10)
+        for (companion in listOf("", "Factory")) {
+            val name = companion.ifEmpty { "Companion" }
+            for (owner in listOf("Labels", "Labels.$name", "example.Labels")) {
+                val model = parser.createFile("NoticesViewModel.kt", "package example" + line +
+                    "class NoticesViewModel { private fun publish() = " +
+                    "events.trySend(NoticesUiEffect($owner.build { reply() })) }")
+                fun accepts(factory: String): Boolean {
+                    val helper = parser.createFile("Labels.kt", "package example" + line +
+                        "class Labels { companion object $companion { " +
+                        "fun build(onRead: () -> Unit): Map<String, String> { " +
+                        "val result = $factory; return result } } }")
+                    return allowed(path, model, false, FeatureTypes(listOf(helper, model)))
+                }
+                assertFalse(accepts("sortedMapOf(Comparator<String> { a, b -> " +
+                    "onRead(); a.compareTo(b) }, key to title)"), owner)
+                expectAllowed(accepts("mapOf(key to title)"), owner)
+            }
+        }
+    }
+
+    @Test
     fun `given stored collections then constructor and later assignments reach the producer`() {
         val path = "feature/notices/src/main/kotlin/presentation/viewmodels/NoticesViewModel.kt"
         val line = Char(10)
@@ -4132,9 +4303,12 @@ internal class SdkAccessTest {
             "(when (mode) { 1 -> model.effects; else -> otherEffects })",
             "(when { enabled -> otherEffects; else -> { model.effects } })",
             "(nullable ?: model.effects)", "(model.effects ?: otherEffects)",
+            "try { checkAvailability(); model.effects } catch (e: Exception) { otherEffects }",
+            "try { otherEffects } catch (e: Exception) { log(e); model.effects }",
             "kotlinx.coroutines.flow.merge(otherEffects, model.effects)",
             "combine(otherEffects, model.effects) { _, effect -> effect }",
             "zip(model.effects, otherEffects) { effect, _ -> effect }",
+            "model.effects.zip(otherEffects) { effect, _ -> effect }",
             "listOf(otherEffects, model.effects).merge()",
             "channelFlow { model.effects.collect { send(it) } }",
             "flow { emitAll(model.effects) }",
@@ -4154,6 +4328,16 @@ internal class SdkAccessTest {
             "if (enabled) { val selected = otherEffects; selected.collect { it.reply() } }"))
         assertFalse(accepts("combine(other, model.effects) { _, e -> e.labels[key] }"))
         expectAllowed(accepts("merge(unrelated, otherEffects).collect { it.reply() }"))
+        expectAllowed(accepts("val next = try { otherEffects } finally { model.effects }; " +
+            "next.collect { it.reply() }"))
+        val screen = "class Screen(private var selected: Flow<NoticesUiEffect>) { " +
+            "suspend fun show(model: NoticesViewModel) { selected = model.effects; " +
+            "selected.collect { render(it.labels[key]) } } }"
+        assertFalse(allowed(file, screen))
+        assertFalse(allowed(file, screen.replace("selected =", "this.selected =")))
+        expectAllowed(allowed(file, screen.replace("labels[key]", "labels")))
+        expectAllowed(allowed(file, screen.replace("selected.collect",
+            "val selected = otherEffects; selected.collect")))
         val stored = "class Screen(model: NoticesViewModel) { " +
             "private val merged = merge(otherEffects, model.effects); " +
             "suspend fun show() = this.merged.collect { render(it.labels[key]) } }"
@@ -4203,6 +4387,53 @@ internal class SdkAccessTest {
             "ObserveEffects(incoming) { render(it.labels[$key]) }"))
         expectAllowed(accepts("val incoming = model.effects; " +
             "incoming.collect { render(it.labels); render(local[it.id]) }"))
+    }
+
+    @Test
+    fun `given a stored collector then its aliases and captured parameters stay bound`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        fun accepts(body: String, callback: String = "display") = allowed(file,
+            "suspend fun show(model: NoticesViewModel) { " +
+                "val display: suspend (NoticesUiEffect) -> Unit = { $body }; " +
+                "val next = (display); val last = next; model.effects.collect($callback) }")
+        for (callback in listOf("display", "last")) {
+            assertFalse(accepts("effect -> render(effect.labels[key])", callback))
+            assertFalse(accepts("it.reply()", callback))
+            expectAllowed(accepts("effect -> render(effect.labels)", callback))
+        }
+        val cycle = "class Screen { private val first = second; private val second = first; " +
+            "suspend fun show(model: NoticesViewModel) = model.effects.collect(first) }"
+        assertFalse(allowed(file, cycle))
+        val alias = "typealias Display = suspend (NoticesUiEffect) -> Unit" + Char(10) +
+            "suspend fun show(model: NoticesViewModel) { val display: Display = " +
+            "{ render(it.labels[key]) }; model.effects.collectLatest(display) }"
+        assertFalse(allowed(file, alias))
+        expectAllowed(allowed(file, alias.replace("labels[key]", "labels")))
+        val consumer = parser.createFile("Screen.kt", "import callbacks.display" + Char(10) +
+            "suspend fun show(model: NoticesViewModel) = model.effects.collect(display)")
+        fun stored(use: String): Boolean {
+            val helper = parser.createFile("Display.kt", "package callbacks" + Char(10) +
+                "val display: suspend (NoticesUiEffect) -> Unit = { render($use) }")
+            return allowed(file, consumer, false, FeatureTypes(listOf(helper, consumer)))
+        }
+        assertFalse(stored("it.labels[key]"))
+        expectAllowed(stored("it.labels"))
+        fun collects(body: String) = allowed(file, "suspend fun show(model: NoticesViewModel) " +
+            "{ model.effects.collect { $body } }")
+        for (call in listOf("scope.launch", "withContext(cpu)", "scope.run", "with(scope)")) {
+            assertFalse(collects("$call { render(it.labels[key]) }"), call)
+            expectAllowed(collects("$call { render(it.labels) }"), call)
+        }
+        assertFalse(collects("other.let { ignored -> render(it.labels[key]) }"))
+        assertFalse(collects("val read: () -> Unit = { render(it.labels[key]) }; read()"))
+        assertFalse(collects("fun repeat(block: Scope.() -> Unit) { scope.block() }; " +
+            "repeat { render(it.labels[key]) }"))
+        assertFalse(collects("runCatching { render(it.labels[key]) }"))
+        expectAllowed(collects("val show: (Other) -> Unit = { it.reply() }; show(other)"))
+        expectAllowed(collects("fun visit(block: (Other) -> Unit) { block(other) }; " +
+            "visit { it.reply() }"))
+        expectAllowed(collects("other.let { render(it.labels[key]) }"))
+        expectAllowed(collects("scope.launch { other.forEach { it.reply() } }"))
     }
 
     @Test
@@ -4635,10 +4866,19 @@ internal class SdkAccessTest {
         expectAllowed(accepts("Gate", "source.map { HelpUiState() }"))
     }
 
-    private fun acceptsProjection(type: String, pipeline: String): Boolean {
+    private fun acceptsProjection(
+        type: String,
+        pipeline: String,
+        declarations: String = "",
+        parameters: String = "",
+        fields: String = "",
+        state: String = "val text: String = " + Char(34) + Char(34),
+        helper: String = "",
+    ): Boolean {
         val path = "feature/help/src/main/kotlin/presentation/viewmodels/HelpViewModel.kt"
         val quote = Char(34)
-        return allowed(path, listOf(
+        val model = parser.createFile("HelpViewModel.kt", listOf(
+            "package example",
             "import {project_package}.sdk.kernel.models.types.identifiers.LoanId",
             "import kotlinx.coroutines.flow.Flow",
             "import kotlinx.coroutines.flow.distinctUntilChanged",
@@ -4647,19 +4887,127 @@ internal class SdkAccessTest {
             "import kotlinx.collections.immutable.persistentMapOf",
             "import kotlinx.collections.immutable.toImmutableSet",
             "import kotlinx.collections.immutable.toPersistentSet",
-            "data class HelpUiState(val text: String = $quote$quote)",
+            declarations,
+            "data class HelpUiState($state)",
             "class Gate {",
             "    override fun hashCode(): Int { dispatch(); return 0 }",
             "    override fun equals(other: Any?): Boolean { dispatch(); return true }",
             "    override fun toString(): String { dispatch(); return $quote$quote }",
             "}",
-            "class HelpViewModel(source: Flow<$type>, private val enabled: Boolean) {",
+            "class HelpViewModel$parameters(source: Flow<$type>, private val enabled: Boolean) {",
+            fields,
             "    val uiState: kotlinx.coroutines.flow.StateFlow<HelpUiState> =",
             "        source.$pipeline",
             "            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000),",
             "                HelpUiState())",
             "}",
         ).joinToString(Char(10).toString()))
+        val other = parser.createFile("Other.kt", helper)
+        return allowed(path, model, false, FeatureTypes(listOf(model, other)))
+    }
+
+    @Test
+    fun `given a stored file property then only passive sibling initialization passes`() {
+        val pipeline = "map { cache }.distinctUntilChanged().map { HelpUiState() }"
+        val cache = "private val cache = listOf(1, 2)"
+        val hook = "private val registration = dispatch()"
+        expectAllowed(acceptsProjection("Int", pipeline, "$cache; private val other = true"))
+        assertFalse(acceptsProjection("Int", pipeline, "$cache; $hook"))
+        assertFalse(acceptsProjection("Int", pipeline, "$hook; $cache"))
+        expectAllowed(acceptsProjection("Int", pipeline, "private const val cache = 1; $hook"))
+    }
+
+    @Test
+    fun `given a constant import then lexical values take precedence over its alias`() {
+        val quote = Char(34)
+        val helper = "package values" + Char(10) + "data object Ready"
+        val alias = "import values.Ready as ready"
+        for (use in listOf("setOf(ready, ready)", "$quote${Char(36)}ready$quote",
+            "when (ready) { ready -> true; else -> false }",
+        )) {
+            val pipeline = "map { ready -> $use; HelpUiState() }"
+            assertFalse(acceptsProjection("Gate", pipeline, alias, helper = helper), use)
+            expectAllowed(acceptsProjection("Gate", pipeline.replaceFirst("ready ->", "_ ->"),
+                alias, helper = helper), use)
+        }
+        val defaults = "data class RowUiModel(val ready: values.Ready, " +
+            "val other: values.Ready = ready)"
+        assertFalse(acceptsProjection("Gate", "map { HelpUiState() }",
+            alias + Char(10) + defaults, helper = helper))
+        expectAllowed(acceptsProjection("Gate", "map { HelpUiState() }",
+            alias + Char(10) + defaults.replace("val ready:", "val item:"), helper = helper))
+    }
+
+    @Test
+    fun `given a type parameter then a scalar spelling cannot certify its behavior`() {
+        val quote = Char(34)
+        for (pipeline in listOf("distinctUntilChanged().map { HelpUiState() }",
+            "map { setOf(it); HelpUiState() }", "map { HelpUiState($quote${Char(36)}it$quote) }",
+        )) {
+            assertFalse(acceptsProjection("String", pipeline, parameters = "<String>"))
+            expectAllowed(acceptsProjection("kotlin.String", pipeline, parameters = "<String>"))
+        }
+        assertFalse(acceptsProjection("List<String>",
+            "distinctUntilChanged().map { HelpUiState() }", parameters = "<String>"))
+        assertFalse(acceptsProjection("Rows<String>",
+            "distinctUntilChanged().map { HelpUiState() }",
+            "typealias Rows<T> = List<T>", parameters = "<String>"))
+        assertFalse(acceptsProjection("Int", "map { n: Int -> n + n; HelpUiState() }",
+            parameters = "<Int>"))
+    }
+
+    @Test
+    fun `given a mutable buffer then arbitrary state updates cannot run equality`() {
+        val pipeline = "flatMapLatest { next -> buffer.value = next; buffer }.map { HelpUiState() }"
+        assertFalse(acceptsProjection("Gate", pipeline,
+            fields = "private val buffer = MutableStateFlow<Gate>(initial)"))
+        assertFalse(acceptsProjection("Int", pipeline,
+            fields = "private val buffer = MutableStateFlow<Int>(0)"))
+    }
+
+    @Test
+    fun `given conditional constructor arguments then all result paths must agree`() {
+        fun accepts(value: String) = acceptsProjection("Boolean", "map { HelpUiState($value) }",
+            state = "val count: Int = 0")
+        expectAllowed(accepts("if (enabled) 1 else 0"))
+        expectAllowed(accepts("when { enabled -> { 1 }; else -> 0 }"))
+        expectAllowed(accepts("if (enabled) { val n = 1; n } else 0"))
+        assertFalse(accepts("if (enabled) 1 else 0L"))
+        assertFalse(accepts("if (enabled) { dispatch(); 1 } else 0"))
+        assertFalse(accepts("when { enabled -> dispatch(); else -> 0 }"))
+    }
+
+    @Test
+    fun `given small integer arithmetic then a numeric overload cannot be discarded`() {
+        val prefix = "package example" + Char(10) + "object Screens { "
+        for (type in listOf("Byte", "Short")) {
+            val screens = prefix + "data class RowUiModel(val id: $type); " +
+                "fun RowUiModel(id: Int): RowUiModel { dispatch(); " +
+                "return RowUiModel(0.to$type()) } }"
+            fun accepts(value: String, helper: String) = acceptsProjection(type,
+                "map { value: $type -> HelpUiState(Screens.RowUiModel($value)) }",
+                state = "val row: Screens.RowUiModel? = null", helper = helper)
+            for (expression in listOf("value + value", "-value", "+value")) {
+                assertFalse(accepts(expression, screens), type)
+                expectAllowed(accepts(expression, prefix + "data class RowUiModel(val id: Int) }"))
+            }
+        }
+    }
+
+    @Test
+    fun `given a map pair then unrelated members cannot shadow the standard extension`() {
+        val pipeline = "map { value -> mapOf(1 to value); HelpUiState() }"
+        expectAllowed(acceptsProjection("Gate", pipeline, "class Other(val to: String)"))
+        expectAllowed(acceptsProjection("Gate", pipeline,
+            "class Other { infix fun to(value: Gate) = dispatch() }"))
+        expectAllowed(acceptsProjection("Gate", pipeline, helper = "package other" + Char(10) +
+            "infix fun Int.to(value: Any) = dispatch()"))
+        assertFalse(acceptsProjection("Gate", pipeline, helper = "package example" + Char(10) +
+            "infix fun Int.to(value: Gate) = dispatch()"))
+        for (receiver in listOf("Int", "<T> T")) {
+            assertFalse(acceptsProjection("Gate", pipeline,
+                "infix fun $receiver.to(value: Gate) = dispatch()"))
+        }
     }
 
     @Test
@@ -5095,6 +5443,30 @@ internal class SdkAccessTest {
         expectAllowed(allowed(file, model))
         assertFalse(allowed(file, model.replace("MemberId", "UnknownId")))
         assertFalse(allowed(file, model.replace("rawId: String", "rawId: String, MemberId: Hook")))
+        val line = Char(10)
+        val pkg = "package members" + line
+        fun accepts(type: String, overload: String = "Boolean"): Boolean {
+            val helper = parser.createFile("Other.kt", pkg + model.substringBefore(line) + line +
+                "fun MemberId(flag: $overload): MemberId { dispatch(); return existing }")
+            val tree = parser.createFile("MemberViewModel.kt",
+                pkg + model.replace("rawId: String", "rawId: $type"))
+            return allowed(file, tree, false, FeatureTypes(listOf(helper, tree)))
+        }
+        expectAllowed(accepts("String"))
+        assertFalse(accepts("String", "String"))
+        assertFalse(accepts("String", "Any"))
+        assertFalse(accepts("Boolean"))
+        assertFalse(accepts("Unknown"))
+        assertFalse(allowed(file, model.replace("rawId: String", "rawId: Boolean")))
+        assertFalse(allowed(file, model.replace("rawId: String", "rawId: String?")))
+        fun alias(type: String) = model.replace("class MemberViewModel(rawId: String)",
+            "typealias Raw = $type" + line + "class MemberViewModel(rawId: Raw)")
+        expectAllowed(allowed(file, alias("String")))
+        assertFalse(allowed(file, alias("String?")))
+        val pipeline = "map { LoanId(it); HelpUiState() }"
+        expectAllowed(acceptsProjection("String", pipeline))
+        assertFalse(acceptsProjection("String?", pipeline))
+        expectAllowed(acceptsProjection("String?", "filterNotNull().$pipeline"))
     }
 
     @Test
@@ -5137,7 +5509,8 @@ internal class SdkAccessTest {
             "private val signOff = account.isEnabled(FeatureFlags.APPROVAL_SIGN_OFF); " +
             "private val plans = account.isEnabled(FeatureFlags.FINES); " +
             "private val terminal = MutableStateFlow<RenewalDetailUiState?>(null); " +
-            "private val contentState = MutableStateFlow(RenewalDetailUiState.Loading); " +
+            "private val contentState = MutableStateFlow<RenewalDetailUiState>(" +
+            "RenewalDetailUiState.Loading); " +
             "private val decision = MutableStateFlow<Decision>(Decision.Idle); " +
             "private val observed: Flow<RenewalDetailUiState> = " +
             "combine(signOff, terminal) { enabled, result -> " +
@@ -5155,6 +5528,13 @@ internal class SdkAccessTest {
             "replayExpirationMillis = 0), RenewalDetailUiState.Loading) }"
         expectAllowed(accepts(model))
         expectAllowed(accepts(model.replace("it, approvalId", "it, this.approvalId")))
+        assertFalse(accepts(model.replace("MutableStateFlow<RenewalDetailUiState>(",
+            "MutableStateFlow<Any>(")))
+        assertFalse(accepts(model.replace("MutableStateFlow<RenewalDetailUiState>(",
+            "MutableStateFlow<RenewalDetailUiState?>(")))
+        assertFalse(accepts(model.replace("fresh; contentState };",
+            "fresh; contentState }.map { it };")))
+        assertFalse(accepts(model.replace("fresh; contentState", "fresh; terminal")))
         assertFalse(accepts(model.replace("in status.actions", "in status")))
         assertFalse(accepts(model.replace("ApprovalId(rawApprovalId)", "dispatch()")))
         assertFalse(accepts(model.replace(
