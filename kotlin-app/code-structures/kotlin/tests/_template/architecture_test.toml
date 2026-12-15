@@ -666,7 +666,7 @@ internal class SdkAccessTest {
             return declaredType(target.typeReference, this)
         }
 
-        fun infixBooleanResult(
+        fun infixResult(
             ref: org.jetbrains.kotlin.psi.KtOperationReferenceExpression,
             receiver: ProjectionType?,
             argument: ProjectionType?,
@@ -685,7 +685,7 @@ internal class SdkAccessTest {
             val expected = declaredType(target.valueParameters.single().typeReference, this)
                 ?: return null
             if (!matchesOperand(argument, expected)) return null
-            return declaredType(target.typeReference, this)?.takeIf { it.name == "kotlin.Boolean" }
+            return declaredType(target.typeReference, this)
         }
 
         private fun matchesOperand(actual: ProjectionType, expected: ProjectionType): Boolean {
@@ -839,15 +839,19 @@ internal class SdkAccessTest {
             aliases[qualifiedName(type, path(type))]?.parent
                 as? org.jetbrains.kotlin.psi.KtTypeAlias
 
-        private val standardCollections = setOf(
-            "List", "Set", "Map", "MutableList", "MutableSet", "MutableMap",
-            "Collection", "Iterable",
-        )
+        // Use JVM mappings to recognize built-ins. Keep the Kotlin classifier because
+        // List and MutableList have the same descriptor and distinct type identities.
+        private fun mappedBuiltin(id: String): Boolean {
+            val descriptor = org.jetbrains.kotlin.metadata.jvm.deserialization.ClassMapperLite
+                .mapClass(id)
+            return id == "kotlin/Array" || descriptor != "L${id.replace('.', '$')};"
+        }
 
         fun canonical(name: String) = when {
-            name in declarations -> name
-            name in standardCollections -> "kotlin.collections.$name"
-            name == "Nothing" || "kotlin.$name" in values -> "kotlin.$name"
+            name in declarations || name.substringBefore('.') in declarations -> name
+            name.endsWith(".Companion") -> standardType(name) ?: name
+            "kotlin.$name" in values || mappedBuiltin("kotlin/$name") -> "kotlin.$name"
+            mappedBuiltin("kotlin/collections/$name") -> "kotlin.collections.$name"
             else -> name
         }
 
@@ -1309,25 +1313,42 @@ internal class SdkAccessTest {
             }
         }
 
-        fun acceptsReceiver(receiver: String, expected: String) =
-            expected in setOf("Any", "kotlin.Any", "java.lang.Object") ||
-                subtype(canonical(receiver), canonical(expected))
+        fun acceptsReceiver(receiver: String, expected: String): Boolean {
+            val target = canonical(expected)
+            return target == "kotlin.Any" || target == "java.lang.Object" ||
+                subtype(canonical(receiver), target)
+        }
 
-        private fun bareFunctions(
+        private fun bareCandidates(
             call: org.jetbrains.kotlin.psi.KtCallExpression,
-        ): Sequence<org.jetbrains.kotlin.psi.KtNamedFunction> {
+            includeUnbound: Boolean = false,
+        ): Sequence<org.jetbrains.kotlin.psi.KtNamedDeclaration> {
             val ref = call.calleeExpression as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
                 ?: return emptySequence()
             if (ref.receiver != null) return emptySequence()
             val receivers = implicitReceivers(ref).toList()
             val candidates = bindingsOf(ref, allScopes = true, types = this) +
                 topLevelCallables(ref) + receivers.flatMap { memberCallables(ref, it) }
-            val functions = candidates.filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
-            return functions.asSequence().distinct().filter {
+            return candidates.asSequence().distinct().filter {
+                if (it !is org.jetbrains.kotlin.psi.KtCallableDeclaration) return@filter true
                 val extension = userType(it.receiverTypeReference)?.let(::resolve)
-                extension == null || receivers.any { type -> acceptsReceiver(type, extension) }
+                extension == null || includeUnbound && extension == "<unbound>" ||
+                    receivers.any { type -> acceptsReceiver(type, extension) }
             }
         }
+
+        private fun bareFunctions(call: org.jetbrains.kotlin.psi.KtCallExpression) =
+            bareCandidates(call).filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
+
+        fun competingImplicitCall(call: org.jetbrains.kotlin.psi.KtCallExpression) =
+            bareCandidates(call, includeUnbound = true).any {
+                when (it) {
+                    is org.jetbrains.kotlin.psi.KtNamedFunction ->
+                        applicableFunction(it, call, this)
+                    is org.jetbrains.kotlin.psi.KtCallableDeclaration -> !passiveBinding(it, call)
+                    else -> true
+                }
+            }
 
         fun bareFunction(call: org.jetbrains.kotlin.psi.KtCallExpression) =
             bareFunctions(call).firstOrNull { applicableFunction(it, call, this) }
@@ -1524,7 +1545,7 @@ internal class SdkAccessTest {
         // shadowing value cannot be mistaken for the object or enum it obscures.
         private fun singletonType(value: org.jetbrains.kotlin.psi.KtExpression): String? {
             if (!typePath(value)) return null
-            val key = resolvePath(value) ?: return null
+            val key = aliasedReceiver(value) ?: resolvePath(value) ?: return null
             return when (val owner = declarations[key]) {
                 is org.jetbrains.kotlin.psi.KtObjectDeclaration -> key
                 is org.jetbrains.kotlin.psi.KtEnumEntry ->
@@ -1565,14 +1586,11 @@ internal class SdkAccessTest {
             for (pkg in packages) {
                 val key = "$pkg.$classifier"
                 val id = pkg.replace('.', '/') + "/" + classifier
-                val path = id.replace('.', '$')
-                val descriptor = org.jetbrains.kotlin.metadata.jvm.deserialization.ClassMapperLite
-                    .mapClass(id)
                 // ClassMapperLite omits Boolean's companion mapping on the JVM.
                 val resource = if (key == "kotlin.Boolean.Companion") {
                     "kotlin/jvm/internal/BooleanCompanionObject"
-                } else path
-                if (key == "kotlin.Array" || descriptor != "L$path;" || key in standardAliases ||
+                } else id.replace('.', '$')
+                if (mappedBuiltin(id) || key in standardAliases ||
                     Unit::class.java.getResource("/$resource.class") != null
                 ) return key
             }
@@ -1749,9 +1767,11 @@ internal class SdkAccessTest {
             expression: org.jetbrains.kotlin.psi.KtExpression,
             forCoverage: Boolean,
         ): ProjectionType? {
-            val owner = declarations[resolvePath(expression)] ?: return null
-            if (!forCoverage && owner is org.jetbrains.kotlin.psi.KtEnumEntry) {
-                return constant(expression)?.let(::ProjectionType)
+            if (!forCoverage) {
+                val owner = declarations[resolvePath(expression)] ?: return null
+                if (owner is org.jetbrains.kotlin.psi.KtEnumEntry) {
+                    return constant(expression)?.let(::ProjectionType)
+                }
             }
             return singletonType(expression)?.let(::ProjectionType)
         }
@@ -2946,14 +2966,16 @@ internal class SdkAccessTest {
             safe: Boolean = false,
         ): ProjectionType? {
             val callee = call.calleeRef ?: return null
-            types.directCallResult(call).callResult()?.let { return it }
-            val source = if (callee.receiver == null) {
-                if (!forCoverage || call.calleeName !in setOf("not", "and", "or", "xor") ||
-                    bindingOf(callee) != null || types.topLevelCallables(callee).isNotEmpty()
-                ) return null
+            // Check applicability before a same-arity declaration supplies a result.
+            val implicit = if (forCoverage && callee.receiver == null &&
+                call.calleeExpression == callee &&
+                call.calleeName in setOf("not", "and", "or", "xor") &&
+                !types.competingImplicitCall(call)
+            ) {
                 thisType(callee, types)?.takeIf { it == ProjectionType("kotlin.Boolean") }
-            } else infer(callee.receiver)
-            if (source == null) return null
+            } else null
+            if (implicit == null) types.directCallResult(call).callResult()?.let { return it }
+            val source = implicit ?: infer(callee.receiver) ?: return null
             val input = if (safe) source.copy(nullable = false) else source
             return types.memberResult(callee, input, call, ::infer).callResult() ?: input.takeIf {
                 call.calleeName in setOf("copy", "withDecision") &&
@@ -3074,7 +3096,7 @@ internal class SdkAccessTest {
                 (forCoverage || member && receiver !is org.jetbrains.kotlin.psi.KtThisExpression)
             ) {
                 if (binding.getter != null || binding.hasDelegate()) return null
-                if (member && !binding.hasInitializer()) return null
+                if (!forCoverage && !binding.hasInitializer()) return null
             }
             if (!member && binding is org.jetbrains.kotlin.psi.KtParameter &&
                 binding.parent.parent is org.jetbrains.kotlin.psi.KtPrimaryConstructor &&
@@ -3133,9 +3155,9 @@ internal class SdkAccessTest {
                 }
             value is org.jetbrains.kotlin.psi.KtBinaryExpression &&
                 value.operationToken == org.jetbrains.kotlin.lexer.KtTokens.IDENTIFIER ->
-                types.infixBooleanResult(
+                types.infixResult(
                     value.operationReference, infer(value.left), infer(value.right),
-                )
+                ).callResult()
             value is org.jetbrains.kotlin.psi.KtBinaryExpression ->
                 when (value.operationReference.text) {
                     "?:" -> mergedType()
@@ -8727,6 +8749,140 @@ internal class SdkAccessTest {
             }
             checkBooleanFallthrough("val n: Any? = null; $alias", match)
             checkBooleanFallthrough("var n = null; $alias", match)
+        }
+    }
+
+    @Test
+    fun `given a field assigned during construction then its declared type proves coverage`() {
+        for (init in listOf("init", "constructor()")) {
+            val box = "class Box { val enabled: Boolean; $init { enabled = true } }"
+            val reads = listOf("this.enabled", "this.enabled and c", "enabled", "Box().enabled")
+            for (value in reads) {
+                checkBooleanAssignment("val flag = $value", declarations = box, receiver = "Box")
+            }
+            checkBooleanFallthrough("val flag = this.enabled", box.replace("val", "private val"),
+                receiver = "Box")
+        }
+        for (field in listOf("get() = true", "by lazy { true }")) {
+            checkBooleanFallthrough("val flag = this.enabled",
+                "class Box { val enabled: Boolean $field }", receiver = "Box")
+        }
+    }
+
+    @Test
+    fun `given nested built-ins then matching preserves classifier identity at every depth`() {
+        fun call(type: String) = "val input: $type = source(); val flag = Box() matches input"
+        fun box(type: String) = "class Box { infix fun matches(v: $type): Boolean = true }"
+        for (name in listOf(
+            "CharSequence", "IntArray", "Any", "Number", "Comparable<Int>", "Throwable",
+            "Array<String>", "Unit", "Nothing?", "BooleanArray", "ByteArray", "ShortArray",
+            "LongArray", "FloatArray", "DoubleArray", "CharArray",
+        )) {
+            val short = "List<$name>"
+            val full = "kotlin.collections.List<kotlin.$name>"
+            checkBooleanAssignment(call(short), declarations = box(full))
+            checkBooleanAssignment(call(full), declarations = box(short))
+        }
+        for (name in listOf(
+            "MutableCollection", "MutableIterable", "Iterator", "MutableIterator",
+            "ListIterator", "MutableListIterator", "Map.Entry", "MutableMap.MutableEntry",
+        )) {
+            val args = if (name.endsWith("Entry")) "Int, Boolean" else "Boolean"
+            val short = "$name<$args>"
+            val full = "kotlin.collections.$short"
+            checkBooleanAssignment(call("List<$short>"), declarations = box("List<$full>"))
+            checkBooleanAssignment(call(full), declarations = box(short))
+            val flag = "val input: $short = source(); val flag = input matches c"
+            val extension = "infix fun $full.matches(v: Boolean): Boolean = v"
+            checkBooleanAssignment(flag, declarations = extension)
+        }
+        val expected = box("List<kotlin.CharSequence>")
+        checkBooleanFallthrough(call("List<CharSequence>"),
+            "class CharSequence" + Char(10) + expected)
+        checkBooleanFallthrough("class CharSequence; " + call("List<CharSequence>"), expected)
+        checkBooleanFallthrough(call("kotlin.Any"), "class Any" + Char(10) + box("Any"))
+        checkBooleanFallthrough(call("List<Boolean>"),
+            box("kotlin.collections.MutableList<Boolean>"))
+        checkBooleanFallthrough(call("List<Iterator<*>>"),
+            box("List<kotlin.collections.Iterator<*>>"))
+        checkBooleanFallthrough(call("List<Array<Int>>"), box("List<kotlin.Array<String>>"))
+    }
+
+    @Test
+    fun `given implicit Boolean calls then only possible callable competitors hide members`() {
+        checkBooleanAssignment("val flag = and(c)", declarations = "fun and(v: String): Int = 1",
+            receiver = "Boolean")
+        for ((name, args) in listOf("not" to "", "and" to "c")) {
+            val flag = "val flag = $name($args)"
+            val param = if (args.isEmpty()) "" else "other: Boolean"
+            val field = "val $name = 42"
+            checkBooleanAssignment(flag, declarations = field, receiver = "Boolean")
+            checkBooleanAssignment("$field; $flag", receiver = "Boolean")
+            checkBooleanAssignment(flag, declarations = "fun String.$name($param): Int = 1",
+                receiver = "Boolean")
+            checkBooleanAssignment(flag, declarations = "fun $name(x: Int, y: Int) = x",
+                receiver = "Boolean")
+            for (competitor in listOf(
+                "fun $name($param): Int = 1", "fun Boolean.$name($param): Any = 1",
+                "fun <T> T.$name($param): Int = 1",
+                field + Char(10) + "operator fun Int.invoke($param): Int = 1",
+                "class Action { operator fun invoke($param) = 1 }" + Char(10) +
+                    "val $name = Action()",
+            )) checkBooleanFallthrough(flag, competitor, receiver = "Boolean")
+        }
+    }
+
+    private fun checkCoverageOperand(declarations: String, value: String, expected: String) {
+        val tree = parser.createFile("Operand.kt", declarations + Char(10) + "val result = $value")
+        val types = FeatureTypes(listOf(tree))
+        val operand = (tree.declarations.last() as org.jetbrains.kotlin.psi.KtProperty).initializer
+        expectAllowed(inferType(operand, types, forCoverage = true) == ProjectionType(expected))
+        expectAllowed(inferType(operand, types) == null)
+        assertFalse(verifiedOperand(operand, types))
+    }
+
+    @Test
+    fun `given nested infix calls then unique signatures supply operands and receivers`() {
+        val box = "class Box { infix fun matches(v: Int): Boolean = true }" + Char(10)
+        val token = "infix fun token(v: Boolean): Int = 1"
+        val source = "class Source { $token; infix fun box(v: Boolean): Box = Box() }"
+        val flag = "val flag = Box() matches (Source() token c)"
+        checkBooleanAssignment(flag, declarations = box + source)
+        checkBooleanAssignment("val flag = (Source() box c) matches 1", declarations = box + source)
+        for (method in listOf(
+            token.replace(": Int", ""), token.replace("Int", "Int?"),
+            "$token; infix fun token(v: Any): Any = v",
+        )) checkBooleanFallthrough(flag, box + "class Source { $method }")
+        checkCoverageOperand(box + source, "Source() token true", "kotlin.Int")
+    }
+
+    @Test
+    fun `given an aliased enum then only an unshadowed entry supplies its declaring type`() {
+        val pick = "enum class Pick(val enabled: Boolean) { A(true); " +
+            "fun decide(): Boolean = enabled; operator fun not(): Boolean = !enabled }"
+        val declarations = pick + Char(10) + "typealias Choice = Pick" + Char(10) +
+            "class Box { infix fun matches(v: Pick): Boolean = true }"
+        for (value in listOf(
+            "Box() matches Choice.A", "Choice.A.decide()", "!Choice.A", "Choice.A.enabled",
+        )) {
+            checkBooleanAssignment("val flag = $value", declarations = declarations)
+            checkBooleanFallthrough("val Choice = unknown(); val flag = $value", declarations)
+        }
+        checkCoverageOperand(declarations, "Choice.A", "Pick")
+    }
+
+    @Test
+    fun `given standard singletons then coverage does not certify projection operands`() {
+        for (name in listOf("Unit", "Boolean.Companion", "Int.Companion")) {
+            val box = "class Box { infix fun matches(v: kotlin.$name): Boolean = true }"
+            for (value in listOf(name, "kotlin.$name")) {
+                val flag = "val flag = Box() matches $value"
+                checkBooleanAssignment(flag, declarations = box)
+                checkBooleanAssignment(flag, declarations = box.replace("kotlin.", ""))
+                checkBooleanFallthrough("val ${value.substringBefore('.')} = unknown(); $flag", box)
+                checkCoverageOperand(box, value, "kotlin.$name")
+            }
+            assertFalse(FeatureTypes(emptyList()).verifiedValue("kotlin.$name"))
         }
     }
 
