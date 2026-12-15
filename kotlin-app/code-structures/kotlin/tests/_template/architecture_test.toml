@@ -927,7 +927,7 @@ internal class SdkAccessTest {
 
         private val resolvingCalls = mutableSetOf<org.jetbrains.kotlin.psi.KtCallExpression>()
 
-        private fun constructionType(
+        fun constructionType(
             call: org.jetbrains.kotlin.psi.KtCallExpression,
             allowStandard: Boolean = false,
         ): String? {
@@ -3701,28 +3701,26 @@ internal class SdkAccessTest {
         types: FeatureTypes,
         visiting: Set<org.jetbrains.kotlin.psi.KtElement> = emptySet(),
         directCheck: Boolean = false,
-        nonNull: Boolean = directCheck,
     ): StoredReceiver? {
         val value = expression.unwrapped()
-        if (nonNull && org.jetbrains.kotlin.psi.KtPsiUtil.isNullConstant(value)) return noReceiver
+        if (directCheck && org.jetbrains.kotlin.psi.KtPsiUtil.isNullConstant(value)) {
+            return noReceiver
+        }
         if (value is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS) {
             // The cast supplies a new static type, but writes still target the same instance.
-            val checked = value.requiresNonNull(types)
-            val target = storedReceiver(value.left, types, visiting, directCheck || checked,
-                nonNull || checked)
+            val target = storedReceiver(value.left, types, visiting,
+                directCheck || value.requiresNonNull(types))
             if (target == noReceiver) return noReceiver
             val type = userType(value.right)?.let(types::resolve) ?: return target
             val paths = target?.paths ?: setOf(ReceiverPath(listOf(value.left)))
             return StoredReceiver(type, paths, target?.isModel == true)
         }
-        // Distinguish checks inside this expression from a constraint carried
-        // back through a declaration. Both eliminate literal null results.
-        val results = receiverResults(value, false, types)
+        // Follow only producing leaves, keeping each reference at its own source offset.
+        val results = receiverResults(value, directCheck, types)
         if (results != null) {
             return mergeReceivers(results.map {
                 val branch = it.expression ?: return null
-                storedReceiver(branch, types, visiting, directCheck || it.nonNull,
-                    nonNull || it.nonNull)
+                storedReceiver(branch, types, visiting, it.nonNull)
                     ?.selectedBy(branch, value) ?: return null
             })
         }
@@ -3738,7 +3736,7 @@ internal class SdkAccessTest {
         }
         val ref = selector as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return null
         val binding = variable(ref, types, visiting) ?: return null
-        return storedReceiver(binding, types, visiting, ref, directCheck, nonNull)
+        return storedReceiver(binding, types, visiting, ref, directCheck)
     }
 
     // Producing a result is stronger than executing a write. A try can write
@@ -3990,7 +3988,6 @@ internal class SdkAccessTest {
         visiting: Set<org.jetbrains.kotlin.psi.KtElement>,
         use: org.jetbrains.kotlin.psi.KtNameReferenceExpression? = null,
         directCheck: Boolean = false,
-        nonNull: Boolean = false,
     ): StoredReceiver {
         val field = binding.field
         val declared = (field as? org.jetbrains.kotlin.psi.KtCallableDeclaration)?.typeReference
@@ -4010,21 +4007,20 @@ internal class SdkAccessTest {
             if (!field.isLocal || use == null || field.isVar && !mutableLocal) return direct
             assignedValues(field, use, types) ?: return direct
         }
-        // A direct copy checks the same value at the source reference. Resolve
-        // that use before any later reassignment, without narrowing unrelated arms.
-        val required = nonNull && (!field.isVar || mutableLocal && directCheck)
+        // A checked copy constrains the value produced at the assignment site.
+        val required = directCheck && (!field.isVar || mutableLocal)
         val alternatives = values.map {
             val value = it.value ?: return direct
-            var source = value.unwrapped()
-            while (source is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS) {
-                source = source.left.unwrapped()
-            }
-            val copy = source is org.jetbrains.kotlin.psi.KtNameReferenceExpression
-            storedReceiver(value, types, next, directCheck = required && copy, nonNull = required)
+            storedReceiver(value, types, next, required)
                 ?.withChoices(it.choices) ?: return direct
         }
         val target = alternatives.singleOrNull() ?: mergeReceivers(alternatives) ?: return direct
-        if (target == noReceiver) return noReceiver
+        if (target == noReceiver) {
+            // An untyped mutable initializer with no surviving value cannot establish
+            // a receiver type by eliminating its arm from a surrounding selection.
+            if (mutableLocal && declared == null && initializer == field.initializer) return direct
+            return noReceiver
+        }
         // Rebase each stable alias separately. Fresh results belong to this field,
         // while a shared top-level value is independent of the containing instance.
         val paths = target.paths.flatMapTo(mutableSetOf()) { path ->
@@ -4551,26 +4547,33 @@ internal class SdkAccessTest {
         types: FeatureTypes,
     ): Boolean? {
         val subject = (subjectVariable?.initializer ?: subjectExpression)?.unwrapped()
-        val cast = subject as? org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS
-        val reference = subjectVariable?.typeReference ?: cast?.right
+        val binding = (subject as? org.jetbrains.kotlin.psi.KtNameReferenceExpression)
+            ?.let { types.valueBinding(it) } as? org.jetbrains.kotlin.psi.KtCallableDeclaration
+        val reference = subjectVariable?.typeReference ?: binding?.typeReference
+        val source = if (reference == null &&
+            subject is org.jetbrains.kotlin.psi.KtNameReferenceExpression
+        ) {
+            if (binding !is org.jetbrains.kotlin.psi.KtProperty || binding.getter != null ||
+                binding.hasDelegate()
+            ) return null
+            if (binding.isVar) {
+                if (!binding.isLocal) return null
+                for (write in types.assignments[binding.name].orEmpty()) {
+                    val ref = write.assignedName ?: continue
+                    if (ref.receiver == null && types.valueBinding(ref) == binding) return null
+                }
+            }
+            binding.initializer?.unwrapped()
+        } else subject
+        val cast = source as? org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS
         val type = when {
             reference != null -> declaredType(reference, types)
-            subject is org.jetbrains.kotlin.psi.KtIsExpression -> ProjectionType("kotlin.Boolean")
-            subject is org.jetbrains.kotlin.psi.KtNameReferenceExpression -> {
-                val binding = types.valueBinding(subject)
-                    as? org.jetbrains.kotlin.psi.KtCallableDeclaration
-                if (binding is org.jetbrains.kotlin.psi.KtProperty && !binding.isVar &&
-                    binding.typeReference == null
-                ) {
-                    val source = binding.initializer?.unwrapped()
-                        as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
-                    inferType(source, types)
-                } else declaredType(binding?.typeReference, types)
-            }
-            subject is org.jetbrains.kotlin.psi.KtUnaryExpression ||
-                subject is org.jetbrains.kotlin.psi.KtBinaryExpression ||
-                subject is org.jetbrains.kotlin.psi.KtConstantExpression ->
-                inferType(subject, types)
+            cast != null -> declaredType(cast.right, types)
+            source is org.jetbrains.kotlin.psi.KtIsExpression -> ProjectionType("kotlin.Boolean")
+            source is org.jetbrains.kotlin.psi.KtNameReferenceExpression ||
+                source is org.jetbrains.kotlin.psi.KtUnaryExpression ||
+                source is org.jetbrains.kotlin.psi.KtBinaryExpression ||
+                source is org.jetbrains.kotlin.psi.KtConstantExpression -> inferType(source, types)
             else -> null
         } ?: return null
         if (type.name != "kotlin.Boolean" || type.arguments.isNotEmpty()) return null
@@ -4623,6 +4626,26 @@ internal class SdkAccessTest {
         if (it.end == end) it.copy(end = Completion.NEXT) else it
     }
 
+    // A cast alone cannot identify a throw. Keep the constructor only for an identity cast.
+    private fun thrownType(
+        result: org.jetbrains.kotlin.psi.KtExpression?,
+        types: FeatureTypes,
+    ): String? {
+        if (result !is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS) {
+            return inferType(result, types)?.name
+        }
+        if (result.operationReference.text != "as") return null
+        val target = declaredType(result.right, types) ?: return null
+        if (target.nullable || target.arguments.isNotEmpty()) return null
+        val source = result.left.unwrapped()
+        val selector = (source as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression)
+            ?.selectorExpression ?: source
+        val call = selector as? org.jetbrains.kotlin.psi.KtCallExpression ?: return null
+        return types.constructionType(call, allowStandard = true)?.takeIf {
+            it.exceptionIdentity() == target.name.exceptionIdentity()
+        }
+    }
+
     // Keep each thrown result with the assignments on its producing branch.
     private fun throwPaths(
         expression: org.jetbrains.kotlin.psi.KtExpression?,
@@ -4644,7 +4667,7 @@ internal class SdkAccessTest {
                             arm != null && arm != branch
                         }
                     ) continue
-                    add(path.copy(end = Completion.Throw(inferType(result, types)?.name)))
+                    add(path.copy(end = Completion.Throw(thrownType(result, types))))
                 }
             }
         }
@@ -7637,6 +7660,73 @@ internal class SdkAccessTest {
         expectAllowed(allowed(file, source.replace("[0]", "")), body)
         if (guarded) assertFalse(allowed(file, source), body)
         else expectAllowed(allowed(file, source), body)
+    }
+
+    @Test
+    fun `given a selected nullable copy then each reference uses its own assignment state`() {
+        val start = "var h: Holder? = if (b) a else null"
+        for (choice in listOf(
+            "if (c) h else null", "if (c) h else h", "when (c) { true -> h; else -> null }",
+            "if (c) (h as Holder?) else null", "when { c -> h as? Holder; else -> null }",
+        )) {
+            val copy = "val x = $choice"
+            for (body in listOf(
+                "x?.selected = model.uiState.value; println(a.selected.items[0])",
+                "a.selected = model.uiState.value; println(x?.selected?.items!![0])",
+            )) {
+                checkReceiverRead("$start; $copy; $body")
+                checkReceiverRead("$start; $copy; h = null; $body")
+                checkReceiverRead("$start; h = Holder(other); $copy; h = a; $body", guarded = false)
+            }
+        }
+        val write = "x?.selected = model.uiState.value; println(a.selected.items[0])"
+        checkReceiverRead("var h = if (b) a else null; val x = if (c) h else null; $write")
+        checkReceiverRead("$start; val x = if (c) { h = Holder(other); h } else null; $write",
+            guarded = false)
+        checkReceiverRead("$start; val x = if (c) { h = Holder(other); h } else h; $write")
+    }
+
+    @Test
+    fun `given an identity cast then handlers retain the thrown constructor type`() {
+        val start = "a.selected = model.uiState.value; var h = Holder(other)"
+        val read = "println(h.selected.items[0])"
+        for (prefix in listOf("kotlin.", "java.lang.", "")) {
+            val error = "${prefix}Error"
+            val exception = "${prefix}Exception"
+            val choice = "if (b) { h = Holder(other); $exception() } " +
+                "else { h = a; $error() as $error }"
+            val body = "$start; try { throw $choice }"
+            checkReceiverRead("$body catch (e: $exception) { $read } catch (t: Throwable) {}",
+                guarded = false)
+            checkReceiverRead("$body catch (e: $error) { $read } catch (t: Throwable) {}")
+            checkReceiverRead("$body catch (e: $error) {} catch (t: Throwable) { $read }",
+                guarded = false)
+        }
+        checkReceiverRead("$start; try { h = a; throw unknown() as Error } " +
+            "catch (e: Exception) { $read } catch (t: Throwable) {}")
+    }
+
+    @Test
+    fun `given inferred Boolean expressions then only exhaustive branches assign the receiver`() {
+        val start = "a.selected = model.uiState.value; val h: Holder"
+        val read = "println(h.selected.items[0])"
+        val branch = "when (flag) { true -> h = a; false -> h = a }"
+        for (alias in listOf(
+            "val flag = b == c", "val flag = !b", "val flag = maybe != null", "var flag = b",
+            "val flag = maybe is Boolean", "val flag = (b && c)",
+            "var flag = b; if (c) { var flag = c; flag = b }",
+        )) {
+            checkReceiverRead("$start; $alias; $branch; $read")
+            val fresh = branch.replace("h = a", "h = Holder(other)")
+            checkReceiverRead("$start; $alias; $fresh; $read", guarded = false)
+        }
+        for (alias in listOf("var flag = maybe", "val flag = maybe as? Boolean")) {
+            checkReceiverRead("$start; $alias; when (flag) { true, false -> return }; h = a; $read")
+            checkReceiverRead("$start; $alias; " +
+                "when (flag) { true, false -> h = a; null -> return }; $read")
+        }
+        checkReceiverRead("$start; val flag = maybe?.not(); " +
+            "when (flag) { true, false -> return }; h = a; $read")
     }
 
     @Test
