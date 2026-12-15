@@ -148,14 +148,49 @@ pub use startup::{LinuxStartup, WindowsStartupShortcut, WindowsStartupTask, is_w
 
 use shared_platform_domain::PlatformError;
 
-/// Zeroizes a 32-byte key buffer; the one public use of the zeroize crate.
+/*
+Purpose: Erase a temporary key buffer after use. This is the one public entry point to the
+zeroize crate, so KeyBytes::drop can clear its storage through the platform facade.
+
+Parameters:
+- `bytes: &mut [u8; 32]`: the caller's exclusively borrowed key buffer
+
+Returns: Unit. All 32 bytes have been overwritten in place when the call returns.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 pub fn zeroize_bytes(bytes: &mut [u8; 32]) {
     use zeroize::Zeroize;
     bytes.zeroize();
 }
 
-/// Draws one RFC 9562 version-4 UUID from the OS CSPRNG; with key generation, the one public use
-/// of the getrandom crate. A refused draw is PlatformError::Internal, never a predictable id.
+/*
+Purpose: Generate a correlation id for a local read. Draw 16 bytes from the operating system's
+cryptographic random source and set the version and variant bits required by RFC 9562.
+Only this function and key generation use getrandom inside the platform owner.
+
+Parameters:
+- None. The operating system supplies the randomness.
+
+Returns: The 16 bytes of a version 4 UUID. If the draw fails, return PlatformError::Internal
+without substituting a predictable id.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 pub fn random_uuid_v4() -> Result<[u8; 16], PlatformError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| PlatformError::Internal)?;
@@ -220,7 +255,26 @@ use std::sync::Arc;
 
 use shared_platform_domain::{KeyStore, PlatformError};
 
-/// The one KeyStore of the running OS; a third OS is a new adapter, not a cfg branch in a caller.
+/*
+Purpose: Open the key store for the running OS behind the shared KeyStore port. Keep platform
+selection here so callers can use the same interface for Windows Credential Manager and the
+Linux Secret Service.
+
+Parameters:
+- None. The compilation target selects the adapter.
+
+Returns: An Arc containing the opened store or the adapter's PlatformError. Unsupported targets
+return PlatformError::KeyringUnavailable.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 pub fn select() -> Result<Arc<dyn KeyStore>, PlatformError> {
     #[cfg(target_os = "windows")]
     {
@@ -281,14 +335,29 @@ pub struct WindowsStartupShortcut;
 /// that is gone once the launch exits) and as the current executable only when it is unset.
 pub struct LinuxStartup;
 
-/// Returns `true` when the running Windows process has MSIX package identity
-/// (via Win32 `GetCurrentPackageFullName` inside `shared-platform-infrastructure`),
-/// and `false` for unpackaged Windows (NSIS/dev) or non-Windows hosts.
+/*
+Purpose: Determine whether the running process has MSIX package identity. On Windows, query
+GetCurrentPackageFullName in startup.rs so the shell can select the appropriate startup and
+notification adapters without calling Win32 directly.
+
+Parameters:
+- None. The query uses the current process.
+
+Returns: True for packaged Windows. An unpackaged Windows process, including NSIS and
+development launches, or a non-Windows host returns false.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 pub fn is_windows_packaged() -> bool {
     #[cfg(target_os = "windows")]
     {
-        // Queries Win32 AppModel GetCurrentPackageFullName inside src/startup.rs; returns true
-        // unless APPMODEL_ERROR_NO_PACKAGE is returned.
         has_package_identity()
     }
     #[cfg(not(target_os = "windows"))]
@@ -297,16 +366,36 @@ pub fn is_windows_packaged() -> bool {
     }
 }
 
-/// Show a fatal error before the tray, activation listener or app window exists.
+/*
+Purpose: Display a fatal startup error before the tray, activation listener or app window
+exists. Both Windows packages use an ownerless MessageBoxW with MB_OK | MB_ICONERROR. Linux
+sends one Notify request without actions or a click route and waits for a bounded reply.
+
+Parameters:
+- `title: &str`: the app name supplied by the shell
+- `message: &str`: sanitized recovery guidance and the mapped error code
+
+Returns: Ok(()) after the Windows dialog closes or the Linux service accepts the request.
+Failure, a missing Linux reply or an unsupported target yields PlatformError::NotificationRefused.
+
+Side Effects: Windows waits for dismissal. Linux retains no activation state.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 pub fn show_startup_error(title: &str, message: &str) -> Result<(), PlatformError> {
     #[cfg(target_os = "windows")]
     {
-        // Both packages use an ownerless MessageBoxW with MB_OK | MB_ICONERROR.
         show_error_box(title, message)
     }
     #[cfg(target_os = "linux")]
     {
-        // Reuse the bounded Notify call without registering a click route.
         send_desktop_notification(title, message, None)
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -315,15 +404,29 @@ pub fn show_startup_error(title: &str, message: &str) -> Result<(), PlatformErro
     }
 }
 
-/// Returns `true` while a StatusNotifierItem host is registered on the session bus
-/// (org.kde.StatusNotifierWatcher's IsStatusNotifierHostRegistered, read over zbus inside
-/// src/notifications.rs), so a Linux tray icon is visible; `false` without a session bus, a
-/// watcher or a host, and on non-Linux hosts.
+/*
+Purpose: Check whether a Linux tray icon has a host. Read IsStatusNotifierHostRegistered from
+org.kde.StatusNotifierWatcher at /StatusNotifierWatcher through zbus in notifications.rs.
+The shell uses this result to keep the tray actions accessible when the host is absent.
+
+Parameters:
+- None. The query uses the current session bus.
+
+Returns: True only when the watcher confirms a registered host. A missing bus, watcher or host,
+a failed query and a non-Linux target all yield false.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 pub fn has_status_notifier_host() -> bool {
     #[cfg(target_os = "linux")]
     {
-        // Reads the watcher's IsStatusNotifierHostRegistered property on /StatusNotifierWatcher
-        // inside src/notifications.rs; every D-Bus failure counts as no host.
         status_notifier_host_registered()
     }
     #[cfg(not(target_os = "linux"))]
