@@ -13639,6 +13639,46 @@ fn changing_a_bound_rule_affects_its_target_without_changing_ownership() {
 }
 
 #[test]
+fn single_target_products_resolve_citations_across_the_shipped_stack() {
+    let tmp = TempDir::new("single-target");
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", real_stack_root());
+    });
+    for (target, path) in [
+        ("graphics", "graphics/file-naming.rs"),
+        ("kotlin-app", "android/app/NoInlineLiterals.kt"),
+    ] {
+        write_file(
+            &repo.join(".code-generation-config/product/product.toml"),
+            &format!("[targets]\nactive=['{target}']"),
+        );
+        let review =
+            tool_payload(&session.call("hachi_check_file", json!({"repo_dir":repo,"path":path})));
+        let uri = format!(
+            "hachi://snapshot/{}/summary",
+            review["snapshot_id"].as_str().unwrap()
+        );
+        let summary = resource_payload(
+            &session.request(
+                json!({"jsonrpc":"2.0","id":"read","method":"resources/read","params":{"uri":uri}}),
+            ),
+            &uri,
+        );
+        assert_eq!(summary["active_targets"], json!(["_cross_target", target]));
+        assert!(
+            !summary["warnings"].to_string().contains("unresolved"),
+            "{summary}"
+        );
+        assert!(
+            !review["findings"].to_string().contains("unresolved_rule"),
+            "{review}"
+        );
+    }
+    session.finish();
+}
+
+#[test]
 fn referenced_layout_existence_changes_the_snapshot_and_preserves_prior_uris() {
     let tmp = TempDir::new("layout-snapshot");
     let repo = tmp.path();

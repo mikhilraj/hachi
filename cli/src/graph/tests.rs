@@ -338,6 +338,49 @@ fn file_review_uses_the_longest_layout_and_ranks_bound_rules() {
 }
 
 #[test]
+fn feature_review_keeps_cross_cutting_rules_and_their_checks() {
+    let repo = Repo::backend_and_app();
+    repo.write(
+        "stack/_cross_target/folder-structures/repo.toml",
+        "[targets.kotlin-app]\nroots=['android/feature/']",
+    );
+    repo.write(
+        "product/product.toml",
+        "[targets]\nactive=['kotlin-app']\n[[modules]]\nname='shelving'\ntarget='kotlin-app'\nlayers=['presentation']",
+    );
+    let rule = "kotlin-app/design-rules/_cross_cutting/no-inline-literals.toml";
+    repo.write(
+        "product/compliance/kotlin-app.md",
+        "| ID | Test |\n|---|---|\n| no-inline-literals | No inline user text |",
+    );
+    let cache = GraphCache::default();
+    for layer in ["cross_cutting", "Cross-Cutting", "CROSS_CUTTING", "domain"] {
+        repo.write(
+            &format!("stack/{rule}"),
+            &format!("[metadata]\nrule_id='no-inline-literals'\nlayer='{layer}'"),
+        );
+        let review = bounded(
+            cache
+                .check_file(
+                    &repo.0,
+                    "android/feature/shelving/NoInlineLiterals.kt",
+                    DEFAULT_BYTES,
+                )
+                .unwrap(),
+            DEFAULT_BYTES,
+        );
+        assert_eq!(review["ownership"]["layer"], "presentation");
+        if layer == "domain" {
+            assert_eq!(review["rules"], json!([]));
+            assert_eq!(review["compliance"], json!([]));
+        } else {
+            assert_eq!(review["rules"][0]["path"], rule, "{review}");
+            assert_eq!(review["compliance"][0]["rule_id"], "no-inline-literals");
+        }
+    }
+}
+
+#[test]
 fn review_rejects_unsafe_paths_including_missing_children() {
     let repo = Repo::new();
     let cache = GraphCache::default();
@@ -931,6 +974,116 @@ fn citations_to_inactive_rules_resolve_without_traversal() {
     assert_eq!(
         impact["affected_rules"],
         json!([{"path": rule, "provenance": "Declared"}])
+    );
+}
+
+#[test]
+fn inactive_target_citations_track_existence_without_adding_nodes() {
+    let repo = Repo::backend_and_app();
+    repo.write("product/product.toml", "[targets]\nactive=['rust-backend']");
+    let inactive = "app/design-rules/layout.toml";
+    repo.write(
+        "stack/rust-backend/design-rules/index.toml",
+        &format!("inherit_from='../../{inactive}'"),
+    );
+    let cache = GraphCache::default();
+    let missing = cache.snapshot(&repo.0).unwrap();
+    assert_eq!(missing.warnings.len(), 1);
+    assert!(missing.warnings[0].contains("unresolved InheritsFrom"));
+    repo.write(&format!("stack/{inactive}"), "must_read='missing.toml'");
+    let present = cache.snapshot(&repo.0).unwrap();
+    assert!(present.warnings.is_empty(), "{:?}", present.warnings);
+    assert_ne!(present.snapshot_id, missing.snapshot_id);
+    assert!(present.graph.node_weights().all(|n| n.target != "app"));
+    let file = repo.0.join(".code-generation-config/stack").join(inactive);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(
+        cache.snapshot(&repo.0).unwrap().snapshot_id,
+        missing.snapshot_id
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            repo.0.join(".code-generation-config/product/product.toml"),
+            file,
+        )
+        .unwrap();
+        assert!(matches!(
+            cache.snapshot(&repo.0),
+            Err(HachiError::PathEscape(_))
+        ));
+    }
+}
+
+#[test]
+fn override_relative_stack_citations_reach_the_canonical_rule() {
+    let repo = Repo::backend_and_app();
+    let rule = "product/overrides/rust-backend/design-rules/domain/invoices.toml";
+    let parent = "rust-backend/design-rules/domain/_domain_layer_rules.toml";
+    repo.write(&format!("stack/{parent}"), "");
+    repo.write(
+        rule,
+        &format!("inherit_from='../../../../../stack/{parent}'"),
+    );
+    let cache = GraphCache::default();
+    let filter = ImpactFilter {
+        rule: Some(rule),
+        ..Default::default()
+    };
+    let impact = bounded(
+        cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(impact["warnings"], json!([]));
+    let rules = impact["affected_rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 2);
+    assert!(rules.iter().any(|r| r["path"] == parent));
+    for prefix in ["../../../../../../stack", "../../../../../stack/.."] {
+        repo.write(rule, &format!("inherit_from='{prefix}/{parent}'"));
+        let escaped = cache.snapshot(&repo.0).unwrap();
+        assert!(escaped.warnings[0].contains("unresolved InheritsFrom"));
+    }
+}
+
+#[test]
+fn absent_root_anchored_product_overrides_are_optional() {
+    let repo = Repo::backend_and_app();
+    let rule = "stack/rust-backend/design-rules/index.toml";
+    let local = "product/overrides/rust-backend/design-rules/local.toml";
+    repo.write(
+        rule,
+        &format!("must_read='.code-generation-config/{local}'"),
+    );
+    let cache = GraphCache::default();
+    let review = bounded(
+        cache
+            .check_file(
+                &repo.0,
+                &format!(".code-generation-config/{rule}"),
+                DEFAULT_BYTES,
+            )
+            .unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(review["warnings"], json!([]));
+    assert_eq!(review["findings"], json!([]));
+    repo.write(rule, &format!("must_read='{local}'"));
+    assert!(cache.snapshot(&repo.0).unwrap().warnings[0].contains("unresolved MustRead"));
+    repo.write(
+        rule,
+        &format!("must_read='.code-generation-config/{local}'"),
+    );
+    repo.write(local, "");
+    let graph = cache.snapshot(&repo.0).unwrap();
+    let from = graph
+        .document_at("rust-backend/design-rules/index.toml")
+        .unwrap();
+    let to = graph.document_at(local).unwrap();
+    assert!(
+        graph
+            .graph
+            .edges_connecting(from, to)
+            .any(|edge| edge.weight().relation == Relation::MustRead)
     );
 }
 

@@ -331,7 +331,8 @@ struct Builder {
     warnings: Warnings,
     references: Vec<Citation>,
     fingerprints: BTreeMap<String, [u8; 32]>,
-    layouts: BTreeSet<String>,
+    // Cited stack files whose presence alone affects resolution.
+    present_citations: BTreeSet<String>,
     // Rules for the current target are scanned before its checklists.
     literal_ids: BTreeSet<String>,
 }
@@ -536,7 +537,7 @@ impl ArchGraph {
             warnings: Warnings::new(),
             references: Vec::new(),
             fingerprints,
-            layouts: BTreeSet::new(),
+            present_citations: BTreeSet::new(),
             literal_ids: BTreeSet::new(),
         };
         for t in &targets {
@@ -646,7 +647,7 @@ impl ArchGraph {
             digest.update(hash);
         }
         digest.update([0]);
-        for path in builder.layouts {
+        for path in builder.present_citations {
             digest.update(path.as_bytes());
             digest.update([0]);
         }
@@ -1181,6 +1182,18 @@ impl Builder {
         self.edge(from, from, relation, Unresolved)
     }
 
+    // Active layouts and inactive target documents are not graph nodes.
+    fn resolves_by_existence(&self, path: &str, relation: &Relation) -> bool {
+        let Some((target, rest)) = path.split_once('/') else {
+            return false;
+        };
+        if self.target(target).is_some() {
+            *relation == Relation::MustRead && rest.starts_with("folder-structures/")
+        } else {
+            self.arch.registered_targets.contains(target) && is_toml(rest)
+        }
+    }
+
     fn connect(&mut self, ctx: &QueryContext, watch: &mut Watch) -> Result<()> {
         for Citation {
             from,
@@ -1189,42 +1202,41 @@ impl Builder {
             reference,
         } in std::mem::take(&mut self.references)
         {
-            let path = resolve_path(
+            check_cancelled()?;
+            let Some(path) = resolve_path(
                 &self.arch,
                 &self.arch.graph[from].target,
                 &source,
                 &reference,
-            );
-            if path
-                .as_deref()
-                .is_some_and(|p| self.arch.filtered_documents.contains(p))
+            ) else {
+                self.unresolved(from, &source, relation, &reference)?;
+                continue;
+            };
+            if self.arch.filtered_documents.contains(&path) {
+                continue;
+            }
+            // A stack rule may name a product override before the app supplies it.
+            if !source.starts_with("product/overrides/")
+                && reference.starts_with(".code-generation-config/product/overrides/")
+                && path.starts_with("product/overrides/")
+                && is_toml(&path)
+                && !self.fingerprints.contains_key(&path)
             {
                 continue;
             }
-            let dest = path
-                .as_deref()
-                .and_then(|path| self.arch.document_at(path))
-                .filter(|&i| {
-                    let kind = self.arch.graph[i].kind;
-                    kind == Kind::Rule || (relation == Relation::MustRead && kind == Kind::Template)
-                });
+            let dest = self.arch.document_at(&path).filter(|&i| {
+                let kind = self.arch.graph[i].kind;
+                kind == Kind::Rule || (relation == Relation::MustRead && kind == Kind::Template)
+            });
             if let Some(to) = dest {
                 self.edge(from, to, relation, Declared)?;
-            } else if relation == Relation::MustRead
-                && let Some(path) = path.as_deref()
-                && let Some((target, rest)) = path.split_once('/')
-                && rest.starts_with("folder-structures/")
-                && self.target(target).is_some()
+            } else if self.resolves_by_existence(&path, &relation)
                 && let Some((folder, name)) = path.rsplit_once('/')
                 && let Some(dir) = watch.directory(&ctx.stack, folder)?
                 && dir.is_file(name)?
             {
-                // Only existence affects resolution. The citation itself is
-                // already covered by the referring rule's content hash.
-                if !self.layouts.contains(path) {
-                    self.budget.charge(path.len())?;
-                    self.layouts.insert(path.into());
-                }
+                // Missing paths are already covered by the referring rule's hash.
+                self.budget.insert(&mut self.present_citations, path)?;
             } else {
                 self.unresolved(from, &source, relation, &reference)?;
             }
@@ -1342,6 +1354,14 @@ fn resolve_path(arch: &ArchGraph, target: &str, source: &str, reference: &str) -
         return citation_path(vec![], tail.strip_prefix("stack/").unwrap_or(tail));
     }
     let relative = citation_path(path_components(source.rsplit_once('/')?.0), &reference);
+    // Overrides are relative to the config root. A path leaving product/ must
+    // enter stack/ before it can name a stack document.
+    if source.starts_with("product/overrides/")
+        && let Some(path) = &relative
+        && !path.starts_with("product/")
+    {
+        return path.strip_prefix("stack/").map(str::to_owned);
+    }
     if let Some(path) = &relative
         && (arch.filtered_documents.contains(path) || arch.document_at(path).is_some())
     {

@@ -440,6 +440,8 @@ impl<'a> Review<'a> {
             n.target == ARBITER
                 || n.layer.is_empty()
                 || n.layer.starts_with('_')
+                || n.layer.eq_ignore_ascii_case("cross_cutting")
+                || n.layer.eq_ignore_ascii_case("cross-cutting")
                 || self.sources.get(n.target.as_str()).is_none_or(|changes| {
                     changes.unlayered || changes.layers.contains(n.layer.as_str())
                 })
