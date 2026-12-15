@@ -642,12 +642,60 @@ internal class SdkAccessTest {
                 if (name == "not" && call?.valueArguments.isNullOrEmpty()) return receiver
                 if (name in setOf("and", "or", "xor")) {
                     val arg = call?.valueArguments?.singleOrNull()
-                    if (arg != null && !arg.isNamed() && arg.getSpreadElement() == null &&
+                    if (arg != null && arg.getSpreadElement() == null &&
+                        (!arg.isNamed() || arg.getArgumentName()?.asName?.asString() == "other") &&
                         infer(arg.getArgumentExpression()) == receiver
                     ) return receiver
                 }
             }
 
+            val target = booleanTarget(ref, receiver, name) {
+                if (call == null) it.valueParameters.isEmpty() &&
+                    it.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.OPERATOR_KEYWORD)
+                else acceptsArguments(it, call)
+            } ?: return null
+            // A generated data-class copy can shadow a same-named extension.
+            if (name == "copy" && call != null && target.receiverTypeReference != null) {
+                val owner = declaration(receiver.name) as? org.jetbrains.kotlin.psi.KtClass
+                if (owner?.isData() == true &&
+                    argumentsMatch(call, owner.primaryConstructorParameters, allOptional = true) {
+                        _, _ -> true
+                    }
+                ) return null
+            }
+            return declaredBoolean(target)
+        }
+
+        fun infixBooleanResult(
+            ref: org.jetbrains.kotlin.psi.KtOperationReferenceExpression,
+            receiver: ProjectionType?,
+            argument: ProjectionType?,
+        ): ProjectionType? {
+            if (receiver == null || argument == null) return null
+            val name = ref.getReferencedName()
+            if (name in setOf("and", "or", "xor") &&
+                receiver == ProjectionType("kotlin.Boolean") && argument == receiver
+            ) return receiver
+
+            val target = booleanTarget(ref, receiver, name) {
+                val parameter = it.valueParameters.singleOrNull()
+                it.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.INFIX_KEYWORD) &&
+                    parameter != null && !parameter.isVarArg && !parameter.hasDefaultValue()
+            } ?: return null
+            val expected = declaredType(target.valueParameters.single().typeReference, this)
+                ?: return null
+            if (argument.nullable && !expected.nullable) return null
+            if (argument != nullOnly && !acceptsReceiver(argument.name, expected.name)) return null
+            return declaredBoolean(target)
+        }
+
+        // Establish uniqueness before inspecting the result or resolving argument types.
+        private fun booleanTarget(
+            ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
+            receiver: ProjectionType,
+            name: String,
+            accepts: (org.jetbrains.kotlin.psi.KtNamedFunction) -> Boolean,
+        ): org.jetbrains.kotlin.psi.KtNamedFunction? {
             val direct = memberCallables(ref, receiver.name, name)
                 .filter { it.receiverTypeReference == null && !receiver.nullable }
             val visible = bindingsOf(ref, allScopes = true, name = name) +
@@ -661,26 +709,13 @@ internal class SdkAccessTest {
                 }
             val target = (direct + extensions).distinct()
                 .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
-                .singleOrNull {
-                    if (call == null) it.valueParameters.isEmpty() &&
-                        it.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.OPERATOR_KEYWORD)
-                    else acceptsArguments(it, call)
-                } ?: return null
+                .singleOrNull(accepts) ?: return null
             // The candidate filter checked nullability. Broader classifiers cannot prove a match.
             target.receiverTypeReference?.let {
                 val expected = declaredType(it, this) ?: return null
                 if (receiver.copy(nullable = expected.nullable) != expected) return null
             }
-            // A generated data-class copy can shadow a same-named extension.
-            if (name == "copy" && call != null && target.receiverTypeReference != null) {
-                val owner = declaration(receiver.name) as? org.jetbrains.kotlin.psi.KtClass
-                if (owner?.isData() == true &&
-                    argumentsMatch(call, owner.primaryConstructorParameters, allOptional = true) {
-                        _, _ -> true
-                    }
-                ) return null
-            }
-            return declaredBoolean(target)
+            return target
         }
 
         private fun declaredBoolean(target: org.jetbrains.kotlin.psi.KtNamedFunction) =
@@ -1253,7 +1288,7 @@ internal class SdkAccessTest {
                     is org.jetbrains.kotlin.psi.KtClassOrObject ->
                         classKey(scope)?.let { yield(it) }
                     is org.jetbrains.kotlin.psi.KtFunctionLiteral ->
-                        lambdaReceiver(scope, this@FeatureTypes)?.let { yield(it) }
+                        lambdaReceiver(scope, this@FeatureTypes)?.let { yield(it.name) }
                     is org.jetbrains.kotlin.psi.KtCallableDeclaration ->
                         userType(scope.receiverTypeReference)?.let { yield(resolve(it)) }
                 }
@@ -2571,12 +2606,14 @@ internal class SdkAccessTest {
     private fun thisType(
         self: org.jetbrains.kotlin.psi.KtThisExpression,
         types: FeatureTypes,
-    ): String? {
+    ): ProjectionType? {
         val label = self.getLabelName()
         for (scope in self.lookupScopes()) {
             when (scope) {
                 is org.jetbrains.kotlin.psi.KtClassOrObject ->
-                    if (label == null || label == scope.name) return types.classKey(scope)
+                    if (label == null || label == scope.name) {
+                        return types.classKey(scope)?.let(::ProjectionType)
+                    }
                 is org.jetbrains.kotlin.psi.KtFunctionLiteral -> {
                     if (label != null) {
                         val parent = scope.parent.parent
@@ -2593,7 +2630,7 @@ internal class SdkAccessTest {
                     if ((label == null || label == scope.name) &&
                         scope.receiverTypeReference != null
                     ) {
-                        return userType(scope.receiverTypeReference)?.let(types::resolve)
+                        return declaredType(scope.receiverTypeReference, types)
                     }
             }
         }
@@ -2606,7 +2643,7 @@ internal class SdkAccessTest {
         types: FeatureTypes,
     ): org.jetbrains.kotlin.psi.KtCallableDeclaration? {
         val type = thisType(self, types) ?: return null
-        return types.memberCallables(ref, type).singleOrNull(::stored)
+        return types.memberCallables(ref, type.name).singleOrNull(::stored)
     }
 
     private fun injectionBinding(
@@ -3035,8 +3072,7 @@ internal class SdkAccessTest {
         val inferred = when {
             org.jetbrains.kotlin.psi.KtPsiUtil.isNullConstant(value) -> nullOnly
             literal != null -> ProjectionType("kotlin.$literal")
-            value is org.jetbrains.kotlin.psi.KtThisExpression ->
-                thisType(value, types)?.let(::ProjectionType)
+            value is org.jetbrains.kotlin.psi.KtThisExpression -> thisType(value, types)
             value is org.jetbrains.kotlin.psi.KtIsExpression -> ProjectionType("kotlin.Boolean")
             value is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS ->
                 value.castType(types)?.takeIf { it.nullable || it.name == "kotlin.Boolean" }
@@ -3053,13 +3089,15 @@ internal class SdkAccessTest {
                     "!!" -> infer(value.baseExpression)?.copy(nullable = false)
                     else -> arithmetic(infer(value.baseExpression))
                 }
+            value is org.jetbrains.kotlin.psi.KtBinaryExpression &&
+                value.operationToken == org.jetbrains.kotlin.lexer.KtTokens.IDENTIFIER ->
+                types.infixBooleanResult(
+                    value.operationReference, infer(value.left), infer(value.right),
+                )
             value is org.jetbrains.kotlin.psi.KtBinaryExpression ->
                 when (value.operationReference.text) {
                     "?:" -> mergedType()
                     "+", "-", "*", "/", "%" -> arithmetic(infer(value.left), infer(value.right))
-                    "and", "or", "xor" -> ProjectionType("kotlin.Boolean").takeIf {
-                        infer(value.left) == it && infer(value.right) == it
-                    }
                     "&&", "||", "==", "!=", "===", "!==", ">", "<", "<=", ">=", "in", "!in" ->
                         ProjectionType("kotlin.Boolean")
                     else -> null
@@ -3895,7 +3933,7 @@ internal class SdkAccessTest {
             types.valueBinding(ref)?.let { return Variable(it) }
         } else if (receiver is org.jetbrains.kotlin.psi.KtThisExpression) {
             val type = thisType(receiver, types) ?: return null
-            return types.valueBinding(ref, type)?.let { Variable(it) }
+            return types.valueBinding(ref, type.name)?.let { Variable(it) }
         } else {
             val instance = storedReceiver(receiver, types, visiting, ref.safeSelector)
             if (instance?.type != null) {
@@ -3951,7 +3989,7 @@ internal class SdkAccessTest {
         }
         if (value is org.jetbrains.kotlin.psi.KtThisExpression) {
             val type = thisType(value, types) ?: return null
-            return StoredReceiver(type, setOf(ReceiverPath()))
+            return StoredReceiver(type.name, setOf(ReceiverPath()))
         }
         val access = value as? org.jetbrains.kotlin.psi.KtQualifiedExpression
         val selector = access?.selectorExpression ?: value
@@ -4332,7 +4370,7 @@ internal class SdkAccessTest {
         val receiver = ref.receiver
         if (receiver != null) {
             return receiver is org.jetbrains.kotlin.psi.KtThisExpression &&
-                thisType(receiver, types) == key
+                thisType(receiver, types)?.name == key
         }
         return types.implicitReceivers(ref).firstOrNull() == key &&
             types.bareFunction(call)?.parent !is org.jetbrains.kotlin.psi.KtBlockExpression
@@ -5773,7 +5811,7 @@ internal class SdkAccessTest {
     private fun lambdaReceiver(
         literal: org.jetbrains.kotlin.psi.KtFunctionLiteral,
         types: FeatureTypes,
-    ): String? {
+    ): ProjectionType? {
         val signatures = when (val owner = literal.lambdaOwner(types)) {
             is org.jetbrains.kotlin.psi.KtDeclarationWithReturnType ->
                 listOf(functionType(owner, types))
@@ -5781,7 +5819,7 @@ internal class SdkAccessTest {
             else -> return null
         }
         return signatures.map {
-            userType(it?.receiverTypeReference)?.let(types::resolve)?.let(types::canonical)
+            declaredType(it?.receiverTypeReference, types)
         }.distinct().singleOrNull()
     }
 
@@ -7919,11 +7957,13 @@ internal class SdkAccessTest {
         body: String,
         guarded: Boolean = true,
         declarations: String = "",
+        receiver: String? = null,
     ) {
         val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val entry = receiver?.let { "$it.show" } ?: "show"
         val source = declarations + Char(10) +
             "class Holder(var selected: NoticesUiState) { val read get() = selected }" +
-            Char(10) + "fun show(model: NoticesViewModel, other: NoticesUiState, b: Boolean, " +
+            Char(10) + "fun $entry(model: NoticesViewModel, other: NoticesUiState, b: Boolean, " +
             "c: Boolean, maybe: Boolean?) { val a = Holder(other); $body }"
         expectAllowed(allowed(file, source.replace("[0]", "")), body)
         if (guarded) assertFalse(allowed(file, source), body)
@@ -8043,28 +8083,30 @@ internal class SdkAccessTest {
         declaration: String,
         nullable: Boolean = false,
         declarations: String = "",
+        receiver: String? = null,
     ) {
         val start = "a.selected = model.uiState.value; $declaration; val h: Holder"
         val extra = if (nullable) "; null -> h = a" else ""
         val branch = "when (flag) { true -> h = a; false -> h = a$extra }"
         val read = "println(h.selected.items[0])"
-        checkReceiverRead("$start; $branch; $read", declarations = declarations)
+        checkReceiverRead("$start; $branch; $read", guarded = true, declarations, receiver)
         val fresh = branch.replace("h = a", "h = Holder(other)")
-        checkReceiverRead("$start; $fresh; $read", guarded = false, declarations = declarations)
-        if (nullable) checkBooleanFallthrough(declaration, declarations)
+        checkReceiverRead("$start; $fresh; $read", guarded = false, declarations, receiver)
+        if (nullable) checkBooleanFallthrough(declaration, declarations, receiver = receiver)
     }
 
     private fun checkBooleanFallthrough(
         declaration: String,
         declarations: String = "",
         includeNull: Boolean = false,
+        receiver: String? = null,
     ) {
         val cases = if (includeNull) "true, false, null" else "true, false"
         val body = "a.selected = model.uiState.value; $declaration; var h = a; " +
             "when (flag) { $cases -> h = Holder(other) }; println(h.selected.items[0])"
-        checkReceiverRead(body, declarations = declarations)
+        checkReceiverRead(body, declarations = declarations, receiver = receiver)
         checkReceiverRead(body.replace("var h = a", "var h = Holder(other)"),
-            guarded = false, declarations = declarations)
+            guarded = false, declarations, receiver)
     }
 
     @Test
@@ -8405,6 +8447,98 @@ internal class SdkAccessTest {
             assertFalse(allowed(file, uncertain), value)
             expectAllowed(allowed(file, uncertain.replace("[0]", "")), value)
         }
+    }
+
+    @Test
+    fun `given nullable extension operators then this cannot prove built-in Boolean coverage`() {
+        val methods = listOf(
+            "typealias Maybe = kotlin.Boolean?",
+            "operator fun Boolean?.not(): Any = 42",
+            "infix fun Boolean?.and(other: Boolean): Any = 42",
+            "infix fun Boolean?.or(other: Boolean): Any = 42",
+            "infix fun Boolean?.xor(other: Boolean): Any = 42",
+        ).joinToString(Char(10).toString())
+        for (receiver in listOf("kotlin.Boolean?", "Boolean?", "Maybe")) {
+            for (value in listOf("!this", "this.not()", "this and c", "this.or(c)", "this xor b")) {
+                checkBooleanFallthrough("val flag = $value", methods, receiver = receiver)
+            }
+        }
+        checkReceiverRead("val read: Maybe.() -> Unit = { a.selected = model.uiState.value; " +
+            "val flag = !this; var h = a; when (flag) { true, false -> h = Holder(other) }; " +
+            "println(h.selected.items[0]) }", declarations = methods)
+    }
+
+    @Test
+    fun `given a Boolean extension then this preserves the declared type and nullability`() {
+        val aliases = "typealias Bit = Boolean" + Char(10) + "typealias Maybe = Bit?"
+        for (receiver in listOf("Boolean", "Bit")) {
+            for (value in listOf(
+                "this", "this.not()", "!this", "this and c", "this.and(c)", "if (b) this else c",
+            )) checkBooleanAssignment("val flag = $value", nullable = false, aliases, receiver)
+        }
+        for (receiver in listOf("Boolean?", "Bit?", "Maybe")) {
+            for (value in listOf("this", "this?.not()", "this?.and(c)")) {
+                checkBooleanAssignment("val flag = $value", nullable = true, aliases, receiver)
+                checkBooleanAssignment("val flag = $value ?: b", nullable = false,
+                    aliases, receiver)
+            }
+        }
+        val shadow = "class Boolean { operator fun not(): Any = 42 }"
+        checkBooleanFallthrough("val flag = !this", shadow, receiver = "Boolean")
+        checkReceiverRead("$shadow; fun Boolean.read() { a.selected = model.uiState.value; " +
+            "val flag = !this; var h = a; when (flag) { true, false -> h = Holder(other) }; " +
+            "println(h.selected.items[0]) }")
+    }
+
+    @Test
+    fun `given named Boolean operands then only a single verified other argument counts`() {
+        for (name in listOf("and", "or", "xor")) {
+            for (key in listOf("other", "`other`")) {
+                checkBooleanAssignment("val flag = b.$name($key = c)")
+                checkBooleanAssignment("val flag = maybe?.$name($key = c) ?: b")
+            }
+            for (args in listOf(
+                "wrong = c", "other = *c", "c, other = c", "other = maybe", "other = 1",
+            )) checkBooleanFallthrough("val flag = b.$name($args)")
+        }
+    }
+
+    @Test
+    fun `given escaped infix Boolean names then both operands still require verification`() {
+        for (name in listOf("`and`", "`or`", "`xor`")) {
+            checkBooleanAssignment("val flag = b $name c")
+            checkBooleanAssignment("val flag = !(b $name c)")
+            for (value in listOf("maybe $name c", "b $name maybe", "b $name 1")) {
+                checkBooleanFallthrough("val flag = $value")
+            }
+        }
+    }
+
+    @Test
+    fun `given infix calls then a unique visible Boolean declaration proves coverage`() {
+        val line = Char(10)
+        val aliases = "typealias Bit = Boolean" + line + "typealias Crate = Box" + line
+        for (name in listOf("and", "or", "xor", "matches")) {
+            val function = "fun $name(arg: Boolean): Boolean = arg"
+            val method = "infix $function"
+            val call = "val flag = Box() $name c"
+            checkBooleanAssignment(call, declarations = "class Box { $method }")
+            val extension = aliases + "class Box" + line +
+                "infix fun Crate.$name(arg: Bit): Bit = arg"
+            checkBooleanAssignment(call, declarations = extension)
+            checkBooleanAssignment("val flag = Crate() `$name` c", declarations = extension)
+            checkBooleanFallthrough(call, "class Box { $function }")
+            checkBooleanFallthrough(call, "class Box { private $method }")
+            checkBooleanFallthrough(call, "class Box" + line + "class Other { $method }")
+            checkBooleanFallthrough(call, "class Box { $method; infix fun $name(x: Any): Any = x }")
+            checkBooleanFallthrough(call,
+                "class Box" + line + "infix fun Box.$name(x: Boolean): Any = x")
+            checkBooleanFallthrough("val box: Box? = null; val flag = box $name c", extension)
+            checkBooleanFallthrough("val flag = Box() $name maybe", extension)
+        }
+        val match = "infix fun Boolean?.matches(arg: Int): Boolean? = this"
+        checkBooleanAssignment("val flag = maybe matches 1", nullable = true, declarations = match)
+        checkBooleanFallthrough("val flag = maybe matches c", match, includeNull = true)
     }
 
     @Test
