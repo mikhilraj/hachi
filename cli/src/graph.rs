@@ -331,8 +331,15 @@ struct Builder {
 struct Citation {
     from: NodeIndex,
     source: Arc<str>,
-    relation: Relation,
+    kind: CitationKind,
     reference: String,
+}
+
+#[derive(Clone, Copy)]
+enum CitationKind {
+    MustRead,
+    InheritFrom,
+    Data,
 }
 
 fn field<'a>(value: &'a toml::Value, name: &str) -> &'a str {
@@ -632,6 +639,7 @@ impl ArchGraph {
         for doc in [&manifest, &product].into_iter().flatten() {
             builder.contract_references(doc)?;
         }
+        // Infer ownership before connecting document reads to contracts.
         builder.infer_contract_owners()?;
         let mut digest = Sha256::new();
         builder.connect(ctx, watch, &citation_roots, &mut digest)?;
@@ -973,11 +981,11 @@ impl Builder {
             self.budget.charge(path.len() + extra.len())?;
             self.arch.graph[i].search.push_str(&extra);
             self.arch.rule_aliases.insert(path.into(), i);
-            return self.citations(i, &Arc::from(path), doc);
+            return self.citations(i, &Arc::from(path), doc, true);
         }
         let idx = self.node(node)?;
         if matches!(kind, Kind::Rule | Kind::Template) {
-            self.citations(idx, &Arc::from(path), doc)?;
+            self.citations(idx, &Arc::from(path), doc, true)?;
         }
         if kind == Kind::Rule {
             let rule = &self.arch.graph[idx];
@@ -1015,34 +1023,64 @@ impl Builder {
         Ok(())
     }
 
-    fn citations(&mut self, idx: NodeIndex, source: &Arc<str>, value: &toml::Value) -> Result<()> {
+    fn cite(
+        &mut self,
+        from: NodeIndex,
+        source: &Arc<str>,
+        kind: CitationKind,
+        reference: &str,
+    ) -> Result<()> {
+        self.budget
+            .charge(reference.len() + std::mem::size_of::<Citation>())?;
+        self.references.push(Citation {
+            from,
+            source: source.clone(),
+            kind,
+            reference: reference.into(),
+        });
+        Ok(())
+    }
+
+    fn citations(
+        &mut self,
+        idx: NodeIndex,
+        source: &Arc<str>,
+        value: &toml::Value,
+        top_level: bool,
+    ) -> Result<()> {
         match value {
             toml::Value::Table(table) => {
                 for (name, child) in table {
-                    if matches!(name.as_str(), "inherit_from" | "must_read") {
-                        for reference in strings(Some(child)) {
-                            let relation = if name == "inherit_from" {
-                                Relation::InheritsFrom
-                            } else {
-                                Relation::MustRead
-                            };
-                            self.budget
-                                .charge(reference.len() + std::mem::size_of::<Citation>())?;
-                            self.references.push(Citation {
-                                from: idx,
-                                source: source.clone(),
-                                relation,
-                                reference: reference.into(),
-                            });
+                    if top_level
+                        && name == "data"
+                        && let Some(entries) = child.as_table()
+                    {
+                        for (key, value) in entries {
+                            if !key.starts_with("required_")
+                                && let Some(path) = value.as_str()
+                                && !path.trim().is_empty()
+                            {
+                                self.cite(idx, source, CitationKind::Data, path)?;
+                            }
                         }
-                    } else {
-                        self.citations(idx, source, child)?;
+                        continue;
+                    }
+                    let kind = match name.as_str() {
+                        "inherit_from" => CitationKind::InheritFrom,
+                        "must_read" => CitationKind::MustRead,
+                        _ => {
+                            self.citations(idx, source, child, false)?;
+                            continue;
+                        }
+                    };
+                    for reference in strings(Some(child)) {
+                        self.cite(idx, source, kind, reference)?;
                     }
                 }
             }
             toml::Value::Array(items) => {
                 for item in items {
-                    self.citations(idx, source, item)?;
+                    self.citations(idx, source, item, false)?;
                 }
             }
             _ => {}
@@ -1214,11 +1252,25 @@ impl Builder {
         for Citation {
             from,
             source,
-            relation,
+            kind,
             reference,
         } in std::mem::take(&mut self.references)
         {
             check_cancelled()?;
+            let relation = match kind {
+                CitationKind::InheritFrom => Relation::InheritsFrom,
+                CitationKind::MustRead => Relation::MustRead,
+                CitationKind::Data => {
+                    // Other product data, such as feature scope, has no graph node.
+                    if let Some(path) = roots.data_path(&source, &reference)
+                        && let Some(&to) = self.arch.index.get(&key(Kind::Contract, ARBITER, &path))
+                    {
+                        record("declared", &path);
+                        self.edge(from, to, Relation::MustRead, Declared)?;
+                    }
+                    continue;
+                }
+            };
             let Some(path) = resolve_path(
                 &self.arch,
                 roots,
@@ -1245,7 +1297,9 @@ impl Builder {
             }
             let dest = self.arch.document_at(&path).filter(|&i| {
                 let kind = self.arch.graph[i].kind;
-                kind == Kind::Rule || (relation == Relation::MustRead && kind == Kind::Template)
+                kind == Kind::Rule
+                    || (relation == Relation::MustRead
+                        && matches!(kind, Kind::Template | Kind::Contract))
             });
             if let Some(to) = dest {
                 record("declared", &path);
@@ -1383,6 +1437,18 @@ impl<'a> CitationRoots<'a> {
             app: app.strip_prefix(common).unwrap(),
             stack: stack.strip_prefix(common).unwrap(),
         }
+    }
+
+    // [data] accepts anchored or physical paths, without rule citation shorthands.
+    fn data_path(&self, source: &str, reference: &str) -> Option<String> {
+        let reference = reference.replace('\\', "/");
+        if reference.starts_with('/') {
+            return None;
+        }
+        if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
+            return citation_path("", tail);
+        }
+        self.relative(source, &reference)
     }
 
     fn relative(&self, source: &str, reference: &str) -> Option<String> {

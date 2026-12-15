@@ -223,6 +223,24 @@ impl ArchGraph {
         self.source_ownership(path)
     }
 
+    fn contract_owners(&self, contract: NodeIndex) -> impl Iterator<Item = (&str, EdgeProvenance)> {
+        self.graph
+            .edges_directed(contract, petgraph::Incoming)
+            .filter(|edge| {
+                edge.weight().provenance != Unresolved
+                    && matches!(
+                        edge.weight().relation,
+                        Relation::Produces | Relation::Consumes
+                    )
+            })
+            .map(|edge| {
+                (
+                    self.graph[edge.source()].target.as_str(),
+                    edge.weight().provenance,
+                )
+            })
+    }
+
     fn document_ownership(&self, path: &str) -> Ownership<'_> {
         if let Some(checklist) = self.checklists.get(path) {
             return Ownership {
@@ -240,16 +258,12 @@ impl ArchGraph {
         if let Some(i) = result.document {
             let n = &self.graph[i];
             if n.kind == Kind::Contract {
-                for edge in self.graph.edges_directed(i, petgraph::Incoming) {
-                    let p = edge.weight().provenance;
-                    if p != Unresolved {
-                        let target = self.graph[edge.source()].target.as_str();
-                        result
-                            .targets
-                            .entry(target)
-                            .and_modify(|v| *v = (*v).min(p))
-                            .or_insert(p);
-                    }
+                for (target, p) in self.contract_owners(i) {
+                    result
+                        .targets
+                        .entry(target)
+                        .and_modify(|v| *v = (*v).min(p))
+                        .or_insert(p);
                 }
             } else {
                 result.targets.insert(&n.target, Derived);
@@ -583,10 +597,8 @@ impl<'a> Review<'a> {
         for &i in &self.contracts {
             let contract = &arch.graph[i];
             let missing: BTreeSet<_> = arch
-                .graph
-                .edges_directed(i, petgraph::Incoming)
-                .filter(|e| matches!(e.weight().provenance, Declared | Derived))
-                .map(|e| arch.graph[e.source()].target.as_str())
+                .contract_owners(i)
+                .filter_map(|(target, p)| matches!(p, Declared | Derived).then_some(target))
                 .filter(|t| *t != ARBITER && !self.sources.get(t).is_some_and(|s| s.confirmed))
                 .collect();
             if !missing.is_empty() {

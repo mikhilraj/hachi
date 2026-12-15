@@ -11665,19 +11665,139 @@ fn task_pack_protocol_validation_and_cache_across_stdio_workers() {
     }
 }
 
+fn depth_one_impact(session: &mut McpSession, repo: &Path, mut args: Value) -> Value {
+    args["repo_dir"] = json!(repo);
+    args["max_depth"] = json!(1);
+    args["max_bytes"] = json!(65536);
+    let result = tool_payload(&session.call("hachi_impact", args));
+    assert_eq!(result["budget"]["truncated"], false);
+    result
+}
+
+fn assert_contract_readers(session: &mut McpSession, repo: &Path, rules: &[&str]) {
+    let reverse = depth_one_impact(session, repo, json!({"contract":"market"}));
+    assert_eq!(
+        reverse["affected_rules"].as_array().unwrap().len(),
+        rules.len()
+    );
+    for rule in rules {
+        let forward = depth_one_impact(session, repo, json!({"rule":rule}));
+        for (result, kind, path) in [
+            (&reverse, "rule", *rule),
+            (&forward, "contract", "product/contracts/market.toml"),
+        ] {
+            assert!(
+                result["declared_impacts"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({"kind":kind,"path":path,"depth":1,"provenance":"Declared"})),
+                "missing {path} in impact for {rule}: {result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn library_market_contract_readers_have_bidirectional_impact() {
+    let repo = real_stack_root().join("examples/library");
+    let mut session = McpSession::spawn(|_| {});
+    assert_contract_readers(
+        &mut session,
+        &repo,
+        &[
+            "_cross_target/design-rules/contracts/error-code-registry.toml",
+            "_cross_target/design-rules/contracts/shared-vocabularies.toml",
+            "_cross_target/design-rules/contracts/wire-contract.toml",
+            "_cross_target/design-rules/organization/generated-artefacts.toml",
+            "_cross_target/design-rules/security/security-privacy.toml",
+            "kotlin-app/design-rules/_cross_cutting/localization.toml",
+            "kotlin-app/design-rules/_cross_cutting/organization/new-project-setup.toml",
+            "kotlin-app/design-rules/_cross_cutting/primitive-wrapping.toml",
+            "kotlin-app/design-rules/presentation/formatting.toml",
+            "kotlin-app/design-rules/resources/_resources_rules.toml",
+            "kotlin-app/design-rules/testing/unit_tests.toml",
+        ],
+    );
+    session.finish();
+}
+
+#[test]
+fn contract_citations_track_removal_and_restoration_without_granting_ownership() {
+    let tmp = TempDir::new("contract-citations");
+    let repo = tmp.path();
+    init_review_repo(repo);
+    let cfg = repo.join(".code-generation-config");
+    write_file(
+        &cfg.join("product/product.toml"),
+        "[targets]\nactive=['app']",
+    );
+    write_file(
+        &cfg.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.app]",
+    );
+    let contract = ".code-generation-config/product/contracts/market.toml";
+    let rules = [
+        "product/overrides/app/design-rules/anchored.toml",
+        "product/overrides/app/design-rules/relative.toml",
+    ];
+    for (rule, reference) in rules
+        .iter()
+        .zip([contract, "../../../contracts/market.toml"])
+    {
+        write_file(
+            &cfg.join(rule),
+            &format!("[cross_cutting]\nmust_read=['{reference}']"),
+        );
+    }
+    let mut session = McpSession::spawn(|_| {});
+    for present in [true, false, true] {
+        if present {
+            write_file(&repo.join(contract), "");
+        } else {
+            fs::remove_file(repo.join(contract)).unwrap();
+        }
+        let review = tool_payload(&session.call(
+            "hachi_review_diff",
+            json!({"repo_dir":repo,"include_untracked":true}),
+        ));
+        assert_eq!(review["budget"]["truncated"], false);
+        assert!(
+            !review["findings"]
+                .to_string()
+                .contains("contract_without_target_changes")
+        );
+        for rule in rules {
+            assert_eq!(
+                review["findings"].as_array().unwrap().iter().any(|f| {
+                    f["code"] == "unresolved_rule" && f["message"].as_str().unwrap().contains(rule)
+                }),
+                !present,
+                "{review}"
+            );
+        }
+        if present {
+            assert_contract_readers(&mut session, repo, &rules);
+            let file = tool_payload(
+                &session.call("hachi_check_file", json!({"repo_dir":repo,"path":contract})),
+            );
+            assert_eq!(file["ownership"]["targets"], json!(["_cross_target"]));
+            assert_eq!(file["ownership"]["provenance"], "Inferred");
+        } else {
+            for rule in rules {
+                let impact = depth_one_impact(&mut session, repo, json!({"rule":rule}));
+                assert_eq!(impact["affected_contracts"], json!([]));
+            }
+        }
+    }
+    session.finish();
+}
+
 #[test]
 fn library_template_citations_have_declared_impact_in_both_directions() {
     let repo = real_stack_root().join("examples/library");
     let template = "kotlin-sdk/code-structures/kotlin/modules/_template/domain/constants.toml";
     let mut session = McpSession::spawn(|_| {});
-    let mut impact = |path: &str| {
-        let result = tool_payload(&session.call(
-            "hachi_impact",
-            json!({"repo_dir":repo, "paths":[path], "max_depth":1, "max_bytes":65536}),
-        ));
-        assert_eq!(result["budget"]["truncated"], false);
-        result
-    };
+    let mut impact = |path: &str| depth_one_impact(&mut session, &repo, json!({"paths":[path]}));
     let forward = impact(template);
     for name in ["shared-vocabularies", "error-code-registry"] {
         let rule = format!("_cross_target/design-rules/contracts/{name}.toml");

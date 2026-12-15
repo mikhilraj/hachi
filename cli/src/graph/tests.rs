@@ -535,6 +535,46 @@ fn review_rejects_unsafe_paths_including_missing_children() {
 }
 
 #[test]
+fn template_data_reads_only_top_level_contract_paths() {
+    let repo = Repo::backend_and_app();
+    repo.write("product/contracts/market.toml", "");
+    repo.write("product/contracts/other.toml", "");
+    let template = "app/code-structures/item.toml";
+    repo.write(
+        &format!("stack/{template}"),
+        r#"
+[data]
+market = "../../../product/contracts/market.toml"
+required_market = [".code-generation-config/product/contracts/other.toml"]
+required_other = ".code-generation-config/product/contracts/other.toml"
+features = ".code-generation-config/product/features/feature-scope.toml"
+[example.data]
+other = ".code-generation-config/product/contracts/other.toml"
+"#,
+    );
+    let cache = GraphCache::default();
+    let filter = ImpactFilter {
+        paths: &[template],
+        ..Default::default()
+    };
+    let impact = bounded(
+        cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(impact["warnings"], json!([]));
+    assert_eq!(
+        impact["affected_contracts"],
+        json!([{"path":"product/contracts/market.toml","provenance":"Declared"}])
+    );
+    let graph = cache.snapshot(&repo.0).unwrap();
+    let market = graph.contract_resource("market").unwrap();
+    assert_eq!(
+        market["bindings"],
+        json!([{"target":ARBITER,"role":"producer","provenance":"inferred"}])
+    );
+}
+
+#[test]
 fn impact_honors_binds_contract_roles_and_inferred_paths() {
     let repo = Repo::new();
     repo.write(
