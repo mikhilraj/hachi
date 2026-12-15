@@ -12508,6 +12508,33 @@ fn library_kotlin_checklist_impact_includes_shared_rules_at_depth_one() {
             "security/security-privacy.toml"
         ]
     );
+
+    let sdk = depth_one_impact(
+        &mut session,
+        &repo,
+        json!({
+            "paths":["kotlin-sdk/compliance-test-prompts-for-llm-agent/design-rules-compliance-prompts.md"]
+        }),
+    );
+    assert_eq!(sdk["warnings"], json!([]));
+    assert_eq!(sdk["affected_rules"].as_array().unwrap().len(), 87);
+    for name in [
+        "date-format",
+        "formatting",
+        "inline-comments",
+        "none-vs-na",
+        "prefixes",
+    ] {
+        let path =
+            format!("kotlin-sdk/design-rules/_cross_cutting/comment-conventions/{name}.toml");
+        assert!(
+            sdk["declared_impacts"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"kind":"rule", "path":path, "depth":1, "provenance":"Derived"})),
+            "missing {path}"
+        );
+    }
     session.finish();
 }
 

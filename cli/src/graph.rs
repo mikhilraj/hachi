@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[path = "graph/comments.rs"]
+mod comments;
 #[path = "graph/diff.rs"]
 mod diff;
 #[path = "graph/impact.rs"]
@@ -293,8 +295,8 @@ pub(crate) struct ArchGraph {
     // These paths resolve citations but have no traversable node.
     filtered_documents: BTreeSet<String>,
     checklists: BTreeMap<String, Checklist>,
-    // Includes filtered rules so their checks cannot become standalone guidance.
-    cross_rule_ids: BTreeSet<String>,
+    // A row whose rules are all out of scope is not standalone guidance.
+    filtered_rows: BTreeSet<NodeIndex>,
     contract_ids: BTreeMap<String, NodeIndex>,
     // None marks a shared stem, which requires an explicit contract path.
     contract_stems: BTreeMap<String, Option<NodeIndex>>,
@@ -326,9 +328,22 @@ struct Builder {
     budget: ResponseBudget,
     warnings: Warnings,
     references: Vec<Citation>,
+    comment_refs: Vec<comments::CommentRef>,
     fingerprints: BTreeMap<String, [u8; 32]>,
     // Rules for the current target are scanned before its checklists.
-    literal_ids: BTreeSet<String>,
+    checklist_rules: BTreeMap<String, BTreeMap<String, ChecklistRules>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ChecklistKey {
+    ExplicitId,
+    Folder,
+    FileStem,
+}
+
+struct ChecklistRules {
+    key: ChecklistKey,
+    members: BTreeSet<NodeIndex>,
 }
 
 struct Citation {
@@ -341,6 +356,7 @@ struct Citation {
 #[derive(Clone, Copy)]
 enum CitationKind {
     MustRead,
+    Include,
     InheritFrom,
     Data,
 }
@@ -349,7 +365,7 @@ impl CitationKind {
     fn relation(self) -> Relation {
         match self {
             Self::InheritFrom => Relation::InheritsFrom,
-            Self::MustRead | Self::Data => Relation::MustRead,
+            Self::MustRead | Self::Include | Self::Data => Relation::MustRead,
         }
     }
 }
@@ -468,7 +484,7 @@ impl ArchGraph {
         }
         let mut parents = self.governing_rules(i).peekable();
         if parents.peek().is_none() {
-            return !self.cross_rule_ids.contains(&node.id);
+            return !self.filtered_rows.contains(&i);
         }
         parents.any(|rule| {
             applies(rule) && (selection.nodes.contains(&rule) || relevant(&self.graph[rule]))
@@ -543,7 +559,7 @@ impl ArchGraph {
             load_product_scope(ctx, true, &mut budget)?
         };
         let mut targets = scope.active_targets.clone();
-        // Shared literal IDs must be known before normalizing local checklists.
+        // Shared rules must be indexed before resolving local checklists.
         targets.sort_by(|a, b| (a != ARBITER, a).cmp(&(b != ARBITER, b)));
         let canonical = |path: &Path| fs::canonicalize(path).map_err(|e| HachiError::io(path, e));
         let repo = canonical(&ctx.resolved.repo_root)?;
@@ -571,7 +587,7 @@ impl ArchGraph {
                 rule_aliases: BTreeMap::new(),
                 filtered_documents: BTreeSet::new(),
                 checklists: BTreeMap::new(),
-                cross_rule_ids: BTreeSet::new(),
+                filtered_rows: BTreeSet::new(),
                 contract_ids: BTreeMap::new(),
                 contract_stems: BTreeMap::new(),
                 contract_resources: OnceLock::new(),
@@ -581,8 +597,9 @@ impl ArchGraph {
             budget,
             warnings: Warnings::new(),
             references: Vec::new(),
+            comment_refs: Vec::new(),
             fingerprints,
-            literal_ids: BTreeSet::new(),
+            checklist_rules: BTreeMap::new(),
         };
         for t in &targets {
             builder.node(GraphNode::new(Kind::Target, t, ""))?;
@@ -611,7 +628,6 @@ impl ArchGraph {
         let arbiter = builder.target(ARBITER).unwrap();
         for t in &targets {
             check_cancelled()?;
-            builder.literal_ids.clear();
             let owner = builder.target(t).unwrap();
             if t != ARBITER {
                 builder.edge(arbiter, owner, Relation::AppliesTo, Declared)?;
@@ -937,15 +953,13 @@ impl Builder {
         node.layer = field(meta, "layer").into();
         let stem = file_stem_string(path);
         node.id = stem.clone();
+        let mut rule_key = ChecklistKey::FileStem;
         if kind == Kind::Rule {
-            node.id = effective_rule_id_from_toml(doc, &stem).1;
-            if target == ARBITER {
-                self.budget
-                    .insert(&mut self.arch.cross_rule_ids, node.id.clone())?;
-            } else if node.id.contains("\\|") || node.id.starts_with('_') && node.id.ends_with('_')
-            {
-                self.budget.insert(&mut self.literal_ids, node.id.clone())?;
+            let (explicit, id) = effective_rule_id_from_toml(doc, &stem);
+            if !explicit.is_empty() {
+                rule_key = ChecklistKey::ExplicitId;
             }
+            node.id = id;
         }
         if kind == Kind::Rule || kind == Kind::FolderStructure && is_override {
             let binds =
@@ -958,6 +972,9 @@ impl Builder {
                 .map(String::as_str)
                 .collect();
             if !binds.applies(&active) {
+                if kind == Kind::Rule {
+                    self.index_checklist_rule(target, path, &node.id, rule_key, None)?;
+                }
                 return self
                     .budget
                     .insert(&mut self.arch.filtered_documents, path.into());
@@ -1034,6 +1051,7 @@ impl Builder {
             self.budget.charge(path.len() + extra.len())?;
             self.arch.graph[i].search.push_str(&extra);
             self.arch.rule_aliases.insert(path.into(), i);
+            self.index_checklist_rule(target, path, &node.id, rule_key, Some(i))?;
             return self.citations(i, &Arc::from(path), doc, true);
         }
         let idx = self.node(node)?;
@@ -1041,6 +1059,8 @@ impl Builder {
             self.citations(idx, &Arc::from(path), doc, true)?;
         }
         if kind == Kind::Rule {
+            let id = self.arch.graph[idx].id.clone();
+            self.index_checklist_rule(target, path, &id, rule_key, Some(idx))?;
             let rule = &self.arch.graph[idx];
             let applies = if target != ARBITER {
                 vec![self.target(target).unwrap()]
@@ -1134,7 +1154,20 @@ impl Builder {
                     let kind = match name.as_str() {
                         "inherit_from" => CitationKind::InheritFrom,
                         "must_read" => CitationKind::MustRead,
+                        "comment_structure_ref"
+                            if rel_below(source, "product/overrides")
+                                .split_once('/')
+                                .is_some_and(|(_, path)| path.starts_with("code-structures/")) =>
+                        {
+                            self.comment_ref(idx, source, child, table.get("elements"))?;
+                            continue;
+                        }
                         _ => {
+                            if name == "sections"
+                                && let Some(items) = child.as_array()
+                            {
+                                self.includes(idx, source, items)?;
+                            }
                             self.citations(idx, source, child, false)?;
                             continue;
                         }
@@ -1216,6 +1249,86 @@ impl Builder {
         Ok(())
     }
 
+    fn index_checklist_rule(
+        &mut self,
+        target: &str,
+        path: &str,
+        id: &str,
+        key: ChecklistKey,
+        rule: Option<NodeIndex>,
+    ) -> Result<()> {
+        let rules = self.checklist_rules.entry(target.to_owned()).or_default();
+        let local = rel_below(rel_below(path, "product/overrides"), target);
+        let folders = local
+            .strip_prefix("design-rules/")
+            .and_then(|path| path.rsplit_once('/'))
+            .into_iter()
+            .flat_map(|(dirs, _)| dirs.split('/'))
+            .map(|dir| (dir, ChecklistKey::Folder));
+        for (name, key) in std::iter::once((id, key)).chain(folders) {
+            self.budget
+                .charge(name.len() + std::mem::size_of::<ChecklistRules>())?;
+            let entry = rules
+                .entry(name.to_owned())
+                .or_insert_with(|| ChecklistRules {
+                    key,
+                    members: BTreeSet::new(),
+                });
+            if key < entry.key {
+                entry.key = key;
+                entry.members.clear();
+            }
+            if key == entry.key
+                && let Some(i) = rule
+            {
+                entry.members.insert(i);
+            }
+        }
+        Ok(())
+    }
+
+    // Prefer explicit IDs to folder names and use the local target to break ties.
+    fn checklist_match(&self, target: &str, id: &str) -> Option<&ChecklistRules> {
+        [target, ARBITER]
+            .into_iter()
+            .filter_map(|t| self.checklist_rules.get(t)?.get(id))
+            .min_by_key(|entry| entry.key)
+    }
+
+    fn govern_row(&mut self, row: NodeIndex) -> Result<()> {
+        let dest = &self.arch.graph[row];
+        let Some(entry) = self.checklist_match(&dest.target, &dest.id) else {
+            return Ok(());
+        };
+        let folder = entry.key == ChecklistKey::Folder;
+        let members: Vec<_> = entry.members.iter().copied().collect();
+        for j in members {
+            let rule = &self.arch.graph[j];
+            let dest = &self.arch.graph[row];
+            let shared = rule.target != dest.target;
+            if shared && !rule.binds.is_empty() && !rule.binds.contains(&dest.target) {
+                continue;
+            }
+            // A group check has its own heading and does not describe any one member.
+            if !folder {
+                let category = rule.category.clone();
+                if !shared && rule.summary == rule.id && !dest.summary.is_empty() {
+                    let summary = dest.summary.clone();
+                    self.budget.charge(summary.len())?;
+                    self.arch.graph[j].summary = summary;
+                }
+                self.budget.charge(category.len())?;
+                self.arch.graph[row].category = category;
+            }
+            self.edge(j, row, Relation::Governs, Derived)?;
+        }
+        if self.arch.governing_rules(row).next().is_none() {
+            self.budget.charge(std::mem::size_of::<NodeIndex>())?;
+            self.arch.filtered_rows.insert(row);
+        }
+        Ok(())
+    }
+
     fn rows(&mut self, target: &str, path: &str, body: &str) -> Result<()> {
         let mut rows = Vec::new();
         let mut fence = None;
@@ -1247,9 +1360,7 @@ impl Builder {
                     continue;
                 }
                 (
-                    compliance_id(first, |id| {
-                        self.literal_ids.contains(id) || self.arch.cross_rule_ids.contains(id)
-                    }),
+                    compliance_id(first, |id| self.checklist_match(target, id).is_some()),
                     cells.next().unwrap_or_default().replace("\\|", "|"),
                 )
             } else {
@@ -1270,7 +1381,9 @@ impl Builder {
             node.id = id;
             node.summary = compact(&summary);
             node.category = compact(heading);
-            rows.push(self.node(node)?);
+            let row = self.node(node)?;
+            self.govern_row(row)?;
+            rows.push(row);
         }
         self.budget.charge(
             path.len()
@@ -1310,7 +1423,9 @@ impl Builder {
         if is_app_path(path) {
             return ctx.app.as_ref().filter(|_| match kind {
                 CitationKind::Data => !review::is_contract(path),
-                CitationKind::MustRead => is_toml(rest) && !path.starts_with("product/contracts/"),
+                CitationKind::MustRead | CitationKind::Include => {
+                    is_toml(rest) && !path.starts_with("product/contracts/")
+                }
                 CitationKind::InheritFrom => false,
             });
         }
@@ -1351,7 +1466,7 @@ impl Builder {
                 continue;
             }
             // Root-anchored product overrides are optional until the app supplies them.
-            if !matches!(kind, CitationKind::Data)
+            if matches!(kind, CitationKind::MustRead | CitationKind::InheritFrom)
                 && reference.starts_with(".code-generation-config/product/overrides/")
                 && path.starts_with("product/overrides/")
                 && is_toml(&path)
@@ -1366,7 +1481,7 @@ impl Builder {
                     CitationKind::InheritFrom => {
                         matches!(document, Kind::Rule | Kind::FolderStructure)
                     }
-                    CitationKind::MustRead => true,
+                    CitationKind::MustRead | CitationKind::Include => true,
                     CitationKind::Data => document == Kind::Contract,
                 }
             });
@@ -1384,6 +1499,7 @@ impl Builder {
                 self.unresolved(from, &source, relation, &reference)?;
             }
         }
+        self.connect_comments(ctx, watch, roots)?;
         let mut rules = BTreeMap::<_, Vec<_>>::new();
         for i in self.arch.graph.node_indices() {
             let n = &self.arch.graph[i];
@@ -1402,25 +1518,15 @@ impl Builder {
         for i in self.arch.graph.node_indices() {
             check_cancelled()?;
             let n = &self.arch.graph[i];
-            let row = n.kind == Kind::ChecklistRow;
-            if !row && n.kind != Kind::Template {
+            if n.kind != Kind::Template {
                 continue;
             }
-            let name = if row || n.category.is_empty() {
+            let name = if n.category.is_empty() {
                 &n.id
             } else {
                 &n.category
             };
-            // Categories may select templates, but only a local ID can shadow a shared ID.
-            let mut matched = rules.get(&(n.target.clone(), name.clone()));
-            if row && n.target != ARBITER && self.arch.cross_rule_ids.contains(name) {
-                let local_id = matched
-                    .is_some_and(|indices| indices.iter().any(|&j| self.arch.graph[j].id == *name));
-                if !local_id {
-                    matched = rules.get(&(ARBITER.to_owned(), name.clone()));
-                }
-            }
-            let Some(matched) = matched else {
+            let Some(matched) = rules.get(&(n.target.clone(), name.clone())) else {
                 continue;
             };
             let mut prev = None;
@@ -1431,22 +1537,7 @@ impl Builder {
                 prev = Some(j);
                 let rule = &self.arch.graph[j];
                 let dest = &self.arch.graph[i];
-                if row {
-                    let shared = rule.target != dest.target;
-                    if rule.id != dest.id
-                        || shared && !rule.binds.is_empty() && !rule.binds.contains(&dest.target)
-                    {
-                        continue;
-                    }
-                    let category = rule.category.clone();
-                    if !shared && rule.summary == rule.id && !dest.summary.is_empty() {
-                        let summary = dest.summary.clone();
-                        self.budget.charge(summary.len())?;
-                        self.arch.graph[j].summary = summary;
-                    }
-                    self.budget.charge(category.len())?;
-                    self.arch.graph[i].category = category;
-                } else if !rule.shares_scope_with(dest)
+                if !rule.shares_scope_with(dest)
                     || (!rule.layer.is_empty()
                         && !dest.layer.is_empty()
                         && rule.layer != dest.layer)

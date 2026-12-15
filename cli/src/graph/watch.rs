@@ -99,6 +99,10 @@ impl Watch {
         Ok(())
     }
 
+    pub(super) fn tracked_directory(&self, root: &QueryRoot, path: &str) -> bool {
+        self.directories.contains(&root.path().join(path))
+    }
+
     pub(super) fn directory(&mut self, root: &QueryRoot, path: &str) -> Result<Option<Dir>> {
         let mut dir = root.dir.try_clone()?;
         for part in path_components(path) {

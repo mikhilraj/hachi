@@ -737,6 +737,275 @@ fn contract_impact_keeps_reader_ownership_advisory_after_an_inferred_producer() 
     );
 }
 
+fn template_neighbors(cache: &GraphCache, repo: &Path, path: &str) -> BTreeSet<String> {
+    let filter = ImpactFilter {
+        paths: &[path],
+        ..Default::default()
+    };
+    // The full set of readers of a shared template exceeds one MCP response.
+    let max = 512 * 1024;
+    let impact = bounded(cache.impact(repo, &filter, 1, max).unwrap(), max);
+    assert_eq!(impact["budget"]["truncated"], false);
+    assert_eq!(impact["warnings"], json!([]));
+    impact["declared_impacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["kind"] == "template" && item["depth"] == 1 && item["provenance"] == "Declared"
+        })
+        .map(|item| item["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn library_comment_templates_have_bidirectional_declared_impact() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("examples/library");
+    let cache = GraphCache::default();
+    let shared = "_cross_target/comment-structures/_stakeholder_metadata.toml";
+    let class = "kotlin-app/comment-structures/composition_root/class.toml";
+    let app = "kotlin-app/code-structures/kotlin/composition_root/_template/application.toml";
+    let readers = template_neighbors(&cache, &repo, shared);
+    assert_eq!(readers.len(), 681);
+    assert!(readers.contains(class));
+    let neighbors = template_neighbors(&cache, &repo, class);
+    assert!(neighbors.contains(shared));
+    assert!(neighbors.contains(app));
+    assert_eq!(
+        template_neighbors(&cache, &repo, app),
+        ["file", "class", "method"]
+            .map(|name| format!("kotlin-app/comment-structures/composition_root/{name}.toml"))
+            .into()
+    );
+
+    let graph = cache.snapshot(&repo).unwrap();
+    let mut sources = BTreeSet::new();
+    for edge in graph.graph.edge_references() {
+        let source = &graph.graph[edge.source()];
+        let dest = &graph.graph[edge.target()];
+        if source.path.contains("/code-structures/") && dest.path.contains("/comment-structures/") {
+            assert_eq!(edge.weight().provenance, Declared);
+            assert_eq!(edge.weight().relation, Relation::MustRead);
+            sources.insert(&source.path);
+        }
+    }
+    assert_eq!(sources.len(), 308);
+}
+
+#[test]
+fn include_sections_resolve_relative_and_anchored_paths_and_report_invalid_entries() {
+    let repo = Repo::backend_and_app();
+    let cache = GraphCache::default();
+    let source = "app/comment-structures/group/class.toml";
+    let shared = "_cross_target/comment-structures/shared.toml";
+    let local = "app/comment-structures/part.toml";
+    let body = format!(
+        r#"
+[[sections]]
+type = "include"
+path = "../part.toml"
+[[sections]]
+type = "text"
+path = "ignored.toml"
+[[nested.sections]]
+type = "include"
+path = ".code-generation-config/stack/{shared}"
+"#
+    );
+    repo.write(&format!("stack/{source}"), &body);
+    for path in [shared, local] {
+        repo.write(&format!("stack/{path}"), "");
+    }
+    assert_eq!(
+        template_neighbors(&cache, &repo.0, source),
+        [shared.into(), local.into()].into()
+    );
+    for path in [shared, local] {
+        assert!(template_neighbors(&cache, &repo.0, path).contains(source));
+    }
+
+    repo.write(
+        &format!("stack/{source}"),
+        &format!(
+            r#"{body}
+[[sections]]
+type = "include"
+path = "absent.toml"
+[[sections]]
+type = "include"
+[[sections]]
+type = "include"
+path = 7
+[[sections]]
+type = "include"
+path = " "
+[[sections]]
+type = "include"
+path = "../group/"
+"#
+        ),
+    );
+    let path = format!(".code-generation-config/stack/{source}");
+    let review = bounded(
+        cache.check_file(&repo.0, &path, DEFAULT_BYTES).unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(review["findings"][0]["code"], "unresolved_rule");
+    let warnings = review["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 5);
+    for problem in [
+        "absent.toml",
+        "sections[3]",
+        "sections[4]",
+        "sections[5]",
+        "../group/",
+    ] {
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.as_str().unwrap().contains(problem)),
+            "{review}"
+        );
+    }
+}
+
+#[test]
+fn comment_references_select_elements_and_prefer_direct_folders_to_mirrors() {
+    let repo = Repo::backend_and_app();
+    let cache = GraphCache::default();
+    let code = "app/code-structures/kotlin/shared/_template/domain/item.toml";
+    let mirror = "app/comment-structures/shared/_template/domain/item";
+    let direct = "app/comment-structures/domain/item";
+    let path = format!(".code-generation-config/stack/{code}");
+    let review = || {
+        bounded(
+            cache.check_file(&repo.0, &path, DEFAULT_BYTES).unwrap(),
+            DEFAULT_BYTES,
+        )
+    };
+    let body = "[documentation]\ncomment_structure_ref='comment-structures/domain/item/'\nelements=['file','class']";
+    repo.write(&format!("stack/{code}"), body);
+    let missing = review();
+    assert_eq!(missing["findings"][0]["code"], "unresolved_rule");
+    assert!(
+        missing["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("comment_structure_ref comment-structures/domain/item/")
+    );
+    for folder in [mirror, direct] {
+        let file = format!("{folder}/file.toml");
+        let class = format!("{folder}/class.toml");
+        repo.write(&format!("stack/{file}"), "");
+        let missing = review();
+        assert_eq!(missing["findings"][0]["code"], "unresolved_rule");
+        assert!(missing["warnings"][0].as_str().unwrap().contains(&class));
+        assert_eq!(missing["warnings"].as_array().unwrap().len(), 1);
+        repo.write(&format!("stack/{class}"), "");
+        repo.write(&format!("stack/{folder}/other.toml"), "");
+        assert_eq!(
+            template_neighbors(&cache, &repo.0, code),
+            [file.clone(), class.clone()].into()
+        );
+        for element in [file, class] {
+            assert!(template_neighbors(&cache, &repo.0, &element).contains(code));
+        }
+    }
+    repo.write(
+        &format!("stack/{code}"),
+        &format!("[template]\ncomment_structure_ref='.code-generation-config/stack/{mirror}/'"),
+    );
+    repo.write(&format!("stack/{mirror}/nested/deeper.toml"), "");
+    assert_eq!(
+        template_neighbors(&cache, &repo.0, code),
+        ["class", "file", "other"]
+            .map(|name| format!("{mirror}/{name}.toml"))
+            .into()
+    );
+}
+
+#[test]
+fn checklist_folders_use_path_membership_explicit_id_precedence_and_shared_bindings() {
+    let repo = Repo::backend_and_app();
+    let checklist = "product/compliance/app.md";
+    repo.write(
+        checklist,
+        "| Rule ID | Test |
+|---|---|
+| conventions (group) | Local members |
+| audit | Shared members |
+| priority | Explicit ID |
+| hidden | Inactive members |",
+    );
+    for (path, meta) in [
+        (
+            "stack/app/design-rules/outer/conventions/a.toml",
+            "category='other'",
+        ),
+        (
+            "stack/app/design-rules/outer/conventions/nested/b.toml",
+            "rule_id='b-id'",
+        ),
+        (
+            "product/overrides/app/design-rules/conventions/c.toml",
+            "rule_id='c-id'",
+        ),
+        (
+            "stack/app/design-rules/unrelated.toml",
+            "category='conventions'",
+        ),
+        ("stack/app/design-rules/priority/shadowed.toml", ""),
+        (
+            "stack/_cross_target/design-rules/policy.toml",
+            "rule_id='priority'",
+        ),
+        (
+            "stack/_cross_target/design-rules/audit/visible.toml",
+            "binds=['app']",
+        ),
+        (
+            "stack/_cross_target/design-rules/audit/backend.toml",
+            "binds=['rust-backend']",
+        ),
+        (
+            "stack/_cross_target/design-rules/hidden/inactive.toml",
+            "binds=['inactive']",
+        ),
+    ] {
+        repo.write(path, &format!("[metadata]\n{meta}"));
+    }
+    let cache = GraphCache::default();
+    let filter = ImpactFilter {
+        paths: &[checklist],
+        ..Default::default()
+    };
+    let impact = bounded(
+        cache.impact(&repo.0, &filter, 1, DEFAULT_BYTES).unwrap(),
+        DEFAULT_BYTES,
+    );
+    assert_eq!(
+        impact["affected_rules"],
+        json!([
+            {"path":"_cross_target/design-rules/audit/visible.toml","provenance":"Derived"},
+            {"path":"_cross_target/design-rules/policy.toml","provenance":"Derived"},
+            {"path":"app/design-rules/outer/conventions/a.toml","provenance":"Derived"},
+            {"path":"app/design-rules/outer/conventions/nested/b.toml","provenance":"Derived"},
+            {"path":"product/overrides/app/design-rules/conventions/c.toml","provenance":"Derived"}
+        ])
+    );
+    assert_eq!(
+        cache
+            .snapshot(&repo.0)
+            .unwrap()
+            .target_resource("app")
+            .unwrap()["compliance_count"],
+        3
+    );
+}
+
 fn assert_document_citations(text: &str, expected: &[&str], unresolved: usize) {
     for folder in [
         "design-rules",
