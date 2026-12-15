@@ -2681,6 +2681,17 @@ internal class SdkAccessTest {
         return ProjectionType(name, kind, arguments, nullable)
     }
 
+    private fun org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS.castType(
+        types: FeatureTypes,
+    ): ProjectionType? {
+        val target = declaredType(right, types) ?: return null
+        return when (operationReference.text) {
+            "as" -> target
+            "as?" -> target.copy(nullable = true)
+            else -> null
+        }
+    }
+
     // Built-in signed arithmetic widens at least to Int, including unary +/-.
     private val numbers = listOf("kotlin.Byte", "kotlin.Short", "kotlin.Int", "kotlin.Long",
         "kotlin.Float", "kotlin.Double")
@@ -2833,6 +2844,9 @@ internal class SdkAccessTest {
             ?.selectorExpression ?: value
         val inferred = when {
             literal != null -> ProjectionType("kotlin.$literal")
+            value is org.jetbrains.kotlin.psi.KtIsExpression -> ProjectionType("kotlin.Boolean")
+            value is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS ->
+                value.castType(types)?.takeIf { it.name == "kotlin.Boolean" }
             value is org.jetbrains.kotlin.psi.KtBlockExpression ->
                 infer(value.statements.lastOrNull())
             value is org.jetbrains.kotlin.psi.KtIfExpression ||
@@ -3694,7 +3708,7 @@ internal class SdkAccessTest {
 
     private fun org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS.requiresNonNull(
         types: FeatureTypes,
-    ) = operationReference.text == "as" && declaredType(right, types)?.nullable == false
+    ) = castType(types)?.nullable == false
 
     private fun storedReceiver(
         expression: org.jetbrains.kotlin.psi.KtExpression,
@@ -4018,7 +4032,11 @@ internal class SdkAccessTest {
         if (target == noReceiver) {
             // An untyped mutable initializer with no surviving value cannot establish
             // a receiver type by eliminating its arm from a surrounding selection.
-            if (mutableLocal && declared == null && initializer == field.initializer) return direct
+            if (mutableLocal && declared == null && initializer == field.initializer) {
+                val cast = initializer.unwrapped()
+                    as? org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS
+                if (cast?.castType(types)?.nullable != true) return direct
+            }
             return noReceiver
         }
         // Rebase each stable alias separately. Fresh results belong to this field,
@@ -4560,17 +4578,24 @@ internal class SdkAccessTest {
                 if (!binding.isLocal) return null
                 for (write in types.assignments[binding.name].orEmpty()) {
                     val ref = write.assignedName ?: continue
-                    if (ref.receiver == null && types.valueBinding(ref) == binding) return null
+                    if (ref.receiver != null || types.valueBinding(ref) != binding) continue
+                    // A later write can precede this subject only on a shared back edge.
+                    if (!evaluatedBefore(subject, write)) return null
+                    val sharedLoop = subject.parents.any {
+                        it is org.jetbrains.kotlin.psi.KtLoopExpression &&
+                            it.textRange.contains(write.textRange) &&
+                            it.repeats(subject) && it.repeats(write)
+                    }
+                    if (sharedLoop) return null
                 }
             }
             binding.initializer?.unwrapped()
         } else subject
-        val cast = source as? org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS
         val type = when {
             reference != null -> declaredType(reference, types)
-            cast != null -> declaredType(cast.right, types)
-            source is org.jetbrains.kotlin.psi.KtIsExpression -> ProjectionType("kotlin.Boolean")
-            source is org.jetbrains.kotlin.psi.KtNameReferenceExpression ||
+            source is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS ||
+                source is org.jetbrains.kotlin.psi.KtIsExpression ||
+                source is org.jetbrains.kotlin.psi.KtNameReferenceExpression ||
                 source is org.jetbrains.kotlin.psi.KtUnaryExpression ||
                 source is org.jetbrains.kotlin.psi.KtBinaryExpression ||
                 source is org.jetbrains.kotlin.psi.KtConstantExpression -> inferType(source, types)
@@ -4580,8 +4605,7 @@ internal class SdkAccessTest {
         val literals = entries.filter { it.guard == null }.flatMap { it.conditions.toList() }
             .filterIsInstance<org.jetbrains.kotlin.psi.KtWhenConditionWithExpression>()
             .map { it.expression?.unwrapped()?.text }
-        val nullable = type.nullable || cast?.operationReference?.text == "as?"
-        return "true" in literals && "false" in literals && (!nullable || "null" in literals)
+        return "true" in literals && "false" in literals && (!type.nullable || "null" in literals)
     }
 
     private sealed interface Completion {
@@ -4630,20 +4654,29 @@ internal class SdkAccessTest {
     private fun thrownType(
         result: org.jetbrains.kotlin.psi.KtExpression?,
         types: FeatureTypes,
+        verifyConstructor: Boolean = false,
     ): String? {
-        if (result !is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS) {
-            return inferType(result, types)?.name
+        val source = result?.unwrapped() ?: return null
+        if (source is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS) {
+            val target = source.castType(types) ?: return null
+            if (target.nullable || target.arguments.isNotEmpty()) return null
+            return thrownType(source.left, types, verifyConstructor = true)?.takeIf {
+                it.exceptionIdentity() == target.name.exceptionIdentity()
+            }
         }
-        if (result.operationReference.text != "as") return null
-        val target = declaredType(result.right, types) ?: return null
-        if (target.nullable || target.arguments.isNotEmpty()) return null
-        val source = result.left.unwrapped()
+        if (!verifyConstructor) return inferType(source, types)?.name
+        if (source is org.jetbrains.kotlin.psi.KtNameReferenceExpression) {
+            val alias = types.valueBinding(source) as? org.jetbrains.kotlin.psi.KtProperty
+                ?: return null
+            if (!alias.isLocal || alias.isVar) return null
+            val value = alias.initializer ?: return null
+            if (value.textRange.endOffset > source.textOffset) return null
+            return thrownType(value, types, verifyConstructor = true)
+        }
         val selector = (source as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression)
             ?.selectorExpression ?: source
         val call = selector as? org.jetbrains.kotlin.psi.KtCallExpression ?: return null
-        return types.constructionType(call, allowStandard = true)?.takeIf {
-            it.exceptionIdentity() == target.name.exceptionIdentity()
-        }
+        return types.constructionType(call, allowStandard = true)
     }
 
     // Keep each thrown result with the assignments on its producing branch.
@@ -7660,6 +7693,82 @@ internal class SdkAccessTest {
         expectAllowed(allowed(file, source.replace("[0]", "")), body)
         if (guarded) assertFalse(allowed(file, source), body)
         else expectAllowed(allowed(file, source), body)
+    }
+
+    @Test
+    fun `given a nullable cast initializer when selecting a holder then null drops out`() {
+        val write = "x?.selected = model.uiState.value; println(a.selected.items[0])"
+        val read = "a.selected = model.uiState.value; println(x?.selected?.items!![0])"
+        for (cast in listOf("null as Holder?", "null as? Holder")) {
+            val start = "var missing = $cast"
+            for (choice in listOf(
+                "if (b) a else missing", "when (b) { true -> a; else -> missing }", "missing ?: a",
+            )) {
+                checkReceiverRead("$start; val x = $choice; $write")
+                checkReceiverRead("$start; val x = $choice; $read")
+            }
+            checkReceiverRead("$start; val x = if (b) Holder(other) else missing; $write",
+                guarded = false)
+        }
+        checkReceiverRead("var missing = null; val x = if (b) a else missing; $write",
+            guarded = false)
+    }
+
+    @Test
+    fun `given an aliased error when cast repeatedly then only its handler sees the write`() {
+        val start = "a.selected = model.uiState.value; var h = Holder(other); " +
+            "val problem: kotlin.Error = kotlin.Error()"
+        val read = "println(h.selected.items[0])"
+        fun throwing(error: String) = "$start; try { throw if (b) { h = Holder(other); " +
+            "kotlin.Exception() } else { h = a; $error } }"
+        for (error in listOf(
+            "problem as kotlin.Error",
+            "(kotlin.Error() as kotlin.Error) as kotlin.Error",
+        )) {
+            val body = throwing(error)
+            checkReceiverRead("$body catch (e: kotlin.Exception) { $read } catch (t: Throwable) {}",
+                guarded = false)
+            checkReceiverRead("$body catch (e: kotlin.Error) { $read } catch (t: Throwable) {}")
+        }
+        for (unknown in listOf(
+            "(unknown() as kotlin.Error) as kotlin.Error",
+            "val failure = unknown(); failure as kotlin.Error",
+        )) {
+            checkReceiverRead(throwing(unknown) +
+                " catch (e: kotlin.Exception) { $read } catch (t: Throwable) {}")
+        }
+    }
+
+    @Test
+    fun `given a mutable Boolean when written later then earlier coverage is preserved`() {
+        val start = "a.selected = model.uiState.value; var flag = b; val h: Holder"
+        val branch = "when (flag) { true -> h = a; false -> h = a }"
+        val read = "println(h.selected.items[0])"
+        for (later in listOf("flag = c", "flag = !flag", "while (flag) { flag = false }")) {
+            checkReceiverRead("$start; $branch; $read; $later; println(flag)")
+            val fresh = branch.replace("h = a", "h = Holder(other)")
+            checkReceiverRead("$start; $fresh; $read; $later; println(flag)", guarded = false)
+        }
+        checkReceiverRead("$start; if (c) { var flag = c; flag = b }; $branch; flag = c; $read")
+    }
+
+    @Test
+    fun `given Boolean aliases when matching literals then casts preserve nullability`() {
+        val start = "a.selected = model.uiState.value; val h: Holder"
+        val branch = "when (flag) { true -> h = a; false -> h = a }"
+        val read = "println(h.selected.items[0])"
+        for (value in listOf("maybe is Boolean", "b as Boolean")) {
+            val alias = "val raw = $value; val flag = raw"
+            checkReceiverRead("$start; $alias; $branch; $read")
+            val fresh = branch.replace("h = a", "h = Holder(other)")
+            checkReceiverRead("$start; $alias; $fresh; $read", guarded = false)
+        }
+        for (value in listOf("maybe as Boolean?", "maybe as? Boolean")) {
+            val alias = "val raw = $value; val copy = raw; val flag = copy"
+            checkReceiverRead("$start; $alias; " +
+                "when (flag) { true, false -> h = a; null -> return }; $read")
+            checkReceiverRead("$start; $alias; when (flag) { true, false -> return }; h = a; $read")
+        }
     }
 
     @Test
