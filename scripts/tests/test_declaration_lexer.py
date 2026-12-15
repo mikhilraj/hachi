@@ -2067,6 +2067,18 @@ import type {{ Remote as Imported }} from "./example-0";"""
                     "export interface Remote {} export type MissingType = string;", code), "")
                 self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "MissingType")])
 
+    def test_typescript_local_exports_validate_the_original_name(self):
+        for clause in ("MissingType", "MissingType as Api", "MissingType as default"):
+            with self.subTest(clause=clause):
+                code = f"""export {{ {clause}, Local as Public, Imported, Factory }};
+interface Local {{}}
+function Factory() {{}}
+import {{ Remote as Imported }} from "./example-0";"""
+                findings, _ = self.scan_targets("typescript", "source", (), (
+                    "export class Remote {} export class MissingType {}", code), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "MissingType", "export")])
+
     def test_typescript_erased_candidates_disagree_with_runtime_exports(self):
         provider = "export function fn() {} export class Base { read() {} }"
         for other in ('export type { fn, Base } from "./example-0";',
@@ -2100,6 +2112,38 @@ type Query = typeof Good.run;"""
                 self.assertEqual(stats["k2_checked"], 3)
                 self.assertCountEqual([(f["kind"], f["name"]) for f in findings],
                                       [("K1", "Registry.Absent"), ("K2", "Bad")])
+
+    def test_typescript_class_members_preserve_instance_and_static_methods(self):
+        for registry in ("const Registry = { Parent: class { read() {} static run() {} } };",
+                         "class Registry { static Parent = class Inner { read() {} static run() {} }; }"):
+            with self.subTest(registry=registry):
+                code = registry + """
+interface Spec { read(): void; }
+class Good extends Registry.Parent implements Spec {}
+class Direct implements Spec { read = Registry.Parent.run; }
+class Inherited implements Spec { read = Good.run; }
+class Bad implements Spec { read = Registry.Parent.read; }
+type Query = typeof Registry.Parent.run | typeof Good.run | typeof Registry.Parent.read;"""
+                findings, stats = self.scan_targets("typescript", "source", (), (code,), "")
+                self.assertEqual(stats["k2_checked"], 4)
+                self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                      [("K1", "Registry.Parent.read", "typeof"),
+                                       ("K2", "read", "Bad conforms to Spec")])
+
+    def test_typescript_superclasses_follow_inherited_static_aliases_until_overridden(self):
+        code = """interface Spec { read(): void; }
+class Base { read() {} static run() {} }
+class Other {}
+class Owner { static Parent = Base; }
+class Registry extends Owner {}
+class Override extends Registry { static Parent = Other; }
+class Good extends Registry.Parent implements Spec {}
+class Bad extends Override.Parent implements Spec {}
+type Query = typeof Registry.Parent | typeof Good.run | typeof Bad.run;"""
+        findings, stats = self.scan_targets("typescript", "source", (), (code,), "")
+        self.assertEqual(stats["k2_checked"], 2)
+        self.assertCountEqual([(f["kind"], f["name"]) for f in findings],
+                              [("K1", "Bad.run"), ("K2", "Bad")])
 
     def test_typescript_assigned_class_expressions_expose_only_static_members(self):
         for name in ("Inner", "inner", ""):
@@ -2135,6 +2179,21 @@ type Query = typeof Holder.read;"""
                         findings, _ = self.scan_targets("typescript", "source", (), (*order, code), "")
                         bad = "1" in other and module != f"example-{order.index(namespace)}"
                         self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K2", "read")] if bad else [])
+
+    def test_typescript_type_only_namespace_members_disagree_with_callable_providers(self):
+        provider = "export namespace Api { export function Run() {} }"
+        for member in ("export type Run = number;", "export interface Run {}", "export function Run() {}"):
+            other = f"export namespace Api {{ export const tag = 0; {member} }}"
+            for module in ("example-0", "example-1", "generated"):
+                with self.subTest(member=member, module=module):
+                    code = f'import {{ Api }} from "./{module}";' + """
+interface Spec { read(): void; }
+class Reader implements Spec { read = Api.Run; }"""
+                    findings, stats = self.scan_targets("typescript", "source", (), (provider, other, code), "")
+                    self.assertEqual(stats["k2_checked"], 1)
+                    valid = module == "example-0" or "function" in member
+                    self.assertEqual([(f["kind"], f["name"]) for f in findings],
+                                     [] if valid else [("K2", "read")])
 
     def test_typescript_call_signatures_agree_per_inherited_reference(self):
         good = "export interface Base { (): void; }"
@@ -2311,6 +2370,25 @@ Param();"""
                 findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
                 self.assertEqual([(f["name"], f["line"]) for f in findings], [("Factory", 8), ("Param", 9)])
 
+    def test_typescript_numeric_and_decorated_methods_isolate_parameters_and_vars(self):
+        for head in ("0", "static 1", "@dec run", "@lib.dec(1) static run"):
+            with self.subTest(head=head):
+                code = f"""function fn() {{}}
+interface Spec {{ read(): void; }}
+class Host {{
+    {head}(Param) {{
+        var fn = 0, Factory = () => Param();
+        Factory();
+    }}
+}}
+class Good implements Spec {{ read = fn; }}
+Factory();
+Param();"""
+                findings, stats = self.scan_targets("typescript", "source", (), (code,), "")
+                self.assertEqual(stats["k2_checked"], 1)
+                self.assertEqual([(f["kind"], f["name"], f["line"]) for f in findings],
+                                 [("K1", "Factory", 11), ("K1", "Param", 12)])
+
     def test_typescript_loop_head_bindings_end_with_the_statement(self):
         for header in ("const fn of [0]", "let fn = 0; fn < 1; fn++", "const fn in obj"):
             with self.subTest(header=header):
@@ -2334,6 +2412,25 @@ for (var Shared of []) {{}} Shared();"""
             with self.subTest(body=body):
                 code = f"for (const Factory of []) {body} Factory();"
                 self.assertEqual(check_config._decl_type_uses(code, "typescript"), [("Factory", 0, "call")])
+
+    def test_typescript_loop_declarators_continue_after_keyword_properties(self):
+        for access in (".of", ".in", "?.of", "?.in"):
+            with self.subTest(access=access):
+                code = f"""const obj = {{ of: 1, in: 1 }};
+for (let i = obj{access}, Factory = () => 1; i; --i) {{
+    Factory();
+}}
+Factory();"""
+                self.assertEqual(check_config._decl_type_uses(code, "typescript"), [("Factory", 4, "call")])
+
+    def test_typescript_do_while_terminator_keeps_else_inside_the_loop(self):
+        for terminator in (";", ""):
+            with self.subTest(terminator=terminator):
+                code = f"""for (const Factory of [() => 1])
+    if (false) do Factory(); while (false){terminator}
+    else Factory();
+Factory();"""
+                self.assertEqual(check_config._decl_type_uses(code, "typescript"), [("Factory", 3, "call")])
 
     def test_typescript_catch_parameters_shadow_only_in_the_handler(self):
         for annotation in ("", ": any"):
@@ -2381,6 +2478,25 @@ type Query = typeof Rest.read | typeof Rest.extra | typeof Rest.removed.run;"""
         self.assertEqual(stats["k2_checked"], 3)
         self.assertCountEqual([(f["kind"], f["name"]) for f in findings],
                               [("K1", "Rest.extra"), ("K1", "Rest.removed.run"), ("K2", "read")])
+
+    def test_typescript_object_rest_follows_source_aliases_and_excludes_selected_keys(self):
+        for source in ("Original", "Alias"):
+            with self.subTest(source=source):
+                code = f"""const Original = {{
+    extra: 1, read() {{}}, removed: {{ run() {{}} }}, nested: {{ run() {{}} }}
+}};
+const Alias = Original;
+const {{ extra, removed: taken, ...Rest }} = {source};
+interface Spec {{ read(): void; }}
+class Good implements Spec {{ read = Rest.read; }}
+class Nested implements Spec {{ read = Rest.nested.run; }}
+class Bad implements Spec {{ read = Rest.removed.run; }}
+type Query = typeof Rest.read | typeof Rest.extra | typeof Rest.removed.run | typeof Rest.absent;"""
+                findings, stats = self.scan_targets("typescript", "source", (), (code,), "")
+                self.assertEqual(stats["k2_checked"], 3)
+                self.assertCountEqual([(f["kind"], f["name"]) for f in findings],
+                                      [("K1", "Rest.extra"), ("K1", "Rest.removed.run"),
+                                       ("K1", "Rest.absent"), ("K2", "read")])
 
     def test_typescript_computed_generics_end_with_their_method(self):
         code = """const Holder = { ["read"]<Value>(value: Value) { return value; } };
@@ -2705,6 +2821,39 @@ delayed()
 Later.Path()"""
         self.assertEqual(check_config._decl_type_uses(code, "python"),
                          [("Factory", 3, "ctor"), ("Later", 11, "receiver")])
+
+    def test_python_nested_globals_take_effect_at_the_call_or_class_suite(self):
+        for suite, call in (("def change():", "change()"), ("class Change:", "pass")):
+            with self.subTest(suite=suite):
+                code = f"""import pathlib as Fault
+def outer():
+    {suite}
+        global Factory, Fault
+        def Factory(): pass
+        try: 1 / 0
+        except Exception as Fault: pass
+    {call}
+    Factory()
+    Fault.Path()
+Factory()
+Fault.Path()
+outer()
+Factory()
+Fault.Path()"""
+                findings, _ = self.scan_targets("python", "source", (), (code,), "")
+                self.assertEqual([(f["name"], f["line"]) for f in findings],
+                                 [("Fault", 11), ("Factory", 12), ("Fault", 16)])
+        code = """import pathlib as Paths
+def outer(Paths):
+    def wipe():
+        global Paths
+        del Paths
+    wipe()
+    Paths.Path()
+Paths.Path()
+outer(Paths)
+Paths.Path()"""
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [("Paths", 9, "receiver")])
 
     @unittest.skipUnless(sys.version_info >= (3, 12), "requires generic declaration syntax")
     def test_python_generic_parameters_are_local_to_the_declaration(self):
