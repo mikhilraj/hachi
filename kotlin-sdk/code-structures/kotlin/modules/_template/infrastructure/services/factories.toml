@@ -283,8 +283,8 @@ import {project_package}.sdk.lending.infrastructure.models.config.NotificationCh
  * - The lending notification adapter, when the core reports an approval request or a desk digest
  *
  * Related Types:
- * - NotificationChannelConfig, Notification and PendingIntent
- * - NotificationCompat.Builder
+ * - NotificationChannelConfig supplies the channel names used with NotificationCompat.Builder and
+ *   PendingIntent.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -348,8 +348,7 @@ internal object LocalNotificationFactory {
      * Testing Support: Robolectric asserts the channel id, the extra and a stable identifier.
      *
      * Related:
-     * - createDigest and NotificationChannelConfig
-     * - PendingIntent
+     * - createDigest uses the same NotificationChannelConfig with a distinct PendingIntent.
      *
      * Examples:
      * val notification = LocalNotificationFactory.createApproval(
@@ -430,8 +429,7 @@ internal object LocalNotificationFactory {
      * Testing Support: Robolectric asserts the channel id, the badge count and the extra.
      *
      * Related:
-     * - createApproval and NotificationChannelConfig
-     * - PendingIntent
+     * - createApproval builds a separate PendingIntent using the same channel configuration.
      *
      * Examples:
      * val digest = LocalNotificationFactory.createDigest(
@@ -499,7 +497,8 @@ so only the factory creates one and a host can never assemble a graph by hand. T
 the bundle until it invokes the main-thread overlay teardown at release.
 
 ## Provides
-- DeviceComponents: the callback controller, capture contract, screening relay and overlay service
+- DeviceComponents: the callback controller, capture contract, screening relay, overlay service
+  and matching teardown callback
 
 ## Related Files
 - The factory that builds it: services/factories/DeviceFactory.kt
@@ -536,13 +535,15 @@ import {project_package}.sdk.shared.gate.domain.interfaces.technicalcontracts.Ca
  * The runtime bundle holds services, capture control and overlay teardown.
  *
  * Purpose: The result of DeviceFactory.create. Only the overlay service goes to the surface
- * factory. All services hide their adapters, so :sdk:runtime and
- * :sdk:kiosk:api never name an adapter, a platform object or the registry, and the constructor is
- * @{Project}InternalApi, so only the factory inside :sdk:kiosk:infrastructure can create one. The
- * closeOverlay callback releases the exact hosts those services use.
+ * factory. All services hide their adapters, so :sdk:runtime and :sdk:kiosk:api never name an
+ * adapter, a platform object or the registry, and the constructor is @{Project}InternalApi, so
+ * only the factory inside :sdk:kiosk:infrastructure can create one. The closeOverlay callback
+ * releases the exact hosts those services use. The graph can therefore close a window even if
+ * startup fails after construction. Capture control and screening remain available to their
+ * respective callers without exposing the underlying platform services to the host.
  *
  * Implements:
- * - No interface: a final holder class
+ * - This final class groups service references and implements no additional interface.
  *
  * Responsibilities:
  * - Expose the controller, relay and overlay as services and capture via the shared contract
@@ -617,7 +618,7 @@ watch flag before native creation. create reuses both when building the core-dep
 The per-render overlay and per-entry text-input delegates read the live accessibility service.
 installComponents and detachComponents fill and clear DeviceComponentRegistry for ComponentsPhase.
 The file names no business rule: every decision belongs to the core or to the domain services the
-factory constructs.
+factory constructs. The runtime receives those services through a single component bundle.
 
 ## Provides
 - Construction of all internal kiosk adapters and application services behind one boundary
@@ -804,7 +805,7 @@ public object DeviceFactory {
      *
      * Error Handling: Null is the only failure signal; the adapters map it to Unavailable.
      *
-     * Performance: One volatile read.
+     * Performance: One volatile read with no service lookup or allocation.
      *
      * Visibility: Public and @{Project}InternalApi: the runtime wiring calls it, hosts cannot.
      *
@@ -887,12 +888,13 @@ public object DeviceFactory {
      * Testing Support: Robolectric asserts one rebind request per install without a listener.
      *
      * Related:
-     * - detachComponents and DeviceComponentRegistry.install
-     * - ComponentsPhase
+     * - ComponentsPhase uses DeviceComponentRegistry.install and pairs this operation with
+     *   detachComponents.
      *
      * Examples:
      * DeviceFactory.installComponents(readyRelay, sdkScope, context)
-     * check(DeviceComponentRegistry.service != null)
+     * val installed = DeviceComponentRegistry.service
+     * check(installed != null)
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -956,8 +958,7 @@ public object DeviceFactory {
      * Testing Support: Robolectric resets twice and asserts every slot and observer is gone.
      *
      * Related:
-     * - installComponents and DeviceComponentRegistry.reset
-     * - ComponentsPhase
+     * - ComponentsPhase pairs installComponents with the reset of DeviceComponentRegistry.
      *
      * Examples:
      * // ComponentsPhase.detachAll, before the core closes:
@@ -1239,7 +1240,8 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ki
 import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreConfig
 import {project_package}.sdk.shared.observability.domain.LogSinkContract
 
-/** The sole native construction site. Threading: both calls run on the startup worker. */
+/** The sole native construction site.
+ * Threading: Both calls run on the startup worker before the runtime publishes the graph. */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public object UniffiCoreFactory {
@@ -1367,38 +1369,212 @@ private class ConsentOrder(private val eventRelay: AgentEventSinkContract) {
 note = """
 Signatures and handoff for the generated module factories. {AccessHandlers} stands for the
 entry application handlers shared with its surface factory. Their signatures use application
-and kernel types only. Bind settingsTarget to permissionWatch::settingsTarget, where
-permissionWatch is the same service that implements PermissionGateContract. Inject
+and kernel types only. Bind permissions and settingsTarget to PermissionWatchService,
+grantConsent and withdrawConsent to ConsentService. Use the instances exposed through
+PermissionGateContract and ConsentGateContract. Inject
 SettingsIntentAdapter as SettingsIntentContract. Keep both domain contracts out of api.
 The separate buildIntent function is a reference to the internal SettingsIntentFactory.create.
 It takes the caller's context per invocation and never captures the graph context. Follow
-permissions-and-consent.toml [settings] for role requests, package scope and platform failures.
+permissions-and-consent.toml [settings] for role requests, listener details and failures.
 """
 example = """
-// SettingsIntentFactory.kt
+// android/sdk/entry/infrastructure/src/main/kotlin/{project_package_path}/sdk/entry/infrastructure/services/factories/SettingsIntentFactory.kt
+/*
+# SettingsIntentFactory.kt (settings builder)
+Builds the Android intent a host can launch after a successful entry settings lookup. The
+application passes a typed route and the caller supplies the application context for this
+invocation. This factory alone chooses Android constants and constructs the listener component
+for the actual installation. A role request goes through the system role manager. The other
+routes select system screens without changing any setting. The builder returns each expected
+platform refusal as a port error for the entry surface to map. It never opens a screen or keeps
+the supplied context.
+
+## Provides
+- SettingsIntentFactory.create builds a fresh settings or role intent for the host to launch.
+
+## Related Files
+- AccessFactory.kt binds the builder to the application handlers used by DefaultAccess.
+- SettingsTargetDto.kt declares the supported routes.
+
+## Architecture Layer: infrastructure. Resolves Android dependencies within the entry module only.
+## Bounded Context: entry, responsible for permission checks and access to system settings.
+## Gradle Project: :sdk:entry:infrastructure
+## Team: {team}
+
+Created_on: 9th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
 package {project_package}.sdk.entry.infrastructure.services.factories
 
 import android.content.Context
 import android.content.Intent
+import android.provider.Settings
 
 import {project_package}.sdk.entry.application.dtos.SettingsTargetDto
+import {project_package}.sdk.entry.application.dtos.SettingsTargetDto.SettingsDestination
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.models.types.results.Outcome
 
-/** Build the host's launch intent without retaining the context or opening a screen. */
+/**
+ * Builds one system request for the selected destination.
+ *
+ * Purpose: Translate a closed application destination into the exact platform request a host may
+ * launch. Android distinguishes the details of one notification listener from the general settings
+ * list. The detail request identifies the service by its manifest class and the package of the
+ * host that installed it. Overlay access instead opens the system list on every supported release.
+ * Call screening needs a role request created by the caller's role manager. Keeping these details
+ * here lets the entry application describe the requested access without carrying a platform
+ * action, a package string or a context.
+ *
+ * Implements:
+ * - No interface. AccessFactory supplies the create function directly to the entry surface
+ *   factory.
+ *
+ * Responsibilities:
+ * - Select the correct action and extras or obtain a role request from the system.
+ *
+ * Constructor Dependencies:
+ * - None. The caller passes the context and destination at invocation time.
+ *
+ * Properties:
+ * - None. Every request uses local variables and a fresh intent.
+ *
+ * Threading: Runs synchronously on the caller's thread without waiting for startup or launching an
+ * activity.
+ *
+ * Api Level: Listener detail and its component extra are available from API 30, the minimum
+ * supported release.
+ *
+ * Error Handling:
+ * - Map a missing role manager to Unavailable and a platform security refusal to Denied.
+ *
+ * Invariants:
+ * - Only the listener detail route supplies a flattened component name.
+ *
+ * Lifecycle: AccessFactory binds the function during graph construction. No request survives the
+ * call inside this object.
+ *
+ * Performance Characteristics: One destination selection with at most one role service lookup.
+ *
+ * Testing Support: Inspect the action, data and extras using a host package different from the
+ * service namespace.
+ *
+ * Usage Context:
+ * - The builder injected into DefaultAccess for a successful settings lookup.
+ *
+ * Related Types:
+ * - SettingsTargetDto defines the routes and PortError carries platform failures.
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 @OptIn({Project}InternalApi::class)
 internal object SettingsIntentFactory {
-    /** Use the supplied context for the role service or host package on this call only. */
+    /**
+     * Builds a launch request without starting an activity.
+     *
+     * Purpose: Supply the action and parameters required for the selected settings screen. Use the
+     * installed package for the listener component and the declared service class from the SDK
+     * manifest. Ask the role manager for a screening request only when the destination requires
+     * that role.
+     *
+     * Parameters:
+     * - context supplies the package name and access to the role service.
+     * - target carries the destination resolved for this permission kind.
+     *
+     * Returns: A fresh intent on success or the corresponding platform error on refusal.
+     *
+     * Exceptions:
+     * - A SecurityException becomes a typed denial for the caller.
+     *
+     * Side Effects:
+     * - Looks up the role service only for call screening.
+     *
+     * Preconditions: The caller supplies its application context and a resolved destination.
+     *
+     * Postconditions: The host retains full control over launching the result.
+     *
+     * Threading: The function finishes on the caller thread without scheduling a launch.
+     *
+     * Api Level: All actions and extras are available on API 30 and above.
+     *
+     * Cancellation: This synchronous function contains no suspension point or pending callback.
+     *
+     * Error Handling: Missing role services return Unavailable. Security refusals return Denied.
+     *
+     * Performance: One branch builds one request per successful invocation.
+     *
+     * Visibility: Internal to the infrastructure factory package through its enclosing object.
+     *
+     * Concurrency: Concurrent calls share neither their context nor their intent.
+     *
+     * Usage Context:
+     * - AccessFactory passes this function to the runtime.
+     *
+     * Testing Support: Check component flattening, empty data and both failure outcomes.
+     *
+     * Related:
+     * - SettingsDestination selects the branch for each successful lookup.
+     *
+     * Examples:
+     * - val request = SettingsIntentFactory.create(context, target)
+     * - check(request is Outcome.Ok)
+     *
+     * Created_on: 9th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun create(
         context: Context,
         target: SettingsTargetDto,
     ): Outcome<Intent, PortError> {
-        // For RoleManager.ROLE_CALL_SCREENING, obtain RoleManager from context and return
-        // its createRequestRoleIntent result. A missing service maps to PortError.Unavailable.
-        // Otherwise build Intent(target.destination), adding the package URI from
-        // context.packageName only when target.packageScoped. Map SecurityException to Denied.
-        ...
+        return try {
+            val intent = when (target.destination) {
+                SettingsDestination.ACCESSIBILITY -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                SettingsDestination.LISTENER_DETAIL -> {
+                    // Generate the manifest class name without importing the kiosk project.
+                    val listener = android.content.ComponentName(
+                        context.packageName,
+                        "{project_package}.sdk.kiosk.infrastructure.components." +
+                            "{Project}NotificationListenerService",
+                    )
+                    Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(
+                        Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
+                        listener.flattenToString(),
+                    )
+                }
+                SettingsDestination.OVERLAY_LIST ->
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+                SettingsDestination.USAGE_ACCESS -> Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                SettingsDestination.SCREENING_ROLE -> {
+                    val roles = context.getSystemService(Context.ROLE_SERVICE)
+                        as? android.app.role.RoleManager
+                        ?: return Outcome.Err(PortError.Unavailable)
+                    roles.createRequestRoleIntent(android.app.role.RoleManager.ROLE_CALL_SCREENING)
+                }
+            }
+            Outcome.Ok(intent)
+        } catch (denied: SecurityException) {
+            Outcome.Err(PortError.Denied)
+        }
     }
 }
 
@@ -1431,12 +1607,17 @@ public object AccessFactory {
     ): AccessComponents {
         // Supply the host overlay declaration to RunGateService. PermissionWatchService
         // delegates checkRun(consentGate) to runGate.check(this, consentGate).
-        val permissionGate: PermissionGateContract = ...
+        val permissionWatch = ... // Construct PermissionWatchService with probes and settings.
         // ConsentService.grantedGenerations maps valid PurposeConsent entries to generation
         // from one ordered listConsents read. Preserve read failures as PortError.
-        val consentGate: ConsentGateContract = ConsentService(core)
-        val access: {AccessHandlers} = ... // Build from these same services.
-        return AccessComponents(access, permissionGate, consentGate, SettingsIntentFactory::create)
+        val consent = ConsentService(core)
+        val access = {AccessHandlers}(
+            permissions = permissionWatch.permissions,
+            settingsTarget = permissionWatch::settingsTarget,
+            grantConsent = consent::grantConsent,
+            withdrawConsent = consent::withdrawConsent,
+        )
+        return AccessComponents(access, permissionWatch, consent, SettingsIntentFactory::create)
     }
 }
 
@@ -1608,7 +1789,8 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  * MAX_DEPTH, releases every platform node it read, and keeps only a text-free shape of the last
  * copy, so a later tap or text entry can prove it still targets the node the core saw. It returns
  * Unavailable without a connected service and chooses no action itself; the core and the
- * application service decide, and this adapter only reads and clicks.
+ * application service decide, and this adapter only reads and clicks. A subsequent operation must
+ * resolve its target against the live window again before it can act on the recorded shape.
  *
  * Implements:
  * - ScreenReaderContract, the kiosk domain's port for reading the screen tree
@@ -1642,7 +1824,8 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  * - No text or description of the last tree is retained
  * - A tap targets only a node the core saw
  *
- * Lifecycle: Built by DeviceFactory.createController and held for the controller's lifetime.
+ * Lifecycle: DeviceFactory.createController constructs the adapter once and retains it for the
+ * lifetime of that controller.
  *
  * Performance Characteristics: One bounded traversal per read; a tap walks the live tree once to
  * find its node.
@@ -1654,7 +1837,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
  * - DeviceFactory.createController, the gesture adapter and the text-input delegate
  *
  * Related Types:
- * - ScreenReaderContract, ScreenTree and TreeCopier
+ * - TreeCopier supplies the ScreenTree requested through ScreenReaderContract.
  *
  * Created_on: 9th-Dec-2026
  * Created_by: Rusty
@@ -1806,11 +1989,13 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCaptur
  * Purpose: Takes a screenshot through the platform, downscales it so its long edge is at most the
  * requested Pixels and hands it across as raw pixels in a kernel ScreenCapture. The body is
  * generated per product, so the template fixes only the contract, the constructor and the cap the
- * caller passes. It stores no image, logs no pixel data and returns a PortError instead of throwing
- * when the platform refuses the capture.
+ * caller passes. It stores no image, logs no pixel data and returns a PortError instead of
+ * throwing when the platform refuses the capture. Callers receive the pixel format and dimensions
+ * alongside the bytes so the core can interpret the image without another platform call.
  *
  * Implements:
- * - ScreenshotContract, the kiosk domain's port for one screen capture
+ * - ScreenshotContract, the kiosk domain's port for one screen capture for the currently attached
+ *   accessibility service.
  *
  * Responsibilities:
  * - Take one screenshot and downscale it to the requested long edge
@@ -1837,7 +2022,8 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCaptur
  * - No pixel data reaches a log line
  * - The long edge never exceeds the requested cap
  *
- * Lifecycle: Built by DeviceFactory.createController and held for the controller's lifetime.
+ * Lifecycle: DeviceFactory.createController constructs the adapter once and retains it for the
+ * lifetime of that controller.
  *
  * Performance Characteristics: One capture and one downscale per call; nothing is cached.
  *
@@ -1848,7 +2034,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCaptur
  * - KioskControllerService, when the core asks for a screenshot
  *
  * Related Types:
- * - ScreenshotContract, ScreenCapture and PixelFormat
+ * - ScreenshotContract returns a ScreenCapture that declares its PixelFormat.
  *
  * Created_on: 9th-Dec-2026
  * Created_by: Rusty
@@ -1927,10 +2113,13 @@ import {project_package}.sdk.kiosk.domain.models.valueobjects.TextEntry
  * factory's text-input delegate builds it with the focused node it already matched against the
  * approved target, and enter writes the whole text through performAction on the injected main
  * dispatcher. It checks nothing itself, because the delegate and TextEntryAllowedSpec decided
- * before it was built, and a fresh instance per entry never holds a stale node.
+ * before it was built, and a fresh instance per entry never holds a stale node. A failed write
+ * ends this attempt. The next request has to resolve and validate its own editor before another
+ * write.
  *
  * Implements:
- * - TextInputContract, the kiosk domain's port for typing approved text
+ * - TextInputContract, the kiosk domain's port for typing approved text for the currently attached
+ *   accessibility service.
  *
  * Responsibilities:
  * - Write the approved text into the matched node through ACTION_SET_TEXT
@@ -1956,15 +2145,17 @@ import {project_package}.sdk.kiosk.domain.models.valueobjects.TextEntry
  *
  * Lifecycle: Built by the delegate for one entry and dropped when the entry returns.
  *
- * Performance Characteristics: One performAction call per entry.
+ * Performance Characteristics: One performAction call per entry. The adapter schedules no
+ * follow-up write or retry.
  *
  * Testing Support: A Robolectric test types into a shadowed editable node and asserts the set text.
  *
  * Usage Context:
- * - DeviceFactory's text-input delegate, per entry
+ * - DeviceFactory selects this adapter for one approved editor at a time.
  *
  * Related Types:
- * - TextInputContract, TextEntry and AccessibilityInputMethodAdapter
+ * - Both this adapter and AccessibilityInputMethodAdapter accept TextEntry through
+ *   TextInputContract.
  *
  * Created_on: 9th-Dec-2026
  * Created_by: Rusty
@@ -2006,7 +2197,7 @@ dispatcher and asks NodeTreeReaderAdapter to click the node of its last copied t
 targets a node the core saw. A SecurityException from the platform becomes PortError.Denied and a
 vanished node becomes NotFound. The adapter holds no node and no tree of its own; the screen
 reader owns both and releases every platform node it reads. DeviceFactory.createController
-builds it once over the shared screen reader instance.
+builds it once over the shared screen reader instance. Each request uses the current window.
 
 ## Provides
 - GestureAdapter: GestureContract that taps through the screen reader's last tree on main
@@ -2050,10 +2241,12 @@ import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.GestureC
  * node of its last copied tree, so a tap always targets a node the core saw. A SecurityException
  * from the platform becomes PortError.Denied and a vanished node becomes NotFound. The adapter
  * holds no node and no tree of its own; the screen reader owns both and releases every platform
- * node it reads.
+ * node it reads. A new screen read can replace the previous tree between approval and dispatch.
+ * The adapter reports a missing target to the caller instead of tapping by position.
  *
  * Implements:
- * - GestureContract, the kiosk domain's port for one tap
+ * - GestureContract, the kiosk domain's port for one tap for the currently attached accessibility
+ *   service.
  *
  * Responsibilities:
  * - Tap a node through the screen reader on main
@@ -2078,7 +2271,8 @@ import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.GestureC
  * - A tap targets only a node of the last copied tree
  * - No platform node is held
  *
- * Lifecycle: Built by DeviceFactory.createController and held for the controller's lifetime.
+ * Lifecycle: DeviceFactory.createController constructs the adapter once and retains it for the
+ * lifetime of that controller.
  *
  * Performance Characteristics: One main-thread hop and one click per tap.
  *
@@ -2089,7 +2283,7 @@ import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.GestureC
  * - KioskControllerService, when the core asks for a tap
  *
  * Related Types:
- * - GestureContract and NodeTreeReaderAdapter
+ * - GestureContract receives the result of the tap performed by NodeTreeReaderAdapter.
  *
  * Created_on: 9th-Dec-2026
  * Created_by: Rusty
@@ -2242,8 +2436,8 @@ import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
  *   to OverlayService
  *
  * Related Types:
- * - OverlayHostContract, OverlayConfig and OverlayState
- * - SurfaceControlViewHost
+ * - OverlayHostContract accepts OverlayState and uses OverlayConfig to prepare the accessibility
+ *   window.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -2595,8 +2789,7 @@ import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
  *   to OverlayService
  *
  * Related Types:
- * - OverlayHostContract, OverlayConfig and OverlayState
- * - AlertDialog
+ * - OverlayHostContract accepts OverlayState and uses OverlayConfig to prepare the alert window.
  *
  * Created_on: 8th-Dec-2026
  * Created_by: Rusty
@@ -2769,10 +2962,12 @@ import {project_package}.sdk.kiosk.domain.models.valueobjects.TextEntry
  * current input connection, on the injected main dispatcher. The factory's delegate builds it only
  * when the service exposes an input method and the focused editor matches the approved target, so
  * it decides nothing; below API 33, without an input method or without a connection it answers
- * Unsupported or Unavailable instead of falling back by itself.
+ * Unsupported or Unavailable instead of falling back by itself. The caller can then select the
+ * supported text entry path without asking this adapter to reuse a connection from another editor.
  *
  * Implements:
- * - TextInputContract, the kiosk domain's port for typing approved text
+ * - TextInputContract, the kiosk domain's port for typing approved text for the currently attached
+ *   accessibility service.
  *
  * Responsibilities:
  * - Commit the approved text through the current input connection
@@ -2798,7 +2993,8 @@ import {project_package}.sdk.kiosk.domain.models.valueobjects.TextEntry
  *
  * Lifecycle: Built by the delegate for one entry and dropped when the entry returns.
  *
- * Performance Characteristics: One commitText call per entry.
+ * Performance Characteristics: One commitText call per entry. The adapter schedules no follow-up
+ * write or retry.
  *
  * Testing Support: A Robolectric test on API 33 and up commits text through a shadowed input
  * connection.
@@ -2807,7 +3003,7 @@ import {project_package}.sdk.kiosk.domain.models.valueobjects.TextEntry
  * - DeviceFactory's text-input delegate, per entry, on API 33 and up
  *
  * Related Types:
- * - TextInputContract, TextEntry and SetTextInputAdapter
+ * - SetTextInputAdapter also implements TextInputContract for a validated TextEntry.
  *
  * Created_on: 9th-Dec-2026
  * Created_by: Rusty
@@ -2898,17 +3094,21 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Notification
  * lists the posted notifications of the attached listener, both converted at the boundary to the
  * kernel NotificationSnapshot. A collector that cannot keep up closes the flow instead of dropping
  * entries silently, a missing listener is Unavailable and a revoked grant is Denied, and the
- * adapter keeps no platform notification after converting it.
+ * adapter keeps no platform notification after converting it. The relay can distinguish a posted
+ * item from a removal by reading the copied flag and key without retaining a listener or a live
+ * reply action.
  *
  * Implements:
- * - NotificationSourceContract, the kiosk domain's port for notification snapshots
+ * - NotificationSourceContract, the kiosk domain's port for notification snapshots from the
+ *   attached notification listener.
  *
  * Responsibilities:
  * - Stream posted and removed notifications as snapshots
  * - List the posted notifications
  *
  * Constructor Dependencies:
- * - None: it reads the module's DeviceComponentRegistry
+ * - No constructor arguments. Each request reads the current listener from
+ *   DeviceComponentRegistry.
  *
  * Properties: `snapshots`, the callback flow over the registry's observers.
  *
@@ -2929,7 +3129,8 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Notification
  * Lifecycle: Built once per graph behind the project boundary and dropped with the graph at
  * shutdown.
  *
- * Performance Characteristics: One conversion per notification; nothing is cached.
+ * Performance Characteristics: Each notification is converted once without caching the platform
+ * object.
  *
  * Testing Support: Robolectric tests post notifications through a shadowed listener and collect the
  * snapshots.
@@ -2938,7 +3139,8 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Notification
  * - The kiosk notification relay, which pushes the snapshots to the core
  *
  * Related Types:
- * - NotificationSourceContract, NotificationSnapshot and DeviceComponentRegistry
+ * - NotificationSourceContract exposes NotificationSnapshot values from the listener attached to
+ *   DeviceComponentRegistry.
  *
  * Created_on: 9th-Dec-2026
  * Created_by: Rusty
