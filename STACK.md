@@ -201,15 +201,32 @@ checked.
 
 ## What check 19 verifies
 
-Check 19 reads decoded TOML code fields and fenced samples, and reports their physical file
-lines. It skips marked wrong examples and placeholders. Excerpts still get name and member
-checks, but skip conformance. Inline descriptions in example notes and detail lists are prose.
+Check 19 (`declarations`) uses static syntax and AST analysis to check the consistency of the
+declaration inventory across stack documentation snippets. It reads decoded TOML code fields
+and fenced samples and reports their physical file lines. It skips marked wrong examples and
+placeholders. Excerpts still get name and member checks, but skip conformance. Inline descriptions
+in example notes and detail lists are prose.
 
 The check compares names and declaration shapes. It uses Python's syntax tree for imports,
 scopes and calls when a sample parses on its own, and a lexical scan for fragments. For
 TypeScript it follows lexical bindings, explicit exports, simple aliases and declared object
 and static members. It matches an imported module to a template by file stem when possible.
 When generated paths differ, callable evidence must agree across the candidate exports.
+
+### Static scope of check 19
+
+The scan covers the direct lexical bindings, single-pass effects and identifier or member calls
+exercised by its tests. It does not interpret Python or compile TypeScript. The following cases
+fall outside check 19's contract and belong to Python, `mypy` and `tsc` on generated code.
+
+- **Python execution and control flow.** Interleaved consumption of nested generators across
+  statements, mutation of a collection during comprehension iteration, self-modifying global
+  bindings over more than two iterations, constant comparisons and dead-code elimination
+  (`if 2 < 1`, `while False`, `for x in []`, `try: return`), and other dynamic control flow beyond
+  the tested binding effects.
+- **TypeScript compiler analysis.** Angle-bracket assertions (`<T>x`, `[<const>"k"]`), type-level
+  assertions or constraints (`as typeof X.y`, `satisfies T`), type applications in default exports
+  (`export default Foo<T>`), and arbitrary chains of parenthesized or assertion-wrapped receivers.
 
 Run the target checks on the generated project as well. `tsc`, `kotlinc`, `rustc`, `swiftc`
 and `mypy` resolve the project's dependencies and check type compatibility, generic constraints
@@ -563,6 +580,7 @@ member access match the declaring template. Stack files are judged against the s
 only, never against an app's `product/`, so the result is the same in every app. In 0.5.x the findings
 known at release were recorded in a baseline file that only shrank; 0.6.0 cleared them and removed
 the record (see "Upgrading from 0.5.x"). Nothing in `config/` or `product/` changes.
+See [Static scope of check 19](#static-scope-of-check-19) for the limits of snippet analysis.
 
 0.5.0 also settles the rule snippets whose members disagreed with their templates (S-62). The rules now
 show the templates' current shapes, and six templates gain the members their rules named: the Rust
