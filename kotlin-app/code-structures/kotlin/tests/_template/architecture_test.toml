@@ -1334,11 +1334,14 @@ internal class SdkAccessTest {
         private fun bareFunctions(call: org.jetbrains.kotlin.psi.KtCallExpression) =
             bareCandidates(call).filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
 
-        fun competingImplicitCall(call: org.jetbrains.kotlin.psi.KtCallExpression) =
+        fun competingBareCall(
+            call: org.jetbrains.kotlin.psi.KtCallExpression,
+            includeFunctions: Boolean,
+        ) =
             bareCandidates(call, includeUnbound = true).any {
                 when (it) {
                     is org.jetbrains.kotlin.psi.KtNamedFunction ->
-                        applicableFunction(it, call, this)
+                        includeFunctions && applicableFunction(it, call, this)
                     is org.jetbrains.kotlin.psi.KtCallableDeclaration -> !passiveBinding(it, call)
                     else -> true
                 }
@@ -1356,12 +1359,9 @@ internal class SdkAccessTest {
                     .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
             }
             val target = functions.singleOrNull { acceptsArguments(it, call) } ?: return null
-            if (ref.receiver == null) {
-                val binding = bindingOf(ref)
-                if (binding != null && binding !is org.jetbrains.kotlin.psi.KtNamedFunction &&
-                    (binding !is org.jetbrains.kotlin.psi.KtCallableDeclaration ||
-                        !passiveBinding(binding, call))
-                ) return null
+            // A passive local can still leave an outer value's invoke in scope.
+            if (ref.receiver == null && competingBareCall(call, includeFunctions = false)) {
+                return null
             }
             return declaredType(target.typeReference, this)
         }
@@ -1539,8 +1539,9 @@ internal class SdkAccessTest {
                     else -> {
                         val constructor = (leaf as? org.jetbrains.kotlin.psi.KtCallExpression)
                             ?.let { constructionType(it, allowStandard = true) }
-                        val type = constructor ?: inferType(value, this, forCoverage = true)
-                            ?.takeIf { !it.nullable && scalarFamily(it.name) != null }?.name
+                        val type = constructor ?: inferType(
+                            value, this, forCoverage = true, requireDeclaredResult = true,
+                        )?.name
                         type != null && passiveBinding(type, call)
                     }
                 }
@@ -2911,7 +2912,9 @@ internal class SdkAccessTest {
         }
         val name = types.canonical(types.resolve(type))
         if (name == "<unbound>") return null
-        if (types.declaration(name) != null) return ProjectionType(name, nullable = nullable)
+        if (types.declaration(name) != null) {
+            return ProjectionType(name, arguments = arguments, nullable = nullable)
+        }
         val kind = when (name) {
             "kotlinx.coroutines.flow.Flow", "kotlinx.coroutines.flow.StateFlow",
             "kotlinx.coroutines.flow.SharedFlow", "kotlinx.coroutines.flow.MutableSharedFlow" ->
@@ -2959,6 +2962,7 @@ internal class SdkAccessTest {
         types: FeatureTypes,
         forCoverage: Boolean = false,
         cache: MutableMap<org.jetbrains.kotlin.psi.KtExpression, ProjectionType?> = mutableMapOf(),
+        requireDeclaredResult: Boolean = false,
     ): ProjectionType? {
         val value = expression?.unwrapped() ?: return null
         if (value in cache) return cache[value]
@@ -3002,7 +3006,7 @@ internal class SdkAccessTest {
             val implicit = if (forCoverage && callee.receiver == null &&
                 call.calleeExpression == callee &&
                 call.calleeName in setOf("not", "and", "or", "xor") &&
-                !types.competingImplicitCall(call)
+                !types.competingBareCall(call, includeFunctions = true)
             ) {
                 thisType(callee, types)?.takeIf { it == ProjectionType("kotlin.Boolean") }
             } else null
@@ -3018,6 +3022,9 @@ internal class SdkAccessTest {
         fun result(call: org.jetbrains.kotlin.psi.KtCallExpression): ProjectionType? {
             val callee = call.calleeRef ?: return null
             methodResult(call)?.let { return it }
+            // A passive initializer already checked construction. A factory name or
+            // capitalized callee alone cannot establish that its result is non-callable.
+            if (requireDeclaredResult) return null
             val receiver = callee.receiver
             fun transform(
                 lambda: org.jetbrains.kotlin.psi.KtLambdaExpression? =
@@ -9043,6 +9050,80 @@ internal class SdkAccessTest {
             "operator fun Int.invoke(): Int = 1", "operator fun <T> T.invoke(): Int = 1",
             "fun decide(other: Int = 1): Int = other",
         )) checkBooleanFallthrough("val decide = 42; $flag", decide + other)
+    }
+
+    @Test
+    fun `given a passive local then an outer callable parameter still permits fallthrough`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val line = Char(10)
+        val source = "class Holder(var selected: NoticesUiState)" + line +
+            "class Action { operator fun invoke(): Any = 1 }" + line +
+            "fun decide(): Boolean = true" + line +
+            "fun show(model: NoticesViewModel, other: NoticesUiState, decide: Action) { " +
+            "val a = Holder(other); a.selected = model.uiState.value; val decide = 42; " +
+            "val flag = decide(); var h = a; when (flag) { true, false -> h = Holder(other) }; " +
+            "println(h.selected.items[0]) }"
+        assertFalse(allowed(file, source))
+        expectAllowed(allowed(file, source.replace("[0]", "")))
+        expectAllowed(allowed(file, source.replace("decide: Action", "decide: Int")))
+    }
+
+    @Test
+    fun `given a passive local then outer values still compete with a function`() {
+        val declarations = "fun decide(): Boolean = true" + Char(10) +
+            "class Action { operator fun invoke(): Any = 1 }" + Char(10)
+        val flag = "val decide = 42; val flag = decide()"
+        for (type in listOf("Action", "Unknown", "() -> Any")) {
+            checkBooleanFallthrough(flag, declarations + "class Box(val decide: $type)",
+                receiver = "Box")
+            checkBooleanFallthrough(flag, declarations + "val decide: $type = source()")
+        }
+        checkBooleanAssignment(flag, declarations = declarations + "class Box(val decide: Int)",
+            receiver = "Box")
+        val body = "a.selected = model.uiState.value; if (b) { $flag; var h = a; " +
+            "when (flag) { true, false -> h = Holder(other) }; println(h.selected.items[0]) }"
+        checkReceiverRead("val decide = Action(); $body", declarations = declarations)
+        checkReceiverRead("val decide = 1; $body", guarded = false, declarations)
+        checkBooleanFallthrough("val not = 42; val flag = not()",
+            "val not: () -> Any = { 1 }", receiver = "Boolean")
+    }
+
+    @Test
+    fun `given declared initializer results then only passive types leave calls visible`() {
+        val declarations = "class Token" + Char(10) +
+            "class Action { operator fun invoke(other: Boolean = false): Any = 1 }" + Char(10) +
+            "fun decide(): Boolean = true" + Char(10)
+        for ((name, args) in listOf("decide" to "", "not" to "", "and" to "c")) {
+            val receiver = if (name == "decide") null else "Boolean"
+            val flag = "val $name = getValue(); val flag = $name($args)"
+            fun source(type: String) = declarations + "fun getValue(): $type = TODO()"
+            for (type in listOf("Int?", "Boolean?", "Token", "Regex", "Unit")) {
+                checkBooleanAssignment(flag, declarations = source(type), receiver = receiver)
+            }
+            val parameter = if (args.isEmpty()) "" else "Boolean"
+            for (type in listOf("Action", "Unknown", "($parameter) -> Any")) {
+                checkBooleanFallthrough(flag, source(type), receiver = receiver)
+            }
+            checkBooleanFallthrough(flag, source("Int?") + Char(10) +
+                "operator fun Int?.invoke(other: Boolean = false): Any = 1", receiver = receiver)
+        }
+    }
+
+    @Test
+    fun `given indexed generic operands and receivers then nested stars stay unknown`() {
+        val bag = "class Bag<T>" + Char(10)
+        for (type in listOf("Bag<Int>", "Bag<Bag<Int>>", "List<Bag<Int>>")) {
+            val input = "val input: $type = source(); val flag = "
+            for ((call, signature) in listOf(
+                "Box() matches input" to
+                    "class Box { infix fun matches(v: $type): Boolean = true }",
+                "input matches c" to "infix fun $type.matches(v: Boolean): Boolean = v",
+            )) {
+                checkBooleanAssignment(input + call, declarations = bag + signature)
+                checkBooleanFallthrough(input.replace("Int", "*") + call,
+                    bag + signature.replace("Int", "*"))
+            }
+        }
     }
 
     @Test
