@@ -616,11 +616,20 @@ internal class SdkAccessTest {
             ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
             receiver: ProjectionType,
             call: org.jetbrains.kotlin.psi.KtCallExpression? = null,
+            infer: (org.jetbrains.kotlin.psi.KtExpression?) -> ProjectionType?,
         ): ProjectionType? {
             val name = if (call == null) "not" else ref.getReferencedName()
-            if (name == "not" && receiver == ProjectionType("kotlin.Boolean") &&
-                (call == null || call.valueArguments.isEmpty() && call.typeArguments.isEmpty())
-            ) return receiver
+            if (receiver == ProjectionType("kotlin.Boolean") &&
+                (call == null || call.typeArguments.isEmpty())
+            ) {
+                if (name == "not" && call?.valueArguments.isNullOrEmpty()) return receiver
+                if (name in setOf("and", "or", "xor")) {
+                    val arg = call?.valueArguments?.singleOrNull()
+                    if (arg != null && !arg.isNamed() && arg.getSpreadElement() == null &&
+                        infer(arg.getArgumentExpression()) == receiver
+                    ) return receiver
+                }
+            }
 
             val direct = memberCallables(ref, receiver.name, name)
                 .filter { it.receiverTypeReference == null && !receiver.nullable }
@@ -640,10 +649,11 @@ internal class SdkAccessTest {
                         it.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.OPERATOR_KEYWORD)
                     else acceptsArguments(it, call)
                 } ?: return null
-            // Broader or unbound receivers can compete, but cannot prove an exact match.
-            if (target.receiverTypeReference != null &&
-                declaredType(target.receiverTypeReference, this) != receiver
-            ) return null
+            // The candidate filter checked nullability. Broader classifiers cannot prove a match.
+            target.receiverTypeReference?.let {
+                val expected = declaredType(it, this) ?: return null
+                if (receiver.copy(nullable = expected.nullable) != expected) return null
+            }
             // A generated data-class copy can shadow a same-named extension.
             if (name == "copy" && call != null && target.receiverTypeReference != null) {
                 val owner = declaration(receiver.name) as? org.jetbrains.kotlin.psi.KtClass
@@ -653,8 +663,11 @@ internal class SdkAccessTest {
                     }
                 ) return null
             }
-            return declaredType(target.typeReference, this)?.takeIf { it.name == "kotlin.Boolean" }
+            return declaredBoolean(target)
         }
+
+        private fun declaredBoolean(target: org.jetbrains.kotlin.psi.KtNamedFunction) =
+            declaredType(target.typeReference, this)?.takeIf { it.name == "kotlin.Boolean" }
 
         private val aliases = files.flatMap {
             it.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtTypeAlias>()
@@ -869,21 +882,51 @@ internal class SdkAccessTest {
             }
         }
 
+        private fun competingCall(
+            callee: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+        ): Boolean {
+            val name = callee.getReferencedName()
+            val file = callee.containingKtFile
+            val pkg = file.packageFqName
+            val local = if (pkg.isRoot) name else "$pkg.$name"
+            return local in topLevelNames || topLevelCallables(callee).isNotEmpty() ||
+                file.importDirectives.any {
+                    it.isAllUnder && "${it.importedFqName}.$name" in callables
+                } ||
+                memberCallables(callee, null).any { it.receiverTypeReference != null }
+        }
+
+        fun standardWithContext(
+            callee: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+        ): Boolean {
+            val pkg = "kotlinx.coroutines"
+            val name = callee.getReferencedName()
+            val receiver = callee.receiver
+            if (receiver != null) {
+                return name == "withContext" && resolvePath(receiver) == pkg &&
+                    typePath(receiver) && topLevelCallables(callee).isEmpty()
+            }
+            val imports = callee.containingKtFile.importDirectives
+            val explicit = imports.filter { it.visibleName == name }
+            val target = "$pkg.withContext"
+            val imported = if (explicit.isNotEmpty()) {
+                explicit.all { it.importedFqName?.asString() == target }
+            } else {
+                name == "withContext" && imports.any {
+                    it.isAllUnder && it.importedFqName?.asString() == pkg
+                }
+            }
+            return imported && target !in topLevelNames && bindingOf(callee) == null &&
+                !competingCall(callee)
+        }
+
         fun standardCall(
             call: org.jetbrains.kotlin.psi.KtCallExpression,
             pkgName: String = "kotlinx.coroutines.flow",
         ): Boolean {
             val callee = call.calleeRef ?: return false
+            if (competingCall(callee)) return false
             val name = callee.getReferencedName()
-            val file = callee.containingKtFile
-            val pkg = file.packageFqName
-            val local = if (pkg.isRoot) name else "$pkg.$name"
-            if (local in topLevelNames || topLevelCallables(callee).isNotEmpty() ||
-                file.importDirectives.any {
-                    it.isAllUnder && "${it.importedFqName}.$name" in callables
-                } ||
-                memberCallables(callee, null).any { it.receiverTypeReference != null }
-            ) return false
             val resolved = resolve(callee, name)
             if (resolved in topLevelNames) return false
             // A Flow extension imported for the outer pipeline is inapplicable
@@ -892,7 +935,7 @@ internal class SdkAccessTest {
                 resolved == "kotlinx.coroutines.flow.$name"
             ) return true
             if (resolved != name) return resolved == "$pkgName.$name"
-            return file.importDirectives.none { it.isAllUnder }
+            return callee.containingKtFile.importDirectives.none { it.isAllUnder }
         }
 
         // A helper such as SupportReport can forward a stored projection across files.
@@ -1204,21 +1247,30 @@ internal class SdkAccessTest {
             expected in setOf("Any", "kotlin.Any", "java.lang.Object") ||
                 subtype(canonical(receiver), canonical(expected))
 
-        fun bareFunction(
+        private fun bareFunctions(
             call: org.jetbrains.kotlin.psi.KtCallExpression,
-        ): org.jetbrains.kotlin.psi.KtNamedFunction? {
+        ): Sequence<org.jetbrains.kotlin.psi.KtNamedFunction> {
             val ref = call.calleeExpression as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
-                ?: return null
-            if (ref.receiver != null) return null
+                ?: return emptySequence()
+            if (ref.receiver != null) return emptySequence()
             val receivers = implicitReceivers(ref).toList()
             val candidates = bindingsOf(ref, allScopes = true, types = this) +
                 topLevelCallables(ref) + receivers.flatMap { memberCallables(ref, it) }
             val functions = candidates.filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
-            return functions.firstOrNull {
+            return functions.asSequence().distinct().filter {
                 val extension = userType(it.receiverTypeReference)?.let(::resolve)
-                (extension == null || receivers.any { type -> acceptsReceiver(type, extension) }) &&
-                    applicableFunction(it, call, this)
+                extension == null || receivers.any { type -> acceptsReceiver(type, extension) }
             }
+        }
+
+        fun bareFunction(call: org.jetbrains.kotlin.psi.KtCallExpression) =
+            bareFunctions(call).firstOrNull { applicableFunction(it, call, this) }
+
+        fun bareBooleanResult(call: org.jetbrains.kotlin.psi.KtCallExpression): ProjectionType? {
+            val binding = bindingOf(call.calleeRef ?: return null)
+            if (binding != null && binding !is org.jetbrains.kotlin.psi.KtNamedFunction) return null
+            val target = bareFunctions(call).singleOrNull { acceptsArguments(it, call) }
+            return target?.let(::declaredBoolean)
         }
 
         // A direct call selects an applicable member function before a property.
@@ -1616,6 +1668,15 @@ internal class SdkAccessTest {
 
         fun constant(expression: org.jetbrains.kotlin.psi.KtExpression) =
             defaultTarget(expression)?.takeIf(::validValue)?.fqName?.asString()
+
+        // A singleton can supply a member signature even if it is not a passive value.
+        fun singletonReceiver(expression: org.jetbrains.kotlin.psi.KtExpression): ProjectionType? {
+            val owner = declarations[resolvePath(expression)] ?: return null
+            val instance = owner as? org.jetbrains.kotlin.psi.KtObjectDeclaration
+                ?: owner.companion() ?: return null
+            if (!typePath(expression)) return null
+            return classKey(instance)?.let(::ProjectionType)
+        }
 
         fun variant(base: String, name: String) = base in bases[declarations[name]].orEmpty()
 
@@ -2791,14 +2852,18 @@ internal class SdkAccessTest {
         fun list(element: ProjectionType?) =
             ProjectionType("kotlin.collections.List", StreamInput.LIST, listOf(element))
 
+        fun receiverType(expression: org.jetbrains.kotlin.psi.KtExpression?) =
+            infer(expression) ?: expression?.let(types::singletonReceiver)
+
         fun methodResult(
             call: org.jetbrains.kotlin.psi.KtCallExpression,
             safe: Boolean = false,
         ): ProjectionType? {
             val callee = call.calleeRef ?: return null
-            val source = infer(callee.receiver) ?: return null
+            val receiver = callee.receiver ?: return types.bareBooleanResult(call)
+            val source = receiverType(receiver) ?: return null
             val input = if (safe) source.copy(nullable = false) else source
-            return types.booleanResult(callee, input, call) ?: input.takeIf {
+            return types.booleanResult(callee, input, call, ::infer) ?: input.takeIf {
                 call.calleeName in setOf("copy", "withDecision") &&
                     valueMethod(callee, call, types, it)
             }
@@ -2806,10 +2871,13 @@ internal class SdkAccessTest {
 
         fun result(call: org.jetbrains.kotlin.psi.KtCallExpression): ProjectionType? {
             val callee = call.calleeRef ?: return null
+            methodResult(call)?.let { return it }
             val receiver = callee.receiver
-            fun transform(): ProjectionType? {
-                val lambda = call.lambdaArguments.singleOrNull()?.getLambdaExpression()
-                    ?: return null
+            fun transform(
+                lambda: org.jetbrains.kotlin.psi.KtLambdaExpression? =
+                    call.lambdaArguments.singleOrNull()?.getLambdaExpression(),
+            ): ProjectionType? {
+                if (lambda == null) return null
                 val body = lambda.bodyExpression ?: return null
                 val last = body.statements.lastOrNull() ?: return null
                 val results = mutableListOf<ProjectionType?>()
@@ -2839,6 +2907,11 @@ internal class SdkAccessTest {
                     if (it.getSpreadElement() != null) null else infer(it.getArgumentExpression())
                 }.distinct().singleOrNull()
             }
+            if (types.standardWithContext(callee)) {
+                if (call.lambdaArguments.isNotEmpty()) return transform()
+                val block = call.valueArguments.lastOrNull()?.getArgumentExpression()?.unwrapped()
+                return transform(block as? org.jetbrains.kotlin.psi.KtLambdaExpression)
+            }
             return when (val operation = callee.getReferencedName()) {
                 "MutableStateFlow" -> ProjectionType("kotlinx.coroutines.flow.MutableStateFlow",
                     StreamInput.MUTABLE_STATE, listOf(elements()))
@@ -2852,18 +2925,6 @@ internal class SdkAccessTest {
                 }
                 "combine", "zip" -> flow(transform())
                 "flatMapLatest" -> flow(transform()?.takeIf { it.isFlow }?.element)
-                "withContext" -> {
-                    val pkg = "kotlinx.coroutines"
-                    val standard = if (receiver == null) {
-                        bindingOf(callee) == null &&
-                            types.resolve(callee, operation) == "$pkg.$operation" &&
-                            types.standardCall(call, pkg)
-                    } else {
-                        types.resolvePath(receiver) == pkg && types.typePath(receiver) &&
-                            types.topLevelCallables(callee).isEmpty()
-                    }
-                    if (standard) transform() else null
-                }
                 "map", "mapNotNull", "filter" -> {
                     val source = infer(receiver) ?: return null
                     val output = when (operation) {
@@ -2882,7 +2943,7 @@ internal class SdkAccessTest {
                 "receiveAsFlow" -> flow(infer(receiver)?.element)
                 "toImmutableList" -> ProjectionType("kotlinx.collections.immutable.ImmutableList",
                     StreamInput.LIST, listOf(infer(receiver)?.element))
-                else -> types.constructorName(call)?.let(::ProjectionType) ?: methodResult(call)
+                else -> types.constructorName(call)?.let(::ProjectionType)
             }
         }
 
@@ -2895,19 +2956,19 @@ internal class SdkAccessTest {
                 else -> {
                     val surface = injectedType(receiver, types)?.let(types::resolve)
                     val sdk = "{project_package}.sdk.lending.api"
-                    return when (surface to ref.getReferencedName()) {
+                    when (surface to ref.getReferencedName()) {
                         "$sdk.surface.Tasks" to "tasks" ->
-                            flow(list(ProjectionType("$sdk.models.LoanSummary")))
-                        "$sdk.surface.Circulation" to "pendingApprovals" -> flow(null)
+                            return flow(list(ProjectionType("$sdk.models.LoanSummary")))
+                        "$sdk.surface.Circulation" to "pendingApprovals" -> return flow(null)
                         else -> {
-                            val owner = infer(receiver)?.name ?: return null
+                            val owner = receiverType(receiver)?.name ?: return null
                             val field = types.memberCallables(ref, owner).singleOrNull(::stored)
                                 ?: return null
                             if (field is org.jetbrains.kotlin.psi.KtProperty &&
                                 (field.getter != null || field.hasDelegate() ||
                                     !field.hasInitializer())
                             ) return null
-                            declaredType(field.typeReference, types)
+                            field
                         }
                     }
                 }
@@ -2957,8 +3018,8 @@ internal class SdkAccessTest {
                 value is org.jetbrains.kotlin.psi.KtTryExpression -> mergedType()
             value is org.jetbrains.kotlin.psi.KtUnaryExpression ->
                 when (value.operationReference.text) {
-                    "!" -> infer(value.baseExpression)?.let {
-                        types.booleanResult(value.operationReference, it)
+                    "!" -> receiverType(value.baseExpression)?.let {
+                        types.booleanResult(value.operationReference, it, infer = ::infer)
                     }
                     "!!" -> infer(value.baseExpression)?.copy(nullable = false)
                     else -> arithmetic(infer(value.baseExpression))
@@ -8105,6 +8166,115 @@ internal class SdkAccessTest {
         checkBooleanFallthrough("val flag = $call", "import other.withContext")
         checkBooleanAssignment("val flag = withContext(cpu) { b }", declarations = imported)
         checkBooleanAssignment("val flag = kotlinx.coroutines.withContext(cpu) { b }")
+    }
+
+    @Test
+    fun `given a library name then a unique declared Boolean result takes precedence`() {
+        val method = "fun withContext(ignored: Any): Boolean = true"
+        checkBooleanAssignment("val flag = withContext { 42 }", declarations = method)
+        checkBooleanAssignment("val flag = Box().withContext { b }",
+            declarations = "class Box { $method }")
+        checkBooleanAssignment("val flag = b.withContext { b }",
+            declarations = "fun Boolean.withContext(ignored: Any): Boolean = this")
+        checkBooleanAssignment("val flag = withContext { b }", nullable = true,
+            declarations = "fun withContext(ignored: Any): Boolean? = null")
+        checkBooleanFallthrough("val decide: () -> Any = { 42 }; val flag = decide()",
+            "fun decide(): Boolean = true")
+        for (name in listOf("map", "filter", "combine", "isEnabled", "decide")) {
+            val function = "fun $name(): Boolean = true"
+            checkBooleanAssignment("val flag = $name()", declarations = function)
+            checkBooleanAssignment("val flag = Box().$name()",
+                declarations = "class Box { $function }")
+            checkBooleanFallthrough("val flag = $name()", function + Char(10) +
+                "fun $name(other: Int = 0): Any = other")
+            checkBooleanFallthrough("val flag = Box().$name()",
+                "class Box { fun $name(): Any = true }")
+            val source = function + Char(10) + "fun choose() = $name()"
+            val file = parser.createFile("Choice.kt", source)
+            val call = file.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtCallExpression>()
+                .single()
+            assertFalse(projectionCall(call, "Boolean", FeatureTypes(listOf(file))))
+        }
+    }
+
+    @Test
+    fun `given coroutine imports then either direct lambda spelling supplies the result`() {
+        val pkg = "import kotlinx.coroutines"
+        for ((directive, name) in listOf(
+            "$pkg.*" to "withContext", "$pkg.withContext" to "withContext",
+            "$pkg.withContext as ctx" to "ctx",
+        )) {
+            val context = "kotlin.coroutines.EmptyCoroutineContext"
+            for (call in listOf("$name($context) { b }", "$name($context, { b })")) {
+                checkBooleanAssignment("val flag = $call", declarations = directive)
+                checkBooleanFallthrough("val flag = $call", directive + Char(10) +
+                    "fun $name(context: Any, block: () -> Boolean): Any = 42")
+                checkBooleanFallthrough("val flag = $call", "import other.withContext as $name")
+            }
+        }
+        checkBooleanFallthrough("val flag = withContext(cpu) { b }",
+            "$pkg.*" + Char(10) + "import other.withContext")
+    }
+
+    @Test
+    fun `given a nullable extension receiver then its non-null type also matches`() {
+        for (name in listOf("copy", "withDecision", "decide")) {
+            val method = "fun Boolean?.$name(): Boolean = true"
+            for (value in listOf(
+                "b.$name()", "maybe.$name()", "maybe?.$name() ?: b", "!b.$name()",
+            )) checkBooleanAssignment("val flag = $value", declarations = method)
+            checkBooleanFallthrough("val flag = b.$name()", "fun Any?.$name(): Boolean = true")
+            checkBooleanFallthrough("val flag = maybe.$name()",
+                "fun Boolean.$name(): Boolean = true")
+            checkBooleanFallthrough("val flag = b.$name()", method + Char(10) +
+                "fun Boolean.$name(): Any = 42")
+        }
+    }
+
+    @Test
+    fun `given an inferred stored field then its initializer establishes coverage`() {
+        fun box(field: String) = "class Box(val input: Boolean) { $field }"
+        val start = "val box: Box? = Box(b); val flag = box?.enabled"
+        for (field in listOf("val enabled = true", "val enabled = input", "var enabled = !input")) {
+            checkBooleanAssignment("$start ?: b", declarations = box(field))
+            checkBooleanAssignment(start, nullable = true, declarations = box(field))
+        }
+        checkBooleanAssignment("val flag = if (b) c else Box(b).enabled", nullable = true,
+            declarations = box("val enabled = null"))
+        for (field in listOf(
+            "val enabled by lazy { input }", "val enabled = input" + Char(10) + "get() = field",
+            "val enabled = other; val other = enabled", "val enabled = unknown()",
+        )) checkBooleanFallthrough("$start ?: b", box(field))
+    }
+
+    @Test
+    fun `given an object or companion then its declared Boolean members prove coverage`() {
+        val members = "fun decide(): Boolean = true; fun copy(): Boolean = false; " +
+            "val enabled: Boolean = true; operator fun not(): Boolean = false"
+        for (owner in listOf(
+            "object Box { $members }", "class Box { companion object { $members } }",
+        )) {
+            for (value in listOf("Box.decide()", "Box.copy()", "Box.enabled", "!Box")) {
+                checkBooleanAssignment("val flag = $value", declarations = owner)
+            }
+            checkBooleanFallthrough("val Box = unknown(); val flag = Box.decide()", owner)
+        }
+        checkBooleanFallthrough("val flag = Box.decide()", "class Box { $members }")
+        checkBooleanFallthrough("val flag = Box.enabled", "object Box { val enabled get() = true }")
+    }
+
+    @Test
+    fun `given Boolean bitwise members then both operands must be verified`() {
+        for (name in listOf("and", "or", "xor")) {
+            checkBooleanAssignment("val flag = !b.$name(c)")
+            checkBooleanAssignment("val flag = maybe?.$name(c)", nullable = true)
+            for (value in listOf(
+                "b.$name(maybe)", "b.$name(unknown())", "b.$name(1)",
+                "unknown().$name(c)", "maybe.$name(c)", "b.$name()",
+            )) checkBooleanFallthrough("val flag = !$value")
+            checkBooleanFallthrough("val flag = !Box().$name(c)",
+                "class Box { fun $name(other: Boolean): Any = other }")
+        }
     }
 
     @Test
