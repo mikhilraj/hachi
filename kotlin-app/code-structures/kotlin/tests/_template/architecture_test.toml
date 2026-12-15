@@ -2715,8 +2715,26 @@ internal class SdkAccessTest {
         if (value in cache) return cache[value]
         cache[value] = null
         fun infer(input: org.jetbrains.kotlin.psi.KtExpression?) = inferType(input, types, cache)
-        fun nonNullBoolean(input: org.jetbrains.kotlin.psi.KtExpression?) =
-            infer(input)?.takeIf { it.name == "kotlin.Boolean" }?.copy(nullable = false)
+
+        // Only a literal null can widen a known type without supplying a type of its own.
+        fun mergedType(): ProjectionType? {
+            var common: ProjectionType? = null
+            var nullable = false
+            for ((expression, nonNull) in directResults(value).orEmpty()) {
+                val branch = expression ?: return null
+                if (org.jetbrains.kotlin.psi.KtPsiUtil.isNullConstant(branch)) {
+                    nullable = true
+                    continue
+                }
+                val type = infer(branch) ?: return null
+                val base = type.copy(nullable = false)
+                if (common != null && common != base) return null
+                common = base
+                if (type.nullable && !nonNull) nullable = true
+            }
+            return common?.copy(nullable = nullable)
+        }
+
         fun flow(element: ProjectionType?) =
             ProjectionType("kotlinx.coroutines.flow.Flow", StreamInput.FLOW, listOf(element))
         fun list(element: ProjectionType?) =
@@ -2789,7 +2807,9 @@ internal class SdkAccessTest {
                 "receiveAsFlow" -> flow(infer(receiver)?.element)
                 "toImmutableList" -> ProjectionType("kotlinx.collections.immutable.ImmutableList",
                     StreamInput.LIST, listOf(infer(receiver)?.element))
-                "copy", "withDecision" -> infer(receiver)
+                "copy", "withDecision" -> infer(receiver)?.takeIf {
+                    valueMethod(callee, call, types, it)
+                }
                 else -> types.constructorName(call)?.let(::ProjectionType)
             }
         }
@@ -2853,22 +2873,26 @@ internal class SdkAccessTest {
                 infer(value.statements.lastOrNull())
             value is org.jetbrains.kotlin.psi.KtIfExpression ||
                 value is org.jetbrains.kotlin.psi.KtWhenExpression ||
-                value is org.jetbrains.kotlin.psi.KtTryExpression ->
-                resultsOf(value).map(::infer).distinct().singleOrNull()
+                value is org.jetbrains.kotlin.psi.KtTryExpression -> mergedType()
             value is org.jetbrains.kotlin.psi.KtUnaryExpression ->
                 when (value.operationReference.text) {
-                    "!" -> ProjectionType("kotlin.Boolean")
-                    "!!" -> nonNullBoolean(value.baseExpression)
+                    "!" -> infer(value.baseExpression)?.takeIf {
+                        it == ProjectionType("kotlin.Boolean")
+                    }
+                    "!!" -> infer(value.baseExpression)?.copy(nullable = false)
                     else -> arithmetic(infer(value.baseExpression))
                 }
             value is org.jetbrains.kotlin.psi.KtBinaryExpression ->
                 when (value.operationReference.text) {
-                    "?:" -> nonNullBoolean(value.left)?.takeIf { it == infer(value.right) }
+                    "?:" -> mergedType()
                     "+", "-", "*", "/", "%" -> arithmetic(infer(value.left), infer(value.right))
                     "&&", "||", "==", "!=", "===", "!==", ">", "<", "<=", ">=", "in", "!in" ->
                         ProjectionType("kotlin.Boolean")
                     else -> null
                 }
+            value is org.jetbrains.kotlin.psi.KtSafeQualifiedExpression ->
+                (value.selectorExpression as? org.jetbrains.kotlin.psi.KtNameReferenceExpression)
+                    ?.let(::reference)?.copy(nullable = true)
             selector is org.jetbrains.kotlin.psi.KtCallExpression -> result(selector)
             selector is org.jetbrains.kotlin.psi.KtNameReferenceExpression ->
                 reference(selector) ?: types.constant(value)?.let(::ProjectionType)
@@ -3235,9 +3259,10 @@ internal class SdkAccessTest {
         callee: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
         call: org.jetbrains.kotlin.psi.KtCallExpression,
         types: FeatureTypes,
+        receiverType: ProjectionType? = inferType(callee.receiver, types),
     ): Boolean {
         val receiver = callee.receiver ?: return false
-        val name = inferType(receiver, types)?.name ?: return false
+        val name = receiverType?.name ?: return false
         if (types.competingExtension(callee, name, exactAllowed = true)) return false
         val extensions = types.topLevelCallables(callee).filter { target ->
             userType(target.receiverTypeReference)?.let(types::resolve) == name
@@ -4572,20 +4597,27 @@ internal class SdkAccessTest {
         val binding = (subject as? org.jetbrains.kotlin.psi.KtNameReferenceExpression)
             ?.let { types.valueBinding(it) } as? org.jetbrains.kotlin.psi.KtCallableDeclaration
         val reference = subjectVariable?.typeReference ?: binding?.typeReference
-        val source = if (reference == null &&
+        val type = if (reference == null &&
             subject is org.jetbrains.kotlin.psi.KtNameReferenceExpression
         ) {
             if (binding !is org.jetbrains.kotlin.psi.KtProperty || binding.getter != null ||
                 binding.hasDelegate()
             ) return null
+            val initial = inferType(binding.initializer, types) ?: return null
             if (binding.isVar) {
                 if (!binding.isLocal) return null
                 for (write in types.assignments[binding.name].orEmpty()) {
                     val ref = write.assignedName ?: continue
                     if (ref.receiver != null || types.valueBinding(ref) != binding) continue
                     if (!evaluatedBefore(subject, write)) {
-                        val assigned = inferType(write.right, types)
-                        if (assigned != ProjectionType("kotlin.Boolean")) return null
+                        val value = write.right?.unwrapped() ?: return null
+                        if (initial.nullable &&
+                            org.jetbrains.kotlin.psi.KtPsiUtil.isNullConstant(value)
+                        ) continue
+                        val assigned = inferType(value, types) ?: return null
+                        if (assigned != initial && assigned != initial.copy(nullable = false)) {
+                            return null
+                        }
                         continue
                     }
                     // A later write can precede this subject only on a shared back edge.
@@ -4597,10 +4629,9 @@ internal class SdkAccessTest {
                     if (sharedLoop) return null
                 }
             }
-            binding.initializer
-        } else subject
-        val type = if (reference != null) declaredType(reference, types)
-            else inferType(source, types)
+            initial
+        } else if (reference != null) declaredType(reference, types)
+        else inferType(subject, types)
         if (type?.name != "kotlin.Boolean" || type.arguments.isNotEmpty()) return null
         val literals = entries.filter { it.guard == null }.flatMap { it.conditions.toList() }
             .filterIsInstance<org.jetbrains.kotlin.psi.KtWhenConditionWithExpression>()
@@ -4674,6 +4705,11 @@ internal class SdkAccessTest {
             }
         }
         if (!verifyConstructor) return inferType(source, types)?.takeUnless { it.nullable }?.name
+        directResults(source)?.let { results ->
+            return results.map {
+                thrownType(it.expression, types, verifyConstructor = true) ?: return null
+            }.distinctBy { it.exceptionIdentity() }.singleOrNull()
+        }
         val selector = (source as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression)
             ?.selectorExpression ?: source
         val call = selector as? org.jetbrains.kotlin.psi.KtCallExpression ?: return null
@@ -4974,14 +5010,28 @@ internal class SdkAccessTest {
         return before - input + next
     }
 
-    // A leaf has no selection (null). A selection with only exits or eliminated
-    // nulls has no producing paths (empty). A missing branch stays unresolved.
+    // Type inference only needs direct exits. Running flow here would ask for
+    // Boolean coverage again while the subject type is still being inferred.
+    private fun directResults(expression: org.jetbrains.kotlin.psi.KtExpression) =
+        selectedResults(expression, false) {
+            it is org.jetbrains.kotlin.psi.KtReturnExpression ||
+                it is org.jetbrains.kotlin.psi.KtThrowExpression
+        }
+
     private fun receiverResults(
         expression: org.jetbrains.kotlin.psi.KtExpression,
         nonNull: Boolean,
         types: FeatureTypes,
+    ) = selectedResults(expression, nonNull) { exits(it, types) }
+
+    // A leaf has no selection (null). A selection with only exits or eliminated
+    // nulls has no producing paths (empty). A missing branch stays unresolved.
+    private fun selectedResults(
+        expression: org.jetbrains.kotlin.psi.KtExpression,
+        nonNull: Boolean,
+        exits: (org.jetbrains.kotlin.psi.KtExpression?) -> Boolean,
     ): List<ReceiverResult>? {
-        if (exits(expression, types)) return emptyList()
+        if (exits(expression)) return emptyList()
         val branches = resultsOf(expression)
         if (branches.isEmpty()) return null
         return buildList {
@@ -4998,7 +5048,7 @@ internal class SdkAccessTest {
                 if (required && value != null &&
                     org.jetbrains.kotlin.psi.KtPsiUtil.isNullConstant(value)
                 ) return
-                if (exits(value, types)) return
+                if (exits(value)) return
                 val nested = value?.let(::resultsOf).orEmpty()
                 if (value == null || nested.isEmpty()) add(ReceiverResult(value, required))
                 else nested.forEach { collect(value, it, required) }
@@ -7686,9 +7736,14 @@ internal class SdkAccessTest {
         expectAllowed(accepts("if (b) { h = a; if (b) { val h = Holder(other); $read } }"))
     }
 
-    private fun checkReceiverRead(body: String, guarded: Boolean = true) {
+    private fun checkReceiverRead(
+        body: String,
+        guarded: Boolean = true,
+        declarations: String = "",
+    ) {
         val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
-        val source = "class Holder(var selected: NoticesUiState) { val read get() = selected }" +
+        val source = declarations + Char(10) +
+            "class Holder(var selected: NoticesUiState) { val read get() = selected }" +
             Char(10) + "fun show(model: NoticesViewModel, other: NoticesUiState, b: Boolean, " +
             "c: Boolean, maybe: Boolean?) { val a = Holder(other); $body }"
         expectAllowed(allowed(file, source.replace("[0]", "")), body)
@@ -7805,18 +7860,32 @@ internal class SdkAccessTest {
         checkReceiverRead(handler("unknown() as kotlin.Error", "Exception"))
     }
 
-    private fun checkBooleanAssignment(declaration: String) {
+    private fun checkBooleanAssignment(
+        declaration: String,
+        nullable: Boolean = false,
+        declarations: String = "",
+    ) {
         val start = "a.selected = model.uiState.value; $declaration; val h: Holder"
-        val branch = "when (flag) { true -> h = a; false -> h = a }"
+        val extra = if (nullable) "; null -> h = a" else ""
+        val branch = "when (flag) { true -> h = a; false -> h = a$extra }"
         val read = "println(h.selected.items[0])"
-        checkReceiverRead("$start; $branch; $read")
+        checkReceiverRead("$start; $branch; $read", declarations = declarations)
         val fresh = branch.replace("h = a", "h = Holder(other)")
-        checkReceiverRead("$start; $fresh; $read", guarded = false)
+        checkReceiverRead("$start; $fresh; $read", guarded = false, declarations = declarations)
+        if (nullable) checkBooleanFallthrough(declaration, declarations)
     }
 
-    private fun checkBooleanFallthrough(declaration: String) {
-        checkReceiverRead("a.selected = model.uiState.value; $declaration; var h = a; " +
-            "when (flag) { true, false -> h = Holder(other) }; println(h.selected.items[0])")
+    private fun checkBooleanFallthrough(
+        declaration: String,
+        declarations: String = "",
+        includeNull: Boolean = false,
+    ) {
+        val cases = if (includeNull) "true, false, null" else "true, false"
+        val body = "a.selected = model.uiState.value; $declaration; var h = a; " +
+            "when (flag) { $cases -> h = Holder(other) }; println(h.selected.items[0])"
+        checkReceiverRead(body, declarations = declarations)
+        checkReceiverRead(body.replace("var h = a", "var h = Holder(other)"),
+            guarded = false, declarations = declarations)
     }
 
     @Test
@@ -7848,6 +7917,110 @@ internal class SdkAccessTest {
             "maybe ?: maybe", "maybe ?: unknown()", "unknown() ?: b", "unknown()!!",
         )) {
             checkBooleanFallthrough("val flag = $value")
+        }
+    }
+
+    @Test
+    fun `given an unverified method result then a Boolean receiver cannot prove coverage`() {
+        for (name in listOf("copy", "withDecision")) {
+            val method = "fun Boolean.$name(): Any = if (this) true else 42"
+            checkBooleanFallthrough("val flag = b.$name()", method)
+            checkBooleanFallthrough("val flag = maybe ?: b.$name()", method)
+            checkBooleanAssignment("val flag = b.$name() as Boolean", declarations = method)
+        }
+    }
+
+    @Test
+    fun `given overloaded negation then only Boolean operands establish coverage`() {
+        val box = "class Box { operator fun not(): Any = 42 }"
+        for (value in listOf("!Box()", "if (b) c else !Box()", "maybe ?: !Box()")) {
+            checkBooleanFallthrough("val flag = $value", box)
+        }
+        checkBooleanFallthrough("val flag = !maybe", "operator fun Boolean?.not(): Any = 42")
+        checkBooleanAssignment("val flag = if (b) c else !c", declarations = box)
+    }
+
+    @Test
+    fun `given a nullable Boolean reassignment then coverage still requires null`() {
+        val start = "val opt: Boolean? = if (c) b else null; var flag = maybe"
+        for (value in listOf("opt", "opt as Boolean?", "null", "b")) {
+            checkBooleanAssignment("$start; flag = $value", nullable = true)
+        }
+        checkBooleanFallthrough("$start; flag = unknown()", includeNull = true)
+    }
+
+    private fun checkNullableHolder(declaration: String) {
+        val start = "$declaration; val x = if (c) a else missing"
+        val write = "x?.selected = model.uiState.value; println(a.selected.items[0])"
+        checkReceiverRead("$start; $write")
+        val read = "a.selected = model.uiState.value; println(x?.selected?.items!![0])"
+        checkReceiverRead("$start; $read")
+        checkReceiverRead(start.replace(") a else", ") Holder(other) else") + "; $write",
+            guarded = false)
+    }
+
+    @Test
+    fun `given compatible selection results then nullable branches widen the type`() {
+        for (value in listOf(
+            "if (b) c else maybe", "if (b) null else c",
+            "when (b) { true -> maybe; else -> null }",
+            "try { maybe } catch (e: Exception) { c }",
+        )) checkBooleanAssignment("val flag = $value", nullable = true)
+        checkNullableHolder("val n: Holder? = null; var missing = if (b) n else null")
+        checkBooleanFallthrough("val flag = if (b) c else unknown()", includeNull = true)
+        checkBooleanFallthrough("val flag = if (b) c else 42", includeNull = true)
+    }
+
+    @Test
+    fun `given compatible Elvis operands then the fallback determines nullability`() {
+        val start = "val opt: Boolean? = if (c) b else null"
+        checkBooleanAssignment("$start; val flag = maybe ?: opt", nullable = true)
+        checkBooleanAssignment("$start; val flag = (maybe ?: opt)!!")
+        checkBooleanAssignment("$start; val flag = (maybe ?: opt) ?: b")
+        checkNullableHolder("val n: Holder? = null; val m: Holder? = null; var missing = n ?: m")
+        checkBooleanFallthrough("val flag = maybe ?: unknown()", includeNull = true)
+        checkBooleanFallthrough("val flag = maybe ?: 42", includeNull = true)
+    }
+
+    @Test
+    fun `given a direct exit then only producing alternatives determine coverage`() {
+        for (value in listOf(
+            "maybe ?: return", "maybe ?: throw Error()", "if (b) c else return",
+            "when (b) { true -> c; false -> throw Error() }",
+            "try { c } catch (e: Exception) { return }",
+        )) checkBooleanAssignment("val flag = $value")
+        checkBooleanFallthrough("val flag = if (b) unknown() else return")
+    }
+
+    @Test
+    fun `given a safe field read then coverage includes a missing receiver`() {
+        val box = "class Box(val enabled: Boolean)"
+        val start = "val box: Box? = if (c) Box(b) else null; val flag = box?.enabled"
+        checkBooleanAssignment(start, nullable = true, declarations = box)
+        checkBooleanAssignment("$start ?: b", declarations = box)
+        checkBooleanAssignment("$start!!", declarations = box)
+        checkBooleanFallthrough("$start ?: b", "class Box(val enabled: Any)")
+        checkBooleanFallthrough("$start ?: b", "class Box(b: Boolean) { val enabled get() = 42 }")
+    }
+
+    @Test
+    fun `given a selected identity cast then only matching handlers see the guarded holder`() {
+        val cast = "kotlin.Error() as kotlin.Error"
+        fun handler(value: String, caught: String) =
+            "a.selected = model.uiState.value; var h = Holder(other); val problem = $value; " +
+                "try { throw if (b) { h = Holder(other); kotlin.Exception() } " +
+                "else { h = a; problem } } catch (e: kotlin.$caught) { " +
+                "println(h.selected.items[0]) } catch (t: Throwable) {}"
+        for (value in listOf(
+            "if (c) $cast else kotlin.Error()",
+            "when (c) { true -> $cast; else -> $cast }",
+            "try { $cast } catch (e: Exception) { kotlin.Error() }",
+        )) {
+            checkReceiverRead(handler(value, "Exception"), guarded = false)
+            checkReceiverRead(handler(value, "Error"))
+        }
+        for (other in listOf("kotlin.Exception()", "unknown() as kotlin.Error")) {
+            checkReceiverRead(handler("if (c) $cast else $other", "Exception"))
         }
     }
 
