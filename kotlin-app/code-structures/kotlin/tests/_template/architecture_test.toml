@@ -790,7 +790,7 @@ internal class SdkAccessTest {
             }
             for (directive in file.importDirectives) {
                 if (directive.visibleName != first) continue
-                if ((typeOnly || context is org.jetbrains.kotlin.psi.KtDotQualifiedExpression) &&
+                if ((typeOnly || context.isValuePath()) &&
                     !directive.applicableAt(context, typeOnly)
                 ) continue
                 val imported = directive.importedFqName?.asString() ?: continue
@@ -1014,17 +1014,30 @@ internal class SdkAccessTest {
             }
         }
 
-        // A dotted value starts with a bare reference, not a call. Only an implicit
-        // receiver can supply a top-level extension for that root or a bare call.
+        // Both Boolean and Boolean.Companion read a value at the root of the path.
+        private fun org.jetbrains.kotlin.psi.KtElement.isValuePath(): Boolean {
+            if (this !is org.jetbrains.kotlin.psi.KtNameReferenceExpression) {
+                return this is org.jetbrains.kotlin.psi.KtDotQualifiedExpression
+            }
+            if (receiver != null) return false
+            return when (val use = parent) {
+                is org.jetbrains.kotlin.psi.KtCallExpression -> use.calleeExpression != this
+                is org.jetbrains.kotlin.psi.KtCallableReferenceExpression ->
+                    use.callableReference != this
+                else -> true
+            }
+        }
+
+        // Only an implicit receiver can supply an extension for a bare read or call.
         private fun org.jetbrains.kotlin.psi.KtNamedDeclaration.competesAt(
             ref: org.jetbrains.kotlin.psi.KtElement,
         ): Boolean {
             if (this !is org.jetbrains.kotlin.psi.KtCallableDeclaration ||
                 parent !is org.jetbrains.kotlin.psi.KtFile
             ) return true
+            if (this is org.jetbrains.kotlin.psi.KtNamedFunction && ref.isValuePath()) return false
             var root = ref
             while (root is org.jetbrains.kotlin.psi.KtDotQualifiedExpression) {
-                if (this is org.jetbrains.kotlin.psi.KtNamedFunction) return false
                 root = root.receiverExpression.unwrapped()
             }
             if (root !is org.jetbrains.kotlin.psi.KtSimpleNameExpression || root.receiver != null) {
@@ -1718,11 +1731,13 @@ internal class SdkAccessTest {
                 typeOnly && (candidate in topLevel || candidate in declarations ||
                     candidate in aliases || owner != null) -> visibleClassifier(candidate, value)
                 candidate in topLevel -> competingTopLevel(candidate, value)
-                candidate in declarations || candidate in callables -> true
+                visibleClassifier(candidate, value, includeEntries = true) -> true
+                callables[candidate].orEmpty().any { it.visibleFrom(value) } -> true
                 owner != null -> owner.declarations.any { member ->
-                    member is org.jetbrains.kotlin.psi.KtNamedDeclaration && member.name == name
+                    member is org.jetbrains.kotlin.psi.KtNamedDeclaration &&
+                        member.name == name && member.visibleFrom(value)
                 } || owner.primaryConstructorParameters.any { p ->
-                    p.hasValOrVar() && p.name == name
+                    p.hasValOrVar() && p.name == name && p.visibleFrom(value)
                 }
                 source in standardPackages -> standardType(candidate) != null
                 standard in coroutineStreams && source in coroutinePackages ->
@@ -9918,6 +9933,67 @@ internal class SdkAccessTest {
     @Test
     fun `given explicit imports then unreachable extensions cannot redirect companion paths`() {
         checkCompanionImports(wildcard = false)
+    }
+
+    private fun checkImportedSingleton(value: String, path: String, declaration: String) {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val line = Char(10)
+        val support = "package auxiliary" + line + declaration
+        val network = parser.createFile("Network.kt", support)
+        val header = "import auxiliary.$path" + line
+        val source = "package example" + line + header +
+            "class Holder(var selected: NoticesUiState)" + line +
+            "fun show(model: NoticesViewModel, other: NoticesUiState) { " +
+            "val Holder = $value; val h = Holder(other); h.selected = model.uiState.value; "
+        fun accepts(index: String): Boolean {
+            val tree = parser.createFile("Other.kt", "${source}println(h.selected.items$index) }")
+            return allowed(file, tree, false, FeatureTypes(listOf(tree, network)))
+        }
+        assertFalse(accepts("[0]"), source)
+        expectAllowed(accepts(""), source)
+        val type = if (value == "Unit") value else value.substringBefore('.') + ".Companion"
+        val box = "class Box { infix fun matches(v: kotlin.$type): kotlin.Boolean = true }"
+        checkImportedBooleanCoverage(support, header + box, "val flag = Box() matches $value")
+    }
+
+    @Test
+    fun `given unreachable explicit extensions then shorthand companions stay visible`() {
+        for (name in listOf("Boolean", "Int", "String")) {
+            for (member in listOf(name, "other")) {
+                val path = if (member == name) name else "$member as $name"
+                checkImportedSingleton(name, path, "val Long.$member: Int get() = 0")
+                checkImportedSingleton(name, path, "fun Long.$member() = Unit")
+            }
+        }
+    }
+
+    @Test
+    fun `given wildcard functions then bare singleton reads keep their standard types`() {
+        for (name in listOf("Boolean", "Int", "String", "Unit")) {
+            checkImportedSingleton(name, "*", "fun $name() = Unit")
+        }
+    }
+
+    @Test
+    fun `given a class wildcard then private members cannot hide standard names`() {
+        val line = Char(10)
+        for (name in listOf("Boolean", "Int", "String")) {
+            val value = "$name.Companion"
+            checkImportedSingleton(value, "Boxed.*", "class Boxed { private class $name }")
+            checkImportedSingleton(value, "Boxed.*", "class Boxed { private val $name = 0 }")
+            checkImportedSingleton(value, "Boxed.*", "class Boxed(private val $name: Int)")
+            checkImportedSingleton(name, "Boxed.*",
+                "class Boxed { companion object { private val $name = 0 } }")
+        }
+        for ((target, args) in listOf(channelFactory to "<Int>()", stateFactory to "(0)")) {
+            val name = target.substringAfterLast('.')
+            val support = "package auxiliary" + line + "class Boxed { private class $name }"
+            val imports = "import auxiliary.Boxed.*" + line +
+                "import " + target.substringBeforeLast('.') + ".*" + line
+            val box = "class Box { infix fun matches(v: $target<Int>): Boolean = true }"
+            checkImportedBooleanCoverage(support, imports + box,
+                "val flag = Box() matches $name$args")
+        }
     }
 
     @Test
