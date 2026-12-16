@@ -8425,10 +8425,35 @@ class _DeclTsBindings:
             yield from self.publish(d, i, symbol)
 
 
+# Recognise implicit aliases at column zero using the same shapes in fragments.
+# An ordinary value assignment (`X = 5`, `X = "a"`, `X = SomeClass()`) is not a type.
+_DECL_PYTHON_IMPLICIT_ALIASES = (
+    r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:NewType|Literal|Annotated)\s*[\[(]",
+    r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:"
+    r"dict|list|set|tuple|frozenset|type|Union|Optional|Callable|Sequence|Mapping|"
+    r"Iterable|Iterator|ClassVar|Final|Awaitable|Coroutine|Generator|AsyncIterator|"
+    r"AsyncIterable|Type|Generic|Protocol|NamedTuple|TypedDict|Deque|DefaultDict|"
+    r"Counter|OrderedDict|ChainMap)"
+    r"\s*\[",
+    # A bare capitalised name before `[` is a generic type alias only when the subscript
+    # starts with a type: another capitalised name, a builtin type, `None`, `...` or a
+    # quoted forward reference. `Items = Catalog[0]` and `X = Table["k"]` are value
+    # subscripts, not declarations.
+    r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*"
+    r"(?!(?:Literal|Annotated)\s*\[)[A-Z]\w*\s*"
+    r"\[\s*(?:[A-Z]\w*|int|str|bytes|bool|float|complex|object|list|dict|set|tuple|"
+    r"frozenset|type|None\b|\.\.\.|['\"]\s*[A-Z]\w*)",
+)
+
+
 def _decl_parse(code, lang, *, file="", python=None):
     """Parse the type declarations and members of one code snippet."""
     if lang == "typescript":
         return _DeclTsBindings(code, file).declarations()
+    if lang == "python":
+        python = python or _DeclPythonUses.parse(code)
+        if python:
+            return [decl for decl in python.declarations if "Placeholder" not in decl.name]
     cleaned = _decl_clean(code, lang)
     found = []
     decl_positions = []
@@ -8454,37 +8479,11 @@ def _decl_parse(code, lang, *, file="", python=None):
     elif lang == "c":
         patterns.append(r"\b(?P<kind>struct|enum|union)\s+(?P<name>[A-Z]\w*)")
     elif lang == "python":
-        python = python or _DeclPythonUses.parse(code)
-        if python:
-            found.extend(python.declarations)
-        else:
-            # Retain the lexical fallback for incomplete snippets.
-            patterns.append(r"\b(?P<kind>class)\s+(?P<name>" + _DECL_TYPE_NAME + ")")
-            patterns.append(r"(?m)^(?P<kind>type)\s+(?P<name>[A-Z]\w*)\s*=")
-            patterns.append(r"(?m)^(?P<name>[A-Z]\w*)\s*:\s*TypeAlias\s*=")
-        # Recognise implicit aliases at column zero using the same shapes in fragments.
-        # An ordinary value assignment (`X = 5`, `X = "a"`, `X = SomeClass()`) is not a type.
-        patterns.append(
-            r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:NewType|Literal|Annotated)\s*[\[(]"
-        )
-        patterns.append(
-            r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:"
-            r"dict|list|set|tuple|frozenset|type|Union|Optional|Callable|Sequence|Mapping|"
-            r"Iterable|Iterator|ClassVar|Final|Awaitable|Coroutine|Generator|AsyncIterator|"
-            r"AsyncIterable|Type|Generic|Protocol|NamedTuple|TypedDict|Deque|DefaultDict|"
-            r"Counter|OrderedDict|ChainMap)"
-            r"\s*\["
-        )
-        # A bare capitalised name before `[` is a generic type alias only when the subscript
-        # starts with a type: another capitalised name, a builtin type, `None`, `...` or a
-        # quoted forward reference. `Items = Catalog[0]` and `X = Table["k"]` are value
-        # subscripts, not declarations.
-        patterns.append(
-            r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*"
-            r"(?!(?:Literal|Annotated)\s*\[)[A-Z]\w*\s*"
-            r"\[\s*(?:[A-Z]\w*|int|str|bytes|bool|float|complex|object|list|dict|set|tuple|"
-            r"frozenset|type|None\b|\.\.\.|['\"]\s*[A-Z]\w*)"
-        )
+        # Retain the lexical fallback for incomplete snippets.
+        patterns.append(r"\b(?P<kind>class)\s+(?P<name>" + _DECL_TYPE_NAME + ")")
+        patterns.append(r"(?m)^(?P<kind>type)\s+(?P<name>[A-Z]\w*)\s*=")
+        patterns.append(r"(?m)^(?P<name>[A-Z]\w*)\s*:\s*TypeAlias\s*=")
+        patterns.extend(_DECL_PYTHON_IMPLICIT_ALIASES)
     if lang == "rust":
         for leaf, exported in _decl_rust_imports(cleaned):
             original, alias = leaf.groups()
@@ -9984,6 +9983,11 @@ class _DeclPythonUses(ast.NodeVisitor):
             return None
         visitor = cls(allowed)
         visitor.resolve(tree.body)
+        # Keep the inventory and the order check on the same module aliases.
+        cleaned = _decl_clean(code, "python")
+        for pattern in _DECL_PYTHON_IMPLICIT_ALIASES:
+            for match in re.finditer(pattern, cleaned):
+                visitor.declarations.append(_DeclType(match.group("name"), "type", "python", ""))
         return visitor
 
     def __init__(self, allowed):
@@ -10106,13 +10110,18 @@ class _DeclPythonUses(ast.NodeVisitor):
                 self.pending_generators.discard(gen)
         elif call:
             reads, self.reads = self.reads, caller_reads
+            if inner.effects:
+                # Helpers and comprehensions can read this call's pending writes.
+                # Only reads of the incoming binding constrain post-write reuse.
+                writes = set(inner.effects.values())
+                reads = {(name, source) for name, source in reads if source not in writes}
             self.reads.update(reads)
             if inner.effects:
                 stable = state == self.call_state(parent)
                 changed = self.scope.apply_effects(inner, call)
                 # Cache the post-write state for unread names, including
                 # plain collections. Lazy objects have their own execution state.
-                if (not stable or not changed.isdisjoint(reads)
+                if (not stable or not changed.isdisjoint(name for name, _ in reads)
                         or (changed and any(s.functions or s.type_aliases
                                             or any(i.definition or i.node for i in s.iterables.values())
                                             for s in inner.effects.values()))):
@@ -10139,10 +10148,9 @@ class _DeclPythonUses(ast.NodeVisitor):
         scope = self.scope
         lexical = scope.lexical_owner(name, position)
         owner, at = scope.visible_binding(lexical, name, None if self.deferred else position)
-        # Reading this invocation's own pending write does not depend on the
-        # incoming binding. Earlier reads and reads of caller writes still do.
-        if owner is not scope.effects.get(lexical):
-            self.reads.add(name)
+        # Keep the source of a pending write distinct from an earlier read
+        # of the same name, even across nested calls and cache hits.
+        self.reads.add((name, owner if owner is not lexical else None))
         if (name in owner.bindings or name in owner.events or (owner.kind == "def" and name in owner.locals)
                 or (owner is self.module and name in owner.classes)):
             return owner, at
@@ -10170,8 +10178,7 @@ class _DeclPythonUses(ast.NodeVisitor):
             self.uses[position] = (name, context, owner is not None)
 
     def results(self, *, scoped=False):
-        # Only the completed walk knows which annotations actually denoted
-        # TypeAlias. An unresolved earlier call cannot use that inventory entry.
+        # An unresolved earlier call cannot use a later alias from the inventory.
         aliases = {decl.name for decl in self.declarations if decl.kind == "type"}
         for position, (name, context, unbound) in sorted(self.uses.items()):
             use = (name, position[0] - 1, context)
@@ -10497,9 +10504,16 @@ class _DeclPythonUses(ast.NodeVisitor):
             # A variable from an unknown factory may still hold a list.
             owner, _ = self.owner(receiver.id, (receiver.lineno, receiver.col_offset))
             return not owner or (not owner.origins.get(receiver.id) and receiver.id not in owner.functions)
-        if isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name):
+        if isinstance(receiver, ast.Subscript) and isinstance(receiver.slice, ast.Slice):
+            return self.list_receiver(receiver.value, self.named_iterable(receiver.value))
+        if isinstance(receiver, ast.Call):
             func = receiver.func
-            return func.id == "list" and not self.owner(func.id, (func.lineno, func.col_offset))[0]
+            if isinstance(func, ast.Attribute) and func.attr == "copy":
+                return self.list_receiver(func.value, self.named_iterable(func.value))
+            if isinstance(func, ast.Subscript):
+                func = func.value
+            return (isinstance(func, ast.Name) and func.id == "list"
+                    and not self.owner(func.id, (func.lineno, func.col_offset))[0])
         return isinstance(receiver, (ast.List, ast.ListComp, ast.Attribute))
 
     def visit_FunctionDef(self, node):

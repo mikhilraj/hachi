@@ -222,6 +222,38 @@ use()"""
                 self.assert_factory(f"{lines[0]}\nleaf(); saved = items; leaf(); saved.clear()\n"
                                     "[(Factory := int) for _ in items]", True)
 
+    def test_fresh_collections_reuse_state_across_helpers_and_comprehensions(self):
+        visitor = check_config._DeclPythonUses
+        for helper, body in (("def fill(): items.append(1)", "items = list(); fill()"),
+                             ("def fill(): items[1] = 1", "items = {}; fill()"),
+                             ("", "items = [1]; [x for _ in [1] for x in items]")):
+            with self.subTest(body=body):
+                lines = [helper, f"def leaf(): global items; {body}"]
+                name = "leaf"
+                for index in range(12):
+                    lines.append(f"def step{index}(): {name}(); {name}()")
+                    name = f"step{index}"
+                lines.extend((f"{name}()", "[(Factory := int) for _ in items]"))
+                with mock.patch.object(visitor, "visit_body", autospec=True,
+                                       side_effect=visitor.visit_body) as visits:
+                    self.assert_factory("\n".join(lines), True)
+                    self.assertLessEqual(visits.call_count, 30)
+
+    def test_nested_reads_before_rebinding_still_observe_previous_collection(self):
+        for read in ("observe()", "[(Factory := int) for _ in [1] for x in items]"):
+            with self.subTest(read=read):
+                self.assert_factory(f"""items = []
+def observe():
+    global Factory
+    [(Factory := int) for x in items]
+def replace():
+    global items, Factory
+    {read}
+    items = [1]
+    [x for _ in [1] for x in items]
+replace()
+replace()""", True)
+
     def test_read_before_rebinding_still_observes_previous_collection(self):
         self.assert_factory("""items = []
 def replace():
@@ -279,6 +311,26 @@ del Later""", [])
         self.assert_factory(code, False)
         self.assert_factory(code + "\nlist(g)", True)
 
+    def test_extend_on_list_expressions_consumes_at_the_call(self):
+        for receiver in ("items[:]", "items.copy()", "list[int]()"):
+            self.assert_consumption_order(f"items = []\n{receiver}.extend(defer())")
+        for receiver in ("items[:]", "items.copy()"):
+            self.assert_consumption_order(f"items = make_items()\n{receiver}.extend(defer())")
+            self.assert_iterations("[]", f"{receiver}.extend([1])", False)
+
+    def test_extend_on_non_list_expressions_leaves_generators_deferred(self):
+        for receiver in ("sink[:]", "sink.copy()", "list[int]()"):
+            with self.subTest(receiver=receiver):
+                self.assert_factory(f"""class Sink:
+    def extend(self, values): pass
+    def copy(self): return self
+    def __getitem__(self, key): return self
+    def __class_getitem__(cls, key): return cls
+sink = Sink()
+list = Sink
+g = ((Factory := int) for _ in [1])
+{receiver}.extend(g)""", False)
+
     def test_declared_extend_method_does_not_consume_the_argument(self):
         definition = """class Sink:
     @staticmethod
@@ -299,6 +351,15 @@ sink = Sink()
             with self.subTest(value=value):
                 self.assert_factory(f"items = {value}\nalias = items\n"
                                     "g = ((Factory := int) for _ in [1])\nalias.extend(g)", consumes)
+
+    def test_implicit_generic_alias_calls_respect_declaration_order(self):
+        for alias, call, context in (("list[int]", "Record()", "ctor"),
+                                     ("dict[str, int]", "Record.fromkeys([])", "receiver")):
+            for prefix in ("", "class Holder: value = "):
+                with self.subTest(alias=alias, prefix=prefix):
+                    declaration = f"Record = {alias}"
+                    self.assert_findings(f"{prefix}{call}\n{declaration}", [("K1", "Record", context)])
+                    self.assert_findings(f"{declaration}\n{prefix}{call}", [])
 
     def test_module_type_alias_calls_respect_declaration_order(self):
         cases = [("Record: TypeAlias = int", "Record()", "ctor"), ("Record: Marker = int", "Record()", "ctor")]
