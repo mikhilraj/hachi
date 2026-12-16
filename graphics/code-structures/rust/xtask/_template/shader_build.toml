@@ -63,6 +63,10 @@ const SPIRV_OUTPUTS: &str = "crates/vulkan/infrastructure/shaders/spirv";
 const WGSL_OUTPUTS: &str = "crates/webgpu/infrastructure/shaders/wgsl";
 /// SPIR-V 1.3, what Vulkan 1.1 reads (artefacts.toml [graphics] spirv_version).
 const SPIRV_VERSION: (u8, u8) = (1, 3);
+/// WebGPU's default maxInterStageShaderVariables: locations 0..=15 and at most 16 variables.
+const MAX_INTER_STAGE_SHADER_VARIABLES: u32 = 16;
+/// The WebGPU renderer's one colour attachment: location 0, RGBA/BGRA sRGB, OneMinusSrcAlpha.
+const COLOR_TARGET_LOCATION: u32 = 0;
 
 // naga's per-stage option, writer and reflection types this command names.
 type SpirvOptions<'a> = naga::back::spv::Options<'a>;
@@ -79,6 +83,10 @@ type ImageDimension = naga::ImageDimension;
 type ScalarKind = naga::ScalarKind;
 type Scalar = naga::Scalar;
 type ArraySize = naga::ArraySize;
+type Interpolation = naga::Interpolation;
+type Sampling = naga::Sampling;
+type BuiltIn = naga::BuiltIn;
+type VectorSize = naga::VectorSize;
 type ModuleInfo = naga::valid::ModuleInfo;
 
 /*
@@ -95,8 +103,8 @@ Returns: Unit once every output is written.
 Errors:
 - Shader: naga fails to parse, validate or translate a source, or a uniform stride is incompatible
   with Vulkan 1.1. Nothing is written.
-- Layout: entry points, vertex inputs or inter-stage values disagree, or normalisation changes
-  a buffer layout. Nothing is written.
+- Layout: entry points, vertex inputs, inter-stage values or fragment outputs disagree, or
+  normalisation changes a buffer layout. Nothing is written.
 - MissingShader or ExtraShader: a kind without its source, or a file no kind owns.
 - Io: publication stops and attempts to remove its own temporary file. Earlier renames stand.
 
@@ -180,7 +188,9 @@ impl ShaderTree {
     /// Fails a missing or an extra source or output in either current family (the same complete
     /// SPIR-V and normalised WGSL sets build always writes), and a source whose reflected entry
     /// points (exact name and stage pairs), bindings (every one of which an entry point must use,
-    /// a sampled texture and a sampler told apart by type), vertex inputs, storage strides,
+    /// a sampled texture and a sampler told apart by type), vertex inputs, inter-stage interface
+    /// (WebGPU's 16-variable limits, canonical WGSL interpolation defaults and matching types),
+    /// fragment outputs (the renderer's location-0 vec4<f32> colour target), storage strides,
     /// Bin2d record and parameter members (names in order, u32 words) or workgroup size
     /// differ from its kind's declaration in graphics-domain. The uniform block must fit
     /// one UNIFORM_BLOCK_BYTES slot. The committed WGSL must preserve every buffer layout.
@@ -394,18 +404,19 @@ fn check_entry_points(kind: PipelineKind, module: &naga::Module) -> Result<(), X
     if declared != reflected {
         return Err(XtaskError::Layout { kind, detail: "entry points" });
     }
-    check_inter_stage(kind, module)
+    check_inter_stage(kind, module)?;
+    check_fragment_outputs(kind, module)
 }
 
 /// Flatten direct bindings and struct members alike. Built-ins come from the API.
-fn user_locations<'a>(
+fn io_bindings<'a>(
     module: &'a naga::Module,
     fields: impl IntoIterator<Item = (naga::Handle<naga::Type>, &'a Option<naga::Binding>)>,
 ) -> Vec<(&'a naga::Binding, &'a TypeInner)> {
     let mut values = Vec::new();
     let mut add = |ty: naga::Handle<naga::Type>, binding: &'a Option<naga::Binding>| {
-        if let Some(location @ naga::Binding::Location { .. }) = binding {
-            values.push((location, &module.types[ty].inner));
+        if let Some(binding) = binding {
+            values.push((binding, &module.types[ty].inner));
         }
     };
     for (ty, binding) in fields {
@@ -420,8 +431,58 @@ fn user_locations<'a>(
     values
 }
 
-/// Naga applies WGSL defaults. Binding equality includes location, interpolation and sampling.
-/// Each fragment input needs a matching output, independent of argument order and names.
+/// Flatten direct location bindings and struct members alike; built-ins are ignored.
+fn user_locations<'a>(
+    module: &'a naga::Module,
+    fields: impl IntoIterator<Item = (naga::Handle<naga::Type>, &'a Option<naga::Binding>)>,
+) -> Vec<(&'a naga::Binding, &'a TypeInner)> {
+    let mut values = Vec::new();
+    for (binding, ty) in io_bindings(module, fields) {
+        if let naga::Binding::Location { .. } = *binding {
+            values.push((binding, ty));
+        }
+    }
+    values
+}
+
+/// Canonical WGSL interpolation and sampling: omitted sampling is center for perspective and
+/// linear and first for flat; omitted interpolation is perspective for floats and flat otherwise.
+fn canonical_location<'a>(
+    binding: &naga::Binding,
+    ty: &'a TypeInner,
+) -> Option<(naga::Binding, &'a TypeInner)> {
+    let naga::Binding::Location {
+        location,
+        interpolation,
+        sampling,
+        blend_src,
+        per_primitive,
+    } = *binding
+    else {
+        return None;
+    };
+    let interpolation = interpolation.unwrap_or(match ty.scalar_kind() {
+        Some(ScalarKind::Float) => Interpolation::Perspective,
+        _ => Interpolation::Flat,
+    });
+    let sampling = sampling.unwrap_or(match interpolation {
+        Interpolation::Flat => Sampling::First,
+        _ => Sampling::Center,
+    });
+    let canonical = naga::Binding::Location {
+        location,
+        interpolation: Some(interpolation),
+        sampling: Some(sampling),
+        blend_src,
+        per_primitive,
+    };
+    Some((canonical, ty))
+}
+
+/// Canonicalize interpolation defaults, then enforce WebGPU's default
+/// maxInterStageShaderVariables = 16: user locations run 0..=15 and each stage counts at most 16
+/// variables. Vertex outputs include unconsumed ones; fragment inputs also count front_facing,
+/// sample_index and sample_mask. Each fragment input needs a matching vertex output.
 fn check_inter_stage(kind: PipelineKind, module: &naga::Module) -> Result<(), XtaskError> {
     let PipelineKind::Render(_) = kind else { return Ok(()) };
     let mismatch = || XtaskError::Layout { kind, detail: "inter-stage interface" };
@@ -430,8 +491,81 @@ fn check_inter_stage(kind: PipelineKind, module: &naga::Module) -> Result<(), Xt
     let fragment = stage(ShaderStage::Fragment).ok_or_else(mismatch)?;
     let result = vertex.function.result.as_ref().ok_or_else(mismatch)?;
     let outputs = user_locations(module, [(result.ty, &result.binding)]);
+    let location_limit = |location: u32| location >= MAX_INTER_STAGE_SHADER_VARIABLES;
+    if outputs.len() > MAX_INTER_STAGE_SHADER_VARIABLES as usize
+        || outputs.iter().any(|&(binding, _)| {
+            matches!(*binding, naga::Binding::Location { location, .. }
+                if location_limit(location))
+        })
+    {
+        return Err(mismatch());
+    }
     let args = fragment.function.arguments.iter().map(|arg| (arg.ty, &arg.binding));
-    if user_locations(module, args).iter().any(|input| !outputs.contains(input)) {
+    let inputs = io_bindings(module, args);
+    let mut fragment_variables = 0usize;
+    for &(binding, _) in &inputs {
+        match *binding {
+            naga::Binding::Location { location, .. } => {
+                if location_limit(location) {
+                    return Err(mismatch());
+                }
+                fragment_variables += 1;
+            }
+            naga::Binding::BuiltIn(
+                BuiltIn::FrontFacing | BuiltIn::SampleIndex | BuiltIn::SampleMask,
+            ) => fragment_variables += 1,
+            naga::Binding::BuiltIn(_) => {}
+        }
+    }
+    if fragment_variables > MAX_INTER_STAGE_SHADER_VARIABLES as usize {
+        return Err(mismatch());
+    }
+    let outputs: Vec<_> = outputs
+        .iter()
+        .filter_map(|&(binding, ty)| canonical_location(binding, ty))
+        .collect();
+    if inputs
+        .into_iter()
+        .filter_map(|(binding, ty)| canonical_location(binding, ty))
+        .any(|input| !outputs.contains(&input))
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+/// The WebGPU renderer targets one RGBA/BGRA sRGB attachment at location 0 with OneMinusSrcAlpha
+/// blending, so the fragment result must be vec4<f32> at @location(0) and no other user-defined
+/// output. Built-in frag_depth and sample_mask outputs do not occupy a colour location.
+fn check_fragment_outputs(kind: PipelineKind, module: &naga::Module) -> Result<(), XtaskError> {
+    let PipelineKind::Render(_) = kind else { return Ok(()) };
+    let mismatch = || XtaskError::Layout { kind, detail: "fragment outputs" };
+    let fragment = module
+        .entry_points
+        .iter()
+        .find(|entry| entry.stage == ShaderStage::Fragment)
+        .ok_or_else(mismatch)?;
+    let result = fragment.function.result.as_ref().ok_or_else(mismatch)?;
+    let outputs = io_bindings(module, [(result.ty, &result.binding)]);
+    let mut colour = false;
+    for &(binding, ty) in &outputs {
+        match *binding {
+            naga::Binding::Location { location, .. } => {
+                let target = location == COLOR_TARGET_LOCATION
+                    && matches!(
+                        *ty,
+                        TypeInner::Vector { size: VectorSize::Quad, scalar: Scalar::F32 }
+                    );
+                if !target || colour {
+                    return Err(mismatch());
+                }
+                colour = true;
+            }
+            naga::Binding::BuiltIn(BuiltIn::FragDepth | BuiltIn::SampleMask) => {}
+            naga::Binding::BuiltIn(_) => return Err(mismatch()),
+        }
+    }
+    if !colour {
         return Err(mismatch());
     }
     Ok(())
@@ -773,6 +907,176 @@ mod tests {
     }
 
     #[test]
+    fn equivalent_interpolation_defaults_match_inter_stage() {
+        let kind = PipelineKind::Render(RenderKind::Gradient);
+        let check = |text: &str| {
+            let (module, info) =
+                validate_text(Path::new("gradient.wgsl"), text).expect("valid WGSL");
+            check_entry_points(kind, &module)?;
+            let normalised = naga::back::wgsl::write_string(&module, &info, WriterFlags::empty())
+                .expect("normalised WGSL");
+            check_normalised(kind, &module, Path::new("gradient.wgsl"), &normalised)
+        };
+        let pairs = [
+            ("", "@interpolate(perspective, center)"),
+            ("", "@interpolate(perspective)"),
+            ("@interpolate(linear)", "@interpolate(linear, center)"),
+            ("@interpolate(flat)", "@interpolate(flat, first)"),
+            ("@interpolate(perspective)", "@interpolate(perspective)"),
+            ("@interpolate(linear, center)", "@interpolate(linear)"),
+            ("@interpolate(flat, first)", "@interpolate(flat)"),
+            ("@interpolate(perspective, center)", ""),
+        ];
+        for (vertex, fragment) in pairs {
+            for structured in [false, true] {
+                let inputs = if structured {
+                    format!("struct In {{ @location(0) {fragment} uv: vec2f }}
+                        @fragment fn fs_main(input: In) -> @location(0) vec4f {{
+                            return vec4f(input.uv, 0.0, 1.0);
+                        }}")
+                } else {
+                    format!("@fragment fn fs_main(@location(0) {fragment} uv: vec2f)
+                        -> @location(0) vec4f {{ return vec4f(uv, 0.0, 1.0); }}")
+                };
+                let text = format!("
+                    struct Out {{ @builtin(position) pos: vec4f, @location(0) {vertex} uv: vec2f }}
+                    @vertex fn vs_main() -> Out {{ return Out(vec4f(0), vec2f(0)); }}
+                    {inputs}
+                ");
+                check(&text).unwrap_or_else(|error| {
+                    panic!("{vertex} / {fragment} / {structured}: {error}")
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn webgpu_inter_stage_limits_are_enforced() {
+        let kind = PipelineKind::Render(RenderKind::Gradient);
+        let interface = |outputs: &[u32], inputs: &[u32], builtins: &[&str]| {
+            let fields: Vec<String> = outputs.iter()
+                .map(|location| format!("@location({location}) v{location}: vec2f,"))
+                .collect();
+            let values: Vec<&str> = outputs.iter().map(|_| "vec2f(0)").collect();
+            let mut init = vec!["vec4f(0)"];
+            init.extend(values);
+            let mut params: Vec<String> = inputs.iter()
+                .map(|location| format!("@location({location}) i{location}: vec2f"))
+                .collect();
+            for builtin in builtins {
+                params.push(match *builtin {
+                    "front_facing" => "@builtin(front_facing) front: bool".to_owned(),
+                    "sample_index" => "@builtin(sample_index) sample: u32".to_owned(),
+                    "sample_mask" => "@builtin(sample_mask) mask: u32".to_owned(),
+                    _ => unreachable!("known builtin"),
+                });
+            }
+            format!("
+                struct Out {{ @builtin(position) position: vec4f, {} }}
+                @vertex fn vs_main() -> Out {{ return Out({}); }}
+                @fragment fn fs_main({}) -> @location(0) vec4f {{ return vec4f(1); }}
+            ", fields.join(" "), init.join(", "), params.join(", "))
+        };
+        let check = |text: &str| {
+            let (module, info) =
+                validate_text(Path::new("gradient.wgsl"), text).expect("valid WGSL");
+            check_entry_points(kind, &module)?;
+            let normalised = naga::back::wgsl::write_string(&module, &info, WriterFlags::empty())
+                .expect("normalised WGSL");
+            check_normalised(kind, &module, Path::new("gradient.wgsl"), &normalised)
+        };
+        let committed = |text: &str| {
+            let (module, info) =
+                validate_text(Path::new("gradient.wgsl"), text).expect("valid WGSL");
+            let normalised = naga::back::wgsl::write_string(&module, &info, WriterFlags::empty())
+                .expect("normalised WGSL");
+            check_normalised(kind, &module, Path::new("gradient.wgsl"), &normalised)
+        };
+        let reject = |text: &str| {
+            assert!(matches!(check(text),
+                Err(XtaskError::Layout { detail: "inter-stage interface", .. })));
+            assert!(matches!(committed(text),
+                Err(XtaskError::Layout { detail: "inter-stage interface", .. })));
+        };
+        let locations = |end: u32| (0..end).collect::<Vec<_>>();
+        let fifteen = locations(15);
+        let sixteen = locations(16);
+        let seventeen = locations(17);
+        assert!(check(&interface(&[15], &[15], &[])).is_ok());
+        reject(&interface(&[16], &[16], &[]));
+        assert!(check(&interface(&sixteen, &[0], &[])).is_ok());
+        reject(&interface(&[0, 31], &[0], &[]));
+        reject(&interface(&seventeen, &[0], &[]));
+        assert!(check(&interface(&sixteen, &sixteen, &[])).is_ok());
+        reject(&interface(&sixteen, &sixteen, &["front_facing"]));
+        assert!(check(&interface(&sixteen, &fifteen, &["front_facing"])).is_ok());
+        for builtin in ["sample_index", "sample_mask"] {
+            let text = interface(&sixteen, &sixteen, &[builtin]);
+            let module = naga::front::wgsl::parse_str(&text).expect("valid WGSL syntax");
+            assert!(matches!(check_entry_points(kind, &module),
+                Err(XtaskError::Layout { detail: "inter-stage interface", .. })));
+        }
+    }
+
+    #[test]
+    fn fragment_outputs_match_the_renderer_colour_target() {
+        let kind = PipelineKind::Render(RenderKind::SolidFill);
+        let check = |text: &str| {
+            let (module, info) =
+                validate_text(Path::new("solid_fill.wgsl"), text).expect("valid WGSL");
+            check_entry_points(kind, &module)?;
+            let normalised = naga::back::wgsl::write_string(&module, &info, WriterFlags::empty())
+                .expect("normalised WGSL");
+            check_normalised(kind, &module, Path::new("solid_fill.wgsl"), &normalised)
+        };
+        let committed = |text: &str| {
+            let (module, info) =
+                validate_text(Path::new("solid_fill.wgsl"), text).expect("valid WGSL");
+            let normalised = naga::back::wgsl::write_string(&module, &info, WriterFlags::empty())
+                .expect("normalised WGSL");
+            check_normalised(kind, &module, Path::new("solid_fill.wgsl"), &normalised)
+        };
+        let reject = |text: &str| {
+            assert!(matches!(check(text),
+                Err(XtaskError::Layout { detail: "fragment outputs", .. })));
+            assert!(matches!(committed(text),
+                Err(XtaskError::Layout { detail: "fragment outputs", .. })));
+        };
+        let direct = |output: &str, value: &str| format!("
+            @vertex fn vs_main() -> @builtin(position) vec4f {{ return vec4f(0); }}
+            @fragment fn fs_main() -> {output} {{ return {value}; }}
+        ");
+        assert!(check(&direct("@location(0) vec4<f32>", "vec4f(1)")).is_ok());
+        for (output, value) in [
+            ("@location(1) vec4<f32>", "vec4f(1)"),
+            ("@location(0) vec3<f32>", "vec3f(1)"),
+            ("@location(0) vec4<u32>", "vec4<u32>(1u)"),
+        ] {
+            reject(&direct(output, value));
+        }
+        let structured = |fields: &str, value: &str| format!("
+            struct Out {{ {fields} }}
+            @vertex fn vs_main() -> @builtin(position) vec4f {{ return vec4f(0); }}
+            @fragment fn fs_main() -> Out {{ return Out({value}); }}
+        ");
+        assert!(check(&structured("@location(0) colour: vec4<f32>", "vec4f(1)")).is_ok());
+        assert!(check(&structured(
+            "@builtin(frag_depth) depth: f32, @location(0) colour: vec4<f32>",
+            "0.5, vec4f(1)",
+        )).is_ok());
+        for (fields, value) in [
+            ("@location(1) colour: vec4<f32>", "vec4f(1)"),
+            ("@location(0) colour: vec3<f32>", "vec3f(1)"),
+            ("@location(0) colour: vec4<u32>", "vec4<u32>(1u)"),
+            ("@builtin(frag_depth) depth: f32", "0.5"),
+            ("@location(0) colour: vec4<f32>, @location(1) other: vec4<f32>",
+                "vec4f(1), vec4f(1)"),
+        ] {
+            reject(&structured(fields, value));
+        }
+    }
+
+    #[test]
     fn uniform_strides_must_also_work_on_vulkan_1_1() {
         let path = Path::new("uniform.wgsl");
         let check = |ty: &str, space: &str| {
@@ -998,6 +1302,10 @@ Do build and check reparse the normalised WGSL and reject any change to a buffer
 Do both reject non-std140 matrix and array strides in every uniform, including nested members?
 Does each stage file carry the stage its suffix prescribes, from exactly the declared entry points?
 Is the WGSL banner the canonical shaders/{family}/{stem}.wgsl path, whatever the build root?
+Do build and check enforce WebGPU's 16-variable inter-stage limits, including fragment built-in
+deductions, and canonicalize omitted interpolation sampling on source and normalised WGSL?
+Do both require the fragment result to be @location(0) vec4<f32> with no other user-defined
+output, matching the renderer's sRGB colour attachment and OneMinusSrcAlpha blending?
 Does check fail a missing or extra output, an unregistered source, a swapped entry point, a
 swapped texture and sampler, a bound binding no entry point uses (declared or surplus), a uniform
 over UNIFORM_BLOCK_BYTES, a vertex input unlike Vertex, a storage stride unlike its binding
