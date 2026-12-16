@@ -56,7 +56,8 @@ barrier = """\
   fails it (§15.2)"""
 headless = """\
   the Vulkan run uses the offscreen target with no swapchain; the WebGPU run uses the \
-  headless-Chromium adapter"""
+  headless-Chromium adapter. On a fresh renderer, upload the inputs, output allocations and \
+  compute pipeline kinds with an empty draw list. Pass the same work list to compute()"""
 
 [enforcement]
 harness = """\
@@ -83,15 +84,44 @@ check = """
 
 [example]
 code = '''
-let work = inputs::bin_2d(50_000);
+let input = inputs::bin_2d_records(50_000);
+let params = Bin2dParams::default();
+let splits = prepare_bin_2d(&input, &params, &renderer.capabilities())?;
+let bytes: Vec<u8> = input.iter()
+    .flat_map(|record| [record.day, record.hour, record.value])
+    .flat_map(u32::to_le_bytes)
+    .collect();
+let records = BufferDesc {
+    id: BufferId::new(0), size: u64::try_from(bytes.len())?, usage: BufferUsage::STORAGE,
+};
+let (cells, size) = params.output_shape()?;
+let bins = BufferDesc {
+    id: BufferId::new(1), size, usage: BufferUsage::STORAGE | BufferUsage::READBACK,
+};
+let work = WorkList {
+    buffers: vec![records, bins],
+    uploads: vec![(records.id, 0..records.size)],
+    jobs: bin_2d_jobs(&splits, &params, records.id, bins.id),
+    readbacks: vec![bins.id],
+};
+// Allocate the output without an upload payload. The first job clears it.
+let changes = [
+    BufferChange { desc: records, offset: 0, bytes },
+    BufferChange { desc: bins, offset: 0, bytes: Vec::new() },
+];
+renderer.upload(&FrameOutput {
+    work: &work,
+    draw_list: &DrawList { vertices: Vec::new(), indices: Vec::new(), commands: Vec::new() },
+    resources: ResourceDelta {
+        buffers: &changes, textures: &[], pipelines: &[PipelineKind::Compute(ComputeKind::Bin2d)],
+    },
+    dirty: DirtyRegion::EMPTY,
+    idle: false,
+})?;
 renderer.compute(&work)?;
-let actual = poll_until_ready(renderer, bins)?;
-let mut expected = vec![0u32; 7 * 24];
-graphics_application::compute::reference::bin_2d(
-    &inputs::bin_2d_records(50_000),
-    &mut expected,
-    &Bin2dParams::default(),
-)?;
+let actual = poll_until_ready(renderer, bins.id)?;
+let mut expected = vec![0u32; cells];
+graphics_application::compute::reference::bin_2d(&input, &mut expected, &params)?;
 assert_exact(&actual, &expected);   // integer kernel: exact
 '''
 

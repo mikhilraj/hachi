@@ -142,7 +142,7 @@ impl VulkanRenderer {
 
     fn check_device(&self) -> Result<(), VulkanError> {
         if self.deferred_loss == Some(FrameStatus::DeviceLost) {
-            return Err(VulkanError::Device);
+            return Err(VulkanError::DeviceLost);
         }
         Ok(())
     }
@@ -151,7 +151,7 @@ impl VulkanRenderer {
     fn lose_target(&mut self, error: &VulkanError) {
         self.swapchain = None;
         self.deferred_loss = Some(match error {
-            VulkanError::Device => FrameStatus::DeviceLost,
+            VulkanError::DeviceLost => FrameStatus::DeviceLost,
             _ => FrameStatus::SurfaceLost,
         });
     }
@@ -176,7 +176,7 @@ impl VulkanRenderer {
     pub(crate) fn recreate_before_submit(&mut self) -> Result<FrameStatus, VulkanError> {
         match self.recreate() {
             Ok(()) => Ok(FrameStatus::Skipped),
-            Err(VulkanError::Device) => Ok(FrameStatus::DeviceLost),
+            Err(VulkanError::DeviceLost) => Ok(FrameStatus::DeviceLost),
             Err(VulkanError::Surface | VulkanError::Swapchain) => Ok(FrameStatus::SurfaceLost),
             Err(error) => Err(error),
         }
@@ -283,8 +283,8 @@ Both stay private to the renderer crate; the public API names neither an ash typ
 handle.
 
 Properties:
-- `VulkanError`: a loader, instance, device, surface, swapchain, out-of-memory, pipeline or stale
-  allocator-resource failure kind
+- `VulkanError`: distinguishes device loss from other failures and preserves the numeric result
+  of an otherwise unclassified Vulkan call
 - `ShaderTable`: one embedded byte slice per PipelineKind stage and a checked lookup
 
 Invariants:
@@ -312,8 +312,7 @@ Review_date: N/A
 Domain_expert: Product Owner
 Related_tickets: N/A
 */
-/// The Vulkan renderer's own failure: loader, instance, device, surface, swapchain, OOM,
-/// pipeline or a stale allocator resource.
+/// Only DeviceLost requires device recovery.
 #[derive(Debug, thiserror::Error)]
 pub enum VulkanError {
     /// No Vulkan loader could be loaded.
@@ -322,13 +321,16 @@ pub enum VulkanError {
     /// vkCreateInstance failed.
     #[error("Vulkan instance creation failed")]
     Instance,
-    /// A device call failed or the device was lost.
-    #[error("Vulkan device failure")]
-    Device,
+    /// The driver reported ERROR_DEVICE_LOST.
+    #[error("Vulkan device lost")]
+    DeviceLost,
+    /// A Vulkan call failed with an otherwise unclassified result.
+    #[error("Vulkan call failed with result {0}")]
+    Api(i32),
     /// The surface is lost or unusable.
     #[error("Vulkan surface failure")]
     Surface,
-    /// The swapchain is out of date or could not be created.
+    /// The swapchain is out of date.
     #[error("Vulkan swapchain failure")]
     Swapchain,
     /// Host or device memory ran out.
@@ -352,11 +354,12 @@ pub enum VulkanError {
 impl From<ash::vk::Result> for VulkanError {
     fn from(result: ash::vk::Result) -> Self {
         match result {
+            ash::vk::Result::ERROR_DEVICE_LOST => Self::DeviceLost,
             ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY
             | ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => Self::OutOfMemory,
             ash::vk::Result::ERROR_SURFACE_LOST_KHR => Self::Surface,
             ash::vk::Result::ERROR_OUT_OF_DATE_KHR => Self::Swapchain,
-            _ => Self::Device,
+            other => Self::Api(other.as_raw()),
         }
     }
 }
@@ -386,7 +389,8 @@ Is the public API only VulkanRenderer, VulkanConfig and NativeWindowHandle?
 Is from_raw the one pub unsafe fn with a # Safety section?
 Do rejected plans leave both delivery prefixes and the published pipelines untouched?
 Does a deferred device loss block resize, dispatch and polling without hiding its status?
-Does failed recreation on acquire report loss immediately without retiring any work?
+Does failed recreation on acquire report loss or error immediately without retiring any work?
+Does only ERROR_DEVICE_LOST latch DeviceLost?
 Does SurfaceLost survive until a successful resize, including one with a zero effective extent?
 Does parking preserve the redraw without suspending delivery of a pending loss?
 """
