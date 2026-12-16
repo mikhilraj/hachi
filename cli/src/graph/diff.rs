@@ -5,6 +5,7 @@ use serde_json::json;
 use std::process::Command;
 
 const RESOLVE_HEAD: &[&str] = &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
+const MAX_NESTED_DEPTH: usize = 8;
 
 fn git(repo: &Path, args: &[&str], filters: &BTreeSet<String>) -> Result<String> {
     let mut cmd = Command::new("git");
@@ -264,6 +265,8 @@ fn change_list(
 struct LiveFiles {
     budget: checks::HashBudget,
     opaque_paths: bool,
+    nested_depth_exceeded: bool,
+    nested_git_failed: bool,
 }
 
 impl LiveFiles {
@@ -331,7 +334,7 @@ impl LiveFiles {
         changes: &[Change<'_>],
         filters: &BTreeSet<String>,
         digest: &mut Sha256,
-        include_nested: bool,
+        nested_depth: usize,
     ) -> Result<()> {
         let mut tracked = BTreeSet::new();
         for change in changes {
@@ -341,14 +344,21 @@ impl LiveFiles {
                     tracked.insert(path);
                 }
                 if let Some(child) = self.hash_live_path(root, path, digest)?
-                    && include_nested
                     && matches!(child.kind(".git")?, Some(EntryKind::Dir | EntryKind::File))
                 {
+                    if nested_depth == MAX_NESTED_DEPTH {
+                        self.nested_depth_exceeded = true;
+                        digest.update(b"git-depth-limit");
+                        continue;
+                    }
                     // Keep the checkout identity even if status exceeds the capture limit.
                     let mut nested = Sha256::new();
-                    match self.hash_nested(&child, &mut nested) {
+                    match self.hash_nested(&child, &mut nested, nested_depth + 1) {
                         Ok(()) => {}
-                        Err(HachiError::Git(_)) => nested.update(b"git-unavailable"),
+                        Err(HachiError::Git(_)) => {
+                            self.nested_git_failed = true;
+                            nested.update(b"git-unavailable");
+                        }
                         Err(e) => return Err(e),
                     }
                     digest.update(nested.finalize());
@@ -358,16 +368,15 @@ impl LiveFiles {
         hash_index(root.path(), &tracked, filters, digest)
     }
 
-    fn hash_nested(&mut self, root: &Dir, digest: &mut Sha256) -> Result<()> {
+    fn hash_nested(&mut self, root: &Dir, digest: &mut Sha256, nested_depth: usize) -> Result<()> {
         let head = git(root.path(), RESOLVE_HEAD, &BTreeSet::new())?;
         digest.update(head);
         // Discover this checkout's own filters before running bounded porcelain status.
         let (prefix, data, filters) = change_list(root.path(), None, true)?;
         digest.update(Sha256::digest(&data));
-        // Repeated edits can leave porcelain unchanged. Include the inner files
-        // under the same budget, without starting Git recursively in more trees.
+        // Repeated edits can leave porcelain unchanged. All checkouts share one budget.
         let changes = parse(&data, &prefix, false)?;
-        self.hash_changes(root, &changes, &filters, digest, false)
+        self.hash_changes(root, &changes, &filters, digest, nested_depth)
     }
 }
 
@@ -432,7 +441,7 @@ pub(super) fn inspect(
     digest.update([0]);
     digest.update(Sha256::digest(&data));
     let mut files = LiveFiles::default();
-    files.hash_changes(root, &changes, &filters, &mut digest, true)?;
+    files.hash_changes(root, &changes, &filters, &mut digest, 0)?;
     let mut review = review::Review::default();
     let mut clean = true;
     for change in &changes {
@@ -443,11 +452,14 @@ pub(super) fn inspect(
             review.add(arch, old, change.status.contains('R'));
         }
     }
+    let incomplete_nested = files.nested_depth_exceeded || files.nested_git_failed;
     Ok(checks::DiffInspection {
         count: changes.len(),
-        ok: clean && !review.has_errors(arch),
+        ok: clean && !incomplete_nested && !review.has_errors(arch),
         digest: digest.finalize().into(),
         opaque_paths: files.opaque_paths,
+        nested_depth_exceeded: files.nested_depth_exceeded,
+        nested_git_failed: files.nested_git_failed,
     })
 }
 

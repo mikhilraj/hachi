@@ -232,6 +232,12 @@ impl Spec {
                     if diff.opaque_paths {
                         summary.push_str(". Git names and index entries only for nonportable paths. Local edits there may go undetected.");
                     }
+                    if diff.nested_depth_exceeded {
+                        summary.push_str(". Nested Git inspection exceeded the depth limit. Verification is blocked.");
+                    }
+                    if diff.nested_git_failed {
+                        summary.push_str(". Nested Git inspection failed. Check the repository and its Git configuration, then refresh.");
+                    }
                     live.diff_summary = Some(summary);
                     live.file_digest = Some(diff.digest);
                     live.scope_ok &= diff.ok;

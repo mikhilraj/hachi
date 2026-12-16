@@ -8,6 +8,8 @@ pub(crate) struct DiffInspection {
     pub(crate) ok: bool,
     pub(crate) digest: [u8; 32],
     pub(crate) opaque_paths: bool,
+    pub(crate) nested_depth_exceeded: bool,
+    pub(crate) nested_git_failed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -126,15 +128,18 @@ impl ArchGraph {
 }
 
 const SAMPLE_BYTES: u64 = 64 * 1024;
+const MAX_SAMPLED_BYTES: u64 = 8 * 1024 * 1024;
 
 pub(super) struct HashBudget {
     remaining: u64,
+    sample_remaining: u64,
 }
 
 impl Default for HashBudget {
     fn default() -> Self {
         Self {
             remaining: MAX_QUERY_RESPONSE_BYTES,
+            sample_remaining: MAX_SAMPLED_BYTES,
         }
     }
 }
@@ -155,31 +160,38 @@ impl HashBudget {
             // Git distinguishes regular files by the owner's execute bit.
             digest.update([u8::from(meta.mode() & 0o100 != 0)]);
         }
-        let sampled = len > MAX_QUERY_FILE_BYTES || len > self.remaining;
-        if sampled {
+        let full = len <= MAX_QUERY_FILE_BYTES && len <= self.remaining;
+        if full {
+            self.remaining -= len;
+            digest.update(b"full");
+            hash_bytes(&mut file, len, path, &mut digest)?;
+        } else {
             let time = meta.modified().map_err(io)?;
             let elapsed = time.duration_since(std::time::UNIX_EPOCH);
-            digest.update(b"sample");
             digest.update(len.to_le_bytes());
             digest.update([u8::from(elapsed.is_err())]);
             let duration = elapsed.unwrap_or_else(|e| e.duration());
             digest.update(duration.as_secs().to_le_bytes());
             digest.update(duration.subsec_nanos().to_le_bytes());
-        } else {
-            self.remaining -= len;
-            digest.update(b"full");
-        }
-        if sampled && len > 2 * SAMPLE_BYTES {
-            hash_bytes(&mut file, SAMPLE_BYTES, path, &mut digest)?;
-            file.seek(SeekFrom::Start(len - SAMPLE_BYTES)).map_err(io)?;
-            hash_bytes(&mut file, SAMPLE_BYTES, path, &mut digest)?;
-        } else {
-            hash_bytes(&mut file, len, path, &mut digest)?;
+            let bytes = len.min(2 * SAMPLE_BYTES);
+            if bytes <= self.sample_remaining {
+                self.sample_remaining -= bytes;
+                digest.update(b"sample");
+                if bytes == len {
+                    hash_bytes(&mut file, len, path, &mut digest)?;
+                } else {
+                    hash_bytes(&mut file, SAMPLE_BYTES, path, &mut digest)?;
+                    file.seek(SeekFrom::Start(len - SAMPLE_BYTES)).map_err(io)?;
+                    hash_bytes(&mut file, SAMPLE_BYTES, path, &mut digest)?;
+                }
+            } else {
+                digest.update(b"metadata");
+            }
         }
         let after = file.metadata().map_err(io)?;
         if meta.len() != len
             || after.len() != len
-            || (sampled && after.modified().map_err(io)? != meta.modified().map_err(io)?)
+            || (!full && after.modified().map_err(io)? != meta.modified().map_err(io)?)
         {
             return Err(HachiError::InvalidArgument(
                 "file changed during inspection".into(),
@@ -208,6 +220,39 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn file_digest_uses_only_metadata_after_sample_budget_runs_out() {
+        let path = std::env::temp_dir().join(crate::pin::temp_name("metadata"));
+        let mut file = File::create_new(&path).unwrap();
+        let len = 3 * SAMPLE_BYTES;
+        file.set_len(len).unwrap();
+        let mut budget = HashBudget {
+            remaining: 0,
+            sample_remaining: 2 * SAMPLE_BYTES,
+        };
+        let sampled = budget
+            .file_digest(File::open(&path).unwrap(), len, &path)
+            .unwrap();
+        assert_eq!(budget.sample_remaining, 0);
+
+        // Any attempt to read content through this handle would fail.
+        let mut metadata_only = || {
+            let handle = File::options().write(true).open(&path).unwrap();
+            budget.file_digest(handle, len, &path).unwrap()
+        };
+        let time = file.metadata().unwrap().modified().unwrap();
+        let initial = metadata_only();
+        assert_ne!(initial, sampled);
+        file.write_all(b"x").unwrap();
+        file.set_modified(time).unwrap();
+        assert_eq!(initial, metadata_only());
+        file.set_modified(time + std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_ne!(initial, metadata_only());
+        drop(file);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn file_digest_samples_both_ends_past_either_limit() {
         let path = std::env::temp_dir().join(crate::pin::temp_name("sample"));
         let mut file = File::create_new(&path).unwrap();
@@ -219,7 +264,10 @@ mod tests {
             file.set_len(len).unwrap();
             let time = file.metadata().unwrap().modified().unwrap();
             let digest = || {
-                let mut budget = HashBudget { remaining };
+                let mut budget = HashBudget {
+                    remaining,
+                    ..Default::default()
+                };
                 let hash = budget
                     .file_digest(File::open(&path).unwrap(), len, &path)
                     .unwrap();

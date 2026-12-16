@@ -16067,13 +16067,29 @@ fn workflow_diff_detects_unstaged_submodule_checkouts() {
     let tmp = workflow_repo();
     let repo = tmp.path();
     init_review_repo(repo);
+    check_unstaged_submodule_checkouts(repo, repo);
+}
+
+#[test]
+fn workflow_diff_detects_unstaged_submodule_checkouts_in_untracked_repository() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    review_revision(repo, None);
+    let nested = repo.join("nested");
+    fs::create_dir(&nested).unwrap();
+    init_review_repo(&nested);
+    check_unstaged_submodule_checkouts(repo, &nested);
+}
+
+fn check_unstaged_submodule_checkouts(repo: &Path, parent: &Path) {
     let origin = TempDir::new("module");
     init_review_repo(origin.path());
     let first = review_revision(origin.path(), None);
     let second = review_revision(origin.path(), Some(&first));
     let third = review_revision(origin.path(), Some(&second));
     run_git(
-        repo,
+        parent,
         &[
             "-c",
             "protocol.file.allow=always",
@@ -16084,11 +16100,11 @@ fn workflow_diff_detects_unstaged_submodule_checkouts() {
             "module",
         ],
     );
-    let checkout = repo.join("module");
+    let checkout = parent.join("module");
     run_git(&checkout, &["checkout", "-q", &first]);
-    review_revision(repo, None);
+    review_revision(parent, None);
     run_git(&checkout, &["checkout", "-q", &second]);
-    let status = || run_git(repo, &["status", "--porcelain=v1", "-z", "-uall"]);
+    let status = || run_git(parent, &["status", "--porcelain=v1", "-z", "-uall"]);
     let before = status();
     assert!(!before.is_empty());
     let mut session = McpSession::spawn(|_| {});
@@ -16122,6 +16138,99 @@ fn workflow_diff_detects_repeated_edits_in_untracked_repository() {
         check_diff_refresh(&mut session, repo, &token);
         assert!(!nested.join("filter-ran").exists());
     }
+    session.finish();
+}
+
+#[test]
+fn workflow_diff_detects_repeated_edits_two_repositories_deep() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    review_revision(repo, None);
+    let nested = repo.join("nested");
+    fs::create_dir(&nested).unwrap();
+    init_review_repo(&nested);
+    review_revision(&nested, None);
+    let inner = nested.join("inner");
+    let path = inner.join("file.txt");
+    write_file(&path, "initial");
+    init_review_repo(&inner);
+    review_revision(&inner, None);
+    write_file(&path, "one");
+    let mut session = McpSession::spawn(|_| {});
+    let token = completed_diff(&mut session, repo, None);
+    write_file(&path, "two");
+    check_diff_refresh(&mut session, repo, &token);
+    session.finish();
+}
+
+fn failed_nested_diff(session: &mut McpSession, repo: &Path, warning: &str) -> Value {
+    let failed = verify_workflow(
+        session,
+        repo,
+        json!({"scope":"diff","workflow":"review"}),
+        json!({"public_api":false}),
+    );
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert_eq!(failed["error_code"], "VERIFICATION_FAILED");
+    assert_eq!(failed["obligations"][0]["id"], "scope");
+    assert_eq!(failed["obligations"][0]["status"], "failed");
+    assert!(failed["facts"].to_string().contains(warning), "{failed}");
+    failed["token"].clone()
+}
+
+#[test]
+fn workflow_diff_blocks_checkouts_beyond_eight_nested_levels() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    review_revision(repo, None);
+    let mut nested = repo.to_path_buf();
+    for _ in 0..8 {
+        nested.push("inner");
+        fs::create_dir(&nested).unwrap();
+        init_review_repo(&nested);
+    }
+    let mut session = McpSession::spawn(|_| {});
+    completed_diff(&mut session, repo, None);
+    nested.push("inner");
+    fs::create_dir(&nested).unwrap();
+    init_review_repo(&nested);
+    failed_nested_diff(&mut session, repo, "depth limit");
+    session.finish();
+}
+
+#[test]
+fn workflow_diff_blocks_failed_nested_inspection_until_refresh() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    review_revision(repo, None);
+    let nested = repo.join("nested");
+    let path = nested.join("file.txt");
+    write_file(&path, "initial");
+    init_review_repo(&nested);
+    let first = review_revision(&nested, None);
+    review_revision(&nested, Some(&first));
+    write_file(&path, "one");
+    let key = "filter.codec=v1.clean";
+    run_git(&nested, &["config", key, "cat"]);
+    let mut session = McpSession::spawn(|_| {});
+    let token = failed_nested_diff(&mut session, repo, "Nested Git inspection failed");
+
+    // Even when status is unavailable, a different HEAD must invalidate the session.
+    run_git(&nested, &["update-ref", "HEAD", &first]);
+    assert_eq!(
+        workflow_event(&mut session, &token, "status")["error_code"],
+        "STALE_CONTRACT"
+    );
+    workflow_event(&mut session, &token, "refresh");
+    assert_eq!(
+        workflow_event(&mut session, &token, "verify")["status"],
+        "failed"
+    );
+    run_git(&nested, &["config", "--unset", key]);
+    check_diff_refresh(&mut session, repo, &token);
     session.finish();
 }
 
