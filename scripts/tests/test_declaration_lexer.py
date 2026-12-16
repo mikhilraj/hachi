@@ -991,6 +991,12 @@ FirstMissing.make(); \
                 self.assertEqual([(f["name"], f["line"]) for f in findings],
                                  [("FirstMissing", 2), ("SecondMissing", 3)])
 
+    def test_adjacent_python_annotation_literals_keep_their_own_lines(self):
+        code = 'é: ("tuple[FirstMissing, "\n    "SecondMissing]")'
+        findings, _ = self.scan_targets("python", "source", (), (code,), "")
+        self.assertEqual([(f["name"], f["line"]) for f in findings],
+                         [("FirstMissing", 2), ("SecondMissing", 3)])
+
     def test_quoted_python_types_keep_physical_lines_across_folds_and_newlines(self):
         folded = r'''code = """
 é: "tuple[FirstMissing, \
@@ -3615,6 +3621,17 @@ print(settings.Config["Value"])"""
                         findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "", allow)
                         self.assertEqual(findings, [])
 
+    def test_unpacked_python_type_parameters_export_only_paired_factories(self):
+        consumer = "from schema import WidgetItem, OtherItem"
+        for shape in ("WidgetItem, OtherItem", "[WidgetItem, OtherItem]"):
+            with self.subTest(shape=shape):
+                provider = f'from typing import TypeVar\n{shape} = TypeVar("WidgetItem"), TypeVar("OtherItem")'
+                findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")
+                self.assertEqual(findings, [])
+                mixed = provider.replace('TypeVar("OtherItem")', 'dict()')
+                findings, _ = self.scan_targets("python", "source", (), (mixed, consumer), "")
+                self.assertEqual([(f["name"], f["context"]) for f in findings], [("OtherItem", "import")])
+
     def test_python_type_parameters_export_from_module_suites_only(self):
         consumer = "from schema import WidgetItem\ndef identity(value: WidgetItem) -> WidgetItem: return value"
         for member in ("TypeVar", "ParamSpec", "TypeVarTuple"):
@@ -5074,6 +5091,72 @@ class Base { func read() {} }""",
                 findings, _ = self.scan_targets(lang, lang + "-sdk", (lang + "-app",), (sdk,), good + "\n" + bad)
                 self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                       [("K2", name, "Bad conforms to Reader") for name in ("size", "read")])
+
+    def test_nested_conformers_with_same_leaf_have_separate_members(self):
+        for lang, contract, method in (("swift", "protocol", "func"), ("kotlin", "interface", "fun")):
+            with self.subTest(lang=lang):
+                code = f"""{contract} Reader {{ {method} read() }}
+class One {{ class Widget : Reader {{ {method} read() {{}} }} }}
+class Two {{ class Widget : Reader {{ {method} other() {{}} }} }}"""
+                findings, _ = self.scan_targets(lang, "source", (), (code,), "")
+                self.assertEqual([(f["name"], f["line"], f["context"]) for f in findings],
+                                 [("read", 4, "Two.Widget conforms to Reader")])
+
+    def test_nested_classes_resolve_their_own_protocols(self):
+        for lang, contract, method in (("swift", "protocol", "func"), ("kotlin", "interface", "fun")):
+            with self.subTest(lang=lang):
+                code = f"""class One {{ {contract} Reader {{ {method} read() }}
+class Widget : Reader {{ {method} read() {{}} }} }}
+class Two {{ {contract} Reader {{ {method} write() }}
+class Widget : Reader {{ {method} read() {{}} }} }}"""
+                findings, _ = self.scan_targets(lang, "source", (), (code,), "")
+                self.assertEqual([(f["name"], f["context"]) for f in findings],
+                                 [("write", "Two.Widget conforms to Two.Reader")])
+
+    def test_swift_static_and_instance_methods_are_distinct_requirements(self):
+        code = """protocol Reader { func read() }
+protocol Factory { static func make() }
+class Wrong : Reader { static func read() {} }
+class Other : Reader { class func read() {} }
+class Bad : Factory { func make() {} }
+class Good : Factory { class func make() {} }"""
+        findings, _ = self.scan_targets("swift", "source", (), (code,), "")
+        self.assertEqual([(f["name"], f["line"], f["member_kind"]) for f in findings],
+                         [("read", 4, "method"), ("read", 5, "method"), ("make", 6, "static method")])
+
+    def test_swift_extensions_supply_members_and_introduce_conformances(self):
+        types = "protocol Reader { func read() }\nstruct Good: Reader {}\nstruct Bad {}"
+        extensions = "extension Good { func read() {} }\nextension Bad: Reader {}"
+        findings, _ = self.scan_targets("swift", "source", (), (types, extensions), "")
+        self.assertEqual([(f["kind"], f["line"], f["context"]) for f in findings],
+                         [("K2", 3, "Bad conforms to Reader")])
+
+    def test_kotlin_annotations_keep_requirements_and_overrides(self):
+        code = """interface Reader { @Deprecated("old") fun read() }
+class Good : Reader { @Deprecated("old") override fun read() {} }
+class Bad : Reader { fun other() {} }"""
+        findings, _ = self.scan_targets("kotlin", "source", (), (code,), "")
+        self.assertEqual([(f["name"], f["context"]) for f in findings], [("read", "Bad conforms to Reader")])
+
+    def test_kotlin_default_bodies_continue_on_following_lines(self):
+        code = """interface Reader {
+    val size: Int
+        get() = 0
+    fun count(): Int
+        = 0
+    fun offset():
+        Int = 1
+    fun read()
+}
+class Good : Reader { override fun read() {} }
+class Bad : Reader { fun other() {} }"""
+        findings, _ = self.scan_targets("kotlin", "source", (), (code,), "")
+        self.assertEqual([(f["name"], f["context"]) for f in findings], [("read", "Bad conforms to Reader")])
+
+    def test_typescript_missing_members_use_class_keyword_line(self):
+        code = "interface Reader { read(): void; }\nclass Bad implements Reader\n{ other() {} }"
+        findings, _ = self.scan_targets("typescript", "source", (), (code,), "")
+        self.assertEqual([(f["kind"], f["name"], f["line"]) for f in findings], [("K2", "read", 3)])
 
     def test_missing_members_are_reported_at_each_conformer_declaration(self):
         for lang, contract, method in (("swift", "protocol", "func"), ("kotlin", "interface", "fun")):

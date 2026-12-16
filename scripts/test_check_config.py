@@ -33,6 +33,153 @@ def library_context():
 
 
 class ProductConfigurationTests(unittest.TestCase):
+    def fixture(self, files):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        stack, app = Path(tmp.name) / "stack", Path(tmp.name) / "app"
+        stack.mkdir()
+        app.mkdir()
+        for name, text in files.items():
+            root = app if name.startswith(("config/", "product/")) else stack
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return check_config.Context(app, stack_root=stack)
+
+    def test_adjacent_confirmation_tag_checks_deferred_citation(self):
+        marker = "confirm"
+        ctx = self.fixture({
+            "_blueprints/DECISIONS.md": "| L-38 | x | x | x | deferred |\n",
+            "product/notes.toml": f"# [owner][{marker}] L-38\n# [link]({marker}) L-38\n",
+        })
+        failure, = check_config.check_confirm_markers(ctx).failures
+        self.assertIn("L-38, a deferred row", failure)
+
+    def test_short_ledger_rows_keep_table_context(self):
+        rid = "P-" + "1"
+        ctx = self.fixture({
+            "_blueprints/DECISIONS.md": "| L-01 | Answer |\n",
+            "product/DECISIONS.md": f"| ID | Answer |\n|---|---|\n| {rid} | Yes |\n| {rid} |\n| P-bad |\n",
+        })
+        failures = check_config.check_ledger(ctx).failures
+        self.assertEqual(len(failures), 2, failures)
+        self.assertTrue(any("lines 3, 4" in f for f in failures))
+        self.assertTrue(any("invalid decision id 'P-bad'" in f for f in failures))
+
+    def test_duplicate_feature_definitions_fail_both_inventories(self):
+        ctx = library_context()
+        features = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]["features"]
+        features.append(dict(features[0], name="A different feature"))
+        for check in (check_config.check_manifest, check_config.check_data_refs):
+            with self.subTest(check=check.__name__):
+                failure, = check(ctx).failures
+                self.assertIn("duplicate feature id", failure)
+                self.assertIn(features[0]["id"], failure)
+
+    def test_feature_owners_must_exist_on_their_own_target(self):
+        ctx = library_context()
+        owners = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]["features"][0]["owners"]
+        for key, original in list(owners.items()):
+            with self.subTest(target=key):
+                owners[key] = "shelving" if key != "kotlin_app" else "absent_owner"
+                failure, = check_config.check_manifest(ctx).failures
+                self.assertIn("owners." + key, failure)
+                self.assertIn(owners[key], failure)
+                owners[key] = original
+
+    def test_module_positions_include_quoted_keys_and_inline_tables(self):
+        ctx = self.fixture({
+            check_config.MANIFEST_FILE: '[[modules]]\nname = "skyline"\n',
+            check_config.VOCABULARY_FILE: "[words]\nlist = []\n[patterns]\nlist = []\n",
+            check_config.CLEAN_TARGETS_FILE: "rust-backend\n",
+            "rust-backend/guide.toml": '"module" = "skyline"\nrows = [{ module = \'skyline\' }]\n'
+                                       'other-module = "skyline"\n',
+        })
+        failures = check_config.check_product_words(ctx).failures
+        self.assertEqual([f.split(":")[1] for f in failures], ["1", "2"])
+        self.assertTrue(all("module-name" in f for f in failures))
+
+    def test_optional_forms_rejects_mixed_list(self):
+        ctx = self.fixture({
+            check_config.VOCABULARY_FILE: '[words]\nlist = []\n[patterns]\nlist = []\n'
+                                          '[forms]\nlist = ["BlueRiver", 1]\n',
+        })
+        failure, = check_config.check_product_words(ctx).failures
+        self.assertIn("[forms]", failure)
+
+    def test_hyphenated_code_suffix_is_not_a_registry_field(self):
+        ctx = self.fixture({"guide.toml": 'country-code = "US"\n'})
+        self.assertEqual(check_config.check_product_words(ctx).failures, [])
+
+    def test_compliance_rows_allow_omitted_leading_pipes(self):
+        ctx = self.fixture({
+            f"_cross_target/{check_config.COMPLIANCE_DIR}/guide.md":
+                "Rule ID | File\n---|---\nunknown | invalid.toml\n",
+            "product/compliance/rust-sdk.md": "Rule ID | File\n---|---\nproduct-rule | good.toml\n",
+        })
+        failures = check_config.check_compliance_rows(ctx).failures
+        self.assertEqual(len(failures), 2, failures)
+        for word in ("unknown", "invalid.toml"):
+            self.assertTrue(any(word in f for f in failures), failures)
+        self.assertEqual(check_config.product_compliance_row_ids(ctx, "rust-sdk"), {"product-rule"})
+
+    def literal_context(self, name, text):
+        return self.fixture({
+            "config/project.toml": '[project]\nname = "BlueRiver"\n',
+            check_config.PROVIDERS_FILE: '[grep_patterns]\nprovider_words = ["RainCloud"]\n',
+            name: text,
+        })
+
+    def test_quoted_headers_end_literal_name_exemption(self):
+        ctx = self.literal_context(check_config.MODEL_OPACITY_FILE,
+                                   '["grep_patterns".names]\nname = "BlueRiver"\n'
+                                   '["client"]\nname = "BlueRiver"\n')
+        failure, = check_config.check_literal_names(ctx).failures
+        self.assertIn(":4:", failure)
+
+    def test_example_metadata_scanned_for_identity_and_provider(self):
+        name = "examples/other/config/.meta.json"
+        ctx = self.literal_context(name, '{"name":"BlueRiver","provider":"RainCloud"}')
+        failures = check_config.check_literal_names(ctx).failures
+        self.assertEqual(len(failures), 2, failures)
+        self.assertTrue(all(name in f for f in failures))
+
+    def test_empty_comment_reference_cannot_resolve_to_target(self):
+        ctx = self.fixture({"rust-sdk/code-structures/rust/sample.toml": 'comment_structure_ref = ""\n'})
+        failure, = check_config.check_comment_refs(ctx).failures
+        self.assertIn("comment_structure_ref", failure)
+
+    def test_quoted_comment_keys_check_mirror_ownership(self):
+        for quote in ("'", '"'):
+            text = f'{quote}comment_structure_ref{quote} = "{check_config.MODULES_SEGMENT}domain/"'
+            lines, wrong = check_config.normalise_refs(text, check_config.SHARED_SEGMENT, check_config.MODULES_SEGMENT)
+            self.assertEqual(wrong, [1])
+            self.assertIn("comment-structures/domain/", lines[0])
+
+    def test_explicit_empty_safety_list_reports_every_required_scope(self):
+        ctx = self.fixture({check_config.INDEX_FILE: "[scope_convention]\nsafety_critical = []\n"})
+        result = check_config.Result("scopes")
+        enforced = check_config.safety_critical(ctx, result)
+        self.assertEqual(enforced, set(check_config.REQUIRED_SAFETY_CRITICAL))
+        self.assertEqual(len(result.failures), 8)
+
+    def test_todo_uses_planned_filenames_verbatim(self):
+        files = ["config/settings.ini", "config/user preferences.toml"]
+        ctx = self.fixture({
+            check_config.ONBOARDING_FILE: '[[steps]]\nstep = 1\ntitle = "Settings"\nwhy = "Configure"\n'
+                                          f'files = {files!r}\nneeds_targets = []\nafter = []\n',
+            **{"templates/" + path: "" for path in files},
+        })
+        ctx.app_errors = dict.fromkeys(files, "unreadable")
+        output = io.StringIO()
+        with mock.patch.object(check_config, "CHECKS", (check_config.check_fill_markers,)), redirect_stdout(output):
+            self.assertEqual(check_config.todo_report(ctx), 1)
+        failures = output.getvalue().split("check failures:")[-1]
+        self.assertIn("step 1  Settings", failures)
+        self.assertNotIn("other checks:", failures)
+        for path in files:
+            self.assertIn(f"fill-markers: {path}: unreadable", failures)
+
     def test_code_guards_run_without_vocabulary(self):
         with tempfile.TemporaryDirectory() as tmp:
             app, stack = Path(tmp) / "app", Path(tmp) / "stack"
@@ -769,6 +916,77 @@ class ContractInventoryTests(unittest.TestCase):
         self.assertEqual(len(failures), 1, failures)
         for fragment in fragments:
             self.assertIn(fragment, failures[0])
+
+    def test_registry_server_status_requires_a_wire_mapping(self):
+        row = self.contract("error-codes")["registry"][0]
+        for status in (418, 422, 599):
+            with self.subTest(status=status):
+                row["http_status"] = status
+                self.assert_problem("http_status")
+        row["http_status"] = 426
+        self.assertEqual(check_config.check_data_refs(self.ctx).failures, [])
+
+    def test_registry_c_status_cannot_be_success(self):
+        self.contract("error-codes")["registry"][0]["c_status"] = "OK"
+        self.assert_problem("c_status")
+
+    def test_registry_since_is_unsigned_32_bit_integer(self):
+        row = self.contract("error-codes")["registry"][0]
+        for since in (-1, True, 1.0, 2**32):
+            with self.subTest(since=since):
+                row["since"] = since
+                self.assert_problem("since")
+        for since in (0, 2**32 - 1):
+            row["since"] = since
+            self.assertEqual(check_config.check_data_refs(self.ctx).failures, [])
+
+    def test_routes_outside_presentation_inventory_require_tables(self):
+        self.contract("wire-routes")["paths"]["PATH_APPROVALS"] = "/api/v1/approvals"
+        self.assert_problem("wire-routes.toml", "PATH_APPROVALS")
+
+    def test_client_routes_cannot_redefine_stack_paths(self):
+        paths = self.contract("wire-routes")["paths"]
+        names = self.contract("contract-inventory")["api_presentation"]["constants"]["path_constant_names"]
+        names[names.index("PATH_LOANS")] = "PATH_HEALTH"
+        paths["PATH_HEALTH"] = paths.pop("PATH_LOANS")
+        self.assert_problem("PATH_HEALTH", "wire-contract.toml")
+
+    def test_extra_generated_paths_require_manifest_rows(self):
+        modules = self.contract("kotlin-app-modules")["feature_modules"]
+        for path in (":feature:archive", ":app"):
+            with self.subTest(path=path):
+                modules[1:] = [dict(modules[0], gradle_path=path)]
+                self.assert_problem(path, "undeclared")
+
+    def test_generated_feature_ids_match_scope_and_module(self):
+        module = self.contract("kotlin-app-modules")["feature_modules"][0]
+        module["feature_ids"] = ["LF-99"]
+        self.assert_problem("unknown", "LF-99")
+        module["feature_ids"] = ["LF-01"]
+        self.assert_problem("feature_ids", "product.toml")
+
+    def test_kotlin_phase_must_be_an_integer(self):
+        module = self.contract("kotlin-app-modules")["feature_modules"][0]
+        for phase in (True, 1.0):
+            with self.subTest(phase=phase):
+                module["phase"] = phase
+                failures = check_config.check_data_refs(self.ctx).failures
+                self.assertTrue(any("invalid phase" in f for f in failures), failures)
+
+    def test_nul_data_reference_is_a_todo_failure(self):
+        rule = self.ctx.path(check_config.WIRE_CONTRACT_FILE)
+        self.ctx.toml[rule] = {"data": {"paths": "product/a\x00.toml"}}
+        output = io.StringIO()
+        with mock.patch.object(check_config, "CHECKS", (check_config.check_data_refs,)), redirect_stdout(output):
+            self.assertEqual(check_config.todo_report(self.ctx), 1)
+        self.assertIn("[data] paths path contains NUL", output.getvalue())
+        self.assertNotIn("\x00", output.getvalue())
+
+    def test_generation_requires_keys_in_referenced_product_data(self):
+        guide = self.ctx.path("_blueprints/GENERATION.md").read_text(encoding="utf-8")
+        row = next(line for line in guide.splitlines() if line.startswith("| 14 |") and "data-refs" in line)
+        self.assertIn("root of the referenced product data file", row)
+        self.assertNotIn("or the rule", row)
 
     def test_required_keys_cannot_come_from_rule_tables_or_prose(self):
         del self.contract("privacy")["play_policy"]
