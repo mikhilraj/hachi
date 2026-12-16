@@ -1501,6 +1501,15 @@ internal class SdkAccessTest {
             }
         }
 
+        // Classifier, function and value lookup can each revisit the same nested scope.
+        private val appScopes =
+            mutableMapOf<org.jetbrains.kotlin.psi.KtNameReferenceExpression, List<String>>()
+
+        fun appReceivers(ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression) =
+            appScopes.getOrPut(ref) {
+                implicitReceivers(ref) { standardScopeReceiver(it, ref, this) }.toList()
+            }
+
         fun acceptsReceiver(receiver: String, expected: String): Boolean {
             val target = canonical(expected)
             return target == "kotlin.Any" || target == "java.lang.Object" ||
@@ -1510,11 +1519,12 @@ internal class SdkAccessTest {
         private fun bareCandidates(
             call: org.jetbrains.kotlin.psi.KtCallExpression,
             includeUnbound: Boolean = false,
+            implicit: List<String>? = null,
         ): Sequence<org.jetbrains.kotlin.psi.KtNamedDeclaration> {
             val ref = call.calleeExpression as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
                 ?: return emptySequence()
             if (ref.receiver != null) return emptySequence()
-            val receivers = implicitReceivers(ref).toList()
+            val receivers = implicit ?: implicitReceivers(ref).toList()
             val candidates = bindingsOf(ref, allScopes = true, types = this) +
                 topLevelCallables(ref) + receivers.flatMap { memberCallables(ref, it) }
             return candidates.asSequence().distinct().filter {
@@ -1525,8 +1535,11 @@ internal class SdkAccessTest {
             }
         }
 
-        private fun bareFunctions(call: org.jetbrains.kotlin.psi.KtCallExpression) =
-            bareCandidates(call).filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
+        private fun bareFunctions(
+            call: org.jetbrains.kotlin.psi.KtCallExpression,
+            implicit: List<String>?,
+        ) = bareCandidates(call, implicit = implicit)
+            .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
 
         private fun callableClassifier(
             owner: org.jetbrains.kotlin.psi.KtClassOrObject,
@@ -1543,8 +1556,9 @@ internal class SdkAccessTest {
         fun competingBareCall(
             call: org.jetbrains.kotlin.psi.KtCallExpression,
             includeFunctions: Boolean,
+            implicit: List<String>? = null,
         ) =
-            bareCandidates(call, includeUnbound = true).any {
+            bareCandidates(call, includeUnbound = true, implicit = implicit).any {
                 when (it) {
                     is org.jetbrains.kotlin.psi.KtNamedFunction ->
                         includeFunctions && applicableFunction(it, call, this)
@@ -1554,20 +1568,27 @@ internal class SdkAccessTest {
                 }
             }
 
-        fun bareFunction(call: org.jetbrains.kotlin.psi.KtCallExpression) =
-            bareFunctions(call).firstOrNull { applicableFunction(it, call, this) }
+        fun bareFunction(
+            call: org.jetbrains.kotlin.psi.KtCallExpression,
+            implicit: List<String>? = null,
+        ) = bareFunctions(call, implicit).firstOrNull { applicableFunction(it, call, this) }
 
-        fun directCallResult(call: org.jetbrains.kotlin.psi.KtCallExpression): ProjectionType? {
+        fun directCallResult(
+            call: org.jetbrains.kotlin.psi.KtCallExpression,
+            implicit: List<String>? = null,
+        ): ProjectionType? {
             val ref = call.calleeRef ?: return null
             val functions = if (ref.receiver == null) {
-                bareFunctions(call)
+                bareFunctions(call, implicit)
             } else {
                 packageCallables(ref).orEmpty().asSequence()
                     .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
             }
             val target = functions.singleOrNull { acceptsArguments(it, call) } ?: return null
             // A passive local can still leave an outer value's invoke in scope.
-            if (ref.receiver == null && competingBareCall(call, includeFunctions = false)) {
+            if (ref.receiver == null &&
+                competingBareCall(call, includeFunctions = false, implicit = implicit)
+            ) {
                 return null
             }
             return declaredType(target.typeReference, this)
@@ -1617,7 +1638,7 @@ internal class SdkAccessTest {
         fun resolveValue(
             ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
             explicit: String? = null,
-            scopeReceiver: ((org.jetbrains.kotlin.psi.KtFunctionLiteral) -> String?)? = null,
+            implicit: List<String>? = null,
         ): ResolvedValue {
             val bindings = bindingsOf(ref, allScopes = true, types = this)
             val value = bindings.firstOrNull {
@@ -1630,7 +1651,7 @@ internal class SdkAccessTest {
                     value.parent.parent !in ref.parents)
             ) return ResolvedValue(value)
             val name = ref.getReferencedName()
-            if (scopeReceiver == null && name !in modelFlows && name !in members &&
+            if (implicit == null && name !in modelFlows && name !in members &&
                 name !in extensions && ref.containingKtFile.findImportByAlias(name) == null
             ) return ResolvedValue(value)
             val candidates = (bindings + topLevelCallables(ref))
@@ -1639,11 +1660,11 @@ internal class SdkAccessTest {
                     val type = userType(property.receiverTypeReference)?.let(::resolve)
                     type?.let { it to property }
                 }
-            val receivers = if (explicit == null) implicitReceivers(ref, scopeReceiver)
+            val receivers = if (explicit == null) implicit?.asSequence() ?: implicitReceivers(ref)
                 else sequenceOf(explicit)
             for (receiver in receivers) {
                 // An unresolved scope receiver may hide the outer stored value.
-                if (scopeReceiver != null && receiver == "<unbound>") {
+                if (implicit != null && receiver == "<unbound>") {
                     return ResolvedValue(null, receiver, value)
                 }
                 val property = memberCallables(ref, receiver).singleOrNull(::stored)
@@ -1660,7 +1681,10 @@ internal class SdkAccessTest {
         }
 
         // Never reinterpret a bound value as an imported classifier or package prefix.
-        fun typePath(expression: org.jetbrains.kotlin.psi.KtExpression): Boolean {
+        fun typePath(
+            expression: org.jetbrains.kotlin.psi.KtExpression,
+            standardScopes: Boolean = false,
+        ): Boolean {
             var root = expression.unwrapped()
             while (root is org.jetbrains.kotlin.psi.KtDotQualifiedExpression) {
                 val part = root.selectorExpression
@@ -1669,19 +1693,21 @@ internal class SdkAccessTest {
                 root = root.receiverExpression.unwrapped()
             }
             return root is org.jetbrains.kotlin.psi.KtNameReferenceExpression &&
-                classifierBinding(root)
+                classifierBinding(root, standardScopes = standardScopes)
         }
 
         private fun classifierBinding(
             ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
             call: org.jetbrains.kotlin.psi.KtCallExpression? = null,
+            standardScopes: Boolean = false,
         ): Boolean {
             val properties = topLevelCallables(ref).filter(::stored)
             if (call == null && properties.isNotEmpty()) return false
-            val value = resolveValue(ref)
+            val implicit = if (standardScopes) appReceivers(ref) else null
+            val value = resolveValue(ref, implicit = implicit)
             val binding = value.declaration ?: properties.firstOrNull()
             if (call != null) {
-                if (bareFunction(call) != null) return false
+                if (bareFunction(call, implicit) != null) return false
                 if (binding is org.jetbrains.kotlin.psi.KtCallableDeclaration &&
                     passiveBinding(binding, call)
                 ) return true
@@ -1793,8 +1819,11 @@ internal class SdkAccessTest {
 
         // An entry has its enum's static type. Resolve only classifier paths so a
         // shadowing value cannot be mistaken for the object or enum it obscures.
-        fun singletonType(value: org.jetbrains.kotlin.psi.KtExpression): String? {
-            if (!typePath(value)) return null
+        fun singletonType(
+            value: org.jetbrains.kotlin.psi.KtExpression,
+            standardScopes: Boolean = false,
+        ): String? {
+            if (!typePath(value, standardScopes)) return null
             val key = aliasedReceiver(value) ?: resolvePath(value) ?: return null
             // An unimported root class can also declare its own companion.
             val owner = declarations[key]?.takeUnless {
@@ -6414,7 +6443,7 @@ internal class SdkAccessTest {
 
     // Standard scope functions carry the receiver in an argument or the call qualifier.
     // An unknown receiver must not silently disappear from the lookup order.
-    private fun providerScopeReceiver(
+    private fun standardScopeReceiver(
         literal: org.jetbrains.kotlin.psi.KtFunctionLiteral,
         ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
         types: FeatureTypes,
@@ -6452,9 +6481,12 @@ internal class SdkAccessTest {
         // Imports and explicit SdkModule names are checked independently.
         val receiver = reference?.receiverExpression?.unwrapped() ?: ref.receiver
         if (receiver == null) {
-            val receivers = types.implicitReceivers(ref) {
-                providerScopeReceiver(it, ref, types)
-            }.toList()
+            val receivers = types.appReceivers(ref)
+            fun local(binding: org.jetbrains.kotlin.psi.KtNamedDeclaration) =
+                binding is org.jetbrains.kotlin.psi.KtNamedFunction && binding.isLocal ||
+                    binding is org.jetbrains.kotlin.psi.KtProperty && binding.isLocal ||
+                    binding is org.jetbrains.kotlin.psi.KtParameter && !binding.hasValOrVar()
+
             // Local functions and callbacks can shadow a provider. A plain property
             // cannot rule out a method on an enclosing extension or lambda receiver.
             fun callable(binding: org.jetbrains.kotlin.psi.KtNamedDeclaration): Boolean {
@@ -6469,17 +6501,15 @@ internal class SdkAccessTest {
                 if (binding is org.jetbrains.kotlin.psi.KtNamedFunction) {
                     return call == null || applicableFunction(binding, call, types)
                 }
+                // Local values support invoke(), but ::name cannot refer to a local variable.
+                if (reference != null && local(binding)) return false
                 return functionType(binding, types) != null ||
                     binding is org.jetbrains.kotlin.psi.KtProperty &&
                     binding.initializer?.unwrapped() is org.jetbrains.kotlin.psi.KtLambdaExpression
             }
             val nearest = bindingsOf(ref, accepts = ::callable)
             if (nearest.any { it in moduleProviders }) return true
-            val local = nearest.any {
-                it.parent is org.jetbrains.kotlin.psi.KtBlockExpression ||
-                    it is org.jetbrains.kotlin.psi.KtParameter && !it.hasValOrVar()
-            }
-            if (local) return false
+            if (nearest.any(::local)) return false
             var found = nearest.isNotEmpty()
             for (type in receivers) {
                 if (type == "<unbound>") return true
@@ -6633,7 +6663,11 @@ internal class SdkAccessTest {
         // establish that a guarded property read is unrelated to the SDK.
         if (providerAliases != null) {
             if (receiver is org.jetbrains.kotlin.psi.KtCallExpression) {
-                return types.directCallResult(receiver)?.name ?: types.constructionType(receiver)
+                val callee = receiver.calleeRef ?: return null
+                val implicit = if (callee.receiver == null) types.appReceivers(callee) else null
+                if (implicit != null && "<unbound>" in implicit) return null
+                return types.directCallResult(receiver, implicit)?.name
+                    ?: types.constructionType(receiver)
             }
             if (receiver is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS) {
                 return receiver.castType(types)?.name
@@ -6646,9 +6680,9 @@ internal class SdkAccessTest {
             }
         }
         // Resolve a whole classifier path before treating its last name as a stored member.
-        types.singletonType(receiver)?.let { return it }
+        types.singletonType(receiver, standardScopes = true)?.let { return it }
         // The graphics factory is external to the indexed app sources.
-        if (providerAliases != null && types.typePath(receiver)) {
+        if (providerAliases != null && types.typePath(receiver, standardScopes = true)) {
             if (types.resolvePath(receiver) == GRAPHICS_RUNTIME) return GRAPHICS_RUNTIME
             val access = receiver.withParentheses().parent as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
             val owner = access?.withParentheses()?.parent as? org.jetbrains.kotlin.psi.KtNamedFunction
@@ -6657,14 +6691,8 @@ internal class SdkAccessTest {
         val binding = when (receiver) {
             is org.jetbrains.kotlin.psi.KtThisExpression -> return thisType(receiver, types)?.name
             is org.jetbrains.kotlin.psi.KtNameReferenceExpression -> {
-                val value = if (providerAliases == null) {
-                    types.valueBinding(receiver)
-                } else {
-                    types.resolveValue(receiver) {
-                        providerScopeReceiver(it, receiver, types)
-                    }.declaration
-                }
-                value as? org.jetbrains.kotlin.psi.KtCallableDeclaration
+                types.resolveValue(receiver, implicit = types.appReceivers(receiver))
+                    .declaration as? org.jetbrains.kotlin.psi.KtCallableDeclaration
             }
             is org.jetbrains.kotlin.psi.KtQualifiedExpression -> {
                 val member = receiver.selectorExpression
@@ -6718,9 +6746,12 @@ internal class SdkAccessTest {
         if (callable?.callableReference == ref) return false
         val call = ref.withParentheses().invocation()
         val binding = if (ref.receiver == null) {
-            if (call?.calleeExpression == ref && types.bareFunction(call) != null) return false
+            val receivers = types.appReceivers(ref)
+            if (call?.calleeExpression == ref && types.bareFunction(call, receivers) != null) {
+                return false
+            }
             // Resolve the lexical value and any shadowing receiver in the same scope walk.
-            val value = types.resolveValue(ref)
+            val value = types.resolveValue(ref, implicit = receivers)
             if (value.declaration != value.lexical) return false
             value.declaration as? org.jetbrains.kotlin.psi.KtCallableDeclaration
         } else appMember(ref, types)
@@ -6850,6 +6881,29 @@ internal class SdkAccessTest {
             "@ApplicationContext context: Context): GraphicsRuntime = " +
             "GraphicsRuntime.create(context)"
         expectAllowed(allowed(MODULE, module(graphics).replace("provideCirculation", "create")))
+    }
+
+    @Test
+    fun `given a local callback then only invocation can select it over a provider`() {
+        val name = "provideCirculation"
+        val provider = "@Provides @Singleton fun $name() = $SDK.agent"
+        fun module(body: String) = "@Module object SdkModule { $provider; $body }"
+        fun reads(use: String) = listOf(
+            "fun read($name: () -> Int) = $use",
+            "fun read() { val $name = { 42 }; val result = $use }",
+            "fun read() { var $name: () -> Int = { 42 }; val result = $use }",
+        )
+        for (body in reads("$name()")) {
+            expectAllowed(allowed(MODULE, module(body)), body)
+        }
+        for (body in reads("::$name")) {
+            assertFalse(allowed(MODULE, module(body)), body)
+        }
+        val header = "@Module abstract class SdkModule { companion object Factory { $provider }" +
+            Char(10) + "fun read($name: () -> Int) = "
+        for (body in scopeBlocks("Factory", "::$name")) {
+            assertFalse(allowed(MODULE, header + body + " }"), body)
+        }
     }
 
     @Test
@@ -7049,6 +7103,46 @@ internal class SdkAccessTest {
                 assertFalse(allowed(MODULE, header + body + " } }"), body)
                 val host = body.replace("Factory", "this")
                 expectAllowed(allowed(MODULE, header + host + " } }"), host)
+            }
+        }
+    }
+
+    private fun scopeBlocks(receiver: String, use: String) = listOf(
+        "with($receiver) { $use }",
+        "$receiver.run { $use }",
+        "$receiver.apply { $use }",
+        "with(block = { $use }, receiver = $receiver)",
+        "with($receiver) { run { $use } }",
+    )
+
+    @Test
+    fun `given a scope producer then the host return type cannot establish the provider owner`() {
+        val name = "provideCirculation"
+        val header = "object Other { fun $name() = 42 }" + Char(10) +
+            "@Module abstract class SdkModule { companion object Factory { " +
+            "@Provides @Singleton fun $name() = $SDK.agent }" + Char(10) +
+            "object Bridge { fun source(): Factory = Factory }" + Char(10) +
+            "class Host { fun source(): Other = Other; fun read() = "
+        for (use in listOf("source().$name()", "source()::$name")) {
+            expectAllowed(allowed(MODULE, header + use + " } }"), use)
+            for (body in scopeBlocks("Bridge", use)) {
+                assertFalse(allowed(MODULE, header + body + " } }"), body)
+            }
+        }
+    }
+
+    @Test
+    fun `given a scope property then it precedes a singleton with the same name`() {
+        val name = "provideCirculation"
+        val header = "object Source { fun $name() = 42 }" + Char(10) +
+            "@Module abstract class SdkModule { companion object Factory { " +
+            "@Provides @Singleton fun $name() = $SDK.agent }" + Char(10) +
+            "object Bridge { val Source: Factory = Factory }" + Char(10) +
+            "class Host { fun read() = "
+        for (use in listOf("Source.$name()", "Source::$name")) {
+            expectAllowed(allowed(MODULE, header + use + " } }"), use)
+            for (body in scopeBlocks("Bridge", use)) {
+                assertFalse(allowed(MODULE, header + body + " } }"), body)
             }
         }
     }
@@ -7562,6 +7656,40 @@ internal class SdkAccessTest {
                 val body = "$scope { $name() }"
                 assertFalse(allowed(file, header + body + " }"), body)
                 expectAllowed(allowed(file, header + "$scope { $name } }"), name)
+            }
+        }
+    }
+
+    @Test
+    fun `given a scope method then a host callback cannot exempt its invocation`() {
+        val file = "$MAIN/Labels.kt"
+        for (name in listOf("agent", "account", "diagnostics")) {
+            val header = "object X { fun $name() = 42 }" + Char(10) +
+                "class Host(val $name: () -> Int) { fun read() = "
+            expectAllowed(allowed(file, header + "$name() }"), name)
+            for (body in scopeBlocks("X", "$name()")) {
+                assertFalse(allowed(file, header + body + " }"), body)
+            }
+        }
+    }
+
+    @Test
+    fun `given a scope property then only an explicit host read selects the outer member`() {
+        val file = "$MAIN/Labels.kt"
+        for ((name, type) in listOf(
+            "agent" to "Circulation", "account" to "Account", "diagnostics" to "Diagnostics",
+        )) {
+            val header = "object X { val $name = load() }" + Char(10) +
+                "class Label(val $name: $type)" + Char(10) +
+                "class Host(val $name: String) { fun read(label: Label) = "
+            expectAllowed(allowed(file, header + "$name }"), name)
+            for (receiver in listOf("X", "label")) {
+                for (body in scopeBlocks(receiver, name)) {
+                    assertFalse(allowed(file, header + body + " }"), body)
+                }
+                for (body in scopeBlocks(receiver, "this@Host.$name")) {
+                    expectAllowed(allowed(file, header + body + " }"), body)
+                }
             }
         }
     }
