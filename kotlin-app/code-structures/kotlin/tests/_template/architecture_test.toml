@@ -457,15 +457,18 @@ internal class SdkAccessTest {
             .firstOrNull { it.isCompanion() }
 
     // A nested classifier cuts off enclosing instances, but enclosing objects and
-    // companions remain in scope. Constructor defaults have no instance yet.
+    // companions remain in scope. Defaults and delegation arguments have no instance yet.
     private fun org.jetbrains.kotlin.psi.KtElement.lookupScopes() = sequence {
         var instances = true
         var child: org.jetbrains.kotlin.com.intellij.psi.PsiElement = this@lookupScopes
         var constructing = false
         for (scope in parents) {
             if (scope is org.jetbrains.kotlin.psi.KtClassOrObject) {
-                if (instances && !constructing ||
-                    scope is org.jetbrains.kotlin.psi.KtObjectDeclaration
+                // The supertype list is a sibling of the primary constructor in PSI.
+                if (child is org.jetbrains.kotlin.psi.KtSuperTypeList) {
+                    scope.primaryConstructor?.let { yield(it) }
+                } else if (!constructing &&
+                    (instances || scope is org.jetbrains.kotlin.psi.KtObjectDeclaration)
                 ) {
                     yield(scope)
                 }
@@ -6374,20 +6377,14 @@ internal class SdkAccessTest {
         return matchesCallback(owner, types, { it.parameters.size == 1 }, ::plainUnaryCallback)
     }
 
-    // Plain primary inputs are captured by initialization expressions, including
-    // lambdas declared there. Constructor defaults use the parameter list below.
-    private fun org.jetbrains.kotlin.psi.KtSimpleNameExpression.inInitializerOf(
-        owner: org.jetbrains.kotlin.psi.KtClassOrObject,
-    ): Boolean {
-        val body = owner.body
-        return when (val site = parents.firstOrNull { it.parent == owner || it.parent == body }) {
-            is org.jetbrains.kotlin.psi.KtSuperTypeList,
-            is org.jetbrains.kotlin.psi.KtAnonymousInitializer -> true
-            is org.jetbrains.kotlin.psi.KtProperty ->
-                site.initializer == this ||
-                    parents.any { it == site.initializer || it == site.delegate }
-            else -> false
-        }
+    private fun org.jetbrains.kotlin.psi.KtSimpleNameExpression.inInitializer(
+        site: org.jetbrains.kotlin.com.intellij.psi.PsiElement,
+    ) = when (site) {
+        is org.jetbrains.kotlin.psi.KtAnonymousInitializer -> true
+        is org.jetbrains.kotlin.psi.KtProperty ->
+            site.initializer == this ||
+                parents.any { it == site.initializer || it == site.delegate }
+        else -> false
     }
 
     // Ordinary reads bind to the nearest declaration. A call can fall back to
@@ -6438,10 +6435,16 @@ internal class SdkAccessTest {
                     else scope.valueParameters
                     (parameters + scope.contextParameters).flatMap(::bindings)
                 }
+                // Plain inputs are lexical in initializers, one scope before members.
+                is org.jetbrains.kotlin.psi.KtClassBody -> {
+                    val owner = scope.parent as? org.jetbrains.kotlin.psi.KtClassOrObject
+                    if (owner != null && ref.inInitializer(child)) {
+                        owner.primaryConstructorParameters.filterNot { it.hasValOrVar() }
+                    } else emptyList()
+                }
                 is org.jetbrains.kotlin.psi.KtClassOrObject ->
-                    scope.primaryConstructorParameters.filter {
-                        it.hasValOrVar() || ref.inInitializerOf(scope)
-                    } + scope.declarations
+                    scope.primaryConstructorParameters.filter { it.hasValOrVar() } +
+                        scope.declarations
                 is org.jetbrains.kotlin.psi.KtFile -> scope.declarations
                 else -> emptyList()
             }
@@ -6521,9 +6524,9 @@ internal class SdkAccessTest {
     ) = when (binding) {
         is org.jetbrains.kotlin.psi.KtNamedFunction -> binding.isLocal
         is org.jetbrains.kotlin.psi.KtProperty -> binding.isLocal
-        // A property parameter is still a lexical input in later constructor defaults.
+        // Property parameters are lexical in later defaults and superclass arguments.
         is org.jetbrains.kotlin.psi.KtParameter ->
-            !binding.hasValOrVar() || binding.parent.parent in ref.parents
+            !binding.hasValOrVar() || binding.parent.parent in ref.lookupScopes()
         else -> false
     }
 
@@ -7163,6 +7166,75 @@ internal class SdkAccessTest {
                     assertFalse(allowed(MODULE, sameOwner + "val result = $name() }"), prefix)
                     assertFalse(allowed(MODULE, sameOwner + "init { $name() } }"), prefix)
                 }
+            }
+        }
+    }
+
+    @Test
+    fun `given superclass arguments then constructor inputs but no instance members are visible`() {
+        val header = "typealias Callback = () -> Int" + Char(10) +
+            "open class Base(val result: Int)" + Char(10) + "@Module class SdkModule"
+        for (name in listOf("provideCirculation", "providesAgent")) {
+            val provider = "@Provides @Singleton fun $name() = $SDK.agent"
+            val factory = "companion object Factory { $provider }"
+            for (use in listOf("$name()", "($name)()", "$name.invoke()")) {
+                for (type in listOf("", ": Callback", ": () -> Int")) {
+                    val field = "val $name$type = { 3 }"
+                    val module = "$header : Base($use) { $field; $factory }"
+                    assertFalse(allowed(MODULE, module), module)
+                }
+                for (type in listOf("Callback", "() -> Int")) {
+                    for (prefix in listOf("", "val ", "var ")) {
+                        val input = "${prefix}$name: $type = { 3 }"
+                        val module = "$header($input) : Base($use) { $provider }"
+                        expectAllowed(allowed(MODULE, module), module)
+                    }
+                }
+            }
+            val input = "val $name: Callback = { 3 }"
+            val local = "$header($input) : Base($name()) { $factory }"
+            expectAllowed(allowed(MODULE, local), local)
+            val qualified = "$header($input) : Base(Factory.$name()) { $factory }"
+            assertFalse(allowed(MODULE, qualified), qualified)
+            val wrong = "$header($name: (Int) -> Int) : Base($name()) { $factory }"
+            assertFalse(allowed(MODULE, wrong), wrong)
+            val companion = "companion object Factory { val $name = { 3 } }"
+            val fallback = "$header : Base($name()) { $provider; $companion }"
+            expectAllowed(allowed(MODULE, fallback), fallback)
+        }
+    }
+
+    @Test
+    fun `given secondary delegation then only the delegating constructor supplies inputs`() {
+        val header = "open class Base(val result: Int)" + Char(10) + "@Module class SdkModule"
+        val provider = "@Provides @Singleton fun provideCirculation() = $SDK.agent"
+        val field = "val provideCirculation = { 3 }"
+        val input = "provideCirculation: () -> Int"
+        for (target in listOf("this", "super")) {
+            val owner = if (target == "this") "$header(result: Int)" else "$header : Base"
+            val call = "$target(provideCirculation())"
+            val local = "$owner { $provider; constructor($input) : $call }"
+            expectAllowed(allowed(MODULE, local), local)
+            val hidden = "$owner { $field; constructor() : $call" + Char(10) +
+                "companion object Factory { $provider } }"
+            assertFalse(allowed(MODULE, hidden), hidden)
+        }
+    }
+
+    @Test
+    fun `given initializers then only a plain callback input precedes an instance provider`() {
+        for (name in listOf("provideCirculation", "providesAgent")) {
+            val provider = "@Provides @Singleton fun $name() = $SDK.agent"
+            val input = "$name: () -> Int = { 3 }"
+            for (site in listOf("val result = $name()", "init { $name() }")) {
+                fun module(parameter: String, body: String = site) =
+                    "@Module class SdkModule($parameter) { $provider; $body }"
+                expectAllowed(allowed(MODULE, module(input)), site)
+                assertFalse(allowed(MODULE, module("val $input")), site)
+                assertFalse(allowed(MODULE, module("var $input")), site)
+                assertFalse(allowed(MODULE, module("$name: (Int) -> Int")), site)
+                val explicit = site.replace(name, "this.$name")
+                assertFalse(allowed(MODULE, module(input, explicit)), explicit)
             }
         }
     }
