@@ -437,9 +437,10 @@ sink = Sink()
                                    ("Table = {}; Record = Table[int]; Table = list", False),
                                    ("Table = {}; Table = list; Record = Table[int]", True),
                                    ('Record = list["Code"]', True), ('Record = Optional["list[int]"]', True),
-                                   ('Record = Annotated["Code", "User ID"]', True),
+                                   ('import typing; Record = typing.Annotated["Code", "User ID"]', True),
                                    ('Record = tuple["code", "None"]', True),
-                                   ('Record = Literal["User ID"]', True), ("Record = Box[int]", True)):
+                                   ('Record = Literal["User ID"]', True),
+                                   ("class Box(list): pass\nRecord = Box[int]", True)):
             for consumer, context in (("def read(value: Record): pass", "type"), ("Record()", "ctor")):
                 with self.subTest(provider=provider, consumer=consumer):
                     findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")

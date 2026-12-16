@@ -2931,6 +2931,10 @@ Holder.build()"""
         for setup, expression in (
             ("class Box[T]: pass", 'Box["Code"]'),
             ("class Box[T, U]: pass", 'Box[int, "Code"]'),
+            ("import pathlib\nclass Box[T]: pass", "Box[pathlib.Path]"),
+            ("import typing\nclass Box[T]: pass", "Box[typing.Optional[int]]"),
+            ("class Registry:\n    class Box[T]: pass", 'Registry.Box["Code"]'),
+            ("class Registry: Table = {}\nRegistry.Table = list", "Registry.Table[int]"),
             ("import typing", 'list["typing.Optional[int]"]'),
             ("import typing", 'typing.Optional["Code"]'),
         ):
@@ -2942,26 +2946,67 @@ Holder.build()"""
     def test_python_dictionary_operations_do_not_export_types(self):
         for provider in (
             'Table = lookup()\nRecord = Table["k"]',
+            'Table = lookup()\nRecord = Table["Code"]',
             'Table = lookup()\nRecord = Table["not a type"]',
             'Table = {int: 1}\nRecord = Table["Key"]',
             "Left = dict()\nRight = dict()\nRecord = Left | Right",
             "Table = dict({int: 1})\nRecord = Table[int]",
             'from builtins import dict as make\nTable = make()\nRecord = Table["Key"]',
             "import builtins\nTable = builtins.dict()\nRecord = Table[int]",
+            'Left = {"Key": 1}\nRight = {}\nBoth = Left | Right\nRecord = Both["Key"]',
+            'Table = dict.fromkeys(["Code"], 1)\nRecord = Table["Code"]',
+            'Table = {"Code": 1}.copy()\nRecord = Table["Code"]',
+            'Table = dict.fromkeys([int], 1)\nRecord = Table[int]',
+            'Table = {int: 1}.copy()\nRecord = Table[int]',
+            'class Registry: Table = {"Key": 1}\nRecord = Registry.Table["Key"]',
+            'class Registry: Table = {int: 1}\nRecord = Registry.Table[int]',
+            'class Registry: Table = dict()\nr = Registry()\nRecord = r.Table[int]',
+            'class Registry: pass\nr = Registry()\nr.Table = {int: 1}\nRecord = r.Table[int]',
+            'class Registry: Flags = 1\nRecord = Registry.Flags | int',
         ):
             with self.subTest(provider=provider):
                 findings, _ = self.scan_targets("python", "source", (), (provider, "Record()"), "")
                 self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                  [("K1", "Record", "ctor")])
 
+    def test_python_builtin_values_do_not_export_union_types(self):
+        for value in ("set()", "frozenset()", "int(1)", "list()", "tuple()", "str()", "bytes()",
+                      "bytearray()", "bool()", "float()", "complex()", "range(0)", "builtins.int(2)", "make()"):
+            with self.subTest(value=value):
+                code = (f"import builtins\nfrom builtins import set as make\nLeft = {value}\n"
+                        f"Right = {value}\nRecord = Left | Right")
+                findings, _ = self.scan_targets("python", "source", (), (code, "Record()"), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "Record", "ctor")])
+
+    def test_python_renamed_builtin_generic_aliases_are_exported(self):
+        consumer = "from schema import Record\ndef read(value: Record): pass"
+        for expression in ("collect[int]", 'collect["Code"]', "mapping[str, int]"):
+            with self.subTest(expression=expression):
+                code = ("from builtins import list as collect, dict as mapping\n"
+                        f"class Code: pass\nRecord = {expression}")
+                findings, _ = self.scan_targets("python", "source", (), (code, consumer), "")
+                self.assertEqual(findings, [])
+
     def test_python_implicit_aliases_check_eager_operands_and_bases(self):
-        for expression in ("list[int] | Record", "Record | None", "Record[int]", "None | Record[int]"):
+        for expression in ("list[int] | Record", "Record | None", "Record[int]", "None | Record[int]",
+                           "collect[int] | Record", "Record[pathlib.Path]", "Record[typing.Optional[int]]"):
             for before, after in (("", ""), ("", "Record = list[int]"), ("Record = list[int]", "")):
                 with self.subTest(expression=expression, before=before, after=after):
-                    code = f"{before}\nAlias = {expression}\n{after}"
+                    code = ("from builtins import list as collect\nimport pathlib, typing\n"
+                            f"{before}\nAlias = {expression}\n{after}")
                     findings, _ = self.scan_targets("python", "source", (), (code,), "")
                     self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                      [] if before else [("K1", "Record", "type")])
+
+    def test_python_generic_calls_check_the_base_at_the_call(self):
+        for call, context in (("Record[int]()", "ctor"), ("Record[int].make()", "receiver")):
+            for before, after in (("", ""), ("", "class Record: pass"), ("class Record: pass", "")):
+                with self.subTest(call=call, before=before, after=after):
+                    code = f"{before}\n{call}\n{after}"
+                    findings, _ = self.scan_targets("python", "source", (), (code,), "")
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [] if before else [("K1", "Record", context)])
 
     def test_python_renamed_builtin_generics_check_eager_arguments(self):
         for before, after in (("", ""), ("", "Record = list[int]"), ("Record = list[int]", "")):
@@ -3502,6 +3547,10 @@ Factory()"""
             ("import builtins", "builtins.list[int](defer())"),
             ("import builtins as b", "b.sorted(defer())"),
             ("import builtins", "builtins.list().extend(defer())"),
+            ("", "list.extend([], defer())"),
+            ("import builtins", "builtins.list.extend([], defer())"),
+            ("", "list[int].extend([], defer())"),
+            ("from builtins import list as collect", "collect.extend([], defer())"),
         ):
             for before, after in (("", "import pathlib as Fault"), ("import pathlib as Fault", "del Fault")):
                 with self.subTest(consume=consume, before=before):
@@ -3521,6 +3570,19 @@ Factory()
             with self.subTest(setup=setup):
                 code = f"{setup}\ndef defer(): yield Fault.Path()\nb.list(defer())\nimport pathlib as Fault"
                 self.assertEqual(check_config._decl_type_uses(code, "python"), [])
+
+    def test_python_dictionary_constructor_comprehension_effects(self):
+        for source, nonempty in (("dict(k=1)", True), ('dict({"k": 1})', True),
+                                 ('dict([("k", 1)])', True), ("dict()", False),
+                                 ("dict({})", False), ("dict(**unknown)", False)):
+            with self.subTest(source=source):
+                bind = f"[(Factory := int) for _ in {source}]\nFactory()"
+                wipe = ("import pathlib as Fault\ndef wipe(): global Fault; del Fault\n"
+                        f"[wipe() for _ in {source}]\nFault.Path()")
+                self.assertEqual(check_config._decl_type_uses(bind, "python"),
+                                 [] if nonempty else [("Factory", 1, "ctor")])
+                self.assertEqual(check_config._decl_type_uses(wipe, "python"),
+                                 [("Fault", 3, "receiver")] if nonempty else [])
 
     def test_python_eager_builtin_generator_reads_respect_shadowing(self):
         for name in ("sorted", "min", "max", "frozenset", "dict", "bytes", "bytearray"):
