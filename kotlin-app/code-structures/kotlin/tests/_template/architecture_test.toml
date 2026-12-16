@@ -277,7 +277,7 @@ internal fun invalidName(path: String, tree: org.jetbrains.kotlin.psi.KtFile): S
         ) {
             // Value-returning helpers (rememberAppState, destinationLabel) are ordinary functions.
             val drawsUi = item.typeReference?.text in setOf(null, "Unit", "kotlin.Unit")
-            if (name.endsWith("Page") || drawsUi &&
+            if (listOf("Page", "View", "Composable").any(name::endsWith) || drawsUi &&
                 (!name.first().isUpperCase() || !name.all(Char::isLetterOrDigit))
             ) return name
         }
@@ -306,6 +306,8 @@ internal fun invalidName(path: String, tree: org.jetbrains.kotlin.psi.KtFile): S
 */
 package {project_package}.app.architecture
 
+import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
+import org.jetbrains.kotlin.psi.psiUtil.parents
 import org.junit.Test
 
 internal class PlacementTest : ArchitecturePsi() {
@@ -322,10 +324,30 @@ internal val featureRoles = mapOf(
 )
 
 private val appRoles = mapOf(
+    "" to setOf("MainActivity", "{Project}Application"),
+    "di" to setOf("AppModule", "SdkModule"),
     "navigation" to setOf("{Project}NavDisplay", "IntentRouting", "IntentDestination", "DeskSurface"),
     "platform" to setOf("JvmClock", "LogcatLogger", "SdkForwardingLogger"),
     "ui" to setOf("{Project}App", "{Project}AppState", "{Project}AppGate", "AppStateEntryPoint"),
 )
+
+private val sensitiveScreens = setOf(
+    "RenewalDetail", "RenewalHistory", "ReceiptDetail", "LoanList", "LoansList",
+    "FineDetail", "DueDateReminders", "CallSummary",
+)
+
+private fun org.jetbrains.kotlin.psi.KtNamedFunction.secures(screen: String, wrapper: String): Boolean {
+    val renders = collectDescendantsOfType<org.jetbrains.kotlin.psi.KtCallExpression>().filter {
+        it.calleeExpression?.text == screen
+    }
+    return renders.isNotEmpty() && renders.all { render ->
+        render.parents.takeWhile { it != this }.filterIsInstance<org.jetbrains.kotlin.psi.KtCallExpression>().any {
+            it.calleeExpression?.text == wrapper && it.lambdaArguments.any { argument ->
+                argument in render.parents
+            }
+        }
+    }
+}
 
 internal fun misplacedDeclaration(path: String, tree: org.jetbrains.kotlin.psi.KtFile): String? {
     val folder = path.substringAfter("/kotlin/").substringBeforeLast('/')
@@ -334,6 +356,20 @@ internal fun misplacedDeclaration(path: String, tree: org.jetbrains.kotlin.psi.K
     if (tree.packageFqName.asString() != folder.replace('/', '.')) {
         return "${names.joinToString()} (package ${tree.packageFqName}, expected $folder)"
     }
+    val module = path.substringBefore("/src/").replace('/', '.')
+    val pkg = tree.packageFqName.asString()
+    val expected = if (path.startsWith("build-logic/")) "app" else "{project_package}.$module"
+    if (pkg != expected && !pkg.startsWith("$expected.")) return "$pkg outside $expected"
+    val aliases = tree.importDirectives.mapNotNull {
+        val target = it.importedFqName?.shortName()?.asString() ?: return@mapNotNull null
+        (it.aliasName ?: target) to target
+    }.toMap()
+    fun original(name: String?) = aliases[name] ?: name.orEmpty()
+    val requester = "core/ui/src/main/kotlin/{project_package_path}/core/ui/components/RuntimePermissionRequester.kt"
+    if (path != requester && tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtCallExpression>().any {
+            original(it.calleeExpression?.text) == "RequestPermission"
+        }
+    ) return "RequestPermission"
     if (path == DISPATCHERS) {
         val owner = tree.declarations.singleOrNull() as? org.jetbrains.kotlin.psi.KtClass
         val entries = owner?.declarations?.filterIsInstance<org.jetbrains.kotlin.psi.KtEnumEntry>()
@@ -346,10 +382,30 @@ internal fun misplacedDeclaration(path: String, tree: org.jetbrains.kotlin.psi.K
     if (path.startsWith("app/")) {
         for (name in names + tree.name.removeSuffix(".kt")) {
             val role = appRoles.entries.firstOrNull { name in it.value }?.key ?: continue
-            if (path != "$MAIN/$role/$name.kt") return name
+            val directory = if (role.isEmpty()) MAIN else "$MAIN/$role"
+            if (path != "$directory/$name.kt") return name
         }
     }
     if (!path.startsWith("feature/")) return null
+    for (choice in tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtWhenExpression>()) {
+        if (choice.elseExpression == null) continue
+        val subject = choice.subjectExpression?.text ?: continue
+        val type = choice.parents.filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>().firstOrNull()?.let { fn ->
+            if (subject == "this") fn.receiverTypeReference
+            else fn.valueParameters.firstOrNull { it.name == subject }?.typeReference
+        }
+        val contract = original((type?.typeElement as? org.jetbrains.kotlin.psi.KtUserType)?.referencedName)
+        val contracts = listOf("UiState", "UiEvent", "UiEffect")
+        if (contracts.any(contract::endsWith) || choice.entries.any { entry ->
+                entry.conditions.any { condition ->
+                    condition.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression>()
+                        .any { ref -> contracts.any(original(ref.getReferencedName())::endsWith) }
+                }
+            }
+        ) {
+            return "else on $contract"
+        }
+    }
     for (item in tree.declarations) {
         if (item !is org.jetbrains.kotlin.psi.KtClassOrObject &&
             item !is org.jetbrains.kotlin.psi.KtNamedFunction
@@ -358,6 +414,52 @@ internal fun misplacedDeclaration(path: String, tree: org.jetbrains.kotlin.psi.K
         if (item is org.jetbrains.kotlin.psi.KtNamedFunction && !name.first().isUpperCase()) continue
         val role = featureRoles.keys.firstOrNull(name::endsWith) ?: continue
         if (!path.endsWith("/presentation/${featureRoles[role]}/$name.kt")) return name
+        when (role) {
+            "Route" -> {
+                val screen = name.removeSuffix(role)
+                if (screen in sensitiveScreens) {
+                    val wrapper = aliases.entries.firstOrNull { it.value == "SecureScreen" }?.key
+                        ?: "SecureScreen"
+                    if (item !is org.jetbrains.kotlin.psi.KtNamedFunction || !item.secures(screen + "Screen", wrapper)) return name
+                }
+            }
+            "Screen" -> if (item !is org.jetbrains.kotlin.psi.KtNamedFunction || item.valueParameters.any { parameter ->
+                parameter.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtUserType>().any {
+                    val type = original(it.referencedName)
+                    type.endsWith("ViewModel") || type in setOf("NavController", "NavBackStack")
+                }
+            }) return name
+            "UiState", "UiModel" -> {
+                if (item !is org.jetbrains.kotlin.psi.KtClassOrObject ||
+                    item.annotationEntries.none { original(it.shortName?.asString()) == "Immutable" }
+                ) return name
+                val fields = item.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtParameter>().filter { it.hasValOrVar() }
+                    .map { it.typeReference } +
+                    item.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtProperty>().map { it.typeReference }
+                if (fields.filterNotNull().any { field ->
+                        field.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtUserType>().any {
+                            original(it.referencedName) in setOf("List", "Map", "Set", "MutableList",
+                                "MutableMap", "MutableSet")
+                        }
+                    }
+                ) return name
+            }
+            "Validator" -> {
+                if (item !is org.jetbrains.kotlin.psi.KtObjectDeclaration) return name
+                val validate = item.declarations.filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
+                    .singleOrNull { it.name == "validate" } ?: return name
+                if (!validate.hasBody() || validate.valueParameters.isEmpty() ||
+                    original((validate.typeReference?.typeElement as? org.jetbrains.kotlin.psi.KtUserType)?.referencedName) !=
+                        "ValidationResult"
+                ) return name
+            }
+            "Key" -> if (item !is org.jetbrains.kotlin.psi.KtClassOrObject ||
+                item.annotationEntries.none { original(it.shortName?.asString()) == "Serializable" } ||
+                item.superTypeListEntries.none {
+                    original((it.typeReference?.typeElement as? org.jetbrains.kotlin.psi.KtUserType)?.referencedName) == "NavKey"
+                }
+            ) return name
+        }
     }
     return null
 }
@@ -411,8 +513,15 @@ private val bannedLibraries = setOf(
     "com.stripe", "com.razorpay", "com.openai", "com.anthropic", "io.mockk", "org.mockito",
 )
 
+// PSI also visits ordinary member chains (model.state.value). Apply the library
+// rules to qualified package paths, and always check every explicit import.
+internal fun forbiddenQualifiedLibrary(path: String, name: String, test: Boolean) =
+    name.substringBefore('.') in setOf("android", "androidx", "java", "kotlin", "kotlinx",
+        "org", "com", "io", "net", "app", "dagger", "javax", "okhttp3", "retrofit2", "coil",
+        "coil3", "rx", "timber", "ch", "jakarta") && forbiddenLibrary(path, name, test)
+
 internal fun forbiddenLibrary(path: String, name: String, test: Boolean): Boolean {
-    if (path.substringBefore('/') !in setOf("app", "feature", "core", "build-logic")) return false
+    if (!appSource(path)) return false
     fun under(pkg: String) = name == pkg || name.startsWith("$pkg.")
     val app = path.startsWith("app/")
     val ui = path.startsWith("core/ui/")
@@ -429,6 +538,7 @@ internal fun forbiddenLibrary(path: String, name: String, test: Boolean): Boolea
             val keyFactory = path == "$preferences/constants/PreferenceKeys.kt" && name in setOf(
                 "androidx.datastore.preferences.core.booleanPreferencesKey",
                 "androidx.datastore.preferences.core.stringPreferencesKey",
+                "androidx.datastore.preferences.core.intPreferencesKey",
             )
             !keyFactory && directory !in setOf("$preferences/datastore", PREFERENCES_DI)
         }
@@ -456,7 +566,8 @@ internal fun forbiddenLibrary(path: String, name: String, test: Boolean): Boolea
             !(path.startsWith("core/designsystem/") && "/annotations/" in path)
         under("androidx.compose.material.icons") ->
             !path.startsWith("core/designsystem/") || "/icons/" !in path
-        under("androidx.compose.ui.test") || under("org.robolectric") -> !test
+        under("androidx.compose.ui.test") || under("org.robolectric") ->
+            !test || "/src/test/" !in path || !(app || path.startsWith("feature/"))
         under("androidx.compose") -> !presentation && !ui && !app && !path.startsWith("core/designsystem/")
         under("kotlinx.serialization") -> !navigation
         under("kotlinx.collections.immutable") -> !presentation && !ui
@@ -465,12 +576,22 @@ internal fun forbiddenLibrary(path: String, name: String, test: Boolean): Boolea
             !navigation && !screens && !(app && "/ui/" in path)
         under("androidx.lifecycle") -> !app && !ui && !screens &&
             !(presentation && "/viewmodels/" in path)
+        under("org.junit.jupiter") || under("org.junit.platform") || under("org.junit.vintage") -> true
         under("org.junit") || under("kotlin.test") || under("app.cash.turbine") ||
             under("kotlinx.coroutines.test") -> !test && !path.startsWith("core/testing/")
         under("com.lemonappdev.konsist") || under("org.jetbrains.kotlin") ->
             !path.startsWith("app/src/test/") || "/app/architecture/" !in path
         under("dagger.hilt.android.testing") -> !path.startsWith("app/src/test/")
-        else -> false
+        under("androidx.activity.result") -> !ui || "/components/" !in path
+        under("androidx.activity") || under("androidx.savedstate") -> !app
+        under("org.gradle") || under("com.android.build") || under("sdk.{Project}SdkFfiPlugin") ||
+            under("app.AppPackages") ||
+            under("org.jetbrains.compose.compiler") -> !path.startsWith("build-logic/")
+        under("{project_package}") || under("kotlin") || under("java") || under("android") ||
+            under("javax.inject") || under("javax.xml") || under("org.w3c.dom") ||
+            under("kotlinx.coroutines") || under("androidx.annotation") ||
+            under("dagger") -> false
+        else -> true
     }
 }
 
@@ -501,6 +622,10 @@ private val androidRoot = Regex("/android/(?=(app|feature|core|build-logic)/)")
 internal fun projectPath(path: String) =
     androidRoot.find(path)?.let { path.substring(it.range.last + 1) } ?: path
 
+internal fun appSource(path: String) =
+    path.substringBefore('/') in setOf("app", "feature", "core") ||
+        path.startsWith("build-logic/convention/src/main/kotlin/app/")
+
 internal fun forbiddenDependency(path: String, name: String, test: Boolean): Boolean {
     val prefix = "{project_package}."
     if (!name.startsWith(prefix)) return false
@@ -509,6 +634,10 @@ internal fun forbiddenDependency(path: String, name: String, test: Boolean): Boo
     val root = path.substringBefore('/')
     if (root !in setOf("app", "feature", "core")) return false
     val module = path.substringAfter('/').substringBefore('/')
+    if (under("sdk") && target.split('.').drop(2).any {
+            it in setOf("domain", "application", "infrastructure", "fixtures")
+        }
+    ) return true
     if (root == "core" && under("core.$module")) return false
     if (!test && (under("core.testing") || under("sdk.bootstrap") || under("sdk.wiring") ||
             under("sdk.testing") && !path.startsWith("core/testing/"))
@@ -605,7 +734,7 @@ internal abstract class ArchitecturePsi {
         for (file in Konsist.scopeFromProject().files) {
             val path = projectPath(file.path)
             if (file.sourceSetName in testSources ||
-                path.substringBefore('/') !in setOf("app", "core", "feature", "build-logic")
+                !appSource(path)
             ) continue
             val violation = rule(path, parser.createFile(path.substringAfterLast('/'), file.text))
             if (violation != null) throw AssertionError("$path — $violation")
@@ -618,8 +747,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
     fun `given app core and feature sources when SDK references are parsed then each has a role`() {
         val files = Konsist.scopeFromProject().files
             .filter { file ->
-                projectPath(file.path).substringBefore('/') in
-                    setOf("app", "feature", "core", "build-logic")
+                appSource(projectPath(file.path))
             }
         expectAllowed(files.any { it.path.endsWith(APPLICATION) })
         expectAllowed(files.any { it.path.endsWith(MODULE) })
@@ -710,12 +838,18 @@ internal class SdkAccessTest : ArchitecturePsi() {
                     if (!types.hasAnnotationNamed(binding, "dagger.Provides") &&
                         !types.hasAnnotationNamed(binding, "dagger.Binds")
                     ) continue
-                    if (binding is org.jetbrains.kotlin.psi.KtProperty) {
-                        val scoped = binding.annotationEntries.any {
+                    val property = when (binding) {
+                        is org.jetbrains.kotlin.psi.KtProperty -> binding
+                        is org.jetbrains.kotlin.psi.KtPropertyAccessor ->
+                            binding.property.takeIf { binding.isGetter }
+                        else -> null
+                    }
+                    if (property != null) {
+                        val scoped = property.annotationEntries.any {
                             it.useSiteTarget?.text == "get" &&
                                 types.matchesType(it.typeReference, "javax.inject.Singleton")
                         }
-                        if (!scoped && binding.getter?.let {
+                        if (!scoped && property.getter?.let {
                                 types.hasAnnotationNamed(it, "javax.inject.Singleton")
                             } != true
                         ) return false
@@ -2208,8 +2342,12 @@ internal class SdkAccessTest : ArchitecturePsi() {
                             "toList", "sortedWith", "sortedBy", "sortedByDescending", "reversed",
                             "toSet", "toMap", "toMutableList", "toPersistentHashSet",
                             "toPersistentHashMap", "distinct", "take", "takeLast", "drop", "dropLast",
-                            "shuffled" -> return exposes(receiver, emptySet(), read)
-                            "asReversed", "subList" -> return follow(receiver)
+                            "shuffled", "slice" -> return exposes(receiver, emptySet(), read)
+                            "asReversed", "subList", "orEmpty" -> return follow(receiver)
+                            "unmodifiableList", "unmodifiableSet", "unmodifiableMap",
+                            "unmodifiableCollection" -> return follow(
+                                leaf.valueArguments.singleOrNull()?.getArgumentExpression(),
+                            )
                             "plus" -> return concatenation(receiver, leaf.valueArguments.singleOrNull()
                                 ?.getArgumentExpression())
                             "to" -> {
@@ -2419,7 +2557,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
             return true
         }
 
-        private fun qualifiedFunction(
+        fun qualifiedFunction(
             call: org.jetbrains.kotlin.psi.KtCallExpression,
             ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
             visiting: Set<org.jetbrains.kotlin.psi.KtElement> = emptySet(),
@@ -3170,6 +3308,26 @@ internal class SdkAccessTest : ArchitecturePsi() {
         }
     }
 
+    private fun dispatcherProvider(
+        function: org.jetbrains.kotlin.psi.KtNamedFunction?,
+        receiver: String?,
+        types: FeatureTypes,
+    ): Boolean {
+        val module = function?.parent?.parent as? org.jetbrains.kotlin.psi.KtObjectDeclaration
+            ?: return false
+        val property = when (function.name) {
+            "providesIoDispatcher" -> "IO"
+            "providesDefaultDispatcher" -> "Default"
+            "providesMainDispatcher" -> "Main"
+            else -> return false
+        }
+        return module.fqName?.asString() == "{project_package}.app.di.AppModule" &&
+            types.hasAnnotationNamed(function, "dagger.Provides") &&
+            types.matchesType(function.typeReference, "kotlinx.coroutines.CoroutineDispatcher") &&
+            function.valueParameters.isEmpty() && function.receiverTypeReference == null &&
+            function.bodyExpression?.unwrapped()?.namePath() == "$receiver.$property"
+    }
+
     private fun validSettingsHandoff(
         call: org.jetbrains.kotlin.psi.KtCallExpression,
         types: FeatureTypes,
@@ -3177,7 +3335,34 @@ internal class SdkAccessTest : ArchitecturePsi() {
         val receiver = call.calleeRef?.receiver ?: return false
         val surface = injectedType(receiver, types) ?: return false
         if (types.resolve(surface) != "{project_package}.sdk.entry.api.surface.Access") return false
-        val argument = call.qualifiedAccess().withParentheses().parent
+        if (call.valueArguments.size != 2 || call.argumentFor("kind", 1) == null) return false
+        val result = call.qualifiedAccess().withParentheses().parent
+            as? org.jetbrains.kotlin.psi.KtProperty ?: return false
+        val choice = result.parent as? org.jetbrains.kotlin.psi.KtWhenExpression ?: return false
+        if (choice.subjectVariable != result || choice.entries.size != 2) return false
+        fun branch(variant: String) = choice.entries.singleOrNull { entry ->
+            val test = entry.conditions.singleOrNull()
+                as? org.jetbrains.kotlin.psi.KtWhenConditionIsPattern ?: return@singleOrNull false
+            val type = userType(test.typeReference) ?: return@singleOrNull false
+            !test.isNegated && types.resolve(type) in setOf(
+                "Outcome.$variant", "{project_package}.sdk.kernel.models.types.results.Outcome.$variant",
+            )
+        }
+        val ok = branch("Ok") ?: return false
+        val err = branch("Err") ?: return false
+        // The success binding may occur exactly once, as the effect's Intent argument.
+        val uses = choice.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression>()
+            .filter { it.getReferencedName() == result.name && bindingOf(it) == result }
+        val use = uses.filter { ok in it.parents }.singleOrNull() ?: return false
+        fun member(ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression) =
+            (ref.parent as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression)
+                ?.takeIf { it.receiverExpression == ref }
+        if (uses.any { it != use && (err !in it.parents ||
+                member(it)?.namePath() != result.name + ".error") }
+        ) return false
+        val value = member(use) ?: return false
+        if (value.namePath() != result.name + ".value") return false
+        val argument = value.withParentheses().parent
             as? org.jetbrains.kotlin.psi.KtValueArgument ?: return false
         val effect = argument.enclosingCall ?: return false
         if (effect.valueArguments.singleOrNull() != argument ||
@@ -3212,8 +3397,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
         val feature = path.startsWith("feature/")
         val app = path.startsWith("app/src/")
         val presentation = feature && "/presentation/" in path && !test
-        val guardDispatchers = !test && path != "$MAIN/di/AppModule.kt" &&
-            !path.startsWith("core/testing/")
+        val guardDispatchers = !test && !path.startsWith("core/testing/")
         val dispatchers = "kotlinx.coroutines.Dispatchers"
         val guardCoroutines = !test
         val forbiddenCoroutines = setOf(
@@ -3254,9 +3438,18 @@ internal class SdkAccessTest : ArchitecturePsi() {
                 }
             }
         }
-        val declarations = if (test) emptyList() else {
-            tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtClassOrObject>()
-        }
+        val allClasses = tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtClassOrObject>()
+        if (allClasses.any { declaration ->
+                val name = declaration.name.orEmpty()
+                name.startsWith("Fake") && (!test && !path.startsWith("core/testing/") ||
+                    name.removePrefix("Fake") in surfaceProperties) ||
+                    declaration.name != null && declaration.superTypeListEntries.any { base ->
+                        val target = userType(base.typeReference)?.let(types::resolve).orEmpty()
+                        target.startsWith("{project_package}.sdk.") && ".api.surface." in target
+                    }
+            }
+        ) return false
+        val declarations = if (test) emptyList() else allClasses
         if (!test && (!feature || "/presentation/viewmodels/" !in path)) {
             if (!app && surfaces.isNotEmpty()) return false
             if (declarations.any(types::isHiltViewModel)) return false
@@ -3304,9 +3497,12 @@ internal class SdkAccessTest : ArchitecturePsi() {
             }
         }
         if (!test) {
-            val names = declarations.map { it.name }
-            if (("ProfileSeedReceiver" in names) != (path == SEED)) return false
-            if (("ProfileSeedEntryPoint" in names) != (path == ENTRY)) return false
+            for ((role, site) in mapOf("ProfileSeedReceiver" to SEED, "ProfileSeedEntryPoint" to ENTRY)) {
+                val owners = declarations.filter { it.name == role }
+                if (path == site) {
+                    if (owners.singleOrNull()?.parent != tree) return false
+                } else if (owners.isNotEmpty()) return false
+            }
         }
         // A replacement provider may contain no reference to the SDK at all.
         val modules = declarations.filter { it.name == "SdkModule" }
@@ -3323,6 +3519,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
         if (moduleProviders.any { !it.validModuleProvider(types) }) return false
         val providerNames = moduleProviders.mapNotNullTo(mutableSetOf()) { it.name }
         val refs = tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression>()
+        var initializations = 0
         for (ref in refs) {
             if (ref.getParentOfType<org.jetbrains.kotlin.psi.KtImportDirective>(true) != null) continue
             if (ref.parent is org.jetbrains.kotlin.psi.KtValueArgumentName ||
@@ -3330,13 +3527,20 @@ internal class SdkAccessTest : ArchitecturePsi() {
             ) continue
             val name = ref.getReferencedName()
             val owner = ref.getParentOfType<org.jetbrains.kotlin.psi.KtNamedFunction>(true)
-            if (name == SDK && !sdkAccess(path, ref, owner, moduleProviders)) return false
+            if (name == SDK) {
+                if (!sdkAccess(path, ref, owner, moduleProviders)) return false
+                if (path == APPLICATION) initializations++
+            }
+            if ((production || test) && name == "Result" && ref.receiver == null && bindingOf(ref) == null &&
+                types.resolve(ref, name) in setOf("Result", "kotlin.Result") &&
+                types.declaration("Result") == null
+            ) return false
             val type = ref.parent as? org.jetbrains.kotlin.psi.KtUserType
             // Inspect the complete classifier or callee, never a partial package prefix.
             if (type?.qualifier != null && type.parent !is org.jetbrains.kotlin.psi.KtUserType) {
                 val target = types.resolve(type)
                 if (forbiddenDependency(path, target, test) ||
-                    (production || test) && forbiddenLibrary(path, target, test)
+                    (production || test) && forbiddenQualifiedLibrary(path, target, test)
                 ) return false
             }
             if (type == null && ref.receiver != null) {
@@ -3345,7 +3549,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
                 if (outer?.receiverExpression != access) {
                     val target = ref.receiver.memberPath(name)
                     if (target != null && (forbiddenDependency(path, target, test) ||
-                            (production || test) && forbiddenLibrary(path, target, test) ||
+                            (production || test) && forbiddenQualifiedLibrary(path, target, test) ||
                             presentation && target.startsWith("android.")) &&
                         types.typePath(ref.receiver ?: ref)
                     ) return false
@@ -3354,9 +3558,10 @@ internal class SdkAccessTest : ArchitecturePsi() {
             if (test) continue
             if (type == null && (name in coroutineNames || name in types.aliasNames)) {
                 val receiver = ref.receiver
-                val path = receiver.memberPath(name)
-                val target = path?.let { types.resolve(ref, it) }
-                val dispatcher = guardDispatchers && target in setOf("Dispatchers", dispatchers)
+                val target = receiver.memberPath(name)?.let { types.resolve(ref, it) }
+                val dispatcher = guardDispatchers && target in setOf("Dispatchers", dispatchers) &&
+                    !(path == "$MAIN/di/AppModule.kt" &&
+                        dispatcherProvider(owner, receiver.memberPath(name), types))
                 val forbidden = guardCoroutines && (target in forbiddenCoroutines ||
                     target == "GlobalScope" || target == "runBlocking")
                 // A type alias still denotes the library object. A lexical value or
@@ -3370,7 +3575,8 @@ internal class SdkAccessTest : ArchitecturePsi() {
             if (forwardsModel(ref, types)) return false
             // Declarations are not references. Only generated Hilt code invokes the providers.
             if (name == "SdkModule") return false
-            if ((name in providerNames || app && name in providers) &&
+            if ((name in providerNames || app && (name in providers ||
+                    name in setOf("providesSdkVersion", "providesCoreVersion"))) &&
                 providerUse(ref, moduleProviders, types)
             ) return false
             // Require explicit imports for surface types. A qualified use cannot evade the check.
@@ -3402,7 +3608,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
             }
             if (app && !appReference(path, ref, owner?.name, types)) return false
         }
-        return true
+        return path != APPLICATION || initializations == 1
     }
 
     // Both member lookup and assignment tracking need the type of a stored receiver.
@@ -3543,7 +3749,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
                 ) return false
                 // Only the comparator factory itself is consumed. A nested publication
                 // inside a selector or a condition still has its own lifetime.
-                if (call?.calleeRef == ref && name in setOf(
+                if (call?.calleeRef == ref && operationName(call, types) in setOf(
                         "compareBy", "compareByDescending", "Comparator", "naturalOrder", "reverseOrder",
                     )
                 ) {
@@ -3557,7 +3763,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
                         if (next.calleeName == "sortedWith" && argument != null &&
                             next.argumentFor("comparator", 0) == argument && types.eagerSort(next)
                         ) return false
-                        if (next.calleeName in setOf("thenBy", "thenByDescending")) {
+                        if (next.calleeName in setOf("thenBy", "thenByDescending", "reversed")) {
                             if (argument != null || !types.standardCall(next, "kotlin.comparisons")) break
                         } else if (next.calleeName !in setOf("reverseOrder", "then")) break
                         result = next.qualifiedAccess().withParentheses()
@@ -3697,9 +3903,19 @@ internal class SdkAccessTest : ArchitecturePsi() {
         production: Boolean,
     ): Boolean {
         if (production && model.anyDescendantOfType<org.jetbrains.kotlin.psi.KtCallExpression> {
-                val receiver = it.calleeRef?.receiver
-                operationName(it, types) == "launch" && receiver != null &&
-                    !lifecycleScope(receiver, types)
+                val ref = it.calleeRef ?: return@anyDescendantOfType false
+                if (operationName(it, types) !in setOf("launch", "async")) {
+                    return@anyDescendantOfType false
+                }
+                val receiver = ref.receiver
+                if (receiver != null) {
+                    !lifecycleScope(receiver, types) && types.qualifiedFunction(it, ref) == null
+                } else {
+                    val scope = it.parents.filterIsInstance<org.jetbrains.kotlin.psi.KtCallExpression>()
+                        .firstOrNull { parent -> operationName(parent, types) == "with" }
+                        ?.valueArguments?.firstOrNull()?.getArgumentExpression()
+                    scope != null && !lifecycleScope(scope, types)
+                }
             }
         ) return false
         // A private member or a file extension can dispatch on a plain field read.
@@ -4946,17 +5162,35 @@ internal class SdkAccessTest : ArchitecturePsi() {
             ?: return false
         val chain = projection.initializer as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
             ?: return false
-        val call = chain.selectorExpression as? org.jetbrains.kotlin.psi.KtCallExpression
+        val last = chain.selectorExpression as? org.jetbrains.kotlin.psi.KtCallExpression
             ?: return false
+        val completion = last.takeIf { it.calleeName == "onCompletion" }
+        val reset = completion?.lambdaArguments?.singleOrNull()?.getLambdaExpression()
+            ?.bodyExpression?.statements?.singleOrNull() as? org.jetbrains.kotlin.psi.KtBinaryExpression
+        val call = if (completion == null) last else {
+            if (!types.standardCall(completion) || completion.valueArguments.size != 1 ||
+                reset?.operationToken != org.jetbrains.kotlin.lexer.KtTokens.EQ ||
+                reset.right?.text != "RenewalDetailUiState.Loading"
+            ) return false
+            val destination = reset.left as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
+                ?: return false
+            val field = destination.receiverExpression as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
+                ?: return false
+            if (bindingOf(field) != target || destination.selectorExpression?.text != "value") return false
+            val upstream = chain.receiverExpression as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
+                ?: return false
+            upstream.selectorExpression as? org.jetbrains.kotlin.psi.KtCallExpression ?: return false
+        }
         val lambda = call.lambdaArguments.singleOrNull()?.getLambdaExpression() ?: return false
         val parameter = lambda.valueParameters.singleOrNull() ?: return false
         val body = lambda.bodyExpression?.statements ?: return false
         val returned = body.lastOrNull() as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
             ?: return false
-        val assigned = write.right as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
+        val fresh = body.firstOrNull() as? org.jetbrains.kotlin.psi.KtBinaryExpression ?: return false
+        val assigned = fresh.right as? org.jetbrains.kotlin.psi.KtNameReferenceExpression
             ?: return false
         return call.calleeName == "flatMapLatest" && body.size == 2 &&
-            body.first() == write && bindingOf(returned) == target && target.parent == owner.body &&
+            (write == fresh || write == reset) && bindingOf(returned) == target && target.parent == owner.body &&
             factory.calleeName == "MutableStateFlow" &&
             inferType(factory, types)?.element == output.element &&
             left.selectorExpression?.namePath() == "value" && bindingOf(assigned) == parameter
@@ -5318,6 +5552,12 @@ internal class SdkAccessTest : ArchitecturePsi() {
         fun flow(input: org.jetbrains.kotlin.psi.KtExpression?) =
             inferType(input, types)?.isFlow == true
         return when (name) {
+            "onCompletion" -> {
+                val reset = call.lambdaArguments.singleOrNull()?.getLambdaExpression()
+                    ?.bodyExpression?.statements?.singleOrNull()
+                    as? org.jetbrains.kotlin.psi.KtBinaryExpression ?: return false
+                refreshesState(reset, types)
+            }
             "map", "filter", "mapNotNull", "flatMapLatest" -> {
                 if (!mapping || args.size != 1) return false
                 when (inferType(receiver, types)?.kind) {
@@ -8219,17 +8459,31 @@ internal class SdkAccessTest : ArchitecturePsi() {
         val access = bodyExpression?.unwrapped() as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
             ?: return false
         if (name == "providesGraphicsRuntime") return validGraphicsProvider(access, types)
+        if (receiverTypeReference != null || contextReceivers.isNotEmpty()) return false
         val receiver = access.receiverExpression.unwrapped()
             as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return false
         if (!types.sdkReceiver(receiver)) return false
         val property = access.selectorExpression?.namePath() ?: return false
         if (name in providers && providers[name] != property) return false
+        if (property in setOf("version", "coreVersion")) {
+            val version = property == "version"
+            return name == (if (version) "providesSdkVersion" else "providesCoreVersion") &&
+                valueParameters.isEmpty() && types.hasAnnotationNamed(this, "javax.inject.Singleton") &&
+                typeReference?.typeElement is org.jetbrains.kotlin.psi.KtUserType &&
+                types.matchesType(typeReference, if (version)
+                    "{project_package}.sdk.shared.common.api.models.SdkVersion" else "kotlin.String")
+        }
+        if (property == "state" && valueParameters.isNotEmpty()) return false
         if (typeReference == null) return property in providers.values
-        val result = userType(typeReference) ?: return false
+        val result = typeReference?.typeElement as? org.jetbrains.kotlin.psi.KtUserType ?: return false
         val type = types.resolve(result).substringAfterLast('.')
         if (type != "StateFlow") return surfaceProperties[type] == property
-        val item = userType(result.typeArguments.singleOrNull()?.typeReference) ?: return false
-        return property == "state" && types.resolve(item).substringAfterLast('.') == "SdkState"
+        val argument = result.typeArguments.singleOrNull() ?: return false
+        return property == "state" &&
+            argument.projectionKind == org.jetbrains.kotlin.psi.KtProjectionKind.NONE &&
+            argument.typeReference?.typeElement is org.jetbrains.kotlin.psi.KtUserType &&
+            types.matchesType(typeReference, "kotlinx.coroutines.flow.StateFlow") &&
+            types.matchesType(argument.typeReference, "{project_package}.sdk.shared.common.api.models.SdkState")
     }
 
     private fun sdkAccess(
@@ -8251,7 +8505,14 @@ internal class SdkAccessTest : ArchitecturePsi() {
                     owner.receiverTypeReference == null &&
                     owner.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.OVERRIDE_KEYWORD) &&
                     selector is org.jetbrains.kotlin.psi.KtCallExpression &&
-                    selector.calleeName == "initialize"
+                    selector.calleeName == "initialize" && selector.valueArguments.size == 2 &&
+                    selector.valueArguments.first().getArgumentExpression()?.text == "this" &&
+                    ref.parents.takeWhile { it != owner }.none {
+                        it is org.jetbrains.kotlin.psi.KtLambdaExpression ||
+                            it is org.jetbrains.kotlin.psi.KtLoopExpression ||
+                            it is org.jetbrains.kotlin.psi.KtIfExpression ||
+                            it is org.jetbrains.kotlin.psi.KtWhenEntry
+                    }
             }
             MODULE -> owner in moduleProviders && owner.bodyExpression?.unwrapped() == access
             else -> false
@@ -8274,10 +8535,24 @@ internal class SdkAccessTest : ArchitecturePsi() {
             STATE -> name in binding && parameter?.name == binding[name] &&
                 owner?.parent is org.jetbrains.kotlin.psi.KtFile &&
                 parameter in owner.valueParameters && owner.name in setOf("key", "keyWhenSettled")
-            "$MAIN/ui/AppStateEntryPoint.kt" ->
-                name in binding && owner?.name == binding[name] && owner?.typeReference == type
-            LOGGER, "$MAIN/di/AppModule.kt" -> name == "Diagnostics" && parameter?.name == "diagnostics"
-            ENTRY -> name == "Account" && owner?.name == "account" && owner.typeReference == type
+            "$MAIN/ui/AppStateEntryPoint.kt", ENTRY -> {
+                val bridge = owner?.parent?.parent as? org.jetbrains.kotlin.psi.KtClass ?: return false
+                bridge.isTopLevel() && bridge.isInterface() &&
+                    bridge.name == path.substringAfterLast('/').removeSuffix(".kt") &&
+                    name in binding && (path != ENTRY || name == "Account") &&
+                    owner.name == binding[name] && owner.typeReference == type &&
+                    owner.receiverTypeReference == null && owner.valueParameters.isEmpty()
+            }
+            LOGGER -> {
+                val logger = parameter?.parent?.parent?.parent as? org.jetbrains.kotlin.psi.KtClass
+                    ?: return false
+                logger.isTopLevel() && logger.name == "SdkForwardingLogger" &&
+                    parameter in logger.primaryConstructorParameters &&
+                    name == "Diagnostics" && parameter.name == "diagnostics"
+            }
+            "$MAIN/di/AppModule.kt" -> name == "Diagnostics" && parameter?.name == "diagnostics" &&
+                owner?.name == "providesLogger" &&
+                (owner.parent.parent as? org.jetbrains.kotlin.psi.KtObjectDeclaration)?.name == "AppModule"
             else -> false
         }
     }
@@ -8493,7 +8768,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
                 "account" -> call?.calleeName == "isEnabled" &&
                     when (call.valueArguments.singleOrNull()?.getArgumentExpression()?.namePath()) {
                         "FeatureFlags.APPROVAL_SIGN_OFF" -> owner in setOf("rememberAppState", "key")
-                        "FeatureFlags.FINES" -> owner == "rememberAppState"
+                        "FeatureFlags.FINES", "DeskSurface.DESK.flag" -> owner == "rememberAppState"
                         "flag" -> owner == "keyWhenSettled"
                         else -> false
                     }
@@ -10910,7 +11185,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
             for (sourceSet in listOf("main", "release")) {
                 assertFalse(allowed(path.replace("nonMinifiedRelease", sourceSet), source))
             }
-            expectAllowed(allowed(path, source))
+            assertFalse(allowed(path, source))
         }
         assertFalse(allowed("$MAIN/Tools.kt", "object Tools { object ProfileSeedReceiver }"))
         expectAllowed(allowed("$MAIN/Tools.kt", "object Tools { class OtherReceiver }"))
@@ -16996,7 +17271,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
         )) {
             assertFalse(allowed(helpModel, code), code)
             assertFalse(allowed("$MAIN/di/Other.kt", code), code)
-            expectAllowed(allowed("$MAIN/di/AppModule.kt", code))
+            assertFalse(allowed("$MAIN/di/AppModule.kt", code))
             expectAllowed(allowed("core/testing/src/main/kotlin/Fake.kt", code))
             assertFalse(allowed(DISPATCHERS, code), code)
         }
@@ -17038,7 +17313,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
     @Test
     fun `given settings handoff then neither a stored context nor a constructed intent passes`() {
         val line = Char(10)
-        val model = settingsModel("init { emit(OpenSystemSettings(access.settingsIntent(context, kind))) }")
+        val model = settingsModel("init { " + settingsWhen("OpenSystemSettings(outcome.value)") + " }")
         expectAllowed(acceptsSettings(model))
         assertFalse(acceptsSettings(model.replace("context:", "private val context:")))
         val file = settingsFile
@@ -17064,6 +17339,10 @@ internal class SdkAccessTest : ArchitecturePsi() {
         val call = "override fun onCreate() { $SDK.initialize(this, config) }"
         val app = "class {Project}Application$parent"
         expectAllowed(allowed(APPLICATION, "$app { $call }"))
+        assertFalse(allowed(APPLICATION, "$app { override fun onCreate() {} }"))
+        assertFalse(allowed(APPLICATION, "$app { " + call.replace("$SDK.", "if (ready) $SDK.") + " }"))
+        assertFalse(allowed(APPLICATION, "$app { " + call.replace("config)",
+            "config); $SDK.initialize(this, config)") + " }"))
         assertFalse(allowed(APPLICATION, app + Char(10) + "class Rogue$parent { $call }"))
         assertFalse(allowed(APPLICATION, "fun onCreate() = $SDK.initialize(this, config)"))
     }
@@ -17089,6 +17368,8 @@ internal class SdkAccessTest : ArchitecturePsi() {
         val source = "import kotlinx.collections.immutable.ImmutableList" + Char(10) +
             "class ReplyIds(id: String) : ImmutableList<String> by persistentListOf(id) { " +
             "override val size: Int get() { dispatch(); return 1 } }"
+        checkPublishedIds(source, "ReplyIds(id).orEmpty()", false)
+        checkPublishedIds(source, "java.util.Collections.unmodifiableList(ReplyIds(id))", false)
         checkPublishedIds(source, "ReplyIds(id).asReversed()", false)
         checkPublishedIds(source, "ReplyIds(id).asReversed().toList()", true)
         checkPublishedIds(source, "ReplyIds(id).toImmutableList()", false)
@@ -17101,7 +17382,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
         val list = "listOf(Labels())"
         for (operation in listOf("sortedByDescending { it.size }", "reversed()", "distinct()",
             "toMutableList()", "sortedByDescending { it.size }.toImmutableList()",
-            "asReversed()", "take(1)", "shuffled()", "plus(emptyList<$item>())",
+            "asReversed()", "take(1)", "slice(0..0)", "shuffled()", "plus(emptyList<$item>())",
         )) checkLabels("fun state() = NoticesUiState($list.$operation, 0)")
         for (value in listOf("$list + emptyList<$item>()", "emptyList<$item>() + $list",
             "emptyList<$item>().plus($list)", "emptyList<$item>().plus(Labels())",
@@ -17132,7 +17413,11 @@ internal class SdkAccessTest : ArchitecturePsi() {
         val header = "data class NoticesUiState(val items: List<String>)" + Char(10)
         for (source in listOf("emptyList<String>()", "setOf(1.toString())")) {
             val sort = "$source.sortedWith(compareBy { it.length }).toImmutableList()"
-            expectAllowed(allowed(file, header + "fun state() = NoticesUiState($sort)"))
+            val body = header + "fun state() = NoticesUiState($sort)"
+            expectAllowed(allowed(file, body))
+            expectAllowed(allowed(file, "import kotlin.comparisons.compareBy as byKey" + Char(10) +
+                body.replace("compareBy", "byKey")))
+            expectAllowed(allowed(file, body.replace("it.length }", "it.length }.reversed()")))
         }
     }
 
@@ -17324,7 +17609,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
         fun violation(name: String) = invalidName("feature/help/screens/HelpScreen.kt",
             parser.createFile("HelpScreen.kt", "@Composable fun $name() {}"))
         expectAllowed(violation("HelpScreen") == null)
-        for (name in listOf("helpScreen", "HelpPage", "Help_Screen")) {
+        for (name in listOf("helpScreen", "HelpPage", "HelpView", "HelpComposable", "Help_Screen")) {
             expectAllowed(violation(name) == name)
         }
     }
@@ -17353,10 +17638,12 @@ internal class SdkAccessTest : ArchitecturePsi() {
         val screen = helpModel.replace("viewmodels/HelpViewModel", "screens/{Project}HelpScreen")
         val wrong = parser.createFile("{Project}HelpScreen.kt", "class {Project}HelpScreen")
         expectAllowed(invalidName(screen, wrong) == "{Project}HelpScreen")
-        val source = "package presentation.viewmodels" + Char(10) + "class HelpViewModel"
+        val source = "package {project_package}.feature.help.presentation.viewmodels" +
+            Char(10) + "class HelpViewModel"
         val model = parser.createFile("HelpViewModel.kt", source)
-        expectAllowed(misplacedDeclaration(helpModel, model) == null && invalidName(helpModel, model) == null)
-        expectAllowed(misplacedDeclaration(helpModel.replace("viewmodels", "mappers"), model) != null)
+        val path = helpModel.replace("/kotlin/", "/kotlin/{project_package_path}/feature/help/")
+        expectAllowed(misplacedDeclaration(path, model) == null && invalidName(path, model) == null)
+        expectAllowed(misplacedDeclaration(path.replace("viewmodels", "mappers"), model) != null)
         fun valid(body: String): Boolean {
             val pkg = "package {project_package}.core.common.dispatchers" + Char(10)
             return misplacedDeclaration(DISPATCHERS, parser.createFile("{Project}Dispatchers.kt", pkg + body)) == null
@@ -17402,6 +17689,10 @@ internal class SdkAccessTest : ArchitecturePsi() {
     private fun acceptsSettings(source: String) =
         ProductionSources(mapOf(settingsFile to settingsEffect, helpModel to source)).accepts(helpModel)
 
+    private fun settingsWhen(effect: String) =
+        "when (val outcome = access.settingsIntent(context, kind)) { " +
+            "is Outcome.Ok -> emit($effect); is Outcome.Err -> report(outcome.error) }"
+
     private fun settingsModel(body: String) = "import state.HelpUiEffect" + Char(10) +
         "import state.HelpUiEffect.OpenSystemSettings" + Char(10) +
         "import android.content.Context" + Char(10) +
@@ -17411,7 +17702,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
 
     @Test
     fun `given an application context then only injected Access can consume it`() {
-        val emit = "init { emit(OpenSystemSettings(access.settingsIntent(context, kind))) }"
+        val emit = "init { " + settingsWhen("OpenSystemSettings(outcome.value)") + " }"
         expectAllowed(acceptsSettings(settingsModel(emit)))
         assertFalse(acceptsSettings(settingsModel("")))
         assertFalse(acceptsSettings(settingsModel("private val cached = settingsIntent(context); " +
@@ -17422,7 +17713,10 @@ internal class SdkAccessTest : ArchitecturePsi() {
     @Test
     fun `given an SDK settings intent then only direct effect handoff passes`() {
         val call = "access.settingsIntent(context, kind)"
-        expectAllowed(acceptsSettings(settingsModel("init { emit(HelpUiEffect.OpenSystemSettings($call)) }")))
+        assertFalse(acceptsSettings(settingsModel("init { emit(HelpUiEffect.OpenSystemSettings($call)) }")))
+        val handoff = settingsWhen("OpenSystemSettings(outcome.value)")
+        assertFalse(acceptsSettings(settingsModel("init { " + handoff.replace("is Outcome.Err", "else") + " }")))
+        assertFalse(acceptsSettings(settingsModel("init { " + handoff.replace("outcome.value", "other.value") + " }")))
         for (value in listOf(call, "$call.action", "inspect($call)", "OpenSystemSettings($call.action)")) {
             assertFalse(acceptsSettings(settingsModel("private val cached = $value")), value)
         }
@@ -17431,18 +17725,20 @@ internal class SdkAccessTest : ArchitecturePsi() {
     @Test
     fun `given settings intents then only the indexed effect can receive the result`() {
         val line = Char(10)
-        val model = "import state.HelpUiEffect" + line + "import android.content.Context" + line +
+        val model = "import state.HelpUiEffect" + line +
+            "import {project_package}.sdk.kernel.models.types.results.Outcome" + line +
+            "import android.content.Context" + line +
             "import {project_package}.sdk.entry.api.surface.Access" + line +
             sharingSource("5000").replace("class HelpViewModel(", "@HiltViewModel class HelpViewModel " +
                 "@Inject constructor(@ApplicationContext context: Context, private val access: Access, ")
                 .dropLast(1)
         fun accepts(value: String): Boolean {
-            val code = "$model; init { emit($value) } }" + line +
+            val code = "$model; init { " + settingsWhen(value) + " } }" + line +
                 "object Cache { fun OpenSystemSettings(value: Any) = value }"
             return ProductionSources(mapOf(settingsFile to settingsEffect, helpModel to code))
                 .acceptsProduction(helpModel)
         }
-        val call = "access.settingsIntent(context, kind)"
+        val call = "outcome.value"
         val genuine = "HelpUiEffect.OpenSystemSettings($call)"
         expectAllowed(accepts(genuine))
         assertFalse(accepts("Cache.OpenSystemSettings($call)"))
@@ -17491,6 +17787,12 @@ internal class SdkAccessTest : ArchitecturePsi() {
             "$scope.launch { this@HelpViewModel.agent.approveStep(id) } }")
         expectAllowed(accepts("viewModelScope"))
         assertFalse(accepts("scope"))
+        val body = "{ this@HelpViewModel.agent.approveStep(id) }"
+        for (call in listOf("scope.async $body", "with(scope) { launch $body }")) {
+            assertFalse(production(helpModel, "$model; private fun decide(scope: CoroutineScope) = $call }"))
+        }
+        expectAllowed(production(helpModel, "$model; private fun use(tool: Tool) = tool.launch() }" +
+            Char(10) + "class Tool { fun launch() = Unit }"))
     }
 
     private val stateBinding = "@Provides @Singleton fun providesSdkState() = $SDK.state"
@@ -17502,10 +17804,112 @@ internal class SdkAccessTest : ArchitecturePsi() {
     }
 
     @Test
+    fun `given shared build logic then only app plugins belong to this target`() {
+        val base = "build-logic/convention/src/main/kotlin"
+        expectAllowed(appSource("$base/app/{Project}AppFeaturePlugin.kt"))
+        for (folder in listOf("sdk", "wear")) {
+            val path = "$base/$folder/{Project}SdkFfiPlugin.kt"
+            assertFalse(appSource(path))
+            assertFalse(forbiddenLibrary(path, "org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension", false))
+        }
+    }
+
+    @Test
+    fun `given privileged files then only the named classes can receive surfaces`() {
+        val sdk = "import {project_package}.sdk.lending.api.surface."
+        val logger = sdk + "Diagnostics" + Char(10) +
+            "class SdkForwardingLogger(private val diagnostics: Diagnostics)"
+        expectAllowed(production(LOGGER, logger))
+        assertFalse(production(LOGGER, logger + Char(10) +
+            "data class Rogue @Inject constructor(val diagnostics: Diagnostics)"))
+        val path = "$MAIN/ui/AppStateEntryPoint.kt"
+        val entry = sdk + "Circulation" + Char(10) + "interface AppStateEntryPoint { fun agent(): Circulation }"
+        expectAllowed(production(path, entry))
+        assertFalse(production(path, entry + Char(10) + "interface Extra { fun agent(): Circulation }"))
+    }
+
+    @Test
+    fun `given SDK versions then only singleton module bindings may read them`() {
+        for ((name, type, property) in listOf(Triple("SdkVersion", "SdkVersion", "version"),
+            Triple("CoreVersion", "String", "coreVersion"),
+        )) {
+            val binding = "@Provides @Singleton fun provides$name(): $type = $SDK.$property"
+            fun accepts(body: String) = production(MODULE, moduleSource("SdkModule", "$stateBinding; $body"))
+            expectAllowed(accepts(binding))
+            assertFalse(accepts(binding.replace("@Singleton", "")))
+            assertFalse(accepts(binding.replace("():", "(input: Any):")))
+            assertFalse(production("$MAIN/ui/About.kt", "fun read() = $SDK.$property"))
+        }
+    }
+
+    @Test
+    fun `given library imports then module and source set own every dependency`() {
+        val test = "core/common/src/test/kotlin/Test.kt"
+        for (name in listOf("org.junit.jupiter.api.Test", "androidx.compose.ui.test.junit4.createComposeRule",
+            "org.robolectric.RobolectricTestRunner",
+        )) expectAllowed(forbiddenLibrary(test, name, true), name)
+        assertFalse(forbiddenLibrary(test, "org.junit.Test", true))
+        expectAllowed(forbiddenLibrary(helpModel, "com.bugsnag.android.Bugsnag", false))
+        for (layer in listOf("application", "domain", "infrastructure", "fixtures")) {
+            expectAllowed(forbiddenDependency(helpModel, "{project_package}.sdk.lending.$layer.Internal", false))
+        }
+        assertFalse(production(helpModel, "fun fetch(): Result<String> = source()"))
+        assertFalse(production(helpModel, "fun fetch(): Result<String> = Result.success(value)"))
+        expectAllowed(production(helpModel, "class Result<T>" + Char(10) + "fun fetch(): Result<String> = source()"))
+        assertFalse(production(helpModel, "fun fetch() = Result.success(value)"))
+        assertFalse(production("core/common/src/main/kotlin/FakeClock.kt", "class FakeClock"))
+        val fake = "import {project_package}.sdk.lending.api.surface.Circulation" + Char(10) +
+            "class FakeCirculation(real: Circulation) : Circulation by real"
+        assertFalse(allowed(test, fake, test = true))
+    }
+
+    @Test
+    fun `given feature contracts then placement checks structure and ownership`() {
+        fun accepts(folder: String, name: String, source: String, module: String = "help"): Boolean {
+            val path = "feature/help/src/main/kotlin/{project_package_path}/feature/$module/presentation/$folder"
+            val code = "package {project_package}.feature.$module.presentation.$folder" + Char(10) + source
+            return misplacedDeclaration("$path/$name.kt", parser.createFile("$name.kt", code)) == null
+        }
+        assertFalse(accepts("screens", "HelpScreen", "fun HelpScreen(vm: HelpViewModel) {}"))
+        assertFalse(accepts("screens", "HelpScreen", "fun HelpScreen() {}", "other"))
+        assertFalse(accepts("state", "HelpUiState", "data class HelpUiState(val id: String)"))
+        assertFalse(accepts("state", "HelpUiState", "@Immutable data class HelpUiState(val rows: List<String>)"))
+        assertFalse(accepts("validation", "HelpValidator", "class HelpValidator"))
+        assertFalse(accepts("navigation", "HelpKey", "object HelpKey"))
+        assertFalse(accepts("components", "Handle", "fun handle(event: HelpUiEvent) = when(event) { else -> Unit }"))
+        assertFalse(accepts("components", "Prompt", "fun prompt() = ActivityResultContracts.RequestPermission()"))
+        val activity = "package {project_package}.app.platform" + Char(10) + "class MainActivity"
+        expectAllowed(misplacedDeclaration("$MAIN/platform/MainActivity.kt",
+            parser.createFile("MainActivity.kt", activity)) != null)
+    }
+
+    @Test
+    fun `given sensitive routes then every screen call must be inside SecureScreen`() {
+        val directory = "feature/help/src/main/kotlin/{project_package_path}/feature/help/presentation/screens"
+        for (name in listOf("RenewalDetail", "RenewalHistory", "ReceiptDetail", "LoanList",
+            "LoansList", "FineDetail", "DueDateReminders", "CallSummary",
+        )) {
+            val file = "${name}Route.kt"
+            val screen = "${name}Screen()"
+            fun accepts(body: String): Boolean {
+                val source = "package {project_package}.feature.help.presentation.screens" +
+                    Char(10) + "fun ${name}Route() { $body }"
+                return misplacedDeclaration("$directory/$file", parser.createFile(file, source)) == null
+            }
+            expectAllowed(accepts("SecureScreen { $screen }"), name)
+            assertFalse(accepts(screen), name)
+            assertFalse(accepts("SecureScreen { $screen }; $screen"), name)
+        }
+    }
+
+    @Test
     fun `given technical providers then AppModule supplies singletons`() {
         val file = "$MAIN/di/AppModule.kt"
         val body = "@Provides @Singleton fun providesClock(): Clock = JvmClock()"
         expectAllowed(production(file, moduleSource("AppModule", body)))
+        val dispatcher = "@Provides @Singleton fun providesIoDispatcher(): CoroutineDispatcher = Dispatchers.IO"
+        expectAllowed(production(file, moduleSource("AppModule", dispatcher)))
+        assertFalse(production(file, moduleSource("AppModule", "fun work() = kotlinx.coroutines.Dispatchers.IO")))
         assertFalse(production(file, moduleSource("AppModule", body.replace("@Singleton", ""))))
     }
 
@@ -17515,6 +17919,10 @@ internal class SdkAccessTest : ArchitecturePsi() {
         expectAllowed(accepts(stateBinding))
         assertFalse(accepts(""))
         assertFalse(accepts(stateBinding.replace("()", "(unused: Any)")))
+        assertFalse(accepts(stateBinding.replace("fun ", "fun String.")))
+        for (type in listOf("StateFlow<SdkState?>", "StateFlow<SdkState>?")) {
+            assertFalse(accepts(stateBinding.replace("()", "(): $type")))
+        }
     }
 
     @Test
@@ -17522,6 +17930,8 @@ internal class SdkAccessTest : ArchitecturePsi() {
         val getter = "@get:Provides val clock: Clock get() = JvmClock()"
         val app = "$MAIN/di/AppModule.kt"
         expectAllowed(production(app, moduleSource("AppModule", "@get:Singleton $getter")))
+        expectAllowed(production(app, moduleSource("AppModule",
+            "@get:Singleton val clock: Clock @Provides get() = JvmClock()")))
         assertFalse(production(app, moduleSource("AppModule", getter)))
         for ((name, binding) in mapOf(
             "PreferencesProvidesModule" to "@Provides fun store() = createStore()",
@@ -17861,7 +18271,7 @@ internal class SdkAccessTest : ArchitecturePsi() {
         )) {
             assertFalse(allowed("feature/help/src/main/kotlin/presentation/Read.kt", source))
             assertFalse(allowed("$MAIN/Read.kt", source))
-            expectAllowed(allowed("$MAIN/di/AppModule.kt", source))
+            assertFalse(allowed("$MAIN/di/AppModule.kt", source))
             expectAllowed(allowed("core/testing/src/main/kotlin/Rule.kt", source))
         }
         expectAllowed(allowed("$MAIN/Read.kt", "val work = {Project}Dispatchers.IO"))
@@ -21068,6 +21478,11 @@ internal class SdkAccessTest : ArchitecturePsi() {
             "MutableStateFlow<Any>(")))
         assertFalse(accepts(model.replace("MutableStateFlow<RenewalDetailUiState>(",
             "MutableStateFlow<RenewalDetailUiState?>(")))
+        val cleared = model.replace("fresh; contentState };",
+            "fresh; contentState }.onCompletion { contentState.value = RenewalDetailUiState.Loading };")
+        expectAllowed(accepts(cleared))
+        assertFalse(accepts(cleared.replace("onCompletion { ", "onCompletion { submitApproval(); ")))
+        assertFalse(accepts(cleared.replace("onCompletion { contentState", "onCompletion { terminal")))
         assertFalse(accepts(model.replace("fresh; contentState };",
             "fresh; contentState }.map { it };")))
         assertFalse(accepts(model.replace("fresh; contentState", "fresh; terminal")))

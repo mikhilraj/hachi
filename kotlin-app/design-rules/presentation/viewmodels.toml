@@ -138,8 +138,8 @@ no_android_types = """
 No android.*, androidx.*, Context, Intent, Uri or View in the ViewModel or its UiState. The two
 named exceptions of D41 are (1) the @ApplicationContext Context a ViewModel that calls
 Access.settingsIntent injects, used only as that call's argument and never stored, and (2) the
-Intent Access.settingsIntent(context, kind) returns, passed straight into
-UiEffect.OpenSystemSettings and never stored. Nothing else is allowed, and the Intent is never
+Intent extracted from the successful Outcome of Access.settingsIntent(context, kind),
+passed straight into UiEffect.OpenSystemSettings and never stored. Nothing else is allowed, and the Intent is never
 built here.
 """
 error_codes_to_uitext = """
@@ -174,8 +174,12 @@ context = """
 Access.settingsIntent(context, kind), used only as that call's argument, never stored.
 """
 intent = """
-The Intent returned by Access.settingsIntent(context, kind), passed straight into
-UiEffect.OpenSystemSettings, never stored, never built, never inspected.
+Access.settingsIntent(context, kind) returns SdkResult<Intent> (Outcome<Intent, SdkError>).
+Handle both branches immediately, without storing or inspecting the Intent.
+when (val outcome = access.settingsIntent(context, kind)) {
+    is Outcome.Ok -> _effects.send(UiEffect.OpenSystemSettings(outcome.value))
+    is Outcome.Err -> report(outcome.error)
+}
 """
 
 [quick_check]
@@ -199,6 +203,7 @@ internal class RenewalDetailViewModel
         @Assisted rawApprovalId: String,
         private val agent: Circulation,
         account: Account,
+        private val updates: UpdateRequirement,
         private val mapper: RenewalUiMapper,
         private val errorMessages: ErrorMessageMapper,
         private val logger: Logger,
@@ -231,6 +236,8 @@ internal class RenewalDetailViewModel
             }.flatMapLatest { fresh ->
                 contentState.value = fresh
                 contentState
+            }.onCompletion {
+                contentState.value = RenewalDetailUiState.Loading
             }
 
         val uiState: StateFlow<RenewalDetailUiState> =
@@ -308,6 +315,14 @@ internal class RenewalDetailViewModel
                 AppLogField.ErrorCodeField(error.code),
             )
             when {
+                error is SdkError.ProtocolMismatch || error is SdkError.UpdateRequired ||
+                    error.code == ErrorCodes.APP_UPDATE_REQUIRED ||
+                    error.code == ErrorCodes.PROTOCOL_UNSUPPORTED -> {
+                    terminal.value = RenewalDetailUiState.Unavailable
+                    val minimum = (error as? SdkError.UpdateRequired)?.minAppVersion
+                        ?: (error as? SdkError.ProtocolMismatch)?.minAppVersion.orEmpty()
+                    updates.requireUpdate(minimum)
+                }
                 error is SdkError.CodeRefused -> {
                     val message = errorMessages.toUiText(error, correlationId)
                     decision.value = Decision.Failed(message, error.retryable)

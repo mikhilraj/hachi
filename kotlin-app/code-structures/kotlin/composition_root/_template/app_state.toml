@@ -57,6 +57,7 @@ public class {Project}AppState(
     val onTopLevelSelected: (TopLevelDestination) -> Unit,
     private val canOpenRenewal: () -> Boolean,
     private val canOpenPlans: () -> Boolean,
+    private val canOpenDesk: () -> Boolean,
 )
 
 public sealed interface {Project}AppGate {
@@ -122,7 +123,7 @@ property, not a parameter list, so a test builds one state.
 # METHODS
 # ============================================================
 [methods]
-constructor = "public class {Project}AppState(backStack, topLevelDestination, enrolmentCompleted, gate, darkTheme, onTopLevelSelected, canOpenRenewal, canOpenPlans)"
+constructor = "public class {Project}AppState(backStack, topLevelDestination, enrolmentCompleted, gate, darkTheme, onTopLevelSelected, canOpenRenewal, canOpenPlans, canOpenDesk)"
 constructor_pattern = "named parameters, all required"
 
 [[methods.common]]
@@ -146,7 +147,7 @@ description = "Replaces the back stack's top with the tab's key and writes the p
 [[methods.common]]
 name = "gateOf"
 visibility = "private"
-signature = "private fun gateOf(state: SdkState, eventGate: {Project}AppGate): {Project}AppGate"
+signature = "private fun gateOf(state: SdkState, eventGate: {Project}AppGate, requiredVersion: String?): {Project}AppGate"
 description = "Maps the SDK state and the retained event gate to the one gate; an update wins over everything"
 
 # ============================================================
@@ -158,6 +159,7 @@ reads = [
     "PreferencesRepository: enrolmentCompleted, lastTopLevelDestination and themeMode",
     "StateFlow<SdkState> from SdkModule: the CoreIncompatible and update gates",
     "Circulation.events: UpdateRequired and ConnectivityChanged",
+    "UpdateRequirement: the singleton minimum version from SDK events and feature decisions",
     "Circulation.status: resolve a run notification to its loan only",
     "Account.isEnabled: the feature flags of renewal sign-off and each DeskSurface, read after the first terminal SDK state, so a disabled desk route is never pushed and a cold-start tap is not misrouted",
     "IntentRouting: pending destinations received by MainActivity",
@@ -407,6 +409,7 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  * - `darkTheme: Boolean`: the stored mode applied to the system setting
  * - `onTopLevelSelected: (TopLevelDestination) -> Unit`: the bar's click callback
  * - `canOpenRenewal: () -> Boolean`: tests the live sign-off flag before a push
+ * - `canOpenDesk: () -> Boolean`: rechecks the desk flag before opening Desk
  * - `canOpenPlans: () -> Boolean`: rechecks the fines flag before opening Plans
  * - `onCheckout: (CheckoutHandoff) -> Unit`: launches an SDK checkout handoff through `:core:ui`
  *
@@ -440,6 +443,7 @@ public class {Project}AppState(
     /** Reads the current SDK sign-off flag at the time of navigation. */
     private val canOpenRenewal: () -> Boolean,
     private val canOpenPlans: () -> Boolean,
+    private val canOpenDesk: () -> Boolean,
     /** Launches an SDK checkout handoff through `:core:ui`'s CheckoutLauncher */
     private val onCheckout: (CheckoutHandoff) -> Unit = {},
 ) {
@@ -472,9 +476,9 @@ public class {Project}AppState(
         }
     }
 
-    /** Opens the lending desk screen on top of the current back stack, once */
+    /** A disabled desk falls back to the loans tab, just like a notification tap. */
     public fun navigateToDesk() {
-        backStack.push(DeskKey)
+        if (canOpenDesk()) backStack.push(DeskKey) else onTopLevelSelected(TopLevelDestination.LOANS)
     }
 
     /** Opens the holds list screen on top of the current back stack, once */
@@ -521,6 +525,9 @@ public fun rememberAppState(): {Project}AppState? {
     val account = remember(entryPoint) { entryPoint.account() }
     val signOff = remember(account) { account.isEnabled(FeatureFlags.APPROVAL_SIGN_OFF) }
     val plans = remember(account) { account.isEnabled(FeatureFlags.FINES) }
+    val desk = remember(account) { account.isEnabled(DeskSurface.DESK.flag) }
+    val updates = remember(entryPoint) { entryPoint.updateRequirement() }
+    val requiredVersion by updates.minAppVersion.collectAsStateWithLifecycle()
     val sdkState = remember(entryPoint) { entryPoint.sdkState() }
     val logger = remember(entryPoint) { entryPoint.logger() }
     val intentRouting = remember(entryPoint) { entryPoint.intentRouting() }
@@ -530,8 +537,15 @@ public fun rememberAppState(): {Project}AppState? {
         initialValue = null,
     )
     var eventGate by remember(agent) { mutableStateOf<{Project}AppGate>({Project}AppGate.None) }
-    LaunchedEffect(agent) {
-        agent.events.collect { event -> eventGate = eventGate.after(event) }
+    LaunchedEffect(agent, updates) {
+        agent.events.collect { event ->
+            when (event) {
+                is AgentEvent.UpdateRequired -> updates.requireUpdate(event.minAppVersion)
+                is AgentEvent.ConnectivityChanged ->
+                    eventGate = if (event.online) {Project}AppGate.None else {Project}AppGate.Offline
+                else -> Unit
+            }
+        }
     }
     val loaded = stored ?: return null
     val backStack = rememberAppBackStack(loaded)
@@ -590,44 +604,36 @@ public fun rememberAppState(): {Project}AppState? {
     }
     val selected = TopLevelDestination.entries.firstOrNull { it.key() == backStack.firstOrNull() }
         ?: loaded.lastTopLevelDestination
-    return remember(loaded, selected, state, eventGate, darkTheme, backStack, checkoutLauncher, signOff, plans) {
+    return remember(
+        loaded, selected, state, eventGate, requiredVersion, darkTheme,
+        backStack, checkoutLauncher, signOff, plans, desk,
+    ) {
         {Project}AppState(
             backStack = backStack,
             topLevelDestination = selected,
             enrolmentCompleted = loaded.enrolmentCompleted,
-            gate = gateOf(state, eventGate),
+            gate = gateOf(state, eventGate, requiredVersion),
             darkTheme = darkTheme,
             onTopLevelSelected = onTopLevelSelected,
             canOpenRenewal = { signOff.value },
             canOpenPlans = { plans.value },
+            canOpenDesk = { desk.value },
             onCheckout = checkoutLauncher::launch,
         )
     }
 }
 
-/** Only an update or connectivity change can alter the retained event gate. */
-private fun {Project}AppGate.after(event: AgentEvent): {Project}AppGate =
-    when (event) {
-        is AgentEvent.UpdateRequired -> {Project}AppGate.UpdateRequired(event.minAppVersion)
-        is AgentEvent.ConnectivityChanged ->
-            when {
-                this is {Project}AppGate.UpdateRequired -> this
-                event.online -> {Project}AppGate.None
-                else -> {Project}AppGate.Offline
-            }
-        else -> this
-    }
-
 /** The one gate mapping; an update wins over a core mismatch, which wins over offline. */
 private fun gateOf(
     state: SdkState,
     eventGate: {Project}AppGate,
+    requiredVersion: String?,
 ): {Project}AppGate {
     val failed = (state as? SdkState.Failed)?.error
     val updateVersion =
         (failed as? SdkError.UpdateRequired)?.minAppVersion
             ?: (failed as? SdkError.ProtocolMismatch)?.minAppVersion
-            ?: (eventGate as? {Project}AppGate.UpdateRequired)?.minAppVersion
+            ?: requiredVersion
     return when {
         updateVersion != null -> {Project}AppGate.UpdateRequired(updateVersion)
         failed is SdkError.CoreIncompatible -> {Project}AppGate.CoreIncompatible
@@ -853,6 +859,7 @@ import kotlinx.coroutines.flow.StateFlow
 import {project_package}.app.navigation.IntentRouting
 import {project_package}.core.common.logging.Logger
 import {project_package}.core.preferences.contracts.PreferencesRepository
+import {project_package}.core.ui.components.UpdateRequirement
 import {project_package}.sdk.lending.api.surface.Circulation
 import {project_package}.sdk.members.api.surface.Account
 import {project_package}.sdk.shared.common.api.models.SdkState
@@ -872,6 +879,9 @@ internal interface AppStateEntryPoint {
 
     /** The SDK state SdkModule provides; the shell never reads the entry object. */
     fun sdkState(): StateFlow<SdkState>
+
+    /** Process-wide gate shared with feature decisions. */
+    fun updateRequirement(): UpdateRequirement
 
     /** The app logger; the shell logs the first terminal SDK state once. */
     fun logger(): Logger

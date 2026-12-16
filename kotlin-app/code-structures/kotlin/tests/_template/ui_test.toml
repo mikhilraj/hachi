@@ -101,6 +101,15 @@ internal object TestSdkModule {
     @Provides
     @Singleton
     internal fun providesSdkState(state: MutableStateFlow<SdkState>): StateFlow<SdkState> = state
+
+    @Provides
+    @Singleton
+    internal fun providesSdkVersion(): SdkVersion = SdkVersion("1.0.0")
+
+    @Provides
+    @Singleton
+    @Named("coreVersion")
+    internal fun providesCoreVersion(): String = "1.0.0"
 }
 
 @Module
@@ -988,6 +997,8 @@ import {project_package}.sdk.lending.api.surface.Receipts
 import {project_package}.sdk.lending.api.surface.Tasks
 import {project_package}.sdk.members.api.surface.Account
 import {project_package}.sdk.shared.common.api.models.SdkState
+import {project_package}.sdk.shared.common.api.models.SdkVersion
+import javax.inject.Named
 import {project_package}.sdk.testing.surfaces.FakeAccess
 import {project_package}.sdk.testing.surfaces.FakeAccount
 import {project_package}.sdk.testing.surfaces.FakeCirculation
@@ -1063,6 +1074,15 @@ internal object TestSdkModule {
     @Provides
     @Singleton
     internal fun providesSdkState(state: MutableStateFlow<SdkState>): StateFlow<SdkState> = state
+
+    @Provides
+    @Singleton
+    internal fun providesSdkVersion(): SdkVersion = SdkVersion("1.0.0")
+
+    @Provides
+    @Singleton
+    @Named("coreVersion")
+    internal fun providesCoreVersion(): String = "1.0.0"
 }
 
 // android/app/src/test/kotlin/{project_package_path}/app/navigation/TestPreferencesModule.kt
@@ -1294,6 +1314,10 @@ import dagger.hilt.android.testing.HiltTestApplication
 import kotlinx.coroutines.flow.MutableStateFlow
 import {project_package}.app.ui.{Project}AppState
 import {project_package}.app.ui.rememberAppState
+import {project_package}.app.ui.{Project}AppGate
+import {project_package}.core.ui.components.UpdateRequirement
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import {project_package}.core.preferences.contracts.PreferencesRepository
 import {project_package}.core.preferences.contracts.TopLevelDestination
 import {project_package}.core.testing.fakes.FakePreferencesRepository
@@ -1337,6 +1361,11 @@ internal class ColdStartRoutingTest {
     @Inject
     internal lateinit var intentRouting: IntentRouting
 
+    @Inject
+    lateinit var updates: UpdateRequirement
+
+    private val generation = mutableStateOf(0)
+
     // The shell state the composition builds; the test reads the back stack it owns.
     private var shellState: {Project}AppState? = null
 
@@ -1344,8 +1373,19 @@ internal class ColdStartRoutingTest {
     fun setUp() {
         hiltRule.inject()
         composeRule.setContent {
-            shellState = rememberAppState()
+            key(generation.value) { shellState = rememberAppState() }
         }
+    }
+
+    @Test
+    fun `given a mandatory update when the shell is recreated then access stays blocked`() {
+        updates.requireUpdate("3")
+        composeRule.waitForIdle()
+        val required = {Project}AppGate.UpdateRequired("3")
+        assertEquals(required, shellState?.gate)
+        composeRule.runOnIdle { generation.value++ }
+        composeRule.waitForIdle()
+        assertEquals(required, shellState?.gate)
     }
 
     @Test
@@ -1607,6 +1647,8 @@ package {project_package}.app.ui
 
 import android.app.Application
 import androidx.navigation3.runtime.NavBackStack
+import {project_package}.feature.desk.presentation.navigation.DeskKey
+import {project_package}.feature.preferences.presentation.navigation.LanguagePickerKey
 import androidx.navigation3.runtime.NavKey
 import {project_package}.core.preferences.contracts.TopLevelDestination
 import {project_package}.feature.lending.presentation.navigation.LoanDetailKey
@@ -1632,6 +1674,8 @@ internal class AppStateReentryTest {
     private val backStack: NavBackStack<NavKey> = NavBackStack(NoticesKey)
 
     private var plansEnabled = true
+    private var deskEnabled = false
+    private var selected = TopLevelDestination.NOTICES
     private val appState: {Project}AppState =
         {Project}AppState(
             backStack = backStack,
@@ -1639,10 +1683,23 @@ internal class AppStateReentryTest {
             enrolmentCompleted = true,
             gate = {Project}AppGate.None,
             darkTheme = false,
-            onTopLevelSelected = {},
+            onTopLevelSelected = { selected = it },
             canOpenRenewal = { true },
             canOpenPlans = { plansEnabled },
+            canOpenDesk = { deskEnabled },
         )
+
+    @Test
+    fun `given a changing desk flag then direct navigation checks each tap`() {
+        appState.navigateToDesk()
+        assertEquals(TopLevelDestination.LOANS, selected)
+        assertEquals(NoticesKey, backStack.last())
+        deskEnabled = true
+        appState.navigateToDesk()
+        assertEquals(DeskKey, backStack.last())
+        appState.navigateToLanguage()
+        assertEquals(LanguagePickerKey, backStack.last())
+    }
 
     @Test
     fun `given recovery actions when opened then each destination retains the renewal below it`() {
@@ -1744,15 +1801,19 @@ import android.net.Uri
 import android.provider.Settings
 import {project_package}.sdk.entry.api.surface.Access
 import {project_package}.sdk.kernel.models.types.enums.PermissionKind
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.shared.common.api.models.SdkResult
 
 public class FakeAccess : Access {
     public override fun settingsIntent(
         context: Context,
         kind: PermissionKind,
-    ): Intent =
-        Intent(
-            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            Uri.fromParts("package", context.packageName, null),
+    ): SdkResult<Intent> =
+        Outcome.Ok(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null),
+            ),
         )
 }
 
@@ -1786,9 +1847,33 @@ public class FakeHolds : Holds
 // Fake notices surface for app tests.
 package {project_package}.sdk.testing.surfaces
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import {project_package}.sdk.kernel.models.types.identifiers.LoanId
+import {project_package}.sdk.kernel.models.types.identifiers.RecordingId
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.shared.common.api.models.SdkResult
 import {project_package}.sdk.lending.api.surface.Notices
 
-public class FakeNotices : Notices
+public class FakeNotices : Notices {
+    private val active = MutableStateFlow<RecordingId?>(null)
+    public override val activeRecordingId: StateFlow<RecordingId?> = active.asStateFlow()
+
+    public override suspend fun send(text: String, loanId: LoanId?): SdkResult<Unit> =
+        Outcome.Ok(Unit)
+
+    public override suspend fun startVoiceNote(): SdkResult<RecordingId> {
+        val id = RecordingId("00000000-0000-4000-8000-000000000001")
+        active.value = id
+        return Outcome.Ok(id)
+    }
+
+    public override suspend fun stopVoiceNote(recordingId: RecordingId): SdkResult<Unit> {
+        active.compareAndSet(recordingId, null)
+        return Outcome.Ok(Unit)
+    }
+}
 
 // android/sdk/testing-android/src/main/kotlin/{project_package_path}/sdk/testing/surfaces/FakeReadingLog.kt
 // Fake readinglog surface for app tests.
@@ -1802,7 +1887,27 @@ public class FakeReadingLog : ReadingLog
 // Fake receipts surface for app tests.
 package {project_package}.sdk.testing.surfaces
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import {project_package}.sdk.kernel.models.types.identifiers.RecordingId
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.shared.common.api.models.SdkResult
 import {project_package}.sdk.lending.api.surface.Receipts
 
-public class FakeReceipts : Receipts
+public class FakeReceipts : Receipts {
+    private val active = MutableStateFlow<RecordingId?>(null)
+    public override val activeRecordingId: StateFlow<RecordingId?> = active.asStateFlow()
+
+    public override suspend fun start(): SdkResult<RecordingId> {
+        val id = RecordingId("00000000-0000-4000-8000-000000000002")
+        active.value = id
+        return Outcome.Ok(id)
+    }
+
+    public override suspend fun stop(recordingId: RecordingId): SdkResult<Unit> {
+        active.compareAndSet(recordingId, null)
+        return Outcome.Ok(Unit)
+    }
+}
 """
