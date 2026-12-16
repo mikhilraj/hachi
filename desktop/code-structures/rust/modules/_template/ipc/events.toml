@@ -83,7 +83,7 @@ description = "The notice text the in-app UI shows: a key it localizes for a fin
 [[fields.common]]
 name = "delivery"
 type = "Delivery"
-description = "The stamp of a notice or a notification route the shell keeps: id grows by one per kept event and is never reused in the process, document is the shell's count of page loads at the emit; the UI handles each id once and echoes the stamp on DELIVERY_ACK_NAME"
+description = "The stamp of a notice or a notification route the shell keeps: id grows by one per kept event and is never reused in the process, document is the shell's count of page loads at the emit; the UI handles each id once and sends JSON.stringify(delivery) on DELIVERY_ACK_NAME"
 
 [[fields.common]]
 name = "pending_ids"
@@ -120,7 +120,7 @@ description = "Builds the one completion event; the UI matches it by correlation
 name = "from_ack"
 visibility = "pub"
 signature = "pub fn from_ack(payload: &str) -> Option<Delivery>"
-description = "Delivery's one decoder and a pure data reader permitted by the ipc layer rule: it reads a DELIVERY_ACK_NAME payload that is exactly the object {\"id\":7,\"document\":2}, each member once and both non-negative integers, through a hand-written de::Visitor (StrictAck) that visits the members itself, because serde_json keeps the last of two members with one name and a derived reader also takes an array; an array, a missing, extra, repeated or mistyped member ({\"id\":\"bad\",\"id\":9,\"document\":3} included), a negative or fractional number or a string is None, so a malformed acknowledgement releases nothing; it does no I/O, mutates no state and decides no business rule"
+description = "Delivery's one decoder and a pure data reader permitted by the ipc layer rule: it reads a DELIVERY_ACK_NAME payload that must be a JSON string containing exactly the object {\"id\":7,\"document\":2}, each member once and both non-negative integers, through a hand-written de::Visitor (StrictAck) that visits the members itself, because serde_json keeps the last of two members with one name and a derived reader also takes an array; an array, a missing, extra, repeated or mistyped member ({\"id\":\"bad\",\"id\":9,\"document\":3} included), a negative, fractional or string identifier is None, so a malformed acknowledgement releases nothing; it does no I/O, mutates no state and decides no business rule"
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -239,7 +239,7 @@ pub const EVENT_NOTIFICATION_ACTIVATED: &str = "notification-activated";
 pub const LISTENER_READY_NAME: &str = "desktop-listener-ready";
 
 /// The UI -> shell acknowledgement of one kept notice or notification route: the UI emits it with
-/// the event's Delivery as the whole payload ({"id":7,"document":2}) for every notice and route it
+/// JSON.stringify(delivery) as the string payload for every notice and route it
 /// receives, a replayed duplicate included; the shell stops keeping the event once the stamp names
 /// the current document.
 pub const DELIVERY_ACK_NAME: &str = "desktop-delivery-ack";
@@ -265,7 +265,7 @@ Variants:
 - OperationCompleted: the one completion of a network-backed command
 - OperationFailed: a terminal failure with its registry code
 - Notice: a non-fatal notice, kept until the UI acknowledges its Delivery
-- TrayLabelsApplied: the UI's four labels took effect
+- TrayLabelsApplied: all four Tauri labels matched on readback
 - CoreStatus: the core's ABI and availability
 - UpdateRequired: the host app must update (the core's min_app_version, absent for an ABI refusal)
 - NotificationActivated: a notification click with its route after the focus, kept until the UI
@@ -275,12 +275,11 @@ Business Implications:
 - A completion is matched by id and never duplicated
 - A failure carries a code, not a message: the UI localizes it
 - A notice carries text the UI may render; it never carries a payload
-- A kept notice or route is acknowledged with its Delivery, so a reload never loses it and a replay
-  never repeats it
+- A kept notice or route requires a string acknowledgement containing the Delivery JSON
 
 Envelope: Every event travels inside Envelope<Event>. The outer v field carries
 DESKTOP_IPC_VERSION so the UI can check compatibility before interpreting the variant and
-its associated fields under data.
+its associated fields under data. A payload variant has one key. The unit variant is a string.
 
 Mapping: TauriEventSink maps domain events in the composition root. The pump logs and discards
 unknown core kinds before they reach the sink. The UI channel stamps retained notices and
@@ -334,7 +333,7 @@ Related_tickets: N/A
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(crate = "shared_json_presentation::__serde", rename_all = "kebab-case")]
 pub enum Event {
-    /// The version handshake.
+    /// The version handshake with ipc_version, app_version and abi_version.
     Hello(HelloPayload),
 
     /// A step of a longer operation, in the core's order.
@@ -378,7 +377,7 @@ pub enum Event {
         pending_ids: Vec<u64>,
     },
 
-    /// The UI's four tray labels took effect.
+    /// All menu labels matched on readback. Wire form: `{"v":1,"data":"tray-labels-applied"}`.
     TrayLabelsApplied,
 
     /// The core's ABI and availability.
@@ -508,7 +507,7 @@ Purpose: The stamp of one notice or notification route the shell keeps for the U
 for each kept event and is never reused while the process runs, so the UI handles an id once and
 ignores a replayed duplicate; `document` is the shell's count of page loads at the emit, so an
 acknowledgement from a replaced document never releases an event the current one has not received.
-The UI echoes it unchanged as the DELIVERY_ACK_NAME payload.
+The UI sends JSON.stringify(delivery) as the DELIVERY_ACK_NAME payload.
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -544,10 +543,11 @@ Related_tickets: N/A
 impl Delivery {
     /*
     Purpose: Reads one DELIVERY_ACK_NAME payload using a pure data reader permitted by the ipc layer
-    rule (no I/O, no state mutation, no business rule). Only an object with exactly the members "id"
+    rule. Tauri parses event payloads through a JSON value. Require an outer string to preserve
+    repeated keys and reject normalized bare objects. Only an inner object with the members "id"
     and "document", each once and each a non-negative integer that fits u64, is a Delivery. An
-    array, a missing, extra, repeated or mistyped member, a negative or fractional number or a
-    string is None, so a malformed acknowledgement releases nothing.
+    array, a missing, extra, repeated or mistyped member, or a negative or fractional number
+    returns None, so a malformed acknowledgement releases nothing.
 
     Created_on: 5th-Nov-2026
     Created_by: Rusty
@@ -559,7 +559,8 @@ impl Delivery {
     Related_tickets: N/A
     */
     pub fn from_ack(payload: &str) -> Option<Self> {
-        from_str::<StrictAck>(payload).ok().map(|ack| ack.0)
+        let raw = from_str::<String>(payload).ok()?;
+        from_str::<StrictAck>(&raw).ok().map(|ack| ack.0)
     }
 }
 
@@ -818,7 +819,7 @@ check = """
 - Does every progress, completion and failure carry its correlation id?
 - Is a removal or rename accompanied by a DESKTOP_IPC_VERSION bump and a fixture change?
 - Does the shell never emit an event name it has not typed here?
-- Are LISTENER_READY_NAME (no payload) and DELIVERY_ACK_NAME (a Delivery) the only UI -> shell signals, neither an Event variant, and does each ROUTE_* constant name the page its notice kind opens?
+- Are LISTENER_READY_NAME (no payload) and DELIVERY_ACK_NAME (a JSON string encoding Delivery) the only UI -> shell signals, neither an Event variant, and does each ROUTE_* constant name the page its notice kind opens?
 - Do Event::Notice and Event::NotificationActivated carry pending_ids alongside the Delivery the UI acknowledges, with an id that is never reused?
 - Does the enum name no core type, model word or raw pointer?
 - Are Event::name(), Event::envelope(), Event::operation_completed() and Delivery::from_ack() pure data methods only (no I/O, state mutation or business rule), exactly as the ipc layer rule permits?

@@ -122,7 +122,7 @@ description = "Looks up the one Tauri.toml-created tray icon by TRAY_ID, attache
 name = "set_labels"
 visibility = "pub"
 signature = "pub fn set_labels(app: &AppHandle, labels: &TrayLabels) -> Result<(), TrayError>"
-description = "Validates four non-empty labels of at most MAX_TRAY_LABEL_LEN chars and updates the installed items in place on the main thread. Emits TrayLabelsApplied only after all four updates succeed. On a failed write, tries to restore every item touched so far and returns TrayError::Unavailable."
+description = "Validates four nonblank, control-free labels of at most MAX_TRAY_LABEL_LEN chars and updates the installed items in place on the main thread. Emits TrayLabelsApplied only after all four writes and Tauri readbacks match. On a failed write, tries to restore every item touched so far and returns TrayError::Unavailable."
 
 [[methods.common]]
 name = "release_menu"
@@ -165,13 +165,14 @@ external = [
     "shared_tauri_presentation::{AppHandle, Emitter, Manager, Menu, MenuEvent, MenuItem, TrayIcon, WebviewWindow, WindowEvent, on_tray_primary_click}",
     "shell_application::AppState",
     "shell_domain::port::{TrayError, TrayLabels, TrayPort}",
+    "shell_presentation::ipc::commands::MAX_TRAY_LABEL_LEN",
     "shell_presentation::ipc::events::{EVENT_NAME, Event}",
 ]
 crate = []
 
 [imports.rules]
 scope = "src-tauri/ composition root ({project}-desktop); window.rs and tray.rs are sibling modules of app/ (S-66)"
-cross_layer = "shell_domain::port for TrayPort/TrayLabels/TrayError and shell_presentation::ipc::events for EVENT_NAME/Event::TrayLabelsApplied; no commands or command request/response DTO imports in tray.rs"
+cross_layer = "shell_domain::port for TrayPort/TrayLabels/TrayError and shell_presentation::ipc::events for EVENT_NAME/Event::TrayLabelsApplied; the label length bound comes from ipc::commands. No handler or request/response DTO imports in tray.rs"
 same_layer_sibling = "super"
 same_layer_deep = "crate"
 tauri = "only shared_tauri_presentation (re-exporting tauri::menu and tauri::tray cleanly); a direct tauri import here is a finding"
@@ -232,7 +233,7 @@ use shell_presentation::ipc::events::{EVENT_NAME, Event};
 Purpose: TauriTrayAdapter implements the domain TrayPort for the composition root. It checks all
 four translated labels on the calling thread and schedules the native menu change on the main
 thread. The command can report successful dispatch immediately. The UI receives confirmation of the
-actual change only after the native writes succeed.
+update only after all four Tauri writes and matching readbacks.
 
 Fields:
 - app holds the shared slot for the Tauri application handle
@@ -367,73 +368,6 @@ impl TrayPort for TauriTrayAdapter {
     }
 }
 
-/*
-Purpose: TrayLabels carries the four menu labels that the UI sets through set_tray_labels. The
-shell supplies English defaults while the window loads. On mount and on every locale change the UI
-sends the complete translation. The same strings serve the window menu in a session without a tray
-host. Changing the labels leaves the action ids intact.
-
-Fields:
-- `show` (`String`) names the action that restores the window
-- `hide` (`String`) names the action that puts it away
-- `settings` (`String`) names the settings action
-- `quit` (`String`) names the exit action
-
-Responsibilities:
-- Carry the Show, Hide, Settings and Quit labels as one value
-- Pass validation before dispatch and before the first native write
-- Be applied by set_labels to the tray menu, or to the main window's application menu when the
-  session has no tray host; the tooltip stays the constant {display_name}
-
-Collaborators:
-- commands::settings::set_tray_labels, the only setter
-- tray::build, which builds the four items from the current labels
-- TauriTrayAdapter checks the strings before scheduling the native update
-
-Invariants:
-- Each label is non-empty and at most MAX_TRAY_LABEL_LEN characters
-- The four item ids are constants; the UI never sends an id
-- The tray tooltip is {display_name}, set once by tray::build
-- The applied labels advance only after every native write succeeds
-
-Thread Safety: The adapter clones TrayLabels for the main thread before scheduling the update. The
-command can then release its request.
-
-Error Handling: A label that fails validation returns TrayError::InvalidLabel { field } (mapped
-via ShellError::Tray in commands::error to VALIDATION_FAILED with DetailKey::Field); the previous
-labels stay applied.
-
-Performance Considerations: set_labels updates four strings in place on mount and locale change.
-The menu keeps its existing item handles.
-
-Platform Support:
-- Windows 11 22H2+: the tray menu is keyboard reachable and the title is the window's name
-- Linux x64: the desktop's StatusNotifier host; a session without one carries the same four items
-  in the main window's application menu
-- macOS later: the menu bar replaces the tray; the same labels and item ids
-
-Accessibility:
-- Every menu and tray action has a keyboard path; the tray menu is keyboard reachable on Windows
-- show_and_focus restores the last focused control; visible focus is not obscured by the chrome
-- The title and the tray tooltip are {display_name}; the UI supplies the localized tray labels
-- 200% text and 200% OS scaling keep the menu unclipped; high contrast follows the system theme
-
-Examples:
-- TrayLabels::new() supplies the initial English menu
-- A locale change passes all four translated strings to set_labels
-
-Created_on: 5th-Nov-2026
-Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
-Reviewed_by: Tech Lead
-Review_date: N/A
-Domain_expert: Platform Engineer
-Related_tickets: N/A
-*/
-// Invariant: TrayLabels lives in crates/shell/domain/src/port.rs with English defaults and zero
-// serde; From<SetTrayLabelsRequest> for TrayLabels lives in shell-presentation (S-66).
-
 // src-tauri/src/app/window.rs: the one main-window label
 
 /// The one main-window label; the webview and every lookup use it.
@@ -445,7 +379,7 @@ pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const TRAY_ID: &str = "tray";
 
 /// The longest tray label the shell accepts; a longer one is a validation failure.
-pub const MAX_TRAY_LABEL_LEN: usize = 64;
+pub use shell_presentation::ipc::commands::MAX_TRAY_LABEL_LEN;
 
 /// The Show item id.
 pub const TRAY_ITEM_SHOW: &str = "tray-show";
@@ -471,7 +405,7 @@ Side Effects: Attaches the CloseRequested handler to the config-created main win
 Thread Safety: Called once from the setup hook on the main thread.
 
 Error Handling: A missing config-created window maps to PlatformError::Internal; the process exits
-before the event loop.
+through the normal exit handler.
 
 Accessibility: The title is the window's screen-reader name; the webview content carries the UI's
 own WCAG 2.2 AA names. Focus returns to the last focused control after show_and_focus.
@@ -631,7 +565,7 @@ Accessibility:
 - Use the same localized text on the tray and window menus
 
 Examples:
-- Four successful writes advance applied
+- Four successful writes with matching Tauri readbacks advance applied
 - A failed Settings write restores Settings, Hide and Show
 
 Created_on: 5th-Nov-2026
@@ -652,7 +586,7 @@ struct InstalledMenu {
     settings: MenuItem,
     /// Quit action.
     quit: MenuItem,
-    /// Rollback source, advanced only after all four writes succeed.
+    /// Rollback source, advanced only after four matching readbacks.
     applied: TrayLabels,
 }
 
@@ -738,7 +672,7 @@ Related_tickets: N/A
 pub fn build(app: &AppHandle) -> Result<Option<TrayIcon>, PlatformError> {
     let tray = app.tray_by_id(TRAY_ID);
     if let Some(icon) = &tray {
-        icon.set_tooltip(Some("{display_name}"))
+        icon.set_tooltip(Some(&app.package_info().name))
             .map_err(|_| PlatformError::Internal)?;
         on_tray_primary_click(icon, focus_main_window);
     }
@@ -755,7 +689,10 @@ fn validate_labels(labels: &TrayLabels) -> Result<(), TrayError> {
         ("settings", &labels.settings),
         ("quit", &labels.quit),
     ] {
-        if value.is_empty() || value.chars().count() > MAX_TRAY_LABEL_LEN {
+        if value.trim().is_empty()
+            || value.chars().any(char::is_control)
+            || value.chars().count() > MAX_TRAY_LABEL_LEN
+        {
             return Err(TrayError::InvalidLabel {
                 field: field.to_owned(),
             });
@@ -797,6 +734,12 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 impl InstalledMenu {
+    /// Check the menu API readback, including during rollback. A backend can return cached
+    /// text, so a match cannot certify what the desktop host actually rendered.
+    fn write_label(item: &MenuItem, text: &str) -> bool {
+        item.set_text(text).is_ok() && item.text().is_ok_and(|actual| actual == text)
+    }
+
     /// Write every label so the next request repairs any incomplete rollback.
     fn update(&mut self, labels: &TrayLabels) -> Result<(), LabelFailure> {
         let writes = [
@@ -806,11 +749,11 @@ impl InstalledMenu {
             (&self.quit, &labels.quit, &self.applied.quit),
         ];
         for (index, &(item, next, _)) in writes.iter().enumerate() {
-            if item.set_text(next).is_err() {
+            if !Self::write_label(item, next) {
                 // Edge case: a failing call may change the text before reporting failure
                 let mut failure = LabelFailure::Unavailable;
                 for &(item, _, previous) in writes[..=index].iter().rev() {
-                    if item.set_text(previous).is_err() {
+                    if !Self::write_label(item, previous) {
                         failure = LabelFailure::RollbackFailed;
                     }
                 }
@@ -847,8 +790,8 @@ Parameters:
 - `app: &AppHandle`: the application that owns the menu and emits TrayLabelsApplied
 - `labels: &TrayLabels`: the four non-empty strings the UI sent
 
-Returns: Ok(()) after all four writes succeed. A rejected label returns TrayError::InvalidLabel.
-A missing menu or a failed write returns TrayError::Unavailable.
+Returns: Ok(()) after four matching readbacks. A rejected label returns TrayError::InvalidLabel.
+A missing menu, failed write, read error or mismatch returns TrayError::Unavailable.
 
 Side Effects: On a failed write, restore each item touched so far and suppress the event.
 If restoration also fails, the last complete labels remain the rollback source for the next call.
@@ -904,7 +847,7 @@ check = """
 - Is Quit the only exit path, and does it run the composition root's shutdown order?
 - Are the four labels set only through set_tray_labels, with English defaults?
 - On both menu hosts, do repeated locale changes update the original items without another install?
-- Does any failed write attempt rollback and suppress TrayLabelsApplied, even if rollback fails?
+- Does any failed write or mismatched readback trigger rollback and suppress TrayLabelsApplied, even if rollback fails?
 - Does a second launch focus the existing window, never build one?
 - Does a primary click on the tray icon restore the main window through focus_main_window, leaving hover and the secondary-click menu alone?
 - Are the window title, tray tooltip and every item accessible and keyboard reachable?

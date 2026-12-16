@@ -137,7 +137,7 @@ description = "Queues one copied on_log line for the pump task, which hands it t
 name = "close"
 visibility = "pub(super)"
 signature = "pub(super) fn close(&self) -> DrainOutcome"
-description = "Closes admission to the queues, wakes the consumer and waits at most PUMP_DRAIN_TIMEOUT for it to hand on what is queued, for the EventSink to receive every mapped event (a batch a dispatch worker still emits included) and for the LogSink flush; returns Drained or DeadlineExpired instead of discarding the wait, and a second call waits no longer"
+description = "Closes admission to the queues, wakes the consumer and waits at most PUMP_DRAIN_TIMEOUT_S for it to hand on what is queued, for the EventSink to receive every mapped event (a batch a dispatch worker still emits included) and for the LogSink flush; returns Drained or DeadlineExpired instead of discarding the wait, and a second call waits no longer"
 
 [[methods.common]]
 name = "run"
@@ -179,7 +179,7 @@ description = "Answers SHUT_DOWN once close_admission() has run; an unbound oper
 name = "close_admission"
 visibility = "pub"
 signature = "PendingMap::close_admission(&self) -> DrainOutcome"
-description = "The first step of CabiCore::shutdown: refuses every later begin_dispatch() and begin_read() with SHUT_DOWN and waits at most PUMP_DRAIN_TIMEOUT until each admitted dispatch has registered its waiter or ended and each admitted local read has left the C ABI, so the callbacks detach and the core stops only after every accepted operation holds its waiter"
+description = "The first step of CabiCore::shutdown: refuses every later begin_dispatch() and begin_read() with SHUT_DOWN and waits at most PUMP_DRAIN_TIMEOUT_S until each admitted dispatch has registered its waiter or ended and each admitted local read has left the C ABI, so the callbacks detach and the core stops only after every accepted operation holds its waiter"
 
 [[methods.common]]
 name = "emit_in_order"
@@ -356,7 +356,7 @@ pub const LOG_QUEUE_CAPACITY: usize = 256;
 
 /// Bounds the wait for the pump to drain to the EventSink. close_admission() uses the same
 /// limit for dispatches and local reads still inside the C ABI.
-const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const PUMP_DRAIN_TIMEOUT_S: Duration = Duration::from_secs(2);
 
 /// Bounded history of recently completed/cancelled correlation ids so duplicate completions are
 /// rejected even while another unrelated FFI dispatch is in flight (`dispatching > 0`).
@@ -1145,7 +1145,7 @@ impl PendingMap {
     /*
     Purpose: close_admission() is the first step of CabiCore::shutdown. Every later
     begin_dispatch() and begin_read() answers SHUT_DOWN without a C ABI call, and it waits at most
-    PUMP_DRAIN_TIMEOUT until each dispatch it already admitted has registered its waiter or ended
+    PUMP_DRAIN_TIMEOUT_S until each dispatch it already admitted has registered its waiter or ended
     and each admitted local read has left the C ABI, so the callbacks detach and the core stops
     only after every operation the C ABI accepted holds its waiter and no read is inside the core.
 
@@ -1166,7 +1166,7 @@ impl PendingMap {
     pub fn close_admission(&self) -> DrainOutcome {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.admission_closed = true;
-        let waited = self.idle.wait_timeout_while(state, PUMP_DRAIN_TIMEOUT, |state| {
+        let waited = self.idle.wait_timeout_while(state, PUMP_DRAIN_TIMEOUT_S, |state| {
             state.dispatching > 0 || state.reading > 0
         });
         let state = match waited {
@@ -1772,7 +1772,7 @@ the log FIFO, bounded by LOG_QUEUE_CAPACITY. PumpTask::run drains priority recor
 records, then log lines; every mapped event leaves through the pending map in the order it took
 them. After close it waits until the EventSink has received every mapped event, a batch another
 thread still emits included, flushes LogSink once behind the last accepted line, and close()
-returns whether that happened before PUMP_DRAIN_TIMEOUT.
+returns whether that happened before PUMP_DRAIN_TIMEOUT_S.
 
 Responsibilities:
 - Decode and map raw AgentEventRecord values after dequeue on the Tokio blocking pool
@@ -2010,7 +2010,7 @@ impl EventPump {
     }
 
     /*
-    Purpose: Rejects new submissions, wakes the consumer and waits at most PUMP_DRAIN_TIMEOUT until
+    Purpose: Stops submissions, wakes the consumer and waits at most PUMP_DRAIN_TIMEOUT_S until
     it has handed every queued record and log line on, the EventSink has received every mapped event
     and LogSink is flushed. Returns Drained, or DeadlineExpired when a stalled sink outlasted the
     bound. A second call waits no longer.
@@ -2030,7 +2030,7 @@ impl EventPump {
         if !queues.closed {
             queues.closed = true;
             cvar.notify_all();
-            let waited = cvar.wait_timeout_while(queues, PUMP_DRAIN_TIMEOUT, |q| !q.drained);
+            let waited = cvar.wait_timeout_while(queues, PUMP_DRAIN_TIMEOUT_S, |q| !q.drained);
             queues = match waited {
                 Ok((queues, _)) => queues,
                 Err(poisoned) => poisoned.into_inner().0,

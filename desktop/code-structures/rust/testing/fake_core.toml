@@ -63,7 +63,7 @@ no_mock = "no mockall, mockito or other mocking library; the doubles are hand-wr
 standard = []
 serde = []
 custom = []
-note = "FakeCore does not derive Debug or Clone (it holds Mutex<VecDeque<Answer>> and Mutex<Option<Arc<dyn EventSink>>>); callers share one Arc<FakeCore> between the test and AppState"
+note = "FakeCore does not derive Debug or Clone (it holds Mutex<Script> and Mutex<Option<Arc<dyn EventSink>>>); callers share one Arc<FakeCore> between the test and AppState"
 
 [fields]
 default_visibility = "pub"
@@ -71,13 +71,8 @@ accessor_pattern = "pub accessor for assertions in consuming test targets"
 
 [[fields.common]]
 name = "script"
-type = "Mutex<VecDeque<Answer>>"
-description = "FakeCore's queued answers; one per expected call, in order"
-
-[[fields.common]]
-name = "calls"
-type = "Mutex<Vec<Call>>"
-description = "FakeCore's recorded calls; the test asserts order and count"
+type = "Mutex<Script>"
+description = "One lock orders call recording, answer removal and the shutdown marker"
 
 [[fields.common]]
 name = "sink"
@@ -482,7 +477,7 @@ Collaborators:
 - The one tests/main.rs contract program
 
 Invariants:
-- The script and the call log are behind Mutexes; no test shares them across threads without one
+- The script and the call log share one mutex so answers follow recorded call order
 - An empty script is a test bug, not a silent default
 - No answer reaches the network
 
@@ -505,11 +500,8 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 pub struct FakeCore {
-    /// The queued answers; one per expected call, in order.
-    script: Mutex<VecDeque<Answer>>,
-
-    /// The recorded calls; the test asserts order and count.
-    calls: Mutex<Vec<Call>>,
+    /// The call history and its matching answers share a single order.
+    script: Mutex<Script>,
 
     /// The event sink the app installed; emit goes through it.
     sink: Mutex<Option<Arc<dyn EventSink>>>,
@@ -521,12 +513,17 @@ pub struct FakeCore {
     shut_down: AtomicBool,
 }
 
+/// One critical section pairs the recorded operation with the next answer.
+struct Script {
+    calls: Vec<Call>,
+    answers: VecDeque<Answer>,
+}
+
 impl FakeCore {
     /// Builds the fake with one queued answer per expected call.
     pub fn scripted(answers: Vec<Answer>) -> Arc<Self> {
         Arc::new(Self {
-            script: Mutex::new(answers.into()),
-            calls: Mutex::new(Vec::new()),
+            script: Mutex::new(Script { calls: Vec::new(), answers: answers.into() }),
             sink: Mutex::new(None),
             pending: Mutex::new(HashSet::new()),
             shut_down: AtomicBool::new(false),
@@ -537,14 +534,12 @@ impl FakeCore {
     /// answers SHUT_DOWN and leaves the script untouched, as CabiCore refuses every operation, an
     /// unbound one included.
     fn next(&self, call: Call) -> Answer {
-        self.calls.lock().expect("fake calls").push(call);
+        let mut script = self.script.lock().expect("fake script");
+        script.calls.push(call);
         if self.shut_down.load(Ordering::SeqCst) {
             return Answer::Error(CoreError::internal(SHUT_DOWN_CODE));
         }
-        self.script
-            .lock()
-            .expect("fake script")
-            .pop_front()
+        script.answers.pop_front()
             .expect("FakeCore: no scripted answer")
     }
 
@@ -600,7 +595,7 @@ impl FakeCore {
 
     /// Returns the recorded calls in order.
     pub fn calls(&self) -> Vec<Call> {
-        self.calls.lock().expect("fake calls").clone()
+        self.script.lock().expect("fake script").calls.clone()
     }
 
     /// True when every tracked correlation id has resolved through emit().
@@ -806,12 +801,13 @@ impl CorePort for FakeCore {
     fn shutdown(&self) -> DrainOutcome {
         let mut drained: Vec<CoreCorrelationId> = {
             let mut pending = self.pending.lock().expect("fake pending");
+            let mut script = self.script.lock().expect("fake script");
             if self.shut_down.swap(true, Ordering::SeqCst) {
                 return DrainOutcome::Drained;
             }
+            script.calls.push(Call::Shutdown);
             pending.drain().collect()
         };
-        self.calls.lock().expect("fake calls").push(Call::Shutdown);
         drained.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         for id in drained {
             self.emit(CoreEvent::OperationFailed {
@@ -1026,61 +1022,58 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 pub struct FakeStartup {
-    /// The recorded operations, in order.
-    calls: Mutex<Vec<String>>,
+    /// Serialize the call history with the state each operation observes or changes.
+    state: Mutex<StartupState>,
+}
 
-    /// The current state; starts disabled.
-    enabled: Mutex<bool>,
+/// The startup entry starts disabled with no recorded calls.
+#[derive(Default)]
+struct StartupState {
+    calls: Vec<String>,
+    enabled: bool,
 }
 
 impl FakeStartup {
     /// A startup facade that starts disabled.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            calls: Mutex::new(Vec::new()),
-            enabled: Mutex::new(false),
+            state: Mutex::default(),
         })
     }
 
     /// Returns the recorded startup calls in order.
     pub fn calls(&self) -> Vec<String> {
-        self.calls.lock().expect("fake startup calls").clone()
+        self.state.lock().expect("fake startup state").calls.clone()
     }
 
     /// Returns the recorded enabled state for test assertions without recording a trait call.
     pub fn is_enabled_snapshot(&self) -> bool {
-        *self.enabled.lock().expect("fake startup state")
+        self.state.lock().expect("fake startup state").enabled
     }
 }
 
 impl Startup for FakeStartup {
     /// Records enable and turns the fake on.
     fn enable(&self) -> Result<(), PlatformError> {
-        self.calls
-            .lock()
-            .expect("fake startup calls")
-            .push("enable".to_owned());
-        *self.enabled.lock().expect("fake startup state") = true;
+        let mut state = self.state.lock().expect("fake startup state");
+        state.calls.push("enable".to_owned());
+        state.enabled = true;
         Ok(())
     }
 
     /// Records disable and turns the fake off.
     fn disable(&self) -> Result<(), PlatformError> {
-        self.calls
-            .lock()
-            .expect("fake startup calls")
-            .push("disable".to_owned());
-        *self.enabled.lock().expect("fake startup state") = false;
+        let mut state = self.state.lock().expect("fake startup state");
+        state.calls.push("disable".to_owned());
+        state.enabled = false;
         Ok(())
     }
 
     /// Returns the recorded state; it creates no entry.
     fn is_enabled(&self) -> Result<bool, PlatformError> {
-        self.calls
-            .lock()
-            .expect("fake startup calls")
-            .push("is_enabled".to_owned());
-        Ok(*self.enabled.lock().expect("fake startup state"))
+        let mut state = self.state.lock().expect("fake startup state");
+        state.calls.push("is_enabled".to_owned());
+        Ok(state.enabled)
     }
 }
 
@@ -1306,7 +1299,8 @@ check = """
 - Does TempDirs::new claim its root with create_dir (retrying on AlreadyExists) before it builds the cleanup guard, create the four directories and return a creation failure?
 - Can the test emit a completion through the installed EventSink?
 - Does FakeKeyStore generate once on first use, preserve the entry until reset and reject every operation on an unavailable store?
-- Does FakeStartup start disabled and record the three calls?
+- Do concurrent FakeCore calls take answers in recorded order under one script lock?
+- Does FakeStartup start disabled and record calls under the same lock as its state changes?
 - Does FakeSingleInstance report the role and record release without an OS primitive?
 - Does any test touch the real keyring, a real notification or a real autostart entry?
 """

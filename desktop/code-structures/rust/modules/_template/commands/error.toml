@@ -58,10 +58,10 @@ mod_rule = "mod.rs declares error and re-exports IpcError and IpcErrorCode; no s
 # DERIVES
 # ============================================================
 [derives]
-standard = ["Debug", "Clone", "PartialEq", "Eq"]
+standard = ["Clone", "PartialEq", "Eq"]
 serde = ["Serialize"]
 custom = []
-note = "IpcError derives Serialize via #[serde(into = \"ErrorPayload\")] so the wire form is always ipc::errors::ErrorPayload (flat string code + BTreeMap<String, String> details). IpcErrorCode, DetailKey and DetailValue do NOT derive Serialize/Deserialize directly (avoiding externally-tagged {\"REGISTRY\": \"...\"} JSON). Display is written by hand so it can include the correlation id."
+note = "IpcError derives Serialize via #[serde(into = \"ErrorPayload\")] so the wire form is always ipc::errors::ErrorPayload (flat string code + BTreeMap<String, String> details). IpcErrorCode, DetailKey and DetailValue do NOT derive Serialize/Deserialize directly (avoiding externally-tagged {\"REGISTRY\": \"...\"} JSON). Display includes the correlation id. Manual Debug omits detail values."
 
 # ============================================================
 # FIELDS (for structs)
@@ -108,7 +108,7 @@ description = "Attaches the one correlation id the core or the adapter minted"
 name = "detail"
 visibility = "pub"
 signature = "pub fn detail(self, key: DetailKey, value: impl Into<DetailValue>) -> Self"
-description = "Adds one allow-listed detail; an unlisted key cannot be constructed, and a DetailKey::Field value is emitted only when it matches the strict safe field-name shape ([a-z][a-z0-9_.]*, at most 64 characters), so a value such as token=EXAMPLE is dropped while the code remains"
+description = "Adds one allow-listed detail; an unlisted key cannot be constructed, counts and seconds require non-negative numbers, correlation_id must match the envelope UUID, and a DetailKey::Field value is emitted only when it matches the strict safe field-name shape ([a-z][a-z0-9_.]*, at most 64 characters), so a value such as token=EXAMPLE is dropped while the code remains"
 
 [[methods.common]]
 name = "from"
@@ -432,10 +432,10 @@ pub enum DetailKey {
     /// The invalid field's name, never its value; only the strict safe field-name shape is emitted.
     Field,
 
-    /// A bound or an enum name.
+    /// A non-negative numeric bound.
     Expected,
 
-    /// A count or an enum name, never user text.
+    /// A non-negative count or version.
     Actual,
 
     /// An integer from the core's outcome.
@@ -453,7 +453,7 @@ numeric version comparisons.
 
 Variants:
 - Text owns the name of a field that failed validation
-- Text can also describe an expected enum name or bound
+- Text can also carry the same UUID as the envelope
 - Number stores the expected IPC version on a mismatch
 - Number also records the version declared by the caller
 - Number can express a retry delay in seconds
@@ -499,9 +499,9 @@ Review_date: N/A
 Domain_expert: Product Owner
 Related_tickets: N/A
 */
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum DetailValue {
-    /// A short, non-secret string: a field name, a bound or an enum name.
+    /// A short, non-secret string: a field name or the envelope UUID.
     Text(String),
 
     /// A count or a retry hint.
@@ -727,7 +727,7 @@ Fields:
 Business Implications:
 - The UI shows a localized message from the code, never a server string
 - An unknown code renders the generic error message and is logged
-- A token or a payload cannot enter the payload because no enum variant holds one
+- Each detail must pass its key-specific check before insertion and before serialization
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -738,7 +738,7 @@ Review_date: N/A
 Domain_expert: Product Owner
 Related_tickets: N/A
 */
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(crate = "shared_json_presentation::__serde", into = "ErrorPayload")]
 pub struct IpcError {
     /// The registry code or one of the four desktop-only codes.
@@ -748,11 +748,74 @@ pub struct IpcError {
     pub correlation_id: Option<CorrelationId>,
 
     /// The allow-listed details; never a message, a stack, a token or user text.
-    pub details: Details,
+    details: Details,
 }
 
 /*
-Purpose: Builds a command error with optional correlation and filters unsafe field names.
+Purpose: Never expose candidate text, even before the builder validates it.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl fmt::Debug for DetailValue {
+    /*
+    Purpose: Writes a fixed marker for every value, including unvalidated inputs.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[redacted]")
+    }
+}
+
+/*
+Purpose: Debug output identifies the failure without printing the detail map.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl fmt::Debug for IpcError {
+    /*
+    Purpose: Formats the error code alone without inspecting the detail map.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IpcError")
+            .field("code", &self.code)
+            .finish_non_exhaustive()
+    }
+}
+
+/*
+Purpose: Builds a command error with optional correlation and filters every detail value.
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -802,9 +865,9 @@ impl IpcError {
     }
 
     /*
-    Purpose: Adds one allow-listed detail. A `DetailKey::Field` value is inserted only when it is
-    Text with the safe field-name shape. Any other text (a value, a token or user text such as
-    `token=EXAMPLE`) is dropped, so the code alone leaves.
+    Purpose: Accepts only field identifiers, non-negative numbers and the envelope UUID. Reject
+    free text and mismatched types before insertion. The wire conversion repeats the check in
+    case the envelope id changed.
 
     Created_on: 5th-Nov-2026
     Created_by: Rusty
@@ -817,14 +880,30 @@ impl IpcError {
     */
     pub fn detail(mut self, key: DetailKey, value: impl Into<DetailValue>) -> Self {
         let value = value.into();
-        if key == DetailKey::Field {
-            match &value {
-                DetailValue::Text(text) if is_safe_field_name(text) => {}
-                _ => return self,
-            }
+        if self.accepts(key, &value) {
+            self.details.insert(key, value);
         }
-        self.details.insert(key, value);
         self
+    }
+
+    /// Check the shape and meaning of a candidate for its specific wire key.
+    fn accepts(&self, key: DetailKey, value: &DetailValue) -> bool {
+        match (key, value) {
+            (DetailKey::Field, DetailValue::Text(text)) => is_safe_field_name(text),
+            (
+                DetailKey::Expected | DetailKey::Actual | DetailKey::RetryAfterS,
+                DetailValue::Number(number),
+            ) => *number >= 0,
+            (DetailKey::CorrelationId, DetailValue::Text(id)) => {
+                id.len() == 36
+                    && self.correlation_id.as_ref().is_some_and(|outer| outer.as_str() == id)
+                    && id.bytes().enumerate().all(|(i, byte)| match i {
+                        8 | 13 | 18 | 23 => byte == b'-',
+                        _ => byte.is_ascii_hexdigit(),
+                    })
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1023,7 +1102,8 @@ impl From<IpcError> for ErrorPayload {
         let code = error.code.to_string();
         let details = error
             .details
-            .into_iter()
+            .iter()
+            .filter(|(key, value)| error.accepts(**key, value))
             .map(|(key, value)| (key.as_str().to_owned(), value.to_string()))
             .collect();
         Self {

@@ -45,7 +45,7 @@ consumers = "shell-infrastructure (platform)"
 
 [owner]
 wraps = ["tracing", "tracing-subscriber", "tracing-appender"]
-domain_ports = "shared-logging-domain (LogField, LogLevel, ShellLogLine, ShellLog)"
+domain_ports = "shared-logging-domain (LogField, LogLevel, ShellLogLine, LogFlushError, ShellLog)"
 tier = 1
 facade_kind = "reexport-facade"
 whole_crate_reexport = "the tracing macros only (trace!, debug!, info!, warn!, error!); the subscriber is not re-exported"
@@ -60,15 +60,15 @@ rotation_errors = "a failed rotation, reopen or write leaves no writer open. The
 init = "init_log(path: PathBuf, level: LogLevel, max_files: usize, max_bytes: u64) -> Result<Arc<dyn ShellLog>, LoggingError>"
 error = "LoggingError { Open }"
 target = "SHELL_LOG_TARGET, the one tracing target the file layer writes"
-flush = "RollingShellLog::flush uses try_send behind accepted records and waits at most LOG_FLUSH_TIMEOUT for a reply. A full or closed queue or a missing reply returns LogFlushError. The writer flushes the active file and reports any rotation, reopen or write failure since the last acknowledgement, even after a successful write. A pending failure, failed flush or missing writer returns LogFlushError"
+flush = "RollingShellLog::flush uses try_send behind accepted records and waits at most LOG_FLUSH_TIMEOUT_MS for a reply. A full or closed queue or a missing reply returns LogFlushError. The writer flushes the active file and reports any rotation, reopen or write failure since the last acknowledgement, even after a successful write. A pending failure, failed flush or missing writer returns LogFlushError"
 try_log = "RollingShellLog::try_log applies the file layer's level filter before rendering an allow-listed line. It uses try_send to enqueue the line for the background writer, dropping and counting it when the channel is full or gone. It does no file write, rotation, flush or stderr I/O on the calling thread, so a shutdown diagnostic never waits on a stalled writer"
-macros = "trace!, debug!, info!, warn!, error! re-exported for infrastructure/composition-root lines"
+macros = "trace!, debug!, info!, warn!, error! re-exported for shell-infrastructure only"
 not_exported = "the tracing subscriber, ShellFileLayer and the other layer types, the appender guard type, a remote writer, or duplicate copies of shared-logging-domain types"
 
 [consumers]
 allowed = "shell-infrastructure (crates/shell/infrastructure/src/platform/)"
 forbidden = "shell-domain, shell-application, shell-presentation (commands/ uses shared-logging-application), another Cargo workspace, a build script outside src-tauri"
-rule = "consumers import LogField/LogLevel/ShellLogLine/ShellLog from shared_logging_domain (or shared_logging_application in presentation) and init_log from shared_logging_infrastructure; naming tracing or tracing_subscriber directly fails cargo xtask check"
+rule = "shell-infrastructure imports LogField/LogLevel/ShellLogLine/LogFlushError/ShellLog from shared_logging_domain and init_log from shared_logging_infrastructure; naming tracing or tracing_subscriber directly fails cargo xtask check"
 
 [structure]
 creates_directory = true
@@ -126,6 +126,15 @@ output_example = '''
 //! - No third-party sink and no remote writer
 //! - Domain ports live exclusively in shared-logging-domain; presentation reaches them via
 //!   shared-logging-application
+//!
+//! Created_on: 5th-Nov-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tech Lead
+//! Review_date: N/A
+//! Domain_expert: Platform Engineer
+//! Related_tickets: N/A
 // desktop/crates/shared/logging/infrastructure/src/lib.rs
 
 mod format;
@@ -152,14 +161,14 @@ pub use tracing::{debug, error, info, trace, warn};
 pub const SHELL_LOG_TARGET: &str = "shell";
 
 /// The active log file under the log directory; rotation renames it to `shell.1.log`.
-const LOG_FILE: &str = "shell.log";
+pub const LOG_FILE_NAME: &str = "shell.log";
 
 /// The most records and flush requests waiting for the background writer thread; a caller
 /// that finds the channel full drops and counts its record instead of waiting.
 const LOG_CHANNEL_CAPACITY: usize = 256;
 
 /// Maximum wait for one writer acknowledgement, including during ordinary Quit.
-const LOG_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
+const LOG_FLUSH_TIMEOUT_MS: Duration = Duration::from_millis(250);
 
 /*
 Purpose: Orders records and flush requests on the same queue for the sole owner of the rolling file.
@@ -297,10 +306,10 @@ impl SizeRotatingFile {
     fn reopen(&mut self) -> io::Result<()> {
         let appender = RollingFileAppender::builder()
             .rotation(Rotation::NEVER)
-            .filename_prefix(LOG_FILE)
+            .filename_prefix(LOG_FILE_NAME)
             .build(&self.dir)
             .map_err(|_| io::Error::other("the log file could not be opened"))?;
-        self.written_bytes = std::fs::metadata(self.dir.join(LOG_FILE))?.len();
+        self.written_bytes = std::fs::metadata(self.dir.join(LOG_FILE_NAME))?.len();
         self.appender = Some(appender);
         Ok(())
     }
@@ -320,12 +329,12 @@ impl SizeRotatingFile {
                     std::fs::rename(&from, self.dir.join(format!("shell.{}.log", index + 1)))?;
                 }
             }
-            let current = self.dir.join(LOG_FILE);
+            let current = self.dir.join(LOG_FILE_NAME);
             if current.exists() {
                 std::fs::rename(&current, self.dir.join("shell.1.log"))?;
             }
         } else {
-            remove_if_present(&self.dir.join(LOG_FILE))?;
+            remove_if_present(&self.dir.join(LOG_FILE_NAME))?;
         }
         self.reopen()
     }
@@ -828,7 +837,7 @@ impl ShellLog for RollingShellLog {
         self.sender
             .try_send(LogMessage::Flush(reply))
             .map_err(|_| LogFlushError)?;
-        match answer.recv_timeout(LOG_FLUSH_TIMEOUT) {
+        match answer.recv_timeout(LOG_FLUSH_TIMEOUT_MS) {
             Ok(Ok(())) => Ok(()),
             _ => Err(LogFlushError),
         }
@@ -856,7 +865,7 @@ mod tests {
             let caller = thread::spawn(move || done.send(log.flush()));
             // Invariant: keep the queue and any reply sender alive until the caller returns
             assert_eq!(
-                result.recv_timeout(LOG_FLUSH_TIMEOUT + Duration::from_secs(1)),
+                result.recv_timeout(LOG_FLUSH_TIMEOUT_MS + Duration::from_secs(1)),
                 Ok(Err(LogFlushError))
             );
             caller.join().expect("flush thread").expect("result");
@@ -875,6 +884,7 @@ mod tests {
 // [owners.logging-infrastructure]
 // path = "crates/shared/logging/infrastructure"
 // package = "shared-logging-infrastructure"
+// tier = 1
 // wraps = ["tracing", "tracing-subscriber", "tracing-appender"]
 // consumers = ["shell-infrastructure"]
 '''
@@ -1026,7 +1036,7 @@ pub fn init_log(
 [quick_check]
 check = """
 - Is shared-logging-infrastructure the only crate in desktop/ that names tracing, tracing-subscriber or tracing-appender?
-- Do LogField, LogLevel, ShellLogLine and ShellLog live exclusively in shared-logging-domain (not duplicated here)?
+- Do LogField, LogLevel, ShellLogLine, LogFlushError and ShellLog live exclusively in shared-logging-domain (not duplicated here)?
 - Are consumers strictly shell-infrastructure (platform), never src-tauri, tests or shell-presentation/commands?
 - Is there exactly one subscriber and one rolling file per process?
 - Is the file layer enabled only for SHELL_LOG_TARGET, writing no dependency event, message or span field?
