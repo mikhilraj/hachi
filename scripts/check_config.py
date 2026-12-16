@@ -9943,11 +9943,10 @@ class _DeclPythonScope:
 
 
 class _DeclPythonModule:
-    """The module bound by an import and the submodules imported through it."""
+    """The canonical module bound by an import."""
 
-    def __init__(self, name, paths):
+    def __init__(self, name):
         self.name = name
-        self.paths = paths
 
 
 class _DeclPythonInstance:
@@ -10014,6 +10013,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         self.allowed = allowed
         self.template_classes = template_classes
         self.module = self.scope = _DeclPythonScope(0, 0, "module")
+        self.imported_modules = {}
         self.pending = {}
         self.active = set()
         self.checked = set()
@@ -10312,13 +10312,13 @@ class _DeclPythonUses(ast.NodeVisitor):
 
     def visit_Import(self, node):
         for item in node.names:
+            # Every spelling of a package sees the same imported submodules.
+            path = item.name
+            while path and path not in self.imported_modules:
+                self.imported_modules[path] = _DeclPythonModule(path)
+                path = path.rpartition(".")[0]
             prefix = item.name if item.asname else item.name.partition(".")[0]
-            name = item.asname or prefix
-            module = self.scope.target(name).origins.get(name)
-            if not isinstance(module, _DeclPythonModule) or module.name != prefix:
-                module = _DeclPythonModule(prefix, set())
-            module.paths.add(item.name)
-            self.bind(name, item, module)
+            self.bind(item.asname or prefix, item, self.imported_modules[prefix])
 
     def visit_ImportFrom(self, node):
         module = node.module or ""
@@ -10352,13 +10352,14 @@ class _DeclPythonUses(ast.NodeVisitor):
         if self.context and isinstance(node.ctx, ast.Load):
             self.record(node, node.id, self.context)
 
+    def class_origin(self, value):
+        owner, key = self.reference_binding(self.generic_base(value))
+        origin = owner.origins.get(key) if owner else None
+        return origin if isinstance(origin, _DeclPythonScope) else None
+
     def assign(self, targets, value, *, named=False, type_alias=None):
         # Capture the class suite before evaluating arguments or rebinding its name.
-        specialized = None
-        if isinstance(value, ast.Subscript):
-            owner, key = self.reference_binding(value.value)
-            if owner and isinstance(owner.origins.get(key), _DeclPythonScope):
-                specialized = owner.origins[key]
+        specialized = self.class_origin(value) if type_alias or isinstance(value, ast.Subscript) else None
         result = yield from (self.annotation(value) if type_alias else self.iterable(value))
         scope = self.scope
         if named:
@@ -10373,11 +10374,13 @@ class _DeclPythonUses(ast.NodeVisitor):
                 name = target.id
                 scope.bind(name, target, origin)
                 owner = scope.target(name)
-            elif (scope is self.module and isinstance(target, ast.Attribute)
-                  and isinstance(target.value, ast.Name)):
+            elif scope is self.module and isinstance(target, ast.Attribute):
                 yield from self.visit(target)
+                receiver, key = self.reference_binding(self.generic_base(target.value))
+                if not receiver:
+                    continue
                 name = target.attr
-                owner = self.member_overrides(scope, target.value.id, create=True)
+                owner = self.member_overrides(receiver, key, create=True)
                 owner.bind(name, target, origin)
             elif isinstance(target, ast.Subscript):
                 yield from self.visit_Subscript(target, result)
@@ -10424,7 +10427,8 @@ class _DeclPythonUses(ast.NodeVisitor):
     def reference_origin(self, node, scope, key):
         """Resolve qualified imports only when no local member overrides them."""
         if scope:
-            return scope.origins.get(key)
+            origin = scope.origins.get(key)
+            return self.imported_modules.get(origin, origin) if isinstance(origin, str) else origin
         if not isinstance(node, ast.Attribute):
             return None
         attrs = []
@@ -10434,12 +10438,10 @@ class _DeclPythonUses(ast.NodeVisitor):
         owner, name = self.reference_binding(node)
         module = owner.origins.get(name) if owner else None
         if isinstance(module, _DeclPythonModule):
-            path = ".".join([module.name, *reversed(attrs)])
-            if path in module.paths or any(p.startswith(path + ".") for p in module.paths):
-                return _DeclPythonModule(path, module.paths)
-            return path
+            module = module.name
         if isinstance(module, str):
-            return ".".join([module, *reversed(attrs)])
+            path = ".".join([module, *reversed(attrs)])
+            return self.imported_modules.get(path, path)
 
     @staticmethod
     def generic_base(node):
@@ -10479,7 +10481,8 @@ class _DeclPythonUses(ast.NodeVisitor):
                      if not (isinstance(part, ast.Constant) and part.value is None)]
             return bool(types) and all(self.implicit_alias(part, operand=True) for part in types)
         if isinstance(value, ast.Call):
-            return isinstance(value.func, ast.Name) and value.func.id in _DECL_PYTHON_ALIAS_FACTORIES
+            return (self.typing_member(value.func, "NewType")
+                    or (isinstance(value.func, ast.Name) and value.func.id in ("Literal", "Annotated")))
         base = self.generic_base(value)
         name, declared = self.generic_binding(base, subscript=isinstance(value, ast.Subscript))
         if not name:
@@ -10557,20 +10560,16 @@ class _DeclPythonUses(ast.NodeVisitor):
         if node.name:
             target.set_binding(node.name, (node.end_lineno, node.end_col_offset), False)
 
-    def type_alias_marker(self, annotation):
-        root = annotation.value if isinstance(annotation, ast.Attribute) else annotation
-        if not isinstance(root, ast.Name):
-            return False
-        scope, _ = self.owner(root.id, (root.lineno, root.col_offset))
-        origin = scope.origins.get(root.id) if scope else root.id
-        if root is not annotation:
-            return (isinstance(origin, _DeclPythonModule) and origin.name in ("typing", "typing_extensions")
-                    and annotation.attr == "TypeAlias")
-        return origin in ("TypeAlias", "typing.TypeAlias", "typing_extensions.TypeAlias")
+    def typing_member(self, node, member):
+        scope, key = self.reference_binding(node)
+        if not scope and isinstance(node, ast.Name):
+            return key == member
+        origin = self.reference_origin(node, scope, key)
+        return origin in ("typing." + member, "typing_extensions." + member)
 
     def visit_AnnAssign(self, node):
         if node.value:
-            if self.type_alias_marker(node.annotation):
+            if self.typing_member(node.annotation, "TypeAlias"):
                 yield from self.assign((node.target,), node.value, type_alias=node)
                 if isinstance(node.target, ast.Name):
                     self.declare(node.target.id, "type")
@@ -10585,6 +10584,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         self.declare(node.name.id, "type")
         owner = self.scope.target(node.name.id)
         with self.type_parameters(node):
+            owner.origins[node.name.id] = self.class_origin(node.value)
             self.defer_annotation(node.value)
             owner.type_aliases[node.name.id] = self.scope, node.value
 
@@ -10965,6 +10965,7 @@ class _DeclPythonUses(ast.NodeVisitor):
     def visit_Call(self, node):
         func = node.func
         inner, builtin = self.call_target(func)
+        new_type = self.typing_member(func, "NewType")
         consumer = mutation = None
         iterable_index = 0
         if builtin in ("next", "list", "tuple", "set", "dict", "frozenset", "sum", "any", "all",
@@ -11012,12 +11013,17 @@ class _DeclPythonUses(ast.NodeVisitor):
         for index, arg in enumerate(node.args):
             if consumer and index == iterable_index:
                 gen = yield from self.iterable(arg)
+            elif new_type and index == 1:
+                yield from self.annotation(arg)
             elif index == 1 and isinstance(func, ast.Name) and func.id in ("isinstance", "issubclass"):
                 yield from self.annotation(arg, "isinstance")
             else:
                 yield from self.visit(arg)
         for keyword in node.keywords:
-            yield from self.visit(keyword)
+            if new_type and keyword.arg == "tp":
+                yield from self.annotation(keyword.value)
+            else:
+                yield from self.visit(keyword)
         self.context = previous
         count = (yield from self.consume(gen, node, once=consumer == "next")) if gen else 0
         if consumer == "list":

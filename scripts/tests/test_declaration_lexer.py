@@ -3029,6 +3029,22 @@ Holder.build()"""
                 self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                  [("K1", "Record", "ctor")])
 
+    def test_python_module_paths_follow_renamed_imports(self):
+        consumer = "from schema import Record\ndef read(value: Record): pass"
+        for root, submodule, base in (
+            ("import xml as x", "import xml.etree.ElementTree", "x.etree.ElementTree"),
+            ("import xml", "import xml.etree.ElementTree as tree", "xml.etree.ElementTree"),
+            ("import xml.etree as x", "import xml.etree.ElementTree as tree", "x.ElementTree"),
+            ("from xml import etree as x", "import xml.etree.ElementTree", "x.ElementTree"),
+        ):
+            for imports in ((root, submodule), (submodule, root)):
+                with self.subTest(imports=imports):
+                    provider = f"{imports[0]}\n{imports[1]}\nRecord = {base}[int]\n{base}[Key]"
+                    findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [("K1", "Record", "import")])
+        self.assert_python_generic("import xml.etree.ElementTree\nimport other as x", "x.etree.ElementTree")
+
     def test_python_imported_constants_and_modules_are_values(self):
         for setup, expression in (
             ("from subprocess import PIPE as flag", "flag | flag"),
@@ -3107,6 +3123,33 @@ Holder.build()"""
                     findings, _ = self.scan_targets("python", "source", (), snippets, "", allow)
                     self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                      [] if table == "list" else [("K1", "Record", "ctor")])
+
+    @unittest.skipUnless(sys.version_info >= (3, 12), "requires generic declaration syntax")
+    def test_python_chained_type_aliases_keep_specialized_members(self):
+        consumer = "from schema import Record\ndef read(value: Record): pass"
+        for first in ("Specialized: t.TypeAlias", "type Specialized"):
+            for second in ("Alias", "Alias: t.TypeAlias", "type Alias"):
+                for table, arg in (("{int: 1}", "int"), ("list", '"Code"')):
+                    with self.subTest(first=first, second=second, table=table):
+                        provider = (f"import typing as t\nclass Registry[T]: Table = {table}\nclass Code: pass\n"
+                                    f"{first} = Registry[int]\n{second} = Specialized\nRecord = Alias.Table[{arg}]")
+                        findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")
+                        self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                         [] if table == "list" else [("K1", "Record", "import")])
+
+    @unittest.skipUnless(sys.version_info >= (3, 12), "requires generic declaration syntax")
+    def test_python_nested_class_writes_update_static_members(self):
+        consumer = "from schema import Record\ndef read(value: Record): pass"
+        for original, replacement in (("{int: 1}", "list"), ("list", "{int: 1}")):
+            for base in ("Outer.Registry", "Outer.Registry[int]", "Nested"):
+                with self.subTest(replacement=replacement, base=base):
+                    provider = (f"class Outer:\n    class Registry[T]: Table = {original}\n"
+                                f"Nested = Outer.Registry\nOuter.Registry.Table = {replacement}\n"
+                                f"Record = {base}.Table[int]\n{base}.Table[Missing]")
+                    findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")
+                    expected = ("Missing", "type") if replacement == "list" else ("Record", "import")
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [("K1", *expected)])
 
     @unittest.skipUnless(sys.version_info >= (3, 12), "requires generic declaration syntax")
     def test_python_specializations_share_live_class_members(self):
@@ -3325,6 +3368,34 @@ Local.Path()"""
         findings, _ = self.scan_targets("python", "source", (), (code,), "")
         self.assertEqual([(f["kind"], f["name"], f["line"]) for f in findings],
                          [("K1", "Local", line) for line in (9, 11, 12)])
+
+    def test_python_newtype_exports_and_checks_base_types(self):
+        allow = '[language.python.stdlib]\nreason = "Typing factory"\nnames = ["NewType"]'
+        consumer = "from schema import Record\ndef read(value: Record): pass"
+        for module in ("typing", "typing_extensions"):
+            for setup, factory in (
+                (f"from {module} import NewType", "NewType"),
+                (f"from {module} import NewType as make", "make"),
+                (f"import {module}", f"{module}.NewType"),
+                (f"import {module} as t", "t.NewType"),
+            ):
+                for base in ("int", "Code", "list[Code]", "tp=Code", "MissingBase", "tp=MissingBase",
+                             "list[MissingBase]"):
+                    with self.subTest(setup=setup, base=base):
+                        provider = f'{setup}\nclass Code: pass\nRecord = {factory}("Record", {base})'
+                        findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "", allow)
+                        self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                         [("K1", "MissingBase", "type")] if "MissingBase" in base else [])
+
+    def test_python_unrelated_newtype_calls_are_values(self):
+        for setup, factory in (("import other", "other.NewType"),
+                               ("def NewType(name, value): pass", "NewType"),
+                               ("import typing as t\nt.NewType = factory", "t.NewType")):
+            with self.subTest(setup=setup):
+                provider = f'{setup}\nRecord = {factory}("Record", Key)'
+                findings, _ = self.scan_targets("python", "source", (), (provider, "Record()"), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "Record", "ctor")])
 
     def test_python_type_alias_marker_follows_typing_imports(self):
         allow = '[target.source.stdlib]\nreason = "Typing marker"\nnames = ["TypeAlias"]'
