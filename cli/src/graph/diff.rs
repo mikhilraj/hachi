@@ -335,6 +335,7 @@ impl LiveFiles {
         filters: &BTreeSet<String>,
         digest: &mut Sha256,
         nested_depth: usize,
+        worktree: bool,
     ) -> Result<()> {
         let mut tracked = BTreeSet::new();
         for change in changes {
@@ -343,29 +344,64 @@ impl LiveFiles {
                 if change.status != "??" {
                     tracked.insert(path);
                 }
-                if let Some(child) = self.hash_live_path(root, path, digest)?
-                    && matches!(child.kind(".git")?, Some(EntryKind::Dir | EntryKind::File))
-                {
-                    if nested_depth == MAX_NESTED_DEPTH {
-                        self.nested_depth_exceeded = true;
-                        digest.update(b"git-depth-limit");
-                        continue;
-                    }
-                    // Keep the checkout identity even if status exceeds the capture limit.
-                    let mut nested = Sha256::new();
-                    match self.hash_nested(&child, &mut nested, nested_depth + 1) {
-                        Ok(()) => {}
-                        Err(HachiError::Git(_)) => {
-                            self.nested_git_failed = true;
-                            nested.update(b"git-unavailable");
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    digest.update(nested.finalize());
-                }
+                self.hash_path(root, path, digest, nested_depth)?;
             }
         }
-        hash_index(root.path(), &tracked, filters, digest)
+        if !worktree {
+            return hash_index(root.path(), &tracked, filters, digest);
+        }
+
+        // Status skips dirty gitlinks so Git cannot enter a child before we
+        // disable its filters or enforce the depth limit. Walk them ourselves.
+        let index = git(
+            root.path(),
+            &["ls-files", "--stage", "-z", "--", "."],
+            filters,
+        )?;
+        for entry in index.split_terminator('\0') {
+            check_cancelled()?;
+            let (_, path) = entry
+                .split_once('\t')
+                .ok_or_else(|| HachiError::Git("malformed index entry".into()))?;
+            if entry.starts_with("160000 ") && tracked.insert(path) {
+                self.hash_path(root, path, digest, nested_depth)?;
+            }
+            if tracked.contains(path) {
+                digest.update(entry);
+                digest.update([0]);
+            }
+        }
+        Ok(())
+    }
+
+    fn hash_path(
+        &mut self,
+        root: &Dir,
+        path: &str,
+        digest: &mut Sha256,
+        nested_depth: usize,
+    ) -> Result<()> {
+        if let Some(child) = self.hash_live_path(root, path, digest)?
+            && matches!(child.kind(".git")?, Some(EntryKind::Dir | EntryKind::File))
+        {
+            if nested_depth == MAX_NESTED_DEPTH {
+                self.nested_depth_exceeded = true;
+                digest.update(b"git-depth-limit");
+                return Ok(());
+            }
+            // Keep the checkout identity even if status exceeds the capture limit.
+            let mut nested = Sha256::new();
+            match self.hash_nested(&child, &mut nested, nested_depth + 1) {
+                Ok(()) => {}
+                Err(HachiError::Git(_)) => {
+                    self.nested_git_failed = true;
+                    nested.update(b"git-unavailable");
+                }
+                Err(e) => return Err(e),
+            }
+            digest.update(nested.finalize());
+        }
+        Ok(())
     }
 
     fn hash_nested(&mut self, root: &Dir, digest: &mut Sha256, nested_depth: usize) -> Result<()> {
@@ -376,12 +412,11 @@ impl LiveFiles {
         digest.update(Sha256::digest(&data));
         // Repeated edits can leave porcelain unchanged. All checkouts share one budget.
         let changes = parse(&data, &prefix, false)?;
-        self.hash_changes(root, &changes, &filters, digest, nested_depth)
+        self.hash_changes(root, &changes, &filters, digest, nested_depth, true)
     }
 }
 
-// The index can change independently of both HEAD and the working file.
-// Request full object IDs for just the reviewed paths, in bounded batches.
+// Branch comparisons need index entries only for the paths in the diff.
 fn hash_index(
     repo: &Path,
     paths: &BTreeSet<&str>,
@@ -441,7 +476,7 @@ pub(super) fn inspect(
     digest.update([0]);
     digest.update(Sha256::digest(&data));
     let mut files = LiveFiles::default();
-    files.hash_changes(root, &changes, &filters, &mut digest, 0)?;
+    files.hash_changes(root, &changes, &filters, &mut digest, 0, base.is_none())?;
     let mut review = review::Review::default();
     let mut clean = true;
     for change in &changes {

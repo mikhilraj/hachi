@@ -16082,12 +16082,7 @@ fn workflow_diff_detects_unstaged_submodule_checkouts_in_untracked_repository() 
     check_unstaged_submodule_checkouts(repo, &nested);
 }
 
-fn check_unstaged_submodule_checkouts(repo: &Path, parent: &Path) {
-    let origin = TempDir::new("module");
-    init_review_repo(origin.path());
-    let first = review_revision(origin.path(), None);
-    let second = review_revision(origin.path(), Some(&first));
-    let third = review_revision(origin.path(), Some(&second));
+fn add_submodule(parent: &Path, origin: &Path, name: &str) {
     run_git(
         parent,
         &[
@@ -16096,10 +16091,19 @@ fn check_unstaged_submodule_checkouts(repo: &Path, parent: &Path) {
             "submodule",
             "add",
             "-q",
-            origin.path().to_str().unwrap(),
-            "module",
+            origin.to_str().unwrap(),
+            name,
         ],
     );
+}
+
+fn check_unstaged_submodule_checkouts(repo: &Path, parent: &Path) {
+    let origin = TempDir::new("module");
+    init_review_repo(origin.path());
+    let first = review_revision(origin.path(), None);
+    let second = review_revision(origin.path(), Some(&first));
+    let third = review_revision(origin.path(), Some(&second));
+    add_submodule(parent, origin.path(), "module");
     let checkout = parent.join("module");
     run_git(&checkout, &["checkout", "-q", &first]);
     review_revision(parent, None);
@@ -16111,6 +16115,81 @@ fn check_unstaged_submodule_checkouts(repo: &Path, parent: &Path) {
     let token = completed_diff(&mut session, repo, None);
     run_git(&checkout, &["checkout", "-q", &third]);
     assert_eq!(status(), before);
+    check_diff_refresh(&mut session, repo, &token);
+    session.finish();
+}
+
+fn nested_submodules(repo: &Path) -> (PathBuf, String, String) {
+    let inner = TempDir::new("inner");
+    init_review_repo(inner.path());
+    write_file(&inner.path().join("file.txt"), "initial");
+    write_file(&inner.path().join(".gitattributes"), "*.txt filter=test\n");
+    let first = review_revision(inner.path(), None);
+    let second = review_revision(inner.path(), Some(&first));
+    let third = review_revision(inner.path(), Some(&second));
+
+    let outer = TempDir::new("outer");
+    init_review_repo(outer.path());
+    add_submodule(outer.path(), inner.path(), "inner");
+    run_git(&outer.path().join("inner"), &["checkout", "-q", &first]);
+    review_revision(outer.path(), None);
+
+    init_review_repo(repo);
+    add_submodule(repo, outer.path(), "outer");
+    run_git(
+        &repo.join("outer"),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "-q",
+        ],
+    );
+    review_revision(repo, None);
+    (repo.join("outer/inner"), second, third)
+}
+
+#[test]
+fn workflow_diff_detects_repeated_edits_in_nested_submodule() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let (inner, _, _) = nested_submodules(repo);
+    run_git(
+        &inner,
+        &["config", "filter.test.clean", "echo ran > filter-ran"],
+    );
+    let mut session = McpSession::spawn(|_| {});
+    let plain = |session: &mut McpSession| {
+        tool_text(&session.call("hachi_review_diff", json!({"repo_dir":repo}))).to_owned()
+    };
+    let before = plain(&mut session);
+    write_file(&inner.join("file.txt"), "one");
+    let token = completed_diff(&mut session, repo, None);
+    write_file(&inner.join("file.txt"), "two");
+    check_diff_refresh(&mut session, repo, &token);
+    assert_eq!(plain(&mut session), before);
+    assert!(!inner.join("filter-ran").exists());
+    session.finish();
+}
+
+#[test]
+fn workflow_diff_detects_unstaged_nested_submodule_checkouts() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let (inner, second, third) = nested_submodules(repo);
+    run_git(&inner, &["checkout", "-q", &second]);
+    let mut session = McpSession::spawn(|_| {});
+    let token = completed_diff(&mut session, repo, None);
+    run_git(&inner, &["checkout", "-q", &third]);
+    assert!(
+        run_git(
+            repo,
+            &["status", "--porcelain", "--ignore-submodules=dirty"]
+        )
+        .is_empty()
+    );
     check_diff_refresh(&mut session, repo, &token);
     session.finish();
 }
