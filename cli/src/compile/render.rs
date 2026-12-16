@@ -9,7 +9,7 @@ static TS_BINDING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:\b(?:const|let|var|import|export)\s*|\(\s*)\{([A-Za-z_]\w*)\}\s*(?:[=:;]|from\b|\)\s*=>)").unwrap()
 });
 static TS_REPLACE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\.\s*replace(?:All)?\s*\(\s*["'`](\{[A-Za-z_]\w*\})["'`]\s*,"#).unwrap()
+    Regex::new(r#"\.\s*replace(?:All)?\s*\(\s*["'`]/?(\{[A-Za-z_]\w*\})["'`]\s*,"#).unwrap()
 });
 
 pub(super) fn substitute(
@@ -40,14 +40,26 @@ fn substitute_in(
         .filter(|s| !s.is_empty())
         .collect();
     let mut operands = BTreeSet::new();
+    let mut children = BTreeSet::new();
     if let Some(code) = &code {
+        // JSX text is not JavaScript. An apostrophe is prose and an
+        // entity's semicolon does not terminate the enclosing statement.
+        static CHILD: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"<[A-Za-z][\w.:-]*(?:\s+[^<>]*)?>[^<>{}]*\{[A-Za-z_]\w*\}").unwrap()
+        });
+        for child in CHILD.find_iter(input) {
+            if code.as_bytes()[child.start()] == b'<' {
+                children.insert(child.end());
+            }
+        }
         // A single destructured binding can itself look exactly like a slot.
         for capture in TS_BINDING.captures_iter(code) {
             names.insert(capture.get(1).unwrap().as_str());
         }
         // The search operand is literal data, e.g. PATH.replace("{id}", ":id").
         // Only recognize calls outside strings and comments.
-        for capture in TS_REPLACE.captures_iter(input) {
+        let literals = symbols::without_comments(input, language)?;
+        for capture in TS_REPLACE.captures_iter(&literals) {
             if code.as_bytes()[capture.get(0).unwrap().start()] == b'.' {
                 operands.insert(capture.get(1).unwrap().start());
             }
@@ -81,6 +93,7 @@ fn substitute_in(
             // Text can touch both braces in JSX children, e.g. <b>{days}d</b>.
             let standalone = !before.ends_with(ident) && !after.starts_with(ident);
             if operands.contains(&slot.start())
+                || children.contains(&slot.end()) && names.contains(key)
                 || before.ends_with('$')
                 || capture.get(2).is_some()
                     && code.as_bytes()[slot.start()] == b'{'
@@ -166,6 +179,9 @@ impl<'a> Visit<'a> for RustTypes<'a> {
         visit::visit_item(self, item);
         self.scopes.truncate(depth);
     }
+
+    // Inline modules have independent imports, types and inherent methods.
+    fn visit_item_mod(&mut self, _: &'a syn::ItemMod) {}
 
     fn visit_use_name(&mut self, name: &'a syn::UseName) {
         self.declared.insert(name.ident.to_string());
@@ -283,8 +299,92 @@ fn rust_file(source: &str) -> Result<()> {
             "unsupported Rust template: invalid assembled file ({e})"
         ))
     })?;
+    rust_items(&file.items)
+}
+
+fn cfg_key(attrs: &[syn::Attribute]) -> Vec<String> {
+    attrs
+        .iter()
+        .filter_map(|attr| {
+            let syn::Meta::List(list) = &attr.meta else {
+                return None;
+            };
+            list.path.is_ident("cfg").then(|| list.tokens.to_string())
+        })
+        .collect()
+}
+
+// Normalize generic parameter names across repeated inherent impl blocks.
+// Distinct specializations such as Store<u8> and Store<u16> can reuse names.
+fn inherent_type(block: &syn::ItemImpl) -> Option<String> {
+    let syn::Type::Path(ty) = &*block.self_ty else {
+        return None;
+    };
+    if block.trait_.is_some() || ty.qself.is_some() || ty.path.segments.len() != 1 {
+        return None;
+    }
+    let target = &ty.path.segments[0];
+    let mut key = target.ident.to_string();
+    if let syn::PathArguments::AngleBracketed(args) = &target.arguments {
+        for arg in &args.args {
+            let syn::GenericArgument::Type(syn::Type::Path(t)) = arg else {
+                return None;
+            };
+            let id = t.path.get_ident()?;
+            key.push(':');
+            if block.generics.type_params().any(|p| p.ident == *id) {
+                key.push('_');
+            } else {
+                key.push_str(&id.to_string());
+            }
+        }
+    }
+    Some(key)
+}
+
+fn check_associated_types(t: &syn::ItemTrait) -> Result<()> {
+    // Supertraits and where bounds may provide nonlocal associated types.
+    if t.supertraits.iter().any(|bound| {
+        matches!(bound, syn::TypeParamBound::Trait(b)
+        if !b.path.is_ident("Send") && !b.path.is_ident("Sync") && !b.path.is_ident("Sized"))
+    }) || t.generics.where_clause.is_some()
+    {
+        return Ok(());
+    }
+    #[derive(Default)]
+    struct Associated(BTreeSet<String>);
+    impl Visit<'_> for Associated {
+        fn visit_type_path(&mut self, ty: &syn::TypePath) {
+            if ty.qself.is_none()
+                && ty.path.segments.len() == 2
+                && ty.path.segments[0].ident == "Self"
+            {
+                self.0.insert(ty.path.segments[1].ident.to_string());
+            }
+            visit::visit_type_path(self, ty);
+        }
+    }
+    let mut used = Associated::default();
+    used.visit_item_trait(t);
+    for item in &t.items {
+        if let syn::TraitItem::Type(a) = item {
+            used.0.remove(&a.ident.to_string());
+        }
+    }
+    if let Some(name) = used.0.first() {
+        return Err(invalid(&format!(
+            "unsupported Rust template: {} references Self::{name} without declaring associated type {name}",
+            t.ident
+        )));
+    }
+    Ok(())
+}
+
+fn rust_items(items: &[syn::Item]) -> Result<()> {
     let mut types = RustTypes::default();
-    types.visit_file(&file);
+    for item in items {
+        types.visit_item(item);
+    }
     if let Some(name) = types.unbound.difference(&types.declared).next() {
         return Err(invalid(&format!(
             "unsupported Rust template: undeclared generic parameter {name}"
@@ -295,22 +395,23 @@ fn rust_file(source: &str) -> Result<()> {
             "unsupported Rust template: {name} takes no generic arguments"
         )));
     }
-    let mut inherent = BTreeMap::<String, BTreeSet<String>>::new();
-    for item in &file.items {
-        let mut names = BTreeSet::new();
-        // Repeated inherent blocks on the same concrete type share a method
-        // namespace. Different trait implementations can reuse a method name.
+    let mut inherent = BTreeMap::new();
+    for item in items {
+        let mut local = BTreeSet::new();
+        let mut gates = vec![];
         let names = if let syn::Item::Impl(block) = item
-            && block.trait_.is_none()
-            && let syn::Type::Path(ty) = &*block.self_ty
-            && let Some(ident) = ty.path.get_ident()
+            && let Some(key) = inherent_type(block)
         {
-            inherent.entry(ident.to_string()).or_default()
+            gates = cfg_key(&block.attrs);
+            inherent.entry(key).or_default()
         } else {
-            &mut names
+            &mut local
         };
-        let mut method = |sig: &syn::Signature| {
-            if !names.insert(sig.ident.to_string()) {
+        let mut method = |sig: &syn::Signature, attrs: &[syn::Attribute]| {
+            let mut conditions = gates.clone();
+            conditions.extend(cfg_key(attrs));
+            conditions.sort();
+            if !names.insert((sig.ident.to_string(), conditions)) {
                 return Err(invalid(&format!(
                     "unsupported Rust template: duplicate method {}",
                     sig.ident
@@ -322,11 +423,17 @@ fn rust_file(source: &str) -> Result<()> {
             syn::Item::Impl(block) => {
                 for member in &block.items {
                     if let syn::ImplItem::Fn(f) = member {
-                        method(&f.sig)?;
+                        method(&f.sig, &f.attrs)?;
                     }
                 }
             }
+            syn::Item::Mod(module) => {
+                if let Some((_, contents)) = &module.content {
+                    rust_items(contents)?;
+                }
+            }
             syn::Item::Trait(t) => {
+                check_associated_types(t)?;
                 let dynamic = types.objects.contains(&t.ident.to_string());
                 if dynamic
                     && (t.supertraits.iter().any(sized_bound) || t.items.iter().any(|m| {
@@ -341,7 +448,7 @@ fn rust_file(source: &str) -> Result<()> {
                 }
                 for member in &t.items {
                     if let syn::TraitItem::Fn(f) = member {
-                        method(&f.sig)?;
+                        method(&f.sig, &f.attrs)?;
                         if dynamic && !dyn_method(&f.sig) {
                             return Err(invalid(&format!(
                                 "unsupported Rust template: {} prevents use of dyn {}",
@@ -586,16 +693,26 @@ fn rust(
 
 // A when body requires a branch even if the entire expression is a stub.
 fn kotlin_stubs(body: &str) -> Result<String> {
-    static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:(\bwhen)\s*(?:\([^{};]*\))?\s*)?\{\s*(\.\.\.)\s*\}").unwrap()
-    });
+    static BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{\s*(\.\.\.)\s*\}").unwrap());
+    static WHEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bwhen\b").unwrap());
     let code = symbols::mask(body, "kotlin")?;
+    let mut branches = BTreeSet::new();
+    for keyword in WHEN.find_iter(&code) {
+        let mut rest = code[keyword.end()..].trim_start();
+        if rest.starts_with('(') {
+            let Some(len) = symbols::group_len(rest) else {
+                continue;
+            };
+            rest = rest[len..].trim_start();
+        }
+        branches.insert(code.len() - rest.len());
+    }
     let mut out = String::new();
     let mut pos = 0;
     for block in BLOCK.captures_iter(&code) {
-        let ellipsis = block.get(2).unwrap();
+        let ellipsis = block.get(1).unwrap();
         out.push_str(&body[pos..ellipsis.start()]);
-        if block.get(1).is_some() {
+        if branches.contains(&block.get(0).unwrap().start()) {
             out.push_str("else -> ");
         }
         out.push_str("TODO()");
@@ -612,35 +729,46 @@ fn kotlin_enum(body: &str, values: &Map<String, Value>) -> Result<String> {
         LazyLock::new(|| Regex::new(r"\{ENTRY\}|\b[A-Za-z_]\w*\s*[,;]").unwrap());
     static IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_]\w*$").unwrap());
     let code = symbols::mask(body, "kotlin")?;
-    let mut names = BTreeSet::new();
+    static ENUM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\benum\s+class\s+(?:\{\w+\}|\w+)[^{;]*\{").unwrap());
     let mut index = 0;
     let mut pos = 0;
     let mut out = String::new();
-    let entries = code.split_inclusive(';').next().unwrap_or_default();
-    for entry in ENTRY.find_iter(entries) {
-        let name = if entry.as_str() == "{ENTRY}" {
-            index += 1;
-            let key = if index == 1 {
-                "ENTRY".to_owned()
-            } else {
-                format!("ENTRY_{index}")
-            };
-            out.push_str(&body[pos..entry.start()]);
-            out.push_str(&format!("{{{key}}}"));
-            pos = entry.end();
-            let Some(name) = values.get(&key).and_then(Value::as_str) else {
-                continue;
-            };
-            let name = name.trim();
-            if !IDENT.is_match(name) {
-                return Err(invalid("expected a Kotlin enum entry name"));
-            }
-            name
-        } else {
-            entry.as_str().trim_end_matches([',', ';']).trim_end()
+    for declaration in ENUM.find_iter(&code) {
+        let start = declaration.end();
+        let Some(len) = symbols::group_len(&code[start - 1..]) else {
+            continue;
         };
-        if !names.insert(name) {
-            return Err(invalid(&format!("duplicate Kotlin enum entry: {name}")));
+        let entries = code[start..start + len - 2]
+            .split_inclusive(';')
+            .next()
+            .unwrap_or_default();
+        let mut names = BTreeSet::new();
+        for entry in ENTRY.find_iter(entries) {
+            let name = if entry.as_str() == "{ENTRY}" {
+                index += 1;
+                let key = if index == 1 {
+                    "ENTRY".to_owned()
+                } else {
+                    format!("ENTRY_{index}")
+                };
+                out.push_str(&body[pos..start + entry.start()]);
+                out.push_str(&format!("{{{key}}}"));
+                pos = start + entry.end();
+                let Some(name) = values.get(&key).and_then(Value::as_str) else {
+                    continue;
+                };
+                let name = name.trim();
+                if !IDENT.is_match(name) {
+                    return Err(invalid("expected a Kotlin enum entry name"));
+                }
+                name
+            } else {
+                entry.as_str().trim_end_matches([',', ';']).trim_end()
+            };
+            if !names.insert(name) {
+                return Err(invalid(&format!("duplicate Kotlin enum entry: {name}")));
+            }
         }
     }
     out.push_str(&body[pos..]);
@@ -1001,5 +1129,110 @@ mod tests {
             "{other} {B} {A} {B} {}"
         );
         assert_eq!(blanks, BTreeSet::from(["A".into(), "B".into()]));
+    }
+
+    #[test]
+    fn associated_types_must_be_declared_in_a_standalone_trait() {
+        let missing = "trait Factory: Send + Sync { fn build() -> Self::Cache; }";
+        assert!(
+            rust_file(missing)
+                .unwrap_err()
+                .to_string()
+                .contains("Self::Cache")
+        );
+        rust_file("trait Factory { type Cache; fn build() -> Self::Cache; }").unwrap();
+        rust_file("trait Factory: Parent { fn build() -> Self::Cache; }").unwrap();
+    }
+
+    #[test]
+    fn generic_impl_blocks_share_method_names() {
+        let src = "struct Cache<T>(T); impl<T> Cache<T> { fn build() {} } impl<U> Cache<U> { fn build() {} }";
+        assert!(
+            rust_file(src)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate method build")
+        );
+        rust_file("struct Cache<T>(T); impl Cache<u8> { fn build() {} } impl Cache<u16> { fn build() {} }").unwrap();
+    }
+
+    #[test]
+    fn cfg_gated_alternatives_can_share_method_names() {
+        rust_file("struct Cache; impl Cache { #[cfg(test)] fn build() {} #[cfg(not(test))] fn build() {} }").unwrap();
+        rust_file("struct Cache; #[cfg(unix)] impl Cache { fn build() {} } #[cfg(windows)] impl Cache { fn build() {} }").unwrap();
+    }
+
+    #[test]
+    fn generic_arity_is_local_to_the_declaring_module() {
+        rust_file("mod a { struct Entry; } mod b { struct Entry<T>(T); fn f(_: Entry<u8>) {} }")
+            .unwrap();
+        assert!(rust_file("mod a { struct Entry; fn f(_: Entry<u8>) {} }").is_err());
+    }
+
+    #[test]
+    fn kotlin_when_balances_slots_and_lambda_subjects() {
+        for subject in [
+            "{condition}",
+            "ids.count { it > 2 }",
+            "ids.count { check(it) }",
+        ] {
+            assert_eq!(
+                kotlin_stubs(&format!("when ({subject}) {{ ... }}")).unwrap(),
+                format!("when ({subject}) {{ else -> TODO() }}")
+            );
+        }
+    }
+
+    #[test]
+    fn kotlin_enum_choices_are_scoped_to_the_body() {
+        let input = "package sdk;\npublic enum class {Type} { {ENTRY}, {ENTRY}, UNKNOWN, ; fun other() {} }";
+        let values = json!({"ENTRY":"ACTIVE", "ENTRY_2":"CLOSED"});
+        let result = kotlin_enum(input, values.as_object().unwrap()).unwrap();
+        assert!(result.contains("{ENTRY}, {ENTRY_2}, UNKNOWN,"));
+        let duplicates = json!({"ENTRY":"ACTIVE","ENTRY_2":"ACTIVE"});
+        assert!(kotlin_enum(input, duplicates.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn jsx_entities_and_apostrophes_preserve_declared_expressions() {
+        for text in ["Due&nbsp;", "It's due in "] {
+            let input = format!(
+                "const days = 3; export const Remaining = () => <span>{text}{{days}}d</span>;"
+            );
+            for values in [json!({}), json!({"days":"7"})] {
+                let mut missing = BTreeSet::new();
+                assert_eq!(
+                    substitute_in(
+                        &input,
+                        "typescript",
+                        values.as_object().unwrap(),
+                        &mut missing
+                    )
+                    .unwrap(),
+                    input
+                );
+                assert!(missing.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn literal_search_operands_allow_comments_and_path_separators() {
+        for input in [
+            r#"PATH.replace(/* segment */ "{loan_id}", ":loan_id")"#,
+            r#"PATH.replace("/{loan_id}", "/:loan_id")"#,
+        ] {
+            let values = json!({"loan_id":"42"});
+            assert_eq!(
+                substitute_in(
+                    input,
+                    "typescript",
+                    values.as_object().unwrap(),
+                    &mut BTreeSet::new()
+                )
+                .unwrap(),
+                input
+            );
+        }
     }
 }

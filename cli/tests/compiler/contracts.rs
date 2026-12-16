@@ -717,3 +717,107 @@ fn target_filter_scopes_invalid_binding_diagnostics_to_matching_contracts() {
     }
     session.finish();
 }
+
+#[test]
+fn malformed_contract_fields_block_verification_and_preview() {
+    let tmp = workflow_repo();
+    let path = tmp
+        .path()
+        .join(".code-generation-config/product/contracts/routes.toml");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    for (field, value, issue) in [
+        ("id", "false", "invalid_contract"),
+        ("id", "''", "invalid_contract"),
+        ("domain", "{}", "missing_domain"),
+        ("domain", "false", "missing_domain"),
+        ("feature", "42", "feature_scope"),
+        ("features", "['LF-01', 42]", "feature_scope"),
+    ] {
+        let mut source = contract("routes")
+            .lines()
+            .filter(|line| !line.starts_with(field))
+            .collect::<Vec<_>>()
+            .join("\n");
+        source.push_str(&format!("\n{field}={value}\n"));
+        write_file(&path, &source);
+        let args = json!({"contract":"routes"});
+        let report = tool_payload(&session.call("hachi_resolve_contract", args.clone()));
+        let plan = tool_payload(&session.call("hachi_finalize_product", args));
+        assert!(has_issue(&report["conflicts"], issue), "{source} {report}");
+        assert!(has_issue(&plan["next_questions"], issue));
+        assert_eq!(plan["operations"], json!([]));
+        let result = verify_workflow(
+            &mut session,
+            tmp.path(),
+            json!({"workflow":"contracts","scope":"repository"}),
+            json!({"domain":"Loans"}),
+        );
+        assert_eq!(
+            result["error_code"], "VERIFICATION_FAILED",
+            "{source} {result}"
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn phase_container_markers_block_resolution_and_finalization() {
+    let tmp = workflow_repo();
+    let product = tmp.path().join(".code-generation-config/product");
+    write_file(&product.join("contracts/routes.toml"), &contract("routes"));
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    for header in [
+        "[phases] # [fill] choose phases\nphase_1 = [",
+        "[phases]\nphase_1 = [ # [fill] choose phase",
+    ] {
+        write_file(
+            &product.join("features/feature-scope.toml"),
+            &format!("{header}\n 'LF-01', 'LF-02',\n]\n[[features]]\nid='LF-02'\nname='Borrow'\n"),
+        );
+        for (tool, key) in [
+            ("hachi_resolve_contract", "conflicts"),
+            ("hachi_finalize_product", "next_questions"),
+        ] {
+            let report = tool_payload(&session.call(tool, json!({"feature":"LF-02"})));
+            assert!(
+                has_issue(&report[key], "feature_scope"),
+                "{header} {report}"
+            );
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn android_ownership_requires_feature_membership() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let modules = repo.join("product/contracts/kotlin-app-modules.toml");
+    write_file(
+        &modules,
+        &fs::read_to_string(&modules)
+            .unwrap()
+            .replace("LF-02", "LF-020"),
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for (tool, key) in [
+        ("hachi_resolve_contract", "conflicts"),
+        ("hachi_finalize_product", "next_questions"),
+    ] {
+        let report = tool_payload(&session.call(tool, json!({"feature":"LF-02"})));
+        assert!(has_issue(&report[key], "missing_binding"));
+    }
+    let plan = tool_payload(&session.call(
+        "hachi_scaffold",
+        json!({"feature":"LF-02","name":"Borrow","kind":"artifact","target":"kotlin-app"}),
+    ));
+    assert_eq!(plan["operations"], json!([]));
+    assert!(has_issue(&plan["next_questions"], "missing_binding"));
+    session.finish();
+}

@@ -21,6 +21,7 @@ pub(super) struct Bindings(pub(super) BTreeSet<Binding>);
 #[derive(Default)]
 pub(super) struct Declarations {
     pub(super) invalid_source: Option<&'static str>,
+    pub(super) invalid_fields: BTreeMap<NodeIndex, Vec<&'static str>>,
     pub(super) invalid_tables: BTreeSet<(String, String)>,
     pub(super) resolved: BTreeMap<NodeIndex, Bindings>,
     pub(super) missing: BTreeMap<String, Bindings>,
@@ -198,6 +199,43 @@ impl Builder {
             if !row.is_table() {
                 self.invalid_table(path, key.into(), Some(idx))?;
                 continue;
+            }
+            let nonempty = |v: &Toml| v.as_str().is_some_and(|s| !s.trim().is_empty());
+            for field in [
+                "id",
+                "domain",
+                "feature",
+                "feature_id",
+                "features",
+                "feature_ids",
+            ] {
+                let Some(value) = row.get(field) else {
+                    continue;
+                };
+                // Product module maps use a separate [feature_ids] index.
+                if field == "feature_ids"
+                    && key.is_empty()
+                    && doc.get("feature_modules").is_some()
+                    && value.is_table()
+                {
+                    continue;
+                }
+                let valid = if matches!(field, "features" | "feature_ids") {
+                    value
+                        .as_array()
+                        .is_some_and(|ids| !ids.is_empty() && ids.iter().all(nonempty))
+                } else {
+                    nonempty(value)
+                };
+                if !valid {
+                    self.unresolved(idx, path, Relation::AppliesTo, field)?;
+                    self.arch
+                        .declarations
+                        .invalid_fields
+                        .entry(idx)
+                        .or_default()
+                        .push(field);
+                }
             }
             let reference = ContractRef::Resolved(idx);
             self.binding_fields(reference, path, row)?;

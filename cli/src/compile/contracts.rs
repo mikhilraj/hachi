@@ -75,6 +75,55 @@ impl<'a> FeatureScope<'a> {
         }
     }
 
+    pub(super) fn check_decisions(
+        &self,
+        doc: &ImDocument<String>,
+        id: &str,
+        plan: &mut ChangePlan,
+    ) {
+        let text = doc.raw();
+        if let Some(phases) = doc.get("phases") {
+            if trailing_marker(phases, text) {
+                plan.issue(
+                    "feature_scope",
+                    FEATURES,
+                    &format!("Confirm phases for {id}"),
+                );
+            }
+            for (key, list) in phases.as_table_like().into_iter().flat_map(|t| t.iter()) {
+                let opening_marker = list.is_array()
+                    && list.span().is_some_and(|span| {
+                        let tail = text[span.start + 1..].trim_start_matches([' ', '\t']);
+                        tail.starts_with('#') && has_fill(tail.lines().next().unwrap_or_default())
+                    });
+                if opening_marker
+                    || trailing_marker(list, text)
+                    || items(list).any(|entry| entry.as_str() == Some(id) && marked(entry, text))
+                {
+                    plan.issue(
+                        "feature_scope",
+                        FEATURES,
+                        &format!("Confirm phases.{key} for {id}"),
+                    );
+                }
+            }
+        }
+        for row in &self.rows {
+            if trailing_marker(row, text) {
+                plan.issue(
+                    "feature_scope",
+                    FEATURES,
+                    &format!("Complete the definition of {id}"),
+                );
+            }
+            for key in ["owners", "phase"] {
+                if row.get(key).is_some_and(|value| marked(value, text)) {
+                    plan.issue("feature_scope", FEATURES, &format!("Supply {key} for {id}"));
+                }
+            }
+        }
+    }
+
     pub(super) fn declares(&self, feature: &str) -> bool {
         !self.rows.is_empty()
             || self.deferred.contains(feature)
@@ -167,23 +216,8 @@ impl Compiler {
         }
         let doc = self.feature_lock()?;
         let scope = FeatureScope::new(doc.as_ref(), id);
-        let text = doc.as_ref().map_or("", ImDocument::raw);
-        if let Some(phases) = doc
-            .as_ref()
-            .and_then(|d| d.get("phases"))
-            .and_then(Item::as_table_like)
-        {
-            for (key, list) in phases.iter() {
-                if trailing_marker(list, text)
-                    || items(list).any(|entry| entry.as_str() == Some(id) && marked(entry, text))
-                {
-                    self.plan.issue(
-                        "feature_scope",
-                        FEATURES,
-                        &format!("Confirm phases.{key} for {id}"),
-                    );
-                }
-            }
+        if let Some(doc) = &doc {
+            scope.check_decisions(doc, id, &mut self.plan);
         }
         let app_modules = if scope.owners.contains_key("kotlin-app") {
             self.optional_metadata(scaffold::APP_MODULES)?
@@ -209,14 +243,8 @@ impl Compiler {
                 &format!("Provide one feature definition for {id}"),
             );
         }
+        let text = doc.as_ref().map_or("", ImDocument::raw);
         for row in &scope.rows {
-            if trailing_marker(row, text) {
-                self.plan.issue(
-                    "feature_scope",
-                    FEATURES,
-                    &format!("Complete the definition of {id}"),
-                );
-            }
             let Some(row) = row.as_table_like() else {
                 continue;
             };
@@ -227,7 +255,10 @@ impl Compiler {
                     .issue("missing_domain", FEATURES, "Supply a feature name");
             }
             for (key, value) in row.iter() {
-                if !(key == "name" && missing_name) && marked(value, text) {
+                if !matches!(key, "owners" | "phase")
+                    && !(key == "name" && missing_name)
+                    && marked(value, text)
+                {
                     self.plan
                         .issue("feature_scope", FEATURES, &format!("Supply {key} for {id}"));
                 }
@@ -249,8 +280,7 @@ impl Compiler {
             let app_active = target != "kotlin-app"
                 || app_modules
                     .as_ref()
-                    .and_then(|rules| scaffold::app_module(rules, &format!(":feature:{module}")))
-                    .is_some_and(scaffold::app_module_eligible);
+                    .is_some_and(|rules| scaffold::active_app_owner(rules, module, id));
             if !app_active
                 || !scope.eligible(id)
                 || !modules
@@ -345,7 +375,13 @@ impl Compiler {
                 .flat_map(items)
                 .filter_map(Item::as_str)
                 .collect();
-            let missing_feature = refs.iter().any(|reference| unanswered(reference))
+            let invalid_fields = declared
+                .invalid_fields
+                .get(&idx)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let missing_feature = invalid_fields.iter().any(|k| feature_keys.contains(k))
+                || refs.iter().any(|reference| unanswered(reference))
                 || references.any(|v| marked(v, &text));
             if !feature.is_empty()
                 && !refs.is_empty()
@@ -459,6 +495,13 @@ impl Compiler {
                 self.plan
                     .issue("missing_binding", &path, "Identify consuming targets");
             }
+            if invalid_fields.contains(&"id") {
+                self.plan.issue(
+                    "invalid_contract",
+                    &path,
+                    "Supply a nonempty string for the contract ID",
+                );
+            }
             if missing_feature {
                 self.plan
                     .issue("feature_scope", &path, "Supply the feature reference");
@@ -474,7 +517,8 @@ impl Compiler {
                 );
             }
             let domain = row.get("domain").or_else(|| doc.get("domain"));
-            if (explicit && domain.is_none())
+            if invalid_fields.contains(&"domain")
+                || (explicit && domain.is_none())
                 || domain.and_then(Item::as_str).is_some_and(unanswered)
                 || domain.is_some_and(|v| marked(v, &text))
                 || doc.is_empty()

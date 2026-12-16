@@ -377,12 +377,14 @@ fn verify_edits(
 }
 
 fn closest<'a>(paths: &[&'a str], file: &str) -> Option<&'a str> {
+    let convention = file.contains("build-logic/convention/src/main/kotlin/");
     paths.iter().copied().max_by_key(|p| {
         let overlap = p
             .split('/')
             .filter(|s| file.split('/').any(|v| v == *s))
             .count();
         (
+            convention && p.contains("/comment-structures/composition_root/"),
             overlap,
             p.starts_with("product/overrides/"),
             p.contains("/modules/"),
@@ -726,7 +728,10 @@ impl<'a> Comment<'a> {
                 fenced = !fenced;
             }
             let indent = body.len() - body.trim_start().len();
-            let continuation = entry_indent.is_some_and(|col| indent > col);
+            // A link definition is independent prose even when indented
+            // directly beneath the last (possibly obsolete) parameter.
+            let reference = line.starts_with('[') && line.contains("]:");
+            let continuation = !reference && entry_indent.is_some_and(|col| indent > col);
             let tagged = line.starts_with('@');
             let heading = if fenced || continuation {
                 None
@@ -775,14 +780,17 @@ impl<'a> Comment<'a> {
                 let marked = list_item(value).is_some();
                 active_param = None;
                 if !fenced
+                    && !reference
                     && matches!(current.as_str(), "parameters" | "output parameters")
                     && let Some((name, _)) = parameter_entry(value, tagged)
                 {
+                    // Even a prose label owns its indented continuation.
+                    // Remember its column independently of any earlier bullet.
+                    entry_indent = Some(indent);
                     let bare =
                         !tagged && !marked && !value.starts_with('`') && indent <= section_indent;
                     if !bare || symbol.parameters.iter().any(|p| p == name) {
                         active_param = Some(result.params.entry(name.into()).or_default());
-                        entry_indent = Some(indent);
                         bare_parameters |= bare;
                     } else if value[name.len()..]
                         .strip_prefix(':')
@@ -793,7 +801,6 @@ impl<'a> Comment<'a> {
                         )
                     {
                         active_param = Some(bare_candidates.entry(name.into()).or_default());
-                        entry_indent = Some(indent);
                     }
                 } else if !fenced && marked {
                     entry_indent = Some(indent);
@@ -831,7 +838,7 @@ impl<'a> Comment<'a> {
             if !prefix.eq_ignore_ascii_case("r") && ty.contains('\\') {
                 value = Cow::Owned(ty.replace('\\', "\\\\"));
             }
-            if ty.contains(quote) {
+            if !prefix.eq_ignore_ascii_case("r") && ty.contains(quote) {
                 let delimiter = &quote[..1];
                 value = Cow::Owned(value.replace(delimiter, &format!("\\{delimiter}")));
             }
@@ -887,7 +894,11 @@ impl<'a> Comment<'a> {
         if callable(s) {
             let (ret, errors) = signature(s);
             let returns = self.value("returns");
-            if ret.is_some() == absent(returns)
+            let void_description = self.parts.get("returns").is_some_and(|part| {
+                self.lines[part.first].trim_start().starts_with("@return")
+                    && returns.starts_with("None (void)")
+            });
+            if ret.is_some() == (absent(returns) || void_description)
                 || self
                     .parts
                     .get("returns")
@@ -996,7 +1007,19 @@ impl<'a> Comment<'a> {
                     } else if let Some(part) = existing
                         && lines[part.first].is_some()
                     {
-                        if absent(&part.text) && !s.parameters.is_empty() {
+                        if s.parameters.is_empty()
+                            && !self.params.is_empty()
+                            && lines[part.first + 1..=part.last]
+                                .iter()
+                                .flatten()
+                                .all(|l| l.trim().is_empty())
+                        {
+                            lines[part.first] = schema
+                                .filter(|schema| {
+                                    schema.required.iter().any(|name| section_key(name) == key)
+                                })
+                                .map(|_| format!("{}: None", part.label));
+                        } else if absent(&part.text) && !s.parameters.is_empty() {
                             lines[part.first] = Some(format!("{}:", part.label));
                         }
                         insert.extend(missing);
@@ -1047,6 +1070,18 @@ impl<'a> Comment<'a> {
             return Ok(raw.into());
         }
         if let Some((prefix, quote)) = self.python_literal {
+            // Raw strings retain backslashes. Switch delimiters instead of
+            // escaping a triple quote that belongs to the annotation.
+            let quote =
+                if prefix.eq_ignore_ascii_case("r") && lines.iter().any(|l| l.contains(quote)) {
+                    if quote.starts_with('"') {
+                        "'''"
+                    } else {
+                        "\"\"\""
+                    }
+                } else {
+                    quote
+                };
             let mut out = if raw.is_empty() {
                 indent.to_owned()
             } else {
@@ -1060,11 +1095,15 @@ impl<'a> Comment<'a> {
                 }
                 if i != 0 {
                     out.push('\n');
-                    if !line.starts_with(indent) {
+                    if !line.trim().is_empty() && !line.starts_with(indent) {
                         out.push_str(indent);
                     }
                 }
-                out.push_str(line);
+                out.push_str(if i + 1 == lines.len() {
+                    line
+                } else {
+                    line.trim_end()
+                });
                 if out.len() as u64 > MAX_QUERY_FILE_BYTES {
                     return Err(invalid("docstring exceeds file limit"));
                 }
@@ -1099,7 +1138,8 @@ impl<'a> Comment<'a> {
             {
                 return Err(invalid("rendered documentation exceeds file limit"));
             }
-            out.push_str(&format!("{indent}{prefix}{line}\n"));
+            out.push_str(format!("{indent}{prefix}{line}").trim_end());
+            out.push('\n');
         }
         if !close.is_empty() {
             out.push_str(&format!("{indent}{close}\n"));
@@ -1165,6 +1205,66 @@ mod tests {
             let output = comment.render(&s, None, "rust", "", &raw).unwrap();
             assert!(output.starts_with(&format!("/// Returns:\n///     {after}\n")));
             assert!(output.contains("`id`: [description]"));
+        }
+    }
+
+    #[test]
+    fn removing_the_last_obsolete_parameter_removes_optional_heading() {
+        let s = symbols::scan("fn reset() {}", "rust").unwrap().remove(0);
+        let raw = "/// Clear all loans.\n/// Parameters:\n/// - `old`: unused\n";
+        let comment = Comment::read(raw, "rust", None, &s);
+        assert_eq!(
+            comment.render(&s, None, "rust", "", raw).unwrap(),
+            "/// Clear all loans.\n"
+        );
+    }
+
+    #[test]
+    fn doxygen_void_explanations_match_void_signatures() {
+        for text in [
+            "None (void): the helper reports nothing.",
+            "None (void); prints the diagnostic.",
+        ] {
+            let raw = format!("/** @return {text} */\n");
+            for (ty, drift) in [("void", false), ("int", true)] {
+                let s = symbols::scan(&format!("{ty} release(void);"), "c")
+                    .unwrap()
+                    .remove(0);
+                let issues = Comment::read(&raw, "c", None, &s).audit(&s, None);
+                assert_eq!(
+                    issues.iter().any(|(code, _)| *code == "return_drift"),
+                    drift
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repaired_lines_do_not_end_with_spaces() {
+        let s = symbols::scan("fn reset(id: u8) {}", "rust")
+            .unwrap()
+            .remove(0);
+        for raw in [
+            "/// Reset.  \n///\n",
+            "/**\n * Reset.   \n *\n */\n",
+            "/*\nReset. \n\n*/\n",
+        ] {
+            let out = Comment::read(raw, "rust", None, &s)
+                .render(&s, None, "rust", "    ", raw)
+                .unwrap();
+            assert!(out.lines().all(|l| l == l.trim_end()), "{out}");
+        }
+    }
+
+    #[test]
+    fn sdk_conventions_prefer_composition_root_schemas() {
+        for kind in ["file", "class", "method", "function"] {
+            let expected = format!("kotlin-sdk/comment-structures/composition_root/{kind}.toml");
+            let api =
+                format!("kotlin-sdk/comment-structures/modules/_template/api/errors/{kind}.toml");
+            let path =
+                "android/build-logic/convention/src/main/kotlin/sdk/SamplelibSdkFirewallPlugin.kt";
+            assert_eq!(closest(&[&api, &expected], path), Some(expected.as_str()));
         }
     }
 }

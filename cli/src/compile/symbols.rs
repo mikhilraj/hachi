@@ -81,7 +81,7 @@ pub(super) fn mask(text: &str, lang: &str) -> Result<String> {
     mask_source(text, lang, true)
 }
 
-fn without_comments<'a>(text: &'a str, lang: &str) -> Result<Cow<'a, str>> {
+pub(super) fn without_comments<'a>(text: &'a str, lang: &str) -> Result<Cow<'a, str>> {
     if text.contains(if lang == "python" { '#' } else { '/' }) {
         Ok(Cow::Owned(mask_source(text, lang, false)?))
     } else {
@@ -166,7 +166,7 @@ fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
 
 // Count only the matching bracket. In a type bound, the '>' of a function
 // arrow doesn't close a generic argument list.
-fn group_len(s: &str) -> Option<usize> {
+pub(super) fn group_len(s: &str) -> Option<usize> {
     let open = *s.as_bytes().first()?;
     let close = match open {
         b'(' => b')',
@@ -375,13 +375,33 @@ fn return_tail<'a>(ty: &'a str, lang: &str, source: &str) -> &'a str {
             // Inspect the unmasked line too: a string literal is a type in its
             // own right, even though it appears as whitespace in the mask.
             "\n" if lang == "typescript"
-                && (source[..end].trim_end().ends_with(['|', '&'])
+                && (source[..end].trim_end().ends_with("=>")
+                    || source[..end].trim_end().ends_with(['|', '&'])
                     || ty[end..].trim_start().starts_with(['|', '&'])) =>
             {
                 end = marker.end()
             }
+            "(" if lang == "typescript" => {
+                let Some(len) = group_len(&ty[end..]) else {
+                    return "";
+                };
+                let params = &ty[end + 1..end + len - 1];
+                end += len;
+                // A callback's arrow belongs to its type. The next arrow,
+                // after the result, can still introduce the function body.
+                if (params.trim().is_empty() || params.contains(':'))
+                    && let Some(rest) = ty[end..].trim_start().strip_prefix("=>")
+                {
+                    end = ty.len() - rest.len();
+                }
+            }
             "(" | "[" | "<" => end += group_len(&ty[end..]).unwrap_or(ty.len() - end),
-            "{" if lang == "python" || (lang == "typescript" && end == 0) => {
+            "{" if lang == "python"
+                || (lang == "typescript"
+                    && (end == 0
+                        || source[..end].trim_end().ends_with(['|', '&'])
+                        || source[..end].trim_end().ends_with("=>"))) =>
+            {
                 end += group_len(&ty[end..]).unwrap_or(ty.len() - end)
             }
             _ => return &ty[end..],
@@ -523,10 +543,12 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         } else if lang == "c"
             && let Some(c) = C_FN.captures(signature(&masked[at..]))
         {
-            if matches!(
-                c["ret"].trim(),
-                "return" | "if" | "while" | "switch" | "for" | "new" | "throw"
-            ) {
+            if c["ret"].trim_end().ends_with(':')
+                || matches!(
+                    c["ret"].trim(),
+                    "return" | "if" | "while" | "switch" | "for" | "new" | "throw"
+                )
+            {
                 continue;
             }
             ret = Some(type_text(&c["ret"]));
@@ -912,5 +934,48 @@ mod tests {
             assert_eq!(symbols[0].parameters, ["item"]);
             assert_eq!(symbols[0].return_type.as_deref(), Some(ty));
         }
+    }
+
+    #[test]
+    fn typescript_object_unions_end_before_the_body() {
+        let ty =
+            "| { readonly kind: 'valid'; value: T }\n | { readonly kind: 'invalid'; error: Error }";
+        let source =
+            format!("export function validate(value: unknown):\n {ty} {{ throw Error(); }}");
+        let symbols = scan(&source, "typescript").unwrap();
+        assert_eq!(
+            symbols[0].return_type.as_ref().unwrap(),
+            &ty.replace("\n ", " ")
+        );
+    }
+
+    #[test]
+    fn callback_result_keeps_its_arrow_and_return_type() {
+        let symbols = scan(
+            "export function onUpdateRequired(cb: () => void): () => void { return cb; }",
+            "typescript",
+        )
+        .unwrap();
+        assert_eq!(symbols[0].return_type.as_deref(), Some("() => void"));
+    }
+
+    #[test]
+    fn annotated_arrow_object_unions_keep_the_assignment() {
+        let symbols = scan("export const check: (x: number) =>\n | { ok: true }\n | { ok: false } = actual => ({ ok: true });", "typescript").unwrap();
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].parameters, ["actual"]);
+        assert_eq!(
+            symbols[0].return_type.as_deref(),
+            Some("| { ok: true } | { ok: false }")
+        );
+    }
+
+    #[test]
+    fn c_labels_do_not_introduce_declarations() {
+        for label in ["cleanup", "default"] {
+            let source = format!("{label}:\n    loans_buf_free(&correlation_text);");
+            assert!(scan(&source, "c").unwrap().is_empty());
+        }
+        assert_eq!(scan("std::string\nname();", "c").unwrap()[0].name, "name");
     }
 }

@@ -342,6 +342,21 @@ fn shared_android_build_resolves_the_declared_conventions() {
     assert!(firewall.contains("configuration.allDependencies"));
     assert!(firewall.contains("sdk/dependency-owners.toml"));
     assert!(operation(&plan, "sdk/dependency-owners.toml").contains("[exceptions]"));
+    let file = "android/build-logic/convention/src/main/kotlin/sdk/SamplelibSdkFirewallPlugin.kt";
+    let inspection = tool_payload(&session.call(
+        "hachi_inspect_artifacts",
+        json!({"target":"kotlin-sdk","paths":[file],"include_comments":false}),
+    ));
+    let symbols = inspection["files"][0]["symbols"].as_array().unwrap();
+    assert!(symbols.iter().any(|s| s["name"] == "apply"));
+    for symbol in symbols {
+        assert!(
+            symbol["schema"]
+                .as_str()
+                .is_some_and(|path| path.contains("/composition_root/")),
+            "{symbol}"
+        );
+    }
     let repeated = tool_payload(&session.call("hachi_scaffold", args.clone()));
     assert_eq!(repeated["warnings"], plan["warnings"]);
     let implemented =
@@ -476,5 +491,105 @@ fn existing_gradle_placeholders_upgrade_and_custom_classes_survive() {
     assert!(operation(&plan, &script).contains("apply<sdk.SamplelibSdkJvmPlugin>()"));
     assert_eq!(operation(&plan, &class), existing);
     assert!(operation(&plan, "build-logic/settings.gradle.kts").contains("libs.versions.toml"));
+    session.finish();
+}
+
+#[test]
+fn pending_owner_and_phase_markers_block_artifacts() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let lock = repo.join("product/features/feature-scope.toml");
+    let original = fs::read_to_string(&lock).unwrap();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for source in [
+        original.replacen("owners = { backend = \"dueback\", rust_sdk = \"dueback\", kotlin_sdk = \"colophon\", kotlin_app = \"shelving\" }",
+            "[features.owners]\nbackend='dueback' # [fill] choose owner\nrust_sdk='dueback'\nkotlin_sdk='colophon'\nkotlin_app='shelving'", 1),
+        original.replacen("\"LF-02\",", "\"LF-02\", # [fill] phase\n", 1),
+        original.replace("[phases]", "[phases] # [fill]"),
+    ] {
+        write_file(&lock, &source);
+        let plan = tool_payload(&session.call("hachi_scaffold",
+            json!({"target":"rust-backend","kind":"artifact","name":"Borrow","feature":"LF-02"})));
+        assert_eq!(plan["operations"], json!([]));
+        assert_eq!(plan["next_questions"][0]["kind"], "feature_scope");
+    }
+    session.finish();
+}
+
+#[test]
+fn inactive_android_only_feature_cannot_create_shared_contracts() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    fs::remove_file(repo.join("product/features/feature-scope.toml")).unwrap();
+    let manifest = repo.join("product/product.toml");
+    write_file(
+        &manifest,
+        &(fs::read_to_string(&manifest).unwrap()
+            + "\n[[modules]]\nname='renewals'\ntarget='kotlin-app'\nfeatures=['LF-04']\nlayers=['presentation']\n"),
+    );
+    let modules = repo.join("product/contracts/kotlin-app-modules.toml");
+    write_file(
+        &modules,
+        &(fs::read_to_string(&modules).unwrap()
+            + "\n[[feature_modules]]\ngradle_path=':feature:renewals'\nfeature_ids=['LF-04']\nphase=2\ngenerated=false\nincluded_in_settings=false\n"),
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for (target, kind) in [
+        ("kotlin-app", "feature"),
+        ("_cross_target", "feature"),
+        ("kotlin-app", "repo"),
+    ] {
+        let plan = tool_payload(&session.call(
+            "hachi_scaffold",
+            json!({"target":target,"kind":kind,"feature":"LF-04","name":"Renew"}),
+        ));
+        assert_eq!(plan["operations"], json!([]));
+        assert_eq!(plan["warnings"][0]["code"], "out_of_phase");
+    }
+    session.finish();
+}
+
+#[test]
+fn sdk_conventions_enforce_custom_buckets_and_strict_root_resolution() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let plan = tool_payload(&session.call(
+        "hachi_scaffold",
+        json!({"target":"kotlin-sdk","kind":"feature","name":"Borrow","feature":"LF-02"}),
+    ));
+    let firewall = operation(&plan, "sdk/SamplelibSdkFirewallPlugin.kt");
+    assert!(firewall.contains(
+        "if (configuration.isCanBeDeclared) {\n                configuration.allDependencies"
+    ));
+    assert!(operation(&plan, "android/build.gradle.kts").contains("id(\"samplelib.sdk.resolve\")"));
+    assert!(
+        operation(&plan, "sdk/samplelib.sdk.resolve.gradle.kts")
+            .contains("apply<sdk.SamplelibSdkResolvePlugin>()")
+    );
+    let plugin = operation(&plan, "sdk/SamplelibSdkResolvePlugin.kt");
+    for text in [
+        "tasks.register(\"resolveLockedDependencies\")",
+        "register(project)",
+        "register(child)",
+        "dependsOn(task)",
+        "LockMode.STRICT",
+        "owner.buildscript.configurations",
+        "componentFilter",
+    ] {
+        assert!(plugin.contains(text), "{text}");
+    }
+    for kind in ["jvm", "android"] {
+        assert!(
+            !operation(&plan, &format!("sdk/samplelib.sdk.{kind}.gradle.kts"))
+                .contains("LockMode.DEFAULT")
+        );
+    }
     session.finish();
 }

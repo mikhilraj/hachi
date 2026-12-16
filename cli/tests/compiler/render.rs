@@ -67,6 +67,10 @@ fn incompatible_rust_declarations_produce_actionable_diagnostics() {
         ),
         ("desktop", "rust/modules/_template/app/window_and_tray.toml"),
         ("desktop", "rust/modules/_template/platform/keyring.toml"),
+        (
+            "rust-backend",
+            "rust/modules/_template/domain/interfaces/technical_factories.toml",
+        ),
     ];
     let tmp = template_repo(&templates);
     let mut session = McpSession::spawn(|cmd| {
@@ -76,11 +80,12 @@ fn incompatible_rust_declarations_produce_actionable_diagnostics() {
         "undeclared generic parameter T",
         "duplicate method build",
         "prevents use of dyn KeyStore",
+        "Self::Cache",
     ]) {
         let result = session.call(
             "hachi_render_artifact",
             json!({"target":target,"template_path":template,"mode":"stub","output_path":"lib.rs",
-                "substitutions":{"ResponseType":"Api"}}),
+                "substitutions":{"ResponseType":"Api","Component":"Cache","params":"namespace: &str"}}),
         );
         assert_eq!(result["result"]["isError"], true, "{result}");
         assert!(tool_text(&result).contains(problem), "{result}");

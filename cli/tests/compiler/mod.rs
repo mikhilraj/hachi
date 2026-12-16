@@ -877,6 +877,9 @@ class Loans:
         pass
     def label(self) -> Literal["""open"""]:
         pass
+    def raw_label(self) -> Literal["""open"""]:
+        r"""Look up the loan label."""
+        pass
     def status(self) -> Literal['''ready''']:
         '''Return the loan status.
         Returns: `str`'''
@@ -895,7 +898,7 @@ class Loans:
         "hachi_docs",
         json!({"target":"python-worker","action":"repair-preview","paths":[file],"symbol_kind":"method"}),
     );
-    assert_eq!(plan["coverage"]["matched"], 4);
+    assert_eq!(plan["coverage"]["matched"], 5);
     assert!(
         plan["next_questions"]
             .as_array()
@@ -1138,8 +1141,12 @@ fn parameter_repair_keeps_notes_after_removed_entries_and_finds_bare_obsolete_na
     let mut session = McpSession::spawn(|cmd| {
         cmd.current_dir(repo);
     });
-    let note = "/// note: keep this customer policy.\n/// https://example.test/loans\n";
+    let note = "/// note: keep this customer policy.\n///   billing: keep secondary policy.\n/// https://example.test/loans\n";
     for (before, after) in [
+        (
+            "/// item: See [policy].\n/// [policy]: https://example.test/customer-policy\n/// old: Obsolete.\n".to_owned(),
+            "/// item: See [policy].\n/// [policy]: https://example.test/customer-policy\n".to_owned(),
+        ),
         (
             format!("/// - `old`: Loan reference.\n{note}/// - `item`: Loan ID.\n"),
             format!("{note}/// - `item`: Loan ID.\n"),

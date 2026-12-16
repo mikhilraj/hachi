@@ -90,38 +90,63 @@ pub(super) fn app_module_eligible(row: &Toml) -> bool {
     })
 }
 
+pub(super) fn active_app_owner(rules: &Toml, module: &str, feature: &str) -> bool {
+    let Some(row) = app_module(rules, &format!(":feature:{module}")) else {
+        return false;
+    };
+    let contains = |ids: &Toml| entries(ids).iter().any(|id| id.as_str() == Some(feature));
+    app_module_eligible(row)
+        && row.get("feature_ids").is_some_and(contains)
+        && rules
+            .get("feature_ids")
+            .and_then(|index| index.get(module))
+            .is_none_or(|ids| {
+                ids.as_str().map_or_else(
+                    || contains(ids),
+                    |text| {
+                        text.split(|c: char| c.is_whitespace() || c == ',')
+                            .any(|id| id == feature)
+                    },
+                )
+            })
+}
+
 // Only declarations at the crate or file module's own level can satisfy the
 // path. Mask comments and literals before skipping attributes and nested items.
 fn module_index(text: &str, component: &str) -> Result<Option<String>> {
-    static TOKENS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\bmod\s+(?:r#)?(\w+)\s*([;{])|#\s*!|[;{}()\[\]]").unwrap());
-    static CONDITIONAL_OR_REDIRECTED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"#\s*!?\s*\[\s*(?:r#)?(?:cfg_attr\s*\([^\]]*\b)?(?:path\s*=|cfg\s*\()").unwrap()
+    static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bmod\s+(?:r#)?(\w+)\s*([;{])|#\s*!?\s*\[|[;{}()\[\]]").unwrap()
     });
+    static GATE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(?:path\s*=|cfg\s*\()").unwrap());
     if !identifier(component, false) {
         return Err(invalid("invalid Rust module identifier"));
     }
     let mut depth = 0usize;
-    let mut item_start = 0;
+    let mut gated = false;
     let mut found = false;
     let masked = symbols::mask(text, "rust")?;
     for token in TOKENS.captures_iter(&masked) {
         let span = token.get(0).unwrap();
-        // An inner attribute gates this entire file, even if we are about
-        // to append its first child declaration.
-        if depth == 0
-            && span.as_str().starts_with('#')
-            && CONDITIONAL_OR_REDIRECTED
-                .find_at(&masked, span.start())
-                .is_some_and(|attr| attr.start() == span.start())
-        {
-            return Ok(None);
+        if depth == 0 && span.as_str().starts_with('#') {
+            // A nested macro or array can close before a later cfg_attr argument.
+            let attr = &masked[span.end() - 1..];
+            let Some(len) = symbols::group_len(attr) else {
+                return Ok(None);
+            };
+            let body = attr[1..len - 1].trim_start().trim_start_matches("r#");
+            if GATE
+                .find(body)
+                .is_some_and(|m| m.start() == 0 || body.starts_with("cfg_attr"))
+            {
+                if span.as_str().contains('!') {
+                    return Ok(None);
+                }
+                gated = true;
+            }
         }
         if depth == 0 && token.get(1).is_some_and(|name| name.as_str() == component) {
-            if found
-                || &token[2] == "{"
-                || CONDITIONAL_OR_REDIRECTED.is_match(&masked[item_start..span.start()])
-            {
+            if found || &token[2] == "{" || gated {
                 return Ok(None);
             }
             found = true;
@@ -133,7 +158,7 @@ fn module_index(text: &str, component: &str) -> Result<Option<String>> {
             _ => (),
         }
         if depth == 0 && matches!(end, Some(b';' | b'}')) {
-            item_start = span.end();
+            gated = false;
         }
     }
     let mut content = text.to_owned();
@@ -270,6 +295,133 @@ dependencies {
     testImplementation(catalog.findLibrary("robolectric").get())
 }
 "#;
+// The convention template describes the root plugin but only supplies
+// example sources for the plugins applied to individual SDK modules.
+const SDK_RESOLVE: &str = r#"package sdk
+
+import com.android.build.gradle.internal.res.Aapt2FromMaven
+import org.gradle.api.GradleException
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+import org.gradle.api.artifacts.Configuration
+import org.gradle.api.artifacts.FileCollectionDependency
+import org.gradle.api.artifacts.VersionCatalogsExtension
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.dsl.LockMode
+import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import java.io.File
+
+/** Combine results without accessing another project's model at execution time. */
+abstract class ResolveLockedDependenciesSummary : BuildService<BuildServiceParameters.None> {
+    private val artifacts = mutableSetOf<File>()
+    private var projects = 0
+    private var configurations = 0
+
+    @Synchronized
+    fun record(count: Int, files: Set<File>): String {
+        projects++
+        configurations += count
+        artifacts.addAll(files)
+        return "$projects projects, $configurations configurations, ${artifacts.size} external artifacts"
+    }
+}
+
+/** Register a local resolver per project and aggregate them at the root. */
+class {Project}SdkResolvePlugin : Plugin<Project> {
+    override fun apply(project: Project) {
+        require(project == project.rootProject)
+        val summary = project.gradle.sharedServices.registerIfAbsent(
+            "lockedDependenciesSummary", ResolveLockedDependenciesSummary::class.java
+        ) {}
+        fun register(owner: Project) = owner.run {
+            dependencyLocking.lockAllConfigurations()
+            dependencyLocking.lockMode.set(LockMode.STRICT)
+            val aggregate = owner == project
+            tasks.register("resolveLockedDependencies") {
+                usesService(summary)
+                notCompatibleWithConfigurationCache("Resolves the live project model")
+                doLast {
+                    val files = mutableSetOf<File>()
+                    val failures = mutableMapOf<String, Throwable>()
+                    fun resolve(name: String, source: () -> Configuration) {
+                        try {
+                            val configuration = source()
+                            val graph = configuration.incoming.resolutionResult
+                            graph.allDependencies.filterIsInstance<UnresolvedDependencyResult>()
+                                .firstOrNull()?.let { throw it.failure }
+                            // Validate the original locks before filtering task-backed local files.
+                            val external = if (configuration.allDependencies.any { it is FileCollectionDependency }) {
+                                configuration.copyRecursive { it !is FileCollectionDependency }.apply {
+                                    resolutionStrategy.deactivateDependencyLocking()
+                                    graph.allComponents.map { it.id }.filterIsInstance<ModuleComponentIdentifier>()
+                                        .forEach { resolutionStrategy.force("${it.group}:${it.module}:${it.version}") }
+                                }
+                            } else configuration
+                            files.addAll(external.incoming.artifactView {
+                                componentFilter { it is ModuleComponentIdentifier }
+                            }.files.files)
+                        } catch (failure: Exception) {
+                            failures[name] = failure
+                        }
+                    }
+                    val local = owner.configurations.filter { it.isCanBeResolved }
+                    val scripts = owner.buildscript.configurations.filter { it.isCanBeResolved }
+                    local.forEach { resolve(it.name) { it } }
+                    scripts.forEach { resolve("buildscript:${it.name}") { it } }
+                    var tools = 0
+                    if (aggregate) {
+                        tools++
+                        resolve("aapt2") {
+                            val os = System.getProperty("os.name").lowercase()
+                            val classifier = when {
+                                os.startsWith("mac") -> "osx"
+                                os.startsWith("windows") -> "windows"
+                                else -> "linux"
+                            }
+                            val version = Aapt2FromMaven.Companion.DefaultAapt2Version.VERSION
+                            owner.configurations.detachedConfiguration(
+                                owner.dependencies.create("com.android.tools.build:aapt2:$version:$classifier")
+                            )
+                        }
+                    }
+                    if (owner.pluginManager.hasPlugin("com.google.devtools.ksp")) {
+                        tools++
+                        resolve("ksp") {
+                            val libs = owner.extensions.getByType(VersionCatalogsExtension::class.java).named("libs")
+                            fun version(name: String) = libs.findVersion(name).get().requiredVersion
+                            val ksp = version("ksp")
+                            val coordinates = listOf(
+                                "com.google.devtools.ksp:symbol-processing-api:$ksp",
+                                "com.google.devtools.ksp:symbol-processing-common-deps:$ksp",
+                                "com.google.devtools.ksp:symbol-processing-aa-embeddable:$ksp",
+                                "org.jetbrains.kotlin:kotlin-stdlib:${version("kotlin")}",
+                                "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:${version("coroutines")}",
+                            )
+                            owner.configurations.detachedConfiguration(
+                                *coordinates.map { owner.dependencies.create(it) }.toTypedArray()
+                            ).apply { isTransitive = false }
+                        }
+                    }
+                    if (failures.isNotEmpty()) {
+                        throw GradleException("Failed to resolve ${owner.path}: ${failures.keys}", failures.values.first())
+                    }
+                    logger.lifecycle("${owner.path}: ${local.size} project, ${scripts.size} buildscript, $tools tool configurations, ${files.size} external artifacts")
+                    val total = summary.get().record(local.size + scripts.size + tools, files)
+                    if (aggregate) logger.lifecycle("Total: $total")
+                }
+            }
+        }
+        val root = register(project)
+        project.subprojects.forEach { child ->
+            val task = register(child)
+            root.configure { dependsOn(task) }
+        }
+    }
+}
+"#;
+
 const DEPENDENCY_OWNERS: &str = r#"[exceptions]
 libraries = [
     "org.jetbrains.kotlinx:kotlinx-coroutines-core",
@@ -307,11 +459,13 @@ fn catalog(facts: &Toml) -> Result<String> {
     }
     doc["versions"]["agpCompat"] = value("9.1.1");
     doc["versions"]["sdk"] = value("1.0.0");
+    doc["versions"]["ksp"] = value("2.3.12");
+    doc["versions"]["coroutines"] = value("1.10.2");
     Ok(format!(
         r#"{doc}
 [libraries]
 compose-runtime = "androidx.compose.runtime:runtime:1.11.4"
-coroutines = "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2"
+coroutines = {{ module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }}
 junit-jupiter = "org.junit.jupiter:junit-jupiter:5.13.4"
 junit-platform-launcher = "org.junit.platform:junit-platform-launcher:1.13.4"
 junit4 = "junit:junit:4.13.2"
@@ -337,10 +491,29 @@ fn sdk_class(example: &str, filename: &str, app: &Android, team: &str) -> Result
         .replace("{project_package}", &app.package)
         .replace("{team}", team);
     if filename == "{Project}SdkFirewallPlugin.kt" {
-        // Gradle also marks tool classpaths as declarable. Check project
-        // edges there, excluding AGP's test dependency on its own variant.
-        source = source.replace("if (configuration.isCanBeDeclared) {",
-            "if (configuration.isCanBeDeclared && !configuration.isCanBeResolved) {")
+        // Keep all declarable buckets, including resolvable ones. Exclude
+        // only the tool inputs added by the language and Android plugins.
+        source = source
+            .replace("configuration.startsWith(\"androidTest\")", "configuration.startsWith(\"androidTest\") || ANDROID_TEST_CLASSPATH.matches(configuration)")
+            .replace("(Compile|Runtime)Classpath", "(Compile|Runtime|LintChecks)Classpath")
+            .replace("when (dependency) {", r#"if (configuration.isCanBeResolved) {
+                    val coordinate = "${dependency.group}:${dependency.name}"
+                    val tool = when (name) {
+                        "kotlinCompilerClasspath", "kotlinAbiValidationCompatClasspath", "kotlinBuildToolsApiClasspath" ->
+                            coordinate == "org.jetbrains.kotlin:kotlin-build-tools-compat" ||
+                                coordinate == "org.jetbrains.kotlin:kotlin-build-tools-impl"
+                        "kotlinKlibCommonizerClasspath" ->
+                            coordinate == "org.jetbrains.kotlin:kotlin-klib-commonizer-embeddable"
+                        "kotlinCompilerPluginClasspathMain", "kotlinCompilerPluginClasspathTest" ->
+                            coordinate == "org.jetbrains.kotlin:kotlin-scripting-compiler-embeddable"
+                        "androidJacocoAnt" -> android && coordinate == "org.jacoco:org.jacoco.ant"
+                        "androidJdkImage" -> android && dependency is FileCollectionDependency
+                        else -> android && name == "_internal-unified-test-platform-${dependency.name}" &&
+                            dependency.group in setOf("com.android.tools.utp", "com.google.testing.platform")
+                    }
+                    if (tool) return@mapNotNull null
+                }
+                when (dependency) {"#)
             .replace("is ProjectDependency ->\n", "is ProjectDependency -> if (android && configuration.isCanBeResolved &&\n                        name.contains(\"Test\") && dependency.path == project.path) null else\n");
     }
     source.push('\n');
@@ -403,7 +576,10 @@ impl Android {
     // Each precompiled script is registered under the ID from the setup
     // rules. Its implementation lives in a separate, user-editable class.
     fn sdk_script(&self, kind: &str) -> Result<(String, String)> {
-        if !matches!(kind, "jvm" | "android" | "publishing" | "firewall") {
+        if !matches!(
+            kind,
+            "jvm" | "android" | "publishing" | "firewall" | "resolve"
+        ) {
             return Err(invalid("unsupported SDK convention"));
         }
         let class = format!("{{Project}}Sdk{}Plugin", pascal(kind));
@@ -412,12 +588,11 @@ impl Android {
             class.replace("{Project}", &pascal(&self.name))
         );
         if matches!(kind, "jvm" | "android") {
-            // The classes enable strict locking. A new project can resolve
-            // its dependencies until the first --write-locks creates a lock.
-            script.push_str(r#"if (!file("gradle.lockfile").exists()) dependencyLocking.lockMode.set(LockMode.DEFAULT)
-val catalog = extensions.getByType<VersionCatalogsExtension>().named("libs")
+            script.push_str(
+                r#"val catalog = extensions.getByType<VersionCatalogsExtension>().named("libs")
 dependencies.add("implementation", catalog.findLibrary("coroutines").get())
-"#);
+"#,
+            );
             if kind == "jvm" {
                 script.push_str("dependencies.add(\"testImplementation\", catalog.findLibrary(\"junit-jupiter\").get())\n");
             }
@@ -461,7 +636,7 @@ dependencies.add("implementation", catalog.findLibrary("coroutines").get())
                 .and_then(|table| table.get("ids"))
                 .map(entries)
                 .unwrap_or_default();
-            for ending in [suffix, ".sdk.publishing", ".sdk.firewall"] {
+            for ending in [suffix, ".sdk.publishing", ".sdk.firewall", ".sdk.resolve"] {
                 let id = ids
                     .iter()
                     .filter_map(Toml::as_str)
@@ -767,6 +942,18 @@ impl Compiler {
                 let (script, class) = app.sdk_script(kind)?;
                 ("sdk", SDK_SETUP, script, Some(class))
             };
+            if owner == "kotlin-sdk" && id.ends_with(".sdk.resolve") {
+                let path = format!("{prefix}android/build.gradle.kts");
+                let build = format!("plugins {{\n    id(\"{id}\")\n}}\n");
+                if !self.seed(&path, &owner, build, &[SDK_SETUP.into()])?
+                    && !self
+                        .existing(&path)?
+                        .is_some_and(|s| s.contains(&format!("id(\"{id}\")")))
+                {
+                    self.plan
+                        .question("plugin", &path, &format!("Apply {id} in the root build"));
+                }
+            }
             let path = format!("{root}/{package}/{id}.gradle.kts");
             let existing = self.existing(&path)?;
             // Upgrade the exact generated placeholder, preserving local scripts.
@@ -819,7 +1006,11 @@ impl Compiler {
                 .unwrap_or(&app.name);
             for template in classes {
                 let file = template.replace("{Project}", &pascal(&app.name));
-                let source = sdk_class(example, &template, app, team)?;
+                let source = if template == "{Project}SdkResolvePlugin.kt" {
+                    SDK_RESOLVE.replace("{Project}", &pascal(&app.name))
+                } else {
+                    sdk_class(example, &template, app, team)?
+                };
                 self.seed(
                     &format!("{root}/sdk/{file}"),
                     "kotlin-sdk",
@@ -925,17 +1116,31 @@ impl Compiler {
             feature
         };
         self.plan.scope = json!({"kind":scope,"target":target,"name":name,"feature":(!feature.is_empty()).then_some(feature)});
+        if !feature.is_empty()
+            && let Some(doc) = &lock
+        {
+            features.check_decisions(doc, feature, &mut self.plan);
+            if !self.plan.next_questions.is_empty() {
+                return self.plan.finish();
+            }
+        }
         // Shared contracts have no module of their own. Apply the same
         // phase gate before dispatching to any target, including the arbiter.
-        let mut contributors = self
-            .graph
+        let graph = self.graph.clone();
+        let mut contributors = graph
             .scope
             .modules
             .iter()
-            .filter(|m| m.features.iter().any(|id| id == feature))
-            .peekable();
-        let deferred =
-            contributors.peek().is_some() && !contributors.any(|m| features.module_eligible(m));
+            .filter(|m| !feature.is_empty() && m.features.iter().any(|id| id == feature));
+        let mut active = contributors.clone().filter(|m| features.module_eligible(m));
+        let mut deferred =
+            contributors.next().is_some() && !active.clone().any(|m| m.target != "kotlin-app");
+        if deferred
+            && active.clone().next().is_some()
+            && let Some(rules) = self.optional_metadata(APP_MODULES)?
+        {
+            deferred = !active.any(|m| active_app_owner(&rules, &m.name, feature));
+        }
         if !feature.is_empty() && (!features.eligible(feature) || deferred) {
             self.plan.warn(
                 "out_of_phase",
@@ -1007,6 +1212,24 @@ impl Compiler {
                     if dir::component_problem(&module).is_some() || !valid_name(&module, &t) {
                         return Err(invalid("invalid module name"));
                     }
+                    if !feature.is_empty()
+                        && t == "kotlin-app"
+                        && let Some(app) = &android
+                        && !active_app_owner(&app.rules, &module, feature)
+                    {
+                        if app_module(&app.rules, &format!(":feature:{module}"))
+                            .is_some_and(|row| !app_module_eligible(row))
+                        {
+                            self.plan.warn("out_of_phase", APP_MODULES, &module);
+                        } else {
+                            self.plan.issue(
+                                "missing_binding",
+                                APP_MODULES,
+                                &format!("Declare {module} as an owner of {feature}"),
+                            );
+                        }
+                        continue;
+                    }
                     if kind == "layer" {
                         layers = vec![name.into()];
                     }
@@ -1054,7 +1277,9 @@ impl Compiler {
                             };
                             let mut build = String::from("plugins {\n");
                             for id in ids {
-                                build.push_str(&format!("    id(\"{id}\")\n"));
+                                if t != "kotlin-sdk" || !id.ends_with(".sdk.resolve") {
+                                    build.push_str(&format!("    id(\"{id}\")\n"));
+                                }
                                 plugins.insert(id, t.clone());
                             }
                             build.push_str("}\n");
@@ -1232,5 +1457,20 @@ mod tests {
         .unwrap();
         assert_eq!(text, "Accession/Borrow/Reader/Reader/{Unknown}");
         assert_eq!(missing, BTreeSet::from(["Unknown".into()]));
+    }
+
+    #[test]
+    fn nested_attribute_arguments_do_not_hide_module_gates() {
+        for attr in [
+            r#"#![cfg_attr(not(test), doc = concat!["Models"], cfg(test))]"#,
+            r#"#[cfg_attr(unix, doc = concat!["Models"], path = "alt.rs")] pub mod models;"#,
+        ] {
+            assert_eq!(module_index(attr, "models").unwrap(), None);
+        }
+        let ordinary = r#"#[cfg_attr(unix, doc = concat!["Models"])] pub mod models;"#;
+        assert_eq!(
+            module_index(ordinary, "models").unwrap().as_deref(),
+            Some(ordinary)
+        );
     }
 }
