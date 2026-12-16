@@ -86,9 +86,12 @@ is latched and the batch was polled; poll_readback checks the oldest matching en
 blocking. Latch completion before reusing or destroying the fence.
 """
 headless = """
-compute() runs without a swapchain or render pass. Prepare with an empty DrawList before
-filling uniforms. Check current slots against the lowest pending buffer or texture staging
-offset and every queued geometry copy. Repeat before recording. Reject overlap as Work
+compute() runs without a swapchain or render pass. Sync owns an initially signalled
+compute_fence. Upload and compute wait for both it and in_flight[slot] before ring reuse.
+Reset compute_fence only immediately before headless submit. On failed submission restore a
+signalled fence before retry or latch device loss. A successful submission keeps this slot.
+Prepare with an empty DrawList before filling uniforms. Check current slots against the
+lowest pending buffer or texture staging offset and every queued geometry copy. Repeat before recording. Reject overlap as Work
 without writing, recording, submitting or retiring the pending batch. Declared upload ranges
 alone cannot measure occupancy when writes overlap or an earlier attempt staged more data.
 """
@@ -107,6 +110,8 @@ goldens = """\
   reference: integer exact, float relative 1e-5 (§15.2)"""
 tests = "a barrier-derivation test covers each next-read stage, a readback and a split job (§15.1)"
 headless_retry = """
+After headless submission leave compute_fence unsignalled. A subsequent upload must time out
+without staging even when the graphics fence is signalled. Signal both and retry successfully.
 With a 1 MiB ring, stage two writes to the same destination and add one Bin2d job. Accept
 1,048,320 staged bytes. Reject 1,048,324 and 1,048,576 bytes before the first uniform write
 or recorded command. Retry with the original work and check that all staged bytes survived.
@@ -164,8 +169,8 @@ Ok(self.finish_submitted(suboptimal, presented))
 '''
 
 headless = '''
-// Headless compute, after waiting its fence and checking the work against the device caps.
-self.allocator.complete_readbacks(self.compute_fence);
+// Sync::retire_slot has waited for both ring owners and completed their readbacks.
+let fence = self.sync.compute_fence;
 self.compute_sets.retire(&self.device)?;
 let prepared = self.recorder.prepare(
     &mut self.allocator, &mut self.compute_sets, &self.buffers, work, &no_draws,
@@ -173,8 +178,8 @@ let prepared = self.recorder.prepare(
 // Only a successful prepare permits writing this slot's job uniforms.
 self.fill_uniforms(work, &no_draws)?;
 self.recorder.record_compute(command_buffer, &self.buffers, &self.compute_sets, &prepared)?;
-self.submit_headless(command_buffer, self.compute_fence)?;
-self.allocator.publish(&mut self.buffers, prepared, self.compute_fence);
+self.submit_headless(command_buffer, fence)?;
+self.allocator.publish(&mut self.buffers, prepared, fence);
 Ok(())
 '''
 

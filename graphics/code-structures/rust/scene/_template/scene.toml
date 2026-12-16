@@ -91,7 +91,7 @@ pub struct Scene {
     slots: Vec<Slot>,
     roots: Vec<NodeId>,
     meshes: Vec<Mesh>,
-    caps: Caps,
+    pub(crate) caps: Caps,
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +316,7 @@ impl Scene {
         let mut total: usize = 0;
         for node in self.slots.iter().filter_map(|slot| slot.node.as_ref()) {
             node.transform.check()?;
+            checked_paint(&node.paint, "Scene::check_caps")?;
             total = total.checked_add(self.vertices_of(&node.kind)?).ok_or(CoreError::Overflow)?;
         }
         Ok(total)
@@ -355,7 +356,7 @@ impl Scene {
         })
     }
 
-    /// Check live nodes, finite transforms and the total post-tessellation vertex count.
+    /// Check live nodes, transforms, paints and the total post-tessellation vertex count.
     pub fn check_caps(&self) -> Result<(), CoreError> {
         if self.live_nodes() > self.caps.max_nodes {
             return Err(CoreError::LimitExceeded { cap: "MAX_NODES" });
@@ -366,7 +367,7 @@ impl Scene {
         Ok(())
     }
 
-    fn live_nodes(&self) -> usize {
+    pub(crate) fn live_nodes(&self) -> usize {
         self.slots.iter().filter(|slot| slot.node.is_some()).count()
     }
 }
@@ -549,12 +550,13 @@ pub(crate) fn checked_rgba(rgba: [f32; 4], at: &'static str) -> Result<[f32; 4],
 
 /// Checks a paint before it enters the scene: a Solid colour is finite premultiplied linear RGBA
 /// (the Solid variant is public, so a caller can build one without Paint::solid), and a gradient's
-/// stops were checked by Gradient::new, whose fields are private. Scene::insert,
-/// Scene::stage_insert and Scene::set_paint call it from scene/scene.rs, so it is pub(crate).
+/// stops were checked by Gradient::new. Recheck its span on insertion, replacement and during
+/// the final scene validation.
 pub(crate) fn checked_paint(paint: &Paint, at: &'static str) -> Result<(), CoreError> {
     match paint {
         Paint::Solid(rgba) => checked_rgba(*rgba, at).map(|_| ()),
-        Paint::None | Paint::LinearGradient(_) | Paint::RadialGradient(_) => Ok(()),
+        Paint::None => Ok(()),
+        Paint::LinearGradient(g) | Paint::RadialGradient(g) => g.check_line(at),
     }
 }
 
@@ -658,7 +660,7 @@ pub struct Transform2d {
 }
 
 impl Transform2d {
-    fn check(&self) -> Result<(), CoreError> {
+    pub(crate) fn check(&self) -> Result<(), CoreError> {
         if self.matrix.iter().any(|c| !c.is_finite()) {
             return Err(CoreError::Geometry {
                 at: "Transform2d::check", kind: GeometryError::NonFinite,
@@ -914,9 +916,23 @@ const _: () = assert!(
 );
 
 impl Gradient {
+    // Require a normal f32 span on at least one axis. Compute differences in f64 so
+    // opposite finite extremes cannot overflow and tiny valid diagonals stay distinct.
+    pub(crate) fn check_line(&self, at: &'static str) -> Result<(), CoreError> {
+        if !self.start.iter().chain(&self.end).all(|v| v.is_finite()) {
+            return Err(CoreError::Geometry { at, kind: GeometryError::NonFinite });
+        }
+        let [x, y] = self.start.map(f64::from);
+        let [u, v] = self.end.map(f64::from);
+        if (u - x).abs().max((v - y).abs()) < f64::from(f32::MIN_POSITIVE) {
+            return Err(CoreError::Geometry { at, kind: GeometryError::Degenerate });
+        }
+        Ok(())
+    }
+
     /// Checks the host's resolved stops: two to MAX_GRADIENT_STOPS of them, offsets rising
     /// through 0..=1, finite premultiplied colours (alpha in 0..=1 and each of red, green and blue
-    /// in 0..=alpha), and two distinct finite end points.
+    /// in 0..=alpha), and finite endpoints separated by a normal f32 span on one or both axes.
     pub fn new(
         stops: Vec<(f32, [f32; 4])>,
         start: [f32; 2],
@@ -929,13 +945,14 @@ impl Gradient {
         if stops.len() > MAX_GRADIENT_STOPS {
             return Err(CoreError::LimitExceeded { cap: "MAX_GRADIENT_STOPS" });
         }
-        let channels = stops.iter().flat_map(|(offset, rgba)| std::iter::once(offset).chain(rgba));
-        if !channels.chain(start.iter()).chain(end.iter()).all(|value| value.is_finite()) {
+        let mut channels =
+            stops.iter().flat_map(|(offset, rgba)| std::iter::once(offset).chain(rgba));
+        if !channels.all(|value| value.is_finite()) {
             return Err(CoreError::Geometry { at, kind: GeometryError::NonFinite });
         }
         let in_range = stops.iter().all(|(offset, _)| (0.0..=1.0).contains(offset));
         let rising = stops.windows(2).all(|pair| pair[0].0 <= pair[1].0);
-        if !in_range || !rising || start == end {
+        if !in_range || !rising {
             return Err(CoreError::Geometry { at, kind: GeometryError::Degenerate });
         }
         // The same check Paint::solid and UniformBlock::solid_fill apply: a stop's colour is
@@ -943,7 +960,9 @@ impl Gradient {
         for (_, rgba) in &stops {
             checked_rgba(*rgba, at)?;
         }
-        Ok(Self { stops, start, end })
+        let gradient = Self { stops, start, end };
+        gradient.check_line(at)?;
+        Ok(gradient)
     }
 
     /// The Gradient kind's parameter block for a `shape` draw on `surface`, in the WGSL
@@ -986,8 +1005,7 @@ impl Gradient {
         let [start_x, start_y] = self.start.map(f64::from);
         let [end_x, end_y] = self.end.map(f64::from);
         let (along_x, along_y) = (end_x - start_x, end_y - start_y);
-        // Non-zero: Gradient::new rejects equal end points, and the square of the smallest f32
-        // difference is a normal f64.
+        // check_line guarantees a normal f32 span whose square is nonzero in f64.
         let length_squared = along_x * along_x + along_y * along_y;
         let mut projected = Vec::with_capacity(vertices.len());
         for vertex in vertices.iter() {
@@ -1030,6 +1048,13 @@ impl Gradient {
 #[cfg(test)]
 mod gradient_tests {
     use super::*;
+
+    #[test]
+    fn subnormal_gradient_spans_are_degenerate() {
+        let stops = vec![(0.0, [0.0; 4]), (1.0, [1.0; 4])];
+        assert!(matches!(Gradient::new(stops, [0.0; 2], [f32::from_bits(1), 0.0]),
+            Err(CoreError::Geometry { kind: GeometryError::Degenerate, .. })));
+    }
 
     #[test]
     fn a_tiny_diagonal_keeps_its_midpoint_after_cancellation() {

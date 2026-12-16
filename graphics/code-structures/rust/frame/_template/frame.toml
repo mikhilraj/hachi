@@ -166,6 +166,8 @@ impl Engine {
 
     Errors:
     - FrameTime: now is earlier than the previous step's time; nothing changes.
+    - Geometry or LimitExceeded: layout or the upload budget rejected the candidate frame.
+      No queued or running timeline advances.
 
     Side Effects: Starts a queued timeline, applies the running one, lays out the scene and queues
     the pipelines first used this frame.
@@ -206,21 +208,36 @@ impl Engine {
         if let Some(prev) = self.last && now < prev {
             return Err(CoreError::FrameTime);
         }
-        if let Some(timeline) = self.queued.take() {
-            self.play(timeline, now);
-        }
-        if let Some(running) = &mut self.timeline {
-            running.apply(now, self.motion, &mut self.scene);
-            if running.finished(now) { self.timeline = None; }
+        // Sample by absolute time without advancing either timeline. Reduced motion samples
+        // the final keyframe immediately. Only animated frames need a staged scene.
+        let queued = self.queued.as_ref().map(|timeline| Running {
+            timeline: timeline.clone(), start: now,
+        });
+        let running = queued.as_ref().or(self.timeline.as_ref());
+        let sampled = running.map(|track| {
+            let mut scene = self.scene.clone();
+            track.apply(now, self.motion, &mut scene);
+            let finished = self.motion == MotionPreference::Reduced || track.finished(now);
+            (scene, finished)
+        });
+        let scene = sampled.as_ref().map_or(&self.scene, |(scene, _)| scene);
+        scene.layout_into(surface, &mut self.draw_list)?;
+        self.changes.delta().check_frame_bytes(
+            &self.work, &self.draw_list, self.scene.caps().max_frame_upload_bytes,
+        )?;
+        if let Some((scene, finished)) = sampled {
+            self.scene = scene;
+            if finished {
+                self.timeline = None;
+            } else if queued.is_some() {
+                self.timeline = queued;
+            }
+            self.queued = None;
             self.pending = DirtyRegion::full();
         }
         if self.presented != Some((surface, self.surface_generation)) {
             self.pending = DirtyRegion::full();
         }
-        self.scene.layout_into(surface, &mut self.draw_list);
-        self.changes.delta().check_frame_bytes(
-            &self.work, &self.draw_list, self.scene.caps().max_frame_upload_bytes,
-        )?;
         // First use is a session hint. The renderer rechecks every draw against its current
         // attachment format even when this step announces no new kind.
         let used = self.draw_list.commands.iter().map(|command| command.pipeline);
@@ -344,22 +361,30 @@ fn narrow_scene_limits_reject_wire_bytes_and_frame_payloads() {
     engine.work.buffers.push(desc);
     engine.work.uploads.push((desc.id, 0..4));
     engine.changes.buffers.push(BufferChange { desc, offset: 0, bytes: vec![0; 4] });
-    assert!(matches!(engine.step(FrameTime::ZERO, surface()),
+    engine.queued = Some(Timeline::sweep(0.0, 1.0, 400, Easing::Linear).expect("sweep"));
+    assert!(matches!(engine.step(FrameTime::from_nanos(10), surface()),
         Err(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })));
+    assert!(engine.queued.is_some() && engine.timeline.is_none() && engine.last.is_none());
+    engine.work.uploads.clear();
+    engine.changes.buffers.clear();
+    let retry = FrameTime::from_nanos(20);
+    engine.step(retry, surface()).expect("within budget");
+    assert_eq!(engine.timeline.as_ref().map(|track| track.start), Some(retry));
 }
 
 #[test]
 fn step_is_deterministic() {
     let mut engine = fixture_engine();
-    let first = engine
-        .step(FrameTime::from_nanos(16_666_667), surface())
-        .expect("monotonic frame time");
-    let dump = format!("{:?}", first.draw_list);
-    let mut again = fixture_engine();
-    let second = again
-        .step(FrameTime::from_nanos(16_666_667), surface())
-        .expect("monotonic frame time");
-    assert_eq!(dump, format!("{:?}", second.draw_list));
+    let id = BufferId::new(u32::try_from(engine.work.buffers.len()).expect("fixture buffer count"));
+    engine.work.buffers.push(BufferDesc { id, size: 4, usage: BufferUsage::READBACK });
+    engine.work.readbacks.push(id);
+    let now = FrameTime::from_nanos(16_666_667);
+    let first = engine.step(now, surface()).expect("first step");
+    let draws = first.draw_list.clone();
+    let work = first.work.clone();
+    let second = engine.step(now, surface()).expect("equal time");
+    assert_eq!(&draws, second.draw_list);
+    assert_eq!(&work, second.work);
 }
 
 #[test]

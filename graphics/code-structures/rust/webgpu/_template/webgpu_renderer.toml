@@ -120,7 +120,7 @@ impl WebGpuRenderer {
         let device = Into::<wasm_bindgen_futures::JsFuture<_>>::into(adapter.request_device())
             .await
             .map_err(|_| WebGpuError::Device)?;
-        let lost = DeviceLoss::watch(&device, on_device_lost);
+        let lost = DeviceLoss::watch(&device);
         let caps = device_caps(&device);
         let canvas = match canvas {
             Some(canvas) => Some(Canvas::configure(&gpu, &device, canvas, caps).await?),
@@ -133,6 +133,8 @@ impl WebGpuRenderer {
                 pipelines.create(&device, kind, format).await?;
             }
         }
+        // No await between the final loss check, arming recovery and publication.
+        lost.arm(on_device_lost)?;
         Ok(Self {
             device,
             canvas,
@@ -143,6 +145,11 @@ impl WebGpuRenderer {
             stats: std::cell::Cell::default(),
             lost,
         })
+    }
+
+    /// Headless compute has no canvas. A lost device must still report its loss.
+    pub fn is_parked(&self) -> bool {
+        !self.lost.happened() && self.canvas.as_ref().is_some_and(|c| c.surface().is_none())
     }
 
     /// Check the peak before allocating. The buffer table includes every live source and
@@ -281,8 +288,9 @@ impl Renderer for WebGpuRenderer {
     }
 
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
+        let attempted = !frame.idle && !self.lost.happened();
         let result = self.try_render(frame);
-        if !frame.idle && !matches!(result, Ok(FrameStatus::Presented | FrameStatus::Submitted)) {
+        if attempted && !matches!(result, Ok(FrameStatus::Presented | FrameStatus::Submitted)) {
             self.stats.get_mut().record_drop();
         }
         result
@@ -1596,15 +1604,18 @@ pub struct DeviceLoss {
 
 struct LossState {
     lost: std::cell::Cell<bool>,
-    on_lost: Option<js_sys::Function>,
+    on_lost: std::cell::Cell<Option<js_sys::Function>>,
 }
 
 impl DeviceLoss {
     /// The watcher owns the only strong reference. Failed creation and session disposal drop
     /// it, releasing the worker callback even if the promise never settles.
-    pub fn watch(device: &web_sys::GpuDevice, on_lost: Option<js_sys::Function>) -> Self {
+    pub fn watch(device: &web_sys::GpuDevice) -> Self {
         let watched = Self {
-            state: std::rc::Rc::new(LossState { lost: std::cell::Cell::new(false), on_lost }),
+            state: std::rc::Rc::new(LossState {
+                lost: std::cell::Cell::new(false),
+                on_lost: std::cell::Cell::new(None),
+            }),
             device: device.clone(),
             on_error: UncapturedErrorHandler::new(report_uncaptured),
         };
@@ -1616,12 +1627,21 @@ impl DeviceLoss {
             let Some(state) = state.upgrade() else { return };
             state.lost.set(true);
             let destroyed = info.is_ok_and(|info| info.reason() == GpuDeviceLostReason::Destroyed);
-            if let (false, Some(callback)) = (destroyed, &state.on_lost) {
+            if let (false, Some(callback)) = (destroyed, state.on_lost.take()) {
                 // The worker's handler only schedules its recreation; a throw there is its own.
                 let _ = callback.call0(&JsValue::NULL);
             }
         });
         watched
+    }
+
+    /// A loss during setup fails construction without scheduling worker recovery.
+    pub(crate) fn arm(&self, callback: Option<js_sys::Function>) -> Result<(), WebGpuError> {
+        if self.happened() {
+            return Err(WebGpuError::DeviceLost);
+        }
+        self.state.on_lost.set(callback);
+        Ok(())
     }
 
     /// Whether the device has been lost.

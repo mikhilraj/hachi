@@ -181,6 +181,9 @@ internal class DefaultGraphicsSession(
     // surfaceLock, which acquireSurface holds across its check and its native acquisition.
     private val surfaceGenerations = AtomicInteger(0)
     @Volatile private var liveSurface: Int = 0
+    // Invalid for acquisition but still owed a native barrier by this registration.
+    // Guarded by surfaceLock. Detach takes the outstanding generations before unlocking.
+    private val retiring = mutableSetOf<Int>()
     // The attached holder's registration: a number every attach() bumps and the callback that
     // registration added, both guarded by surfaceLock.
     private var registration: Int = 0
@@ -248,10 +251,15 @@ internal class DefaultGraphicsSession(
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             val releasedGeneration = synchronized(surfaceLock) {
                 if (holder !== owner) return
-                if (current(holder)) liveSurface = 0
+                if (created == 0) return
+                if (current(holder)) {
+                    liveSurface = 0
+                    retiring.add(created)
+                }
                 created.also { created = 0 }
             }
-            if (releasedGeneration != 0) postAndWait { releaseSurface(releasedGeneration) }
+            postAndWait { releaseSurface(releasedGeneration) }
+            synchronized(surfaceLock) { retiring.remove(releasedGeneration) }
         }
     }
 
@@ -322,9 +330,9 @@ internal class DefaultGraphicsSession(
         if (closed.get()) return
         val length = update.remaining()
         // The codec's cap as GraphicsAbi.kt exports it: an update over it is the CODEC_MISMATCH
-        // nativeApplyScene would return, reported before an oversized copy is ever allocated.
+        // nativeApplyScene would return. Preserve render-queue order without copying the bytes.
         if (length > GraphicsAbi.MAX_SCENE_UPDATE_BYTES) {
-            report(GraphicsStatus.CODEC_MISMATCH)
+            post { report(GraphicsStatus.CODEC_MISMATCH) }
             return
         }
         // Copy the caller's remaining range now: the caller may reuse its buffer as soon as this
@@ -378,14 +386,17 @@ internal class DefaultGraphicsSession(
     // Invalidate this registration now, but leave its destruction barrier installed until
     // the render thread retires its generation. A reattachment has a different callback.
     override fun detach(holder: SurfaceHolder) {
-        val (callback, generation) = synchronized(surfaceLock) {
+        val (callback, generations) = synchronized(surfaceLock) {
             if (surface !== holder || closed.get()) return
             val outgoing = checkNotNull(registered)
             surface = null
             registered = null
-            outgoing to liveSurface.also { liveSurface = 0 }
+            if (liveSurface != 0) retiring.add(liveSurface)
+            liveSurface = 0
+            outgoing to retiring.toList().also { retiring.clear() }
         }
-        if (generation != 0) postAndWait { releaseSurface(generation) }
+        // Either caller can post first. On the render thread a second release is a no-op.
+        if (generations.isNotEmpty()) postAndWait { generations.forEach(::releaseSurface) }
         holder.removeCallback(callback)
     }
 
@@ -746,8 +757,8 @@ supporting_types_example = '''
  * Lifecycle:
  * The session is created by the runtime, starts on the first start(), and close() is idempotent:
  * every call, a re-entrant one on the render thread included, returns after the one nativeDestroy;
- * GraphicsSurface calls close() when its view is released for good, and attach() after close began
- * registers nothing.
+ * GraphicsSurface detaches its holder on release. The owner closes the session when finished.
+ * An attach() after close began registers nothing.
  *
  * Threading:
  * Every call posts to the session's one HandlerThread; the flows are observed from the caller.
@@ -921,7 +932,7 @@ Is every native failure queued for the view model, each DEVICE_LOST after its on
 queued, and are lost surfaces and devices recovered off the frame callback on a still-live surface?
 Does recovery for an old handle or generation leave the current attachment and its queue alone?
 Does a replacement racing device recovery attach and resize on the recreated handle?
-Is an over-cap scene update CODEC_MISMATCH before any copy is allocated?
+Is an over-cap update reported as CODEC_MISMATCH in render-queue order without copying?
 """
 
 [agent_instructions]

@@ -103,6 +103,7 @@ pub fn bin_2d(input: &[BinInput], bins: &mut [u32], params: &Bin2dParams) -> Res
     if bins.len() != cells {
         return Err(CoreError::LimitExceeded { cap: "bin_2d" });
     }
+    // WorkList::check requires the same initial zero-fill before GPU accumulation.
     bins.fill(0);
     accumulate_bin_2d(input, params, |index, value| {
         let cell = bins.get_mut(index).ok_or(CoreError::LimitExceeded { cap: "bin_2d" })?;
@@ -136,11 +137,66 @@ mod tests {
     }
 
     #[test]
+    fn binning_requires_cleared_output_and_resets_on_any_clear() {
+        let (records, bins) = (BufferId::new(0), BufferId::new(1));
+        let job = ComputeJob {
+            kind: ComputeKind::Bin2d,
+            reads: vec![records],
+            writes: vec![bins],
+            clears: vec![],
+            workgroups: [1, 1, 1],
+            params: UniformBlock::bin_2d(1, 1, 0, 1),
+        };
+        let mut work = WorkList {
+            buffers: vec![
+                BufferDesc { id: records, size: BIN_2D_RECORD_BYTES, usage: BufferUsage::STORAGE },
+                BufferDesc { id: bins, size: WORD_BYTES, usage: BufferUsage::STORAGE },
+            ],
+            uploads: vec![],
+            jobs: vec![job.clone()],
+            readbacks: vec![],
+        };
+        assert!(work.check(caps()).is_err());
+        work.jobs[0].clears.push(bins);
+        work.jobs.push(job);
+        assert!(work.check(caps()).is_err());
+        let clear = ComputeJob {
+            kind: ComputeKind::RingTessellate,
+            reads: vec![],
+            writes: vec![bins],
+            clears: vec![bins],
+            workgroups: [0, 1, 1],
+            params: UniformBlock::bin_2d(0, 0, 0, 0),
+        };
+        work.jobs.insert(1, clear);
+        work.check(caps()).expect("fresh accumulation");
+    }
+
+    #[test]
     fn one_week_of_transactions_bins_exactly() {
         let input = fixtures::week_of_transactions();
         let mut bins = [0u32; 7 * 24];
         bin_2d(&input, &mut bins, &Bin2dParams::default()).expect("fixture is in range");
-        assert_eq!(bins.iter().sum::<u32>(), input.iter().map(|element| element.value).sum());
+        let mut expected = [0u32; 7 * 24];
+        for record in input {
+            expected[record.day as usize * 24 + record.hour as usize] += record.value;
+        }
+        assert_eq!(bins, expected);
+    }
+
+    #[test]
+    fn asymmetric_cells_use_row_major_indices() {
+        let input = [
+            BinInput { day: 1, hour: 2, value: 5 },
+            BinInput { day: 2, hour: 1, value: 3 },
+            BinInput { day: 1, hour: 2, value: 7 },
+        ];
+        let mut bins = [u32::MAX; 7 * 24];
+        bin_2d(&input, &mut bins, &Bin2dParams::default()).expect("valid cells");
+        let mut expected = [0; 7 * 24];
+        expected[26] = 12;
+        expected[49] = 3;
+        assert_eq!(bins, expected);
     }
 
     #[test]

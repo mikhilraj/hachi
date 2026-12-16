@@ -97,6 +97,7 @@ impl std::ops::BitOr for BufferUsage {
 // graphics/crates/graphics/domain/src/work/job.rs
 /// One compute dispatch: its kind, the buffers it reads, writes and zero-fills, its workgroups and
 /// parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComputeJob {
     /// The kernel.
     pub kind: ComputeKind,
@@ -156,6 +157,7 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 /// One frame's compute work: the buffers, the uploads into them, the jobs and the readbacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkList {
     /// Every buffer the frame's work names.
     pub buffers: Vec<BufferDesc>,
@@ -182,9 +184,8 @@ impl WorkList {
     /// slot, fits each bound buffer the bytes its parameter block reaches
     /// (ComputeKind::bound_bytes) and, when it runs (ComputeJob::runs), its slot's minimum
     /// binding size (ComputeKind::min_binding_bytes), and zero-fills each cleared output
-    /// once; and every
-    /// readback names a READBACK buffer. A job that runs no invocation binds nothing, so its
-    /// zero-byte input stays valid.
+    /// once. Bin2d starts from zero with disjoint splits. Every readback names a READBACK
+    /// buffer. A job with no invocations binds nothing, so its zero-byte input stays valid.
     pub fn check(&self, caps: RendererCaps) -> Result<(), CoreError> {
         for (id, range) in &self.uploads {
             let desc = self.buffer(*id)?;
@@ -261,18 +262,28 @@ impl WorkList {
     /// independent splits. Within one accumulation each input record may contribute once.
     pub fn check_bin_2d_splits(jobs: &[ComputeJob]) -> Result<(), CoreError> {
         let mut active = std::collections::BTreeMap::new();
-        for job in jobs.iter().filter(|job| job.kind == ComputeKind::Bin2d) {
+        for job in jobs {
+            // An entry without a source is freshly zeroed, even by a zero-dispatch job.
+            for id in &job.clears {
+                active.insert(*id, None);
+            }
+            if job.kind != ComputeKind::Bin2d {
+                if job.runs() {
+                    for id in &job.writes {
+                        active.remove(id);
+                    }
+                }
+                continue;
+            }
             let ([records], [bins]) = (job.reads.as_slice(), job.writes.as_slice()) else {
                 return Err(work_error(WorkError::Bindings));
             };
-            if job.clears.contains(bins) {
-                active.remove(bins);
-            }
+            let cleared = active.get_mut(bins).ok_or(work_error(WorkError::Bindings))?;
             let [rows, columns, base, count, ..] = job.params.data;
             let end = base.checked_add(count).ok_or(CoreError::Overflow)?;
             let input = (*records, rows, columns);
-            let (source, ranges) = active.entry(*bins)
-                .or_insert_with(|| (input, std::collections::BTreeMap::new()));
+            let (source, ranges) = cleared
+                .get_or_insert_with(|| (input, std::collections::BTreeMap::new()));
             if *source != input {
                 return Err(work_error(WorkError::Bindings));
             }

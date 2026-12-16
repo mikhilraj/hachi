@@ -67,7 +67,8 @@ pub fn graphics_api_version() -> u32 {
 # WebGpuSession::frame
 Purpose:
 One frame in the worker: steps the engine at the page's time, renders into the OffscreenCanvas,
-and returns the status with bit 16 set when idle. It is the only export the worker calls per frame.
+and sets bit 16 when idle or parked. A parked canvas waits for a usable resize. The worker
+calls only this export per frame.
 
 Parameters:
 - time_ms: the page's time in milliseconds; an invalid value returns STATUS_INVALID_HANDLE.
@@ -107,7 +108,7 @@ Related_tickets: N/A
 */
 #[wasm_bindgen]
 impl WebGpuSession {
-    /// Steps and renders one frame at the page's time; the status carries IDLE_BIT when idle.
+    /// Steps and renders one frame at the page's time; IDLE_BIT stops frames on idle or parking.
     #[wasm_bindgen]
     pub fn frame(&mut self, time_ms: f64) -> u32 {
         let Ok(now) = FrameTime::try_from_millis(time_ms) else {
@@ -168,8 +169,8 @@ can take and drop the session even when a builder holds a cloned `Rc`; it never 
 graphics-domain, webgpu-infrastructure, web-sys or js-sys (S-65). `create(canvas, on_device_lost)`
 passes both opaque `wasm_bindgen::JsValue`s to the factory hook registered by webgpu-cdylib, which
 validates the `OffscreenCanvas` (or null, for a headless compute session) and the worker's
-device-loss function inside webgpu-infrastructure; the renderer calls that function as soon as
-device.lost resolves, even while no frame is requested. `WebSceneBuilder::set_points` takes
+device-loss function inside webgpu-infrastructure. After construction the renderer calls it
+when device.lost resolves, even while no frame is requested. `WebSceneBuilder::set_points` takes
 `&[f32]` (bridged directly from `Float32Array` by wasm-bindgen without js-sys).
 
 Properties:
@@ -195,7 +196,7 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 // graphics-application constants/api.rs. export-kotlin writes all four into GraphicsAbi.kt.
-/// The engine has nothing pending. Both Web and JNI can stop requesting frames.
+/// Stop requesting frames. Web also uses this bit for parking until a usable resize.
 pub const IDLE_BIT: u32 = 1 << 16;
 /// JNI only. The current target presented this frame.
 pub const PRESENTED_BIT: u32 = 1 << 17;
@@ -227,15 +228,26 @@ impl FrameOutcome {
         Self { status, idle, jni_flags }
     }
 
-    /// Web returns only the status and the idle flag.
+    /// Web has one stop-scheduling bit. A parked canvas keeps the engine's pending work.
     pub const fn encoded_status(&self) -> u32 {
-        if self.idle { self.status | IDLE_BIT } else { self.status }
+        if self.idle || self.jni_flags & PARKED_BIT != 0 {
+            self.status | IDLE_BIT
+        } else {
+            self.status
+        }
     }
 
     /// Only JNI carries presentation progress and parking. Failures have no flags.
     pub const fn jni_status(&self) -> u32 {
-        self.encoded_status() | self.jni_flags
+        self.status | self.jni_flags | if self.idle { IDLE_BIT } else { 0 }
     }
+}
+
+#[test]
+fn parked_skip_stops_web_and_preserves_jni_parking() {
+    let outcome = FrameOutcome::from_frame(FrameStatus::Skipped, false, true);
+    assert_eq!(outcome.encoded_status(), STATUS_OK | IDLE_BIT);
+    assert_eq!(outcome.jni_status(), STATUS_OK | PARKED_BIT);
 }
 
 /// Platform-neutral application-layer session facade port consumed by presentation crates without

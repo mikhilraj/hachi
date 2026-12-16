@@ -63,9 +63,12 @@ attach = """\
   surfaceCreated, surfaceChanged or surfaceDestroyed of an earlier registration, a detached \
   holder's or the same holder's before a detach and reattach, never takes, resizes or releases its \
   replacement's surface. Seed creation and the current frame size for an already valid holder.
+  Under surfaceLock, track retiring generations separately from liveSurface. Detach takes both
+  the live and retiring generations and waits outside the lock for their render-thread releases.
   Keep the registration through native retirement on detach and through nativeDestroy on close"""
 detach = """\
-  a permanent release (GraphicsSurface's AndroidView.onRelease) calls the session's idempotent \
+  AndroidView.onRelease calls detach(view.holder). A replacement view can attach to the same
+  session. Only the owner ending its session or a terminal failure initiates the idempotent \
   close(), which posts nativeDestroy. Write the pipeline cache to cacheDir before Vulkan \
   teardown, then quit the thread. A transient surfaceDestroyed retires only the target"""
 
@@ -168,6 +171,8 @@ jvm_test = """\
 interruption_test = """
 Hold the render queue and interrupt callers before and during the wait for surfaceDestroyed,
 detach() and concurrent close() calls. None may return or throw before native retirement.
+Queue surfaceDestroyed behind a blocked nativeFrame, then detach the same holder. Neither
+caller may return or remove the callback before native retirement. Reattach a valid holder.
 Drain the queue and check that each caller returns with its original or received interrupt
 preserved and that an uninterrupted caller remains clear.
 """
@@ -206,6 +211,7 @@ check = """
 code = '''
 private val renderThread = HandlerThread("{project}_graphics_render").apply { start() }
 private val handler = Handler(renderThread.looper)
+private val retiring = mutableSetOf<Int>() // guarded by surfaceLock
 
 // One callback per attach(), bound to its holder and registration number: it acts only while that
 // registration is the attached one, so a late callback of an earlier registration (a detached
@@ -262,24 +268,15 @@ private fun callbackFor(owner: SurfaceHolder, number: Int) = object : SurfaceHol
         // wait for native retirement of its own generation (release or safe retention).
         val releasedGeneration = synchronized(surfaceLock) {
             if (holder !== owner) return
-            if (current(holder)) liveSurface = 0
+            if (created == 0) return
+            if (current(holder)) {
+                liveSurface = 0
+                retiring.add(created)
+            }
             created.also { created = 0 }
         }
-        if (releasedGeneration == 0) return // no surface was created, so none to release
-        postAndWait { // waited for outside the lock, so the render thread can take it meanwhile
-            // A newer surface acquired first (a next holder's) is never released for this one.
-            if (attachedGeneration != releasedGeneration) return@postAndWait
-            attachedGeneration = 0
-            frameArmed = false
-            renderReady = false
-            Choreographer.getInstance().removeFrameCallback(frameCallback)
-            surfaceWidth = 0
-            surfaceHeight = 0
-            if (handle != 0L && surfaceAttached) {
-                surfaceAttached = false
-                handleStatus(NativeGraphics.nativeSurfaceDestroyed(handle))
-            }
-        }
+        postAndWait { releaseSurface(releasedGeneration) }
+        synchronized(surfaceLock) { retiring.remove(releasedGeneration) }
     }
 }
 
