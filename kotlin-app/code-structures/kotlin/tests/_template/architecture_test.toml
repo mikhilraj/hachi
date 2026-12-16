@@ -742,14 +742,20 @@ internal class SdkAccessTest {
             (aliases[key]?.parent as? org.jetbrains.kotlin.psi.KtTypeAlias)
                 ?.takeIf { it.visibleFrom(ref) }
 
-        private fun visibleClassifier(key: String, ref: org.jetbrains.kotlin.psi.KtElement) =
-            declarations[key]?.visibleFrom(ref) == true || visibleAlias(key, ref) != null
+        private fun visibleClassifier(
+            key: String,
+            ref: org.jetbrains.kotlin.psi.KtElement,
+            includeEntries: Boolean = false,
+        ) = declarations[key]?.let {
+            (includeEntries || it !is org.jetbrains.kotlin.psi.KtEnumEntry) && it.visibleFrom(ref)
+        } == true || visibleAlias(key, ref) != null
 
         private fun org.jetbrains.kotlin.psi.KtImportDirective.valueOnly(
             ref: org.jetbrains.kotlin.psi.KtElement,
         ): Boolean {
             val key = importedFqName?.asString() ?: return false
-            return key in callables && !visibleClassifier(key, ref)
+            val entry = declarations[key] is org.jetbrains.kotlin.psi.KtEnumEntry
+            return (entry || key in callables) && !visibleClassifier(key, ref)
         }
 
         private fun path(type: org.jetbrains.kotlin.psi.KtUserType) =
@@ -765,7 +771,9 @@ internal class SdkAccessTest {
         ): Sequence<String> = sequence {
             val file = context.containingKtFile
             val first = name.substringBefore('.')
-            fun known(key: String) = key in candidates || visibleClassifier(key, context)
+            val typeOnly = context is org.jetbrains.kotlin.psi.KtUserType
+            fun known(key: String) = key in candidates ||
+                visibleClassifier(key, context, includeEntries = !typeOnly)
             val owners = context.parents
                 .filterIsInstance<org.jetbrains.kotlin.psi.KtClassOrObject>()
             for (owner in owners) {
@@ -774,9 +782,7 @@ internal class SdkAccessTest {
             }
             for (directive in file.importDirectives) {
                 if (directive.visibleName != first) continue
-                if (context is org.jetbrains.kotlin.psi.KtUserType &&
-                    directive.valueOnly(context)
-                ) continue
+                if (typeOnly && directive.valueOnly(context)) continue
                 val imported = directive.importedFqName?.asString() ?: continue
                 yield(imported + name.removePrefix(first))
             }
@@ -787,7 +793,12 @@ internal class SdkAccessTest {
                 if (known(imported)) yield(imported)
             }
             // A simple root-package name enters scope only via an import or the local package.
-            if ('.' in name) yield(name)
+            if ('.' in name) {
+                if (typeOnly && first in declarations) {
+                    standardType(name, context)?.let { yield(it) }
+                }
+                yield(name)
+            }
         }
 
         // A lexical type parameter has no concrete identity until explicitly substituted.
@@ -1061,9 +1072,13 @@ internal class SdkAccessTest {
                 val target = coroutineClassifiers[ref.getReferencedName()]
                 if (target == channelFactory || target == stateFactory) {
                     if (!competingCoroutineCall(ref, target)) return false
-                    // A resolved constructor is an independent operand. Channel<Int>()
-                    // cannot, however, construct a non-generic class named Channel.
-                    val owner = declarations[constructionType(call)] ?: return true
+                    // An independent function or constructor can share a factory name.
+                    // Explicit type arguments still have to fit that declaration.
+                    val function = bareFunction(call)
+                    if (function != null && competingBareCall(call, includeFunctions = false)) {
+                        return true
+                    }
+                    val owner = function ?: declarations[constructionType(call)] ?: return true
                     return call.typeArguments.isNotEmpty() &&
                         call.typeArguments.size != owner.typeParameters.size
                 }
@@ -1704,8 +1719,15 @@ internal class SdkAccessTest {
             }
         }
 
-        private fun standardType(type: String): String? {
-            if (type in declarations || type.substringBefore('.') in declarations) return null
+        private fun standardType(
+            type: String,
+            ref: org.jetbrains.kotlin.psi.KtUserType? = null,
+        ): String? {
+            val first = type.substringBefore('.')
+            // A dotted fallback can coincide with an entire out-of-scope root class path.
+            if (first != type && first in declarations) {
+                if (ref == null || lookupPaths(ref, first, emptySet()).any()) return null
+            } else if (type in declarations) return null
             return builtinType(type)
         }
 
@@ -9670,6 +9692,42 @@ internal class SdkAccessTest {
         }
     }
 
+    @Test
+    fun `given a function named like a factory then its uncertain peer keeps guarded writes`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val line = Char(10)
+        for ((target, args) in listOf(channelFactory to "<Int>()", stateFactory to "(0)")) {
+            val name = if (target == channelFactory) "MutableStateFlow" else "Channel"
+            val call = target.substringAfterLast('.') + args
+            val box = "class Box { infix fun matches(v: $target<Int>): Boolean = true }"
+            val network = parser.createFile("Network.kt",
+                "package auxiliary" + line + box + line + "fun make(): Box = Box()")
+            for (pkg in listOf("java.util", "kotlinx.coroutines")) {
+                val imports = "package example" + line +
+                    "import " + target.substringBeforeLast('.') + ".*" + line +
+                    "import $pkg.*" + line
+                for (declaration in listOf(
+                    box + line + "fun $name(): Box = Box()", "import auxiliary.make as $name",
+                )) {
+                    val source = imports + declaration + line +
+                        "class Holder(var selected: NoticesUiState)" + line +
+                        "fun show(model: NoticesViewModel, other: NoticesUiState) { " +
+                        "val a = Holder(other); a.selected = model.uiState.value; " +
+                        "val flag = $name() matches $call; val h: Holder; " +
+                        "when (flag) { true -> h = a; false -> h = a }; " +
+                        "println(h.selected.items[0]) }"
+                    fun accepts(text: String): Boolean {
+                        val tree = parser.createFile("Other.kt", text)
+                        return allowed(file, tree, false, FeatureTypes(listOf(tree, network)))
+                    }
+                    assertFalse(accepts(source), source)
+                    expectAllowed(accepts(source.replace("[0]", "")), source)
+                    expectAllowed(accepts(source.replace("h = a", "h = Holder(other)")), source)
+                }
+            }
+        }
+    }
+
     private fun checkImportedBooleanCoverage(support: String, declarations: String, flag: String) {
         val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
         val network = parser.createFile("Network.kt", support)
@@ -9711,6 +9769,78 @@ internal class SdkAccessTest {
                     .single()
                 val expected = if (root.startsWith("class")) "Boolean" else "kotlin.String"
                 expectAllowed(types.canonical(types.resolve(type)) == expected, header + root)
+            }
+        }
+    }
+
+    @Test
+    fun `given unimported root classifiers then nested standard types retain their identity`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val line = Char(10)
+        for (entry in listOf("Map.Entry", "MutableMap.MutableEntry")) {
+            val root = entry.substringBefore('.')
+            val nested = entry.substringAfter('.')
+            val type = "$entry<Int, Boolean>"
+            val owner = "class $root { class $nested<K, V> }"
+            for (support in listOf(
+                "class $root", "private class $root", owner,
+            )) {
+                val network = parser.createFile("Network.kt", support)
+                val source = "package example" + line +
+                    "class Holder(var selected: NoticesUiState)" + line +
+                    "fun show(Holder: $type, model: NoticesViewModel, other: NoticesUiState) { " +
+                    "val h = Holder(other); h.selected = model.uiState.value; " +
+                    "println(h.selected.items[0]) }"
+                fun accepts(text: String): Boolean {
+                    val tree = parser.createFile("Other.kt", text)
+                    return allowed(file, tree, false, FeatureTypes(listOf(tree, network)))
+                }
+                assertFalse(accepts(source), support)
+                expectAllowed(accepts(source.replace("[0]", "")), support)
+                val box = "class Box { infix fun matches(v: kotlin.collections.$type)" +
+                    ": Boolean = true }"
+                checkImportedBooleanCoverage(support, box,
+                    "val input: $type = source(); val flag = Box() matches input")
+            }
+            val network = parser.createFile("Network.kt", owner)
+            for (header in listOf("", "package example" + line + "import $root")) {
+                val tree = parser.createFile("Other.kt", header + line + "val input: $type")
+                val types = FeatureTypes(listOf(tree, network))
+                val input = tree.declarations.single() as org.jetbrains.kotlin.psi.KtProperty
+                expectAllowed(declaredType(input.typeReference, types)?.name == entry, header)
+            }
+        }
+    }
+
+    @Test
+    fun `given imported enum entries then only expressions resolve to those entries`() {
+        val line = Char(10)
+        for (target in listOf("kotlin.Boolean", channelFactory, stateFactory)) {
+            val name = target.substringAfterLast('.')
+            for (entry in listOf(name, "First")) {
+                val support = "package auxiliary" + line + "enum class Numbers { $entry }"
+                val directive = "import auxiliary.Numbers.$entry" +
+                    if (entry == name) "" else " as $name"
+                if (target == "kotlin.Boolean") {
+                    checkImportedBooleanCoverage(support, directive,
+                        "val flag: Boolean = Boolean.ordinal == 0")
+                } else {
+                    val args = if (target == channelFactory) "<Int>()" else "(0)"
+                    val pkg = target.substringBeforeLast('.')
+                    val header = directive + line + "import $pkg.*" + line +
+                        "class Box { infix fun matches(v: $name<Int>): Boolean = true }"
+                    checkImportedBooleanCoverage(support, header,
+                        "val n = $name.ordinal; val flag = Box() matches $target$args")
+                }
+                val network = parser.createFile("Network.kt", support)
+                val tree = parser.createFile("Other.kt",
+                    "package example" + line + directive + line + "val result = $name")
+                val types = FeatureTypes(listOf(tree, network))
+                val result = tree.declarations.single() as org.jetbrains.kotlin.psi.KtProperty
+                val value = requireNotNull(result.initializer)
+                expectAllowed(types.resolvePath(value) == "auxiliary.Numbers.$entry", directive)
+                expectAllowed(types.singletonReceiver(value, forCoverage = true)?.name ==
+                    "auxiliary.Numbers", directive)
             }
         }
     }
