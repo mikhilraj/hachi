@@ -18,9 +18,9 @@ version = "1.0.0"
 name = """\
   Validation is a debug-only input, fetched by a recipe, and a validation error fails the suite"""
 description = """
-Debug builds only: the Gradle debug variant packages the pinned validation-layer .so from
-src/debug/jniLibs/ (fetched by cargo xtask fetch-validation-layers and git-ignored), and builds
-android-cdylib with the debug-validation feature (propagating debug-validation =
+The Gradle debug variant alone packages src/debug/jniLibs/{abi}/libVkLayer_khronos_validation.so
+for every ABI in generated/artefacts.toml [graphics] abis (arm64-v8a and x86_64 by default).
+It builds android-cdylib with the debug-validation feature (propagating debug-validation =
 ["android-presentation/debug-validation", "vulkan-infrastructure/debug-validation"]), which enables
 the layer when present and routes VK_EXT_debug_utils messages to logcat. A validation error fails
 the androidTest suite. Release variants contain neither the layer nor the feature, and
@@ -34,8 +34,8 @@ feature = """\
   android_logger (android-presentation only), log (shared two-crate debug-validation grant in \
   android-presentation and vulkan-infrastructure) and the Vulkan layer enablement"""
 layer = """\
-  the pinned validation-layer release, fetched into android/graphics/src/debug/jniLibs/ by cargo \
-  xtask fetch-validation-layers; git-ignored, never committed"""
+  cargo xtask fetch-validation-layers installs each ABI's matching library at the git-ignored \
+  android/graphics/src/debug/jniLibs/{abi}/libVkLayer_khronos_validation.so"""
 instance = """\
   the debug instance adds VK_EXT_debug_utils and the layer; only when that extension is enabled is \
   the messenger info chained into vkCreateInstance (instance creation and destruction), and a \
@@ -44,8 +44,11 @@ instance = """\
   the unpublished instance through teardown::instance and return the original error"""
 messenger = """\
   a VK_EXT_debug_utils callback in vulkan-infrastructure/src/vk/debug.rs emits via log (behind \
-  debug-validation) to the android_logger sink initialised in android-presentation with severity \
-  and object name; the message text carries no user data (§9.1)"""
+  debug-validation) to the android_logger sink initialised in android-presentation. Log severity, \
+  message_id_number and the names from the object_count entries of non-null p_objects. Assign \
+  only fixed renderer role names to objects, never host input. Accept nonempty ASCII identifiers \
+  using letters, digits, dots, underscores and hyphens shorter than VK_MAX_DESCRIPTION_SIZE. \
+  Skip missing or invalid names. Never log p_message, handles, labels or user data (§9.1)"""
 enable = """\
   the layer is enabled only when the feature is on and the library is present; a debug build \
   without it still runs, and availability() says so"""
@@ -63,25 +66,26 @@ android_test = """\
   the emulator suite runs with the layer and fails on any validation error, including \
   synchronisation validation (§15.3)"""
 messages = """\
-  a warning is reviewed; an error is a failure; a message is quoted with its object name, never a \
-  renderer's data"""
+  review warnings and fail on errors. Inject multiple named and unnamed objects with unrelated \
+  message text. Require all valid names, no raw text, and a severity record even with no objects"""
 nightly = "the nightly Android job runs the suite; a validation error is a release-blocking finding"
 
 [enforcement]
 fetch = """\
-  cargo xtask fetch-validation-layers downloads the pinned release; its version is recorded in the \
-  graphics folder-structures and in the debug variant's build file"""
+  folder-structures/crate_xtask.toml [validation_layers] release is the sole Khronos release pin. \
+  cargo xtask fetch-validation-layers verifies the archive against android_zip_sha256 and fails \
+  if it cannot populate every configured ABI. Gradle holds no second pin"""
 check = """\
-  checkGraphicsLibraries checks the release bundle; the debug variant's own packaging is checked \
-  by the layer's presence at runtime"""
+  checkGraphicsLibraries checks the release bundle. The validation-enabled androidTest suite \
+  fails if the layer is absent at runtime, even when no errors are logged"""
 ci = "the android fan-out's test phase runs the emulator suite with the layer; a message fails it"
 
 [quick_check]
 check = """
-- Is the layer packaged by the debug variant only, from the git-ignored src/debug/jniLibs/?
+- Does only the debug variant package the layer from src/debug/jniLibs/{abi}/ for each ABI?
 - Is it fetched by cargo xtask fetch-validation-layers at the pinned release?
 - Is the messenger created only with VK_EXT_debug_utils enabled and kept for the instance lifetime?
-- Are debug messages routed to logcat with no user data?
+- Does logcat receive severity, numeric ID and structured object names without raw message text?
 - Does a validation error fail the androidTest suite?
 - Does a release variant carry neither the layer nor the feature?
 """
@@ -107,7 +111,8 @@ pub(crate) fn push_validation_layers(
     extensions: &mut Vec<&'static CStr>,
 ) -> Result<bool, VulkanError> {
     // SAFETY: entry is a live loaded Vulkan entry point.
-    let available = unsafe { entry.enumerate_instance_layer_properties() }?;
+    let available = unsafe { entry.enumerate_instance_layer_properties() }
+        .map_err(VulkanError::from_vk)?;
     let present = available
         .iter()
         .any(|layer| layer.layer_name_as_c_str() == Ok(VALIDATION_LAYER_NAME));
@@ -141,7 +146,8 @@ pub(crate) fn create_instance_with_validation(
     }
     // SAFETY: app_info (configured with ash::vk::API_VERSION_1_1), the name arrays and `chained`
     // outlive create_instance, and entry outlives the returned Instance.
-    let instance = unsafe { entry.create_instance(&create_info, None) }?;
+    let instance = unsafe { entry.create_instance(&create_info, None) }
+        .map_err(VulkanError::from_vk)?;
     if !debug_utils {
         return Ok((instance, None));
     }

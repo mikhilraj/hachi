@@ -83,20 +83,20 @@ type ModuleInfo = naga::valid::ModuleInfo;
 # build_shaders::run
 
 Purpose:
-The build-shaders command main.rs dispatches: it validates every PipelineKind's WGSL source with
-naga and, on every run, writes both current committed output families (SPIR-V and normalised
-WGSL) in one all-or-nothing run; it never selects a family by build target or consuming renderer.
+The build-shaders command validates and translates every PipelineKind's WGSL source in memory
+before writing any output. It generates both SPIR-V and normalised WGSL regardless of build target.
 
 Parameters: None
 
 Returns: Unit once every output is written.
 
 Errors:
-- Shader: a source fails naga's parse or validation; nothing is written.
+- Shader: naga fails to parse, validate or translate a source. Nothing is written.
 - Layout: a source's entry points differ from its kind's; nothing is written.
 - MissingShader or ExtraShader: a kind without its source, or a file no kind owns.
+- Io: a filesystem operation fails. Earlier renames stand and a temporary file may remain.
 
-Side Effects: Writes and renames the committed shader outputs under graphics/.
+Side Effects: Publishes each output under graphics/ by atomic rename of a temporary sibling.
 
 Safety:
 No unsafe code: the command reads and writes files through std::fs and calls naga's safe API, so a
@@ -136,13 +136,10 @@ impl ShaderTree {
         }
     }
 
-    /// Validates and translates every kind's source in memory, staging both current output
-    /// families for every kind on every run: one SPIR-V file per stage and one normalised WGSL
-    /// file, with no per-backend or per-target selection. It writes the outputs only after the
-    /// last source validated, so a validation failure writes nothing (naga-translation.toml
-    /// [tool] validation); each output is renamed into place. A source whose entry points are
-    /// not exactly its kind's (name, stage) pairs writes nothing, and each stage file is written
-    /// for the stage its suffix prescribes.
+    /// Stages one SPIR-V file per stage and one normalised WGSL file per kind in memory.
+    /// Every source must validate, match its exact (name, stage) pairs and translate before
+    /// the first write. Each suffix selects its stage. Publication is atomic per file only.
+    /// An I/O failure stops the build without rolling back earlier replacements.
     pub fn build(&self) -> Result<(), XtaskError> {
         self.check_sources()?;
         let mut staged: Vec<(PathBuf, Vec<u8>)> = Vec::new();
@@ -329,7 +326,7 @@ fn check_vertex_inputs(kind: PipelineKind, module: &naga::Module) -> Result<(), 
     Ok(())
 }
 
-/// Writes one output to a temporary sibling and renames it into place.
+/// Writes one output to a temporary sibling and atomically renames it into place.
 fn publish(path: &Path, bytes: &[u8]) -> Result<(), XtaskError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

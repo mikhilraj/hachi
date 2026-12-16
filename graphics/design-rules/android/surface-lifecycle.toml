@@ -21,8 +21,9 @@ DefaultGraphicsSession owns one HandlerThread per session, the render thread. Ev
 nativeApiVersion is called on it; the Rust side holds no thread, no runtime and no lock beyond the
 handle table's. Frames are driven by Choreographer.postFrameCallback on that thread and stop when
 nativeFrame reports idle or parked. Only a usable resize wakes a parked target. surfaceDestroyed
-posts to the render thread and waits on a latch for native retirement before the callback
-returns. An unresolved wait keeps the acquired window alive under the Vulkan synchronisation rule.
+posts to the render thread and waits through interruptions for native retirement before the
+callback returns. An unresolved GPU wait keeps the acquired window alive under the Vulkan
+synchronisation rule.
 The Kotlin side mirrors the table's events one for one.
 """
 
@@ -36,10 +37,10 @@ surface_changed = """\
   extent recreates the swapchain with oldSwapchain and the current transform. The session \
   invalidates the engine's surface to force a redraw even at the same size and rotation"""
 surface_destroyed = """\
-  surfaceDestroyed posts nativeSurfaceDestroyed and waits on a latch. After idle or confirmed \
-  device loss, destroy the swapchain and surface and release the window. Otherwise keep them \
-  alive. Even a callback dispatched before detach() or close() removed its registration waits \
-  for nativeSurfaceDestroyed or nativeDestroy for its own generation"""
+  surfaceDestroyed posts nativeSurfaceDestroyed and waits on a latch even when interrupted. \
+  After idle or confirmed device loss, destroy the swapchain and surface and release the window. \
+  Otherwise keep them alive. Even a callback dispatched before detach() or close() removed its \
+  registration waits for nativeSurfaceDestroyed or nativeDestroy for its own generation"""
 pause = """\
   lifecycle ON_STOP removes the Choreographer callback; no frames run, and the device and \
   pipelines are kept"""
@@ -94,6 +95,12 @@ latch = """\
   and leaves the queued one a no-op; the teardown calls nativeDestroy before it reports the \
   reserved status or reaches any other collector, so a close() a collector makes on the render \
   thread, re-entering the running teardown, also returns only after nativeDestroy"""
+interrupts = """
+Use the same uninterruptible wait for surfaceDestroyed, detach() and every off-thread close().
+Retry CountDownLatch.await() after each InterruptedException, remembering the interruption.
+If interrupted, restore the caller's status in finally with Thread.currentThread().interrupt()
+once the latch opens. Never restore it inside the retry loop.
+"""
 readiness = """\
   a frame runs, and play() or a re-arm schedules one, only on an attached surface that \
   nativeSurfaceChanged resized to a usable extent. Any surface loss, release or device recreation \
@@ -147,6 +154,12 @@ jvm_test = """\
   surfaceDestroyed, a recovery overtaken by a newer acquisition and resize, a surfaceDestroyed \
   dispatched before close() cleared its registration while the render thread was busy, and a \
   close() a failure collector makes on the render thread during the teardown"""
+interruption_test = """
+Hold the render queue and interrupt callers before and during the wait for surfaceDestroyed,
+detach() and concurrent close() calls. None may return or throw before native retirement.
+Drain the queue and check that each caller returns with its original or received interrupt
+preserved and that an uninterrupted caller remains clear.
+"""
 progress_test = """
 Drive loss, rebuild, Submitted, loss and assert one rebuild. Repeat with Skipped and idle.
 Confirmed presentation or a new platform generation permits one more rebuild. Test parking on

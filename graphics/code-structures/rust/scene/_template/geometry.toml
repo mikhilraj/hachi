@@ -137,21 +137,51 @@ pub(crate) fn coincident(a: [f32; 2], b: [f32; 2]) -> bool {
     (a[0] - b[0]).abs() <= COINCIDENT_EPSILON && (a[1] - b[1]).abs() <= COINCIDENT_EPSILON
 }
 
-/// Twice the signed area of a closed polygon, summed in f64 relative to its first corner, so moving
-/// the polygon never changes the sign: positive for an outline, negative for a hole.
+/// Twice the signed area. Keep both products of every edge until the whole contour is summed.
 fn signed_area(points: &[[f32; 2]]) -> f64 {
-    let Some(&origin) = points.first() else { return 0.0 };
-    let count = points.len();
-    (0..count).map(|index| cross(origin, points[index], points[(index + 1) % count])).sum()
+    let mut products: Vec<f64> = points.iter().zip(points.iter().cycle().skip(1))
+        .flat_map(|(&a, &b)| {
+            let ([ax, ay], [bx, by]) = (a.map(f64::from), b.map(f64::from));
+            [ax * by, -ay * bx]
+        })
+        .collect();
+    expansion_sum(&mut products)
 }
 
-/// The z component of (b - a) x (c - a), positive for a turn in the outline's direction.
-/// Both f32 path vertices and f64 ray crossings use the same f64 orientation test.
+/// Each product of original finite f32 coordinates fits exactly in f64 (at most 48 bits).
+/// Subtracting coordinates first can lose a corner. Keep computed ray crossings in f64 too.
 fn cross<T: Into<f64>>(a: [T; 2], b: [T; 2], c: [T; 2]) -> f64 {
     let [ax, ay] = a.map(Into::into);
     let [bx, by] = b.map(Into::into);
     let [cx, cy] = c.map(Into::into);
-    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    expansion_sum(&mut [ax * by, -ay * bx, bx * cy, -by * cx, cx * ay, -cy * ax])
+}
+
+/// Grow a non-overlapping expansion in the consumed prefix, smallest terms first. FastTwoSum
+/// recovers each rounding error exactly when the larger magnitude is added first. Only the
+/// final estimate rounds away low bits, preserving the sign and exact zero.
+fn expansion_sum(terms: &mut [f64]) -> f64 {
+    let mut len = 0;
+    for next in 0..terms.len() {
+        let mut x = terms[next];
+        let mut kept = 0;
+        for index in 0..len {
+            let mut y = terms[index];
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let sum = x + y;
+            let error = y - (sum - x);
+            if error != 0.0 {
+                terms[kept] = error;
+                kept += 1;
+            }
+            x = sum;
+        }
+        terms[kept] = x;
+        len = kept + 1;
+    }
+    terms[..len].iter().sum()
 }
 
 /// Whether `point` lies inside or on triangle a, b, c of either orientation.
@@ -160,16 +190,17 @@ fn in_triangle<T: Copy + Into<f64>>(point: [T; 2], a: [T; 2], b: [T; 2], c: [T; 
     (ab >= 0.0 && bc >= 0.0 && ca >= 0.0) || (ab <= 0.0 && bc <= 0.0 && ca <= 0.0)
 }
 
-/// Whether `point` lies inside the closed polygon (even-odd rule, crossings in f64).
+/// Even-odd rule. Compare the turn with the edge direction instead of dividing for a crossing.
 fn in_polygon(point: [f32; 2], polygon: &[[f32; 2]]) -> bool {
     let count = polygon.len();
-    let [px, py] = point.map(f64::from);
     let mut inside = false;
     for index in 0..count {
-        let [ax, ay] = polygon[index].map(f64::from);
-        let [bx, by] = polygon[(index + 1) % count].map(f64::from);
-        if (ay > py) != (by > py) && px < ax + (py - ay) * (bx - ax) / (by - ay) {
-            inside = !inside;
+        let (a, b) = (polygon[index], polygon[(index + 1) % count]);
+        if (a[1] > point[1]) != (b[1] > point[1]) {
+            let turn = cross(a, b, point);
+            if (b[1] > a[1] && turn > 0.0) || (b[1] < a[1] && turn < 0.0) {
+                inside = !inside;
+            }
         }
     }
     inside
@@ -391,6 +422,44 @@ fn degenerate(at: &'static str) -> CoreError {
     CoreError::Geometry { at, kind: GeometryError::Degenerate }
 }
 
+#[cfg(test)]
+mod orientation_tests {
+    use super::*;
+
+    const CORNERS: [[f32; 2]; 3] = [
+        [1_073_741_824.0, 1_073_741_824.0],
+        [0.0, 0.0],
+        [1.0, 0.999_999_94],
+    ];
+
+    #[test]
+    fn mesh_checks_keep_a_small_nonzero_area_in_every_rotation() {
+        let mut corners = CORNERS;
+        for _ in 0..corners.len() {
+            let [a, b, c] = corners;
+            assert_eq!(twice_area(a, b, c), 64.0);
+            assert_eq!(twice_area(c, b, a), -64.0);
+            let vertices = corners.map(Vertex::from_point).to_vec();
+            assert!(Mesh::indexed(vertices.clone(), vec![0, 1, 2]).check(3).is_ok());
+            assert!(Mesh::strip(vertices).check(3).is_ok());
+            corners.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn cancellation_preserves_contour_corners_and_winding_in_every_rotation() {
+        let mut corners = CORNERS;
+        for _ in 0..corners.len() {
+            assert_eq!(signed_area(&corners), 64.0);
+            let path = PathData { contours: vec![corners.as_flattened().to_vec()] };
+            let mesh = tessellate_path(&path).expect("non-collinear outline");
+            assert_eq!(mesh.vertices.len(), 3);
+            assert_eq!(mesh.indices, [0, 1, 2]);
+            corners.rotate_left(1);
+        }
+    }
+}
+
 // graphics/crates/graphics/domain/src/geometry/stroke.rs
 /*
 # stroke_polyline
@@ -564,10 +633,9 @@ impl Mesh {
     }
 }
 
-/// Twice the signed area of triangle a, b, c in f64; zero for a collinear or repeated corner.
+/// Mesh validation uses the same orientation predicate as simplification and ear clipping.
 fn twice_area(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f64 {
-    let ([ax, ay], [bx, by], [cx, cy]) = (a.map(f64::from), b.map(f64::from), c.map(f64::from));
-    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    cross(a, b, c)
 }
 
 /// The corner a stroked polyline draws between two segments; the caller chooses it.

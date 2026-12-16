@@ -57,13 +57,31 @@ cross_target = [
 [examples]
 output_example = '''
 // graphics/crates/vulkan/infrastructure/src/vk/mod.rs
-pub(crate) type PresentMode = ash::vk::PresentModeKHR;
+pub(crate) use ash::vk::{ColorSpaceKHR as ColorSpace, Format, PresentModeKHR as PresentMode};
+pub(crate) use commands::IndexType;
+
+// graphics/crates/vulkan/infrastructure/src/constants/frames.rs
+/// Target at least three images, subject to the surface maximum (swapchain.toml [present]).
+pub(crate) const MIN_SWAPCHAIN_IMAGES: u32 = 3;
 
 // graphics/crates/vulkan/infrastructure/src/constants/formats.rs
-use crate::vk::PresentMode;
+use crate::vk::{ColorSpace, Format, IndexType, PresentMode};
 
 /// Every presentation surface supports FIFO (swapchain.toml [present]).
 pub(crate) const PRESENT_MODE: PresentMode = PresentMode::FIFO;
+
+/// Both supported sRGB formats use the same colour space (swapchain.toml [format]).
+pub(crate) const SURFACE_COLOR_SPACE: ColorSpace = ColorSpace::SRGB_NONLINEAR;
+
+/// TextureChange supplies tightly packed RGBA8 pixels (core/render-contract.toml).
+pub(crate) const UPLOAD_FORMAT: Format = Format::R8G8B8A8_UNORM;
+
+/// Vertex::ATTRIBUTES describes position and uv as pairs of f32 values.
+pub(crate) const VERTEX_FLOAT2: Format = Format::R32G32_SFLOAT;
+/// Vertex::ATTRIBUTES describes colour as four f32 values.
+pub(crate) const VERTEX_FLOAT4: Format = Format::R32G32B32A32_SFLOAT;
+/// DrawList::indices contains u32 offsets into the vertex buffer.
+pub(crate) const INDEX_FORMAT: IndexType = IndexType::UINT32;
 
 // graphics/crates/vulkan/infrastructure/src/vk/swapchain.rs
 /*
@@ -77,7 +95,7 @@ Properties:
 - surface_owner: Arc<SurfaceOwner>, keeps the target's surface and acquired window alive.
 - loader: swapchain::Device, required for swapchain operations.
 - handle: vk::SwapchainKHR, the required presentation target.
-- waited: whether the owner can be destroyed without another idle wait.
+- waited: required bool, true when teardown is safe without another wait, false to retry on drop.
 - images: Vec<vk::Image>, required swapchain images.
 - views: Vec<vk::ImageView>, one required view per image.
 - render_finished: Vec<vk::Semaphore>, one required semaphore per image.
@@ -117,7 +135,8 @@ use std::sync::Arc;
 use ash::khr::swapchain;
 use ash::vk;
 
-use crate::constants::formats::PRESENT_MODE;
+use crate::constants::formats::{PRESENT_MODE, SURFACE_COLOR_SPACE};
+use crate::constants::frames::MIN_SWAPCHAIN_IMAGES;
 use crate::vk::{device::DeviceOwner, surface::SurfaceOwner, teardown};
 
 type Extent2D = vk::Extent2D;
@@ -137,7 +156,7 @@ pub(crate) struct Swapchain {
 }
 
 impl Swapchain {
-    /// Propagate each driver result through VulkanError::from, including failures while
+    /// Propagate each driver result through VulkanError::from_vk, including failures while
     /// creating the views and semaphores. Only ERROR_DEVICE_LOST signals device loss.
     pub(crate) fn create(
         device: &Arc<DeviceOwner>,
@@ -160,7 +179,7 @@ impl Swapchain {
             return Ok(None);
         };
         let format = support.choose_srgb()?;
-        let mut image_count = (caps.min_image_count + 1).max(3);
+        let mut image_count = caps.min_image_count.saturating_add(1).max(MIN_SWAPCHAIN_IMAGES);
         if caps.max_image_count > 0 {
             image_count = image_count.min(caps.max_image_count);
         }
@@ -168,7 +187,7 @@ impl Swapchain {
             surface: surface.handle,
             min_image_count: image_count,
             image_format: format,
-            image_color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            image_color_space: SURFACE_COLOR_SPACE,
             image_extent: extent,
             image_array_layers: 1,
             image_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
@@ -182,7 +201,8 @@ impl Swapchain {
         };
         // SAFETY: device, surface and old are live handles owned by this renderer, and old is null
         // or a swapchain that is no longer presented.
-        let handle = unsafe { loader.create_swapchain(&info, None) }?;
+        let handle = unsafe { loader.create_swapchain(&info, None) }
+            .map_err(VulkanError::from_vk)?;
         // Guard the swapchain handle with RAII immediately so any ? error below runs
         // teardown::swapchain.
         let mut swapchain = Self {
@@ -212,7 +232,8 @@ impl Swapchain {
 
     fn create_children(&mut self) -> Result<(), VulkanError> {
         // SAFETY: handle was just created on this device and has not been presented.
-        self.images = unsafe { self.loader.get_swapchain_images(self.handle)? };
+        self.images = unsafe { self.loader.get_swapchain_images(self.handle) }
+            .map_err(VulkanError::from_vk)?;
         self.views.reserve(self.images.len());
         for &image in &self.images {
             let view_info = vk::ImageViewCreateInfo {
@@ -229,16 +250,17 @@ impl Swapchain {
                 ..Default::default()
             };
             // SAFETY: image belongs to the swapchain just created and format matches it.
-            self.views.push(unsafe { self.device.create_image_view(&view_info, None) }?);
+            let view = unsafe { self.device.create_image_view(&view_info, None) }
+                .map_err(VulkanError::from_vk)?;
+            self.views.push(view);
         }
         self.render_finished.reserve(self.images.len());
         for _ in &self.images {
+            let info = vk::SemaphoreCreateInfo::default();
             // SAFETY: the device is live and the semaphore is owned by this swapchain.
-            self.render_finished.push(
-                unsafe {
-                    self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-                }?,
-            );
+            let semaphore = unsafe { self.device.create_semaphore(&info, None) }
+                .map_err(VulkanError::from_vk)?;
+            self.render_finished.push(semaphore);
         }
         Ok(())
     }
@@ -439,7 +461,8 @@ impl SurfaceOwner {
         let info: vk::AndroidSurfaceCreateInfoKHR<'_> = Default::default();
         let info = info.window(native.raw.cast());
         // SAFETY: from_raw ties this pointer to native.window and both extensions are enabled.
-        let handle = unsafe { android.create_android_surface(&info, None) }?;
+        let handle = unsafe { android.create_android_surface(&info, None) }
+            .map_err(VulkanError::from_vk)?;
         Ok(Arc::new(Self {
             loader,
             handle,
@@ -578,7 +601,7 @@ pub(super) fn instance(instance: &ash::Instance) {
 
 pub(super) fn wait_idle(device: &ash::Device) -> Result<(), VulkanError> {
     // SAFETY: the device is live and the render thread exclusively owns its queues.
-    unsafe { device.device_wait_idle() }.map_err(VulkanError::from)
+    unsafe { device.device_wait_idle() }.map_err(VulkanError::from_vk)
 }
 
 pub(super) fn can_destroy(wait: &Result<(), VulkanError>) -> bool {
@@ -717,6 +740,8 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 // graphics/crates/vulkan/infrastructure/src/vk/memory.rs
+use crate::constants::formats::UPLOAD_FORMAT;
+
 /// The resource class of one allocator block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceClass {
@@ -913,7 +938,7 @@ impl PlannedResource {
         let info: vk::ImageCreateInfo<'_> = Default::default();
         let info = info
             .image_type(ImageType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
+            .format(UPLOAD_FORMAT)
             .extent(Extent3D { width: change.width, height: change.height, depth: 1 })
             .mip_levels(1)
             .array_layers(1)
@@ -921,7 +946,8 @@ impl PlannedResource {
             .tiling(ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED);
         // SAFETY: ResourceDelta::check validated the extent and payload for this live device.
-        let image = unsafe { device.create_image(&info, None) }?;
+        let image = unsafe { device.create_image(&info, None) }
+            .map_err(VulkanError::from_vk)?;
         // SAFETY: this unbound image belongs to the device and is live through the query.
         let requirements = unsafe { device.get_image_memory_requirements(image) };
         Ok(Self {
@@ -941,7 +967,8 @@ impl PlannedResource {
         let info: vk::BufferCreateInfo<'_> = Default::default();
         let info = info.size(size).usage(usage);
         // SAFETY: size is nonzero, usage includes TRANSFER_DST and the device is live.
-        let buffer = unsafe { device.create_buffer(&info, None) }?;
+        let buffer = unsafe { device.create_buffer(&info, None) }
+            .map_err(VulkanError::from_vk)?;
         // SAFETY: this unbound buffer belongs to the device and is live through the query.
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
         Ok(Self {
@@ -1164,7 +1191,7 @@ impl Allocator {
         let batch = &mut self.pending[batch_index];
         if let Some(fence) = batch.fence {
             // SAFETY: the submitting slot owns the fence until completion is latched.
-            if !unsafe { self.device.get_fence_status(fence) }? {
+            if !unsafe { self.device.get_fence_status(fence) }.map_err(VulkanError::from_vk)? {
                 return Ok(None);
             }
         }
@@ -1180,6 +1207,8 @@ impl Allocator {
 }
 
 // graphics/crates/vulkan/infrastructure/src/vk/pipeline.rs
+use crate::constants::formats::{VERTEX_FLOAT2, VERTEX_FLOAT4};
+
 // ash's pipeline-state constants this file names.
 type ShaderStageFlags = vk::ShaderStageFlags;
 type PrimitiveTopology = vk::PrimitiveTopology;
@@ -1393,7 +1422,7 @@ impl GraphicsPipelineBuilder {
         // create info points at outlives this call.
         let created = unsafe { device.create_graphics_pipelines(cache, &[info], None) };
         let handle = created
-            .map_err(|(_, result)| VulkanError::from(result))?
+            .map_err(|(_, result)| VulkanError::from_vk(result))?
             .into_iter()
             .next()
             .ok_or(VulkanError::Pipeline)?;
@@ -1413,7 +1442,8 @@ impl<'a> StageModule<'a> {
         let info: vk::ShaderModuleCreateInfo<'_> = Default::default();
         let info = info.code(&words);
         // SAFETY: the device is live and `words` is whole SPIR-V that outlives the call.
-        let handle = unsafe { device.create_shader_module(&info, None) }?;
+        let handle = unsafe { device.create_shader_module(&info, None) }
+            .map_err(VulkanError::from_vk)?;
         Ok(Self { device, handle })
     }
 }
@@ -1461,8 +1491,8 @@ fn vertex_attributes() -> Result<[vk::VertexInputAttributeDescription; 3], Vulka
     let [position, colour, uv] = Vertex::ATTRIBUTES.map(|(location, offset, components)| {
         let offset = u32::try_from(offset).map_err(|_| VulkanError::Pipeline)?;
         let format = match components {
-            2 => vk::Format::R32G32_SFLOAT,
-            4 => vk::Format::R32G32B32A32_SFLOAT,
+            2 => VERTEX_FLOAT2,
+            4 => VERTEX_FLOAT4,
             _ => return Err(VulkanError::Pipeline),
         };
         let described: vk::VertexInputAttributeDescription = Default::default();
@@ -1499,7 +1529,8 @@ impl DebugMessenger {
         let info = messenger_create_info();
         // SAFETY: the instance was created with VK_EXT_debug_utils enabled and outlives the
         // messenger, which the instance owner destroys first.
-        let handle = unsafe { loader.create_debug_utils_messenger(&info, None) }?;
+        let handle = unsafe { loader.create_debug_utils_messenger(&info, None) }
+            .map_err(VulkanError::from_vk)?;
         Ok(Self { loader, handle })
     }
 }
@@ -1523,7 +1554,8 @@ pub(crate) fn push_validation_layers(
     extensions: &mut Vec<&'static CStr>,
 ) -> Result<bool, VulkanError> {
     // SAFETY: entry is a live loaded Vulkan entry point.
-    let available = unsafe { entry.enumerate_instance_layer_properties() }?;
+    let available = unsafe { entry.enumerate_instance_layer_properties() }
+        .map_err(VulkanError::from_vk)?;
     let present = available
         .iter()
         .any(|layer| layer.layer_name_as_c_str() == Ok(VALIDATION_LAYER_NAME));
@@ -1557,7 +1589,8 @@ pub(crate) fn create_instance_with_validation(
     }
     // SAFETY: app_info (configured with ash::vk::API_VERSION_1_1), the name arrays and `chained`
     // outlive create_instance, and entry outlives the returned Instance.
-    let instance = unsafe { entry.create_instance(&create_info, None) }?;
+    let instance = unsafe { entry.create_instance(&create_info, None) }
+        .map_err(VulkanError::from_vk)?;
     if !debug_utils {
         return Ok((instance, None));
     }
@@ -1586,7 +1619,8 @@ pub(crate) fn messenger_create_info() -> vk::DebugUtilsMessengerCreateInfoEXT<'s
     .pfn_user_callback(Some(debug_callback))
 }
 
-/// Logs one message with its severity; the text names objects and carries no renderer data.
+/// Log the numeric validation ID and renderer-assigned resource names only. Layer message
+/// text can contain application data even when every object has a fixed role name.
 #[cfg(feature = "debug-validation")]
 unsafe extern "system" fn debug_callback(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
@@ -1597,15 +1631,29 @@ unsafe extern "system" fn debug_callback(
     // The return is vk::Bool32 (a u32): FALSE, so the call that raised the message proceeds.
     // SAFETY: the layer passes null or callback data valid for the duration of this call.
     let data = unsafe { data.as_ref() };
-    // SAFETY: the data's message pointer is null or a NUL-terminated string the layer owns for
-    // the duration of this call.
-    let message = data.and_then(|data| unsafe { data.message_as_c_str() });
-    let text = message.map(CStr::to_string_lossy).unwrap_or_default();
-    if severity.contains(DebugUtilsMessageSeverityFlagsEXT::ERROR) {
-        log::error!("vulkan validation: {text}");
-    } else {
-        log::warn!("vulkan validation: {text}");
+    let id = data.map_or(0, |data| data.message_id_number);
+    let mut names = Vec::new();
+    if let Some(data) = data.filter(|d| d.object_count != 0 && !d.p_objects.is_null()) {
+        let count = usize::try_from(data.object_count).unwrap_or_default();
+        // SAFETY: Vulkan supplies object_count contiguous entries valid until callback return.
+        let objects = unsafe { std::slice::from_raw_parts(data.p_objects, count) };
+        for object in objects {
+            // SAFETY: each name is null or a NUL-terminated string valid for this callback.
+            let Some(name) = (unsafe { object.object_name_as_c_str() }) else { continue };
+            let Ok(name) = name.to_str() else { continue };
+            if !name.is_empty() && name.len() < vk::MAX_DESCRIPTION_SIZE
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                names.push(name);
+            }
+        }
     }
+    let level = if severity.contains(DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        log::Level::Error
+    } else {
+        log::Level::Warn
+    };
+    log::log!(level, "vulkan validation id={id} objects={names:?}");
     vk::FALSE
 }
 '''
@@ -1613,6 +1661,7 @@ unsafe extern "system" fn debug_callback(
 [quick_check]
 check = """
 Do RAII owners and debug messenger rollback both route destruction through vk/teardown.rs?
+Does each validation log preserve severity, numeric ID and safe object names without raw text?
 Does every unsafe block have one SAFETY line?
 Is the destruction order written once?
 Does Drop retry only unresolved waits and leak potentially in-flight handles on non-loss failure?
