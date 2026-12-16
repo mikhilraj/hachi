@@ -78,7 +78,7 @@ Properties:
   pipeline cache and the committed SPIR-V.
 - buffers: the frame's held GPU resources (FrameBuffers), written by the allocator's upload
   sink and read by every recording.
-- frame_stats: the last frame's timings.
+- frame_stats: the latest timings and the unreported drop count.
 
 Invariants:
 Fields drop in declaration order, so every child GPU object goes before the device and the device
@@ -107,7 +107,7 @@ Related_tickets: N/A
 */
 /// The Vulkan implementation of the graphics-domain Renderer port.
 pub struct VulkanRenderer {
-    frame_stats: FrameStats,
+    frame_stats: std::cell::Cell<FrameStats>,
     shaders: ShaderTable,
     recorder: CommandRecorder,
     cache: PipelineCache,
@@ -179,6 +179,9 @@ impl VulkanRenderer {
         let old = self.retire_target()?;
         self.swapchain = self.device.create_swapchain(self.wanted_size, old)
             .inspect_err(|error| self.latch_device_loss(error))?;
+        if let Some(target) = &self.swapchain {
+            self.recorder.select_target(target);
+        }
         self.deferred_loss = None;
         Ok(())
     }
@@ -200,6 +203,10 @@ impl VulkanRenderer {
         suboptimal: bool,
         presented: Result<bool, VulkanError>,
     ) -> FrameStatus {
+        // Submitted alone cannot distinguish a failed present from a suboptimal success.
+        if presented.is_err() {
+            self.frame_stats.get_mut().record_drop();
+        }
         match presented {
             Ok(false) if !suboptimal => return FrameStatus::Presented,
             Ok(_) | Err(VulkanError::Swapchain) => {
@@ -213,6 +220,31 @@ impl VulkanRenderer {
             }
         }
         FrameStatus::Submitted
+    }
+
+    fn try_render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, VulkanError> {
+        self.check_device()?;
+        if let Some(loss) = self.deferred_loss {
+            return Ok(loss);
+        }
+        if self.swapchain.is_none() {
+            return Ok(FrameStatus::Skipped);
+        }
+        let status = match self.render_frame(frame) {
+            Ok(status) => status,
+            Err(VulkanError::DeviceLost) => FrameStatus::DeviceLost,
+            Err(error) => return Err(error),
+        };
+        match status {
+            FrameStatus::DeviceLost => self.latch_device_loss(&VulkanError::DeviceLost),
+            FrameStatus::SurfaceLost if self.deferred_loss.is_none() => {
+                if let Err(VulkanError::DeviceLost) = self.retire_target() {
+                    return Ok(FrameStatus::DeviceLost);
+                }
+            }
+            _ => {}
+        }
+        Ok(status)
     }
 }
 
@@ -267,28 +299,11 @@ impl Renderer for VulkanRenderer {
         Ok(())
     }
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
-        self.check_device()?;
-        if let Some(loss) = self.deferred_loss {
-            return Ok(loss);
+        let result = self.try_render(frame);
+        if !frame.idle && !matches!(result, Ok(FrameStatus::Presented | FrameStatus::Submitted)) {
+            self.frame_stats.get_mut().record_drop();
         }
-        if self.swapchain.is_none() {
-            return Ok(FrameStatus::Skipped);
-        }
-        let status = match self.render_frame(frame) {
-            Ok(status) => status,
-            Err(VulkanError::DeviceLost) => FrameStatus::DeviceLost,
-            Err(error) => return Err(error),
-        };
-        match status {
-            FrameStatus::DeviceLost => self.latch_device_loss(&VulkanError::DeviceLost),
-            FrameStatus::SurfaceLost if self.deferred_loss.is_none() => {
-                if let Err(VulkanError::DeviceLost) = self.retire_target() {
-                    return Ok(FrameStatus::DeviceLost);
-                }
-            }
-            _ => {}
-        }
-        Ok(status)
+        result
     }
     fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error> {
         self.check_device()?;
@@ -300,7 +315,7 @@ impl Renderer for VulkanRenderer {
         self.allocator.poll(id)
             .inspect_err(|error| self.latch_device_loss(error))
     }
-    fn frame_stats(&self) -> FrameStats { self.frame_stats }
+    fn frame_stats(&self) -> FrameStats { FrameStats::take_report(&self.frame_stats) }
 }
 
 '''
@@ -422,6 +437,8 @@ Is from_raw the one pub unsafe fn with a # Safety section?
 Does renderer drop release both layout collections after the pipelines on idle or device loss?
 After an unresolved final wait, does each SurfaceOwner still have a strong reference alongside
 the device, window, instance and loader? Are all released on idle or confirmed device loss?
+Does changing format across replacement or parking evict only graphics pipelines and rebuild
+them on the next upload even with an empty pipeline delta?
 Do rejected plans leave both delivery prefixes and the published pipelines untouched?
 Does a deferred device loss block resize, dispatch and polling without hiding its status?
 Can upload, compute or polling first detect device loss and preserve it for render without a target?

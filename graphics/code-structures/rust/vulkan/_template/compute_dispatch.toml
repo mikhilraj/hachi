@@ -56,6 +56,7 @@ use std::sync::Arc;
 
 use crate::constants::formats::INDEX_FORMAT;
 use crate::vk::device::DeviceOwner;
+use crate::vk::swapchain::Swapchain;
 
 // ash's recording constants this file names.
 type DescriptorType = vk::DescriptorType;
@@ -753,6 +754,7 @@ impl PreparedWork<'_> {
 pub(crate) struct CommandRecorder {
     device: Arc<DeviceOwner>,
     pub(crate) pipelines: Pipelines,
+    attachment_format: Option<vk::Format>,
     layouts: Layouts,
 }
 
@@ -761,12 +763,27 @@ impl CommandRecorder {
         Ok(Self {
             device: Arc::clone(device),
             pipelines: Pipelines::default(),
+            attachment_format: None,
             layouts: Layouts::create(device)?,
         })
     }
 
-    /// Resolve first-use kinds through the cache outside render. The cache returns a live
-    /// handle only after successful creation. A failed lookup never publishes a partial index.
+    /// Called after retirement, including on the first usable resize. Keep the last format
+    /// while parked so a later replacement cannot inherit incompatible graphics pipelines.
+    pub(crate) fn select_target(&mut self, target: &Swapchain) {
+        self.select_format(target.format);
+    }
+
+    /// Offscreen render passes select their colour format here too.
+    pub(super) fn select_format(&mut self, format: vk::Format) {
+        if self.attachment_format != Some(format) {
+            self.pipelines.0.retain(|entry| matches!(entry.kind(), PipelineKind::Compute(_)));
+            self.attachment_format = Some(format);
+        }
+    }
+
+    /// Rebuild evicted kinds from actual draws even after their first-use delta was submitted.
+    /// The driver cache supplies compilation data, never a published pipeline handle.
     pub(crate) fn prospective_pipelines(
         &self,
         cache: &PipelineCache,
@@ -774,9 +791,10 @@ impl CommandRecorder {
         frame: &FrameOutput<'_>,
     ) -> Result<Pipelines, VulkanError> {
         let mut ready = self.pipelines.clone();
-        for &kind in frame.resources.pipelines {
+        let draws = frame.draw_list.commands.iter().map(|command| command.pipeline);
+        for kind in frame.resources.pipelines.iter().copied().chain(draws) {
             if ready.get(kind).is_err() {
-                match cache.pipeline_for(kind, shaders) {
+                match cache.pipeline_for(kind, shaders, &self.layouts, self.attachment_format) {
                     Ok(pipeline) => ready.0.push(std::sync::Arc::new(pipeline)),
                     Err(error) => return Err(ready.rollback(error)),
                 }

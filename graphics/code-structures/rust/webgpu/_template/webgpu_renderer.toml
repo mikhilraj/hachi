@@ -69,7 +69,7 @@ Properties:
 - `pipelines` (Pipelines) caches render and compute pipelines by kind.
 - `buffers` (FrameBuffers) owns buffers, textures and pending copies.
 - `readbacks` (Readbacks) tracks outstanding staging buffers.
-- `stats` (FrameStats) holds the last frame's timings.
+- `stats` holds the latest timings and the unreported drop count.
 - `lost` (DeviceLoss) records terminal loss and owns the separate uncaptured error handler.
 
 Invariants:
@@ -97,7 +97,7 @@ pub struct WebGpuRenderer {
     pipelines: Pipelines,
     buffers: FrameBuffers,
     readbacks: Readbacks,
-    stats: FrameStats,
+    stats: std::cell::Cell<FrameStats>,
     lost: DeviceLoss,
 }
 
@@ -134,7 +134,7 @@ impl WebGpuRenderer {
             pipelines: Pipelines::default(),
             buffers: FrameBuffers::default(),
             readbacks: Readbacks::default(),
-            stats: FrameStats::default(),
+            stats: std::cell::Cell::default(),
             lost,
         })
     }
@@ -225,6 +225,19 @@ impl WebGpuRenderer {
         self.readbacks.publish(staged);
         Ok(())
     }
+
+    fn try_render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, WebGpuError> {
+        // A loss is terminal: every frame after it reports it, idle or not.
+        if self.lost.happened() { return Ok(FrameStatus::DeviceLost); }
+        // An idle frame skips; a presentation target recreated at the same size is not idle,
+        // because the session calls Engine::invalidate_surface when it rebuilds the canvas.
+        if frame.idle { return Ok(FrameStatus::Skipped); }
+        let canvas = self.canvas.as_ref().ok_or(WebGpuError::Canvas)?;
+        let Some(target) = canvas.target()? else { return Ok(FrameStatus::Skipped) };
+        // Presented only once the frame's compute passes and draws are encoded and submitted.
+        self.encode(frame.work, Some((frame.draw_list, &target)))?;
+        Ok(FrameStatus::Presented)
+    }
 }
 
 impl Renderer for WebGpuRenderer {
@@ -271,16 +284,11 @@ impl Renderer for WebGpuRenderer {
     }
 
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
-        // A loss is terminal: every frame after it reports it, idle or not.
-        if self.lost.happened() { return Ok(FrameStatus::DeviceLost); }
-        // An idle frame skips; a presentation target recreated at the same size is not idle,
-        // because the session calls Engine::invalidate_surface when it rebuilds the canvas.
-        if frame.idle { return Ok(FrameStatus::Skipped); }
-        let canvas = self.canvas.as_ref().ok_or(WebGpuError::Canvas)?;
-        let Some(target) = canvas.target()? else { return Ok(FrameStatus::Skipped) };
-        // Presented only once the frame's compute passes and draws are encoded and submitted.
-        self.encode(frame.work, Some((frame.draw_list, &target)))?;
-        Ok(FrameStatus::Presented)
+        let result = self.try_render(frame);
+        if !frame.idle && !matches!(result, Ok(FrameStatus::Presented | FrameStatus::Submitted)) {
+            self.stats.get_mut().record_drop();
+        }
+        result
     }
 
     fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error> {
@@ -292,7 +300,7 @@ impl Renderer for WebGpuRenderer {
         self.readbacks.poll(id)
     }
 
-    fn frame_stats(&self) -> FrameStats { self.stats }
+    fn frame_stats(&self) -> FrameStats { FrameStats::take_report(&self.stats) }
 }
 '''
 
@@ -401,7 +409,7 @@ pub struct RenderTarget {
 
 impl Canvas {
     /// The default canvas view is unorm. The presentation shader supplies the sRGB encoding
-    /// and premultiplies in that space. COPY_SRC allows golden readback after the resolve.
+    /// and premultiplies in that space. Goldens resolve the scene separately before this step.
     pub fn configure(
         gpu: &web_sys::Gpu,
         device: &web_sys::GpuDevice,
@@ -485,6 +493,25 @@ impl Canvas {
         Some(SurfaceSize { width, height, rotation: SurfaceRotation::Identity })
     }
 
+    /// Substitute a single-sample sRGB texture for the display target in golden tests.
+    /// Use the same scene pass and copy the resulting target.canvas with copyTextureToBuffer.
+    #[cfg(test)]
+    pub(crate) fn golden_target(
+        &self,
+        device: &web_sys::GpuDevice,
+    ) -> Result<RenderTarget, WebGpuError> {
+        let samples = self.msaa.as_ref().ok_or(WebGpuError::Canvas)?;
+        let (width, height) = (self.canvas.width(), self.canvas.height());
+        let extent: [js_sys::Number; 2] = [width.into(), height.into()];
+        let usage = web_sys::gpu_texture_usage::RENDER_ATTACHMENT
+            | web_sys::gpu_texture_usage::COPY_SRC;
+        let format = web_sys::GpuTextureFormat::Rgba8unormSrgb;
+        let descriptor = GpuTextureDescriptor::new(format, &extent, usage);
+        let canvas = device.create_texture(&descriptor).map_err(|_| WebGpuError::Canvas)?;
+        let present = presentation_pipeline(device, format)?;
+        Ok(RenderTarget { samples: samples.clone(), canvas, present, width, height })
+    }
+
     /// This frame's target, or None while the canvas has no pixels.
     pub fn target(&self) -> Result<Option<RenderTarget>, WebGpuError> {
         let Some(samples) = &self.msaa else { return Ok(None) };
@@ -530,8 +557,7 @@ type JsNullable<T> = js_sys::JsNullable<T>;
 /// One vertex for each corner in the full-screen triangle in present.wgsl.
 const PRESENT_TRIANGLE_VERTICES: u32 = 3;
 
-/// Canvas-only conversion after all scene draws. No vertex buffer, blending, automatic sRGB
-/// encoding or multisampling on the destination. The source is the stored MSAA attachment.
+/// Resolve without blending. Only the golden target performs automatic sRGB encoding.
 pub(super) fn presentation_pipeline(
     device: &web_sys::GpuDevice,
     preferred: web_sys::GpuTextureFormat,
@@ -542,7 +568,11 @@ pub(super) fn presentation_pipeline(
     vertex.set_entry_point("vs_main");
     let target = GpuColorTargetState::new(preferred);
     let fragment = GpuFragmentState::new(&module, &[JsNullable::wrap(target)]);
-    fragment.set_entry_point("fs_main");
+    let entry = match preferred {
+        web_sys::GpuTextureFormat::Rgba8unormSrgb => "fs_golden",
+        _ => "fs_main",
+    };
+    fragment.set_entry_point(entry);
     let primitive = GpuPrimitiveState::new();
     primitive.set_topology(GpuPrimitiveTopology::TriangleList);
     let descriptor = GpuRenderPipelineDescriptor::new_with_gpu_auto_layout_mode(
@@ -1557,27 +1587,34 @@ fn stage(
 /// was destroyed on purpose), so an idle worker that requests no frame still learns of the loss
 /// and starts its one recreation.
 pub struct DeviceLoss {
-    lost: std::rc::Rc<std::cell::Cell<bool>>,
+    state: std::rc::Rc<LossState>,
     device: web_sys::GpuDevice,
     on_error: UncapturedErrorHandler,
 }
 
+struct LossState {
+    lost: std::cell::Cell<bool>,
+    on_lost: Option<js_sys::Function>,
+}
+
 impl DeviceLoss {
-    /// Only device.lost sets the terminal flag. Its promise retains just the flag and callback.
+    /// The watcher owns the only strong reference. Failed creation and session disposal drop
+    /// it, releasing the worker callback even if the promise never settles.
     pub fn watch(device: &web_sys::GpuDevice, on_lost: Option<js_sys::Function>) -> Self {
         let watched = Self {
-            lost: std::rc::Rc::default(),
+            state: std::rc::Rc::new(LossState { lost: std::cell::Cell::new(false), on_lost }),
             device: device.clone(),
             on_error: UncapturedErrorHandler::new(report_uncaptured),
         };
         device.set_onuncapturederror(Some(watched.on_error.as_ref().unchecked_ref()));
-        let state = watched.lost.clone();
+        let state = std::rc::Rc::downgrade(&watched.state);
         let lost = device.lost();
         wasm_bindgen_futures::spawn_local(async move {
             let info = Into::<wasm_bindgen_futures::JsFuture<_>>::into(lost).await;
-            state.set(true);
+            let Some(state) = state.upgrade() else { return };
+            state.lost.set(true);
             let destroyed = info.is_ok_and(|info| info.reason() == GpuDeviceLostReason::Destroyed);
-            if let (false, Some(callback)) = (destroyed, on_lost) {
+            if let (false, Some(callback)) = (destroyed, &state.on_lost) {
                 // The worker's handler only schedules its recreation; a throw there is its own.
                 let _ = callback.call0(&JsValue::NULL);
             }
@@ -1587,7 +1624,7 @@ impl DeviceLoss {
 
     /// Whether the device has been lost.
     pub fn happened(&self) -> bool {
-        self.lost.get()
+        self.state.lost.get()
     }
 }
 
@@ -1663,13 +1700,14 @@ presentation_shader_example = '''
 // Entry Points:
 // - vs_main: full-screen triangle.
 // - fs_main: linear resolve and premultiplied sRGB encoding.
+// - fs_golden: linear resolve for automatic sRGB encoding of premultiplied RGB.
 //
 // Bindings:
 // - group 0, binding 0: multisampled sRGB scene texture, read.
 //
 // Inputs & Outputs:
 // vertex_index selects a triangle corner. Fragment position selects a physical pixel.
-// Location 0 writes premultiplied sRGB vec4f to the preferred unorm canvas format.
+// Location 0 writes canvas colour to unorm or premultiplied linear RGBA to the sRGB test target.
 //
 // Portability: WebGPU presentation only. No optional features.
 //
@@ -1704,15 +1742,26 @@ fn canvas_colour(linear: vec4f) -> vec4f {
     return vec4f(clamp(encoded, vec3f(0.0), vec3f(1.0)) * alpha, alpha);
 }
 
-// Fragment entry point: textureLoad decodes the sRGB samples to premultiplied linear RGBA.
-@fragment
-fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+// textureLoad decodes the sRGB samples to premultiplied linear RGBA.
+fn resolve_scene(pixel: vec4f) -> vec4f {
     let count = textureNumSamples(scene);
     var sum = vec4f(0.0);
     for (var i = 0u; i < count; i++) {
         sum += textureLoad(scene, vec2i(pixel.xy), i);
     }
-    return canvas_colour(sum / f32(count));
+    return sum / f32(count);
+}
+
+// Fragment entry point for the browser compositor.
+@fragment
+fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    return canvas_colour(resolve_scene(pixel));
+}
+
+// Fragment entry point for RGBA8-sRGB readback. The attachment encodes RGB once, as in Vulkan.
+@fragment
+fn fs_golden(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    return resolve_scene(pixel);
 }
 '''
 
@@ -1738,7 +1787,9 @@ Does a retry skip both delivered prefixes and write only appended buffers and te
 Does a job of no workgroups record its zero-fills and no bind group or dispatch?
 Are readbacks published only after the submit? Does rejection immediately destroy the staging
 buffer and release its bytes while preserving one error in the id's submission order?
+Does golden_target encode premultiplied linear RGB once, matching the Vulkan golden bytes?
 Is device.lost watched from device creation and reported even while idle?
+After failed configuration or disposal, does a late device.lost resolution skip recovery?
 Does uncapturederror send a typed worker error and log only the category without triggering loss?
 Does offline shader validation enforce the default maxInterStageShaderVariables 16 and the
 location-0 vec4<f32> fragment output required by this target and blend?

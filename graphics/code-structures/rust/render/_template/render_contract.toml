@@ -128,7 +128,8 @@ pub trait Renderer {
     /// A readback's bytes once its copy has landed, None before. Never wait, even on loss.
     /// Latch device loss and detach the target without running blocking teardown.
     fn poll_readback(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, Self::Error>;
-    /// The last frame's timings, each None where the backend cannot measure it.
+    /// Preserve the latest timings and drain the count of non-idle render attempts that
+    /// skipped or failed presentation. A successful suboptimal present still displayed a frame.
     fn frame_stats(&self) -> FrameStats;
 }
 
@@ -423,6 +424,30 @@ pub struct FrameStats {
     pub compute_ns: Option<u64>,
     /// The frames dropped since the previous report.
     pub dropped: u32,
+}
+
+impl FrameStats {
+    /// Record a missed presentation once, even when a later call reports deferred loss.
+    pub fn record_drop(&mut self) {
+        self.dropped = self.dropped.saturating_add(1);
+    }
+
+    /// The render thread is the sole reader and writer. Only the counter is consumed.
+    pub fn take_report(stats: &std::cell::Cell<Self>) -> Self {
+        let report = stats.get();
+        stats.set(Self { dropped: 0, ..report });
+        report
+    }
+}
+
+#[test]
+fn reporting_drains_drops_and_preserves_timings() {
+    let mut stats = std::cell::Cell::new(FrameStats { cpu_ns: Some(42), ..Default::default() });
+    stats.get_mut().record_drop();
+    stats.get_mut().record_drop();
+    assert_eq!(FrameStats::take_report(&stats).dropped, 2);
+    let next = FrameStats::take_report(&stats);
+    assert_eq!((next.cpu_ns, next.dropped), (Some(42), 0));
 }
 
 /// The closed set of pipelines a renderer creates: one render or compute family per variant.
