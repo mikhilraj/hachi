@@ -260,54 +260,115 @@ fn change_list(
     Ok((prefix.into(), data, filters))
 }
 
-// Git paths are literal, slash-delimited names. Inspect each entry through
-// its parent handle, including when a deleted parent is now a symlink.
-fn hash_live_path(root: &Dir, path: &str, digest: &mut Sha256) -> Result<()> {
-    let mut dir = root.try_clone()?;
-    let mut parts = path.trim_end_matches('/').split('/').peekable();
-    while let Some(name) = parts.next() {
-        check_cancelled()?;
-        match dir.kind(name)? {
-            Some(EntryKind::Dir) if parts.peek().is_some() => {
-                if let Some(child) = dir.open_dir(name)? {
-                    dir = child;
-                    continue;
-                }
-                digest.update(b"missing");
+#[derive(Default)]
+struct LiveFiles {
+    budget: checks::HashBudget,
+    opaque_paths: bool,
+}
+
+impl LiveFiles {
+    // Git paths are literal, slash-delimited names. Inspect each entry through
+    // its parent handle, including when a deleted parent is now a symlink.
+    fn hash_live_path(
+        &mut self,
+        root: &Dir,
+        path: &str,
+        digest: &mut Sha256,
+    ) -> Result<Option<Dir>> {
+        let mut dir = root.try_clone()?;
+        let mut parts = path.trim_end_matches('/').split('/').peekable();
+        while let Some(name) = parts.next() {
+            check_cancelled()?;
+            if dir::component_problem(name).is_some() {
+                // The change list and index still contain the literal Git name.
+                self.opaque_paths = true;
+                digest.update(b"opaque");
+                digest.update(Sha256::digest(path.as_bytes()));
+                break;
             }
-            Some(EntryKind::File) if parts.peek().is_none() => {
-                let (file, len) = dir
-                    .open_file(name)?
-                    .ok_or_else(|| HachiError::Git("file changed during inspection".into()))?;
-                let path = dir.path().join(name);
-                digest.update(b"file");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    let meta = file.metadata().map_err(|e| HachiError::io(&path, e))?;
-                    // Git uses the owner's execute bit to distinguish 100755 from 100644.
-                    digest.update([u8::from(meta.mode() & 0o100 != 0)]);
+            match dir.kind(name)? {
+                Some(EntryKind::Dir) if parts.peek().is_some() => {
+                    if let Some(child) = dir.open_dir(name)? {
+                        dir = child;
+                        continue;
+                    }
+                    digest.update(b"missing");
                 }
-                digest.update(checks::file_digest(file, len, &path)?);
-            }
-            Some(EntryKind::Symlink) => {
-                let target = dir.read_link(name)?;
-                digest.update(b"symlink");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::ffi::OsStrExt;
-                    digest.update(Sha256::digest(target.as_bytes()));
+                Some(EntryKind::File) if parts.peek().is_none() => {
+                    let (file, len) = dir
+                        .open_file(name)?
+                        .ok_or_else(|| HachiError::Git("file changed during inspection".into()))?;
+                    let path = dir.path().join(name);
+                    digest.update(b"file");
+                    digest.update(self.budget.file_digest(file, len, &path)?);
                 }
-                #[cfg(not(unix))]
-                digest.update(Sha256::digest(target.to_string_lossy().as_bytes()));
+                Some(EntryKind::Symlink) => {
+                    let target = dir.read_link(name)?;
+                    digest.update(b"symlink");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::ffi::OsStrExt;
+                        digest.update(Sha256::digest(target.as_bytes()));
+                    }
+                    #[cfg(not(unix))]
+                    digest.update(Sha256::digest(target.to_string_lossy().as_bytes()));
+                }
+                Some(EntryKind::Dir) => {
+                    digest.update(b"directory");
+                    return dir.open_dir(name);
+                }
+                Some(EntryKind::Other) => digest.update(b"special"),
+                _ => digest.update(b"missing"),
             }
-            Some(EntryKind::Dir) => digest.update(b"directory"),
-            Some(EntryKind::Other) => digest.update(b"special"),
-            _ => digest.update(b"missing"),
+            break;
         }
-        break;
+        Ok(None)
     }
-    Ok(())
+
+    fn hash_changes(
+        &mut self,
+        root: &Dir,
+        changes: &[Change<'_>],
+        filters: &BTreeSet<String>,
+        digest: &mut Sha256,
+        include_nested: bool,
+    ) -> Result<()> {
+        let mut tracked = BTreeSet::new();
+        for change in changes {
+            check_cancelled()?;
+            for path in std::iter::once(change.path).chain(change.old_path) {
+                if change.status != "??" {
+                    tracked.insert(path);
+                }
+                if let Some(child) = self.hash_live_path(root, path, digest)?
+                    && include_nested
+                    && matches!(child.kind(".git")?, Some(EntryKind::Dir | EntryKind::File))
+                {
+                    // Keep the checkout identity even if status exceeds the capture limit.
+                    let mut nested = Sha256::new();
+                    match self.hash_nested(&child, &mut nested) {
+                        Ok(()) => {}
+                        Err(HachiError::Git(_)) => nested.update(b"git-unavailable"),
+                        Err(e) => return Err(e),
+                    }
+                    digest.update(nested.finalize());
+                }
+            }
+        }
+        hash_index(root.path(), &tracked, filters, digest)
+    }
+
+    fn hash_nested(&mut self, root: &Dir, digest: &mut Sha256) -> Result<()> {
+        let head = git(root.path(), RESOLVE_HEAD, &BTreeSet::new())?;
+        digest.update(head);
+        // Discover this checkout's own filters before running bounded porcelain status.
+        let (prefix, data, filters) = change_list(root.path(), None, true)?;
+        digest.update(Sha256::digest(&data));
+        // Repeated edits can leave porcelain unchanged. Include the inner files
+        // under the same budget, without starting Git recursively in more trees.
+        let changes = parse(&data, &prefix, false)?;
+        self.hash_changes(root, &changes, &filters, digest, false)
+    }
 }
 
 // The index can change independently of both HEAD and the working file.
@@ -341,7 +402,7 @@ pub(super) fn inspect(
     arch: &ArchGraph,
     root: &Dir,
     base: Option<&str>,
-) -> Result<(usize, bool, [u8; 32])> {
+) -> Result<checks::DiffInspection> {
     let repo = root.path();
     let empty = BTreeSet::new();
     let head = git(repo, RESOLVE_HEAD, &empty)?;
@@ -370,29 +431,24 @@ pub(super) fn inspect(
     digest.update(base_oid);
     digest.update([0]);
     digest.update(Sha256::digest(&data));
-    let mut tracked = BTreeSet::new();
+    let mut files = LiveFiles::default();
+    files.hash_changes(root, &changes, &filters, &mut digest, true)?;
     let mut review = review::Review::default();
     let mut clean = true;
     for change in &changes {
         check_cancelled()?;
         clean &= !matches!(change.status, "AA" | "DD") && !change.status.contains('U');
-        hash_live_path(root, change.path, &mut digest)?;
-        if change.status != "??" {
-            tracked.insert(change.path);
-        }
         review.add(arch, change.path, change.status.contains('D'));
         if let Some(old) = change.old_path {
-            hash_live_path(root, old, &mut digest)?;
-            tracked.insert(old);
             review.add(arch, old, change.status.contains('R'));
         }
     }
-    hash_index(repo, &tracked, &filters, &mut digest)?;
-    Ok((
-        changes.len(),
-        clean && !review.has_errors(arch),
-        digest.finalize().into(),
-    ))
+    Ok(checks::DiffInspection {
+        count: changes.len(),
+        ok: clean && !review.has_errors(arch),
+        digest: digest.finalize().into(),
+        opaque_paths: files.opaque_paths,
+    })
 }
 
 impl GraphCache {

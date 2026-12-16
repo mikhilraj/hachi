@@ -598,6 +598,9 @@ impl McpServer {
                 jsonrpc_ok(id, result)
             }
             Err(ToolCallError::Protocol(msg)) => jsonrpc_error(id, -32602, &msg),
+            Err(ToolCallError::InvalidParams(msg)) if name.starts_with("hachi_workflow_") => {
+                jsonrpc_error(id, -32602, &msg)
+            }
             Err(ToolCallError::InvalidParams(msg)) => self.known_tool_validation_error(id, msg),
             Err(ToolCallError::Internal(msg)) => jsonrpc_error(id, -32603, &msg),
             Err(ToolCallError::ToolError(HachiError::Cancelled)) => return None,

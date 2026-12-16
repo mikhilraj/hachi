@@ -192,7 +192,7 @@ struct Evidence {
     active: bool,
     report: Inspection,
     scope_ok: bool,
-    changes: Option<usize>,
+    diff_summary: Option<String>,
 }
 
 impl Spec {
@@ -218,7 +218,7 @@ impl Spec {
             scope_ok: active && (self.module.is_none() || report.module_found),
             report,
             file_digest: None,
-            changes: None,
+            diff_summary: None,
         };
         if let Some(path) = &self.artifact {
             let (digest, ok) = arch.inspect_artifact(&self.repo, path)?;
@@ -227,10 +227,14 @@ impl Spec {
         }
         if self.scope == "diff" {
             match arch.inspect_diff(&root, self.base.as_deref()) {
-                Ok((count, ok, digest)) => {
-                    live.changes = Some(count);
-                    live.file_digest = Some(digest);
-                    live.scope_ok &= ok;
+                Ok(diff) => {
+                    let mut summary = format!("{} changed paths", diff.count);
+                    if diff.opaque_paths {
+                        summary.push_str(". Git names and index entries only for nonportable paths. Local edits there may go undetected.");
+                    }
+                    live.diff_summary = Some(summary);
+                    live.file_digest = Some(diff.digest);
+                    live.scope_ok &= diff.ok;
                 }
                 Err(HachiError::Git(_)) => live.scope_ok = false,
                 Err(e) => return Err(e),
@@ -416,7 +420,8 @@ impl Session {
         answer: Option<&Value>,
     ) -> Call<()> {
         let refresh = event == "refresh";
-        if self.state == State::Stale && !refresh {
+        if !refresh && (self.state == State::Stale || spec.base != self.spec.base) {
+            self.state = State::Stale;
             return Ok(());
         }
         let live = match spec.read(graphs) {
@@ -430,11 +435,10 @@ impl Session {
                 return Ok(());
             }
         };
-        let changed_base = spec.scope == "diff" && spec.base != self.spec.base;
         if !refresh
             && (live.snapshot != self.live.snapshot
                 || live.fingerprint != self.live.fingerprint
-                || (!changed_base && live.file_digest != self.live.file_digest))
+                || live.file_digest != self.live.file_digest)
         {
             self.state = State::Stale;
             return Ok(());
@@ -442,13 +446,13 @@ impl Session {
         if answer.is_some() && (!live.active || self.answer.is_some()) {
             return Err(invalid("blank is not open"));
         }
-        if refresh || changed_base {
+        if refresh {
             self.tools.clear();
             self.removed = !live.active && self.answer.take().is_some();
         }
         self.live = live;
         self.spec = spec;
-        if event == "status" && !changed_base {
+        if event == "status" {
             return Ok(());
         }
         if let Some(value) = answer {
@@ -531,10 +535,10 @@ impl Session {
             fact(
                 "diff",
                 "changes",
-                self.live.changes.map_or_else(
-                    || "Diff unavailable".into(),
-                    |n| format!("{n} changed paths"),
-                ),
+                self.live
+                    .diff_summary
+                    .clone()
+                    .unwrap_or_else(|| "Diff unavailable".into()),
                 "git",
                 "Derived",
             );

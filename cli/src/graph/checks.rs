@@ -1,6 +1,14 @@
 //! Workflow evidence comes from the full graph, never a truncated MCP response.
 use super::*;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+
+#[derive(Debug)]
+pub(crate) struct DiffInspection {
+    pub(crate) count: usize,
+    pub(crate) ok: bool,
+    pub(crate) digest: [u8; 32],
+    pub(crate) opaque_paths: bool,
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct Inspection {
@@ -84,11 +92,7 @@ impl ArchGraph {
         Ok(report)
     }
 
-    pub(crate) fn inspect_diff(
-        &self,
-        repo: &Dir,
-        base: Option<&str>,
-    ) -> Result<(usize, bool, [u8; 32])> {
+    pub(crate) fn inspect_diff(&self, repo: &Dir, base: Option<&str>) -> Result<DiffInspection> {
         diff::inspect(self, repo, base)
     }
 
@@ -115,34 +119,131 @@ impl ArchGraph {
             return Ok((None, false));
         };
         Ok((
-            Some(file_digest(file, len, &repo.join(&path))?),
+            Some(HashBudget::default().file_digest(file, len, &repo.join(&path))?),
             len > 0 && !review.has_errors(self),
         ))
     }
 }
 
-pub(super) fn file_digest(mut file: File, len: u64, path: &Path) -> Result<[u8; 32]> {
-    let mut digest = Sha256::new();
+const SAMPLE_BYTES: u64 = 64 * 1024;
+
+pub(super) struct HashBudget {
+    remaining: u64,
+}
+
+impl Default for HashBudget {
+    fn default() -> Self {
+        Self {
+            remaining: MAX_QUERY_RESPONSE_BYTES,
+        }
+    }
+}
+
+impl HashBudget {
+    pub(super) fn file_digest(
+        &mut self,
+        mut file: File,
+        len: u64,
+        path: &Path,
+    ) -> Result<[u8; 32]> {
+        let io = |e| HachiError::io(path, e);
+        let meta = file.metadata().map_err(io)?;
+        let mut digest = Sha256::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Git distinguishes regular files by the owner's execute bit.
+            digest.update([u8::from(meta.mode() & 0o100 != 0)]);
+        }
+        let sampled = len > MAX_QUERY_FILE_BYTES || len > self.remaining;
+        if sampled {
+            let time = meta.modified().map_err(io)?;
+            let elapsed = time.duration_since(std::time::UNIX_EPOCH);
+            digest.update(b"sample");
+            digest.update(len.to_le_bytes());
+            digest.update([u8::from(elapsed.is_err())]);
+            let duration = elapsed.unwrap_or_else(|e| e.duration());
+            digest.update(duration.as_secs().to_le_bytes());
+            digest.update(duration.subsec_nanos().to_le_bytes());
+        } else {
+            self.remaining -= len;
+            digest.update(b"full");
+        }
+        if sampled && len > 2 * SAMPLE_BYTES {
+            hash_bytes(&mut file, SAMPLE_BYTES, path, &mut digest)?;
+            file.seek(SeekFrom::Start(len - SAMPLE_BYTES)).map_err(io)?;
+            hash_bytes(&mut file, SAMPLE_BYTES, path, &mut digest)?;
+        } else {
+            hash_bytes(&mut file, len, path, &mut digest)?;
+        }
+        let after = file.metadata().map_err(io)?;
+        if meta.len() != len
+            || after.len() != len
+            || (sampled && after.modified().map_err(io)? != meta.modified().map_err(io)?)
+        {
+            return Err(HachiError::InvalidArgument(
+                "file changed during inspection".into(),
+            ));
+        }
+        Ok(digest.finalize().into())
+    }
+}
+
+fn hash_bytes(file: &mut File, mut bytes: u64, path: &Path, digest: &mut Sha256) -> Result<()> {
     let mut buffer = [0; 16384];
-    let mut size = 0;
-    loop {
+    while bytes > 0 {
         check_cancelled()?;
-        let n = file
-            .read(&mut buffer)
+        let n = bytes.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..n])
             .map_err(|e| HachiError::io(path, e))?;
-        if n == 0 {
-            break;
-        }
-        size += n as u64;
-        if size > len {
-            break;
-        }
         digest.update(&buffer[..n]);
+        bytes -= n as u64;
     }
-    if size != len {
-        return Err(HachiError::InvalidArgument(
-            "file changed during inspection".into(),
-        ));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn file_digest_samples_both_ends_past_either_limit() {
+        let path = std::env::temp_dir().join(crate::pin::temp_name("sample"));
+        let mut file = File::create_new(&path).unwrap();
+        for (len, remaining) in [
+            (MAX_QUERY_FILE_BYTES + 1, MAX_QUERY_RESPONSE_BYTES),
+            (3 * SAMPLE_BYTES, 0),
+        ] {
+            file.set_len(0).unwrap();
+            file.set_len(len).unwrap();
+            let time = file.metadata().unwrap().modified().unwrap();
+            let digest = || {
+                let mut budget = HashBudget { remaining };
+                let hash = budget
+                    .file_digest(File::open(&path).unwrap(), len, &path)
+                    .unwrap();
+                assert_eq!(budget.remaining, remaining);
+                hash
+            };
+            let initial = digest();
+            // Hold metadata fixed to isolate which bytes enter the fingerprint.
+            let mut edit = |offset| {
+                file.seek(SeekFrom::Start(offset)).unwrap();
+                file.write_all(b"x").unwrap();
+                file.set_modified(time).unwrap();
+                digest()
+            };
+            assert_eq!(initial, edit(len / 2));
+            let first = edit(SAMPLE_BYTES - 1);
+            assert_ne!(initial, first);
+            let last = edit(len - SAMPLE_BYTES);
+            assert_ne!(first, last);
+            file.set_modified(time + std::time::Duration::from_secs(2))
+                .unwrap();
+            assert_ne!(last, digest());
+        }
+        drop(file);
+        fs::remove_file(path).unwrap();
     }
-    Ok(digest.finalize().into())
 }

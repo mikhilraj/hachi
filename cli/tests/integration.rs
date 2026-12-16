@@ -16063,6 +16063,154 @@ fn workflow_diff_detects_repeated_edits_and_index_only_changes() {
 }
 
 #[test]
+fn workflow_diff_detects_unstaged_submodule_checkouts() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    let origin = TempDir::new("module");
+    init_review_repo(origin.path());
+    let first = review_revision(origin.path(), None);
+    let second = review_revision(origin.path(), Some(&first));
+    let third = review_revision(origin.path(), Some(&second));
+    run_git(
+        repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            origin.path().to_str().unwrap(),
+            "module",
+        ],
+    );
+    let checkout = repo.join("module");
+    run_git(&checkout, &["checkout", "-q", &first]);
+    review_revision(repo, None);
+    run_git(&checkout, &["checkout", "-q", &second]);
+    let status = || run_git(repo, &["status", "--porcelain=v1", "-z", "-uall"]);
+    let before = status();
+    assert!(!before.is_empty());
+    let mut session = McpSession::spawn(|_| {});
+    let token = completed_diff(&mut session, repo, None);
+    run_git(&checkout, &["checkout", "-q", &third]);
+    assert_eq!(status(), before);
+    check_diff_refresh(&mut session, repo, &token);
+    session.finish();
+}
+
+#[test]
+fn workflow_diff_detects_repeated_edits_in_untracked_repository() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    review_revision(repo, None);
+    let nested = repo.join("nested");
+    let path = nested.join("file.txt");
+    write_file(&path, "initial");
+    init_review_repo(&nested);
+    review_revision(&nested, None);
+    run_git(
+        &nested,
+        &["config", "filter.test.clean", "echo ran > filter-ran"],
+    );
+    write_file(&nested.join(".gitattributes"), "*.txt filter=test\n");
+    let mut session = McpSession::spawn(|_| {});
+    let token = completed_diff(&mut session, repo, None);
+    for text in ["one", "two"] {
+        write_file(&path, text);
+        check_diff_refresh(&mut session, repo, &token);
+        assert!(!nested.join("filter-ran").exists());
+    }
+    session.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn workflow_diff_accepts_nonportable_git_names_in_both_modes() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    let base = review_revision(repo, None);
+    let mut session = McpSession::spawn(|_| {});
+    let token = completed_diff(&mut session, repo, None);
+    write_file(&repo.join("notes 10:30.txt"), "one");
+    write_file(&repo.join(r"dir\name/file.txt"), "two");
+    check_diff_refresh(&mut session, repo, &token);
+    for comparison in [None, Some(base.as_str())] {
+        if comparison.is_some() {
+            review_revision(repo, Some(&base));
+        }
+        let token = completed_diff(&mut session, repo, comparison);
+        let fresh = workflow_event(&mut session, &token, "refresh");
+        assert_eq!(fresh["status"], "verification_required");
+        let facts = fresh["facts"].to_string();
+        assert!(
+            facts.contains("2 changed paths") && facts.contains("nonportable"),
+            "{facts}"
+        );
+        assert_eq!(
+            workflow_event(&mut session, &token, "verify")["status"],
+            "complete"
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn workflow_diff_requires_refresh_to_change_base() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    review_revision(repo, None);
+    let mut session = McpSession::spawn(|_| {});
+    let token = completed_diff(&mut session, repo, None);
+    write_file(&repo.join("rust-backend/src/lib.rs"), "edited");
+    let mut step = |event: &str| {
+        budgeted(&session.call(
+            "hachi_workflow_step",
+            json!({"token":token,"event":event,"base_ref":"HEAD"}),
+        ))
+    };
+    assert_eq!(step("verify")["error_code"], "STALE_CONTRACT");
+    let fresh = step("refresh");
+    assert_eq!(fresh["status"], "verification_required");
+    assert!(fresh["facts"].to_string().contains("0 changed paths"));
+    assert_eq!(step("verify")["status"], "complete");
+    session.finish();
+}
+
+#[test]
+fn workflow_argument_errors_use_invalid_params() {
+    let tmp = workflow_repo();
+    let mut session = McpSession::spawn(|_| {});
+    let start = json!({"workflow":"review","scope":"repository","repo_dir":tmp.path()});
+    let token = budgeted(&session.call("hachi_workflow_start", start.clone()))["token"].clone();
+    for limit in [json!(1023), json!(65537), json!("1024")] {
+        let mut args = start.clone();
+        args["max_bytes"] = limit.clone();
+        for (tool, args) in [
+            ("hachi_workflow_start", args),
+            (
+                "hachi_workflow_step",
+                json!({"event":"status","token":token,"max_bytes":limit}),
+            ),
+        ] {
+            assert_eq!(session.call(tool, args)["error"]["code"], -32602);
+        }
+    }
+    let mut relative = start;
+    relative["repo_dir"] = json!(".");
+    assert_eq!(
+        session.call("hachi_workflow_start", relative)["error"]["code"],
+        -32602
+    );
+    let original = session.call("hachi_review_diff", json!({"repo_dir":"."}));
+    assert_eq!(original["result"]["isError"], true);
+    session.finish();
+}
+
+#[test]
 fn workflow_diff_tracks_successive_commits_and_moving_base_with_identical_paths() {
     let tmp = workflow_repo();
     let repo = tmp.path();
