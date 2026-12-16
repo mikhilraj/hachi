@@ -146,7 +146,12 @@ pub fn run_command_bounded(
     max_bytes: usize,
 ) -> io::Result<BoundedOutput> {
     pipe_command(cmd);
-    imp::run(cmd, deadline_after(timeout), max_bytes, None)
+    imp::run(
+        cmd,
+        deadline_after(timeout),
+        Capture::pair(max_bytes, None),
+        None,
+    )
 }
 
 /// Like [`run_command_bounded`], but `cancel` is polled alongside the timeout.
@@ -160,7 +165,12 @@ pub(crate) fn run_command_bounded_cancellable(
     cancel: &AtomicBool,
 ) -> io::Result<BoundedOutput> {
     pipe_command(cmd);
-    imp::run(cmd, deadline_after(timeout), max_bytes, Some(cancel))
+    imp::run(
+        cmd,
+        deadline_after(timeout),
+        Capture::pair(max_bytes, None),
+        Some(cancel),
+    )
 }
 
 /// Keep cancellation distinct from a command failure, including before spawning a child.
@@ -170,11 +180,28 @@ pub(crate) fn run_scoped_command(
     max_bytes: usize,
     on_error: impl FnOnce(io::Error) -> HachiError,
 ) -> crate::error::Result<BoundedOutput> {
+    run_scoped_command_with_stdout(cmd, timeout, max_bytes, None, on_error)
+}
+
+pub(crate) type StdoutSink<'a> = &'a mut dyn FnMut(&[u8]) -> io::Result<()>;
+
+/// A sink consumes stdout on the supervising thread in place of capture. It must
+/// not block. Stderr still drains concurrently with bounded capture.
+pub(crate) fn run_scoped_command_with_stdout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+    sink: Option<StdoutSink<'_>>,
+    on_error: impl FnOnce(io::Error) -> HachiError,
+) -> crate::error::Result<BoundedOutput> {
     check_cancelled()?;
-    let out = match CancelScope::current() {
-        Some(flag) => run_command_bounded_cancellable(cmd, timeout, max_bytes, &flag),
-        None => run_command_bounded(cmd, timeout, max_bytes),
-    }
+    pipe_command(cmd);
+    let out = imp::run(
+        cmd,
+        deadline_after(timeout),
+        Capture::pair(max_bytes, sink),
+        CancelScope::current().as_deref(),
+    )
     .map_err(on_error)?;
     if out.cancelled {
         return Err(HachiError::Cancelled);
@@ -207,7 +234,12 @@ pub fn run_command_with_files(
     cmd.stdin(Stdio::from(input))
         .stdout(Stdio::from(output))
         .stderr(Stdio::piped());
-    imp::run(cmd, deadline_after(timeout), max_stderr_bytes, cancel)
+    imp::run(
+        cmd,
+        deadline_after(timeout),
+        Capture::pair(max_stderr_bytes, None),
+        cancel,
+    )
 }
 
 /// Make `SIGHUP`, `SIGINT` and `SIGTERM` kill and reap every child process group this process
@@ -250,21 +282,41 @@ fn deadline_after(timeout: Duration) -> Instant {
 }
 
 /// Bounded capture buffer for one output stream.
-#[derive(Debug, Default)]
-struct Capture {
+#[derive(Default)]
+struct Capture<'a> {
+    sink: Option<StdoutSink<'a>>,
+    max_bytes: usize,
     bytes: Vec<u8>,
     truncated: bool,
     eof: bool,
 }
 
-impl Capture {
-    fn push(&mut self, chunk: &[u8], max_bytes: usize) {
-        let room = max_bytes.saturating_sub(self.bytes.len());
+impl<'a> Capture<'a> {
+    fn pair(max_bytes: usize, sink: Option<StdoutSink<'a>>) -> [Self; 2] {
+        [
+            Self {
+                max_bytes,
+                sink,
+                ..Self::default()
+            },
+            Self {
+                max_bytes,
+                ..Self::default()
+            },
+        ]
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> io::Result<()> {
+        if let Some(sink) = &mut self.sink {
+            return sink(chunk);
+        }
+        let room = self.max_bytes.saturating_sub(self.bytes.len());
         let take = chunk.len().min(room);
         self.bytes.extend_from_slice(&chunk[..take]);
         if take < chunk.len() {
             self.truncated = true;
         }
+        Ok(())
     }
 }
 
@@ -294,7 +346,7 @@ mod imp {
     pub(super) fn run(
         cmd: &mut Command,
         deadline: Instant,
-        max_bytes: usize,
+        mut captures: [Capture<'_>; 2],
         cancel: Option<&AtomicBool>,
     ) -> io::Result<BoundedOutput> {
         cmd.process_group(0);
@@ -306,7 +358,6 @@ mod imp {
             child.stdout.take().map(|p| File::from(OwnedFd::from(p))),
             child.stderr.take().map(|p| File::from(OwnedFd::from(p))),
         ];
-        let mut captures = [Capture::default(), Capture::default()];
         for (capture, pipe) in captures.iter_mut().zip(&pipes) {
             capture.eof = pipe.is_none();
         }
@@ -315,8 +366,8 @@ mod imp {
         // group leader keeps its PID, and therefore the group ID, reserved, so the group can
         // still be signalled safely at the deadline when the leader exited early and left
         // descendants holding the streams.
-        let supervised = drain_pipes(&mut pipes, &mut captures, max_bytes, deadline, cancel)
-            .and_then(|stop| match stop {
+        let supervised =
+            drain_pipes(&mut pipes, &mut captures, deadline, cancel).and_then(|stop| match stop {
                 RunEnd::Cancelled | RunEnd::Deadline => Ok(stop),
                 RunEnd::Exited => {
                     if pipes.iter().all(Option::is_none) {
@@ -371,7 +422,6 @@ mod imp {
         let _ = drain_pipes(
             &mut pipes,
             &mut captures,
-            max_bytes,
             Instant::now() + TIMEOUT_DRAIN_GRACE,
             None,
         );
@@ -380,7 +430,7 @@ mod imp {
 
     fn build_output(
         status: ExitStatus,
-        captures: [Capture; 2],
+        captures: [Capture<'_>; 2],
         timed_out: bool,
         cancelled: bool,
     ) -> BoundedOutput {
@@ -404,8 +454,7 @@ mod imp {
     /// been reaped; the caller then waits for the exit.
     fn drain_pipes(
         pipes: &mut [Option<File>; 2],
-        captures: &mut [Capture; 2],
-        max_bytes: usize,
+        captures: &mut [Capture<'_>; 2],
         deadline: Instant,
         cancel: Option<&AtomicBool>,
     ) -> io::Result<RunEnd> {
@@ -460,8 +509,9 @@ mod imp {
                     continue;
                 };
                 match file.read(&mut buf) {
-                    Ok(n) if n > 0 => captures[idx].push(&buf[..n], max_bytes),
+                    Ok(n) if n > 0 => captures[idx].push(&buf[..n])?,
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) if captures[idx].sink.is_some() => return Err(err),
                     // End-of-file, or a failed stream that can deliver nothing further.
                     Ok(_) | Err(_) => {
                         captures[idx].eof = true;
@@ -1089,8 +1139,8 @@ mod portable {
 
     use super::{BoundedOutput, Capture, TIMEOUT_DRAIN_GRACE, cancel_requested};
 
-    /// One read from output stream `.0`: a chunk, or `None` at end-of-file.
-    type Chunk = (usize, Option<Vec<u8>>);
+    /// One read from output stream `.0`. An empty chunk signals end-of-file.
+    type Chunk = (usize, io::Result<Vec<u8>>);
 
     /// Most chunks one `receive` takes after the first, so output that never pauses cannot keep
     /// the caller past its deadline.
@@ -1099,11 +1149,10 @@ mod portable {
     pub(super) fn run(
         cmd: &mut Command,
         deadline: Instant,
-        max_bytes: usize,
+        mut captures: [Capture<'_>; 2],
         cancel: Option<&AtomicBool>,
     ) -> io::Result<BoundedOutput> {
         let mut child = cmd.spawn()?;
-        let mut captures = [Capture::default(), Capture::default()];
         let (tx, rx) = mpsc::sync_channel::<Chunk>(16);
         let started = [
             start_reader(0, child.stdout.take(), &tx, &mut captures[0]),
@@ -1144,8 +1193,9 @@ mod portable {
                 // Both streams are closed and only the child's exit is awaited: sleep between
                 // checks instead of spinning on a channel that can deliver nothing more.
                 thread::sleep(wait);
-            } else {
-                receive(&rx, &mut captures, max_bytes, wait, deadline);
+            } else if let Err(err) = receive(&rx, &mut captures, wait, deadline) {
+                let _ = kill_and_wait(&mut child);
+                return Err(err);
             }
             poll = (poll * 2).min(Duration::from_millis(25));
         };
@@ -1162,7 +1212,7 @@ mod portable {
                 if now >= grace_end {
                     break;
                 }
-                receive(&rx, &mut captures, max_bytes, grace_end - now, grace_end);
+                let _ = receive(&rx, &mut captures, grace_end - now, grace_end);
             }
         }
         let [stdout, stderr] = captures;
@@ -1188,24 +1238,28 @@ mod portable {
     /// `MAX_CHUNKS_PER_RECEIVE` of them, and none once `deadline` has passed.
     fn receive(
         rx: &Receiver<Chunk>,
-        captures: &mut [Capture; 2],
-        max_bytes: usize,
+        captures: &mut [Capture<'_>; 2],
         wait: Duration,
         deadline: Instant,
-    ) {
-        let mut apply = |(stream, chunk): Chunk| match chunk {
-            Some(bytes) => captures[stream].push(&bytes, max_bytes),
-            None => captures[stream].eof = true,
+    ) -> io::Result<()> {
+        let mut apply = |(stream, chunk): Chunk| {
+            let capture = &mut captures[stream];
+            match chunk {
+                Ok(bytes) if !bytes.is_empty() => return capture.push(&bytes),
+                Err(err) if capture.sink.is_some() => return Err(err),
+                _ => capture.eof = true,
+            }
+            Ok(())
         };
         match rx.recv_timeout(wait) {
-            Ok(chunk) => apply(chunk),
-            Err(RecvTimeoutError::Timeout) => return,
+            Ok(chunk) => apply(chunk)?,
+            Err(RecvTimeoutError::Timeout) => return Ok(()),
             // Every reader has finished: no stream can deliver anything more.
             Err(RecvTimeoutError::Disconnected) => {
                 for capture in captures.iter_mut() {
                     capture.eof = true;
                 }
-                return;
+                return Ok(());
             }
         }
         for _ in 0..MAX_CHUNKS_PER_RECEIVE {
@@ -1213,10 +1267,11 @@ mod portable {
                 break;
             }
             match rx.try_recv() {
-                Ok(chunk) => apply(chunk),
+                Ok(chunk) => apply(chunk)?,
                 Err(_) => break,
             }
         }
+        Ok(())
     }
 
     /// Start reading `pipe` on its own thread; a missing pipe is already at end-of-file.
@@ -1224,7 +1279,7 @@ mod portable {
         stream: usize,
         pipe: Option<R>,
         tx: &SyncSender<Chunk>,
-        capture: &mut Capture,
+        capture: &mut Capture<'_>,
     ) -> io::Result<()> {
         let Some(mut pipe) = pipe else {
             capture.eof = true;
@@ -1240,15 +1295,18 @@ mod portable {
                         Ok(0) => break,
                         Ok(n) => {
                             // The caller has returned: stop reading and close the pipe.
-                            if tx.send((stream, Some(buf[..n].to_vec()))).is_err() {
+                            if tx.send((stream, Ok(buf[..n].to_vec()))).is_err() {
                                 return;
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
+                        Err(err) => {
+                            let _ = tx.send((stream, Err(err)));
+                            return;
+                        }
                     }
                 }
-                let _ = tx.send((stream, None));
+                let _ = tx.send((stream, Ok(Vec::new())));
             })
             .map(|_| ())
     }
@@ -1575,6 +1633,36 @@ mod tests {
     }
 
     #[test]
+    fn streamed_stdout_bypasses_capture_while_stderr_drains() {
+        for portable in [false, true] {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "printf start; head -c 300000 /dev/zero >&2; printf finish",
+            ]);
+            pipe_command(&mut cmd);
+            let mut bytes = Vec::new();
+            let mut sink = |chunk: &[u8]| {
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            };
+            let captures = Capture::pair(4, Some(&mut sink));
+            let deadline = deadline_after(Duration::from_secs(10));
+            let out = if portable {
+                portable::run(&mut cmd, deadline, captures, None)
+            } else {
+                imp::run(&mut cmd, deadline, captures, None)
+            }
+            .unwrap();
+            assert!(out.status.success() && !out.timed_out);
+            assert!(out.stdout.is_empty() && !out.stdout_truncated);
+            assert_eq!(bytes, b"startfinish");
+            assert!(out.stderr_truncated);
+            assert_eq!(out.stderr.len(), 4);
+        }
+    }
+
+    #[test]
     fn file_redirected_streams_bypass_capture_and_stderr_is_still_captured() {
         let witness = Witness::new("files");
         let input_path = witness.dir.join("in");
@@ -1789,7 +1877,7 @@ mod tests {
         let out = portable::run(
             &mut cmd,
             Instant::now() + Duration::from_millis(300),
-            1024,
+            Capture::pair(1024, None),
             None,
         )
         .expect("run");
@@ -1821,7 +1909,7 @@ mod tests {
         let out = portable::run(
             &mut cmd,
             Instant::now() + Duration::from_secs(10),
-            1024,
+            Capture::pair(1024, None),
             None,
         )
         .expect("run");
@@ -1859,7 +1947,7 @@ mod tests {
         let out = portable::run(
             &mut cmd,
             Instant::now() + Duration::from_secs(10),
-            1024,
+            Capture::pair(1024, None),
             None,
         )
         .expect("run");
@@ -1884,7 +1972,7 @@ mod tests {
         let out = portable::run(
             &mut cmd,
             Instant::now() + Duration::from_millis(300),
-            4096,
+            Capture::pair(4096, None),
             None,
         )
         .expect("run");

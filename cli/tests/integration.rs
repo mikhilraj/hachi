@@ -16063,6 +16063,70 @@ fn workflow_diff_detects_repeated_edits_and_index_only_changes() {
 }
 
 #[test]
+fn workflow_diff_streams_large_indexes_with_and_without_submodules() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    let blob = run_git(repo, &["hash-object", "-w", "rust-backend/src/lib.rs"]);
+    // Populate the index without creating thousands of files on disk.
+    let prefix = format!("bulk/{}", "x".repeat(210));
+    for (args, header) in [
+        (&["--index-info"][..], format!("100644 {blob}\t")),
+        (&["--skip-worktree", "--stdin"][..], String::new()),
+    ] {
+        let mut child = Command::new("git")
+            .current_dir(repo)
+            .arg("update-index")
+            .args(args)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = std::io::BufWriter::new(child.stdin.take().unwrap());
+        for i in 0..32_000 {
+            writeln!(input, "{header}{prefix}{i:05}").unwrap();
+        }
+        input.flush().unwrap();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+    review_revision(repo, None);
+    let limit = hachi::query::MAX_QUERY_RESPONSE_BYTES as usize;
+    assert!(run_git(repo, &["ls-files", "--stage", "-z"]).len() > limit);
+    assert!(run_git(repo, &["status", "--porcelain"]).is_empty());
+    let mut session = McpSession::spawn(|_| {});
+    let token = completed_diff(&mut session, repo, None);
+    write_file(&repo.join("rust-backend/src/lib.rs"), "pub mod edited;");
+    check_diff_refresh(&mut session, repo, &token);
+
+    let origin = TempDir::new("module");
+    init_review_repo(origin.path());
+    write_file(&origin.path().join("file.txt"), "initial");
+    review_revision(origin.path(), None);
+    add_submodule(repo, origin.path(), "module");
+    review_revision(repo, None);
+    assert!(
+        run_git(repo, &["ls-files", "--stage", "-z"])
+            .find("\tmodule\0")
+            .unwrap()
+            > limit
+    );
+    let token = completed_diff(&mut session, repo, None);
+    write_file(&repo.join("module/file.txt"), "edited");
+    assert!(
+        run_git(
+            repo,
+            &["status", "--porcelain", "--ignore-submodules=dirty"]
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        workflow_event(&mut session, &token, "status")["status"],
+        "blocked"
+    );
+    session.finish();
+}
+
+#[test]
 fn workflow_diff_detects_unstaged_submodule_checkouts() {
     let tmp = workflow_repo();
     let repo = tmp.path();

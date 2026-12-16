@@ -2,12 +2,22 @@
 use super::*;
 use crate::proc;
 use serde_json::json;
+use std::io;
 use std::process::Command;
 
 const RESOLVE_HEAD: &[&str] = &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
 const MAX_NESTED_DEPTH: usize = 8;
 
 fn git(repo: &Path, args: &[&str], filters: &BTreeSet<String>) -> Result<String> {
+    git_with_stdout(repo, args, filters, None)
+}
+
+fn git_with_stdout(
+    repo: &Path,
+    args: &[&str],
+    filters: &BTreeSet<String>,
+    sink: Option<proc::StdoutSink<'_>>,
+) -> Result<String> {
     let mut cmd = Command::new("git");
     proc::clear_git_repo_env(&mut cmd);
     cmd.current_dir(repo)
@@ -33,10 +43,11 @@ fn git(repo: &Path, args: &[&str], filters: &BTreeSet<String>) -> Result<String>
         }
     }
     cmd.args(args);
-    let out = proc::run_scoped_command(
+    let out = proc::run_scoped_command_with_stdout(
         &mut cmd,
         proc::timeout_from_env(proc::ENV_GIT_TIMEOUT_SECS, proc::DEFAULT_TIMEOUT_SECS),
         MAX_QUERY_RESPONSE_BYTES as usize,
+        sink,
         |e| HachiError::Git(e.to_string()),
     )?;
     if out.timed_out {
@@ -62,6 +73,55 @@ fn git(repo: &Path, args: &[&str], filters: &BTreeSet<String>) -> Result<String>
     }
     String::from_utf8(out.stdout)
         .map_err(|_| HachiError::Git("change list contains non-UTF-8 paths".into()))
+}
+
+const MAX_INDEX_RECORD_BYTES: usize = 64 * 1024;
+const MAX_RETAINED_INDEX_BYTES: usize = 32 * 1024 * 1024;
+
+// Keep Git's order and stage bytes for hashing. Defer nested Git commands until
+// the parent exits so they cannot stall its pipes or consume its timeout.
+#[derive(Default)]
+struct IndexEntries {
+    record: Vec<u8>,
+    retained: String,
+}
+
+impl IndexEntries {
+    fn push(&mut self, chunk: &[u8], tracked: &BTreeSet<&str>) -> io::Result<()> {
+        for part in chunk.split_inclusive(|&b| b == 0) {
+            if self.record.len() + part.len() > MAX_INDEX_RECORD_BYTES {
+                return Err(io::Error::other("index entry exceeds the size limit"));
+            }
+            self.record.extend_from_slice(part);
+            let Some(record) = self.record.strip_suffix(&[0]) else {
+                continue;
+            };
+            let entry = std::str::from_utf8(record)
+                .map_err(|_| io::Error::other("index contains non-UTF-8 paths"))?;
+            let (_, path) = entry
+                .split_once('\t')
+                .filter(|(_, path)| !path.is_empty())
+                .ok_or_else(|| io::Error::other("malformed index entry"))?;
+            if entry.starts_with("160000 ") || tracked.contains(path) {
+                if self.retained.len() + self.record.len() > MAX_RETAINED_INDEX_BYTES {
+                    return Err(io::Error::other(
+                        "retained index entries exceed the size limit",
+                    ));
+                }
+                self.retained.push_str(entry);
+                self.retained.push('\0');
+            }
+            self.record.clear();
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<String> {
+        if !self.record.is_empty() {
+            return Err(HachiError::Git("unterminated index entry".into()));
+        }
+        Ok(self.retained)
+    }
 }
 
 #[derive(Debug)]
@@ -353,11 +413,14 @@ impl LiveFiles {
 
         // Status skips dirty gitlinks so Git cannot enter a child before we
         // disable its filters or enforce the depth limit. Walk them ourselves.
-        let index = git(
+        let mut index = IndexEntries::default();
+        git_with_stdout(
             root.path(),
             &["ls-files", "--stage", "-z", "--", "."],
             filters,
+            Some(&mut |chunk| index.push(chunk, &tracked)),
         )?;
+        let index = index.finish()?;
         for entry in index.split_terminator('\0') {
             check_cancelled()?;
             let (_, path) = entry
@@ -366,10 +429,8 @@ impl LiveFiles {
             if entry.starts_with("160000 ") && tracked.insert(path) {
                 self.hash_path(root, path, digest, nested_depth)?;
             }
-            if tracked.contains(path) {
-                digest.update(entry);
-                digest.update([0]);
-            }
+            digest.update(entry);
+            digest.update([0]);
         }
         Ok(())
     }
@@ -567,6 +628,40 @@ impl GraphCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_retains_changed_stages_and_gitlinks_in_order_across_reads() {
+        let tracked = BTreeSet::from(["dir/雪\tname\n"]);
+        let first = "100644 a 1\tdir/雪\tname\n\0";
+        let second = "100755 b 2\tdir/雪\tname\n\0";
+        let link = "160000 c 0\tmodule\0";
+        let data = format!("100644 d 0\tbefore\0{first}{second}100644 e 0\tdiscard\0{link}");
+        for size in [1, 7, data.len()] {
+            let mut index = IndexEntries::default();
+            for chunk in data.as_bytes().chunks(size) {
+                index.push(chunk, &tracked).unwrap();
+            }
+            assert_eq!(index.finish().unwrap(), format!("{first}{second}{link}"));
+        }
+    }
+
+    #[test]
+    fn index_rejects_incomplete_malformed_and_oversized_records() {
+        let paths = BTreeSet::new();
+        let mut index = IndexEntries::default();
+        index.push(b"160000 a 0\tmodule", &paths).unwrap();
+        assert!(index.finish().is_err());
+        assert!(
+            IndexEntries::default()
+                .push(b"missing path\0", &paths)
+                .is_err()
+        );
+        let mut index = IndexEntries::default();
+        index
+            .push(&vec![b'x'; MAX_INDEX_RECORD_BYTES], &paths)
+            .unwrap();
+        assert!(index.push(b"\0", &paths).is_err());
+    }
 
     #[test]
     fn rename_order_and_literal_whitespace() {
