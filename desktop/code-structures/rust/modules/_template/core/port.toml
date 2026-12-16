@@ -817,6 +817,48 @@ pub struct DecideApprovalOutcome {
 /*
 Purpose: Pure domain tray menu labels (no serde; ipc converts from SetTrayLabelsRequest).
 
+Fields:
+- `show` (`String`) names the action that restores the window
+- `hide` (`String`) names the action that puts it away
+- `settings` (`String`) names the settings action
+- `quit` (`String`) names the exit action
+
+Responsibilities:
+- Keep the four action names together
+- Provide defaults through new
+- Carry a complete translation to the tray port
+
+Collaborators:
+- SetTrayLabelsRequest supplies the strings
+- AppState forwards the labels
+- TrayPort schedules native updates
+
+Invariants:
+- All four names are required
+- The UI cannot change action ids
+- Only text crosses this port
+- The domain holds no native menu handles
+
+Thread Safety: Commands own the label strings. The adapter clones them for the main thread
+before returning to the command worker.
+
+Error Handling: The handler rejects empty labels. The tray adapter checks length and
+availability before dispatch and reports native write failures on the main thread.
+
+Performance Considerations: The UI sends one set on mount and on each locale change. The adapter
+updates existing menu items.
+
+Platform Support: Windows uses the tray menu. Linux can show the same four actions in the
+application menu when no tray host is available.
+
+Accessibility:
+- Give each keyboard action a meaningful name
+- Keep accessible labels consistent in the tray and application menus
+
+Examples:
+- The initial menu uses English defaults
+- Changing locale replaces all four names together
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -928,6 +970,40 @@ pub enum TrayError {
 
 /*
 Purpose: Outbound port for updating desktop tray labels; implemented in src-tauri/src/app/tray.rs.
+
+Methods: set_labels borrows the four localized action names and returns a dispatch result.
+
+Responsibilities:
+- Accept a complete label set
+- Hide native menu handles
+- Report validation or dispatch failure
+
+Collaborators:
+- AppState submits requests
+- TrayLabels carries text
+- TauriTrayAdapter dispatches the update
+
+Invariants:
+- Action ids remain stable
+- Updates include all four labels
+- Only the UI thread mutates menus
+- Successful dispatch does not guarantee a native write
+
+Thread Safety: Callers can share the port across command workers. The desktop implementation
+copies the labels before scheduling work on the main thread so a borrowed request never crosses
+the thread boundary.
+
+Error Handling: An invalid label identifies the offending field. A missing handle or scheduling
+failure makes the tray unavailable. The desktop implementation reports later menu write failures
+locally after the call has returned.
+
+Performance Considerations: The port borrows one label set per change. The adapter dispatches a
+single update for the four existing menu items.
+
+Examples:
+- Apply defaults during setup
+- Replace labels after a locale change
+- Reject an empty Quit label
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1707,9 +1783,39 @@ Purpose: EventSink is the outbound event port. The app implements it over the Ta
 pump calls emit synchronously and never blocks. It is object-safe and Send + Sync so the pump can
 hold Arc<dyn EventSink>.
 
+Methods: emit takes ownership of one CoreEvent and returns no delivery status.
+
+Responsibilities:
+- Receive ordered domain events
+- Hand them to the host
+- Keep UI transport out of the core port
+
+Collaborators:
+- PendingMap drains ready events
+- CoreEvent carries the domain data
+- TauriEventSink connects to the UI
+
+Invariants:
+- Events cross by value
+- The caller holds no pending lock during delivery
+- The sink returns no operation result
+- UI acknowledgement belongs to the host
+
 Thread Safety: PumpTask calls emit on Tauri's blocking pool. When a waiter registers, a separate
 worker emits any buffered completion. To keep emit non-blocking, the app's sink queues the native
 copy for one ordered notice worker. A slow OS notifier cannot hold the pump or later completions.
+
+Error Handling: The sink has no error return. The host retains deliveries that need
+acknowledgement and schedules retries when emission fails. A presentation failure cannot replace
+the result already sent to the waiting command.
+
+Performance Considerations: Moving the event keeps payload ownership explicit. The desktop sink
+queues native notices so the pump need not wait for a system notification.
+
+Examples:
+- Forward a progress step
+- Report an operation failure
+- Retain an update requirement
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1746,9 +1852,42 @@ channel for the background log writer (the app's sink forwards to ShellLog::try_
 counting on a full channel, with no file, rotation, flush or stderr I/O on the caller), so the
 shutdown order reaches its native deadline without waiting on a stalled writer.
 
+Methods:
+- log accepts a structured line
+- try_log submits a diagnostic during shutdown
+- flush finishes accepted writes
+
+Responsibilities:
+- Receive allow-listed fields
+- Separate ordinary logging from shutdown submission
+- Expose a final flush
+
+Collaborators:
+- PumpTask drains queued lines
+- CabiCore reports shutdown errors
+- ShellLogSink forwards to the writer
+
+Invariants:
+- No raw payload enters the sink
+- The pump flushes after its last accepted line
+- A blocking sink must override try_log
+- A sink without buffers may use the default flush
+
 Thread Safety: LogSink is object-safe and Send + Sync. The pump calls it on Tauri's Tokio
 blocking pool, and the rolling-log appends and rotation run only on the background writer
 thread, off the callback thread and off every calling thread.
+
+Error Handling: A failed shutdown can still submit a best-effort diagnostic. The desktop writer
+counts dropped lines on saturation and handles flush failures locally because this port has no
+error return.
+
+Performance Considerations: The pump handles ordinary writes outside callbacks. A bounded
+submission path keeps slow file operations off the shutdown thread.
+
+Examples:
+- Record a copied log line
+- Try to report a failed shutdown
+- Flush after the queue drains
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty

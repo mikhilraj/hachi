@@ -461,6 +461,49 @@ is LOCAL-only (a NULL language_tag fails _core_new with INVALID_ARGUMENT).
 Ownership: The key is borrowed for the _core_new call only and zeroized by the keyring's KeyBytes
 after it; the event sink is cloned into the one CallbackSink.
 
+Lifecycle: The composition root builds the configuration before starting the core. Borrowed
+views remain valid through core_new. Dropping the configuration clears the key while the adapter
+retains its event sink and local id generator.
+
+Fields:
+- key and data_dir supply storage inputs
+- language_tag, log_level and app_version describe the host
+- event_sink and mint_local_id connect the adapter to the shell
+
+Responsibilities:
+- Retain the startup inputs
+- Build borrowed views
+- Pass the packaged version to the core
+- Release the key after initialization
+
+Collaborators:
+- KeyBytes clears the key
+- CabiCore consumes the configuration
+- PendingMap retains the event sink
+
+Invariants:
+- The key has exactly 32 bytes
+- The directory must be UTF-8
+- The language tag is required
+- Views never outlive the configuration
+
+Thread Safety: The startup thread owns the configuration while the library reads its views. The
+event sink can be shared with the pump independently of the borrowed configuration.
+
+Error Handling: A directory that cannot be expressed as UTF-8 fails conversion with
+invalid_argument. A startup failure drops the configuration and clears the key even when no
+handle was created.
+
+Performance Considerations: The configuration lends byte slices directly to the initialization
+call. Only the event sink reference and id generator need to survive that call.
+
+Platform Support: Windows and Linux use the same C signatures and record encodings. The linked
+library must match the target architecture.
+
+Examples:
+- Changing the language tag updates the next configuration view
+- An invalid directory stops startup before core_new
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -643,6 +686,46 @@ const UNBOUND_OPERATION_CODE: &str = "CAPABILITY_UNSUPPORTED";
 Purpose: Encodes the requested loan limit for the task list ABI without adding serialization
 dependencies to the domain.
 
+Lifecycle: list_loans constructs this record after checking its input. Serialization creates an
+owned buffer before entering the blocking call. The C string view borrows that buffer only until
+the selected verb returns.
+
+Fields: limit carries the validated page size.
+
+Responsibilities:
+- Isolate the ABI field name
+- Hold the validated page size
+- Supply JSON to the adapter
+- Keep the domain input independent of serialization
+
+Collaborators:
+- CabiCore::list_loans prepares the record
+- shared_json_infrastructure encodes it
+- str_view lends the bytes to the core
+
+Invariants:
+- The record carries only limit
+- Encoding precedes dispatch
+- The view borrows live bytes
+- No pointer escapes the call
+
+Thread Safety: Each invocation builds its own record. The worker owns the encoded bytes while
+the core borrows the view, so concurrent operations never depend on a shared serialization
+buffer.
+
+Error Handling: If serialization fails, the adapter returns an invalid argument error for
+request before invoking the core. A later non-OK status follows the ordinary ABI error path.
+
+Performance Considerations: The adapter serializes the single field once per call. The worker
+passes a view over the resulting bytes without copying them again into a C string.
+
+Platform Support: Windows and Linux use the same C signatures and record encodings. The linked
+library must match the target architecture.
+
+Examples:
+- A limit of one requests a single row
+- The maximum page size passes through unchanged
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -662,6 +745,46 @@ struct ListTasksRecord {
 /*
 Purpose: Carries the approval id as UTF-8 JSON in a borrowed string view. The selected approve or
 deny verb conveys the decision.
+
+Lifecycle: decide_approval constructs this record after checking its input. Serialization
+creates an owned buffer before entering the blocking call. The C string view borrows that buffer
+only until the selected verb returns.
+
+Fields: approval_id carries the canonical hyphenated approval identifier.
+
+Responsibilities:
+- Isolate the ABI field name
+- Hold the canonical hyphenated approval identifier
+- Supply JSON to the adapter
+- Keep the domain input independent of serialization
+
+Collaborators:
+- CabiCore::decide_approval prepares the record
+- shared_json_infrastructure encodes it
+- str_view lends the bytes to the core
+
+Invariants:
+- The record carries only approval_id
+- Encoding precedes dispatch
+- The view borrows live bytes
+- No pointer escapes the call
+
+Thread Safety: Each invocation builds its own record. The worker owns the encoded bytes while
+the core borrows the view, so concurrent operations never depend on a shared serialization
+buffer.
+
+Error Handling: If serialization fails, the adapter returns an invalid argument error for
+approval_id before invoking the core. A later non-OK status follows the ordinary ABI error path.
+
+Performance Considerations: The adapter serializes the single field once per call. The worker
+passes a view over the resulting bytes without copying them again into a C string.
+
+Platform Support: Windows and Linux use the same C signatures and record encodings. The linked
+library must match the target architecture.
+
+Examples:
+- Approval sends the id to core_approve_step
+- Denial sends the same shape to core_deny_step
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -799,6 +922,15 @@ DecideApprovalRecord) receives it as UTF-8 JSON in a by-value {c_prefix}_str_t, 
 pointer; ids, scalars and views stay typed parameters (c-abi-contract.toml [records_and_results]).
 
 Threading: The declarations are unsafe to call; every call site documents its SAFETY.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
 */
 // SAFETY: cargo xtask check-header checks these declarations against the linked core's C header
 // reason: the opaque core type lacks #[repr(C)] and crosses the ABI only through raw pointers
@@ -904,6 +1036,51 @@ above through CabiTable::production(); an adapter/ABI unit test fills it with it
 functions, so the ABI-version check, init, a verb call, the JSON decode of a returned or NULL out
 buffer, shutdown and free are all driven without loading a real core library. HandleAbi carries
 the lifecycle calls and their diagnostic cleanup into CoreHandle.
+
+Lifecycle: Production binds the linked symbols before checking compatibility. The adapter copies
+the table into calls and passes the lifecycle subset to the handle so cleanup still uses the
+same library after the adapter is gone.
+
+Fields:
+- abi_version and core_new check and create the library instance
+- core_set_callbacks installs or removes the callback table
+- The verb pointers perform local reads and dispatch operations
+- core_shutdown, core_free, last_error_detail and buf_free provide cleanup
+
+Responsibilities:
+- Bind each symbol once
+- Check the ABI before creation
+- Supply verb entry points
+- Keep allocation and release in the same library
+
+Collaborators:
+- CabiCore invokes the table
+- HandleAbi retains cleanup calls
+- CoreHandle owns the resulting pointer
+
+Invariants:
+- Signatures match the C header
+- Each operation uses the same library as its handle
+- Diagnostic buffers use buf_free
+- Only the owner frees the core
+
+Thread Safety: Copying immutable function pointers does not transfer handle ownership. The
+invoking thread reads any thread-local failure detail before making another ABI call and
+releases both diagnostic buffers.
+
+Error Handling: An unexpected version prevents creation. Callers map failed statuses through the
+table and retrieve the diagnostic before cleanup. A failed detail lookup must still allow the
+handle to be freed.
+
+Performance Considerations: Calls use stored function pointers without repeated symbol lookup.
+The handle needs only the small subset that shuts down the core and releases its allocations.
+
+Platform Support: Windows and Linux use the same C signatures and record encodings. The linked
+library must match the target architecture.
+
+Examples:
+- Production reads abi_version before core_new
+- A recording table can check shutdown and free order
 
 Created_on: 13th-Dec-2026
 Created_by: Rusty
@@ -2056,13 +2233,44 @@ startup refusal (CoreError::Incompatible, mapped to CORE_INCOMPATIBLE), compatib
 so hello fails and the UI opens the update-required view, and shutdown has nothing to drain. The
 composition root builds it only for that refusal; any other startup failure still exits.
 
+Lifecycle: The composition root selects this port after the ABI check fails. It stays in
+application state for the session and can report the original refusal on each operation.
+Dropping it requires no native cleanup.
+
+Fields: refusal stores the startup error returned to callers.
+
 Responsibilities:
 - Keep the window, the tray and the shell-local commands (settings, tray labels, core_status;
   never the core-backed export_logs) alive while the core is refused
 - Answer every operational command with the refusal and never call the C ABI
 - Report the refusal through compatibility() for hello and core_status
 
+Collaborators:
+- start_core selects this port
+- AppState checks availability
+- The hello handler reports the refusal
+
+Invariants:
+- Keep the original refusal
+- Never create a handle
+- Never dispatch a verb
+- Allow shutdown to finish without a drain
+
 Thread Safety: IncompatibleCore holds one immutable CoreError and is Send + Sync.
+
+Error Handling: Compatibility checks and operations return the stored error. The command layer
+maps the refusal to CORE_INCOMPATIBLE so the UI can offer an update while shell settings remain
+accessible.
+
+Performance Considerations: Returning the stored refusal avoids native calls and queue
+registration. Only the error value needs to be cloned for an individual request.
+
+Platform Support: Windows and Linux use the same C signatures and record encodings. The linked
+library must match the target architecture.
+
+Examples:
+- hello reports the startup refusal
+- core_status still reports the compiled ABI version
 
 Created_on: 7th-Dec-2026
 Created_by: Rusty

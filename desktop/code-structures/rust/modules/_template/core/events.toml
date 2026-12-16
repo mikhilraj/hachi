@@ -384,6 +384,48 @@ emitting included. At shutdown close_admission() refuses every later dispatch an
 it reaches the C ABI and waits for the admitted ones to register or leave the C ABI, and close()
 resolves every outstanding waiter with SHUT_DOWN.
 
+Fields:
+- inner protects PendingState
+- idle wakes admission and delivery waiters
+- sink receives ordered domain events
+
+Responsibilities:
+- Admit reads and dispatches
+- Match ids to waiters
+- Hold early completions
+- Drain ready events in order
+
+Collaborators:
+- DispatchGuard registers waiters
+- PumpTask submits completions
+- EventSink accepts ready events
+
+Invariants:
+- One waiter owns each live id
+- An early completion keeps its place
+- A cancelled waiter releases its slot
+- Only one emitter drains at a time
+
+Thread Safety: Dispatch workers and the pump share a mutex. Resolution sends results outside
+that lock. A single emitter then delivers ready events without holding the state lock across
+calls into the sink.
+
+Error Handling: Closing admission stops new work and bounds the wait for active calls. Closing
+the map fails remaining waiters with SHUT_DOWN. Unmatched completions never produce a second
+response.
+
+Performance Considerations: Hash lookups locate waiters by id. A bounded history detects recent
+duplicates without retaining every completion for the lifetime of the process.
+
+IPC Contract:
+- Correlation ids connect results to events
+- The waiting command receives its result first
+- The host converts domain events to IPC values
+
+Examples:
+- A fast completion waits for registration
+- A dropped future cancels its waiter
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -408,6 +450,46 @@ pub struct PendingMap {
 /*
 Purpose: Binds the expected completion kind to the channel that returns the typed result to one
 caller.
+
+Fields:
+- expected names the result shape
+- sender completes the operation’s one-shot channel
+
+Responsibilities:
+- Remember the dispatched operation
+- Select its decoder
+- Return one typed result
+- Tie emission to successful delivery
+
+Collaborators:
+- PendingMap indexes the waiter
+- CompletionKind selects decoding
+- resolve sends the result
+
+Invariants:
+- The sender is consumed once
+- The expected kind comes from dispatch
+- An absent receiver suppresses emission
+- No borrowed bytes enter the channel
+
+Thread Safety: The dispatch worker transfers ownership to the map. Whichever worker takes the
+waiter sends the result outside the mutex, so waking the receiver never holds up access to the
+map.
+
+Error Handling: A malformed result becomes a correlated error. Shutdown can also fail a waiter.
+If the receiver has already gone away, sending fails and no matching event is emitted.
+
+Performance Considerations: Each live operation needs one sender and a small kind tag. The
+result travels directly to the waiting future without polling.
+
+IPC Contract:
+- The channel carries a domain result
+- The event uses the same correlation id
+- The sender stays private to infrastructure
+
+Examples:
+- A login waiter decodes expiry times
+- A closed receiver suppresses a late event
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -456,6 +538,48 @@ enum Outbound {
 /*
 Purpose: Tracks admission, waiters, ordered delivery and bounded completion history under the
 pending map lock.
+
+Fields:
+- waiters and outbound track in-flight work and delivery order
+- completed and completed_set index recent ids
+- dispatching, reading and ui_held count outstanding work
+- emitting, admission_closed and closed govern draining and shutdown
+
+Responsibilities:
+- Count active calls
+- Hold early and ready records
+- Index recent completions
+- Reserve UI capacity
+
+Collaborators:
+- PendingMap owns the lock
+- Outbound marks delivery state
+- Waiter holds the expected completion
+
+Invariants:
+- History and its index agree
+- An unresolved head holds later events
+- Only one batch emits at once
+- UI capacity includes in-flight batches
+
+Thread Safety: PendingMap mutates the state under one mutex. Workers remove a ready batch before
+calling the event sink, then reacquire the lock to release capacity and check for more work.
+
+Error Handling: Cancellation removes stale work and records the id. A closed admission gate
+refuses new calls while the remaining counters tell shutdown whether earlier calls have
+finished.
+
+Performance Considerations: A deque preserves arrival order. A separate set tests recent ids
+without scanning the history and evicts them in the same order.
+
+IPC Contract:
+- Only ready domain events leave the queue
+- Internal counters stay local
+- UI capacity covers notices and progress
+
+Examples:
+- An early result blocks later progress until resolved
+- The oldest id leaves both history collections at capacity
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -656,6 +780,46 @@ Purpose: RAII guard for one admitted FFI verb dispatch. Calling `register` hands
 and waiter to `PendingMap`; dropping the guard on synchronous FFI error or panic ends the dispatch,
 so neither an early completion nor close_admission() waits for it.
 
+Fields:
+- pending shares the admission state
+- armed determines whether drop must abort the dispatch
+
+Responsibilities:
+- Track an admitted call
+- Transfer its id to the map
+- Disarm after handoff
+- Abort an unfinished dispatch
+
+Collaborators:
+- begin_dispatch admits the call
+- PendingMap registers its waiter
+- Registration owns cancellation after handoff
+
+Invariants:
+- One guard accounts for one dispatch
+- Only an armed guard aborts
+- Registration consumes the guard
+- Finishing wakes idle waiters when appropriate
+
+Thread Safety: The blocking worker holds the guard while calling the core. It updates the shared
+count through PendingMap so shutdown can wait for dispatch without locking the map across an ABI
+call.
+
+Error Handling: A synchronous failure drops the armed guard. Aborting ends the outstanding
+dispatch and releases events that no longer need to wait for a matching registration.
+
+Performance Considerations: The guard keeps a shared map reference and one flag. Aborting
+schedules delivery separately so a failed call need not wait for the sink.
+
+IPC Contract:
+- Only the registered id links to a command
+- The guard stays local
+- Synchronous errors return through the caller
+
+Examples:
+- A successful call registers its id
+- An early error drops the armed guard
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -676,6 +840,46 @@ pub struct DispatchGuard {
 Purpose: The owning registration of one verb's waiter, returned by `DispatchGuard::register`. The
 verb's future holds it while it awaits the completion; dropping it (after the completion, on
 timeout, or when the caller drops the future) removes the waiter, so no entry outlives its future.
+
+Fields:
+- pending identifies the shared map
+- id selects the operation to cancel
+
+Responsibilities:
+- Retain the operation id
+- Bind registration to the future
+- Cancel on drop
+- Release held events
+
+Collaborators:
+- DispatchGuard creates the registration
+- The command future owns it
+- PendingMap::cancel removes the entry
+
+Invariants:
+- Each registration names one id
+- The future owns its lifetime
+- Cancellation removes early records for that id
+- A later completion cannot revive a waiter
+
+Thread Safety: The registration can travel with its future. Cancellation takes the map mutex to
+remove the waiter and records the id before handing any newly available delivery work to a
+worker.
+
+Error Handling: Dropping a timed-out future cancels its registration. If a completion already
+removed the waiter, cleanup still discards any stale early entry for that id.
+
+Performance Considerations: Cancellation uses the correlation id for direct waiter lookup. A
+worker drains newly available events without making the dropping thread call the sink.
+
+IPC Contract:
+- The registration never crosses IPC
+- Only its id identifies the operation
+- Cancellation cannot generate a second command response
+
+Examples:
+- A timeout removes a pending waiter
+- Normal completion leaves no waiter to remove
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -726,6 +930,44 @@ impl Drop for Registration {
 /*
 Purpose: RAII admission of one bounded local read, returned by PendingMap::begin_read. The read
 holds it across its blocking C call, so close_admission() waits until the read has left the C ABI.
+
+Fields: pending retains the shared map until the read exits.
+
+Responsibilities:
+- Represent an admitted read
+- Cover the blocking call
+- Release the read count
+- Wake shutdown when idle
+
+Collaborators:
+- begin_read controls admission
+- PendingState counts readers
+- close_admission waits for active calls
+
+Invariants:
+- One guard covers one read
+- A read needs no completion waiter
+- Drop decrements the count once
+- Closing admission prevents new reads
+
+Thread Safety: The blocking worker keeps the guard while using the native handle. Shutdown waits
+on the shared condition variable and observes the reader count under the same mutex that
+protects admission.
+
+Error Handling: An early return releases the admission count just as a successful read does. If
+a read outlasts the shutdown wait, close_admission reports DeadlineExpired.
+
+Performance Considerations: The guard shares existing state and requires no per-read channel.
+The worker takes the state lock only for admission and release.
+
+IPC Contract:
+- Read results return through commands
+- No dispatch id is registered
+- The guard never enters the response
+
+Examples:
+- A loan lookup holds the guard during the call
+- A failed read also releases its slot
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1428,6 +1670,48 @@ enum InboundEvent {
 /*
 Purpose: Shares the event and log queues between callback producers and the single pump consumer.
 
+Fields:
+- priority holds terminal and update records
+- ui holds ordinary events
+- logs holds structured lines
+- closed stops admission and drained marks completed cleanup
+
+Responsibilities:
+- Separate priority traffic
+- Buffer UI work
+- Queue log lines
+- Track shutdown progress
+
+Collaborators:
+- EventPump submits records
+- PumpTask selects the next item
+- PendingMap accounts for UI capacity
+
+Invariants:
+- Each queue preserves insertion order
+- Priority precedes ordinary traffic
+- A closed queue refuses submissions
+- Drain follows the final flush
+
+Thread Safety: Callback threads lock the queues briefly to append and signal the consumer. The
+worker waits on a condition variable and releases the lock before decoding records or writing
+log lines.
+
+Error Handling: A stopped pump rejects new submissions. A full UI allowance drops ordinary
+traffic without consuming space needed for completions. The log queue has its own bound.
+
+Performance Considerations: Deque operations move owned values at the ends of each queue. A
+condition variable lets the single consumer sleep while all three queues are empty.
+
+IPC Contract:
+- Logs stay local
+- Only decoded events reach the host
+- Queue state is never serialized
+
+Examples:
+- A completion runs ahead of queued progress
+- Logs drain after both event queues empty
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1524,7 +1808,8 @@ CoreEvent emitted to EventSink through the pending map; src-tauri/src/app/compos
 it to Envelope<Event> on ipc::events::EVENT_NAME.
 
 Examples:
-pump.submit(record)?; // routes completions and failures with priority and bounds UI notices
+// Invariant: terminal events take priority over bounded UI traffic
+pump.submit(record)?;
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1772,6 +2057,48 @@ impl Drop for EventPump {
 /*
 Purpose: Owns the consumer loop for one core and connects its callback queues to pending operations
 and the log sink.
+
+Fields:
+- pending routes operations and ordered events
+- log receives diagnostics
+- queues shares the mutex and wake signal with producers
+
+Responsibilities:
+- Wait for queued work
+- Resolve completions
+- Map and deliver other records
+- Flush after delivery finishes
+
+Collaborators:
+- EventPump starts the worker
+- PendingMap correlates results
+- LogSink drains structured lines
+
+Invariants:
+- One consumer owns the loop
+- Priority records go first
+- Queue access ends before decoding
+- Drained follows delivery and flush
+
+Thread Safety: The task runs on the blocking pool. It waits for producers under the queue mutex
+and releases that lock before invoking the pending map, decoding a record or calling the log
+sink.
+
+Error Handling: An unmatched completion produces a diagnostic and no event. A rejected UI record
+releases its capacity. Shutdown waits for accepted deliveries before flushing and marking the
+queues drained.
+
+Performance Considerations: The worker removes one owned item at a time. Empty queues trigger a
+condition wait so the loop consumes no polling budget while idle.
+
+IPC Contract:
+- Domain events leave through PendingMap
+- The host chooses wire names
+- Rejected records never become UI payloads
+
+Examples:
+- A completed login resolves its waiter
+- Closing empty queues triggers the final flush
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty

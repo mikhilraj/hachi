@@ -182,6 +182,62 @@ output_example = '''
 //! checks record shapes and completion kinds before passing outcomes and events to the domain.
 //! This keeps serialization details inside infrastructure and leaves IPC conversion to the
 //! presentation boundary.
+//!
+//! ## Responsibilities
+//! - Copy callback views while the core still owns their storage
+//! - Check the shape of a result against the operation awaiting it
+//! - Convert validated records to domain outcomes and allow-listed log lines
+//!
+//! ## Contains
+//! - `AgentEventRecord` owns the fields needed after a callback returns
+//! - `copy_agent_event` and `copy_log_line` read the borrowed C records
+//! - Private wire structs describe completion results, loan rows, fine alerts and exported logs
+//! - The read decoders handle single records and lists separately
+//!
+//! ## Collaborators
+//! - `core::callbacks` supplies valid views for the duration of each copy
+//! - `core::events` matches completions to waiters and routes other events
+//! - `core::adapter` supplies the bytes from local reads
+//! - `shared_json_infrastructure` provides the JSON reader and derives
+//!
+//! ## Invariants
+//! - No borrowed pointer survives a callback
+//! - The pending operation determines the expected result type
+//! - Sign-out succeeds only with an empty result
+//! - Only the presentation layer defines the UI wire format
+//!
+//! ## Thread Safety
+//! Callback threads copy fields into owned records. The pump can decode a queued record after the
+//! core releases the original buffer. Local reads use independent input slices and share no mutable
+//! decoder state.
+//!
+//! ## Error Handling
+//! An invalid result fails its operation with a correlated error. An unknown kind or a malformed
+//! notice returns a diagnostic to the pump. The decoder never infers a successful outcome from a
+//! partial record.
+//!
+//! ## Performance Considerations
+//! Copy the fields needed by each event kind before returning to the core. Parse JSON after dequeue
+//! so the callback does not wait for deserialization.
+//!
+//! ## IPC Contract
+//! - The adapter returns domain values to application code
+//! - The composition root maps domain events to the versioned event envelope
+//! - Private JSON records and C views stay inside infrastructure
+//!
+//! ## Examples
+//! - A completed login supplies expiry and resend times to the waiting command
+//! - A sign-out result containing JSON null fails the empty-result check
+//! - A loan list decodes as an array of summaries
+//!
+//! Created_on: 5th-Nov-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tech Lead
+//! Review_date: N/A
+//! Domain_expert: Platform Engineer
+//! Related_tickets: N/A
 // crates/shell/infrastructure/src/core/json.rs
 
 use shared_json_infrastructure::{Deserialize, Value, from_slice};
@@ -277,6 +333,48 @@ pub enum CompletionKind {
 
 /*
 Purpose: The shell's local projection of the C event struct; only the fields the pump maps are kept.
+
+Fields:
+- kind, correlation_id, status and code identify the event and result
+- result and malformed_result preserve the completion bytes and view validity
+- label, step_index and min_app_version describe progress and updates
+- text, alert_kind, amount_minor_units and amount_currency carry notice data
+
+Responsibilities:
+- Own the callback data
+- Distinguish event kinds
+- Preserve invalid result views for rejection
+- Defer decoding to the pump
+
+Collaborators:
+- copy_agent_event reads the C fields
+- EventPump accepts the owned record
+- PendingMap supplies the expected completion kind
+
+Invariants:
+- Every retained view is copied
+- The kind selects meaningful fields
+- Malformed and absent results stay distinct
+- Only a waiter determines a completion shape
+
+Thread Safety: The callback constructs the record on the delivering thread. Moving it into the
+pump transfers all owned buffers so the consumer can decode after the original callback has
+returned.
+
+Error Handling: A malformed completion produces a correlated error. Unknown event kinds and
+invalid notice contents return diagnostics to the worker, which skips the affected event.
+
+Performance Considerations: Copying only the views used by the current kind avoids allocating
+unrelated buffers. The pump performs expensive parsing outside the callback.
+
+IPC Contract:
+- Only domain values reach the host
+- The operation id survives conversion
+- Native pointers never enter a payload
+
+Examples:
+- A progress record carries a step index
+- An invalid nonempty result with a null pointer sets malformed_result
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -542,6 +640,48 @@ fn exact_name(names: &[&'static str], value: &str) -> Option<&'static str> {
 Purpose: Decodes the login result with its required string correlation id so a missing id fails at
 the ABI boundary.
 
+Fields:
+- otp_expires_at_ms gives the expiry instant
+- resend_after_ms gives the delay
+- _correlation_id requires the correlation_id string
+
+Responsibilities:
+- Decode the LoginWire fields
+- Preserve the core representation
+- Keep serialization private
+- Supply values for LoginOutcome
+
+Collaborators:
+- shared_json_infrastructure reads the object
+- decode_completion uses this shape
+- LoginOutcome carries the domain result
+
+Invariants:
+- The waiter supplies the outcome id
+- Required fields must decode at their declared types
+- The decoder retains no borrowed C views
+- The domain owns the converted values
+
+Thread Safety: Each decode owns a separate LoginWire value. The worker can move its fields into
+the result without a lock or a reference to the original input buffer.
+
+Error Handling: A missing correlation_id fails decoding. The enclosing decoder rejects the
+result as INTERNAL so callers never receive an outcome assembled from only the fields that
+happened to decode.
+
+Performance Considerations: Deserialization allocates owned strings for the record. Conversion
+moves the available fields into the domain value without serializing an intermediate JSON
+document.
+
+IPC Contract:
+- LoginWire stays inside the codec
+- LoginOutcome passes through the domain boundary
+- Presentation selects the public fields
+
+Examples:
+- The expiry time stays in milliseconds
+- A missing correlation_id fails decoding
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -567,6 +707,45 @@ struct LoginWire {
 /*
 Purpose: Extracts the opaque account id returned by session verification.
 
+Fields: account_id holds the opaque account identifier.
+
+Responsibilities:
+- Decode the SessionWire fields
+- Preserve the core representation
+- Keep serialization private
+- Supply values for SessionOutcome
+
+Collaborators:
+- shared_json_infrastructure reads the object
+- decode_completion uses this shape
+- SessionOutcome carries the domain result
+
+Invariants:
+- The account id remains inside the shell
+- Required fields must decode at their declared types
+- The decoder retains no borrowed C views
+- The domain owns the converted values
+
+Thread Safety: Each decode owns a separate SessionWire value. The worker can move its fields
+into the result without a lock or a reference to the original input buffer.
+
+Error Handling: A numeric account id fails decoding. The enclosing decoder rejects the result as
+INTERNAL so callers never receive an outcome assembled from only the fields that happened to
+decode.
+
+Performance Considerations: Deserialization allocates owned strings for the record. Conversion
+moves the available fields into the domain value without serializing an intermediate JSON
+document.
+
+IPC Contract:
+- SessionWire stays inside the codec
+- SessionOutcome passes through the domain boundary
+- Presentation selects the public fields
+
+Examples:
+- Verification supplies an account id
+- A numeric account id fails decoding
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -585,6 +764,47 @@ struct SessionWire {
 
 /*
 Purpose: Decodes an integer amount together with the currency that determines its minor unit.
+
+Fields:
+- minor_units holds an integer quantity
+- currency identifies its denomination
+
+Responsibilities:
+- Decode the MoneyAmountWire fields
+- Preserve the core representation
+- Keep serialization private
+- Supply values for CoreMoneyAmount
+
+Collaborators:
+- shared_json_infrastructure reads the object
+- DecideApprovalWire uses this shape
+- CoreMoneyAmount carries the domain result
+
+Invariants:
+- The integer amount stays paired with its currency
+- Required fields must decode at their declared types
+- The decoder retains no borrowed C views
+- The domain owns the converted values
+
+Thread Safety: Each decode owns a separate MoneyAmountWire value. The worker can move its fields
+into the result without a lock or a reference to the original input buffer.
+
+Error Handling: A fractional minor unit fails decoding. The enclosing decoder rejects the result
+as INTERNAL so callers never receive an outcome assembled from only the fields that happened to
+decode.
+
+Performance Considerations: Deserialization allocates owned strings for the record. Conversion
+moves the available fields into the domain value without serializing an intermediate JSON
+document.
+
+IPC Contract:
+- MoneyAmountWire stays inside the codec
+- CoreMoneyAmount passes through the domain boundary
+- Presentation selects the public fields
+
+Examples:
+- Zero minor units remain zero
+- A fractional minor unit fails decoding
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -607,6 +827,48 @@ struct MoneyAmountWire {
 /*
 Purpose: Collects optional browser and payment destinations with their expected origin, package and
 related task id.
+
+Fields:
+- url and payment_uri describe optional destinations
+- expected_origin and expected_package constrain the destination
+- task_id links the handoff to a task
+
+Responsibilities:
+- Decode the ApprovalHandoffWire fields
+- Preserve the core representation
+- Keep serialization private
+- Supply values for CoreApprovalHandoff
+
+Collaborators:
+- shared_json_infrastructure reads the object
+- DecideApprovalWire uses this shape
+- CoreApprovalHandoff carries the domain result
+
+Invariants:
+- Missing destinations remain absent
+- Required fields must decode at their declared types
+- The decoder retains no borrowed C views
+- The domain owns the converted values
+
+Thread Safety: Each decode owns a separate ApprovalHandoffWire value. The worker can move its
+fields into the result without a lock or a reference to the original input buffer.
+
+Error Handling: A numeric task_id fails decoding. The enclosing decoder rejects the result as
+INTERNAL so callers never receive an outcome assembled from only the fields that happened to
+decode.
+
+Performance Considerations: Deserialization allocates owned strings for the record. Conversion
+moves the available fields into the domain value without serializing an intermediate JSON
+document.
+
+IPC Contract:
+- ApprovalHandoffWire stays inside the codec
+- CoreApprovalHandoff passes through the domain boundary
+- Presentation selects the public fields
+
+Examples:
+- A browser handoff retains its expected origin
+- A numeric task_id fails decoding
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -635,6 +897,48 @@ struct ApprovalHandoffWire {
 /*
 Purpose: Decodes the approval result with its optional amount and handoff, keeping the decision as
 text for validation.
+
+Fields:
+- approval_id and task_id identify the decision
+- kind, summary and expires_at_ms describe the request
+- amount, decision and handoff carry optional details
+
+Responsibilities:
+- Decode the DecideApprovalWire fields
+- Preserve the core representation
+- Keep serialization private
+- Supply values for DecideApprovalOutcome
+
+Collaborators:
+- shared_json_infrastructure reads the object
+- decode_completion uses this shape
+- DecideApprovalOutcome carries the domain result
+
+Invariants:
+- A present decision must match an exact supported name
+- Required fields must decode at their declared types
+- The decoder retains no borrowed C views
+- The domain owns the converted values
+
+Thread Safety: Each decode owns a separate DecideApprovalWire value. The worker can move its
+fields into the result without a lock or a reference to the original input buffer.
+
+Error Handling: An unknown decision fails conversion. The enclosing decoder rejects the result
+as INTERNAL so callers never receive an outcome assembled from only the fields that happened to
+decode.
+
+Performance Considerations: Deserialization allocates owned strings for the record. Conversion
+moves the available fields into the domain value without serializing an intermediate JSON
+document.
+
+IPC Contract:
+- DecideApprovalWire stays inside the codec
+- DecideApprovalOutcome passes through the domain boundary
+- Presentation selects the public fields
+
+Examples:
+- An absent amount stays absent
+- An unknown decision fails conversion
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -990,6 +1294,47 @@ fn map_level(level: i32) -> LogLevel {
 /*
 Purpose: Isolates the loan record's JSON representation from the domain type used by callers.
 
+Fields:
+- id and kind identify the loan
+- due_on and status retain the returned date and state
+
+Responsibilities:
+- Decode the LoanSummaryWire fields
+- Preserve the core representation
+- Keep serialization private
+- Supply values for LoanSummaryOutcome
+
+Collaborators:
+- shared_json_infrastructure reads the object
+- decode_loan_list and decode_loan_summary uses this shape
+- LoanSummaryOutcome carries the domain result
+
+Invariants:
+- The due date stays in its original string form
+- Required fields must decode at their declared types
+- The decoder retains no borrowed C views
+- The domain owns the converted values
+
+Thread Safety: Each decode owns a separate LoanSummaryWire value. The worker can move its fields
+into the result without a lock or a reference to the original input buffer.
+
+Error Handling: A missing id invalidates the row. The enclosing decoder rejects the result as
+INTERNAL so callers never receive an outcome assembled from only the fields that happened to
+decode.
+
+Performance Considerations: Deserialization allocates owned strings for the record. Conversion
+moves the available fields into the domain value without serializing an intermediate JSON
+document.
+
+IPC Contract:
+- LoanSummaryWire stays inside the codec
+- LoanSummaryOutcome passes through the domain boundary
+- Presentation selects the public fields
+
+Examples:
+- A single lookup produces one summary
+- A missing id invalidates the row
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1088,6 +1433,48 @@ pub fn decode_loan_summary(bytes: &[u8]) -> Result<LoanSummaryOutcome, CoreError
 /*
 Purpose: Decodes one outstanding fine with its amount and due instant from the core's alert record.
 
+Fields:
+- alert_id identifies the fine
+- amount_minor_units and currency describe the balance
+- due_at_millis gives the deadline
+
+Responsibilities:
+- Decode the FineAlertWire fields
+- Preserve the core representation
+- Keep serialization private
+- Supply values for FineSummaryOutcome
+
+Collaborators:
+- shared_json_infrastructure reads the object
+- decode_fine_list uses this shape
+- FineSummaryOutcome carries the domain result
+
+Invariants:
+- The alert id becomes the fine id
+- Required fields must decode at their declared types
+- The decoder retains no borrowed C views
+- The domain owns the converted values
+
+Thread Safety: Each decode owns a separate FineAlertWire value. The worker can move its fields
+into the result without a lock or a reference to the original input buffer.
+
+Error Handling: A missing currency invalidates the row. The enclosing decoder rejects the result
+as INTERNAL so callers never receive an outcome assembled from only the fields that happened to
+decode.
+
+Performance Considerations: Deserialization allocates owned strings for the record. Conversion
+moves the available fields into the domain value without serializing an intermediate JSON
+document.
+
+IPC Contract:
+- FineAlertWire stays inside the codec
+- FineSummaryOutcome passes through the domain boundary
+- Presentation selects the public fields
+
+Examples:
+- The deadline maps directly to due_at_ms
+- A missing currency invalidates the row
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1142,6 +1529,47 @@ pub fn decode_fine_list(bytes: &[u8]) -> Result<Vec<FineSummaryOutcome>, CoreErr
 /*
 Purpose: Represents one field retained by the core for a redacted log export.
 
+Fields:
+- key names the exported field
+- value holds its redacted text
+
+Responsibilities:
+- Decode the LogFieldWire fields
+- Preserve the core representation
+- Keep serialization private
+- Supply values for ExportedLogRecord
+
+Collaborators:
+- shared_json_infrastructure reads the object
+- LogRecordWire uses this shape
+- ExportedLogRecord carries the domain result
+
+Invariants:
+- Each key remains paired with its returned value
+- Required fields must decode at their declared types
+- The decoder retains no borrowed C views
+- The domain owns the converted values
+
+Thread Safety: Each decode owns a separate LogFieldWire value. The worker can move its fields
+into the result without a lock or a reference to the original input buffer.
+
+Error Handling: A non-string value invalidates the field. The enclosing decoder rejects the
+result as INTERNAL so callers never receive an outcome assembled from only the fields that
+happened to decode.
+
+Performance Considerations: Deserialization allocates owned strings for the record. Conversion
+moves the available fields into the domain value without serializing an intermediate JSON
+document.
+
+IPC Contract:
+- LogFieldWire stays inside the codec
+- ExportedLogRecord passes through the domain boundary
+- Presentation selects the public fields
+
+Examples:
+- An exported field becomes a string pair
+- A non-string value invalidates the field
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1162,6 +1590,47 @@ struct LogFieldWire {
 
 /*
 Purpose: Groups the exported log level with the fields that passed the core's redaction checks.
+
+Fields:
+- level gives the severity name
+- fields contains the ordered exported entries
+
+Responsibilities:
+- Decode the LogRecordWire fields
+- Preserve the core representation
+- Keep serialization private
+- Supply values for ExportedLogRecord
+
+Collaborators:
+- shared_json_infrastructure reads the object
+- decode_log_export uses this shape
+- ExportedLogRecord carries the domain result
+
+Invariants:
+- The level must match an allowed name
+- Required fields must decode at their declared types
+- The decoder retains no borrowed C views
+- The domain owns the converted values
+
+Thread Safety: Each decode owns a separate LogRecordWire value. The worker can move its fields
+into the result without a lock or a reference to the original input buffer.
+
+Error Handling: An unknown level invalidates the export. The enclosing decoder rejects the
+result as INTERNAL so callers never receive an outcome assembled from only the fields that
+happened to decode.
+
+Performance Considerations: Deserialization allocates owned strings for the record. Conversion
+moves the available fields into the domain value without serializing an intermediate JSON
+document.
+
+IPC Contract:
+- LogRecordWire stays inside the codec
+- ExportedLogRecord passes through the domain boundary
+- Presentation selects the public fields
+
+Examples:
+- An empty field list stays empty
+- An unknown level invalidates the export
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty

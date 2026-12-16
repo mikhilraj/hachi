@@ -432,6 +432,30 @@ Serde Shape:
 {"v":1,"data":{"ipc_version":1,"app_version":"1.0.0","abi_version":2}}; an absent Option is null or
 omitted per type and tested.
 
+Responsibilities:
+- Stamp the current IPC version
+- Carry one typed payload
+- Keep the same outer shape for hello and events
+
+Collaborators:
+- DESKTOP_IPC_VERSION sets v
+- HelloPayload carries startup information
+- Event carries later notifications
+
+Invariants:
+- The constructor uses the shell version
+- The payload stays under data
+- Operational responses remain bare
+
+Thread Safety: Each envelope owns its payload. Sharing an envelope between threads depends on
+the bounds of its contained type.
+
+Error Handling: The receiver checks the version before interpreting the payload. An incompatible
+version leads to the update view instead of ordinary event handling.
+
+Performance Considerations: Construction moves the payload and adds one integer. Serialization
+needs no intermediate map or second encoded payload.
+
 IPC Contract:
 Envelope<T> { v, data } for every event and the hello handshake; bare {Command}Response for
 operational commands; the UI compares v on mount and on every event.
@@ -501,6 +525,42 @@ Fields:
 - limit: the page size the UI asks for, 1..=MAX_PAGE_SIZE
 - v: the DESKTOP_IPC_VERSION the UI declares, if it sends one
 
+Serde Shape: The JSON object uses the declared Rust field names. The optional unsigned integer v
+defaults to None and is omitted during serialization when absent.
+
+Responsibilities:
+- Identify the input to list_loans
+- Check the declared version
+- Pass the checked fields to the handler
+
+Collaborators:
+- list_loans receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The limit is between one and MAX_PAGE_SIZE
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The list_loans handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A rejected field
+supplies its name to the handler without echoing the submitted value.
+
+Performance Considerations: The handler checks the version and request fields in place without
+serializing the request again or querying the core.
+
+IPC Contract:
+- list_loans accepts LoanListRequest
+- The handler validates before dispatch
+- Adding a required field changes the versioned contract
+
+Examples:
+- A one-row page is valid
+- A zero limit fails validation
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -565,6 +625,42 @@ Fields:
 - loans: the page of loan summaries, in the core's order
 - correlation_id: the id the adapter minted for this bounded local read
 
+Serde Shape: The loans key holds an array of LoanSummary objects. The correlation_id string
+belongs to the whole result, including an empty array.
+
+Responsibilities:
+- Carry the ordered loans
+- Preserve the declared field types
+- Expose only the fields needed by list_loans
+
+Collaborators:
+- LoanListOutcome supplies the data
+- list_loans uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The read id covers the entire collection
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each LoanListResponse owns its data. Serialization borrows the value and requires
+no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed LoanListResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Conversion visits each LoanSummary once and collects the rows in
+order. Serialization cost grows with the total size of the loans.
+
+IPC Contract:
+- list_loans returns LoanListResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- An empty result still includes correlation_id
+- Two loans retain the order returned by the core
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -586,6 +682,47 @@ pub struct LoanListResponse {
 
 /*
 Purpose: One row of the list; the id is a string on the wire and never a raw pointer.
+
+Fields:
+- id identifies the loan
+- kind and status carry core names
+- due_on holds the due date
+
+Serde Shape: The four fields are JSON strings. The due_on field retains the RFC 3339 text
+supplied by the core without local formatting.
+
+Responsibilities:
+- Carry one loan row
+- Preserve the declared field types
+- Expose only the fields needed by the loan list or lookup result
+
+Collaborators:
+- LoanSummaryOutcome supplies the data
+- The loan list or lookup result uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The loan id is opaque
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each LoanSummary owns its data. Serialization borrows the value and requires no
+access to mutable application state.
+
+Error Handling: A malformed LoanSummary prevents the containing object from decoding. The
+receiver must reject that object instead of filling in missing required values.
+
+Performance Considerations: Conversion transfers the fields directly into the wire value.
+Serialization needs no intermediate dictionary or second copy of the complete object.
+
+IPC Contract:
+- The loan list or lookup result embeds LoanSummary
+- The surrounding object supplies the context
+- Renaming a field requires a version change
+
+Examples:
+- A list preserves row order
+- A lookup returns the same row shape
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -615,6 +752,44 @@ pub struct LoanSummary {
 /*
 Purpose: The operation id the core mints and every completion event carries. Deserialization goes
 through new() (try_from), so an empty or blank id is refused on the wire as in code.
+
+Fields: The private tuple field owns the validated string.
+
+Serde Shape: The newtype serializes as one JSON string. Deserialization first reads a String and
+then applies the fallible conversion to CorrelationId.
+
+Responsibilities:
+- Own the id
+- Reject blank values
+- Expose borrowed and owned access
+
+Collaborators:
+- TryFrom checks incoming strings
+- ValidationError names the invalid field
+- IpcError retains valid ids
+
+Invariants:
+- An accepted id contains non-whitespace text
+- The original spelling is preserved
+- The wire value stays a string
+
+Thread Safety: The newtype owns its text. Readers borrow it immutably and callers can move the
+complete id between threads.
+
+Error Handling: Deserialization uses the same constructor as Rust callers. An empty or
+whitespace-only string fails validation before it can identify an operation.
+
+Performance Considerations: Checking for blank text scans the string without allocating a
+trimmed copy. Consuming the id returns its original buffer.
+
+IPC Contract:
+- The id is opaque
+- A blank string is invalid
+- The error payload may omit an unavailable id
+
+Examples:
+- A nonblank id round-trips unchanged
+- A whitespace-only string fails construction
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -742,6 +917,46 @@ const REDACTED: &str = "[redacted]";
 Purpose: The sign-in request; the account is the member's phone number, never a challenge id.
 Its Debug output redacts the phone number.
 
+Fields:
+- phone_number identifies the account
+- v optionally declares the UI’s IPC version.
+
+Serde Shape: The JSON object uses the declared Rust field names. The optional unsigned integer v
+defaults to None and is omitted during serialization when absent.
+
+Responsibilities:
+- Identify the input to login
+- Check the declared version
+- Pass the checked fields to the handler
+
+Collaborators:
+- login receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The number must be nonempty and Debug hides it
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The login handler owns each request. Validation reads its fields without locking
+or modifying shared application state.
+
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A rejected field
+supplies its name to the handler without echoing the submitted value.
+
+Performance Considerations: The handler checks the version and request fields in place without
+serializing the request again or querying the core.
+
+IPC Contract:
+- login accepts LoginRequest
+- The handler validates before dispatch
+- Adding a required field changes the versioned contract
+
+Examples:
+- A submitted number starts the login flow
+- An empty number fails validation
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -823,6 +1038,47 @@ impl LoginRequest {
 /*
 Purpose: The sign-in response, matching the core's LoginOutcome field for field.
 
+Fields:
+- correlation_id identifies the call
+- otp_expires_at_ms gives the expiry instant
+- resend_after_ms gives the delay
+
+Serde Shape: The JSON object contains one id string and two integer times. Expiry is an absolute
+timestamp and the resend delay is a duration.
+
+Responsibilities:
+- Carry the login timing information
+- Preserve the declared field types
+- Expose only the fields needed by login
+
+Collaborators:
+- LoginOutcome supplies the data
+- login uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- Both times use milliseconds
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each LoginResponse owns its data. Serialization borrows the value and requires no
+access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed LoginResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Conversion transfers the fields directly into the wire value.
+Serialization needs no intermediate dictionary or second copy of the complete object.
+
+IPC Contract:
+- login returns LoginResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- The UI starts its resend timer from the delay
+- The UI compares expiry with the current time
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -848,6 +1104,47 @@ pub struct LoginResponse {
 /*
 Purpose: The verify_otp request, matching the core's method arguments field for field.
 Its Debug output redacts the phone number and the one-time code.
+
+Fields:
+- phone_number identifies the pending login
+- otp carries the submitted code
+- v optionally declares the UI’s IPC version.
+
+Serde Shape: The JSON object uses the declared Rust field names. The optional unsigned integer v
+defaults to None and is omitted during serialization when absent.
+
+Responsibilities:
+- Identify the input to verify_otp
+- Check the declared version
+- Pass the checked fields to the handler
+
+Collaborators:
+- verify_otp receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- Both strings must be nonempty and Debug hides both
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The verify_otp handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A rejected field
+supplies its name to the handler without echoing the submitted value.
+
+Performance Considerations: The handler checks the version and request fields in place without
+serializing the request again or querying the core.
+
+IPC Contract:
+- verify_otp accepts VerifyOtpRequest
+- The handler validates before dispatch
+- Adding a required field changes the versioned contract
+
+Examples:
+- The code travels with the original number
+- An empty code fails validation
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -937,6 +1234,44 @@ impl VerifyOtpRequest {
 /*
 Purpose: The signed-in session's response; the token stays in the core.
 
+Fields: correlation_id identifies the verification operation.
+
+Serde Shape: The response is a JSON object with one required string field named correlation_id.
+The id is opaque even when it contains digits.
+
+Responsibilities:
+- Carry the verification correlation id
+- Preserve the declared field types
+- Expose only the fields needed by verify_otp
+
+Collaborators:
+- SessionOutcome supplies the data
+- verify_otp uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The account id stays private
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each SessionResponse owns its data. Serialization borrows the value and requires
+no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed SessionResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Moving the correlation string into the response reuses its
+allocation. The serializer writes a single field without constructing a collection.
+
+IPC Contract:
+- verify_otp returns SessionResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- Successful verification returns the operation id
+- A failure returns an error instead of a partial response
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -955,6 +1290,47 @@ pub struct SessionResponse {
 
 /*
 Purpose: The approval-decision request: the approval and the user's decision.
+
+Fields:
+- approval_id selects the approval
+- decision carries the explicit choice
+- v optionally declares the UI’s IPC version.
+
+Serde Shape: The JSON object uses the declared Rust field names. The optional unsigned integer v
+defaults to None and is omitted during serialization when absent.
+
+Responsibilities:
+- Identify the input to decide_approval
+- Check the declared version
+- Pass the checked fields to the handler
+
+Collaborators:
+- decide_approval receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The id is nonempty and the choice is DECISION_APPROVED or DECISION_DENIED
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The decide_approval handler owns each request. Validation reads its fields
+without locking or modifying shared application state.
+
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A rejected field
+supplies its name to the handler without echoing the submitted value.
+
+Performance Considerations: The handler checks the version and request fields in place without
+serializing the request again or querying the core.
+
+IPC Contract:
+- decide_approval accepts DecideApprovalRequest
+- The handler validates before dispatch
+- Adding a required field changes the versioned contract
+
+Examples:
+- An approval keeps the selected id
+- An unknown decision fails validation
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1020,6 +1396,46 @@ impl DecideApprovalRequest {
 /*
 Purpose: One amount in the approval record's JSON: minor units and the currency code.
 
+Fields:
+- minor_units gives the signed integer quantity
+- currency identifies its denomination
+
+Serde Shape: The JSON object pairs a signed integer minor_units with a currency string. The
+amount never passes through a floating-point field.
+
+Responsibilities:
+- Carry an amount and currency together
+- Preserve the declared field types
+- Expose only the fields needed by an approval or fine
+
+Collaborators:
+- CoreMoneyAmount supplies the data
+- An approval or fine uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The unit count keeps its sign
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each MoneyAmount owns its data. Serialization borrows the value and requires no
+access to mutable application state.
+
+Error Handling: A malformed MoneyAmount prevents the containing object from decoding. The
+receiver must reject that object instead of filling in missing required values.
+
+Performance Considerations: Conversion transfers the fields directly into the wire value.
+Serialization needs no intermediate dictionary or second copy of the complete object.
+
+IPC Contract:
+- An approval or fine embeds MoneyAmount
+- The surrounding object supplies the context
+- Renaming a field requires a version change
+
+Examples:
+- Zero stays zero
+- A negative quantity keeps the same currency
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1043,6 +1459,47 @@ pub struct MoneyAmount {
 Purpose: The checkout hand-off on the approval record: exactly one of `url` or the app's
 payment-rail URI field (`payment_uri`), with the expected origin for a URL and the expected package
 for a payment-app intent.
+
+Fields:
+- url and payment_uri identify alternative destinations
+- expected_origin and expected_package constrain the target
+- task_id optionally links a task
+
+Serde Shape: The object uses five optional strings. Serde writes absent values as JSON null and
+accepts missing optional fields when reading the object.
+
+Responsibilities:
+- Carry the destination and its constraints
+- Preserve the declared field types
+- Expose only the fields needed by DecideApprovalResponse
+
+Collaborators:
+- CoreApprovalHandoff supplies the data
+- DecideApprovalResponse uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- Opening a destination requires checking the matching constraint
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each ApprovalHandoff owns its data. Serialization borrows the value and requires
+no access to mutable application state.
+
+Error Handling: A malformed ApprovalHandoff prevents the containing object from decoding. The
+receiver must reject that object instead of filling in missing required values.
+
+Performance Considerations: Conversion transfers the fields directly into the wire value.
+Serialization needs no intermediate dictionary or second copy of the complete object.
+
+IPC Contract:
+- DecideApprovalResponse embeds ApprovalHandoff
+- The surrounding object supplies the context
+- Renaming a field requires a version change
+
+Examples:
+- A browser URL carries its expected origin
+- A payment URI carries its expected package
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1074,6 +1531,47 @@ pub struct ApprovalHandoff {
 
 /*
 Purpose: The decide_approval response: the approval record's fields, as the core returned them.
+
+Fields:
+- approval_id and task_id identify the record
+- kind, summary and expires_at_ms describe the approval
+- amount, decision and handoff hold optional results
+
+Serde Shape: The object uses strings for ids, kind and summary, an integer expiry and nullable
+amount, decision and handoff fields. Present amounts and handoffs are nested objects.
+
+Responsibilities:
+- Carry the recorded decision
+- Preserve the declared field types
+- Expose only the fields needed by decide_approval
+
+Collaborators:
+- DecideApprovalOutcome supplies the data
+- decide_approval uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- An absent decision remains absent
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each DecideApprovalResponse owns its data. Serialization borrows the value and
+requires no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed DecideApprovalResponse
+fails decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Conversion transfers the fields directly into the wire value.
+Serialization needs no intermediate dictionary or second copy of the complete object.
+
+IPC Contract:
+- decide_approval returns DecideApprovalResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- A priced approval includes an amount
+- An undecided record keeps a null decision
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1114,6 +1612,46 @@ pub struct DecideApprovalResponse {
 
 /*
 Purpose: The get_loan request: the one loan id.
+
+Fields:
+- loan_id identifies the selected loan
+- v optionally declares the UI’s IPC version.
+
+Serde Shape: The JSON object uses the declared Rust field names. The optional unsigned integer v
+defaults to None and is omitted during serialization when absent.
+
+Responsibilities:
+- Identify the input to get_loan
+- Check the declared version
+- Pass the checked fields to the handler
+
+Collaborators:
+- get_loan receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The loan id must be nonempty
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The get_loan handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A rejected field
+supplies its name to the handler without echoing the submitted value.
+
+Performance Considerations: The handler checks the version and request fields in place without
+serializing the request again or querying the core.
+
+IPC Contract:
+- get_loan accepts GetLoanRequest
+- The handler validates before dispatch
+- Adding a required field changes the versioned contract
+
+Examples:
+- A selected row supplies its id
+- An empty loan id fails validation
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1173,6 +1711,44 @@ impl GetLoanRequest {
 /*
 Purpose: The get_loan response: the one loan row.
 
+Fields: loan contains the selected LoanSummary.
+
+Serde Shape: The loan key holds a single nested object. Its id, kind, due_on and status fields
+use the same spelling as a list row.
+
+Responsibilities:
+- Carry one selected loan
+- Preserve the declared field types
+- Expose only the fields needed by get_loan
+
+Collaborators:
+- LoanSummaryOutcome supplies the data
+- get_loan uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The result contains one row
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each GetLoanResponse owns its data. Serialization borrows the value and requires
+no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed GetLoanResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Conversion transfers the fields directly into the wire value.
+Serialization needs no intermediate dictionary or second copy of the complete object.
+
+IPC Contract:
+- get_loan returns GetLoanResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- Selecting a row returns its summary
+- An array cannot replace the loan object
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1191,6 +1767,46 @@ pub struct GetLoanResponse {
 
 /*
 Purpose: The place_hold request: the loan to hold.
+
+Fields:
+- loan_id names the loan to hold
+- v optionally declares the UI’s IPC version.
+
+Serde Shape: The JSON object uses the declared Rust field names. The optional unsigned integer v
+defaults to None and is omitted during serialization when absent.
+
+Responsibilities:
+- Identify the input to place_hold
+- Check the declared version
+- Pass the checked fields to the handler
+
+Collaborators:
+- place_hold receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The loan id must be nonempty
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The place_hold handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A rejected field
+supplies its name to the handler without echoing the submitted value.
+
+Performance Considerations: The handler checks the version and request fields in place without
+serializing the request again or querying the core.
+
+IPC Contract:
+- place_hold accepts PlaceHoldRequest
+- The handler validates before dispatch
+- Adding a required field changes the versioned contract
+
+Examples:
+- Selecting a loan supplies the target
+- A missing loan_id cannot decode
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1250,6 +1866,44 @@ impl PlaceHoldRequest {
 /*
 Purpose: The place_hold response: the operation's correlation id.
 
+Fields: correlation_id identifies the hold placement operation.
+
+Serde Shape: The response is a JSON object with one required string field named correlation_id.
+The id is opaque even when it contains digits.
+
+Responsibilities:
+- Carry the hold placement correlation id
+- Preserve the declared field types
+- Expose only the fields needed by place_hold
+
+Collaborators:
+- PlaceHoldOutcome supplies the data
+- place_hold uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The operation id is distinct from a hold id
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each PlaceHoldResponse owns its data. Serialization borrows the value and
+requires no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed PlaceHoldResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Moving the correlation string into the response reuses its
+allocation. The serializer writes a single field without constructing a collection.
+
+IPC Contract:
+- place_hold returns PlaceHoldResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- Successful hold placement returns the operation id
+- A failure returns an error instead of a partial response
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1268,6 +1922,46 @@ pub struct PlaceHoldResponse {
 
 /*
 Purpose: The pay_fine request: the fine to pay.
+
+Fields:
+- fine_id selects the outstanding fine
+- v optionally declares the UI’s IPC version.
+
+Serde Shape: The JSON object uses the declared Rust field names. The optional unsigned integer v
+defaults to None and is omitted during serialization when absent.
+
+Responsibilities:
+- Identify the input to pay_fine
+- Check the declared version
+- Pass the checked fields to the handler
+
+Collaborators:
+- pay_fine receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- Only a nonempty id identifies the fine and the core determines its amount
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The pay_fine handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A rejected field
+supplies its name to the handler without echoing the submitted value.
+
+Performance Considerations: The handler checks the version and request fields in place without
+serializing the request again or querying the core.
+
+IPC Contract:
+- pay_fine accepts PayFineRequest
+- The handler validates before dispatch
+- Adding a required field changes the versioned contract
+
+Examples:
+- Selecting a fine supplies its id
+- An empty fine id fails validation
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1327,6 +2021,44 @@ impl PayFineRequest {
 /*
 Purpose: The pay_fine response: the operation's correlation id.
 
+Fields: correlation_id identifies the payment operation.
+
+Serde Shape: The response is a JSON object with one required string field named correlation_id.
+The id is opaque even when it contains digits.
+
+Responsibilities:
+- Carry the payment correlation id
+- Preserve the declared field types
+- Expose only the fields needed by pay_fine
+
+Collaborators:
+- PayFineOutcome supplies the data
+- pay_fine uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The id does not specify an amount
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each PayFineResponse owns its data. Serialization borrows the value and requires
+no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed PayFineResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Moving the correlation string into the response reuses its
+allocation. The serializer writes a single field without constructing a collection.
+
+IPC Contract:
+- pay_fine returns PayFineResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- A successful payment returns the operation id
+- A failure returns an error instead of a partial response
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1346,6 +2078,44 @@ pub struct PayFineResponse {
 /*
 Purpose: The sign_out request: the member ends the session. Its one field is the optional declared
 version, so the UI's bare invoke with no argument is the same request declaring none.
+
+Fields: v optionally declares the UI’s IPC version.
+
+Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
+Serialization omits v when it is None.
+
+Responsibilities:
+- Identify the input to sign_out
+- Check the declared version
+- Allow a call without arguments
+
+Collaborators:
+- sign_out receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The current session determines the target
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The sign_out handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: An unsupported v yields IPC_VERSION_MISMATCH before the handler calls the
+application. An omitted request and an empty object declare no version.
+
+Performance Considerations: Validation compares at most one integer. The empty request needs no
+collection, text buffer or lookup in application state.
+
+IPC Contract:
+- sign_out accepts SignOutRequest
+- The entire request may be absent
+- Adding a required field changes the versioned contract
+
+Examples:
+- A bare invocation requests sign-out
+- A mismatched v stops the call before application dispatch
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1398,6 +2168,44 @@ impl SignOutRequest {
 /*
 Purpose: The sign_out response: the operation's correlation id; the session ends in the core.
 
+Fields: correlation_id identifies the sign-out operation.
+
+Serde Shape: The response is a JSON object with one required string field named correlation_id.
+The id is opaque even when it contains digits.
+
+Responsibilities:
+- Carry the sign-out correlation id
+- Preserve the declared field types
+- Expose only the fields needed by sign_out
+
+Collaborators:
+- SignOutOutcome supplies the data
+- sign_out uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- Session state stays in the core
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each SignOutResponse owns its data. Serialization borrows the value and requires
+no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed SignOutResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Moving the correlation string into the response reuses its
+allocation. The serializer writes a single field without constructing a collection.
+
+IPC Contract:
+- sign_out returns SignOutResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- A successful sign-out returns the operation id
+- A failure returns an error instead of a partial response
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1416,6 +2224,46 @@ pub struct SignOutResponse {
 
 /*
 Purpose: The list_holds request: the page bound.
+
+Fields:
+- limit caps the number of holds requested
+- v optionally declares the UI’s IPC version.
+
+Serde Shape: The JSON object uses the declared Rust field names. The optional unsigned integer v
+defaults to None and is omitted during serialization when absent.
+
+Responsibilities:
+- Identify the input to list_holds
+- Check the declared version
+- Pass the checked fields to the handler
+
+Collaborators:
+- list_holds receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The limit is between one and MAX_PAGE_SIZE
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The list_holds handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A rejected field
+supplies its name to the handler without echoing the submitted value.
+
+Performance Considerations: The handler checks the version and request fields in place without
+serializing the request again or querying the core.
+
+IPC Contract:
+- list_holds accepts HoldListRequest
+- The handler validates before dispatch
+- Adding a required field changes the versioned contract
+
+Examples:
+- A one-row page is valid
+- An oversized limit fails validation
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1475,6 +2323,47 @@ impl HoldListRequest {
 /*
 Purpose: One hold row; every value is a string the core returned.
 
+Fields:
+- id identifies the hold
+- loan_id identifies the associated loan
+- status names the current state
+
+Serde Shape: The JSON row contains three strings. The id and loan_id have distinct keys so a
+caller can select the right object for each action.
+
+Responsibilities:
+- Carry one hold row
+- Preserve the declared field types
+- Expose only the fields needed by HoldListResponse
+
+Collaborators:
+- HoldSummaryOutcome supplies the data
+- HoldListResponse uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The hold id and loan id have separate roles
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each HoldSummary owns its data. Serialization borrows the value and requires no
+access to mutable application state.
+
+Error Handling: A malformed HoldSummary prevents the containing object from decoding. The
+receiver must reject that object instead of filling in missing required values.
+
+Performance Considerations: Conversion transfers the fields directly into the wire value.
+Serialization needs no intermediate dictionary or second copy of the complete object.
+
+IPC Contract:
+- HoldListResponse embeds HoldSummary
+- The surrounding object supplies the context
+- Renaming a field requires a version change
+
+Examples:
+- Cancellation selects id
+- Opening the associated loan uses loan_id
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1500,6 +2389,46 @@ pub struct HoldSummary {
 /*
 Purpose: The list_holds response: one page of holds and the read's correlation id.
 
+Fields:
+- holds contains the ordered HoldSummary values
+- correlation_id identifies this read
+
+Serde Shape: The holds key holds an array of HoldSummary objects. The correlation_id string
+belongs to the whole result, including an empty array.
+
+Responsibilities:
+- Carry the ordered holds
+- Preserve the declared field types
+- Expose only the fields needed by list_holds
+
+Collaborators:
+- HoldListOutcome supplies the data
+- list_holds uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The read id covers the entire collection
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each HoldListResponse owns its data. Serialization borrows the value and requires
+no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed HoldListResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Conversion visits each HoldSummary once and collects the rows in
+order. Serialization cost grows with the total size of the holds.
+
+IPC Contract:
+- list_holds returns HoldListResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- An empty result still includes correlation_id
+- Two holds retain the order returned by the core
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1521,6 +2450,46 @@ pub struct HoldListResponse {
 
 /*
 Purpose: The cancel_hold request: the hold to cancel.
+
+Fields:
+- hold_id names the hold to cancel
+- v optionally declares the UI’s IPC version.
+
+Serde Shape: The JSON object uses the declared Rust field names. The optional unsigned integer v
+defaults to None and is omitted during serialization when absent.
+
+Responsibilities:
+- Identify the input to cancel_hold
+- Check the declared version
+- Pass the checked fields to the handler
+
+Collaborators:
+- cancel_hold receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The hold id must be nonempty
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The cancel_hold handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A rejected field
+supplies its name to the handler without echoing the submitted value.
+
+Performance Considerations: The handler checks the version and request fields in place without
+serializing the request again or querying the core.
+
+IPC Contract:
+- cancel_hold accepts CancelHoldRequest
+- The handler validates before dispatch
+- Adding a required field changes the versioned contract
+
+Examples:
+- A hold row supplies the cancellation target
+- An empty hold id fails validation
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1580,6 +2549,44 @@ impl CancelHoldRequest {
 /*
 Purpose: The cancel_hold response: the operation's correlation id.
 
+Fields: correlation_id identifies the cancellation operation.
+
+Serde Shape: The response is a JSON object with one required string field named correlation_id.
+The id is opaque even when it contains digits.
+
+Responsibilities:
+- Carry the cancellation correlation id
+- Preserve the declared field types
+- Expose only the fields needed by cancel_hold
+
+Collaborators:
+- CancelHoldOutcome supplies the data
+- cancel_hold uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The id identifies the operation rather than the hold
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each CancelHoldResponse owns its data. Serialization borrows the value and
+requires no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed CancelHoldResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Moving the correlation string into the response reuses its
+allocation. The serializer writes a single field without constructing a collection.
+
+IPC Contract:
+- cancel_hold returns CancelHoldResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- A successful cancellation returns the operation id
+- A failure returns an error instead of a partial response
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1598,6 +2605,47 @@ pub struct CancelHoldResponse {
 
 /*
 Purpose: One outstanding fine: its id, the amount owed and when it is due.
+
+Fields:
+- fine_id identifies the fine
+- amount pairs units and currency
+- due_at_ms gives the payment deadline
+
+Serde Shape: The JSON row pairs a fine_id string with a nested MoneyAmount object and a signed
+integer timestamp measured in milliseconds since the Unix epoch.
+
+Responsibilities:
+- Carry one outstanding fine
+- Preserve the declared field types
+- Expose only the fields needed by FineListResponse
+
+Collaborators:
+- FineSummaryOutcome supplies the data
+- FineListResponse uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The deadline retains millisecond precision
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each FineSummary owns its data. Serialization borrows the value and requires no
+access to mutable application state.
+
+Error Handling: A malformed FineSummary prevents the containing object from decoding. The
+receiver must reject that object instead of filling in missing required values.
+
+Performance Considerations: Conversion transfers the fields directly into the wire value.
+Serialization needs no intermediate dictionary or second copy of the complete object.
+
+IPC Contract:
+- FineListResponse embeds FineSummary
+- The surrounding object supplies the context
+- Renaming a field requires a version change
+
+Examples:
+- The list displays the returned balance
+- Payment selects only the fine id
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1625,6 +2673,44 @@ pub struct FineSummary {
 Purpose: The list_fines request: the member reads the outstanding fines. Its one field is the
 optional declared version, so the UI's bare invoke with no argument is the same request declaring
 none.
+
+Fields: v optionally declares the UI’s IPC version.
+
+Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
+Serialization omits v when it is None.
+
+Responsibilities:
+- Identify the input to list_fines
+- Check the declared version
+- Allow a call without arguments
+
+Collaborators:
+- list_fines receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The core determines the outstanding fines
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The list_fines handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: An unsupported v yields IPC_VERSION_MISMATCH before the handler calls the
+application. An omitted request and an empty object declare no version.
+
+Performance Considerations: Validation compares at most one integer. The empty request needs no
+collection, text buffer or lookup in application state.
+
+IPC Contract:
+- list_fines accepts FineListRequest
+- The entire request may be absent
+- Adding a required field changes the versioned contract
+
+Examples:
+- An empty object requests the current list
+- A mismatched v stops the call before application dispatch
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1677,6 +2763,46 @@ impl FineListRequest {
 /*
 Purpose: The list_fines response: the outstanding fines and the read's correlation id.
 
+Fields:
+- fines contains the ordered FineSummary values
+- correlation_id identifies this read
+
+Serde Shape: The fines key holds an array of FineSummary objects. The correlation_id string
+belongs to the whole result, including an empty array.
+
+Responsibilities:
+- Carry the ordered fines
+- Preserve the declared field types
+- Expose only the fields needed by list_fines
+
+Collaborators:
+- FineListOutcome supplies the data
+- list_fines uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The read id covers the entire collection
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each FineListResponse owns its data. Serialization borrows the value and requires
+no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed FineListResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Conversion visits each FineSummary once and collects the rows in
+order. Serialization cost grows with the total size of the fines.
+
+IPC Contract:
+- list_fines returns FineListResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- An empty result still includes correlation_id
+- Two fines retain the order returned by the core
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1699,6 +2825,44 @@ pub struct FineListResponse {
 /*
 Purpose: The get_profile request: the member reads the profile. Its one field is the optional
 declared version, so the UI's bare invoke with no argument is the same request declaring none.
+
+Fields: v optionally declares the UI’s IPC version.
+
+Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
+Serialization omits v when it is None.
+
+Responsibilities:
+- Identify the input to get_profile
+- Check the declared version
+- Allow a call without arguments
+
+Collaborators:
+- get_profile receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The session selects the profile
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The get_profile handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: An unsupported v yields IPC_VERSION_MISMATCH before the handler calls the
+application. An omitted request and an empty object declare no version.
+
+Performance Considerations: Validation compares at most one integer. The empty request needs no
+collection, text buffer or lookup in application state.
+
+IPC Contract:
+- get_profile accepts GetProfileRequest
+- The entire request may be absent
+- Adding a required field changes the versioned contract
+
+Examples:
+- A bare invocation reads the active profile
+- A mismatched v stops the call before application dispatch
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1751,6 +2915,46 @@ impl GetProfileRequest {
 /*
 Purpose: The member's profile, as get_profile and update_profile return it.
 
+Fields:
+- member_id identifies the account
+- display_name supplies the visible name
+
+Serde Shape: The profile is an object with two required string fields. The member_id and
+display_name keys have the same spelling for reads and updates.
+
+Responsibilities:
+- Carry the returned profile
+- Preserve the declared field types
+- Expose only the fields needed by each profile command
+
+Collaborators:
+- ProfileOutcome supplies the data
+- Each profile command uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The member id identifies the profile independently of the name
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each ProfileResponse owns its data. Serialization borrows the value and requires
+no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed ProfileResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Conversion transfers the fields directly into the wire value.
+Serialization needs no intermediate dictionary or second copy of the complete object.
+
+IPC Contract:
+- Each profile command returns ProfileResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- get_profile returns the current name
+- update_profile returns the saved name
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1772,6 +2976,46 @@ pub struct ProfileResponse {
 
 /*
 Purpose: The update_profile request: the new display name.
+
+Fields:
+- display_name supplies the proposed name
+- v optionally declares the UI’s IPC version.
+
+Serde Shape: The JSON object uses the declared Rust field names. The optional unsigned integer v
+defaults to None and is omitted during serialization when absent.
+
+Responsibilities:
+- Identify the input to update_profile
+- Check the declared version
+- Pass the checked fields to the handler
+
+Collaborators:
+- update_profile receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The name must contain non-whitespace text and fit MAX_DISPLAY_NAME_CHARS
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The update_profile handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A rejected field
+supplies its name to the handler without echoing the submitted value.
+
+Performance Considerations: Validation borrows the original text while checking whitespace and
+counting characters. It allocates no normalized copy of the name.
+
+IPC Contract:
+- update_profile accepts UpdateProfileRequest
+- The handler validates before dispatch
+- Adding a required field changes the versioned contract
+
+Examples:
+- An accepted name keeps its spelling
+- Whitespace alone fails validation
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1835,6 +3079,44 @@ impl UpdateProfileRequest {
 Purpose: The get_settings request: the UI reads the shell settings. Its one field is the optional
 declared version, so the UI's bare invoke with no argument is the same request declaring none.
 
+Fields: v optionally declares the UI’s IPC version.
+
+Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
+Serialization omits v when it is None.
+
+Responsibilities:
+- Identify the input to get_settings
+- Check the declared version
+- Allow a call without arguments
+
+Collaborators:
+- get_settings receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The request changes no startup preference
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The get_settings handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: An unsupported v yields IPC_VERSION_MISMATCH before the handler calls the
+application. An omitted request and an empty object declare no version.
+
+Performance Considerations: Validation compares at most one integer. The empty request needs no
+collection, text buffer or lookup in application state.
+
+IPC Contract:
+- get_settings accepts GetSettingsRequest
+- The entire request may be absent
+- Adding a required field changes the versioned contract
+
+Examples:
+- A bare invocation reads the OS setting
+- A mismatched v stops the call before application dispatch
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1886,6 +3168,44 @@ impl GetSettingsRequest {
 /*
 Purpose: The shell settings get_settings returns and set_settings echoes after the OS applied them.
 
+Fields: launch_at_login reports the state read from the OS.
+
+Serde Shape: The object contains one required Boolean named launch_at_login. A false value
+serializes explicitly and cannot be replaced with an absent field.
+
+Responsibilities:
+- Carry the observed login preference
+- Preserve the declared field types
+- Expose only the fields needed by each settings command
+
+Collaborators:
+- ShellSettings supplies the data
+- Each settings command uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The OS supplies the reported state
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each SettingsResponse owns its data. Serialization borrows the value and requires
+no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed SettingsResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Conversion transfers the fields directly into the wire value.
+Serialization needs no intermediate dictionary or second copy of the complete object.
+
+IPC Contract:
+- Each settings command returns SettingsResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- get_settings can report false
+- set_settings returns the state read after the write
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1904,6 +3224,46 @@ pub struct SettingsResponse {
 
 /*
 Purpose: The set_settings request: the settings the user saved.
+
+Fields:
+- launch_at_login selects the requested startup state
+- v optionally declares the UI’s IPC version.
+
+Serde Shape: The JSON object uses the declared Rust field names. The optional unsigned integer v
+defaults to None and is omitted during serialization when absent.
+
+Responsibilities:
+- Identify the input to set_settings
+- Check the declared version
+- Pass the checked fields to the handler
+
+Collaborators:
+- set_settings receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- Both Boolean values are meaningful
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The set_settings handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A missing or mistyped
+launch_at_login fails deserialization before the setting can change.
+
+Performance Considerations: The handler checks the version and request fields in place without
+serializing the request again or querying the core.
+
+IPC Contract:
+- set_settings accepts SetSettingsRequest
+- The handler validates before dispatch
+- Adding a required field changes the versioned contract
+
+Examples:
+- True requests automatic startup
+- False requests its removal
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1960,6 +3320,46 @@ impl SetSettingsRequest {
 /*
 Purpose: One allow-listed field of an exported log record.
 
+Fields:
+- key names the allowed field
+- value holds the returned text
+
+Serde Shape: Each field is an object with two strings named key and value. The key stays inside
+the object instead of becoming a dynamic JSON property.
+
+Responsibilities:
+- Carry one redacted entry
+- Preserve the declared field types
+- Expose only the fields needed by ExportedLog
+
+Collaborators:
+- The exported field pair supplies the data
+- ExportedLog uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The pair retains its original key
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each ExportedLogField owns its data. Serialization borrows the value and requires
+no access to mutable application state.
+
+Error Handling: A malformed ExportedLogField prevents the containing object from decoding. The
+receiver must reject that object instead of filling in missing required values.
+
+Performance Considerations: Conversion transfers the fields directly into the wire value.
+Serialization needs no intermediate dictionary or second copy of the complete object.
+
+IPC Contract:
+- ExportedLog embeds ExportedLogField
+- The surrounding object supplies the context
+- Renaming a field requires a version change
+
+Examples:
+- A retained field becomes one object
+- A numeric string remains text
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1981,6 +3381,46 @@ pub struct ExportedLogField {
 
 /*
 Purpose: One record of the core's redacted log ring.
+
+Fields:
+- level names the severity
+- fields holds the redacted entries in order
+
+Serde Shape: The JSON record contains a level string and an array of ExportedLogField objects.
+An empty list serializes as an empty array.
+
+Responsibilities:
+- Carry one redacted log record
+- Preserve the declared field types
+- Expose only the fields needed by ExportLogsResponse
+
+Collaborators:
+- ExportedLogRecord supplies the data
+- ExportLogsResponse uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- Only exported fields enter the array
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each ExportedLog owns its data. Serialization borrows the value and requires no
+access to mutable application state.
+
+Error Handling: A malformed ExportedLog prevents the containing object from decoding. The
+receiver must reject that object instead of filling in missing required values.
+
+Performance Considerations: Conversion transfers the fields directly into the wire value.
+Serialization needs no intermediate dictionary or second copy of the complete object.
+
+IPC Contract:
+- ExportLogsResponse embeds ExportedLog
+- The surrounding object supplies the context
+- Renaming a field requires a version change
+
+Examples:
+- A record may have no retained fields
+- Multiple fields retain their order
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -2005,6 +3445,44 @@ pub struct ExportedLog {
 Purpose: The export_logs request: the member exports the redacted logs. Its one field is the
 optional declared version, so the UI's bare invoke with no argument is the same request declaring
 none.
+
+Fields: v optionally declares the UI’s IPC version.
+
+Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
+Serialization omits v when it is None.
+
+Responsibilities:
+- Identify the input to export_logs
+- Check the declared version
+- Allow a call without arguments
+
+Collaborators:
+- export_logs receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The request selects no local file or raw log source
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The export_logs handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: An unsupported v yields IPC_VERSION_MISMATCH before the handler calls the
+application. An omitted request and an empty object declare no version.
+
+Performance Considerations: Validation compares at most one integer. The empty request needs no
+collection, text buffer or lookup in application state.
+
+IPC Contract:
+- export_logs accepts ExportLogsRequest
+- The entire request may be absent
+- Adding a required field changes the versioned contract
+
+Examples:
+- A bare invocation requests the redacted export
+- A mismatched v stops the call before application dispatch
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -2057,6 +3535,46 @@ impl ExportLogsRequest {
 /*
 Purpose: The export_logs response: the core's redacted records and the read's correlation id.
 
+Fields:
+- records contains the ordered ExportedLog values
+- correlation_id identifies this read
+
+Serde Shape: The records key holds an array of ExportedLog objects. The correlation_id string
+belongs to the whole result, including an empty array.
+
+Responsibilities:
+- Carry the ordered records
+- Preserve the declared field types
+- Expose only the fields needed by export_logs
+
+Collaborators:
+- LogExportOutcome supplies the data
+- export_logs uses this shape
+- shared_json_presentation provides the wire encoding
+
+Invariants:
+- The read id covers the entire collection
+- Field names stay stable
+- The value contains no native handles
+
+Thread Safety: Each ExportLogsResponse owns its data. Serialization borrows the value and
+requires no access to mutable application state.
+
+Error Handling: The handler returns IpcError on failure. A malformed ExportLogsResponse fails
+decoding and cannot stand in for a successful command result.
+
+Performance Considerations: Conversion visits each ExportedLog once and collects the rows in
+order. Serialization cost grows with the total size of the records.
+
+IPC Contract:
+- export_logs returns ExportLogsResponse
+- The response is a bare JSON object
+- Renaming a field requires a version change
+
+Examples:
+- An empty result still includes correlation_id
+- Two records retain the order returned by the core
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -2078,6 +3596,47 @@ pub struct ExportLogsResponse {
 
 /*
 Purpose: The one tray-label request the UI sends; the four ids never cross the boundary.
+
+Fields:
+- show and hide label the visibility actions
+- settings and quit label the remaining menu actions
+- v optionally declares the UI’s IPC version.
+
+Serde Shape: The JSON object uses the declared Rust field names. The optional unsigned integer v
+defaults to None and is omitted during serialization when absent.
+
+Responsibilities:
+- Identify the input to set_tray_labels
+- Check the declared version
+- Pass the checked fields to the handler
+
+Collaborators:
+- set_tray_labels receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- All four labels must be nonempty and the item ids stay fixed
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The set_tray_labels handler owns each request. Validation reads its fields
+without locking or modifying shared application state.
+
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A rejected field
+supplies its name to the handler without echoing the submitted value.
+
+Performance Considerations: The handler checks the version and request fields in place without
+serializing the request again or querying the core.
+
+IPC Contract:
+- set_tray_labels accepts SetTrayLabelsRequest
+- The handler validates before dispatch
+- Adding a required field changes the versioned contract
+
+Examples:
+- A locale change sends all four strings
+- An empty show label fails validation
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -2156,6 +3715,44 @@ impl SetTrayLabelsRequest {
 Purpose: The hello request: the UI's handshake. Its one field is the optional declared version,
 so the UI's bare invoke with no argument is the same request declaring none.
 
+Fields: v optionally declares the UI’s IPC version.
+
+Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
+Serialization omits v when it is None.
+
+Responsibilities:
+- Identify the input to hello
+- Check the declared version
+- Allow a call without arguments
+
+Collaborators:
+- hello receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The shell supplies all returned versions
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The hello handler owns each request. Validation reads its fields without locking
+or modifying shared application state.
+
+Error Handling: An unsupported v yields IPC_VERSION_MISMATCH before the handler calls the
+application. An omitted request and an empty object declare no version.
+
+Performance Considerations: Validation compares at most one integer. The empty request needs no
+collection, text buffer or lookup in application state.
+
+IPC Contract:
+- hello accepts HelloRequest
+- The entire request may be absent
+- Adding a required field changes the versioned contract
+
+Examples:
+- An empty object starts the compatibility check
+- A mismatched v stops the call before application dispatch
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -2208,6 +3805,44 @@ impl HelloRequest {
 Purpose: The core_status request: the diagnostics view reads the core status. Its one field is the
 optional declared version, so the UI's bare invoke with no argument is the same request declaring
 none.
+
+Fields: v optionally declares the UI’s IPC version.
+
+Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
+Serialization omits v when it is None.
+
+Responsibilities:
+- Identify the input to core_status
+- Check the declared version
+- Allow a call without arguments
+
+Collaborators:
+- core_status receives the request
+- check_version compares v with DESKTOP_IPC_VERSION
+- ValidationError describes a rejected input
+
+Invariants:
+- The shell supplies the availability flag and ABI number
+- Omitting v is valid
+- A declared version must match the shell
+
+Thread Safety: The core_status handler owns each request. Validation reads its fields without
+locking or modifying shared application state.
+
+Error Handling: An unsupported v yields IPC_VERSION_MISMATCH before the handler calls the
+application. An omitted request and an empty object declare no version.
+
+Performance Considerations: Validation compares at most one integer. The empty request needs no
+collection, text buffer or lookup in application state.
+
+IPC Contract:
+- core_status accepts CoreStatusRequest
+- The entire request may be absent
+- Adding a required field changes the versioned contract
+
+Examples:
+- A bare invocation asks for diagnostics
+- A mismatched v stops the call before application dispatch
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty

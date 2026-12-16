@@ -594,6 +594,36 @@ impl Lane {
 Purpose: Tracks one queued event by sequence number so an emit outside the lock can mark the same
 entry as sent.
 
+Responsibilities:
+- Identify a queued event
+- Track its lane and send state
+- Stamp retained deliveries for the listening document
+
+Collaborators:
+- PendingUi owns the queue
+- Lane sets the eviction quota
+- Delivery carries the id and document
+
+Invariants:
+- A sequence identifies one entry
+- Only retained events have delivery ids
+- Sending alone cannot acknowledge a delivery
+
+Thread Safety: UiChannel selects the entry under the pending lock and releases the lock for the
+emit. It looks up the sequence again before marking the entry sent.
+
+Error Handling: A failed emit leaves the event eligible for retry. Eviction during an emit
+cannot mark a different entry as sent.
+
+Performance Considerations: The queue keeps one event per entry. Stamping a retained event also
+collects the pending ids across lanes.
+
+Platform Support: Windows and Linux use the same Tauri event channel and document identifiers.
+
+Examples:
+- A progress event has no delivery id
+- A replayed route keeps its id and gets the current document stamp
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -659,6 +689,36 @@ impl Outgoing {
 /*
 Purpose: Keeps the delivery order, acknowledgements and listener state for the current UI document
 together under one lock.
+
+Responsibilities:
+- Track the current document and listener reports
+- Keep the event order and update requirement
+- Coordinate emission and retries
+
+Collaborators:
+- UiChannel serializes access
+- Outgoing records each send
+- Delivery identifies an acknowledgement
+
+Invariants:
+- A new document clears readiness
+- An old acknowledgement cannot remove a current delivery
+- The update requirement has its own slot
+
+Thread Safety: The pending mutex protects sequence allocation and changes to the queue. A single
+emitter releases it around Tauri calls and checks the document again on return.
+
+Error Handling: A failed send stops ordered delivery. The retry belongs to that document and
+cannot resume the queue for a replacement page.
+
+Performance Considerations: Separate lane quotas limit retained events. Keeping the update
+outside those quotas prevents notice traffic from evicting it.
+
+Platform Support: Windows and Linux use the same Tauri event channel and document identifiers.
+
+Examples:
+- A reload advances the document number
+- A fresh listener report replays unacknowledged notices
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -831,6 +891,38 @@ enum Flushed {
 Purpose: Keeps native notifications in arrival order and tracks the worker through shutdown
 independently of UI delivery.
 
+Responsibilities:
+- Queue safe notification bodies
+- Count evictions
+- Record worker progress and deferred flush ownership
+
+Collaborators:
+- UiChannel owns the mutex
+- The notice worker calls show_notice
+- ShellLog receives a deferred flush
+
+Invariants:
+- One worker drains the queue
+- Overflow removes the oldest waiting copy
+- Closing stops admission
+
+Thread Safety: The worker waits on native_ready and releases the native mutex before calling the
+notifier. Producers can continue to enqueue while a notification is in progress.
+
+Error Handling: An eviction increments the loss count. A worker still busy at shutdown can
+finish the deferred log flush when it exits.
+
+Performance Considerations: Deque operations avoid shifting the remaining notices. The worker
+sleeps when idle and wakes on a new notice or shutdown.
+
+Platform Support:
+- Windows selects toast or tray delivery
+- Linux uses the selected desktop notifier
+
+Examples:
+- An idle worker wakes for a due notice
+- A full queue evicts its oldest entry before admitting another
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -869,6 +961,38 @@ struct NativeNotices {
 Purpose: Reports earlier evictions separately from notifications still waiting or in progress at the
 drain deadline.
 
+Responsibilities:
+- Report native losses
+- Distinguish expiry from eviction
+- Inform final flush handling
+
+Collaborators:
+- finish_native takes the snapshot
+- shutdown reads it
+- ShellLog records lifecycle diagnostics
+
+Invariants:
+- Evictions count earlier losses
+- Expiry reports unfinished work
+- Reading the report never drains the queue
+
+Thread Safety: The drain takes a snapshot under the native lock. Shutdown reads the two returned
+values without holding that lock or borrowing worker state.
+
+Error Handling: Expiry tells shutdown that the worker may still be busy. A nonzero eviction
+count remains meaningful even after all remaining deliveries finish.
+
+Performance Considerations: The report contains a counter and a flag. Returning it never copies
+the queued notification bodies.
+
+Platform Support:
+- Windows selects toast or tray delivery
+- Linux uses the selected desktop notifier
+
+Examples:
+- An empty queue can still report earlier evictions
+- A slow notifier can exceed the deadline without any eviction
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -906,11 +1030,38 @@ event in order, and the UI handles an id once. A failed emit, the update require
 stops the order and is retried with backoff while the same document listens; until that retry
 succeeds a new event waits behind it, and each document owns its retry.
 
+Responsibilities:
+- Attach the app handle
+- Order UI events across listener changes
+- Schedule native delivery independently
+
+Collaborators:
+- PendingUi tracks the current page
+- NativeNotices tracks the worker
+- AppHandle emits to the webview
+
+Invariants:
+- Only the matching document can acknowledge a delivery
+- Retries respect send order
+- Native completion never consumes a UI event
+
 Thread Safety: one lock and Condvar order the IPC state and its retry, one lock and Condvar order
 the native queue. No lock is held across an IPC emit: one thread at a time emits outside the lock
 (PendingUi::emitting) while the others queue behind it, so detach(), a page load or an
 acknowledgement never waits on a stalled emit. The AppHandle is cloned out of its slot before each
 emit and no lock is held across AppState::notify.
+
+Error Handling: Back off after a failed emit and retry while the same document listens. Track
+native overflow separately so it cannot hide a pending UI delivery.
+
+Performance Considerations: Separate locks keep notification latency off the UI queue. Condition
+variables wake the retry and notice workers only when their state changes.
+
+Platform Support: Windows and Linux use the same Tauri event channel and document identifiers.
+
+Examples:
+- A listener report replays a retained notice
+- An activation route waits behind an earlier failed send
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1464,7 +1615,36 @@ joins the separate IPC order until acknowledgement or eviction. An update requir
 and kept, so every listener report replays it. Other events join the order and stay until the
 next document starts loading after their emit. emit never waits on the OS notifier.
 
+Responsibilities:
+- Map domain events to presentation values
+- Separate native and UI copies
+- Retain update requirements
+
+Collaborators:
+- PumpTask calls emit
+- UiChannel owns delivery
+- ipc_event_from_core converts ordinary events
+
+Invariants:
+- Native text uses the safe body
+- The UI owns acknowledgement
+- Only the channel tracks document state
+
 Thread Safety: Called on the pump task and the dispatch workers; UiChannel orders its state.
+
+Error Handling: The sink returns no status to the pump. UiChannel handles retries after a failed
+emit and counts evictions from the native queue.
+
+Performance Considerations: Dispatch queues the native copy for a worker so a slow system
+notification cannot delay the next event from the pump.
+
+Platform Support:
+- Windows selects toast or tray delivery
+- Linux uses the selected desktop notifier
+
+Examples:
+- A fine alert schedules a safe native notice
+- A required update survives a webview reload
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1550,8 +1730,36 @@ its failed-status diagnostic after detaching callbacks through try_log, which on
 to the background writer (dropping and counting on a full channel, with no I/O on the caller).
 The logging infrastructure crate owns the local rolling log.
 
+Responsibilities:
+- Forward pump lines
+- Submit shutdown diagnostics without waiting
+- Request the final writer flush
+
+Collaborators:
+- LogSink defines the domain calls
+- ShellLog owns the writer
+- flush_log reports a failed flush
+
+Invariants:
+- All calls share one writer
+- Only structured lines cross the port
+- try_log never waits for disk
+
 Thread Safety: Both sides are Send + Sync. Appends and rotation run only on the background
 writer thread, off the callback thread and off every calling thread.
+
+Error Handling: The writer counts dropped submissions when the channel is full. The flush helper
+reports a failed explicit flush immediately.
+
+Performance Considerations: Cloning the shared writer reference keeps one queue for all
+producers. Only an explicit flush needs to wait for buffered lines.
+
+Platform Support: Windows and Linux both use the rolling writer in the resolved user log
+directory.
+
+Examples:
+- The pump forwards an accepted log line
+- A shutdown failure uses try_log
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1652,6 +1860,15 @@ adapter and hands each item to `deliver`. After an idle or failed poll it waits
 LISTENER_POLL_INTERVAL on the stop Condvar, so ProcessGuards::drop ends the wait at once. A failed
 poll is one warn line per run of failures (action_kind names the listener) and is retried after
 the wait; the loop ends only on shutdown or when the adapter is gone (Poll::Closed).
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
 */
 fn listen<T>(
     stop: &(Mutex<bool>, Condvar),
@@ -1706,9 +1923,32 @@ Responsibilities:
   once
 - Signal and wake the single-instance and activation listeners on Drop so they stop before exit
 
+Collaborators:
+- CoreHandle owns the live core
+- SingleInstanceGuard owns the session lock
+- Both listener loops wait on listener_stop
+
 Invariants:
 - Exactly one ProcessGuards per running desktop instance
 - Never passed into shell-application or shell-presentation
+
+Thread Safety: Drop sets the stop flag under its mutex and wakes both listeners. The launch
+listener upgrades a weak guard reference only while polling, so it cannot keep ownership
+indefinitely.
+
+Error Handling: An ABI refusal leaves the handle absent while the session lock remains held.
+Drop recovers the stop flag from a poisoned mutex so it can still wake the listeners.
+
+Performance Considerations: The listeners share one stop signal. Waking both on exit avoids
+waiting for their polling timeouts or spinning while the process shuts down.
+
+Platform Support:
+- Windows retains the named mutex through the guard
+- Linux retains the lock file through the same guard
+
+Examples:
+- Normal startup retains a live handle
+- Incompatible startup retains just the instance guard and stop signal
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1768,6 +2008,37 @@ impl Drop for ProcessGuards {
 Purpose: Pairs the port destined for AppState with the optional live handle retained by
 ProcessGuards.
 
+Responsibilities:
+- Pair a port with its lifetime guard
+- Represent an ABI refusal
+- Separate application and process ownership
+
+Collaborators:
+- start_core builds the pair
+- AppState receives the port
+- ProcessGuards retains the handle
+
+Invariants:
+- A live adapter supplies its matching handle
+- An incompatible adapter has no handle
+- The port always exists on success
+
+Thread Safety: Startup moves the two shared references to their respective owners before
+commands begin. The pair itself requires no synchronization once the references have been split.
+
+Error Handling: An incompatible version produces a refusal port. Other initialization failures
+propagate out of start_core before the pair reaches application state.
+
+Performance Considerations: Moving the pair transfers shared references without copying the core
+or creating a second callback pump.
+
+Platform Support: Windows and Linux compare the linked library version with the same expected
+ABI number.
+
+Examples:
+- A compatible library yields CabiCore and a handle
+- A version mismatch yields IncompatibleCore and None
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -1801,6 +2072,15 @@ data-path spawn_blocking rule (port-and-adapter.toml [threading] lifecycle_excep
 or model work runs inside them.
 
 Returns: the StartedCore; Err for any failure other than the ABI refusal.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
 */
 fn start_core(
     config: CabiConfig,
@@ -1889,6 +2169,15 @@ reports its listener. The route stays until acknowledgement or quota eviction. A
 logged and retried until ProcessGuards drops. setup() is its one caller.
 
 Thread Safety: Runs on Tauri's blocking pool; the focus runs on the main thread.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
 */
 fn spawn_activation_listener(
     notifier: Arc<dyn Notifier>,
@@ -2049,6 +2338,15 @@ keeps its own typed error.
 
 Performance Considerations: One-time startup work; the log opens before the keyring and the core
 so a later failure is recorded.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
 */
 pub fn run() -> Result<(), Box<dyn Error>> {
     let paths = platform::paths::select_paths()?;
@@ -2212,6 +2510,38 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 Purpose: Groups the inputs setup passes to the launch and activation listeners once the main window
 is ready.
 
+Responsibilities:
+- Supply launch and activation sources
+- Share the stop signal
+- Route both sources to the UI
+
+Collaborators:
+- setup starts both loops
+- ProcessGuards owns the stop signal
+- UiChannel schedules delivery
+
+Invariants:
+- The launch guard reference is weak
+- Both loops observe the same stop flag
+- Listener errors use the shared log
+
+Thread Safety: Setup hands the inputs to blocking workers. Each polls its own source and waits
+on the common condition variable between idle or unsuccessful polls.
+
+Error Handling: Setup propagates worker startup failures. A polling error produces one warning
+per failure run and a retry after the wait interval.
+
+Performance Considerations: Both workers reuse existing adapters and share the UI channel. The
+timed wait limits idle polling without delaying an explicit stop signal.
+
+Platform Support:
+- Windows selects toast or tray delivery
+- Linux uses the selected desktop notifier
+
+Examples:
+- A forwarded launch requests focus
+- A notification activation queues a route
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -2260,6 +2590,15 @@ acknowledgements, hands on the first event and starts the notice worker and both
 Error Handling: A missing config-created window, a menu that cannot be attached, or a worker or
 listener that cannot start is a startup error; the process exits before the event loop. A session
 without a tray host is the application-menu fallback, never a startup error.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
 */
 fn setup(
     app: &mut App,
@@ -2317,6 +2656,15 @@ Thread Safety: Runs on the main thread. shutdown() is idempotent. The lifecycle 
 the data-path spawn_blocking rule, and its drains are bounded by PUMP_DRAIN_TIMEOUT and
 NOTICE_DRAIN_TIMEOUT; a failed shutdown diagnostic goes through try_log, which only try_sends
 to the background log writer with no I/O on this thread.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
 */
 fn on_run_event(
     app: &AppHandle,
@@ -2367,6 +2715,15 @@ Ownership: ProcessGuards holds one Arc<CoreHandle> and SingleInstanceGuard; Cabi
 AppState also owns the handle. The last owner to release it calls _free, even after the loop exits.
 
 Panic Safety: catch_unwind surrounds the body; a panic is logged and swallowed.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
 */
 fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiChannel) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

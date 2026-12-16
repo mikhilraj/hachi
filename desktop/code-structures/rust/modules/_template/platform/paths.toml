@@ -269,24 +269,41 @@ Purpose: select_paths() resolves the four app directories once and creates the a
 must exist before the first log line. Windows uses %LOCALAPPDATA% for data, cache and logs and
 %APPDATA% for config; Linux uses $XDG_DATA_HOME, $XDG_CACHE_HOME, $XDG_STATE_HOME and
 $XDG_CONFIG_HOME. The adapters are shared-platform-infrastructure's; this file selects one and
-never names the
-registry or an XDG crate.
+never names the registry or an XDG crate.
+
+Parameters:
+None; the adapter reads the OS base directories.
 
 Returns: the resolved Paths value; PlatformError::PathUnavailable when a base directory or the app
 folder cannot be created.
 
+Errors:
+PathUnavailable when a base directory or the app folder cannot be created.
+
 Side Effects: Creates the four app folders, and only those, on first run.
+
+Responsibilities:
+- Select the compiled platform adapter
+- Supply the application and subdirectory names
+- Return all four roots before opening the log
+
+Collaborators:
+- WindowsPaths resolves local and roaming storage
+- LinuxPaths resolves the XDG base directories
+- Paths supplies the resulting roots to startup and logging
+
+Invariants:
+- Only the selected adapter creates directories
+- All four roots belong to the current user
+- An unsupported target returns PathUnavailable
 
 Thread Safety: Called once at startup on the main thread; the returned Paths is Send + Sync.
 
 Error Handling: A missing HOME or XDG variable falls back to the adapter's documented default or
 returns PathUnavailable; the shell never writes to the current directory.
 
-Parameters:
-None; the adapter reads the OS base directories.
-
-Errors:
-PathUnavailable when a base directory or the app folder cannot be created.
+Performance Considerations: Resolve the directories once at startup so later commands reuse
+Paths without repeating filesystem discovery.
 
 Platform Support:
 - Windows 11 22H2+: %LOCALAPPDATA% for data, cache and logs; %APPDATA% for config
@@ -295,7 +312,8 @@ Platform Support:
 
 Examples:
 let paths = select_paths()?;
-let log = log_file(&paths); // under paths.log_dir(), never the current directory
+// Invariant: the file belongs under paths.log_dir()
+let log = log_file(&paths);
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -343,6 +361,38 @@ Returns: the log file path; the file does not exist until ShellLog opens it.
 
 Side Effects: none; it does not create the file.
 
+Errors: Joining components is infallible. A missing directory or a denied write surfaces when
+the writer opens the file.
+
+Responsibilities:
+- Read the resolved log directory
+- Append LOG_FILE_NAME
+- Leave opening and rotation to the writer
+
+Collaborators:
+- Paths supplies log_dir
+- The logging module owns LOG_FILE_NAME
+- The caller receives an owned PathBuf
+
+Invariants:
+- The filename comes from one constant
+- The base is the log directory
+- Joining components creates no files
+
+Thread Safety: The caller can share immutable Paths across threads. Each invocation owns its
+result and changes no shared state.
+
+Performance Considerations: One path join copies the directory and filename into a buffer
+without querying the filesystem.
+
+Platform Support:
+- Windows uses per-user application directories
+- Linux resolves the user’s XDG directories
+
+Examples:
+- An existing log and a new log resolve to the same path
+- Changing the cache root leaves the log path unchanged
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -374,6 +424,40 @@ for a relative path, a parent step, a dangling symlink or a root that cannot be 
 Write-time enforcement: the answer holds for the file system as it was checked; a writer that
 must stay contained while another process can change the tree opens the file relative to the
 verified directory handle instead of re-walking the path.
+
+Errors:
+- Relative input returns false
+- An unresolved ancestor prevents a match
+- A dangling link cannot authorize a write
+
+Responsibilities:
+- Reject relative paths and parent steps
+- Resolve existing ancestors
+- Check the reconstructed path against each resolved app root
+
+Collaborators:
+- Paths supplies four candidate roots
+- Path exposes the components
+- Filesystem metadata distinguishes missing descendants from broken links
+
+Invariants:
+- Only absolute paths qualify
+- A failed resolution cannot establish containment
+- Checking a path creates nothing
+
+Thread Safety: Other threads can replace directories after this check. The result describes only
+the tree observed during resolution.
+
+Performance Considerations: Deep missing paths require walking back to an existing ancestor.
+Resolving the roots can also involve filesystem calls.
+
+Platform Support:
+- Windows uses per-user application directories
+- Linux resolves the user’s XDG directories
+
+Examples:
+- A new file below the resolved cache root qualifies
+- A link into a directory outside every root fails the check
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty

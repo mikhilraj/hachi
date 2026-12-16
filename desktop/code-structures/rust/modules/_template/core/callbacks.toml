@@ -316,7 +316,8 @@ Errors:
 A NULL pointer or a caught panic is swallowed; no callback returns a Rust error.
 
 Examples:
-let table = sink.to_ffi(); // user_data is the Arc<CallbackSink>; five members
+// Invariant: all five callbacks share the live sink through user_data
+let table = sink.to_ffi();
 // SAFETY: core is live and `sink` stays alive inside CabiCore until _set_callbacks(NULL) drains it
 unsafe { {c_prefix}_core_set_callbacks(core.as_ptr(), &table) };
 
@@ -355,6 +356,43 @@ impl CallbackSink {
     /*
     Purpose: Builds the one sink the composition root installs.
 
+    Parameters:
+    - pump owns the callback queues
+    - log shares the shutdown diagnostic sink
+
+    Returns: The new CallbackSink owns both inputs and is ready to be placed in a shared Arc.
+
+    Errors:
+    - Construction is infallible
+    - Pump startup and callback registration can fail separately in the caller
+
+    Responsibilities:
+    - Take ownership of the pump
+    - Retain the log sink
+    - Keep both routes together for registration
+
+    Collaborators:
+    - The composition root creates the sink
+    - EventPump receives callback records
+    - LogSink accepts lifecycle diagnostics
+
+    Invariants:
+    - No callbacks run during construction
+    - The pump already exists
+    - The log reference stays shared
+    - Registration is a separate step
+
+    Thread Safety: Construction moves both values into a single owner before any pointer is
+    published. The caller places the sink in an Arc so callbacks can borrow it safely across
+    threads.
+
+    Performance Considerations: The constructor moves the pump and the log reference into place. It
+    starts no worker and allocates no additional queue.
+
+    Examples:
+    - Build the sink after EventPump starts
+    - Wrap it in an Arc before constructing the callback table
+
     Created_on: 5th-Nov-2026
     Created_by: Rusty
     Updated_on: N/A
@@ -373,11 +411,54 @@ impl CallbackSink {
     valid while CabiCore's Mutex<Option<Arc<CallbackSink>>> holds the Arc; the five members are the
     trampolines below.
 
+    Parameters: self borrows the Arc that keeps the installed CallbackSink alive.
+
     Returns: the {c_prefix}_core_callbacks_t the C ABI copies in _set_callbacks.
 
     Safety: The pointer must not outlive the Arc; CabiCore keeps the Arc alive across every
     _set_callbacks replacement and only drops it on a successful NULL clear. A failed clear leaves
     the reference alive through free.
+
+    Errors:
+    - Table construction cannot fail
+    - The caller handles installation or removal failures and retains the sink while callbacks can
+      run
+
+    Responsibilities:
+    - Borrow the sink pointer
+    - Populate all five entries
+    - Leave ownership with the adapter
+
+    Collaborators:
+    - Arc::as_ptr supplies user_data
+    - CabiCore installs the table
+    - The trampolines implement the five callbacks
+
+    Invariants:
+    - The pointer never transfers ownership
+    - The two reporting callbacks enqueue owned data
+    - The other three return unsupported
+    - Only the adapter detaches the table
+
+    Thread Safety: The table contains a borrowed address and function pointers. The adapter retains
+    the Arc during concurrent calls and waits for callbacks to drain before releasing the last
+    reference.
+
+    Performance Considerations: Building the fixed table takes no queue lock. Borrowing the pointer
+    avoids an allocation or a reference count change for each entry.
+
+    Examples:
+    - on_event uses the shared sink to queue a record
+    - perform ignores the pointer and returns unsupported
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
     */
     pub fn to_ffi(self: &Arc<Self>) -> {c_prefix}_core_callbacks_t {
         {c_prefix}_core_callbacks_t {
@@ -418,6 +499,43 @@ Parameters:
 
 Panic Safety: catch_unwind surrounds the body. A caught panic is swallowed after a best-effort
 EventPump::submit_log enqueue.
+
+Returns: The callback returns no status. The core can release the event and its borrowed views
+immediately after return.
+
+Errors:
+- A null argument stops processing before either dereference
+- The pump reports rejected submissions through its diagnostic path
+- A caught panic triggers a best-effort log submission
+
+Responsibilities:
+- Borrow the live sink
+- Copy the event before returning
+- Submit the owned record to the pump
+
+Collaborators:
+- CallbackSink supplies the pump
+- copy_agent_event copies the borrowed fields
+- EventPump::submit queues the record
+- PumpTask resolves completions and routes UI events
+
+Invariants:
+- No borrowed view survives the call
+- The adapter owns user_data
+- No verb runs on this path
+- No unwind crosses the C boundary
+
+Thread Safety: The core calls this function on its delivery thread. Submission holds the queue
+lock briefly. The worker performs decoding and emission after dequeue so the callback never
+waits for UI or file I/O.
+
+Performance Considerations: Copy only the fields needed for the event kind. Queue the owned
+result once and leave JSON decoding to the worker.
+
+Examples:
+- A completion enters the priority queue for its waiter
+- A step event uses the bounded UI queue
+- A null event returns immediately
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -460,6 +578,45 @@ never run on the core's thread. It never formats the payload and never adds a to
 payload or user text.
 
 Panic Safety: catch_unwind; a panic is swallowed after one best-effort line.
+
+Parameters:
+- user_data borrows the registered CallbackSink
+- record points to a core-owned log record valid only for this call
+
+Returns: No status is returned. The core may release the record as soon as the copy finishes and
+the callback returns.
+
+Errors:
+- A null argument skips the copy
+- A full queue drops the line
+- A caught panic triggers a guarded diagnostic attempt
+
+Responsibilities:
+- Borrow the sink
+- Copy the allowed fields
+- Submit the line without file I/O
+
+Collaborators:
+- CallbackSink holds the pump
+- copy_log_line selects fields
+- EventPump::submit_log queues the result
+
+Invariants:
+- The sink remains borrowed
+- No record pointer escapes
+- No verb is called
+- No panic crosses the ABI
+
+Thread Safety: The calling thread copies the record and submits it to a shared queue. The pump
+writes the line on a blocking worker after releasing the queue lock, independently of the
+callback.
+
+Performance Considerations: The copy excludes free-form payloads. When the bounded queue is full
+the callback returns without waiting for the writer to catch up.
+
+Examples:
+- A valid record queues a structured line
+- A null record causes no write
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -504,6 +661,43 @@ fn unsupported() -> {c_prefix}_status_t {
 Purpose: read_screen answers UNSUPPORTED because a desktop shell cannot read another application's
 screen.
 
+Parameters:
+- _user_data is ignored and remains owned by the adapter
+- _out is an unused byte buffer pointer
+
+Returns: The callback always returns {C_PREFIX}_STATUS_UNSUPPORTED. The caller must ignore the
+screen read output because the callback writes nothing.
+
+Errors:
+- The unsupported operation returns a fixed status
+- The panic guard falls back to the same status
+
+Responsibilities:
+- Decline the screen read request
+- Leave output untouched
+- Return the ABI status directly
+
+Collaborators:
+- CallbackSink::to_ffi installs read_screen
+- unsupported supplies the status
+- catch_unwind guards the return path
+
+Invariants:
+- No pointer is dereferenced
+- No data is retained
+- The callback invokes no verb
+- The output remains unchanged
+
+Thread Safety: The screen read callback can run on the calling thread without accessing the
+shared sink. It takes no lock and schedules no work on the UI thread or on the pump.
+
+Performance Considerations: The screen read path returns a constant status without allocating
+buffers, inspecting input data or waiting for a platform service to respond.
+
+Examples:
+- A read request leaves the byte buffer alone
+- A null output pointer is never dereferenced
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -529,6 +723,44 @@ pub unsafe extern "C" fn read_screen(
 Purpose: take_screenshot answers UNSUPPORTED because the desktop's own webview is not a device
 screen.
 
+Parameters:
+- _user_data is ignored and remains owned by the adapter
+- _max_long_edge is an unused size bound
+- _out is an unused screenshot pointer
+
+Returns: The callback always returns {C_PREFIX}_STATUS_UNSUPPORTED. The caller must ignore the
+screenshot output because the callback writes nothing.
+
+Errors:
+- The unsupported operation returns a fixed status
+- The panic guard falls back to the same status
+
+Responsibilities:
+- Decline the screenshot request
+- Leave output untouched
+- Return the ABI status directly
+
+Collaborators:
+- CallbackSink::to_ffi installs take_screenshot
+- unsupported supplies the status
+- catch_unwind guards the return path
+
+Invariants:
+- No pointer is dereferenced
+- No data is retained
+- The callback invokes no verb
+- The output remains unchanged
+
+Thread Safety: The screenshot callback can run on the calling thread without accessing the
+shared sink. It takes no lock and schedules no work on the UI thread or on the pump.
+
+Performance Considerations: The screenshot path returns a constant status without allocating
+buffers, inspecting input data or waiting for a platform service to respond.
+
+Examples:
+- A size bound of zero still returns unsupported
+- A null output pointer is never dereferenced
+
 Created_on: 5th-Nov-2026
 Created_by: Rusty
 Updated_on: N/A
@@ -553,6 +785,44 @@ pub unsafe extern "C" fn take_screenshot(
 
 /*
 Purpose: perform answers UNSUPPORTED because a desktop shell acts in no other application.
+
+Parameters:
+- _user_data is ignored and remains owned by the adapter
+- _action points to an ignored request
+- _out is an unused outcome pointer
+
+Returns: The callback always returns {C_PREFIX}_STATUS_UNSUPPORTED. The caller must ignore the
+action output because the callback writes nothing.
+
+Errors:
+- The unsupported operation returns a fixed status
+- The panic guard falls back to the same status
+
+Responsibilities:
+- Decline the action request
+- Leave output untouched
+- Return the ABI status directly
+
+Collaborators:
+- CallbackSink::to_ffi installs perform
+- unsupported supplies the status
+- catch_unwind guards the return path
+
+Invariants:
+- No pointer is dereferenced
+- No data is retained
+- The callback invokes no verb
+- The output remains unchanged
+
+Thread Safety: The action callback can run on the calling thread without accessing the shared
+sink. It takes no lock and schedules no work on the UI thread or on the pump.
+
+Performance Considerations: The action path returns a constant status without allocating
+buffers, inspecting input data or waiting for a platform service to respond.
+
+Examples:
+- An action request produces no outcome
+- A null output pointer is never dereferenced
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
