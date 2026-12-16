@@ -43,7 +43,7 @@ package = "shared-tauri-presentation"
 lib = "shared_tauri_presentation"
 name_pattern = "crates/shared/tauri/presentation"
 owner_of = "tauri (builder, window, menu, tray, command macro, State, AppHandle, Manager, Emitter, Listener)"
-consumers = "shell-presentation (commands), src-tauri (app), xtask and tests"
+consumers = "shell-presentation (commands) and src-tauri (app)"
 
 [owner]
 wraps = ["tauri"]
@@ -69,7 +69,7 @@ error = "a tauri::Error is mapped to shared_platform_domain::PlatformError or sh
 not_exported = "tokio primitives, a plugin type, an HTTP client, a shell process type, an updater type, a second runtime"
 
 [consumers]
-allowed = "shell-presentation (crates/shell/presentation/src/commands/), src-tauri (src-tauri/src/app/), xtask and tests"
+allowed = "shell-presentation (crates/shell/presentation/src/commands/) and src-tauri (src-tauri/src/app/)"
 forbidden = "shell-domain, shell-application, shell-infrastructure (core/ and platform/), another Cargo workspace, a build script outside src-tauri"
 rule = "every source file imports shared_tauri_presentation only; direct `use tauri::` anywhere outside shared-tauri-presentation or any `tauri` dependency under desktop/crates/ outside shared-tauri-presentation fails cargo xtask check"
 
@@ -100,21 +100,49 @@ output_example = '''
 //! # Tauri Presentation
 //!
 //! The desktop workspace's one tauri presentation gate (S-65). Wraps: tauri. Tier 1.
-//! Consumers: shell-presentation, src-tauri, xtask and tests.
+//! Consumers: shell-presentation and src-tauri.
 //!
-//! Only this crate under desktop/crates/ may name tauri. Every presentation and composition-root
-//! source file imports this facade; commands use
-//! `#[shared_tauri_presentation::tauri::command(root = "shared_tauri_presentation::tauri")]` and
-//! `shared_tauri_presentation::tauri::State` through the one whole re-export below.
+//! shared-tauri-presentation is the dependency firewall's one tauri presentation boundary. It
+//! exists so that tauri is owned under desktop/crates/ in exactly one crate and
+//! presentation/app code imports first-party names: the builder, the window, menu and tray
+//! types (re-exported from tauri::menu and tauri::tray under the workspace `tray-icon`
+//! feature), RunEvent, Manager, Emitter and Listener. Async runtime primitives (tokio Handle,
+//! spawn_blocking, Mutex, oneshot, timeout) stay isolated in shared-tauri-infrastructure so
+//! infrastructure never depends on presentation (S-65). Only this crate under desktop/crates/
+//! may name tauri. Every presentation and composition-root source file imports this facade;
+//! commands pass `root = "shared_tauri_presentation::tauri"` to the command macro and reach
+//! `State` through the one whole re-export below.
+//!
+//! Responsibilities:
+//! - Name tauri once under desktop/crates/, in Cargo.toml and src/lib.rs
+//! - Re-export tauri::menu::{Menu, MenuEvent, MenuItem} and tauri::tray::{TrayIcon,
+//!   TrayIconBuilder} cleanly at crate root
+//! - Match the tray's primary click once, in on_tray_primary_click, keeping the event types
+//!   private
+//! - Read the page-load stage once, in document_started, keeping the page-load types private
+//! - Expose the narrow UI, tray and command facade for shell-presentation and src-tauri
+//! - Keep every banned plugin and every HTTP, shell or updater type out
+//! - Keep tokio runtime primitives out so presentation and infrastructure remain strictly
+//!   separated
+//!
+//! Invariants:
+//! - No other crate under desktop/crates/ names tauri; src-tauri carries only the named
+//!   generate_handler![] macro-resolution Cargo.toml dependency with zero direct `use tauri::`
+//!   in Rust source
+//! - No shell-infrastructure, shell-domain or shell-application crate depends on this crate
+//! - No tauri-plugin-* that opens a socket, spawns a process or downloads a file is added
+//! - The whole re-export is the only one
+//!
+//! Thread Safety: the exported AppHandle, Window and TrayIcon types are Send + Sync per tauri.
+//!
+//! Error Handling: a tauri error is mapped to PlatformError or TrayError at the
+//! composition-root call site; no tauri error escapes into domain or application.
+//!
+//! Performance Considerations: re-export only; no wrapper allocation.
 // desktop/crates/shared/tauri/presentation/src/lib.rs
 
-//! The desktop workspace's presentation Tauri gate.
-//!
-//! Wraps: `tauri`. Tier 1.
-//! Consumers: `shell-presentation`, `src-tauri`, `xtask` and `tests`.
-
-// The one whole-crate re-export. Commands pass `root = "shared_tauri_presentation::tauri"` so the
-// `#[command]` expansion resolves through this facade without naming `tauri` in shell-presentation.
+// Invariant: the one whole-crate re-export; commands pass the facade root to the command macro
+// so it resolves through this facade without naming `tauri` in shell-presentation.
 pub use tauri;
 
 pub use tauri::menu::{Menu, MenuEvent, MenuItem};
@@ -124,10 +152,13 @@ pub use tauri::{
     WebviewWindowBuilder, Window, WindowEvent,
 };
 
-/// Tauri's tray pointer event and its two button types, named once and privately here: the
-/// primary-click match below is the only reader, so app code names no tray-event type.
+/// Tauri's tray pointer event type; the primary-click match below is its only reader.
 type TrayPointerEvent = tauri::tray::TrayIconEvent;
+
+/// The mouse button of a tray pointer event; the primary-click match below is its only reader.
 type TrayPointerButton = tauri::tray::MouseButton;
+
+/// The button state of a tray pointer event; the primary-click match below is its only reader.
 type TrayPointerButtonState = tauri::tray::MouseButtonState;
 
 /*
@@ -162,9 +193,10 @@ where
     });
 }
 
-/// Tauri's page-load payload and stage, named once and privately here: document_started below is
-/// the only reader, so app code names no page-load type.
+/// Tauri's page-load payload type; document_started below is its only reader.
 type PageLoad<'a> = tauri::webview::PageLoadPayload<'a>;
+
+/// The page-load stage type; document_started below is its only reader.
 type PageLoadStage = tauri::webview::PageLoadEvent;
 
 /*
@@ -185,55 +217,12 @@ pub fn document_started(payload: &PageLoad<'_>) -> bool {
     matches!(payload.event(), PageLoadStage::Started)
 }
 
-/*
-Purpose: shared-tauri-presentation is the dependency firewall's one tauri presentation boundary.
-It exists so that tauri is owned under desktop/crates/ in exactly one crate and presentation/app
-code imports first-party names: the builder, the window, menu and tray types (re-exported from
-tauri::menu and tauri::tray under the workspace `tray-icon` feature), RunEvent, Manager, Emitter
-and Listener. Async runtime primitives (tokio Handle, spawn_blocking, Mutex, oneshot, timeout) stay
-isolated in shared-tauri-infrastructure so infrastructure never depends on presentation (S-65).
-
-Responsibilities:
-- Name tauri once under desktop/crates/, in Cargo.toml and src/lib.rs
-- Re-export tauri::menu::{Menu, MenuEvent, MenuItem} and tauri::tray::{TrayIcon, TrayIconBuilder}
-  cleanly at crate root
-- Match the tray's primary click once, in on_tray_primary_click, keeping the event types private
-- Read the page-load stage once, in document_started, keeping the page-load types private
-- Expose the narrow UI, tray and command facade for shell-presentation and src-tauri
-- Keep every banned plugin and every HTTP, shell or updater type out
-- Keep tokio runtime primitives out so presentation and infrastructure remain strictly separated
-
-Invariants:
-- No other crate under desktop/crates/ names tauri; src-tauri carries only the named
-  generate_handler![] macro-resolution Cargo.toml dependency with zero direct `use tauri::` in Rust
-  source
-- No shell-infrastructure, shell-domain or shell-application crate depends on this crate
-- No tauri-plugin-* that opens a socket, spawns a process or downloads a file is added
-- The whole re-export is the only one
-
-Thread Safety: the exported AppHandle, Window and TrayIcon types are Send + Sync per tauri.
-
-Error Handling: a tauri error is mapped to PlatformError or TrayError at the composition-root call
-site; no tauri error escapes into domain or application.
-
-Performance Considerations: re-export only; no wrapper allocation.
-
-Created_on: 5th-Nov-2026
-Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
-Reviewed_by: Tech Lead
-Review_date: N/A
-Domain_expert: Platform Engineer
-Related_tickets: N/A
-*/
-
 // desktop/dependency-owners.toml (excerpt)
 // [owners.tauri-presentation]
 // path = "crates/shared/tauri/presentation"
 // package = "shared-tauri-presentation"
 // wraps = ["tauri"]
-// consumers = ["shell-presentation", "src-tauri", "xtask", "tests"]
+// consumers = ["shell-presentation", "src-tauri"]
 '''
 
 [examples.consumer]
@@ -244,15 +233,17 @@ example = '''
 //! shell_application::AppState (never app/ or shell-infrastructure; S-66).
 // desktop/crates/shell/presentation/src/commands/loans.rs (excerpt)
 
-use shared_tauri_presentation::tauri::{State, command};
+use shared_tauri_presentation::tauri::State;
 use shell_application::AppState;
 
 use crate::commands::error::IpcError;
-use crate::ipc::commands::{LoanListRequest, LoanListResponse};
+use crate::commands::log_command;
+use crate::ipc::commands::{LIST_LOANS, LoanListRequest, LoanListResponse};
 
 /*
-Purpose: Validates the loan request and returns a page of loans. The `root` argument redirects macro
-expansion through the facade so shell-presentation never depends on `tauri`.
+Purpose: Validates the loan request, logs one structured line through log_command and returns a
+page of loans. The `root` argument redirects macro expansion through the facade so
+shell-presentation never depends on `tauri`.
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -263,14 +254,22 @@ Review_date: N/A
 Domain_expert: Product Owner
 Related_tickets: N/A
 */
-#[command(root = "shared_tauri_presentation::tauri")]
+#[shared_tauri_presentation::tauri::command(root = "shared_tauri_presentation::tauri")]
 pub async fn list_loans(
     state: State<'_, AppState>,
     request: LoanListRequest,
 ) -> Result<LoanListResponse, IpcError> {
-    request.validate()?;
-    let outcome = state.list_loans(request.into()).await?;
-    Ok(LoanListResponse::from(outcome))
+    log_command(
+        &state,
+        LIST_LOANS,
+        |response: &LoanListResponse| Some(response.correlation_id.as_str()),
+        async {
+            request.validate()?;
+            let outcome = state.list_loans(request.into()).await?;
+            Ok(LoanListResponse::from(outcome))
+        },
+    )
+    .await
 }
 '''
 
@@ -282,6 +281,6 @@ check = """
 - Are tokio runtime primitives strictly absent here (owned by shared-tauri-infrastructure)?
 - Is the facade narrow, with `pub use tauri;` the one whole re-export?
 - Is every banned plugin and every HTTP, shell and updater type absent?
-- Are consumers strictly shell-presentation, src-tauri, xtask and tests (never core or platform)?
+- Are consumers strictly shell-presentation and src-tauri (never xtask, tests, core or platform)?
 - Does the owner row match dependency-owners.toml?
 """
