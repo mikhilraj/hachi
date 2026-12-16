@@ -6536,7 +6536,7 @@ internal class SdkAccessTest {
             is org.jetbrains.kotlin.psi.KtQualifiedExpression -> {
                 val member = receiver.selectorExpression
                     as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return null
-                appMember(member, types)
+                appMember(member, types, providerAliases)
             }
             else -> null
         }
@@ -6553,9 +6553,11 @@ internal class SdkAccessTest {
     private fun appMember(
         ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
         types: FeatureTypes,
+        providerAliases: MutableSet<org.jetbrains.kotlin.psi.KtProperty>? = null,
     ): org.jetbrains.kotlin.psi.KtCallableDeclaration? {
         types.packageCallables(ref)?.let { return it.singleOrNull(::stored) }
-        val owner = appReceiverType(ref.receiver ?: return null, types) ?: return null
+        val receiver = ref.receiver ?: return null
+        val owner = appReceiverType(receiver, types, providerAliases) ?: return null
         if (!unrelatedAppType(owner)) return null
         return types.memberCallables(ref, owner).singleOrNull(::stored)
     }
@@ -6567,17 +6569,12 @@ internal class SdkAccessTest {
         val callable = ref.parent as? org.jetbrains.kotlin.psi.KtCallableReferenceExpression
         if (callable?.callableReference == ref) return false
         val binding = if (ref.receiver == null) {
-            val lexical = bindingOf(ref) as? org.jetbrains.kotlin.psi.KtCallableDeclaration
-                ?: return false
-            // Locals and parameters win inside an extension. Its receiver's members
-            // take precedence over declarations outside the extension.
-            for (scope in ref.parents) {
-                if (scope !is org.jetbrains.kotlin.psi.KtCallableDeclaration) continue
-                val receiver = scope.receiverTypeReference ?: continue
-                if (scope in lexical.parents) break
-                val type = userType(receiver)?.let(types::resolve) ?: return false
-                if (types.memberCallables(ref, type).any(::stored)) return false
-            }
+            val lexical = bindingsOf(ref).firstOrNull {
+                it !is org.jetbrains.kotlin.psi.KtProperty || stored(it)
+            } as? org.jetbrains.kotlin.psi.KtCallableDeclaration ?: return false
+            // Captured locals and parameters win first. A member or extension on an
+            // implicit receiver (including a lambda's) can shadow an outer property.
+            if (types.valueBinding(ref) != lexical) return false
             lexical
         } else appMember(ref, types)
         if (binding == null || binding is org.jetbrains.kotlin.psi.KtNamedFunction) return false
@@ -6792,6 +6789,28 @@ internal class SdkAccessTest {
             assertFalse(accepts("Any", "(source as Factory)$suffix"), suffix)
             val read = "fun read(source: Any) = (source as SdkModule)$suffix"
             assertFalse(allowed(MODULE, "@Module object SdkModule { $provider; $read }"), suffix)
+        }
+    }
+
+    @Test
+    fun `given a stored provider receiver then intermediate aliases casts and assertions keep its owner`() {
+        val method = "provideCirculation"
+        val provider = "@Provides @Singleton fun $method() = $SDK.agent"
+        fun accepts(owner: String, input: String, body: String) = allowed(MODULE,
+            "class Other { fun $method() = 42 }" + Char(10) +
+                "@Module abstract class SdkModule { companion object Factory { $provider }" +
+                Char(10) + "class Box(val value: $owner)" + Char(10) +
+                "fun read(box: $input) { $body } }")
+        for (suffix in listOf(".$method()", "::$method")) {
+            for ((input, path) in listOf(
+                "Box" to "val b = box; b.value",
+                "Any" to "(box as Box).value",
+                "Box?" to "box!!.value",
+            )) {
+                val body = path + suffix
+                expectAllowed(accepts("Other", input, body), body)
+                assertFalse(accepts("Factory", input, body), body)
+            }
         }
     }
 
@@ -7111,6 +7130,52 @@ internal class SdkAccessTest {
         expectAllowed(allowed(file, header + "fun Label.read(agent: String) = agent"))
         expectAllowed(allowed(file, header + "fun Label.read() { val agent = 1; print(agent) }"))
         expectAllowed(allowed(file, header + "fun String.read() = agent"))
+    }
+
+    @Test
+    fun `given an extension property then only a matching receiver brings it into scope`() {
+        val file = "$MAIN/Labels.kt"
+        val line = Char(10)
+        val label = "class Label" + line
+        val ordinary = "val agent: Circulation = circulation" + line
+        val extension = "val Label.agent: String get() = title" + line
+        for (properties in listOf(extension + ordinary, ordinary + extension)) {
+            assertFalse(allowed(file, label + properties + "fun read() = agent"))
+        }
+        val header = label + "val agent: String = title" + line +
+            "val Label.agent: Circulation get() = circulation" + line
+        expectAllowed(allowed(file, header + "fun read() = agent"))
+        expectAllowed(allowed(file, header + "fun String.read() = agent"))
+        assertFalse(allowed(file, header + "fun Label.read() = agent"))
+        assertFalse(allowed(file, header + "val read: Label.() -> Any = { agent }"))
+    }
+
+    @Test
+    fun `given a typed receiver lambda then its members shadow top level properties`() {
+        val file = "$MAIN/Labels.kt"
+        for ((name, type) in listOf(
+            "agent" to "Circulation", "account" to "Account", "diagnostics" to "Diagnostics",
+        )) {
+            val header = "val $name: String = title" + Char(10) +
+                "class Label(val $name: $type)" + Char(10)
+            expectAllowed(allowed(file, header + "val read: () -> Any = { $name }"), name)
+            assertFalse(allowed(file, header + "val read: Label.() -> Any = { $name }"), name)
+        }
+    }
+
+    @Test
+    fun `given a local extension then captured parameters and locals precede receiver members`() {
+        val file = "$MAIN/Labels.kt"
+        for (name in listOf("agent", "account", "diagnostics")) {
+            val label = "class Label(val $name: String)" + Char(10)
+            val read = "fun Label.read() = $name" + Char(10) + "return label.read() }"
+            val parameter = "fun outer($name: String, label: Label): String { "
+            expectAllowed(allowed(file, label + parameter + read), name)
+            val outer = "fun outer(label: Label): String { "
+            for (local in listOf("val $name: String = title", "val $name = \\\"Ada\\\"")) {
+                expectAllowed(allowed(file, label + outer + local + Char(10) + read), local)
+            }
+        }
     }
 
     @Test
