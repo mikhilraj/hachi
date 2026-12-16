@@ -49,21 +49,34 @@ access = "internal"
 name_pattern = "{Screen}ViewModel, {Feature}HistoryUiState, {Feature}HistoryUiEvent, {Feature}HistoryUiEffect, {Feature}HistoryViewModel"
 mutability = "mutable state behind private(set)"
 body = """
+// {Screen}ViewModel.swift
+/// Owns the approval state and processes the window's intents.
 @Observable @MainActor
 final class {Screen}ViewModel {
+    /// The latest approval state the Screen renders.
     private(set) var state: {Screen}UiState = .loading
+    /// The message delivered by the most recent banner event.
     private(set) var banner: UiText?
+    /// The title supplied by the latest supported approval.
     private(set) var title: UiText?
 
+    /// Identifies the approval for both reads and decisions.
     private let id: {Arg}
+    /// Reads the approval and submits decisions.
     private let surface: {Surface}
+    /// Converts SDK values into display models and statuses.
     private let mapper: {Name}UiMapper
+    /// Maps error codes to localized recovery text.
     private let messages: ErrorMessageMapper
+    /// Records failures with their error codes.
     private let logger: Logger
+    /// Holds unclaimed actions until a Route collects them.
     private let effectQueue = EffectQueue<{Screen}UiEffect>()
 
+    /// Invalidates older reads when another read or a decision starts.
     @ObservationIgnored private var readGeneration = 0
 
+    /// Binds one approval to the injected surface, mapper, messages and logger.
     init(
         id: {Arg},
         surface: {Surface},
@@ -78,16 +91,20 @@ final class {Screen}ViewModel {
         self.logger = logger
     }
 
+    /// Opens the effect stream for this window.
     func effects() -> AsyncStream<{Screen}UiEffect> {
         effectQueue.stream()
     }
 
+    /// Delivers queued actions to the active Route.
     func effects(_ perform: @MainActor ({Screen}UiEffect) async -> Void) async {
         await effectQueue.collect(perform)
     }
 
+    /// Supplies the current outcome announcement.
     var outcomeAnnouncement: UiText? { Self.outcomeAnnouncement(for: state) }
 
+    /// Builds an announcement for the decision or terminal refusal.
     static func outcomeAnnouncement(for state: {Screen}UiState) -> UiText? {
         switch state {
         case .decided(let status):
@@ -101,6 +118,7 @@ final class {Screen}ViewModel {
         }
     }
 
+    /// Formats the terminal refusal with its SDK code.
     private static func withCode(_ label: UiText, _ code: ErrorCode) -> UiText {
         UiText(
             "{feature}_detail_outcome_with_code",
@@ -109,6 +127,7 @@ final class {Screen}ViewModel {
         )
     }
 
+    /// Handles one intent from the window.
     func onEvent(_ event: {Screen}UiEvent) async {
         switch event {
         case .appeared, .retryClicked: await load()
@@ -121,6 +140,7 @@ final class {Screen}ViewModel {
         }
     }
 
+    /// Reads the current approval.
     func load() async {
         guard !Task.isCancelled else { return }
         guard !state.isSubmitting, !state.isOutcome else { return }
@@ -144,10 +164,12 @@ final class {Screen}ViewModel {
         }
     }
 
+    /// Checks that the newest read can still replace the window state.
     private func isCurrentRead(_ generation: Int) -> Bool {
         generation == readGeneration && !state.isSubmitting && !state.isOutcome
     }
 
+    /// Submits an acknowledged decision and reconciles after cancellation.
     private func decide(_ call: () async throws -> {Outcome}) async {
         guard case .review(let uiModel, true) = state, uiModel.status == .pending,
             !Task.isCancelled
@@ -178,10 +200,12 @@ final class {Screen}ViewModel {
         }
     }
 
+    /// Queues one action for the active Route.
     private func emit(_ effect: {Screen}UiEffect) {
         effectQueue.send(effect)
     }
 
+    /// Forwards the reference only for a failure that offers Report.
     private func report() {
         guard case .failed(_, let retryable, let reference, let unknownCode) = state,
             !retryable || unknownCode
@@ -189,6 +213,7 @@ final class {Screen}ViewModel {
         emit(.report(reference))
     }
 
+    /// Dismisses the window after an outcome or when no approval can be shown.
     private func close() {
         switch state {
         case .decided, .expired, .alreadyDecided, .unsupported, .empty:
@@ -198,6 +223,7 @@ final class {Screen}ViewModel {
         }
     }
 
+    /// Logs the failure once and selects account recovery or inline feedback.
     private func fail(_ error: Error, event: LogEvents) {
         guard let sdkError = error as? SdkError else {
             logger.log(event, [.errorCode(ErrorCodes.internal)])
@@ -222,42 +248,67 @@ final class {Screen}ViewModel {
     }
 }
 
+// {Feature}HistoryUiState.swift
+/// Describes the result of reading one loan's renewal history.
 nonisolated enum {Feature}HistoryUiState: Equatable, Sendable {
+    /// Shows progress until the history read settles.
     case loading
+    /// Shows the formatted renewal count for the selected loan.
     case loaded(UiText)
+    /// Offers another read when the selected loan is absent.
     case empty
+    /// Supplies localized text, retry eligibility and unknown-code status.
     case failed(message: UiText, retryable: Bool, unknownCode: Bool)
 
+    /// Offers Report for a nonretryable failure or an unknown code.
     var offersReport: Bool {
         guard case .failed(_, let retryable, let unknownCode) = self else { return false }
         return !retryable || unknownCode
     }
 }
 
+// {Feature}HistoryUiEvent.swift
+/// Names requests to read the history, retry or contact support.
 nonisolated enum {Feature}HistoryUiEvent: Equatable, Sendable {
+    /// Requests the history when the window appears.
     case appeared
+    /// Requests a fresh read after an empty result or retryable failure.
     case retryClicked
+    /// Requests support for a failure that offers Report.
     case reportClicked
 }
 
+// {Feature}HistoryUiEffect.swift
 /// Navigation requests consumed once by the Route.
 nonisolated enum {Feature}HistoryUiEffect: Equatable, Sendable {
+    /// Asks the shell to reopen sign-in after an authentication refusal.
     case signInRequired
+    /// Asks the Route to open support with the optional failure reference.
     case report(CorrelationId?)
 }
 
+// {Feature}HistoryViewModel.swift
+/// Reads renewal history for the selected loan and handles recovery.
 @Observable @MainActor
 final class {Feature}HistoryViewModel {
+    /// The current renewal history value supplied to the window.
     private(set) var state: {Feature}HistoryUiState = .loading
 
+    /// Selects the loan for every history read.
     private let loanId: LoanId
+    /// Returns the formatted renewal count or nil for a missing loan.
     private let read: @MainActor (LoanId) async throws -> UiText?
+    /// Maps SDK errors and identifies unknown codes.
     private let messages: ErrorMessageMapper
+    /// Records failures without the submitted data.
     private let logger: Logger
+    /// Retains actions until the Route claims them.
     private let effectQueue = EffectQueue<{Feature}HistoryUiEffect>()
 
+    /// Identifies the newest read allowed to replace the visible state.
     @ObservationIgnored private var readGeneration = 0
 
+    /// Binds the selected loan to the history read and error handlers.
     init(
         loanId: LoanId,
         read: @escaping @MainActor (LoanId) async throws -> UiText?,
@@ -313,6 +364,7 @@ final class {Feature}HistoryViewModel {
         }
     }
 
+    /// Logs one failed read and shows its text, or raises sign-in for an authentication refusal.
     private func fail(_ error: Error) {
         guard let sdkError = error as? SdkError else {
             logger.log(.featureActionFailed, [.errorCode(ErrorCodes.internal)])
@@ -338,6 +390,7 @@ final class {Feature}HistoryViewModel {
 }
 """
 notes = """
+Each filename starts a separate file. Render the declaration docs as in the output examples.
 One class per window, one file. `state` and `banner` are `private(set)`: the view reads them and
 each intent enters through `onEvent`. Only the detail Route’s reconciliation task calls `load()`
 directly after an interrupted decision. A decision is sent only from an acknowledged review, and the state guard ignores a second
@@ -595,7 +648,7 @@ looks right.
 [examples]
 output_example = """
 //
-// # Renewal Detail View Model
+// # RenewalDetailViewModel.swift
 // The state machine of the renewal detail window: loads one renewal, acknowledges the review and
 // submits one decision.
 //
@@ -698,19 +751,83 @@ import {Project}Sdk
 /// Related_tickets: N/A
 @Observable @MainActor
 final class RenewalDetailViewModel {
+    /// The latest approval state the Screen renders.
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     private(set) var state: RenewalDetailUiState = .loading
+
+    /// The message delivered by the most recent banner event.
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     private(set) var banner: UiText?
+
+    /// The title supplied by the latest supported approval.
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     private(set) var title: UiText?
 
+    /// Identifies the approval for both reads and decisions.
     private let id: ApprovalId
+    /// Reads the approval and submits the selected decision.
     private let source: RenewalDetailSource
+    /// Converts SDK values into display models and statuses.
     private let mapper: RenewalReviewUiMapper
+    /// Maps error codes to localized recovery text.
     private let messages: ErrorMessageMapper
+    /// Records failures with their error codes.
     private let logger: Logger
+    /// Holds unclaimed actions until a Route collects them.
     private let effectQueue = EffectQueue<RenewalDetailUiEffect>()
 
+    /// Invalidates older reads when another read or a decision starts.
     @ObservationIgnored private var readGeneration = 0
 
+    /// Creates the model for one `RenewalDetailUiState`.
+    ///
+    /// Purpose: Bind the window to its dependencies before it receives its first intent.
+    ///
+    /// Parameters:
+    /// - `id: ApprovalId` identifies the approval.
+    /// - `source: RenewalDetailSource` reads the approval and submits decisions.
+    /// - `mapper: RenewalReviewUiMapper` builds the display values.
+    /// - `messages: ErrorMessageMapper` localizes SDK errors.
+    /// - `logger: Logger` records failed operations.
+    ///
+    /// Returns: A model in the loading state, ready for its first read.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     init(
         id: ApprovalId,
         source: RenewalDetailSource,
@@ -725,22 +842,90 @@ final class RenewalDetailViewModel {
         self.logger = logger
     }
 
-    /// Opens an effect stream that replaces the previous collector and retains unclaimed effects.
+    /// Opens the effect stream for this window.
+    ///
+    /// Purpose: Replace the previous subscriber while preserving every unclaimed action.
+    ///
+    /// Parameters: None.
+    ///
+    /// Returns: An asynchronous stream of `RenewalDetailUiEffect` values.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     func effects() -> AsyncStream<RenewalDetailUiEffect> {
         effectQueue.stream()
     }
 
-    /// Starts the Route's effect action in the main-actor turn that claims it.
+    /// Delivers queued actions to the active Route.
+    ///
+    /// Purpose: Begin each action in the same actor turn that claims it from the shared queue.
+    ///
+    /// Parameters:
+    /// - `perform` handles one `RenewalDetailUiEffect` asynchronously on the main actor.
+    ///
+    /// Returns: Void when collection ends. Unclaimed actions remain queued.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     func effects(_ perform: @MainActor (RenewalDetailUiEffect) async -> Void) async {
         await effectQueue.collect(perform)
     }
 
     /// The announcement of the current terminal outcome, which the Screen posts once as it
     /// enters it; nil while the window shows no outcome.
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     var outcomeAnnouncement: UiText? { Self.outcomeAnnouncement(for: state) }
 
-    /// The announcement one state makes: the recorded decision, or a terminal refusal's text
-    /// followed by the SDK's code, so the Screen receives display text and never names a code.
+    /// Selects the spoken text for an outcome.
+    ///
+    /// Purpose: Include the SDK code with a terminal refusal so the Screen can announce it without
+    /// interpreting the error.
+    ///
+    /// Parameters:
+    /// - `state: RenewalDetailUiState` is the value about to appear.
+    ///
+    /// Returns: The decision label or coded refusal, or nil outside an outcome.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     static func outcomeAnnouncement(for state: RenewalDetailUiState) -> UiText? {
         switch state {
         case .decided(let status):
@@ -763,6 +948,43 @@ final class RenewalDetailViewModel {
         )
     }
 
+    /// Handles one intent from the window.
+    ///
+    /// Purpose: Keep the decision tied to the acknowledged approval until the person closes its
+    /// outcome.
+    ///
+    /// Parameters:
+    /// - `event: RenewalDetailUiEvent` is the intent raised by the Route or Screen.
+    ///
+    /// Returns: Void. The Route observes state changes and collects queued actions.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Workflow: Read on appearance or Retry, require acknowledgement before deciding and route
+    /// Report, Close or a banner to its handler.
+    ///
+    /// UI State Updates: Replace the approval state on reads and decisions. A banner updates its
+    /// own text.
+    ///
+    /// Effects Emitted:
+    /// - Dismissal, support, sign-in, checkout launch or failure, and reconciliation after
+    ///   cancellation.
+    ///
+    /// Surfaces Used:
+    /// - The detail source reads, approves or denies the selected approval.
+    ///
+    /// Error Handling: Keep terminal refusals visible. Log other failures and offer recovery.
+    ///
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     func onEvent(_ event: RenewalDetailUiEvent) async {
         switch event {
         case .appeared, .retryClicked:
@@ -782,6 +1004,28 @@ final class RenewalDetailViewModel {
         }
     }
 
+    /// Reads the current approval.
+    ///
+    /// Purpose: Refresh the approval on appearance, Retry or reconciliation while protecting an
+    /// active decision and its outcome.
+    ///
+    /// Parameters: None.
+    ///
+    /// Returns: Void. A current read updates the window or requests sign-in. Cancelled and
+    /// superseded reads leave the window unchanged.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     func load() async {
         guard !Task.isCancelled else { return }
         guard !state.isSubmitting, !state.isOutcome else { return }
@@ -856,6 +1100,7 @@ final class RenewalDetailViewModel {
         effectQueue.send(effect)
     }
 
+    /// Forwards the reference only for a failure that offers Report.
     private func report() {
         guard case .failed(_, let retryable, let reference, let unknownCode) = state,
             !retryable || unknownCode
@@ -863,6 +1108,7 @@ final class RenewalDetailViewModel {
         emit(.report(reference))
     }
 
+    /// Dismisses the window after an outcome or when no approval can be shown.
     private func close() {
         switch state {
         case .decided, .expired, .alreadyDecided, .unsupported, .empty:
@@ -872,6 +1118,7 @@ final class RenewalDetailViewModel {
         }
     }
 
+    /// Logs the failure once and selects account recovery or inline feedback.
     private func fail(_ error: Error, event: LogEvents) {
         guard let sdkError = error as? SdkError else {
             logger.log(event, [.errorCode(ErrorCodes.internal)])
@@ -897,22 +1144,17 @@ final class RenewalDetailViewModel {
 }
 """
 
-history_output_example = """
+history_state_output_example = """
 //
-// # Renewal History View Model
-// The read-only renewal history window's state: reads one loan's renewal count and maps a failed
-// read through the SDK error contract.
+// # RenewalHistoryUiState.swift
+// Describes the renewal history values that the window can display after each transition.
 //
 // ## Provides
-// - `RenewalHistoryUiState`: the history window's loading, loaded, empty and failed states
-// - `RenewalHistoryUiEvent`: appearance, Retry and Report
-// - `RenewalHistoryUiEffect`: sign-in and Report navigation
-// - `RenewalHistoryViewModel`: the observable model the history Route owns with `@State`
+// - `RenewalHistoryUiState`: the current window content
 //
 // ## Related Files
-// - `../Windows/RenewalHistoryRoute.swift`: passes state and intents to `RenewalHistoryScreen`
-// - `../Dependencies/RenewalsDependencies.swift`: the history read and the factory that builds it
-// - `../Navigation/RenewalsCallbacks.swift`: the callbacks the Route runs for effects
+// - `../ViewModels/RenewalHistoryViewModel.swift`: handles intents and publishes each state
+// - `../Windows/RenewalHistoryRoute.swift`: connects the model to the window
 //
 // ## Architecture Layer: Presentation (feature)
 // ## Bounded Context: renewals
@@ -928,11 +1170,8 @@ history_output_example = """
 // Domain_expert: Product Owner
 // Related_tickets: N/A
 //
-import Foundation
-import Observation
-import {Project}CoreCommon
+
 import {Project}CoreUI
-import {Project}Sdk
 
 /// The exclusive states of the read-only renewal history window.
 ///
@@ -950,7 +1189,19 @@ import {Project}Sdk
 ///
 /// Invariants: one case at a time; no case carries a surface, a view or a raw error.
 ///
+/// Stability: Equality compares the count or the complete recovery information.
+///
 /// Initial State: `.loading`, assigned in the view model's declaration.
+///
+/// Sendable: Each case holds only display text or recovery flags.
+///
+/// Transitions: A read returns a count, an empty result or a failure. An authentication refusal
+/// restores loading.
+///
+/// Handling: The history screen offers Retry for an empty or retryable result and Report for
+/// unknown or nonretryable failures.
+///
+/// Conformances: Equatable, Sendable.
 ///
 /// Created_on: 11th-Dec-2026
 /// Created_by: Rusty
@@ -961,30 +1212,296 @@ import {Project}Sdk
 /// Domain_expert: Product Owner
 /// Related_tickets: N/A
 nonisolated enum RenewalHistoryUiState: Equatable, Sendable {
+    /// Shows progress until the history read settles.
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case loading
+
+    /// Shows the formatted renewal count for the selected loan.
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case loaded(UiText)
+
+    /// Offers another read when the selected loan is absent.
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case empty
+
+    /// Supplies localized text, retry eligibility and unknown-code status.
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case failed(message: UiText, retryable: Bool, unknownCode: Bool)
 
     /// Whether the state offers Report: a failure that is not retryable or whose code is unknown.
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     var offersReport: Bool {
         guard case .failed(_, let retryable, let unknownCode) = self else { return false }
         return !retryable || unknownCode
     }
 }
+"""
+
+history_event_output_example = """
+//
+// # RenewalHistoryUiEvent.swift
+// Names the renewal history actions that the window forwards to the model.
+//
+// ## Provides
+// - `RenewalHistoryUiEvent`: the intents accepted by the model
+//
+// ## Related Files
+// - `../ViewModels/RenewalHistoryViewModel.swift`: handles intents and publishes each state
+// - `../Windows/RenewalHistoryRoute.swift`: connects the model to the window
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: renewals
+// ## Swift Package: {Project}Feature{Feature}
+// ## Team: AI Developer
+//
+// Created_on: 11th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+//
 
 /// Appearance, Retry after an empty read or retryable failure, and Report for eligible failures.
+///
+/// Purpose: Give the history window a single way to send actions to its model. The model checks the
+/// current state before it starts work or opens support. Each case represents one request from the
+/// window and carries only the input needed to act on it.
+///
+/// Cases:
+/// - `appeared` requests the first read
+/// - `retryClicked` requests another read from an empty or retryable state
+/// - `reportClicked` asks for help with an eligible failure
+///
+/// Invariants: Each value describes a single intent and holds no service or view.
+///
+/// Stability: Equatable compares the case and any associated values.
+///
+/// Initial State: Appearance starts the first read for the window.
+///
+/// Sendable: The cases carry only values safe to pass between isolation domains.
+///
+/// Transitions: Appearance and eligible retries read again. Report leaves the displayed result
+/// intact.
+///
+/// Handling: The model checks recovery eligibility and ignores unavailable actions.
+///
+/// Conformances: Equatable, Sendable.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
 nonisolated enum RenewalHistoryUiEvent: Equatable, Sendable {
+    /// Requests the history when the window appears.
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case appeared
+
+    /// Requests a fresh read after an empty result or retryable failure.
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case retryClicked
+
+    /// Requests support for a failure that offers Report.
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case reportClicked
 }
+"""
+
+history_effect_output_example = """
+//
+// # RenewalHistoryUiEffect.swift
+// Carries one renewal history navigation request from the model to the active Route.
+//
+// ## Provides
+// - `RenewalHistoryUiEffect`: the requests delivered once to the Route
+//
+// ## Related Files
+// - `../ViewModels/RenewalHistoryViewModel.swift`: handles intents and publishes each state
+// - `../Windows/RenewalHistoryRoute.swift`: connects the model to the window
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: renewals
+// ## Swift Package: {Project}Feature{Feature}
+// ## Team: AI Developer
+//
+// Created_on: 11th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+//
+
+import {Project}Sdk
 
 /// Navigation requests consumed once by the Route.
+///
+/// Purpose: Pass a navigation request from the history window to the active Route. The model queues
+/// the request separately from the visible state so another render cannot repeat the action. The
+/// Route uses the host callbacks to reach the selected destination.
+///
+/// Cases:
+/// - `signInRequired` opens the account after an authentication refusal
+/// - `report(CorrelationId?)` opens support with the available reference
+///
+/// Invariants: Each value describes a single navigation request and holds no service or view.
+///
+/// Stability: Equatable compares the case and any associated values.
+///
+/// Initial State: The queue starts empty. Only the model enqueues actions.
+///
+/// Sendable: The cases carry only values safe to pass between isolation domains.
+///
+/// Delivery: The effect queue retains unclaimed requests and delivers each one once.
+///
+/// Transitions: The model enqueues a request and the active Route claims it once.
+///
+/// Handling: The Route forwards each claimed request to the corresponding host callback.
+///
+/// Conformances: Equatable, Sendable.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
 nonisolated enum RenewalHistoryUiEffect: Equatable, Sendable {
+    /// Asks the shell to reopen sign-in after an authentication refusal.
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case signInRequired
+
+    /// Asks the Route to open support with the optional failure reference.
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case report(CorrelationId?)
 }
+"""
+
+history_output_example = """
+//
+// # RenewalHistoryViewModel.swift
+// Reads the renewal count for one loan and maps failed reads to recovery actions.
+//
+// ## Provides
+// - `RenewalHistoryViewModel`: the observable model owned by the Route
+//
+// ## Related Files
+// - `../State/RenewalHistoryUiState.swift`: the current window value
+// - `../State/RenewalHistoryUiEvent.swift`: the accepted intents
+// - `../State/RenewalHistoryUiEffect.swift`: the actions the Route collects
+// - `../Windows/RenewalHistoryRoute.swift`: connects the model to the window
+// - `../Dependencies/RenewalsDependencies.swift`: supplies the dependencies
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: renewals
+// ## Swift Package: {Project}Feature{Feature}
+// ## Team: AI Developer
+//
+// Created_on: 11th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+//
+
+import Foundation
+import Observation
+import {Project}CoreCommon
+import {Project}CoreUI
+import {Project}Sdk
 
 /// The read-only renewal history model.
 ///
@@ -1029,16 +1546,56 @@ nonisolated enum RenewalHistoryUiEffect: Equatable, Sendable {
 /// Related_tickets: N/A
 @Observable @MainActor
 final class RenewalHistoryViewModel {
+    /// The current renewal history value supplied to the window.
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     private(set) var state: RenewalHistoryUiState = .loading
 
+    /// Selects the loan for every history read.
     private let loanId: LoanId
+    /// Returns the formatted renewal count or nil for a missing loan.
     private let read: @MainActor (LoanId) async throws -> UiText?
+    /// Maps SDK errors and identifies unknown codes.
     private let messages: ErrorMessageMapper
+    /// Records failures without the submitted data.
     private let logger: Logger
+    /// Retains actions until the Route claims them.
     private let effectQueue = EffectQueue<RenewalHistoryUiEffect>()
 
+    /// Identifies the newest read allowed to replace the visible state.
     @ObservationIgnored private var readGeneration = 0
 
+    /// Creates the model for one `RenewalHistoryUiState`.
+    ///
+    /// Purpose: Bind the window to its dependencies before it receives its first intent.
+    ///
+    /// Parameters:
+    /// - `loanId: LoanId` selects the loan.
+    /// - `read` supplies its formatted renewal count on the main actor.
+    /// - `messages: ErrorMessageMapper` localizes SDK errors.
+    /// - `logger: Logger` records failed operations.
+    ///
+    /// Returns: A model in the loading state, ready for its first read.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     init(
         loanId: LoanId,
         read: @escaping @MainActor (LoanId) async throws -> UiText?,
@@ -1051,17 +1608,90 @@ final class RenewalHistoryViewModel {
         self.logger = logger
     }
 
-    /// Opens a stream over the same queue the Route collects.
+    /// Opens the effect stream for this window.
+    ///
+    /// Purpose: Replace the previous subscriber while preserving every unclaimed action.
+    ///
+    /// Parameters: None.
+    ///
+    /// Returns: An asynchronous stream of `RenewalHistoryUiEffect` values.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     func effects() -> AsyncStream<RenewalHistoryUiEffect> {
         effectQueue.stream()
     }
 
-    /// Claims each effect and starts its action in one main-actor turn.
+    /// Delivers queued actions to the active Route.
+    ///
+    /// Purpose: Begin each action in the same actor turn that claims it from the shared queue.
+    ///
+    /// Parameters:
+    /// - `perform` handles one `RenewalHistoryUiEffect` asynchronously on the main actor.
+    ///
+    /// Returns: Void when collection ends. Unclaimed actions remain queued.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     func effects(_ perform: @MainActor (RenewalHistoryUiEffect) async -> Void) async {
         await effectQueue.collect(perform)
     }
 
-    /// Accepts appearance and the recovery actions the current state offers.
+    /// Handles one intent from the window.
+    ///
+    /// Purpose: Read one loan's renewal count and allow recovery after an empty or failed read.
+    ///
+    /// Parameters:
+    /// - `event: RenewalHistoryUiEvent` is the intent raised by the Route or Screen.
+    ///
+    /// Returns: Void. The Route observes state changes and collects queued actions.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Workflow: Read on appearance, retry only when eligible and forward Report for an eligible
+    /// failure.
+    ///
+    /// UI State Updates: Only the newest live read replaces the entire state on the main actor.
+    ///
+    /// Effects Emitted:
+    /// - Request sign-in for authentication errors or support for an eligible Report.
+    ///
+    /// Surfaces Used:
+    /// - The injected history read looks up the loan by identifier.
+    ///
+    /// Error Handling: Log each live failure once. Map its code to recovery text or use the generic
+    /// fallback.
+    ///
+    /// Created_on: 11th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     func onEvent(_ event: RenewalHistoryUiEvent) async {
         guard !Task.isCancelled else { return }
         switch event {
@@ -1120,24 +1750,17 @@ final class RenewalHistoryViewModel {
 }
 """
 
-sign_in_output_example = """
+sign_in_step_output_example = """
 //
-// # Sign-In View Model
-// The Settings sign-in: requests a one-time code for the person's number and verifies it, so an
-// authentication refusal anywhere in the app has a working way back.
+// # SignInStep.swift
+// Tracks the active sign-in step and keeps the SDK challenge available for verification.
 //
 // ## Provides
-// - `SignInUiState`: the step, submission flag and notice projected into Settings
-// - `SignInStep`: the step the sign-in form shows
-// - `SignInNotice`: the inline hint or failure, with the failure's Report details
-// - `SignInUiEvent`: Send code, Verify, Send a new code and Report
-// - `SignInUiEffect`: the support request with its optional reference
-// - `SignInViewModel`: the observable model `SettingsRoute` owns with `@State`
+// - `SignInStep`: phone entry, code entry and confirmation
 //
 // ## Related Files
-// - `../Windows/SettingsRoute.swift`: owns this model and collects Report
-// - `../Windows/SignInScreen.swift`: renders the account without the SDK challenge
-// - `../Dependencies/PreferencesDependencies.swift`: the member surface, error table and logger
+// - `../ViewModels/SignInViewModel.swift`: handles intents and publishes each state
+// - `../Windows/SettingsRoute.swift`: connects the model to the window
 //
 // ## Architecture Layer: Presentation (feature)
 // ## Bounded Context: preferences
@@ -1153,10 +1776,7 @@ sign_in_output_example = """
 // Domain_expert: Security Lead
 // Related_tickets: N/A
 //
-import Foundation
-import Observation
-import {Project}CoreCommon
-import {Project}CoreUI
+
 import {Project}Sdk
 
 /// One step of the Settings sign-in.
@@ -1169,6 +1789,21 @@ import {Project}Sdk
 /// - `code(OtpChallenge)`: the code field for the SDK's challenge, Verify and Send a new code
 /// - `signedIn`: the confirmation with Close
 ///
+/// Invariants: Only code entry holds a challenge. Neither draft belongs to the step.
+///
+/// Stability: Equality distinguishes a replacement challenge from the original request.
+///
+/// Initial State: Phone entry is available immediately.
+///
+/// Sendable: The associated challenge is an SDK value that can cross actor boundaries.
+///
+/// Transitions: Send advances to code entry. Verify can complete sign-in. Start over clears the
+/// challenge.
+///
+/// Handling: Settings projects the matching draft and keeps the challenge in the model.
+///
+/// Conformances: Equatable, Sendable.
+///
 /// Created_on: 9th-Dec-2026
 /// Created_by: Rusty
 /// Updated_on: N/A
@@ -1178,10 +1813,73 @@ import {Project}Sdk
 /// Domain_expert: Security Lead
 /// Related_tickets: N/A
 nonisolated enum SignInStep: Equatable, Sendable {
+    /// Collects a phone number for the first code request.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     case phone
+
+    /// Keeps the challenge needed to verify the next submission.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     case code(OtpChallenge)
+
+    /// Shows confirmation after the SDK opens the session.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     case signedIn
 }
+"""
+
+sign_in_notice_output_example = """
+//
+// # SignInNotice.swift
+// Describes input hints and failed requests, including when the form can offer Report.
+//
+// ## Provides
+// - `SignInNotice`: localized feedback and optional support reference
+//
+// ## Related Files
+// - `../ViewModels/SignInViewModel.swift`: handles intents and publishes each state
+// - `../Windows/SettingsRoute.swift`: connects the model to the window
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}FeaturePreferences
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+
+import {Project}CoreUI
+import {Project}Sdk
 
 /// The inline text under a sign-in step.
 ///
@@ -1197,6 +1895,21 @@ nonisolated enum SignInStep: Equatable, Sendable {
 /// - `failed(message: UiText, retryable: Bool, reference: CorrelationId?, unknownCode: Bool)`: a
 ///   failed call; Report when it is not retryable or its code is unknown
 ///
+/// Invariants: Only failures carry a reference or offer Report.
+///
+/// Stability: Equality includes the message and every recovery field.
+///
+/// Initial State: The phone form begins without a notice.
+///
+/// Sendable: The text, flags and optional reference are immutable values.
+///
+/// Transitions: Invalid input or a refused code produces a hint. Other errors produce a failure.
+/// Success clears feedback.
+///
+/// Handling: The account section shows the message and offers Report when eligible.
+///
+/// Conformances: Equatable, Sendable.
+///
 /// Created_on: 11th-Dec-2026
 /// Created_by: Rusty
 /// Updated_on: 11th-Dec-2026
@@ -1206,7 +1919,28 @@ nonisolated enum SignInStep: Equatable, Sendable {
 /// Domain_expert: Security Lead
 /// Related_tickets: N/A
 nonisolated enum SignInNotice: Equatable, Sendable {
+    /// Explains invalid input or a refused code on the current step.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     case hint(UiText)
+
+    /// Carries recovery text, retry policy, the optional reference and unknown-code status.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     case failed(
         message: UiText,
         retryable: Bool,
@@ -1215,9 +1949,27 @@ nonisolated enum SignInNotice: Equatable, Sendable {
     )
 
     /// Use the feature catalog for the refusal in every build configuration.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     static let refusedCode = Self.hint(UiText("preferences_sign_in_code_refused", bundle: .module))
 
     /// The text the form shows under the step.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     var message: UiText {
         switch self {
         case .hint(let message), .failed(let message, _, _, _): message
@@ -1225,6 +1977,15 @@ nonisolated enum SignInNotice: Equatable, Sendable {
     }
 
     /// The failed call's correlation reference, when it supplied one.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     var reference: CorrelationId? {
         guard case .failed(_, _, let reference, _) = self else { return nil }
         return reference
@@ -1232,40 +1993,372 @@ nonisolated enum SignInNotice: Equatable, Sendable {
 
     /// Whether the form offers Report: a failed call that is not retryable or whose code is
     /// unknown.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     var offersReport: Bool {
         guard case .failed(_, let retryable, _, let unknownCode) = self else { return false }
         return !retryable || unknownCode
     }
 }
+"""
+
+sign_in_state_output_example = """
+//
+// # SignInUiState.swift
+// Describes the sign-in values that the window can display after each transition.
+//
+// ## Provides
+// - `SignInUiState`: the current window content
+//
+// ## Related Files
+// - `../ViewModels/SignInViewModel.swift`: handles intents and publishes each state
+// - `../Windows/SettingsRoute.swift`: connects the model to the window
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}FeaturePreferences
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
 
 /// The whole sign-in form, excluding the locally edited number and code.
 ///
-/// Initial State: the phone step needs no initial read. Submission and notice changes
-/// replace the entire value, keeping the step and its challenge together.
+/// Purpose: Keep the active step, submission flag and optional notice in a single value. The Route
+/// owns both drafts and supplies only the visible one to the Settings page. The model retains the
+/// original challenge until the code is verified or the person starts over.
+///
+/// Fields:
+/// - `step: SignInStep` the active field or confirmation
+/// - `isSubmitting: Bool` whether the current request blocks a new submission
+/// - `notice: SignInNotice?` the current feedback, if any
+///
+/// Invariants: A challenge belongs only to the code step. The form holds no typed drafts.
+///
+/// Initial State: Start with phone entry, no submission in progress and no notice.
+///
+/// Stability: Equality compares the step, submission flag and notice together.
+///
+/// Sendable: All three fields are immutable values that can cross isolation boundaries.
+///
+/// Conformances: Equatable, Sendable.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: 11th-Dec-2026
+/// Updated_by: Rusty
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
 nonisolated struct SignInUiState: Equatable, Sendable {
+    /// Identifies the field or confirmation to display.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     let step: SignInStep
+
+    /// Disables further submissions while the current request runs.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     let isSubmitting: Bool
+
+    /// Supplies feedback for the current step, or nil when the form is clear.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     let notice: SignInNotice?
 
+    /// Creates one complete sign-in form value.
+    ///
+    /// Purpose: Keep the step, submission flag and feedback together when the model replaces the
+    /// form.
+    ///
+    /// Parameters:
+    /// - `step: SignInStep` defaults to phone entry.
+    /// - `isSubmitting: Bool` defaults to false while the form is idle.
+    /// - `notice: SignInNotice?` defaults to nil for a clear form.
+    ///
+    /// Returns: The initial phone form or the supplied step and feedback.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Nonisolated. The result depends only on the supplied values.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
     init(step: SignInStep = .phone, isSubmitting: Bool = false, notice: SignInNotice? = nil) {
         self.step = step
         self.isSubmitting = isSubmitting
         self.notice = notice
     }
 }
+"""
+
+sign_in_event_output_example = """
+//
+// # SignInUiEvent.swift
+// Names the sign-in actions that the window forwards to the model.
+//
+// ## Provides
+// - `SignInUiEvent`: the intents accepted by the model
+//
+// ## Related Files
+// - `../ViewModels/SignInViewModel.swift`: handles intents and publishes each state
+// - `../Windows/SettingsRoute.swift`: connects the model to the window
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}FeaturePreferences
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
 
 /// Each form action carries only the input needed for that submission.
+///
+/// Purpose: Give the account form a single way to send actions to its model. The model checks the
+/// current state before it starts work or opens support. Each case represents one request from the
+/// window and carries only the input needed to act on it.
+///
+/// Cases:
+/// - `sendCode(String)` submits the number draft
+/// - `verify(String)` submits the code draft
+/// - `startOver` returns to phone entry
+/// - `reportClicked` asks for help with an eligible failure
+///
+/// Invariants: Each value describes a single intent and holds no service or view.
+///
+/// Stability: Equatable compares the case and any associated values.
+///
+/// Initial State: The first submission requests a code for a phone number.
+///
+/// Sendable: The cases carry only values safe to pass between isolation domains.
+///
+/// Transitions: Send advances to code entry. Verify can confirm sign-in. Start over resets the
+/// form.
+///
+/// Handling: The model ignores input during submission and checks Report eligibility.
+///
+/// Conformances: Equatable, Sendable.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: 11th-Dec-2026
+/// Updated_by: Rusty
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
 nonisolated enum SignInUiEvent: Equatable, Sendable {
+    /// Requests a challenge for the submitted phone number.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     case sendCode(String)
+
+    /// Submits the typed code against the current challenge.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     case verify(String)
+
+    /// Clears the challenge and returns to phone entry.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     case startOver
+
+    /// Requests support for the current failure when eligible.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     case reportClicked
 }
+"""
+
+sign_in_effect_output_example = """
+//
+// # SignInUiEffect.swift
+// Carries one sign-in navigation request from the model to the active Route.
+//
+// ## Provides
+// - `SignInUiEffect`: the requests delivered once to the Route
+//
+// ## Related Files
+// - `../ViewModels/SignInViewModel.swift`: handles intents and publishes each state
+// - `../Windows/SettingsRoute.swift`: connects the model to the window
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}FeaturePreferences
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+
+import {Project}Sdk
 
 /// Navigation requests consumed once by the Route.
+///
+/// Purpose: Pass a navigation request from the account form to the active Route. The model queues
+/// the request separately from the visible state so another render cannot repeat the action. The
+/// Route uses the host callbacks to reach the selected destination.
+///
+/// Cases:
+/// - `report(CorrelationId?)` opens support with the available reference
+///
+/// Invariants: Each value describes a single navigation request and holds no service or view.
+///
+/// Stability: Equatable compares the case and any associated values.
+///
+/// Initial State: The queue starts empty. Only the model enqueues actions.
+///
+/// Sendable: The cases carry only values safe to pass between isolation domains.
+///
+/// Delivery: The effect queue retains unclaimed requests and delivers each one once.
+///
+/// Transitions: The model enqueues a request and the active Route claims it once.
+///
+/// Handling: Settings forwards the reference and requests focus on support.
+///
+/// Conformances: Equatable, Sendable.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: 11th-Dec-2026
+/// Updated_by: Rusty
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
 nonisolated enum SignInUiEffect: Equatable, Sendable {
+    /// Opens support with the challenge reference when verification failed.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     case report(CorrelationId?)
 }
+"""
+
+sign_in_output_example = """
+//
+// # SignInViewModel.swift
+// Requests and verifies a one-time code so a person can sign in again from Settings.
+//
+// ## Provides
+// - `SignInViewModel`: the observable model owned by the Route
+//
+// ## Related Files
+// - `../State/SignInUiState.swift`: the current window value
+// - `../State/SignInUiEvent.swift`: the accepted intents
+// - `../State/SignInUiEffect.swift`: the actions the Route collects
+// - `../Windows/SettingsRoute.swift`: connects the model to the window
+// - `../Dependencies/PreferencesDependencies.swift`: supplies the dependencies
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}FeaturePreferences
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+
+import Foundation
+import Observation
+import {Project}CoreCommon
+import {Project}CoreUI
+import {Project}Sdk
 
 /// The Settings sign-in model.
 ///
@@ -1313,11 +2406,25 @@ nonisolated enum SignInUiEffect: Equatable, Sendable {
 /// Related_tickets: N/A
 @Observable @MainActor
 final class SignInViewModel {
+    /// The current sign-in form value supplied to the window.
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+
     private(set) var state: SignInUiState = .init()
 
+    /// Requests and verifies codes through the injected member surface.
     private let members: Members
+    /// Maps SDK errors and identifies unknown codes.
     private let messages: ErrorMessageMapper
+    /// Records failures without the submitted data.
     private let logger: Logger
+    /// Retains actions until the Route claims them.
     private let effectQueue = EffectQueue<SignInUiEffect>()
 
     /// The refusal codes that mean the typed code was wrong or has expired.
@@ -1326,6 +2433,29 @@ final class SignInViewModel {
         ErrorCodes.tokenExpired,
     ]
 
+    /// Creates the model for one `SignInUiState`.
+    ///
+    /// Purpose: Bind the window to its dependencies before it receives its first intent.
+    ///
+    /// Parameters:
+    /// - `members: Members` issues challenges and verifies codes.
+    /// - `messages: ErrorMessageMapper` localizes SDK errors.
+    /// - `logger: Logger` records failed operations.
+    ///
+    /// Returns: An idle model on the phone step.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
     init(
         members: Members,
         messages: ErrorMessageMapper,
@@ -1336,17 +2466,91 @@ final class SignInViewModel {
         self.logger = logger
     }
 
-    /// Opens a stream over the same queue the Route collects.
+    /// Opens the effect stream for this window.
+    ///
+    /// Purpose: Replace the previous subscriber while preserving every unclaimed action.
+    ///
+    /// Parameters: None.
+    ///
+    /// Returns: An asynchronous stream of `SignInUiEffect` values.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
     func effects() -> AsyncStream<SignInUiEffect> {
         effectQueue.stream()
     }
 
-    /// Claims each effect and starts its action in one main-actor turn.
+    /// Delivers queued actions to the active Route.
+    ///
+    /// Purpose: Begin each action in the same actor turn that claims it from the shared queue.
+    ///
+    /// Parameters:
+    /// - `perform` handles one `SignInUiEffect` asynchronously on the main actor.
+    ///
+    /// Returns: Void when collection ends. Unclaimed actions remain queued.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
     func effects(_ perform: @MainActor (SignInUiEffect) async -> Void) async {
         await effectQueue.collect(perform)
     }
 
-    /// Handles each form intent through the same entry while the form is available.
+    /// Handles one intent from the window.
+    ///
+    /// Purpose: Serialize sign-in attempts and keep the challenge with the step that owns it.
+    ///
+    /// Parameters:
+    /// - `event: SignInUiEvent` is the intent raised by the Route or Screen.
+    ///
+    /// Returns: Void. The Route observes state changes and collects queued actions.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Workflow: Ignore cancelled or busy submissions, validate input and submit, restart or report
+    /// as requested.
+    ///
+    /// UI State Updates: Replace the form on submission and completion. Cancellation restores the
+    /// prior form.
+    ///
+    /// Effects Emitted:
+    /// - Report carries the eligible failure's optional reference.
+    ///
+    /// Surfaces Used:
+    /// - Members sends a code or verifies the current challenge.
+    ///
+    /// Error Handling: Show input and refusal hints inline. Log other failures once and map their
+    /// recovery text.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
     func onEvent(_ event: SignInUiEvent) async {
         guard !Task.isCancelled, !state.isSubmitting else { return }
         switch event {
@@ -1382,7 +2586,7 @@ final class SignInViewModel {
             return
         }
         await submit {
-            try await members.verifyOtp(challenge: challenge, code: otp)
+            _ = try await members.verifyOtp(challenge: challenge, code: otp)
             return .signedIn
         }
     }
@@ -1445,19 +2649,17 @@ final class SignInViewModel {
 }
 """
 
-loans_list_output_example = """
+loans_list_state_output_example = """
 //
-// # Loans List View Model
-// Reads the desk once on appearance and once per requested retry.
+// # LoansListUiState.swift
+// Describes the loans list values that the window can display after each transition.
 //
 // ## Provides
-// - `LoansListUiState`, `LoansListUiEvent` and `LoansListUiEffect`: states, intents and navigation
-// - `LoansListViewModel`: the observable model the Route owns
+// - `LoansListUiState`: the current window content
 //
 // ## Related Files
-// - `../Windows/LoansListRoute.swift`: renders the list
-// - `../Dependencies/LoansDependencies.swift`: supplies the live or scripted desk read
-// - `../Navigation/LoansCallbacks.swift`: sign-in and Report
+// - `../ViewModels/LoansListViewModel.swift`: handles intents and publishes each state
+// - `../Windows/LoansListRoute.swift`: connects the model to the window
 //
 // ## Architecture Layer: Presentation (feature)
 // ## Bounded Context: loans
@@ -1473,20 +2675,106 @@ loans_list_output_example = """
 // Domain_expert: Product Owner
 // Related_tickets: N/A
 //
-import Foundation
-import Observation
-import {Project}CoreCommon
+
 import {Project}CoreUI
 import {Project}Sdk
 
 /// Only a successful read with no loans is empty. Failures carry display text and action policy.
+///
+/// Purpose: Show the desk as one complete value for the current read. Keep the returned rows
+/// together so a refresh can replace the whole list. Distinguish a successful empty read from a
+/// failure and give the Screen enough information to offer the available recovery actions.
+///
+/// Cases:
+/// - `loading` shows progress during the first read
+/// - `loaded([LoansListSource.Row])` displays the nonempty desk rows
+/// - `empty` offers a refresh after an empty read
+/// - `failed(message: UiText, retryable: Bool, unknownCode: Bool)` sets recovery policy
+///
+/// Invariants: Each value describes a single desk result or loading state and holds no service or
+/// view.
+///
+/// Stability: Equatable compares the case and any associated values.
+///
+/// Initial State: Show progress before the first desk read.
+///
+/// Sendable: The cases carry only values safe to pass between isolation domains.
+///
+/// Transitions: A read settles on rows, an empty desk or a failure. Authentication restores
+/// loading.
+///
+/// Handling: The Screen offers Retry for empty or retryable results and Report for unknown or
+/// nonretryable failures.
+///
+/// Conformances: Equatable, Sendable.
+///
+/// Created_on: 14th-Dec-2026
+/// Created_by: Sample Developer
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
 nonisolated enum LoansListUiState: Equatable, Sendable {
+    /// Shows progress until the desk read settles.
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case loading
+
+    /// Lists the loans returned in the current desk snapshot.
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case loaded([LoansListSource.Row])
+
+    /// Offers a refresh after a successful read returned no loans.
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case empty
+
+    /// Supplies localized text, retry eligibility and unknown-code status.
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case failed(message: UiText, retryable: Bool, unknownCode: Bool)
 
     /// Whether the state offers Report: a failure that is not retryable or whose code is unknown.
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     var offersReport: Bool {
         guard case .failed(_, let retryable, let unknownCode) = self else { return false }
         return !retryable || unknownCode
@@ -1494,6 +2782,15 @@ nonisolated enum LoansListUiState: Equatable, Sendable {
 
     #if DEBUG
     /// The synthetic row shared by all loaded desk previews.
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     static var previewLoaded: Self? {
         LoanId(rawValue: "LN-1042").map { id in
             .loaded([.init(loanId: id, memberReference: "M-1042")])
@@ -1501,19 +2798,233 @@ nonisolated enum LoansListUiState: Equatable, Sendable {
     }
     #endif
 }
+"""
+
+loans_list_event_output_example = """
+//
+// # LoansListUiEvent.swift
+// Names the loans list actions that the window forwards to the model.
+//
+// ## Provides
+// - `LoansListUiEvent`: the intents accepted by the model
+//
+// ## Related Files
+// - `../ViewModels/LoansListViewModel.swift`: handles intents and publishes each state
+// - `../Windows/LoansListRoute.swift`: connects the model to the window
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: loans
+// ## Swift Package: {Project}FeatureLoans
+// ## Team: {Project} Team
+//
+// Created_on: 14th-Dec-2026
+// Created_by: Sample Developer
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+//
 
 /// Appearance, Retry from an empty or retryable state, and Report from an eligible failure.
+///
+/// Purpose: Give the loans list a single way to send actions to its model. The model checks the
+/// current state before it starts work or opens support. Each case represents one request from the
+/// window and carries only the input needed to act on it.
+///
+/// Cases:
+/// - `appeared` requests the first read
+/// - `retryClicked` requests another read from an empty or retryable state
+/// - `reportClicked` asks for help with an eligible failure
+///
+/// Invariants: Each value describes a single intent and holds no service or view.
+///
+/// Stability: Equatable compares the case and any associated values.
+///
+/// Initial State: Appearance starts the first read for the window.
+///
+/// Sendable: The cases carry only values safe to pass between isolation domains.
+///
+/// Transitions: Appearance and eligible retries read again. Report leaves the displayed result
+/// intact.
+///
+/// Handling: The model checks recovery eligibility and ignores unavailable actions.
+///
+/// Conformances: Equatable, Sendable.
+///
+/// Created_on: 14th-Dec-2026
+/// Created_by: Sample Developer
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
 nonisolated enum LoansListUiEvent: Equatable, Sendable {
+    /// Requests the desk when the window appears.
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case appeared
+
+    /// Requests a fresh read after an empty result or retryable failure.
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case retryClicked
+
+    /// Requests support for a failure that offers Report.
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case reportClicked
 }
+"""
+
+loans_list_effect_output_example = """
+//
+// # LoansListUiEffect.swift
+// Carries one loans list navigation request from the model to the active Route.
+//
+// ## Provides
+// - `LoansListUiEffect`: the requests delivered once to the Route
+//
+// ## Related Files
+// - `../ViewModels/LoansListViewModel.swift`: handles intents and publishes each state
+// - `../Windows/LoansListRoute.swift`: connects the model to the window
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: loans
+// ## Swift Package: {Project}FeatureLoans
+// ## Team: {Project} Team
+//
+// Created_on: 14th-Dec-2026
+// Created_by: Sample Developer
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+//
+
+import {Project}Sdk
 
 /// Navigation requests consumed once by the Route.
+///
+/// Purpose: Pass a navigation request from the loans list to the active Route. The model queues the
+/// request separately from the visible state so another render cannot repeat the action. The Route
+/// uses the host callbacks to reach the selected destination.
+///
+/// Cases:
+/// - `signInRequired` opens the account after an authentication refusal
+/// - `report(CorrelationId?)` opens support with the available reference
+///
+/// Invariants: Each value describes a single navigation request and holds no service or view.
+///
+/// Stability: Equatable compares the case and any associated values.
+///
+/// Initial State: The queue starts empty. Only the model enqueues actions.
+///
+/// Sendable: The cases carry only values safe to pass between isolation domains.
+///
+/// Delivery: The effect queue retains unclaimed requests and delivers each one once.
+///
+/// Transitions: The model enqueues a request and the active Route claims it once.
+///
+/// Handling: The Route forwards each claimed request to the corresponding host callback.
+///
+/// Conformances: Equatable, Sendable.
+///
+/// Created_on: 14th-Dec-2026
+/// Created_by: Sample Developer
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
 nonisolated enum LoansListUiEffect: Equatable, Sendable {
+    /// Asks the shell to reopen sign-in after an authentication refusal.
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case signInRequired
+
+    /// Asks the Route to open support with the optional failure reference.
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     case report(CorrelationId?)
 }
+"""
+
+loans_list_output_example = """
+//
+// # LoansListViewModel.swift
+// Reads the desk on appearance and on each eligible retry.
+//
+// ## Provides
+// - `LoansListViewModel`: the observable model owned by the Route
+//
+// ## Related Files
+// - `../State/LoansListUiState.swift`: the current window value
+// - `../State/LoansListUiEvent.swift`: the accepted intents
+// - `../State/LoansListUiEffect.swift`: the actions the Route collects
+// - `../Windows/LoansListRoute.swift`: connects the model to the window
+// - `../Dependencies/LoansDependencies.swift`: supplies the dependencies
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: loans
+// ## Swift Package: {Project}FeatureLoans
+// ## Team: {Project} Team
+//
+// Created_on: 14th-Dec-2026
+// Created_by: Sample Developer
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+//
+
+import Foundation
+import Observation
+import {Project}CoreCommon
+import {Project}CoreUI
+import {Project}Sdk
 
 /// The loans list model.
 ///
@@ -1536,17 +3047,64 @@ nonisolated enum LoansListUiEffect: Equatable, Sendable {
 ///
 /// Error Handling: log one code per failure. Authentication opens sign-in. The injected table
 /// maps other SDK errors. Unexpected errors use the generic text and offer Report.
+///
+/// Created_on: 14th-Dec-2026
+/// Created_by: Sample Developer
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
 @Observable @MainActor
 final class LoansListViewModel {
+    /// The current loans list value supplied to the window.
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+
     private(set) var state: LoansListUiState = .loading
 
+    /// Supplies live or scripted loans for the desk.
     private let source: LoansListSource
+    /// Maps SDK errors and identifies unknown codes.
     private let messages: ErrorMessageMapper
+    /// Records failures without the submitted data.
     private let logger: Logger
+    /// Retains actions until the Route claims them.
     private let effectQueue = EffectQueue<LoansListUiEffect>()
 
+    /// Identifies the newest read allowed to replace the visible state.
     @ObservationIgnored private var readGeneration = 0
 
+    /// Creates the model for one `LoansListUiState`.
+    ///
+    /// Purpose: Bind the window to its dependencies before it receives its first intent.
+    ///
+    /// Parameters:
+    /// - `source: LoansListSource` supplies the desk rows.
+    /// - `messages: ErrorMessageMapper` localizes SDK errors.
+    /// - `logger: Logger` records failed operations.
+    ///
+    /// Returns: A model in the loading state, ready for its first read.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     init(
         source: LoansListSource,
         messages: ErrorMessageMapper,
@@ -1557,17 +3115,90 @@ final class LoansListViewModel {
         self.logger = logger
     }
 
-    /// Opens a stream over the same queue the Route collects.
+    /// Opens the effect stream for this window.
+    ///
+    /// Purpose: Replace the previous subscriber while preserving every unclaimed action.
+    ///
+    /// Parameters: None.
+    ///
+    /// Returns: An asynchronous stream of `LoansListUiEffect` values.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     func effects() -> AsyncStream<LoansListUiEffect> {
         effectQueue.stream()
     }
 
-    /// Claims each effect and starts its action in one main-actor turn.
+    /// Delivers queued actions to the active Route.
+    ///
+    /// Purpose: Begin each action in the same actor turn that claims it from the shared queue.
+    ///
+    /// Parameters:
+    /// - `perform` handles one `LoansListUiEffect` asynchronously on the main actor.
+    ///
+    /// Returns: Void when collection ends. Unclaimed actions remain queued.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     func effects(_ perform: @MainActor (LoansListUiEffect) async -> Void) async {
         await effectQueue.collect(perform)
     }
 
-    /// Accepts appearance and the recovery actions the current state offers.
+    /// Handles one intent from the window.
+    ///
+    /// Purpose: Show the settled desk contents and allow recovery after an empty or failed read.
+    ///
+    /// Parameters:
+    /// - `event: LoansListUiEvent` is the intent raised by the Route or Screen.
+    ///
+    /// Returns: Void. The Route observes state changes and collects queued actions.
+    ///
+    /// Throws: Does not throw.
+    ///
+    /// Isolation: Main actor, alongside the window and its model.
+    ///
+    /// Workflow: Read on appearance, retry only when eligible and forward Report for an eligible
+    /// failure.
+    ///
+    /// UI State Updates: Only the newest live read replaces the entire state on the main actor.
+    ///
+    /// Effects Emitted:
+    /// - Request sign-in for authentication errors or support for an eligible Report.
+    ///
+    /// Surfaces Used:
+    /// - The list source reads the current desk rows.
+    ///
+    /// Error Handling: Log each live failure once. Map its code to recovery text or use the generic
+    /// fallback.
+    ///
+    /// Created_on: 14th-Dec-2026
+    /// Created_by: Sample Developer
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     func onEvent(_ event: LoansListUiEvent) async {
         guard !Task.isCancelled else { return }
         switch event {
