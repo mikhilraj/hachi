@@ -8434,7 +8434,7 @@ _DECL_PYTHON_GENERICS = _DECL_PYTHON_BUILTIN_GENERICS + (
     "NamedTuple TypedDict Deque DefaultDict Counter OrderedDict ChainMap"
 ).split()
 _DECL_PYTHON_TYPE_ARGS = "int str bytes bool float complex object".split() + _DECL_PYTHON_BUILTIN_GENERICS
-_DECL_PYTHON_VALUE_ORIGINS = (ast.Constant, ast.Tuple, ast.Call, ast.BinOp)
+_DECL_PYTHON_VALUE_ORIGINS = (ast.Constant, ast.Tuple, ast.Set, ast.Call, ast.UnaryOp, ast.BinOp)
 _DECL_PYTHON_IMPLICIT_ALIASES = (
     rf"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:{'|'.join(_DECL_PYTHON_ALIAS_FACTORIES)})\s*[\[(]",
     rf"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:{'|'.join(_DECL_PYTHON_GENERICS)})\s*\[",
@@ -10362,7 +10362,8 @@ class _DeclPythonUses(ast.NodeVisitor):
             owner, _ = self.owner(node.id, (node.lineno, node.col_offset))
             return owner, node.id
         if isinstance(node, ast.Attribute):
-            owner, name = self.reference_binding(node.value)
+            # Specializing a class leaves its suite's member bindings intact.
+            owner, name = self.reference_binding(self.generic_base(node.value))
             if owner and name in owner.members and node.attr in owner.members[name].bindings:
                 return owner.members[name], node.attr
             origin = owner.origins.get(name) if owner else None
@@ -10373,6 +10374,21 @@ class _DeclPythonUses(ast.NodeVisitor):
     def generic_base(node):
         return node.value if isinstance(node, ast.Subscript) else node
 
+    def generic_binding(self, base):
+        """Keep the local binding key separate from the type name it denotes."""
+        scope, key = self.reference_binding(base)
+        if not key:
+            return scope, key, ""
+        origin = scope.origins.get(key) if scope else None
+        if isinstance(origin, str) and "." in origin:
+            module, _, target = origin.rpartition(".")
+            if target[:1].isupper() or (module == "builtins" and target in _DECL_PYTHON_TYPE_ARGS):
+                return scope, key, target
+        builtin = self.call_target(base)[1]
+        if builtin in _DECL_PYTHON_TYPE_ARGS:
+            return scope, key, builtin
+        return scope, key, key if key[0].isupper() else ""
+
     def implicit_alias(self, value, *, operand=False):
         if isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr):
             types = [part for part in (value.left, value.right)
@@ -10381,18 +10397,15 @@ class _DeclPythonUses(ast.NodeVisitor):
         if isinstance(value, ast.Call):
             return isinstance(value.func, ast.Name) and value.func.id in _DECL_PYTHON_ALIAS_FACTORIES
         base = self.generic_base(value)
-        scope, name = self.reference_binding(base)
+        scope, key, name = self.generic_binding(base)
         if not name:
             return False
         # Inspect the binding before the assignment or any later rebinding.
-        origin = scope.origins.get(name) if scope else None
-        if scope and (name in scope.iterables or isinstance(origin, _DECL_PYTHON_VALUE_ORIGINS)):
+        origin = scope.origins.get(key) if scope else None
+        if scope and (key in scope.iterables or isinstance(origin, _DECL_PYTHON_VALUE_ORIGINS)):
             return False
-        builtin = self.call_target(base)[1]
-        if builtin in _DECL_PYTHON_TYPE_ARGS:
-            name = builtin
         if not isinstance(value, ast.Subscript):
-            return operand and (name[0].isupper() or name in _DECL_PYTHON_TYPE_ARGS)
+            return operand
         args = value.slice.elts if isinstance(value.slice, ast.Tuple) else [value.slice]
         known = name in _DECL_PYTHON_GENERICS or name in _DECL_PYTHON_ALIAS_FACTORIES
         # Literal values and Annotated metadata are not forward references.
@@ -10425,7 +10438,7 @@ class _DeclPythonUses(ast.NodeVisitor):
                     return bool(owner and isinstance(owner.origins.get(key), str))
                 return (isinstance(origin, (_DeclPythonScope, ast.Assign, ast.AnnAssign))
                         or (isinstance(origin, str) and "." in origin)
-                        or bool(scope and name in scope.type_aliases))
+                        or bool(scope and key in scope.type_aliases))
             return arg.value is None or arg.value is Ellipsis
         return self.implicit_alias(arg, operand=True)
 
@@ -10528,9 +10541,10 @@ class _DeclPythonUses(ast.NodeVisitor):
 
     def visit_Subscript(self, node, replacement=None):
         # Generic aliases may also appear on the RHS of plain assignments.
-        name = node.value.id if isinstance(node.value, ast.Name) else getattr(node.value, "attr", "")
-        if not self.context and isinstance(node.ctx, ast.Load) and (
-                name[:1].isupper() or self.call_target(node)[1] in _DECL_PYTHON_BUILTIN_GENERICS):
+        name = ""
+        if not self.context and isinstance(node.ctx, ast.Load):
+            _, _, name = self.generic_binding(node.value)
+        if name[:1].isupper() or name in _DECL_PYTHON_BUILTIN_GENERICS:
             yield from self.visit(node.value)
             yield from self.annotation(node.slice)
         else:
@@ -10576,10 +10590,14 @@ class _DeclPythonUses(ast.NodeVisitor):
 
     def non_list_origin(self, value):
         # Preserve known non-list receivers through simple aliases and construction.
-        if isinstance(value, (ast.Constant, ast.Tuple)):
+        if isinstance(value, (ast.Constant, ast.Tuple, ast.Set)):
             return value
-        if isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr):
+        if (isinstance(value, ast.UnaryOp) and isinstance(value.op, (ast.UAdd, ast.USub, ast.Invert))
+                and isinstance(value.operand, ast.Constant) and isinstance(value.operand.value, (int, float, complex))):
+            return value
+        if isinstance(value, ast.BinOp):
             if all(isinstance(self.non_list_origin(part), _DECL_PYTHON_VALUE_ORIGINS)
+                   or (isinstance(value.op, ast.BitOr) and self.named_iterable(part))
                    for part in (value.left, value.right)):
                 return value
             return None

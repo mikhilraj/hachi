@@ -2967,6 +2967,33 @@ Holder.build()"""
                 self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                  [("K1", "Record", "import")])
 
+    def test_python_lowercase_imports_preserve_generic_arguments(self):
+        allow = '[language.python.stdlib]\nreason = "Standard library"\nnames = ["UserList", "List"]'
+        consumer = "from schema import Record\ndef read(value: Record): pass"
+        for setup in ("from collections import UserList as seq", "from typing import List as seq",
+                      "from .mod import Box as seq"):
+            for arg in ('"Code"', "Code"):
+                with self.subTest(setup=setup, arg=arg):
+                    provider = f"{setup}\nclass Code: pass\nRecord = seq[{arg}]"
+                    snippets = ("class Box(list): pass", provider, consumer)
+                    findings, _ = self.scan_targets("python", "source", (), snippets, "", allow)
+                    self.assertEqual(findings, [])
+            with self.subTest(setup=setup):
+                code = f"{setup}\nseq[Missing]\nclass Missing: pass\nseq[Missing]\nseq = {{}}\nseq[Key]"
+                snippets = ("class Box(list): pass", code)
+                findings, _ = self.scan_targets("python", "source", (), snippets, "", allow)
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "Missing", "type")])
+
+    @unittest.skipUnless(sys.version_info >= (3, 12), "requires generic declaration syntax")
+    def test_python_parameterized_classes_preserve_table_bindings(self):
+        for table, arg in (("{int: 1}", "int"), ("list", '"Code"')):
+            with self.subTest(table=table):
+                code = f"class Registry[T]: Table = {table}\nclass Code: pass\nRecord = Registry[int].Table[{arg}]"
+                findings, _ = self.scan_targets("python", "source", (), (code, "Record()"), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [] if table == "list" else [("K1", "Record", "ctor")])
+
     def test_python_dictionary_operations_do_not_export_types(self):
         for provider in (
             'Table = lookup()\nRecord = Table["k"]',
@@ -3011,6 +3038,23 @@ Holder.build()"""
                 self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                  [] if value == "list[int]" else [("K1", "Record", "ctor")])
 
+    def test_python_set_literal_unions_remain_values(self):
+        for right in ("{2}", "set()", "frozenset()"):
+            for expression in ("Left | Right", "{1} | Right", f"{{1}} | {right}"):
+                with self.subTest(right=right, expression=expression):
+                    code = f"Left = {{1}}\nRight = {right}\nBoth = {expression}\nRecord = Both | Both"
+                    findings, _ = self.scan_targets("python", "source", (), (code, "Record()"), "")
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [("K1", "Record", "ctor")])
+
+    def test_python_numeric_expressions_remain_values(self):
+        for expression in ("-1", "+1", "~1", "1 << 2", "1 + 2", "(Base >> 1) & 3", "int(2) ** 3"):
+            with self.subTest(expression=expression):
+                code = f"Base = -8\nMask = {expression}\nRecord = Mask | Mask"
+                findings, _ = self.scan_targets("python", "source", (), (code, "Record()"), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "Record", "ctor")])
+
     def test_python_renamed_builtin_generic_aliases_are_exported(self):
         consumer = "from schema import Record\ndef read(value: Record): pass"
         for expression in ("collect[int]", 'collect["Code"]', "mapping[str, int]"):
@@ -3050,6 +3094,16 @@ Holder.build()"""
                     self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                      [] if before else [("K1", "Record", "receiver")])
 
+    @unittest.skipUnless(sys.version_info >= (3, 12), "requires generic declaration syntax")
+    def test_python_generic_member_calls_check_argument_order(self):
+        for call in ("Record.make[Missing]()", "Record[int].make[Missing]()", "Record[Missing].make[str]()"):
+            for before, after in (("", ""), ("", "class Missing: pass"), ("class Missing: pass", "")):
+                with self.subTest(call=call, before=before, after=after):
+                    code = f"class Record[T]: make = list\n{before}\n{call}\n{after}"
+                    findings, _ = self.scan_targets("python", "source", (), (code,), "")
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [] if before else [("K1", "Missing", "type")])
+
     def test_python_renamed_builtin_generics_check_eager_arguments(self):
         for before, after in (("", ""), ("", "Record = list[int]"), ("Record = list[int]", "")):
             with self.subTest(before=before, after=after):
@@ -3057,8 +3111,10 @@ Holder.build()"""
                 findings, _ = self.scan_targets("python", "source", (), (code,), "")
                 self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                  [] if before else [("K1", "Record", "type")])
-        code = "from builtins import list as collect\ncollect = {}\ncollect[Record]"
-        self.assertEqual(check_config._decl_type_uses(code, "python"), [])
+        for code in ("from builtins import list as collect\ncollect = {}\ncollect[Record]",
+                     "list = {}\nlist[Record]", "class Box: list = {}\nBox.list[Record]"):
+            with self.subTest(code=code):
+                self.assertEqual(check_config._decl_type_uses(code, "python"), [])
 
     def test_python_qualified_generic_alias_arguments(self):
         for generic in ("List", "Optional", "Sequence"):
@@ -3562,6 +3618,8 @@ import pathlib as Fault"""
             ("sink = Sink[int]()", "sink", False),
             ("class Registry: sink = Sink()", "Registry.sink", False),
             ("class Registry: sink = Sink[int]()", "Registry.sink", False),
+            ("class Registry[T]: sink = Sink()", "Registry[int].sink", False),
+            ("class Registry[T]: sink = []", "Registry[int].sink", True),
             ("sink = list[int]()", "sink", True),
             ("class Registry: sink = []", "Registry.sink", True),
         ):
