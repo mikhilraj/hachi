@@ -38,7 +38,7 @@ keys_before_builder = true
 # ============================================================
 [core_ui_destination]
 file = "android/wear/core/ui/src/main/kotlin/{project_package_path}/wear/core/ui/navigation/WearDestination.kt"
-dependency = "implementation(libs.androidx.wear.compose.navigation) in :wear:core:ui"
+dependency = "implementation(libs.androidx.wear.compose.navigation) and implementation(libs.androidx.navigation.runtime) in :wear:core:ui"
 body = """
 /** The navigator installed by SwipeDismissableNavHost. */
 private typealias SwipeNavigator = androidx.wear.compose.navigation.WearNavigator
@@ -51,13 +51,14 @@ private typealias SwipeBuilder = androidx.navigation.NavDestinationBuilder<Swipe
 
 public fun <K : Any> NavGraphBuilder.wearDestination(
     key: KClass<K>,
-    content: @Composable () -> Unit,
+    content: @Composable (SavedStateHandle) -> Unit,
 ) {
     val wear = provider[SwipeNavigator::class]
     destination(
         object : SwipeBuilder(wear, key, emptyMap()) {
+            /** Bind the typed destination to the active Wear entry and its saved state. */
             override fun instantiateDestination(): SwipeDestination =
-                SwipeDestination(wear) { content() }
+                SwipeDestination(wear) { entry -> content(entry.savedStateHandle) }
         },
     )
 }
@@ -76,6 +77,9 @@ internal const val ARG_{ID}: String = "{id}"
 public data class {Screen}Key(val {id}: String)
 
 public data class {Feature}Callbacks(
+    /** Replaces an invalid entry with Loans. A callback from the shell, called on the main
+     * thread. Never null, supplied for every graph. */
+    val onInvalidRoute: () -> Unit,
     val onBack: () -> Unit,
     val onOpenLoan: (LoanId) -> Unit,
     /** Hands the decision text and starting epoch to the shell for validation. A lambda
@@ -90,8 +94,14 @@ public fun NavGraphBuilder.{feature}Entries(
     callbacks: {Feature}Callbacks,
 ) {
     // The ViewModel gets the key's {id} from SavedStateHandle[ARG_{ID}].
-    wearDestination({Screen}Key::class) {
+    wearDestination({Screen}Key::class) { saved ->
+        val raw = saved.get<Any>(ARG_{ID}) as? String
+        if (raw == null || {IdType}.parse(raw) !is Outcome.Ok) {
+            LaunchedEffect(saved) { callbacks.onInvalidRoute() }
+            return@wearDestination
+        }
         {Screen}Route(
+            onDismiss = callbacks.onBack,
             onNavigateBack = callbacks.onDecisionBack,
             onNavigateToLoan = callbacks.onOpenLoan,
             onShowMessage = callbacks.onShowMessage,
@@ -102,7 +112,9 @@ public fun NavGraphBuilder.{feature}Entries(
 notes = """
 The key is a `@Serializable data class` whose fields are `String`, `Int`, `Long` or `Boolean`: the
 shared wearDestination helper derives arguments from the serializer. A kernel id is unwrapped and
-re-wrapped at the destination. The builder is an extension on the entry provider the app's nav host
+parsed at the destination before composing a Route. Invalid input requests LOANS without
+creating the ViewModel. The ViewModel also parses saved state before any SDK dispatch.
+The builder is an extension on the entry provider the app's nav host
 already owns; it does not create a second `NavHost` and does not know a route string. One builder
 per feature, one key per screen. The key, the callbacks and the entry builder are `public` because
 `:wear:app` composes every feature from another module; `ARG_*` stays internal to the feature. A
@@ -181,9 +193,11 @@ into a feature.
 # IMPORTS
 # ============================================================
 [imports]
-stdlib = []
-compose = []
+stdlib = ["kotlin.reflect.KClass"]
+compose = ["androidx.compose.runtime.Composable", "androidx.compose.runtime.LaunchedEffect"]
 first_party = [
+    "{project_package}.sdk.kernel.models.types.identifiers.ApprovalId",
+    "{project_package}.sdk.kernel.models.types.results.Outcome",
     "{project_package}.sdk.kernel.models.types.identifiers.LoanId",
     "{project_package}.wear.feature.{feature}.presentation.screens.{Screen}Route",
     "{project_package}.wear.feature.{feature}.presentation.screens.{Screen}Screen",
@@ -191,6 +205,7 @@ first_party = [
     "{project_package}.wear.core.ui.uimodels.UiText",
 ]
 external = [
+    "androidx.lifecycle.SavedStateHandle",
     "androidx.navigation.NavGraphBuilder",
     "kotlinx.serialization.Serializable",
 ]
@@ -285,13 +300,14 @@ Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
 Review_date: N/A
-Domain_expert: Android Platform Lead
+Domain_expert: Product Owner
 Related_tickets: N/A
 */
 
 package {project_package}.wear.core.ui.navigation
 
 import androidx.compose.runtime.Composable
+import androidx.lifecycle.SavedStateHandle
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.get
 import kotlin.reflect.KClass
@@ -314,7 +330,7 @@ private typealias SwipeBuilder = androidx.navigation.NavDestinationBuilder<Swipe
  * Parameters:
  * - receiver `NavGraphBuilder`: the shell's single Wear navigation graph
  * - `key: KClass<K>`: the serializable class of the screen's route key
- * - `content`: the route composable scoped to the active entry for this key
+ * - `content`: the route composable given the active entry’s saved state before dispatch
  *
  * Adds:
  * - One `WearNavigator.Destination` for `key` with the supplied route composable.
@@ -330,18 +346,19 @@ private typealias SwipeBuilder = androidx.navigation.NavDestinationBuilder<Swipe
  * Updated_by: N/A
  * Reviewed_by: Tech Lead
  * Review_date: N/A
- * Domain_expert: Android Platform Lead
+ * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
 public fun <K : Any> NavGraphBuilder.wearDestination(
     key: KClass<K>,
-    content: @Composable () -> Unit,
+    content: @Composable (SavedStateHandle) -> Unit,
 ) {
     val wear = provider[SwipeNavigator::class]
     destination(
         object : SwipeBuilder(wear, key, emptyMap()) {
+            /** Bind the typed destination to the active Wear entry and its saved state. */
             override fun instantiateDestination(): SwipeDestination =
-                SwipeDestination(wear) { content() }
+                SwipeDestination(wear) { entry -> content(entry.savedStateHandle) }
         },
     )
 }
@@ -390,10 +407,12 @@ Related_tickets: N/A
 
 package {project_package}.wear.feature.renewals.presentation.navigation
 
+import androidx.compose.runtime.LaunchedEffect
 import androidx.navigation.NavGraphBuilder
 import kotlinx.serialization.Serializable
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.kernel.models.types.identifiers.LoanId
+import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.wear.core.ui.navigation.wearDestination
 import {project_package}.wear.core.ui.uimodels.UiText
 import {project_package}.wear.feature.renewals.presentation.screens.RenewalDetailRoute
@@ -522,6 +541,9 @@ public data class RenewalDetailKey(
  */
 
 public data class RenewalsCallbacks(
+    /** Replaces an invalid entry with Loans. A callback from the shell, called on the main
+     * thread. Never null, supplied for every graph. */
+    val onInvalidRoute: () -> Unit,
     /** Leaves the current renewals screen by popping it off the back stack; a lambda the nav host
      * supplies; called on the main thread; never null, always supplied */
     val onBack: () -> Unit,
@@ -592,8 +614,14 @@ public fun NavGraphBuilder.renewalsEntries(callbacks: RenewalsCallbacks) {
         )
     }
     // The key's approvalId reaches RenewalDetailViewModel through SavedStateHandle[ARG_RENEWAL_ID]
-    wearDestination(RenewalDetailKey::class) {
+    wearDestination(RenewalDetailKey::class) { saved ->
+        val raw = saved.get<Any>(ARG_RENEWAL_ID) as? String
+        if (raw == null || ApprovalId.parse(raw) !is Outcome.Ok) {
+            LaunchedEffect(saved) { callbacks.onInvalidRoute() }
+            return@wearDestination
+        }
         RenewalDetailRoute(
+            onDismiss = callbacks.onBack,
             onNavigateBack = callbacks.onDecisionBack,
             onNavigateToLoan = callbacks.onOpenLoan,
             onShowMessage = callbacks.onShowMessage,
@@ -644,13 +672,18 @@ Related_tickets: N/A
 
 package {project_package}.wear.feature.loans.presentation.navigation
 
+import androidx.compose.runtime.LaunchedEffect
 import androidx.navigation.NavGraphBuilder
 import kotlinx.serialization.Serializable
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.kernel.models.types.identifiers.LoanId
+import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.wear.core.ui.navigation.wearDestination
 import {project_package}.wear.feature.loans.presentation.screens.LoanDetailRoute
 import {project_package}.wear.feature.loans.presentation.screens.LoanListRoute
+
+/** The loan identifier saved by the serializer. Used by: the loan detail entry. */
+internal const val ARG_LOAN_ID: String = "loanId"
 
 /**
  * Purpose:
@@ -766,6 +799,9 @@ public data object LoanListKey
  */
 
 public data class LoansCallbacks(
+    /** Replaces an invalid entry with Loans. A callback from the shell, called on the main
+     * thread. Never null, supplied for every graph. */
+    val onInvalidRoute: () -> Unit,
     /** Leaves the current loans screen by popping it off the back stack; a lambda the nav host
      * supplies; called on the main thread; never null, always supplied */
     val onBack: () -> Unit,
@@ -831,7 +867,12 @@ public fun NavGraphBuilder.loansEntries(callbacks: LoansCallbacks) {
             onOpenLoan = callbacks.onOpenLoan,
         )
     }
-    wearDestination(LoanDetailKey::class) {
+    wearDestination(LoanDetailKey::class) { saved ->
+        val raw = saved.get<Any>(ARG_LOAN_ID) as? String
+        if (raw == null || LoanId.parse(raw) !is Outcome.Ok) {
+            LaunchedEffect(saved) { callbacks.onInvalidRoute() }
+            return@wearDestination
+        }
         LoanDetailRoute(
             onNavigateBack = callbacks.onBack,
             onOpenRenewal = callbacks.onOpenRenewal,

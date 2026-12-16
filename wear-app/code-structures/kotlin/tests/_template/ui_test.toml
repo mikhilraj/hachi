@@ -68,6 +68,7 @@ internal class {Screen}ScreenTest {
                             revalidating = revalidating,
                             submitting = submitting,
                         ),
+                    onDismiss = {},
                     onEvent = { event -> events += event },
                     twoStepConfirm = twoStepConfirm,
                 )
@@ -75,18 +76,34 @@ internal class {Screen}ScreenTest {
         }
     }
 
-    private fun renderInScaffold() {
+    private fun renderInScaffold(fontScale: Float) {
         compose.setContent {
-            {Project}WearTheme {
-                WearScaffold(timeText = {}) { padding ->
-                    {Screen}Screen(
-                        uiState = content(reviewed = true),
-                        onEvent = { event -> events += event },
-                        padding = padding,
-                    )
+            val density =
+                androidx.compose.ui.unit
+                    .Density(LocalDensity.current.density, fontScale)
+            CompositionLocalProvider(LocalDensity provides density) {
+                {Project}WearTheme {
+                    WearScaffold(timeText = {}) { padding ->
+                        {Screen}Screen(
+                            uiState = content(reviewed = true),
+                            onDismiss = {},
+                            onEvent = { event -> events += event },
+                            padding = padding,
+                        )
+                    }
                 }
             }
         }
+        compose.onNode(hasScrollAction()).performScrollToIndex(2)
+        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+        val layoutAction = androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult
+        compose
+            .onNodeWithText("Sign off")
+            .assertIsDisplayed()
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+            .performSemanticsAction(layoutAction) { it(layouts) }
+        assertTrue(layouts.isNotEmpty() && layouts.none { it.hasVisualOverflow })
     }
 
     @Test
@@ -138,7 +155,7 @@ internal class {Screen}ScreenTest {
     @Test
     @Config(qualifiers = "w192dp-h192dp-round")
     fun `round keeps the sign-off inside the scaffold's safe area`() {
-        renderInScaffold()
+        renderInScaffold(fontScale = 1.3f)
         val root = compose.onRoot().getUnclippedBoundsInRoot()
         val signOff = compose.onNodeWithText("Sign off").getUnclippedBoundsInRoot()
         // layout applies the inset in whole pixels, so the bounds may round by one pixel
@@ -150,7 +167,7 @@ internal class {Screen}ScreenTest {
     @Test
     @Config(qualifiers = "w192dp-h192dp-notround")
     fun `square keeps the sign-off inside the display`() {
-        renderInScaffold()
+        renderInScaffold(fontScale = 2f)
         val root = compose.onRoot().getUnclippedBoundsInRoot()
         val signOff = compose.onNodeWithText("Sign off").getUnclippedBoundsInRoot()
         assertTrue(signOff.left >= root.left && signOff.right <= root.right)
@@ -210,6 +227,7 @@ internal class {Screen}ScreenTest {
             CompositionLocalProvider(LocalLifecycleOwner provides owner) {
                 {Project}WearTheme {
                     {Screen}Route(
+                        onDismiss = {},
                         onNavigateBack = { backs += it },
                         onNavigateToLoan = {},
                         onShowMessage = { text, epoch -> messages += text to epoch },
@@ -285,6 +303,7 @@ internal class {Screen}ScreenTest {
         compose.setContent {
             {Project}WearTheme {
                 {Screen}Route(
+                    onDismiss = {},
                     onNavigateBack = {},
                     onNavigateToLoan = {},
                     onShowMessage = { text, epoch -> messages += text to epoch },
@@ -330,21 +349,46 @@ internal class NavigationSmokeTest {
         session.signedIn()
     }
 
-    @Test
-    fun `a rejected routing extra lands on the loans list`() {
-        runBlocking { preferences.setLastSurface(WearDestination.DESK) }
-        val tap = Intent().putExtra(NotificationExtras.EXTRA_TASK_ID, "not-a-loan-id")
+    private fun render(launchRequest: WearLaunchRequest? = null) {
         compose.setContent {
             {Project}WearTheme {
                 appState = rememberWearAppState()
                 {Project}WearNavHost(
                     appState = appState,
                     padding = PaddingValues(),
-                    launchRequest = IntentRouting.route(tap),
+                    launchRequest = launchRequest,
                 )
             }
         }
         compose.waitForIdle()
+    }
+
+    @Test
+    fun `resuming preserves loan detail when the preferred surface changes`() {
+        render()
+        compose.runOnUiThread {
+            appState.navController.navigate(LoanDetailKey(WearFixtures.LOAN_ID.value))
+        }
+        compose.onNodeWithText("Loan details").assertIsDisplayed()
+        val scenario = compose.activityRule.scenario
+        scenario.moveToState(Lifecycle.State.CREATED)
+        runBlocking { preferences.setLastSurface(WearDestination.DESK) }
+        scenario.moveToState(Lifecycle.State.RESUMED)
+        compose.onNodeWithText("Loan details").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a malformed detail replaces the invalid entry with loans`() {
+        render()
+        compose.runOnUiThread { appState.navController.navigate(RenewalDetailKey("bad")) }
+        compose.onNodeWithText("Loans").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a rejected routing extra lands on the loans list`() {
+        runBlocking { preferences.setLastSurface(WearDestination.DESK) }
+        val tap = Intent().putExtra(NotificationExtras.EXTRA_TASK_ID, "not-a-loan-id")
+        render(launchRequest = IntentRouting.route(tap))
         compose.onNodeWithText("Loans").assertIsDisplayed()
     }
 }
@@ -408,7 +452,7 @@ The test renders the stateless Screen in `{Project}WearTheme` and asserts one be
 `@GraphicsMode(NATIVE)` is required for Compose's semantics and for the screenshot-adjacent checks.
 The round and square runs use Robolectric qualifiers and render the Screen inside the production
 `WearScaffold`, so the padding under test is the one the shell applies, never a value the test
-supplies; the touch-target assertion reads the node's bounds and compares with 48 dp. The navigation
+supplies; test both target dimensions against 48 dp at 1.3 and 2.0 font scales. The navigation
 smoke test hosts its content in `HiltTestActivity`, the `@AndroidEntryPoint` activity the debug
 manifest declares, because `hiltViewModel()` needs a Hilt component a plain `ComponentActivity` does
 not have; `robolectric.properties` makes `HiltTestApplication` the test application and
@@ -509,13 +553,13 @@ description = "With twoStepConfirm, asserts the first activation arms the contro
 name = "round safe area"
 visibility = "internal"
 signature = "@Test fun `round keeps the sign-off inside the scaffold's safe area`()"
-description = "Renders the Screen inside the production WearScaffold under the w192dp-h192dp-round qualifier and asserts the sign-off's bounds stay inside the round inset"
+description = "Renders the Screen inside the production WearScaffold under the w192dp-h192dp-round qualifier at 1.3x font scale. Require a 48 dp target on both axes, no text overflow and containment inside the round inset"
 
 [[methods.common]]
 name = "square safe area"
 visibility = "internal"
 signature = "@Test fun `square keeps the sign-off inside the display`()"
-description = "Renders the Screen inside the production WearScaffold under the w192dp-h192dp-notround qualifier and asserts the sign-off's bounds stay inside the display"
+description = "Renders the Screen inside the production WearScaffold under the w192dp-h192dp-notround qualifier at 2.0x font scale. Require a 48 dp target on both axes, no text overflow and containment inside the display"
 
 [[methods.common]]
 name = "one message reaches the shell"
@@ -539,7 +583,7 @@ description = "NavigationSmokeTest: replace the signed-in epoch and post a new m
 name = "navigation smoke"
 visibility = "internal"
 signature = "@Test fun `every registered destination renders its own heading`()"
-description = "NavigationSmokeTest: seeds the signed-in session over TestSdkModule, hosts the real nav host in HiltTestActivity, navigates to all six destinations and asserts each destination's own heading"
+description = "NavigationSmokeTest: seeds the signed-in session over TestSdkModule, hosts the real nav host in HiltTestActivity, navigates to all six destinations and asserts each destination's own heading has heading semantics"
 
 [[methods.common]]
 name = "a rejected extra lands on loans"
@@ -568,6 +612,12 @@ stdlib = ["kotlinx.coroutines.CompletableDeferred", "kotlinx.coroutines.runBlock
 compose = [
     "androidx.compose.runtime.CompositionLocalProvider",
     "androidx.compose.foundation.layout.PaddingValues",
+    "androidx.compose.ui.platform.LocalDensity",
+    "androidx.compose.ui.test.performSemanticsAction",
+    "androidx.compose.ui.test.assertHeightIsAtLeast",
+    "androidx.compose.ui.test.assertWidthIsAtLeast",
+    "androidx.compose.ui.test.hasScrollAction",
+    "androidx.compose.ui.test.performScrollToIndex",
     "androidx.compose.ui.test.assertIsDisplayed",
     "androidx.compose.ui.test.assertIsEnabled",
     "androidx.compose.ui.test.swipeUp",
@@ -710,14 +760,21 @@ output_example = """
 package {project_package}.wear.feature.renewals.presentation.screens
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
@@ -726,17 +783,8 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import kotlin.math.sqrt
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
-import org.junit.Rule
-import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
 import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.lending.api.surface.Circulation
@@ -756,6 +804,15 @@ import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailU
 import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailUiState
 import {project_package}.wear.feature.renewals.presentation.uimodels.RenewalLineUiModel
 import {project_package}.wear.feature.renewals.presentation.viewmodels.RenewalDetailViewModel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import kotlin.math.sqrt
 
 // The round test device's diameter in dp, matching the w192dp-h192dp-round qualifier.
 private const val ROUND_DIAMETER_DP: Float = 192f
@@ -807,6 +864,7 @@ internal class RenewalDetailScreenTest {
                             revalidating = revalidating,
                             submitting = submitting,
                         ),
+                    onDismiss = {},
                     onEvent = { event -> events += event },
                     twoStepConfirm = twoStepConfirm,
                 )
@@ -816,18 +874,52 @@ internal class RenewalDetailScreenTest {
 
     // The shell's path: the production WearScaffold derives the content padding from the device's
     // shape, and the Screen consumes it; the test supplies no inset of its own.
-    private fun renderInScaffold() {
+    private fun renderInScaffold(fontScale: Float) {
         compose.setContent {
-            {Project}WearTheme {
-                WearScaffold(timeText = {}) { padding ->
-                    RenewalDetailScreen(
-                        uiState = content(reviewed = true),
-                        onEvent = { event -> events += event },
-                        padding = padding,
-                    )
+            val density =
+                androidx.compose.ui.unit
+                    .Density(LocalDensity.current.density, fontScale)
+            CompositionLocalProvider(LocalDensity provides density) {
+                {Project}WearTheme {
+                    WearScaffold(timeText = {}) { padding ->
+                        RenewalDetailScreen(
+                            uiState = content(reviewed = true),
+                            onDismiss = {},
+                            onEvent = { event -> events += event },
+                            padding = padding,
+                        )
+                    }
                 }
             }
         }
+        compose.onNode(hasScrollAction()).performScrollToIndex(2)
+        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+        val layoutAction = androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult
+        compose
+            .onNodeWithText("Sign off")
+            .assertIsDisplayed()
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+            .performSemanticsAction(layoutAction) { it(layouts) }
+        assertTrue(layouts.isNotEmpty() && layouts.none { it.hasVisualOverflow })
+    }
+
+    @Test
+    fun `back dismisses the review without a decision`() {
+        var dismissed = false
+        compose.setContent {
+            {Project}WearTheme {
+                RenewalDetailScreen(
+                    uiState = content(reviewed = true),
+                    onEvent = { events += it },
+                    onDismiss = { dismissed = true },
+                )
+            }
+        }
+        compose.onNode(hasScrollAction()).performScrollToIndex(4)
+        compose.onNodeWithText("Back").performClick()
+        assertTrue(dismissed)
+        assertTrue(events.isEmpty())
     }
 
     @Test
@@ -896,7 +988,7 @@ internal class RenewalDetailScreenTest {
     @Test
     @Config(qualifiers = "w192dp-h192dp-round")
     fun `round keeps the sign-off inside the scaffold's safe area`() {
-        renderInScaffold()
+        renderInScaffold(fontScale = 1.3f)
         val root = compose.onRoot().getUnclippedBoundsInRoot()
         val signOff = compose.onNodeWithText("Sign off").getUnclippedBoundsInRoot()
         // layout applies the inset in whole pixels, so the bounds may round by one pixel
@@ -908,7 +1000,7 @@ internal class RenewalDetailScreenTest {
     @Test
     @Config(qualifiers = "w192dp-h192dp-notround")
     fun `square keeps the sign-off inside the display`() {
-        renderInScaffold()
+        renderInScaffold(fontScale = 2f)
         val root = compose.onRoot().getUnclippedBoundsInRoot()
         val signOff = compose.onNodeWithText("Sign off").getUnclippedBoundsInRoot()
         assertTrue(signOff.left >= root.left && signOff.right <= root.right)
@@ -976,6 +1068,7 @@ internal class RenewalDetailScreenTest {
             CompositionLocalProvider(LocalLifecycleOwner provides owner) {
                 {Project}WearTheme {
                     RenewalDetailRoute(
+                        onDismiss = {},
                         onNavigateBack = { backs += it },
                         onNavigateToLoan = {},
                         onShowMessage = { text, epoch -> messages += text to epoch },
@@ -1051,6 +1144,7 @@ internal class RenewalDetailScreenTest {
         compose.setContent {
             {Project}WearTheme {
                 RenewalDetailRoute(
+                    onDismiss = {},
                     onNavigateBack = {},
                     onNavigateToLoan = {},
                     onShowMessage = { text, epoch -> messages += text to epoch },
@@ -1084,16 +1178,10 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.lifecycle.Lifecycle
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import kotlinx.coroutines.runBlocking
-import org.junit.Assert.assertEquals
-import org.junit.Before
-import org.junit.Rule
-import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.GraphicsMode
 import {project_package}.sdk.NotificationExtras
 import {project_package}.sdk.lending.api.surface.Circulation
 import {project_package}.sdk.testing.surfaces.FakeCirculation
@@ -1112,6 +1200,14 @@ import {project_package}.wear.feature.loans.presentation.navigation.LoanDetailKe
 import {project_package}.wear.feature.loans.presentation.navigation.LoanListKey
 import {project_package}.wear.feature.renewals.presentation.navigation.RenewalDetailKey
 import {project_package}.wear.feature.renewals.presentation.navigation.RenewalListKey
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.GraphicsMode
 import javax.inject.Inject
 
 // Composes the shell's one nav host in HiltTestActivity over the Hilt test graph, where
@@ -1197,11 +1293,34 @@ internal class NavigationSmokeTest {
                 DeskListKey to "Desk",
                 EnrolmentKey to "Sign in",
             )
+        val headingKey = androidx.compose.ui.semantics.SemanticsProperties.Heading
         destinations.forEach { (key, heading) ->
             compose.runOnUiThread { appState.navController.navigate(key) }
             compose.waitForIdle()
-            compose.onNodeWithText(heading).assertIsDisplayed()
+            val node = compose.onNodeWithText(heading).assertIsDisplayed().fetchSemanticsNode()
+            assertTrue(headingKey in node.config)
         }
+    }
+
+    @Test
+    fun `resuming preserves loan detail when the preferred surface changes`() {
+        render()
+        compose.runOnUiThread {
+            appState.navController.navigate(LoanDetailKey(WearFixtures.LOAN_ID.value))
+        }
+        compose.onNodeWithText("Loan details").assertIsDisplayed()
+        val scenario = compose.activityRule.scenario
+        scenario.moveToState(Lifecycle.State.CREATED)
+        runBlocking { preferences.setLastSurface(WearDestination.DESK) }
+        scenario.moveToState(Lifecycle.State.RESUMED)
+        compose.onNodeWithText("Loan details").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a malformed detail replaces the invalid entry with loans`() {
+        render()
+        compose.runOnUiThread { appState.navController.navigate(RenewalDetailKey("bad")) }
+        compose.onNodeWithText("Loans").assertIsDisplayed()
     }
 
     @Test

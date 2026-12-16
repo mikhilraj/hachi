@@ -51,7 +51,8 @@ body = """
 /** The unique name of the one deferred flush; its request and sign-out's cancel share it */
 private const val FLUSH_WORK_NAME: String = "wear-snapshot-flush"
 
-/** Clear-only work survives cancellation of ordinary SDK flushes. */
+/** Clear-only work survives cancellation of ordinary SDK flushes.
+ * Used by: the writer and worker as the unique recovery name and clear-only request tag. */
 internal const val CLEAR_WORK_NAME: String = "wear-snapshot-clear"
 
 /** Minutes WorkManager waits before it retries a flush that asked for a retry */
@@ -133,7 +134,7 @@ internal class WearSnapshotWriter @Inject constructor(
     private suspend fun releaseLocked(started: Long): Boolean {
         if (guardedEpoch != started) return true
         outstanding--
-        if (outstanding != 0 || epoch.get() != started) return true
+        if (outstanding != 0 || !session.get().canFlush(started)) return true
         return try {
             store.setProcessOnly(false)
             true
@@ -146,9 +147,11 @@ internal class WearSnapshotWriter @Inject constructor(
     }
 
     /** Retry an unavailable guard only while the same epoch owns this read. */
-    private suspend fun flush(started: Long, deferred: Boolean): FlushResult =
-        withSnapshotGuard(started) { flushGuarded(started, deferred) }
+    private suspend fun flush(started: Long, deferred: Boolean): FlushResult {
+        if (!session.get().canFlush(started)) return FlushResult.DONE
+        return withSnapshotGuard(started) { flushGuarded(started, deferred) }
             ?: if (epoch.get() == started) FlushResult.RETRY else FlushResult.DONE
+    }
 
     /** Only a newer successful commit can supersede a read in the same epoch. */
     private suspend fun flushGuarded(started: Long, deferred: Boolean): FlushResult {
@@ -187,7 +190,7 @@ internal class WearSnapshotWriter @Inject constructor(
                 }
                 withContext(NonCancellable) {
                     recoverLocked()
-                    if (epoch.get() != started) return@withContext false
+                    if (!session.get().canFlush(started)) return@withContext false
                     store.write(snapshot)
                     writtenEpoch = started
                     committedRead = sequence
@@ -436,6 +439,8 @@ a read. SdkModule delegates to WearSdkStarter.awaitReady(). TestSdkModule suppli
 test readiness and fake surfaces. Once ready, the worker maps `DONE` to success, `RETRY`
 to a retry with backoff and `FAILED` to failure.
 
+Reject a published sign-out before guard admission, commit and cold grant restoration.
+A cold worker may still resolve an unknown session through an authenticated read.
 Sign-in and reset both advance the epoch. A read from an earlier epoch cannot commit a write.
 A read also yields to a later read already committed under the write lock, never to a failure.
 Publish the reset completion before signalling the service. Outside the publication monitor the
@@ -500,7 +505,7 @@ constructor = "WearSnapshotWriter(@ApplicationContext context, circulation: Prov
 name = "flush"
 visibility = "internal"
 signature = "suspend fun flush(deferred: Boolean = false): FlushResult"
-description = "Reads Circulation.listApprovals() once, maps the public models to WearSnapshot and writes the store under the write lock unless the epoch changed or a later read already committed, then calls requestWearTileUpdate(context); an Unauthenticated read reports its starting epoch to SdkWearSession for guarded whole-session sign-out; DONE when written or voided, RETRY for a retryable SDK failure or a failed write or deferred clear, FAILED for a non-retryable SDK failure"
+description = "Skips signed-out or obsolete epochs before dispatch. Reads Circulation.listApprovals() once, maps the public models to WearSnapshot and writes the store under the write lock unless the epoch changed or a later read already committed, then calls requestWearTileUpdate(context); an Unauthenticated read reports its starting epoch to SdkWearSession for guarded whole-session sign-out; DONE when written or voided, RETRY for a retryable SDK failure or a failed write or deferred clear, FAILED for a non-retryable SDK failure"
 
 [[methods.common]]
 name = "followApprovals"
@@ -750,7 +755,6 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.await
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -783,11 +787,13 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Provider
 import javax.inject.Singleton
+import kotlin.time.Duration.Companion.seconds
 
 /** The unique name of the one deferred flush; its request and sign-out's cancel share it. */
 private const val FLUSH_WORK_NAME: String = "wear-snapshot-flush"
 
-/** Clear-only work survives cancellation of ordinary SDK flushes. */
+/** Clear-only work survives cancellation of ordinary SDK flushes.
+ * Used by: the writer and worker as the unique recovery name and clear-only request tag. */
 internal const val CLEAR_WORK_NAME: String = "wear-snapshot-clear"
 
 /** Minutes WorkManager waits before it retries a flush that asked for a retry with backoff. */
@@ -854,7 +860,7 @@ internal enum class FlushResult {
  * Wiring:
  * - `context`: the application context for WorkManager and the tile update request
  * - `circulation`: the SDK surface whose approvals list and state feed the snapshot counts
- * - `session`: the lazy session reference for a guarded sign-out on Unauthenticated
+ * - `session`: checks flush ownership and expires the current epoch on Unauthenticated
  * - `store`: the snapshot port the flush writes and a reset empties
  * - `clock`: the kernel clock that stamps each written snapshot's generation time
  * - `logger`: the app logger, which records a failed flush or clear by its registry code only
@@ -905,7 +911,8 @@ internal class WearSnapshotWriter
         /** The SDK surface whose approvals list and approvals state feed the needs-you count; the
          * Circulation SdkModule provides; called from each flush; never null, one per process */
         private val circulation: Provider<Circulation>,
-        /** Resolve the session only on expiry so its constructor can inject this writer. */
+        /** Checks session ownership and reports expiry. Provider<SdkWearSession> from Hilt,
+         * resolved on the calling coroutine. Non-null, lazy to break the constructor cycle. */
         private val session: Provider<SdkWearSession>,
         /** The snapshot port each flush writes and each reset empties for the tile to read; the
          * WearSnapshotStore of :wear:core:data; used under the writeLock; never null, one only */
@@ -1053,7 +1060,7 @@ internal class WearSnapshotWriter
         private suspend fun releaseLocked(started: Long): Boolean {
             if (guardedEpoch != started) return true
             outstanding--
-            if (outstanding != 0 || epoch.get() != started) return true
+            if (outstanding != 0 || !session.get().canFlush(started)) return true
             return try {
                 store.setProcessOnly(false)
                 true
@@ -1069,9 +1076,11 @@ internal class WearSnapshotWriter
         private suspend fun flush(
             started: Long,
             deferred: Boolean,
-        ): FlushResult =
-            withSnapshotGuard(started) { flushGuarded(started, deferred) }
+        ): FlushResult {
+            if (!session.get().canFlush(started)) return FlushResult.DONE
+            return withSnapshotGuard(started) { flushGuarded(started, deferred) }
                 ?: if (epoch.get() == started) FlushResult.RETRY else FlushResult.DONE
+        }
 
         /** Only a newer successful commit can supersede a read in the same epoch. */
         private suspend fun flushGuarded(
@@ -1117,7 +1126,7 @@ internal class WearSnapshotWriter
                         }
                         withContext(NonCancellable) {
                             recoverLocked()
-                            if (epoch.get() != started) return@withContext false
+                            if (!session.get().canFlush(started)) return@withContext false
                             store.write(snapshot)
                             writtenEpoch = started
                             committedRead = sequence

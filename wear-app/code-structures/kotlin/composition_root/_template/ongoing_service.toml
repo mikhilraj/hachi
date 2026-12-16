@@ -49,7 +49,8 @@ internal const val NOTIFICATION_ID: Int = 1001
 
 private const val RUN_STATUS_POLL_SECONDS: Long = 30L
 
-/** Private start command metadata. Notification extras remain ids only. */
+/** Session generation private to the start command. Notification extras remain ids only.
+ * Used by: startWatchRun and WearOngoingService.onStartCommand to reject stale starts. */
 internal const val EXTRA_RUN_GENERATION: String = "{project_package}.wear.RUN_GENERATION"
 
 /** The shell passes this callback to the feature. Invoke it directly on the signed-in action. */
@@ -95,10 +96,12 @@ public class WearOngoingService : Service() {
 
     @Inject lateinit var runStore: StartedHereStore
     @Inject internal lateinit var notification: WearOngoingNotification
-    /** Reports authentication loss only while this start still owns the session. */
+    /** Reports expiry for the current start. SdkWearSession from Hilt, called on the main
+     * dispatcher. Non-null lateinit, injected before the first start command. */
     @Inject internal lateinit var session: SdkWearSession
 
-    /** Withdraw cold snapshot access before status or Stop can report expiry. */
+    /** Guards status and Stop against stale access. WearSnapshotWriter from Hilt, used by
+     * service coroutines. Non-null lateinit, injected before the first start command. */
     @Inject internal lateinit var writer: WearSnapshotWriter
 
     @Inject internal lateinit var agent: Circulation
@@ -109,7 +112,17 @@ public class WearOngoingService : Service() {
     internal lateinit var mainDispatcher: CoroutineDispatcher
 
     /** Each accepted start owns a distinct scope, even if the run id repeats. */
-    private class ActiveRun(val id: RunId, val owner: Long, val scope: CoroutineScope) {
+    private class ActiveRun(
+        /** Identifies the watched run. RunId parsed from the start intent, read on the
+         * main dispatcher. Non-null, supplied for each accepted start. */
+        val id: RunId,
+        /** Rejects stale completions. Long from the session generation, checked on the main
+         * dispatcher. Non-null, captured when this start was admitted. */
+        val owner: Long,
+        /** Owns this start's jobs. CoroutineScope created by the service on the main
+         * dispatcher. Non-null, fresh for each accepted start. */
+        val scope: CoroutineScope,
+    ) {
         /** Reset cancels SDK calls immediately while the observer awaits durable cleanup. */
         val calls =
             CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
@@ -675,7 +688,6 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import dagger.hilt.android.AndroidEntryPoint
-import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -702,12 +714,14 @@ import {project_package}.wear.core.common.logging.WearLogField
 import {project_package}.wear.core.data.snapshot.StartedHereStore
 import java.util.UUID
 import javax.inject.Inject
+import kotlin.time.Duration.Companion.seconds
 
 /** The one id of the run notification and its activity - one id so a new post replaces the old
  * Used by: onStartCommand in WearOngoingService and WearOngoingNotification.build */
 internal const val NOTIFICATION_ID: Int = 1001
 
-/** Private start command metadata. Notification extras remain ids only. */
+/** Session generation private to the start command. Notification extras remain ids only.
+ * Used by: startWatchRun and WearOngoingService.onStartCommand to reject stale starts. */
 internal const val EXTRA_RUN_GENERATION: String = "{project_package}.wear.RUN_GENERATION"
 
 /**
@@ -837,10 +851,12 @@ public class WearOngoingService : Service() {
      * WearOngoingNotification from Hilt; used on the main thread; lateinit, set once by Hilt */
     @Inject internal lateinit var notification: WearOngoingNotification
 
-    /** Reports authentication loss only while this start still owns the session. */
+    /** Reports expiry for the current start. SdkWearSession from Hilt, called on the main
+     * dispatcher. Non-null lateinit, injected before the first start command. */
     @Inject internal lateinit var session: SdkWearSession
 
-    /** Withdraw cold snapshot access before status or Stop can report expiry. */
+    /** Guards status and Stop against stale access. WearSnapshotWriter from Hilt, used by
+     * service coroutines. Non-null lateinit, injected before the first start command. */
     @Inject internal lateinit var writer: WearSnapshotWriter
 
     /** The SDK surface whose status and cancel calls drive the run's foreground work; a Circulation
@@ -859,8 +875,14 @@ public class WearOngoingService : Service() {
 
     /** Each accepted start owns a distinct scope, even if the run id repeats. */
     private class ActiveRun(
+        /** Identifies the watched run. RunId parsed from the start intent, read on the
+         * main dispatcher. Non-null, supplied for each accepted start. */
         val id: RunId,
+        /** Rejects stale completions. Long from the session generation, checked on the main
+         * dispatcher. Non-null, captured when this start was admitted. */
         val owner: Long,
+        /** Owns this start's jobs. CoroutineScope created by the service on the main
+         * dispatcher. Non-null, fresh for each accepted start. */
         val scope: CoroutineScope,
     ) {
         /** Reset cancels SDK calls immediately while the observer awaits durable cleanup. */
@@ -1058,6 +1080,7 @@ public class WearOngoingService : Service() {
      * Purpose: Invalidate the active start before cancelling its status watch, reset observer and
      * Stop requests. A late SDK callback cannot act on another start. Only a confirmed end retires
      * a record in finish, so destruction cannot remove a later session's record for the same id.
+     * The platform can then release this instance without waiting for a suspended SDK call.
      *
      * Parameters:
      * - None: the platform calls it once when the service is being destroyed

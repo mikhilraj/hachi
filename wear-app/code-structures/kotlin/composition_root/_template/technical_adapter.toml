@@ -650,6 +650,11 @@ internal class SdkWearSession @Inject constructor(
         return Outcome.Err(failure)
     }
 
+    /** Allow a cold worker to probe an unresolved session, never a published sign-out. */
+    @Synchronized
+    internal fun canFlush(started: Long): Boolean =
+        current.value !is AuthState.SignedOut && snapshotWriter.isCurrentEpoch(started)
+
     /** Read state and ownership together, before the action can be queued. */
     @Synchronized
     override fun featureEpoch(): Long? =
@@ -878,6 +883,12 @@ name = "signedIn"
 visibility = "public"
 signature = "override fun signedIn()"
 description = "SdkWearSession: disables pairing and drops pending tokens before publishing SignedIn, then asks WearSnapshotWriter for one immediate foreground flush, so a sign-in that lands on the default surface writes signedIn=true to the tile's cache without waiting for an approvals change or the next process start"
+
+[[methods.common]]
+name = "canFlush"
+visibility = "internal"
+signature = "fun canFlush(started: Long): Boolean"
+description = "Check the epoch and session under the publication monitor. Reject signed-out sessions even when the read starts after reset. A cold worker may still resolve an unknown session."
 
 [[methods.common]]
 name = "expireSnapshot"
@@ -1119,7 +1130,7 @@ notes = """
 `Implements:` names the port and the one platform object, so a reviewer can see the adapter is a
 thin bridge. `Threading:` is mandatory: the clock is called from any thread, the logger from the
 caller's, the transport on the listener thread for receipt and the caller's coroutine for sends.
-`Trust Boundary:` and `Protocol Version:` describe the companion transport.
+`Trust Boundary:` and `Protocol Version:` are required on the transport file and class only.
 """
 
 # ============================================================
@@ -1352,6 +1363,14 @@ so the pairing code never calls a Play services client itself.
 ## Threading
 Suspends on the caller's coroutine while a Play services task completes; no thread of its own.
 
+## Trust Boundary
+Treat each received frame as untrusted. Decode only a well-formed token for the current pairing
+slot, discard stale deliveries and never log the payload or accept business data.
+
+## Protocol Version
+Send and check CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION on every frame. Refuse other
+versions and leave the device-code path available.
+
 ## Architecture Layer: Composition root
 Composition root: the one Play services import in the app module.
 
@@ -1377,7 +1396,6 @@ import com.google.android.gms.tasks.Task
 import com.google.android.gms.wearable.CapabilityClient
 import com.google.android.gms.wearable.Wearable
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.wear.core.common.logging.LogEvents
@@ -1390,6 +1408,7 @@ import {project_package}.wear.core.data.companion.CompanionTransport
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.resume
 
 /**
  * The Data Layer transport, pairing and settings only.
@@ -1404,7 +1423,8 @@ import javax.inject.Singleton
  *
  * Wiring:
  * - `context`: the application context Hilt injects for the two Play services clients
- * - `logger`: the app logger, which records a refused protocol version and nothing else
+ * - `logger`: records accepted, ignored, malformed and version-mismatched pairing frames
+ *   as field-free events, without token bytes or settings
  *
  * Provides:
  * - `CompanionTransport`: bound by `AuthModule` for companion pairing and settings
@@ -1425,6 +1445,7 @@ import javax.inject.Singleton
  *
  * Trust Boundary: A received frame is untrusted bytes from a paired node; it is decoded by
  * `CompanionMessage.fromBytes` and kept only until taken or pairing closes.
+ * Never log its payload or accept records.
  *
  * Protocol Version: `CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION` (1) on both send and
  * receipt; any other version is refused and the device-code screen is shown.
@@ -1605,10 +1626,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.wear.compose.material3.CircularProgressIndicator
 import androidx.wear.compose.material3.Text
-import kotlin.math.sqrt
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -1628,6 +1645,10 @@ import {project_package}.wear.core.ui.mappers.ErrorMessageMapper
 import {project_package}.wear.core.ui.uimodels.UiText
 import {project_package}.wear.core.ui.validation.DeviceCodeValidator
 import {project_package}.wear.core.ui.validation.ValidationResult
+import kotlin.math.sqrt
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /** The poll interval in seconds while the gate waits for the phone's pairing token to arrive. */
 private const val PAIRING_POLL_INTERVAL_SECONDS: Int = 5
@@ -2098,6 +2119,11 @@ internal class SdkWearSession
                 }
             return Outcome.Err(failure)
         }
+
+        /** Allow a cold worker to probe an unresolved session, never a published sign-out. */
+        @Synchronized
+        internal fun canFlush(started: Long): Boolean =
+            current.value !is AuthState.SignedOut && snapshotWriter.isCurrentEpoch(started)
 
         /** Read state and ownership together, before the action can be queued. */
         @Synchronized
