@@ -1573,6 +1573,37 @@ internal class SdkAccessTest {
             implicit: List<String>? = null,
         ) = bareFunctions(call, implicit).firstOrNull { applicableFunction(it, call, this) }
 
+        fun functionPrecedesCallback(
+            ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+            call: org.jetbrains.kotlin.psi.KtCallExpression,
+            binding: org.jetbrains.kotlin.psi.KtCallableDeclaration,
+            receivers: List<String>,
+        ): Boolean {
+            val functions = bareFunctions(call, receivers)
+                .filter { applicableFunction(it, call, this) }.toSet()
+            if (functions.isEmpty()) return false
+
+            // Stop at the first lexical scope with an applicable candidate. Functions
+            // win ties, but an outer local function cannot displace a nearer callback.
+            val locals = bindingsOf(ref, types = this) {
+                localBinding(it) && (it == binding || it in functions)
+            }
+            if (locals.isNotEmpty()) return locals.any { it in functions }
+
+            // Search each implicit receiver before considering file-level functions.
+            for (receiver in receivers) {
+                val members = memberCallables(ref, receiver)
+                if (functions.any { function ->
+                        val extension = userType(function.receiverTypeReference)?.let(::resolve)
+                        if (extension == null) function in members
+                        else acceptsReceiver(receiver, extension)
+                    }
+                ) return true
+                if (binding in members) return false
+            }
+            return true
+        }
+
         fun directCallResult(
             call: org.jetbrains.kotlin.psi.KtCallExpression,
             implicit: List<String>? = null,
@@ -1730,10 +1761,7 @@ internal class SdkAccessTest {
             call: org.jetbrains.kotlin.psi.KtCallExpression,
         ): Boolean {
             val callback = functionType(binding, this)
-            if (callback != null) {
-                val arity = callback.parameters.size + if (callback.receiver != null) 1 else 0
-                return call.valueArguments.size != arity
-            }
+            if (callback != null) return !acceptsArity(callback, call)
             if (binding.typeReference != null) {
                 val type = userType(binding.typeReference)?.let(::resolve) ?: return false
                 return passiveBinding(type, call)
@@ -2362,6 +2390,14 @@ internal class SdkAccessTest {
             else -> null
         }
         return types.topLevelCallables(ref) + types.memberCallables(ref, owner)
+    }
+
+    private fun acceptsArity(
+        callback: org.jetbrains.kotlin.psi.KtFunctionType,
+        call: org.jetbrains.kotlin.psi.KtCallExpression,
+    ): Boolean {
+        val arity = callback.parameters.size + if (callback.receiver != null) 1 else 0
+        return call.valueArguments.size == arity
     }
 
     private fun acceptsArity(
@@ -6504,9 +6540,12 @@ internal class SdkAccessTest {
                 }
                 // Local values support invoke(), but ::name cannot refer to a local variable.
                 if (reference != null && localBinding(binding)) return false
-                return functionType(binding, types) != null ||
-                    binding is org.jetbrains.kotlin.psi.KtProperty &&
-                    binding.initializer?.unwrapped() is org.jetbrains.kotlin.psi.KtLambdaExpression
+                val callback = functionType(binding, types)
+                if (callback != null) return call == null || acceptsArity(callback, call)
+                val lambda = (binding as? org.jetbrains.kotlin.psi.KtProperty)
+                    ?.initializer?.unwrapped() as? org.jetbrains.kotlin.psi.KtLambdaExpression
+                    ?: return false
+                return call == null || lambda.valueParameters.size == call.valueArguments.size
             }
             val nearest = bindingsOf(ref, accepts = ::callable)
             if (nearest.any { it in moduleProviders }) return true
@@ -6753,11 +6792,13 @@ internal class SdkAccessTest {
             if (value.declaration != value.lexical) return false
             value.declaration as? org.jetbrains.kotlin.psi.KtCallableDeclaration
         } else appMember(ref, types)
-        if (binding == null || call != null && functionType(binding, types) == null) return false
-        if (receivers != null && call?.calleeExpression == ref) {
-            // A local callback precedes implicit methods, but a local function can still win.
-            val function = types.bareFunction(call, receivers)
-            if (function != null && (function.isLocal || !localBinding(binding))) return false
+        if (binding == null) return false
+        if (call != null) {
+            val callback = functionType(binding, types) ?: return false
+            if (!acceptsArity(callback, call)) return false
+            if (receivers != null && call.calleeExpression == ref &&
+                types.functionPrecedesCallback(ref, call, binding, receivers)
+            ) return false
         }
         if (binding is org.jetbrains.kotlin.psi.KtProperty && binding.typeReference == null) {
             if ((!binding.isLocal && binding.isVar) || binding.hasDelegate() ||
@@ -6906,6 +6947,22 @@ internal class SdkAccessTest {
             Char(10) + "fun read($name: () -> Int) = "
         for (body in scopeBlocks("Factory", "::$name")) {
             assertFalse(allowed(MODULE, header + body + " }"), body)
+        }
+    }
+
+    @Test
+    fun `given a provider call then only a callback of matching arity can hide it`() {
+        val name = "provideCirculation"
+        val header = "@Module abstract class SdkModule { companion object Factory { " +
+            "@Provides @Singleton fun $name() = $SDK.agent }" + Char(10)
+        for (use in listOf("$name()") + scopeBlocks("Factory", "$name()")) {
+            fun read(type: String) = header + "fun read($name: $type) = $use }"
+            expectAllowed(allowed(MODULE, read("() -> Int")), use)
+            assertFalse(allowed(MODULE, read("(String) -> Int")), use)
+            val local = header + "fun read() { val $name: (Int) -> Int = { it }; "
+            assertFalse(allowed(MODULE, local + "$use } }"), use)
+            val inferred = header + "fun read() { val $name = { id: Int -> id }; "
+            assertFalse(allowed(MODULE, inferred + "$use } }"), use)
         }
     }
 
@@ -7698,6 +7755,57 @@ internal class SdkAccessTest {
             val nested = "with(X) { fun $name() = title" + Char(10) + "$name() }"
             assertFalse(allowed(file, parameter + nested), name)
         }
+    }
+
+    @Test
+    fun `given a guarded call then a callback with incompatible arity cannot hide a method`() {
+        val file = "$MAIN/Labels.kt"
+        val header = "object X { fun account() = 1 }" + Char(10)
+        for (use in listOf("account()") + scopeBlocks("X", "account()")) {
+            fun read(type: String) = header + "fun X.read(account: $type) = $use"
+            expectAllowed(allowed(file, read("() -> Int")), use)
+            assertFalse(allowed(file, read("(String) -> Int")), use)
+            assertFalse(allowed(file, read("String.() -> Int")), use)
+        }
+        val unary = "object X { fun account(id: Int) = id }" + Char(10) +
+            "fun read(account: (Int) -> Int) = with(X) { account(1) }"
+        expectAllowed(allowed(file, unary))
+        assertFalse(allowed(file, unary.replace("(Int) ->", "() ->")))
+    }
+
+    @Test
+    fun `given an outer local function then a nearer lexical callback wins`() {
+        val file = "$MAIN/Labels.kt"
+        val header = "object X { fun account() = 1 }" + Char(10) +
+            "fun outer() { fun account() = 2" + Char(10)
+        val parameter = header + "fun read(account: () -> Int) = "
+        val local = header + "fun read() { val account: () -> Int = { 3 }; "
+        for (use in listOf("account()") + scopeBlocks("X", "account()")) {
+            expectAllowed(allowed(file, parameter + "$use }"), use)
+            expectAllowed(allowed(file, local + "$use } }"), use)
+        }
+        val nested = "with(X) { fun account() = 4" + Char(10) + "account() }"
+        assertFalse(allowed(file, parameter + "$nested }"))
+    }
+
+    @Test
+    fun `given a host callback then only a nearer or same receiver method wins`() {
+        val file = "$MAIN/Labels.kt"
+        val header = "fun account() = 1" + Char(10) + "object X" + Char(10) +
+            "class Host(val account: () -> Int) { fun read() = "
+        for (use in listOf("account()") + scopeBlocks("X", "account()")) {
+            val source = header + "$use }"
+            expectAllowed(allowed(file, source), use)
+            val same = source.replace("fun read", "fun account() = 2; fun read")
+            assertFalse(allowed(file, same), use)
+        }
+        val method = header.replace("object X", "object X { fun account() = 3 }")
+        assertFalse(allowed(file, method + "with(X) { account() } }"))
+        val extension = "fun X.account() = 4" + Char(10)
+        assertFalse(allowed(file, extension + header + "with(X) { account() } }"))
+        val outer = "class Outer { fun account() = 5" + Char(10) +
+            "inner class Host(val account: () -> Int) { fun read() = account() } }"
+        expectAllowed(allowed(file, outer))
     }
 
     @Test
