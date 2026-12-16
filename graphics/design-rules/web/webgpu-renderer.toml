@@ -21,9 +21,9 @@ webgpu-infrastructure implements Renderer with WebGPU through web-sys, behind
 --cfg=web_sys_unstable_apis, in a dedicated module Worker on an OffscreenCanvas the page transfers.
 requestAdapter then requestDevice with default limits, so offline shader validation enforces
 maxInterStageShaderVariables = 16; the canvas is configured with
-navigator.gpu.getPreferredCanvasFormat() plus an sRGB view format and alphaMode "premultiplied".
+navigator.gpu.getPreferredCanvasFormat() and alphaMode "premultiplied".
 One render or compute pipeline per PipelineKind comes from the naga-normalised WGSL. One command
-encoder per frame holds the compute passes first and the render pass after; one submit per frame.
+encoder holds compute, scene draws and the canvas resolve in that order, with one submit per frame.
 device.lost is forwarded to the TypeScript side, which recreates once and then degrades. No WebGL2
 path.
 """
@@ -51,9 +51,11 @@ caps = """\
   max_workgroups_per_dimension and the texture size"""
 
 [canvas]
-format = """\
-  navigator.gpu.getPreferredCanvasFormat() plus an sRGB view format (a -srgb view over the \
-  configured texture) so blending matches Vulkan (§10.3)"""
+format = """
+Use the preferred unorm canvas format and its sRGB counterpart for the MSAA scene texture.
+Only the scene attachment uses automatic sRGB encoding. The canvas receives encoded values
+directly through its default view. Keep COPY_SRC for golden readback.
+"""
 shader_output = """\
   the one colour target is location 0 with Rgba8unormSrgb or Bgra8unormSrgb and One / \
   OneMinusSrcAlpha blending on colour and alpha, so the fragment stage must return \
@@ -64,7 +66,12 @@ recreation = """\
   Engine::invalidate_surface: the canvas reports the same SurfaceSize when it is recreated at the \
   same dimensions, and the raised surface generation is what makes the next frame redraw instead \
   of being skipped as idle"""
-alpha = "alphaMode \"premultiplied\"; the colour input is premultiplied linear RGBA"
+alpha = """
+Use alphaMode "premultiplied". Blend premultiplied linear RGBA on the sRGB scene attachment.
+In present.wgsl, average the decoded linear samples, return transparent black for alpha == 0,
+otherwise divide RGB by alpha, clamp to [0, 1], apply the sRGB transfer and premultiply the
+bounded result by alpha. Preserve alpha. Write once without blending (WebGPU §21.5).
+"""
 size = """\
   the canvas size is SurfaceSize in physical pixels, never pre-rotated (surface_size reports \
   SurfaceRotation::Identity). Read devicePixelRatio on the page side. At creation and resize, \
@@ -81,7 +88,7 @@ headless = """\
   Rendering and resizing require a canvas"""
 
 [frame]
-encoder = "one GPUCommandEncoder per frame: every compute pass first, then the render pass"
+encoder = "one GPUCommandEncoder per frame: compute passes, scene draws, then canvas resolve"
 submit = """\
   one queue.submit per frame; no second submission and no submit inside a pass; a buffer \
   replacement submits nothing of its own: the bytes it keeps and the writes after it are copies \
@@ -90,9 +97,11 @@ submit = """\
 passes = """\
   WebGPU orders the passes' buffer use itself; the core's reads/writes still decide the passes' \
   order"""
-clear = """\
-  the render pass clears the colour attachment on load and resolves the MSAA attachment in the \
-  same pass"""
+clear = """
+Clear the scene attachment to transparent black and store its samples for TEXTURE_BINDING.
+End the draw pass before the full-screen triangle reads those samples and stores the canvas.
+No direct resolveTarget, intermediate texture or additional submission is needed.
+"""
 topology = """\
   every render pipeline sets a triangle-list primitive, as Vulkan does; a Points draw is its \
   points' quads (Vertex::point_corners), since WGSL writes no point size and a point list draws \
@@ -159,6 +168,11 @@ xtask = """\
 wasm_test = """\
   wasm-bindgen-test in headless Chromium renders the goldens on the software adapter and reads \
   back through copyTextureToBuffer (§15.2)"""
+canvas_test = """
+Validate present.wgsl with the pinned naga. Require a half-alpha red over transparent black
+to give approximately [128, 0, 0, 128] in RGBA order, including two opaque red samples out of
+four. Check transparent black at zero alpha and RGB <= alpha after encoding for both formats.
+"""
 peak_test = """
 On a fresh headless renderer, use an empty DrawList and a projected peak of exactly
 MAX_SESSION_BYTES including uniforms. Require upload and compute to accept it and reject one
@@ -178,7 +192,7 @@ shader_interface = """\
 [quick_check]
 check = """
 - Does the renderer run only in a dedicated worker on an OffscreenCanvas?
-- Is the view an sRGB format with alphaMode "premultiplied"?
+- Does the unorm canvas receive premultiplied sRGB after a linear resolve?
 - Do configure and resize reject either oversized edge before changing the canvas or MSAA target?
 - Is there one encoder and one submit per frame, with the compute passes first and a buffer
   replacement's copies staged into it rather than submitted on their own?
@@ -198,7 +212,7 @@ check = """
 
 [example]
 code = '''
-use crate::constants::formats::{CANVAS_ALPHA_MODE, srgb_view_format};
+use crate::constants::formats::{CANVAS_ALPHA_MODE, scene_format};
 
 // Uses web_sys::wasm_bindgen::JsCast::dyn_into (never direct wasm-bindgen) and
 // wasm_bindgen_futures::JsFuture (via Into) on typed web-sys >= 0.3.97 / 0.3.106 promises.
@@ -223,14 +237,13 @@ let context = canvas
     .dyn_into::<web_sys::GpuCanvasContext>()
     .map_err(|_| WebGpuError::Canvas)?;
 let preferred = gpu.get_preferred_canvas_format();
-let format = srgb_view_format(preferred).ok_or(WebGpuError::Canvas)?;
-let srgb_view: js_sys::JsString = web_sys::wasm_bindgen::JsValue::from(format).into();
+let format = scene_format(preferred).ok_or(WebGpuError::Canvas)?;
+let present = presentation_pipeline(&device, preferred)?; // retain alongside the scene format
 let config = web_sys::GpuCanvasConfiguration::new(&device, preferred);
 config.set_alpha_mode(CANVAS_ALPHA_MODE);
 let usage = web_sys::gpu_texture_usage::RENDER_ATTACHMENT
     | web_sys::gpu_texture_usage::COPY_SRC;
 config.set_usage(usage);
-config.set_view_formats(&[srgb_view]);
 context.configure(&config).map_err(|_| WebGpuError::Canvas)?;
 '''
 
@@ -242,7 +255,7 @@ read_first = [
 ]
 do = [
   "run only in the worker on the transferred OffscreenCanvas",
-  "configure an sRGB view and premultiplied alpha",
+  "resolve the sRGB scene into the premultiplied unorm canvas",
   "use one encoder and one submit per frame and forward device loss",
 ]
 never = [

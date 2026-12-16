@@ -263,9 +263,11 @@ fn validate_kind(
         return Err(XtaskError::Layout { kind, detail: "bindings" });
     }
     check_elements(kind, &module)?;
-    let size = module.entry_points.iter().find(|entry| entry.stage == ShaderStage::Compute)
-        .map(|entry| entry.workgroup_size);
-    if size != kind.workgroup_size() {
+    let compute = module.entry_points.iter().find(|ep| ep.stage == ShaderStage::Compute);
+    // Naga uses placeholder dimensions until pipeline overrides have been resolved.
+    if compute.is_some_and(|ep| ep.workgroup_size_overrides.is_some())
+        || compute.map(|ep| ep.workgroup_size) != kind.workgroup_size()
+    {
         return Err(XtaskError::Layout { kind, detail: "workgroup size" });
     }
     Ok((module, info))
@@ -296,32 +298,37 @@ fn validate_text(source: &Path, text: &str) -> Result<(naga::Module, ModuleInfo)
     Ok((module, info))
 }
 
-/// The pinned SPIR-V writer decorates Workgroup arrays with an illegal ArrayStride.
-/// Reject even unused declarations. Only statically accessed globals count towards the
-/// WebGPU limit, once per entry point including accesses through called functions.
+/// WGSL §14.4.1 SizeOf before per-allocation rounding. Naga stores bool as a single byte.
+/// Numeric scalars, atomics, vectors and matrices already have WGSL sizes, including column
+/// padding. The pinned SPIR-V writer emits illegal ArrayStride and member Offset decorations
+/// for Workgroup arrays and structs respectively (VUID-StandaloneSpirv-None-10684).
+fn workgroup_size_bytes(module: &naga::Module, inner: &TypeInner) -> Option<u64> {
+    match inner {
+        TypeInner::Scalar(scalar) if scalar.kind == ScalarKind::Bool => Some(4),
+        TypeInner::Vector { size, scalar } if scalar.kind == ScalarKind::Bool => {
+            Some(4 * u64::from(u32::from(*size)))
+        }
+        TypeInner::Scalar(_) | TypeInner::Atomic(_) | TypeInner::Vector { .. }
+        | TypeInner::Matrix { .. } => Some(u64::from(inner.size(module.to_ctx()))),
+        _ => None,
+    }
+}
+
+/// Reject unsupported declarations even when unused. Only statically accessed globals count
+/// towards the WebGPU limit, once per entry point including accesses through called functions.
 fn check_workgroup_storage(
     path: &Path,
     module: &naga::Module,
     info: &ModuleInfo,
 ) -> Result<(), XtaskError> {
-    fn contains_array(module: &naga::Module, ty: naga::Handle<naga::Type>) -> bool {
-        match &module.types[ty].inner {
-            TypeInner::Array { .. } => true,
-            TypeInner::Struct { members, .. } => {
-                members.iter().any(|member| contains_array(module, member.ty))
-            }
-            _ => false,
-        }
-    }
     let mut totals = vec![0u64; module.entry_points.len()];
     for (handle, global) in module.global_variables.iter() {
         if global.space != AddressSpace::WorkGroup {
             continue;
         }
-        if contains_array(module, global.ty) {
-            return Err(shader_error(path, "workgroup arrays are unsupported on Vulkan".into()));
-        }
-        let size = u64::from(module.types[global.ty].inner.size(module.to_ctx()));
+        let size = workgroup_size_bytes(module, &module.types[global.ty].inner)
+            .ok_or_else(|| shader_error(path,
+                "workgroup arrays and structs are unsupported on Vulkan".into()))?;
         for (entry, total) in totals.iter_mut().enumerate() {
             if !info.get_entry_point(entry)[handle].is_empty() {
                 *total += size.next_multiple_of(16);
@@ -975,7 +982,7 @@ mod tests {
             rest = tail;
             Some(instruction)
         })
-        .filter(move |instruction| instruction[0] as u16 == opcode)
+        .filter(move |instruction| instruction[0] & 0xffff == u32::from(opcode))
         .map(|instruction| &instruction[1..])
     }
 
@@ -1298,6 +1305,30 @@ mod tests {
     }
 
     #[test]
+    fn canvas_resolve_reads_only_the_multisampled_scene() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/webgpu/infrastructure/src/render/present.wgsl");
+        let text = std::fs::read_to_string(&path).expect("canvas shader");
+        let (module, info) = validate_text(&path, &text).expect("valid canvas shader");
+        let entries = &module.entry_points;
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|ep| ep.stage == ShaderStage::Vertex && ep.name == "vs_main"));
+        let fragment = entries.iter().position(|ep| {
+            ep.stage == ShaderStage::Fragment && ep.name == "fs_main"
+        }).expect("canvas fragment entry");
+        let mut bound = module.global_variables.iter().filter(|(_, var)| var.binding.is_some());
+        let (handle, scene) = bound.next().expect("scene texture");
+        assert!(bound.next().is_none());
+        let slot = scene.binding.as_ref().expect("scene binding");
+        assert_eq!((slot.group, slot.binding), (0, 0));
+        assert!(!info.get_entry_point(fragment)[handle].is_empty());
+        assert!(matches!(module.types[scene.ty].inner, TypeInner::Image {
+            dim: ImageDimension::D2, arrayed: false,
+            class: ImageClass::Sampled { kind: ScalarKind::Float, multi: true },
+        }));
+    }
+
+    #[test]
     fn workgroup_arrays_are_rejected_even_inside_structs() {
         for ty in ["array<u32, 1>", "Outer"] {
             let text = format!("
@@ -1308,6 +1339,49 @@ mod tests {
             ");
             assert!(matches!(validate_text(Path::new("array.wgsl"), &text),
                 Err(XtaskError::Shader { message, .. }) if message.contains("workgroup arrays")));
+        }
+    }
+
+    #[test]
+    fn workgroup_structs_are_rejected_regardless_of_member_layout() {
+        for member in ["u32", "atomic<u32>", "mat4x4f", "vec4<bool>"] {
+            let text = format!("
+                struct Scratch {{ value: {member} }}
+                var<workgroup> scratch: Scratch;
+                @compute @workgroup_size(64) fn cs_main() {{}}
+            ");
+            assert!(matches!(validate_text(Path::new("struct.wgsl"), &text),
+                Err(XtaskError::Shader { message, .. }) if message.contains("structs")));
+        }
+    }
+
+    #[test]
+    fn workgroup_sizes_follow_wgsl_before_rounding() {
+        for (ty, bytes) in [
+            ("bool", 4), ("vec2<bool>", 8), ("vec3<bool>", 12), ("vec4<bool>", 16),
+            ("u32", 4), ("atomic<u32>", 4), ("vec3f", 12), ("mat2x3f", 32), ("mat4x4f", 64),
+        ] {
+            let text = format!("var<workgroup> scratch: {ty};");
+            let (module, _) = validate_text(Path::new("scratch.wgsl"), &text).expect(ty);
+            let (_, scratch) = module.global_variables.iter().next().unwrap();
+            let inner = &module.types[scratch.ty].inner;
+            assert_eq!(workgroup_size_bytes(&module, inner), Some(bytes), "{ty}");
+        }
+    }
+
+    #[test]
+    fn workgroup_dimensions_must_be_fixed() {
+        let kind = PipelineKind::Compute(ComputeKind::Bin2d);
+        let path = Path::new("bin_2d.wgsl");
+        let source = bin_2d_source();
+        let (module, _) = validate_kind(kind, path, &source).expect("fixed dimensions");
+        for default in ["", " = 0u", " = 1u", " = 2u", " = 8u"] {
+            let changed = source.replace("workgroup_size(64)", "workgroup_size(64, lanes, 1)");
+            let text = format!("override lanes: u32{default};\n{changed}");
+            assert!(matches!(validate_kind(kind, path, &text),
+                Err(XtaskError::Layout { detail: "workgroup size", .. })));
+            assert!(matches!(check_normalised(kind, &module, path, &text),
+                Err(XtaskError::Layout { detail: "workgroup size", .. })));
         }
     }
 
@@ -1616,7 +1690,8 @@ Do build and check enforce WebGPU's 16-variable inter-stage limits, including fr
 deductions, and canonicalize omitted interpolation sampling on source and normalised WGSL?
 Do both require explicit flat on integer varyings and reject sample_mask in either direction?
 Is @location(0) vec4<f32> the only fragment result, with no frag_depth?
-Do both check render uniform fields against the host, reject workgroup arrays, and limit
+Do both check render uniform fields against the host, reject workgroup arrays and structs,
+require fixed workgroup dimensions without overrides and limit
 statically used workgroup storage to 16,384 bytes after rounding each allocation to 16 bytes?
 Does check fail a missing or extra output, an unregistered source, a swapped entry point, a
 swapped texture and sampler, a bound binding no entry point uses (declared or surplus), a uniform

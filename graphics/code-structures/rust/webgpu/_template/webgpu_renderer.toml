@@ -183,7 +183,7 @@ impl WebGpuRenderer {
     /// (WorkList::check), the draws against the work (DrawList::check) and every declared buffer
     /// against the one held for it (FrameBuffers::check_declared) before anything is written or
     /// recorded, writes the frame's buffers, then records into one encoder the copies the uploads
-    /// staged, every compute pass (each job's zero-fills first), the render pass when there is a
+    /// staged, every compute pass (each job's zero-fills first), the draw and resolve passes for a
     /// target, and the readback copies; submits once, and only then retires the staged copies'
     /// sources and the changes the uploads since the last submit wrote, publishes the readbacks and
     /// starts their maps.
@@ -308,8 +308,8 @@ without blocking; DeviceLoss, the device.lost watch; and WebGpuError, the render
 enum. They stay in the webgpu crate; no web-sys handle appears outside it.
 
 Properties:
-- `Canvas`: the canvas, its context, the sRGB view format and the MSAA texture sized to it
-- `RenderTarget`: one frame's MSAA texture, the canvas view it resolves into and their size
+- `Canvas`: the canvas, its context, the sRGB MSAA texture and the presentation pipeline
+- `RenderTarget`: one frame's MSAA texture, canvas texture, resolve pipeline and size
 - `Pipelines`: one render or compute pipeline per PipelineKind, created from a delta
 - `FrameBuffers`: every BufferId's buffer with its size and logical usage, the texture table with
   each texture's view, the Composite sampler, the frame's draw and uniform data, the copies staged
@@ -345,7 +345,7 @@ type GpuTextureFormat = web_sys::GpuTextureFormat;
 type GpuVertexFormat = web_sys::GpuVertexFormat;
 type GpuIndexFormat = web_sys::GpuIndexFormat;
 
-/// Preferred canvas formats and their matching sRGB attachment views (graphics.md §13.1). Both
+/// Preferred canvas formats and their matching sRGB MSAA formats (graphics.md §13.1). Both
 /// are four-component float targets, so xtask requires fragment colour at @location(0) vec4<f32>.
 const CANVAS_FORMATS: [(GpuTextureFormat, GpuTextureFormat); 2] = [
     (GpuTextureFormat::Bgra8unorm, GpuTextureFormat::Bgra8unormSrgb),
@@ -365,45 +365,43 @@ pub(crate) const VERTEX_FLOAT4: GpuVertexFormat = GpuVertexFormat::Float32x4;
 /// DrawList::indices contains u32 offsets into the vertex buffer.
 pub(crate) const INDEX_FORMAT: GpuIndexFormat = GpuIndexFormat::Uint32;
 
-/// Only a view compatible with the browser's preferred format can resolve the attachment.
-pub(crate) fn srgb_view_format(preferred: GpuTextureFormat) -> Option<GpuTextureFormat> {
+/// The scene blends on the sRGB counterpart of the preferred unorm canvas format.
+pub(crate) fn scene_format(preferred: GpuTextureFormat) -> Option<GpuTextureFormat> {
     CANVAS_FORMATS.into_iter().find_map(|(base, view)| (base == preferred).then_some(view))
 }
 
 // graphics/crates/webgpu/infrastructure/src/render/canvas.rs
-use crate::constants::formats::{CANVAS_ALPHA_MODE, srgb_view_format};
+use crate::constants::formats::{CANVAS_ALPHA_MODE, scene_format};
+use super::pipelines::presentation_pipeline;
 
 // The web-sys texture types this file names.
 type GpuTextureDescriptor = web_sys::GpuTextureDescriptor;
-type GpuTextureViewDescriptor = web_sys::GpuTextureViewDescriptor;
 
-/// The colour attachment's sample count: 4x MSAA, resolved in the render pass.
+/// The scene uses 4x MSAA. The presentation shader reads the actual sample count.
 pub(crate) const MSAA_SAMPLES: u32 = 4;
 
-/// The transferred OffscreenCanvas, its WebGPU context, the sRGB view format the pipelines target
-/// and the MSAA texture sized to the canvas.
+/// The transferred canvas, the sRGB scene attachment and the single-sample pipeline that
+/// resolves it into the preferred unorm canvas format. Resizing preserves the pipeline.
 pub struct Canvas {
     canvas: web_sys::OffscreenCanvas,
     context: web_sys::GpuCanvasContext,
     format: web_sys::GpuTextureFormat,
     msaa: Option<web_sys::GpuTexture>,
+    present: web_sys::GpuRenderPipeline,
 }
 
-/// One frame's colour target: the MSAA texture drawn into, the canvas view it resolves into, and
-/// their size in physical pixels, the bounds every draw's scissor is set within.
+/// The scene and presentation passes cover the same physical pixel extent.
 pub struct RenderTarget {
     pub(crate) samples: web_sys::GpuTexture,
-    pub(crate) resolve: web_sys::GpuTextureView,
+    pub(crate) canvas: web_sys::GpuTexture,
+    pub(crate) present: web_sys::GpuRenderPipeline,
     pub(crate) width: u32,
     pub(crate) height: u32,
 }
 
 impl Canvas {
-    /// Configures the canvas with the preferred format, an sRGB view format, premultiplied
-    /// alpha and a RENDER_ATTACHMENT | COPY_SRC usage, at its current size. COPY_SRC is what
-    /// lets the golden readback copy the resolved canvas texture into a buffer
-    /// (copyTextureToBuffer): a canvas configured with the default usage is a render
-    /// attachment alone, which no copy may read.
+    /// The default canvas view is unorm. The presentation shader supplies the sRGB encoding
+    /// and premultiplies in that space. COPY_SRC allows golden readback after the resolve.
     pub fn configure(
         gpu: &web_sys::Gpu,
         device: &web_sys::GpuDevice,
@@ -421,16 +419,15 @@ impl Canvas {
             .dyn_into::<web_sys::GpuCanvasContext>()
             .map_err(|_| WebGpuError::Canvas)?;
         let preferred = gpu.get_preferred_canvas_format();
-        let format = srgb_view_format(preferred).ok_or(WebGpuError::Canvas)?;
-        let srgb_view: js_sys::JsString = web_sys::wasm_bindgen::JsValue::from(format).into();
+        let format = scene_format(preferred).ok_or(WebGpuError::Canvas)?;
+        let present = presentation_pipeline(device, preferred)?;
         let config = web_sys::GpuCanvasConfiguration::new(device, preferred);
         config.set_alpha_mode(CANVAS_ALPHA_MODE);
         let usage = web_sys::gpu_texture_usage::RENDER_ATTACHMENT
             | web_sys::gpu_texture_usage::COPY_SRC;
         config.set_usage(usage);
-        config.set_view_formats(&[srgb_view]);
         context.configure(&config).map_err(|_| WebGpuError::Canvas)?;
-        let mut configured = Self { canvas, context, format, msaa: None };
+        let mut configured = Self { canvas, context, format, msaa: None, present };
         configured.apply_size(device, size)?;
         Ok(configured)
     }
@@ -448,7 +445,7 @@ impl Canvas {
             .ok_or(WebGpuError::Buffer)
     }
 
-    /// The sRGB format the colour attachment and every render pipeline use.
+    /// The sRGB format of the scene attachment and every RenderKind pipeline.
     pub fn format(&self) -> web_sys::GpuTextureFormat {
         self.format
     }
@@ -471,7 +468,8 @@ impl Canvas {
             return Ok(());
         }
         let extent: [js_sys::Number; 2] = [size.width.into(), size.height.into()];
-        let usage = web_sys::gpu_texture_usage::RENDER_ATTACHMENT;
+        let usage = web_sys::gpu_texture_usage::RENDER_ATTACHMENT
+            | web_sys::gpu_texture_usage::TEXTURE_BINDING;
         let descriptor = GpuTextureDescriptor::new(self.format, &extent, usage);
         descriptor.set_sample_count(MSAA_SAMPLES);
         self.msaa = Some(device.create_texture(&descriptor).map_err(|_| WebGpuError::Canvas)?);
@@ -490,12 +488,14 @@ impl Canvas {
     /// This frame's target, or None while the canvas has no pixels.
     pub fn target(&self) -> Result<Option<RenderTarget>, WebGpuError> {
         let Some(samples) = &self.msaa else { return Ok(None) };
-        let texture = self.context.get_current_texture().map_err(|_| WebGpuError::Canvas)?;
-        let view = GpuTextureViewDescriptor::new();
-        view.set_format(self.format);
-        let resolve = texture.create_view_with_descriptor(&view).map_err(|_| WebGpuError::Canvas)?;
-        let (width, height) = (self.canvas.width(), self.canvas.height());
-        Ok(Some(RenderTarget { samples: samples.clone(), resolve, width, height }))
+        let canvas = self.context.get_current_texture().map_err(|_| WebGpuError::Canvas)?;
+        Ok(Some(RenderTarget {
+            samples: samples.clone(),
+            canvas,
+            present: self.present.clone(),
+            width: self.canvas.width(),
+            height: self.canvas.height(),
+        }))
     }
 }
 
@@ -526,6 +526,30 @@ type GpuRenderPassDescriptor = web_sys::GpuRenderPassDescriptor;
 type GpuLoadOp = web_sys::GpuLoadOp;
 type GpuStoreOp = web_sys::GpuStoreOp;
 type JsNullable<T> = js_sys::JsNullable<T>;
+
+/// Canvas-only conversion after all scene draws. No vertex buffer, blending, automatic sRGB
+/// encoding or multisampling on the destination. The source is the stored MSAA attachment.
+pub(super) fn presentation_pipeline(
+    device: &web_sys::GpuDevice,
+    preferred: web_sys::GpuTextureFormat,
+) -> Result<web_sys::GpuRenderPipeline, WebGpuError> {
+    let shader = GpuShaderModuleDescriptor::new(include_str!("present.wgsl"));
+    let module = device.create_shader_module(&shader);
+    let vertex = GpuVertexState::new(&module);
+    vertex.set_entry_point("vs_main");
+    let target = GpuColorTargetState::new(preferred);
+    let fragment = GpuFragmentState::new(&module, &[JsNullable::wrap(target)]);
+    fragment.set_entry_point("fs_main");
+    let primitive = GpuPrimitiveState::new();
+    primitive.set_topology(GpuPrimitiveTopology::TriangleList);
+    let descriptor = GpuRenderPipelineDescriptor::new_with_gpu_auto_layout_mode(
+        GpuAutoLayoutMode::Auto,
+        &vertex,
+    );
+    descriptor.set_primitive(&primitive);
+    descriptor.set_fragment(&fragment);
+    device.create_render_pipeline(&descriptor).map_err(|_| WebGpuError::Pipeline)
+}
 
 /// One render or compute pipeline per PipelineKind, created from the kind's naga-normalised WGSL
 /// with WebGPU's automatic layout, which holds only the bindings its entry points use: cargo xtask
@@ -678,9 +702,8 @@ impl Pipelines {
         Ok(())
     }
 
-    /// The one render pass: it clears the MSAA texture, resolves it into the canvas, and draws
-    /// every command with its pipeline, scissor, bind group and vertex source. A compute kind or a
-    /// kind with no pipeline is an error after the pass is ended.
+    /// Blend all scene draws in linear space, then resolve and encode the canvas in the same
+    /// encoder. Even an empty scene must present transparent black.
     pub fn encode_render(
         &self,
         device: &web_sys::GpuDevice,
@@ -690,16 +713,29 @@ impl Pipelines {
         buffers: &FrameBuffers,
         first_slot: usize,
     ) -> Result<(), WebGpuError> {
-        let (load, store) = (GpuLoadOp::Clear, GpuStoreOp::Discard);
-        let attachment = GpuRenderPassColorAttachment::new(load, store, &target.samples);
-        attachment.set_resolve_target_gpu_texture_view(&target.resolve);
-        let attachments = [JsNullable::wrap(attachment)];
-        let pass = encoder
-            .begin_render_pass(&GpuRenderPassDescriptor::new(&attachments))
-            .map_err(|_| WebGpuError::Pipeline)?;
-        let drawn = self.encode_draws(device, &pass, draw, target, buffers, first_slot);
-        pass.end();
-        drawn
+        let view = target.samples.create_view().map_err(|_| WebGpuError::Canvas)?;
+        let entry = GpuBindGroupEntry::new_with_gpu_texture_view(0, &view);
+        let layout = target.present.get_bind_group_layout(0);
+        let group = device.create_bind_group(&GpuBindGroupDescriptor::new(&[entry], &layout));
+        let begin = |texture: &web_sys::GpuTexture| {
+            let attachment = GpuRenderPassColorAttachment::new(
+                GpuLoadOp::Clear, GpuStoreOp::Store, texture,
+            );
+            let attachments = [JsNullable::wrap(attachment)];
+            encoder.begin_render_pass(&GpuRenderPassDescriptor::new(&attachments))
+                .map_err(|_| WebGpuError::Pipeline)
+        };
+        let scene = begin(&target.samples)?;
+        let drawn = self.encode_draws(device, &scene, draw, target, buffers, first_slot);
+        scene.end();
+        drawn?;
+
+        let present = begin(&target.canvas)?;
+        present.set_pipeline(&target.present);
+        present.set_bind_group(0, Some(&group));
+        present.draw(3);
+        present.end();
+        Ok(())
     }
 
     fn encode_draws(
@@ -1617,10 +1653,59 @@ pub enum WebGpuError {
 }
 '''
 
+presentation_shader_example = '''
+// graphics/crates/webgpu/infrastructure/src/render/present.wgsl
+// Pipeline: WebGPU canvas resolve, internal to Canvas.
+//
+// Entry Points:
+// - vs_main: full-screen triangle.
+// - fs_main: linear resolve and premultiplied sRGB encoding.
+//
+// Bindings:
+// - group 0, binding 0: multisampled sRGB scene texture, read.
+//
+// Inputs & Outputs:
+// One physical pixel per fragment, written to the preferred unorm canvas format.
+//
+// Portability: WebGPU presentation only. No optional features.
+//
+// Binding: group 0, binding 0, multisampled scene colour, read.
+@group(0) @binding(0) var scene: texture_multisampled_2d<f32>;
+
+// Vertex entry point: cover the canvas without an extra vertex allocation.
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    let corners = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+    return vec4f(corners[index], 0, 1);
+}
+
+// WebGPU §21.5 requires premultiplication in the canvas encoding, after the sRGB transfer.
+fn canvas_colour(linear: vec4f) -> vec4f {
+    let alpha = linear.a;
+    if (alpha == 0.0) { return vec4f(0.0); }
+    let rgb = clamp(linear.rgb / alpha, vec3f(0.0), vec3f(1.0));
+    let encoded = select(1.055 * pow(rgb, vec3f(1.0 / 2.4)) - 0.055,
+                         12.92 * rgb, rgb <= vec3f(0.0031308));
+    return vec4f(clamp(encoded, vec3f(0.0), vec3f(1.0)) * alpha, alpha);
+}
+
+// Fragment entry point: textureLoad decodes the sRGB samples to premultiplied linear RGBA.
+@fragment
+fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let count = textureNumSamples(scene);
+    var sum = vec4f(0.0);
+    for (var i = 0u; i < count; i++) {
+        sum += textureLoad(scene, vec2i(pixel.xy), i);
+    }
+    return canvas_colour(sum / f32(count));
+}
+'''
+
 [quick_check]
 check = """
 Does the renderer run only in the worker, presenting on an OffscreenCanvas only when it has one?
-Is the view sRGB with premultiplied alpha?
+Does the presentation pass average decoded MSAA samples before converting straight RGB to sRGB
+and premultiplying for the unorm canvas, returning transparent black at zero alpha?
 Do creation and resize check both canvas edges against max_texture_size before any mutation?
 Is there one encoder and one submit per frame, with compute passes before the encoded draws?
 Does every draw set its own scissor, vertex source and declared bindings?
