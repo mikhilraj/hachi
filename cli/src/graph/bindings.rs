@@ -11,6 +11,8 @@ pub(super) struct Binding {
     pub(super) role: &'static str,
     pub(super) source: String,
     pub(super) provenance: &'static str,
+    #[serde(skip)]
+    pub(super) invalid_at: Option<String>,
 }
 
 #[derive(Default, Clone)]
@@ -40,16 +42,36 @@ impl Bindings {
             role,
             source: source.into(),
             provenance,
+            invalid_at: None,
         });
     }
 }
 
-fn role(s: &str) -> &'static str {
-    match s {
-        "producer" | "produces" => "producer",
-        "consumer" | "consumes" => "consumer",
-        "owner" => "owner",
-        _ => "binding",
+fn role(s: &str) -> Option<&'static str> {
+    match s.trim() {
+        "producer" | "produces" => Some("producer"),
+        "consumer" | "consumes" => Some("consumer"),
+        "owner" => Some("owner"),
+        "binding" => Some("binding"),
+        _ => None,
+    }
+}
+
+fn tagged_role(row: &toml::Table) -> Option<&'static str> {
+    if row.keys().any(|k| !matches!(k.as_str(), "target" | "role")) {
+        return None;
+    }
+    match row.get("role") {
+        Some(value) => role(value.as_str()?),
+        None => Some("binding"),
+    }
+}
+
+fn mapped_role(value: &Toml) -> Option<&'static str> {
+    match value {
+        Toml::String(label) => role(label),
+        Toml::Table(table) if table.len() == 1 => role(table.get("role")?.as_str()?),
+        _ => None,
     }
 }
 
@@ -142,14 +164,14 @@ impl Builder {
                     self.invalid_table(source, format!("targets.{target}"), owner)?;
                     continue;
                 }
-                for key in ["produces", "consumes"] {
+                for (key, role) in [("produces", "producer"), ("consumes", "consumer")] {
                     let Some(value) = row.get(key) else { continue };
                     for entry in string_entries(key, value) {
                         let reference = match &entry {
                             Ok(name) => self.arch.contract_ref(name),
                             Err(location) => ContractRef::Malformed(location),
                         };
-                        self.bind(reference, source, role(key), Ok(target))?;
+                        self.bind(reference, source, role, target, None)?;
                     }
                 }
             }
@@ -215,16 +237,7 @@ impl Builder {
         row: &Toml,
     ) -> Result<()> {
         self.binding_fields(reference, source, row)?;
-        if let Some(value) = row.get("targets") {
-            for name in string_entries("targets", value) {
-                self.bind(
-                    reference,
-                    source,
-                    "binding",
-                    name.as_deref().map_err(String::as_str),
-                )?;
-            }
-        }
+        self.binding_field(reference, source, row, "targets", "binding")?;
         if let Some(rows) = row.get("bindings") {
             self.binding_rows(reference, source, "bindings", rows)?;
         }
@@ -249,14 +262,24 @@ impl Builder {
             ("consumed_by", "consumer"),
             ("binds", "binding"),
         ] {
-            if let Some(value) = row.get(key) {
-                for name in string_entries(key, value) {
-                    self.bind(
-                        reference,
-                        source,
-                        role,
-                        name.as_deref().map_err(String::as_str),
-                    )?;
+            self.binding_field(reference, source, row, key, role)?;
+        }
+        Ok(())
+    }
+
+    fn binding_field(
+        &mut self,
+        reference: ContractRef<'_>,
+        source: &str,
+        row: &Toml,
+        key: &str,
+        role: &'static str,
+    ) -> Result<()> {
+        if let Some(value) = row.get(key) {
+            for name in string_entries(key, value) {
+                match name {
+                    Ok(t) => self.bind(reference, source, role, t, None)?,
+                    Err(loc) => self.bind(reference, source, role, "", Some(&loc))?,
                 }
             }
         }
@@ -277,28 +300,37 @@ impl Builder {
                 container.into()
             };
             if let Some(t) = row.as_str().filter(|t| !t.trim().is_empty()) {
-                self.bind(reference, source, "binding", Ok(t))?;
-            } else if row.get("target").is_some() || row.get("role").is_some() {
-                let valid = !field(row, "target").is_empty()
-                    && row
-                        .get("role")
-                        .is_none_or(|_| !field(row, "role").is_empty());
-                let t = valid.then(|| field(row, "target")).ok_or(location.as_str());
-                self.bind(reference, source, role(field(row, "role")), t)?;
+                self.bind(reference, source, "binding", t, None)?;
             } else if let Some(table) = row.as_table().filter(|t| !t.is_empty()) {
+                if table.contains_key("target") || table.contains_key("role") {
+                    // A tagged row and a target-to-role map are distinct forms.
+                    let target = field(row, "target");
+                    if let Some(label) = tagged_role(table)
+                        && !target.is_empty()
+                    {
+                        self.bind(reference, source, label, target, None)?;
+                    } else {
+                        self.bind(reference, source, "binding", target, Some(&location))?;
+                    }
+                    continue;
+                }
                 for (t, v) in table {
-                    let label = v.as_str().unwrap_or_else(|| field(v, "role")).trim();
-                    let valid = !t.trim().is_empty() && !label.is_empty();
-                    let key = format!("{location}.{t}");
-                    self.bind(
-                        reference,
-                        source,
-                        role(label),
-                        valid.then_some(t.as_str()).ok_or(key.as_str()),
-                    )?;
+                    if let Some(label) = mapped_role(v)
+                        && !t.trim().is_empty()
+                    {
+                        self.bind(reference, source, label, t, None)?;
+                    } else {
+                        self.bind(
+                            reference,
+                            source,
+                            "binding",
+                            t,
+                            Some(&format!("{location}.{t}")),
+                        )?;
+                    }
                 }
             } else {
-                self.bind(reference, source, "binding", Err(&location))?;
+                self.bind(reference, source, "binding", "", Some(&location))?;
             }
         }
         Ok(())
@@ -309,12 +341,18 @@ impl Builder {
         reference: ContractRef<'_>,
         source: &str,
         role: &'static str,
-        target: std::result::Result<&str, &str>,
+        target: &str,
+        invalid_at: Option<&str>,
     ) -> Result<()> {
-        let name = target.unwrap_or_else(|location| location).trim();
-        self.budget
-            .charge(name.len() + source.len() + std::mem::size_of::<Binding>())?;
-        let owner = target.ok().and_then(|_| self.target(name));
+        let name = target.trim();
+        let diagnostic = invalid_at.unwrap_or(name);
+        self.budget.charge(
+            name.len()
+                + invalid_at.map_or(0, str::len)
+                + source.len()
+                + std::mem::size_of::<Binding>(),
+        )?;
+        let owner = self.target(name).filter(|_| invalid_at.is_none());
         let bindings = match reference {
             ContractRef::Resolved(i) => {
                 if let Some(owner) = owner {
@@ -322,7 +360,7 @@ impl Builder {
                         self.edge(owner, i, relation(role), Declared)?;
                     }
                 } else {
-                    self.unresolved(i, source, relation(role), name)?;
+                    self.unresolved(i, source, relation(role), diagnostic)?;
                 }
                 self.arch.declarations.resolved.entry(i).or_default()
             }
@@ -341,16 +379,18 @@ impl Builder {
                 map.entry(key.to_owned()).or_default()
             }
         };
-        bindings.add(
-            name,
+        bindings.0.insert(Binding {
+            target: name.into(),
+            module: None,
             role,
-            source,
-            if owner.is_some() && matches!(reference, ContractRef::Resolved(_)) {
+            source: source.into(),
+            provenance: if owner.is_some() && matches!(reference, ContractRef::Resolved(_)) {
                 "Declared"
             } else {
                 "Unresolved"
             },
-        );
+            invalid_at: invalid_at.map(str::to_owned),
+        });
         Ok(())
     }
 }

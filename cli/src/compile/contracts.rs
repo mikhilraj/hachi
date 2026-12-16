@@ -168,6 +168,28 @@ impl Compiler {
         let doc = self.feature_lock()?;
         let scope = FeatureScope::new(doc.as_ref(), id);
         let text = doc.as_ref().map_or("", ImDocument::raw);
+        if let Some(phases) = doc
+            .as_ref()
+            .and_then(|d| d.get("phases"))
+            .and_then(Item::as_table_like)
+        {
+            for (key, list) in phases.iter() {
+                if trailing_marker(list, text)
+                    || items(list).any(|entry| entry.as_str() == Some(id) && marked(entry, text))
+                {
+                    self.plan.issue(
+                        "feature_scope",
+                        FEATURES,
+                        &format!("Confirm phases.{key} for {id}"),
+                    );
+                }
+            }
+        }
+        let app_modules = if scope.owners.contains_key("kotlin-app") {
+            self.optional_metadata(scaffold::APP_MODULES)?
+        } else {
+            None
+        };
         let modules: Vec<_> = self
             .graph
             .scope
@@ -224,7 +246,13 @@ impl Compiler {
             if *module == "none" && !targets.contains(target.as_str()) {
                 continue;
             }
-            if !scope.eligible(id)
+            let app_active = target != "kotlin-app"
+                || app_modules
+                    .as_ref()
+                    .and_then(|rules| scaffold::app_module(rules, &format!(":feature:{module}")))
+                    .is_some_and(scaffold::app_module_eligible);
+            if !app_active
+                || !scope.eligible(id)
                 || !modules
                     .iter()
                     .any(|m| m.target == *target && m.name == *module && scope.module_eligible(m))
@@ -242,6 +270,7 @@ impl Compiler {
                     source: FEATURES.into(),
                     module: Some((*module).into()),
                     provenance: "Declared",
+                    invalid_at: None,
                 });
             }
         }
@@ -272,6 +301,7 @@ impl Compiler {
         let feature_targets: BTreeSet<_> = all.0.iter().map(|b| b.target.clone()).collect();
         let graph = self.graph.clone();
         let mut contracts = vec![];
+        let mut matched = BTreeSet::new();
         let selected = graph.contract_index(filter);
         let ambiguous = selected.is_none() && graph.ambiguous_contract_stem(filter);
         if ambiguous {
@@ -376,6 +406,7 @@ impl Compiler {
             {
                 continue;
             }
+            matched.insert(idx);
             let before = self.plan.warnings.len();
             let duplicate = declared.duplicates.contains(id)
                 || (explicit && row.get("id").is_none() && graph.contract_index(id) != Some(idx));
@@ -408,7 +439,13 @@ impl Compiler {
                 );
             }
             for b in &bindings.0 {
-                if b.provenance == "Unresolved" {
+                if let Some(location) = &b.invalid_at {
+                    self.plan.issue(
+                        "invalid_binding",
+                        &b.source,
+                        &format!("Supply a target and valid role at {location} (owner, producer, consumer or binding)"),
+                    );
+                } else if b.provenance == "Unresolved" {
                     self.plan.issue(
                         "undeclared_target",
                         &b.source,
@@ -425,6 +462,16 @@ impl Compiler {
             if missing_feature {
                 self.plan
                     .issue("feature_scope", &path, "Supply the feature reference");
+            }
+            if doc
+                .get("contract")
+                .is_some_and(|item| trailing_marker(item, &text))
+            {
+                self.plan.issue(
+                    "incomplete_contract",
+                    &path,
+                    &format!("Complete the contract for {id}"),
+                );
             }
             let domain = row.get("domain").or_else(|| doc.get("domain"));
             if (explicit && domain.is_none())
@@ -535,17 +582,26 @@ impl Compiler {
             }
         }
         for (source, location) in &declared.invalid_tables {
-            if !filter.is_empty()
-                && source.starts_with("product/contracts/")
-                && graph.document_at(source) != selected
-                || !target.is_empty()
-                    && location
-                        .strip_prefix("targets.")
-                        .is_some_and(|t| t != target)
-                || !filter.is_empty()
-                    && location.strip_prefix("contracts.").is_some_and(|id| {
-                        id != filter && (selected.is_none() || graph.contract_index(id) != selected)
-                    })
+            if source.starts_with("product/contracts/") {
+                if !graph
+                    .document_at(source)
+                    .is_some_and(|idx| matched.contains(&idx))
+                {
+                    continue;
+                }
+            } else if let Some(id) = location.strip_prefix("contracts.") {
+                let idx = graph.contract_index(id);
+                if (!target.is_empty() && !idx.is_some_and(|i| matched.contains(&i)))
+                    || (!filter.is_empty()
+                        && id != filter
+                        && (selected.is_none() || idx != selected))
+                {
+                    continue;
+                }
+            } else if !target.is_empty()
+                && location
+                    .strip_prefix("targets.")
+                    .is_some_and(|t| t != target)
             {
                 continue;
             }

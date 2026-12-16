@@ -804,6 +804,21 @@ fn schema_repo(target: &str, schema: &str) -> TempDir {
 const SERVICE_METHOD: &str =
     "python-worker/comment-structures/python/modules/_template/application/services/method.toml";
 
+fn check_python_docstrings(repo: &Path, file: &str, validate: &str) {
+    let check = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .current_dir(repo)
+        .args(["-B", "-c", validate, file])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}\n{}",
+        fs::read_to_string(repo.join(file)).unwrap(),
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
 #[test]
 fn python_repairs_insert_real_docstrings_for_class_and_method() {
     let tmp = schema_repo("python-worker", SERVICE_METHOD);
@@ -834,16 +849,7 @@ fn python_repairs_insert_real_docstrings_for_class_and_method() {
     assert!(code.contains("        return (n, n)\n\ndef size(n):\n    \"\"\""));
     assert!(code.ends_with("    return n\n"));
     let validate = "import ast, pathlib, sys\ncls, fn = ast.parse(pathlib.Path(sys.argv[1]).read_text()).body\nassert all(ast.get_docstring(node) for node in (cls, cls.body[1], fn))";
-    let check = Command::new("python3")
-        .current_dir(repo)
-        .args(["-B", "-c", validate, file])
-        .output()
-        .unwrap();
-    assert!(
-        check.status.success(),
-        "{code}\n{}",
-        String::from_utf8_lossy(&check.stderr)
-    );
+    check_python_docstrings(repo, file, validate);
     args["action"] = json!("audit");
     let after = tool_payload(&session.call("hachi_docs", args));
     assert_eq!(after["coverage"]["documented"], 3);
@@ -854,6 +860,56 @@ fn python_repairs_insert_real_docstrings_for_class_and_method() {
             .iter()
             .all(|f| f["code"] != "missing_comment")
     );
+    session.finish();
+}
+
+#[test]
+fn python_docstring_literals_preserve_the_return_annotation() {
+    let tmp = schema_repo("python-worker", SERVICE_METHOD);
+    let repo = tmp.path();
+    let file = "workers/library/application/services/loans.py";
+    write_file(
+        &repo.join(file),
+        r#"from typing import Literal
+
+class Loans:
+    def path(self) -> Literal[r"C:\Users\loans"]:
+        pass
+    def label(self) -> Literal["""open"""]:
+        pass
+    def status(self) -> Literal['''ready''']:
+        '''Return the loan status.
+        Returns: `str`'''
+        pass
+    def home(self) -> Literal[r"C:\Users\borrower"]:
+        r"""Look up the home directory."""
+        pass
+"#,
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"python-worker","action":"repair-preview","paths":[file],"symbol_kind":"method"}),
+    );
+    assert_eq!(plan["coverage"]["matched"], 4);
+    assert!(
+        plan["next_questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|q| q["kind"] != "return_drift")
+    );
+    let validate = r#"import ast, pathlib, sys
+source = pathlib.Path(sys.argv[1]).read_text()
+for method in ast.parse(source).body[1].body:
+    annotation = ast.get_source_segment(source, method.returns)
+    assert f"Returns: `{annotation}`" in ast.get_docstring(method), method.name
+"#;
+    check_python_docstrings(repo, file, validate);
     session.finish();
 }
 
@@ -1072,6 +1128,117 @@ fn parameter_repair_removes_obsolete_blocks_and_keeps_flush_left_notes() {
 }
 
 #[test]
+fn parameter_repair_keeps_notes_after_removed_entries_and_finds_bare_obsolete_names() {
+    let tmp = schema_repo(
+        "rust-backend",
+        "rust-backend/comment-structures/modules/_template/application/transformation/mappers/function.toml",
+    );
+    let repo = tmp.path();
+    let file = "backend/crates/loans/application/src/transformation/mappers/items.rs";
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let note = "/// note: keep this customer policy.\n/// https://example.test/loans\n";
+    for (before, after) in [
+        (
+            format!("/// - `old`: Loan reference.\n{note}/// - `item`: Loan ID.\n"),
+            format!("{note}/// - `item`: Loan ID.\n"),
+        ),
+        (
+            format!("/// item: Loan ID.\n/// old: Obsolete argument.\n{note}"),
+            format!("/// item: Loan ID.\n{note}"),
+        ),
+        (
+            format!("/// old: Obsolete argument.\n{note}/// item: Loan ID.\n"),
+            format!("{note}/// item: Loan ID.\n"),
+        ),
+    ] {
+        write_file(
+            &repo.join(file),
+            &format!("/// Parameters:\n{before}pub fn count(item: u8) -> u8 {{ item }}\n"),
+        );
+        let plan = preview(
+            &mut session,
+            repo,
+            "hachi_docs",
+            json!({"target":"rust-backend","action":"repair-preview","paths":[file]}),
+        );
+        let output = plan["operations"][0]["content"].as_str().unwrap();
+        assert!(
+            output.starts_with(&format!("/// Parameters:\n{after}")),
+            "{output}"
+        );
+        assert!(!output.contains("old"));
+    }
+    session.finish();
+}
+
+#[test]
+fn doxygen_status_codes_are_valid_for_host_and_native_functions() {
+    for schema in [
+        "c-lib/comment-structures/modules/_template/examples/hosts/function.toml",
+        "c-lib/comment-structures/modules/_template/native/headers/function.toml",
+    ] {
+        let tmp = schema_repo("c-lib", schema);
+        let repo = tmp.path();
+        let doc: toml::Value = fs::read_to_string(real_stack_root().join(schema))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let source = doc["examples"]["complete"]
+            .as_str()
+            .unwrap()
+            .replace("{PROJECT}", "LIBRARY")
+            .replace("{example}", "loan_host")
+            .replace("{c_prefix}", "loans")
+            .replace("{C_PREFIX}", "LOANS")
+            .replace("{feature}", "scan")
+            .replace("{sdk_version}", "1.0");
+        write_file(&repo.join("loans.h"), &source);
+        let mut session = McpSession::spawn(|cmd| {
+            cmd.current_dir(repo);
+        });
+        let report = tool_payload(&session.call(
+            "hachi_docs",
+            json!({"target":"c-lib","action":"audit","paths":["loans.h"]}),
+        ));
+        assert_eq!(report["coverage"]["matched"], 1, "{schema}: {report}");
+        assert_eq!(report["findings"], json!([]), "{schema}");
+        session.finish();
+    }
+}
+
+#[test]
+fn output_only_doxygen_parameters_do_not_create_an_input_section() {
+    let tmp = schema_repo(
+        "c-lib",
+        "c-lib/comment-structures/modules/_template/native/headers/function.toml",
+    );
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let param = "@param[out] state Filled with a valid initial state.";
+    write_file(
+        &repo.join("loans.h"),
+        &format!("/**\n * {param}\n */\nvoid state_init(void *state);\n"),
+    );
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"c-lib","action":"repair-preview","paths":["loans.h"]}),
+    );
+    assert_eq!(plan["coverage"]["matched"], 1);
+    let content = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        content.contains(param) && !content.contains("Parameters:"),
+        "{content}"
+    );
+    session.finish();
+}
+
+#[test]
 fn doxygen_directions_and_callback_sections_survive_repair() {
     let schema = "c-lib/comment-structures/modules/_template/abi/callbacks/typedef.toml";
     let tmp = schema_repo("c-lib", schema);
@@ -1121,6 +1288,8 @@ fn audit_distinguishes_route_parameters_from_template_fields() {
     });
     let args = json!({"target":"rust-backend","action":"audit","paths":["loans.rs"]});
     for (purpose, expected) in [
+        ("Handles requests to (GET /loans/{id}).", false),
+        ("See PATCH /loans/{loan_id}/items/{id} for {purpose}.", true),
         ("Handles requests to `GET /loans/{id}`.", false),
         ("See `https://example.test/loans/{id}?page={page}`.", false),
         ("Handles `/loans/{id}` for {developer.name}.", true),

@@ -137,6 +137,82 @@ fn artifact_owners_and_phase_selection() {
 }
 
 #[test]
+fn a_single_contributor_cannot_replace_a_missing_canonical_owner() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let lock = repo.join("product/features/feature-scope.toml");
+    let features = fs::read_to_string(&lock).unwrap();
+    write_file(&lock, &features.replace("backend = \"holdings\",", ""));
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for (kind, name) in [("artifact", "Catalogue"), ("layer", "domain")] {
+        let args = json!({"target":"rust-backend","kind":kind,"name":name,"feature":"LF-01"});
+        let plan = tool_payload(&session.call("hachi_scaffold", args));
+        assert_eq!(plan["operations"], json!([]));
+        assert_eq!(plan["next_questions"][0]["kind"], "missing_owner");
+    }
+    session.finish();
+}
+
+#[test]
+fn shared_contracts_require_an_active_feature_contributor_without_a_lock() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    fs::remove_file(repo.join("product/features/feature-scope.toml")).unwrap();
+    let manifest = repo.join("product/product.toml");
+    let mut product = fs::read_to_string(&manifest).unwrap();
+    product.push_str("\n[[modules]]\nname='renewals'\ntarget='rust-backend'\nphase=2\nfeatures=['LF-04']\nlayers=['domain']\n");
+    write_file(&manifest, &product);
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for args in [
+        json!({"target":"_cross_target","kind":"feature","name":"LF-04"}),
+        json!({"target":"_cross_target","kind":"feature","name":"Renew","feature":"LF-04"}),
+        json!({"target":"rust-backend","kind":"repo","name":"Renew","feature":"LF-04"}),
+    ] {
+        let plan = tool_payload(&session.call("hachi_scaffold", args));
+        assert_eq!(plan["operations"], json!([]));
+        assert_eq!(plan["warnings"][0]["code"], "out_of_phase");
+    }
+    let plan = tool_payload(&session.call(
+        "hachi_scaffold",
+        json!({"target":"_cross_target","kind":"feature","name":"LF-02"}),
+    ));
+    assert!(operation(&plan, "contracts/crates/shared/api/domain/src/lib.rs").contains("LF-02"));
+    session.finish();
+}
+
+#[test]
+fn configured_out_module_files_block_the_whole_artifact() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let src = repo.join("backend/crates/dueback/domain/src");
+    write_file(&src.join("lib.rs"), "pub mod models;\n");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for (file, attr) in [
+        ("models.rs", "#![cfg(test)]\n"),
+        (
+            "models/mod.rs",
+            "//! Models\n#![cfg_attr(unix, cfg(test))]\npub mod entities;\n",
+        ),
+    ] {
+        write_file(&src.join(file), attr);
+        let plan = tool_payload(&session.call(
+            "hachi_scaffold",
+            json!({"target":"rust-backend","kind":"artifact","name":"Borrow","feature":"LF-02"}),
+        ));
+        assert_eq!(plan["operations"], json!([]));
+        assert_eq!(plan["next_questions"][0]["kind"], "conflicting_module");
+        fs::remove_file(src.join(file)).unwrap();
+    }
+    session.finish();
+}
+
+#[test]
 fn android_conventions_and_companion_files() {
     let tmp = library_repo();
     let repo = tmp.path().join("examples/library");
@@ -154,7 +230,10 @@ fn android_conventions_and_companion_files() {
     assert!(
         operation(&plan, "android/settings.gradle.kts").contains("includeBuild(\"build-logic\")")
     );
-    assert!(operation(&plan, "app/samplelib.app.feature.gradle.kts").contains("base"));
+    let app = operation(&plan, "app/samplelib.app.feature.gradle.kts");
+    assert!(app.contains("id(\"com.android.library\")"));
+    assert!(app.contains("id(\"org.jetbrains.kotlin.plugin.compose\")"));
+    assert!(app.contains("buildFeatures.compose = true"));
     for suffix in ["Route", "Screen"] {
         let name = format!("Borrow{suffix}");
         let body = operation(&plan, &format!("presentation/screens/{name}.kt"));
@@ -165,10 +244,14 @@ fn android_conventions_and_companion_files() {
     }
     let plan = tool_payload(&session.call("hachi_scaffold", feature("kotlin-sdk")));
     assert_eq!(plan["next_questions"], json!([]));
-    for plugin in ["jvm", "android", "publishing", "firewall"] {
-        assert!(
-            operation(&plan, &format!("sdk/samplelib.sdk.{plugin}.gradle.kts")).contains("base")
-        );
+    for (plugin, class) in [
+        ("jvm", "Jvm"),
+        ("android", "Android"),
+        ("publishing", "Publishing"),
+        ("firewall", "Firewall"),
+    ] {
+        let script = operation(&plan, &format!("sdk/samplelib.sdk.{plugin}.gradle.kts"));
+        assert!(script.contains(&format!("apply<sdk.SamplelibSdk{class}Plugin>()")));
     }
     for (layer, kind) in [
         ("domain", "jvm"),
@@ -203,7 +286,9 @@ fn android_conventions_and_companion_files() {
         operation(&plan, "android/feature/shelving/build.gradle.kts")
             .contains("samplelib.custom.feature")
     );
-    assert!(operation(&plan, "app/samplelib.custom.feature.gradle.kts").contains("base"));
+    assert!(
+        operation(&plan, "app/samplelib.custom.feature.gradle.kts").contains("com.android.library")
+    );
     write_file(
         &repo.join("config/project.toml"),
         "[project]\nname='[fill] project name'\n",
@@ -239,34 +324,24 @@ fn shared_android_build_resolves_the_declared_conventions() {
     );
     let convention = "android/build-logic/convention/build.gradle.kts";
     assert!(operation(&plan, convention).contains("`kotlin-dsl`"));
-    for (kind, ids) in [
-        ("app", &["feature"][..]),
-        ("sdk", &["jvm", "android", "publishing", "firewall"][..]),
-    ] {
-        for id in ids {
-            let file = format!("src/main/kotlin/{kind}/samplelib.{kind}.{id}.gradle.kts");
-            assert!(operation(&plan, &file).contains("base"));
-        }
-    }
-
-    for (plugin, detail) in [
-        ("app.feature", "Compose"),
-        ("sdk.jvm", "Kotlin/JVM"),
-        ("sdk.android", "Android"),
-        ("sdk.publishing", "maven-publish"),
-        ("sdk.firewall", "checkLayerEdges"),
-    ] {
-        let suffix = format!("samplelib.{plugin}.gradle.kts");
-        assert!(
-            plan["warnings"].as_array().unwrap().iter().any(|w| {
-                w["code"] == "incomplete_plugin"
-                    && w["source"].as_str().unwrap().ends_with(&suffix)
-                    && w["message"].as_str().unwrap().contains(detail)
-            }),
-            "{plugin} {}",
-            plan["warnings"]
-        );
-    }
+    assert!(operation(&plan, convention).contains("org.jetbrains.kotlin:kotlin-gradle-plugin"));
+    assert!(operation(&plan, convention).contains("com.android.tools.build:gradle"));
+    assert_eq!(plan["warnings"], json!([]));
+    let jvm = operation(&plan, "sdk/SamplelibSdkJvmPlugin.kt");
+    assert!(jvm.contains("pluginManager.apply(\"org.jetbrains.kotlin.jvm\")"));
+    assert!(jvm.contains("explicitApi()") && jvm.contains("jvmToolchain("));
+    assert!(jvm.contains("lockAllConfigurations()") && jvm.contains("useJUnitPlatform()"));
+    let android = operation(&plan, "sdk/SamplelibSdkAndroidPlugin.kt");
+    assert!(android.contains("pluginManager.apply(\"com.android.library\")"));
+    assert!(android.contains("resourcePrefix = \"samplelib_sdk_\""));
+    let publishing = operation(&plan, "sdk/SamplelibSdkPublishingPlugin.kt");
+    assert!(publishing.contains("maven-publish") && publishing.contains("checkKotlinAbi"));
+    let firewall = operation(&plan, "sdk/SamplelibSdkFirewallPlugin.kt");
+    assert!(firewall.contains("tasks.register(\"checkDependencyOwners\")"));
+    assert!(firewall.contains("tasks.register(\"checkLayerEdges\")"));
+    assert!(firewall.contains("configuration.allDependencies"));
+    assert!(firewall.contains("sdk/dependency-owners.toml"));
+    assert!(operation(&plan, "sdk/dependency-owners.toml").contains("[exceptions]"));
     let repeated = tool_payload(&session.call("hachi_scaffold", args.clone()));
     assert_eq!(repeated["warnings"], plan["warnings"]);
     let implemented =
@@ -278,7 +353,7 @@ fn shared_android_build_resolves_the_declared_conventions() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|w| w["source"] != implemented || w["code"] != "incomplete_plugin")
+            .any(|w| w["source"] == implemented && w["code"] == "existing_file")
     );
     assert_eq!(
         operation(&custom, implemented),
@@ -367,5 +442,39 @@ fn implicit_feature_ids_follow_split_and_module_phase_declarations() {
         assert_eq!(plan["warnings"], json!([]));
         assert!(operation(&plan, "backend/Cargo.toml").contains("dueback"));
     }
+    session.finish();
+}
+
+#[test]
+fn existing_gradle_placeholders_upgrade_and_custom_classes_survive() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let logic = "android/build-logic/convention";
+    let script = format!("{logic}/src/main/kotlin/sdk/samplelib.sdk.jvm.gradle.kts");
+    let class = format!("{logic}/src/main/kotlin/sdk/SamplelibSdkJvmPlugin.kt");
+    let existing = "package sdk\n// Local implementation\n";
+    write_file(&repo.join(&script), "plugins {\n    base\n}\n");
+    write_file(&repo.join(&class), existing);
+    write_file(
+        &repo.join("android/build-logic/settings.gradle.kts"),
+        "include(\":convention\")\n",
+    );
+    write_file(
+        &repo.join(format!("{logic}/build.gradle.kts")),
+        "plugins {\n    `kotlin-dsl`\n}\n\nrepositories {\n    gradlePluginPortal()\n    mavenCentral()\n}\n",
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let plan = preview(
+        &mut session,
+        &repo,
+        "hachi_scaffold",
+        json!({"target":"kotlin-sdk","kind":"artifact","name":"Borrow","feature":"LF-02"}),
+    );
+    assert_eq!(plan["next_questions"], json!([]));
+    assert!(operation(&plan, &script).contains("apply<sdk.SamplelibSdkJvmPlugin>()"));
+    assert_eq!(operation(&plan, &class), existing);
+    assert!(operation(&plan, "build-logic/settings.gradle.kts").contains("libs.versions.toml"));
     session.finish();
 }

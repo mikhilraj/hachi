@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use toml_edit::{DocumentMut, Table, value};
 
 const PROJECT: &str = "config/project.toml";
-const APP_MODULES: &str = "product/contracts/kotlin-app-modules.toml";
+pub(super) const APP_MODULES: &str = "product/contracts/kotlin-app-modules.toml";
 const SDK_SETUP: &str =
     "kotlin-sdk/design-rules/_cross_cutting/organization/new-project-setup.toml";
 
@@ -73,9 +73,20 @@ fn pascal(name: &str) -> String {
         .collect()
 }
 
-fn active_phase(row: &Toml) -> bool {
+pub(super) fn app_module<'a>(rules: &'a Toml, gradle_path: &str) -> Option<&'a Toml> {
+    let mut rows = entries(rules.get("feature_modules")?)
+        .iter()
+        .filter(|r| field(r, "gradle_path") == gradle_path);
+    let row = rows.next()?;
+    rows.next().is_none().then_some(row)
+}
+
+pub(super) fn app_module_eligible(row: &Toml) -> bool {
     row.get("phase").is_none_or(|phase| {
         phase.as_integer() == Some(1) || phase.as_str().is_some_and(|s| s.trim() == "1")
+    }) && ["generated", "included_in_settings"].iter().all(|key| {
+        row.get(*key)
+            .is_none_or(|value| value.as_bool() == Some(true))
     })
 }
 
@@ -83,9 +94,9 @@ fn active_phase(row: &Toml) -> bool {
 // path. Mask comments and literals before skipping attributes and nested items.
 fn module_index(text: &str, component: &str) -> Result<Option<String>> {
     static TOKENS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\bmod\s+(?:r#)?(\w+)\s*([;{])|[;{}()\[\]]").unwrap());
+        LazyLock::new(|| Regex::new(r"\bmod\s+(?:r#)?(\w+)\s*([;{])|#\s*!|[;{}()\[\]]").unwrap());
     static CONDITIONAL_OR_REDIRECTED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"#\s*\[\s*(?:r#)?(?:cfg_attr\s*\([^\]]*\b)?(?:path\s*=|cfg\s*\()").unwrap()
+        Regex::new(r"#\s*!?\s*\[\s*(?:r#)?(?:cfg_attr\s*\([^\]]*\b)?(?:path\s*=|cfg\s*\()").unwrap()
     });
     if !identifier(component, false) {
         return Err(invalid("invalid Rust module identifier"));
@@ -96,6 +107,16 @@ fn module_index(text: &str, component: &str) -> Result<Option<String>> {
     let masked = symbols::mask(text, "rust")?;
     for token in TOKENS.captures_iter(&masked) {
         let span = token.get(0).unwrap();
+        // An inner attribute gates this entire file, even if we are about
+        // to append its first child declaration.
+        if depth == 0
+            && span.as_str().starts_with('#')
+            && CONDITIONAL_OR_REDIRECTED
+                .find_at(&masked, span.start())
+                .is_some_and(|attr| attr.start() == span.start())
+        {
+            return Ok(None);
+        }
         if depth == 0 && token.get(1).is_some_and(|name| name.as_str() == component) {
             if found
                 || &token[2] == "{"
@@ -181,6 +202,151 @@ fn workspace(text: &str, members: &BTreeSet<String>) -> Result<String> {
     Ok(doc.to_string())
 }
 
+const ANDROID_BUILD: &str = "_cross_target/folder-structures/generated/artefacts.toml";
+const SDK_CONVENTIONS: &str = "kotlin-sdk/code-structures/kotlin/build/convention_plugins.toml";
+const DEVELOPER: &str = "config/developer.toml";
+const GRADLE_SETTINGS: &str = r#"pluginManagement {
+    repositories {
+        google { content { includeGroupByRegex("com[.]android.*|androidx[.].*|com[.]google[.]testing[.].*") } }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+"#;
+const LOGIC_SETTINGS: &str = r#"dependencyResolutionManagement {
+    versionCatalogs { create("libs") { from(files("../gradle/libs.versions.toml")) } }
+}
+include(":convention")
+"#;
+const CONVENTION_BUILD: &str = r#"plugins {
+    `kotlin-dsl`
+}
+
+repositories {
+    google { content { includeGroupByRegex("com[.]android.*|androidx[.].*|com[.]google[.]testing[.].*") } }
+    mavenCentral()
+    gradlePluginPortal()
+}
+
+dependencies {
+    // The current Android plugin requires Gradle 9.6 or later.
+    val agp = if (GradleVersion.current() >= GradleVersion.version("9.6")) libs.versions.agp else libs.versions.agpCompat
+    implementation("com.android.tools.build:gradle:${agp.get()}")
+    implementation("org.jetbrains.kotlin:kotlin-gradle-plugin:${libs.versions.kotlin.get()}")
+    implementation("org.jetbrains.kotlin:compose-compiler-gradle-plugin:${libs.versions.kotlin.get()}")
+}
+"#;
+const FEATURE_PLUGIN: &str = r#"plugins {
+    id("com.android.library")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val catalog = extensions.getByType<VersionCatalogsExtension>().named("libs")
+val toolchain = catalog.findVersion("jvmToolchain").get().requiredVersion.toInt()
+android {
+    namespace = "{project_package}" + project.path.replace(':', '.').replace('-', '_')
+    compileSdk = catalog.findVersion("compileSdk").get().requiredVersion.toInt()
+    defaultConfig.minSdk = catalog.findVersion("minSdk").get().requiredVersion.toInt()
+    compileOptions {
+        sourceCompatibility = JavaVersion.toVersion(toolchain)
+        targetCompatibility = JavaVersion.toVersion(toolchain)
+    }
+    testOptions.unitTests.isIncludeAndroidResources = true
+    buildFeatures.compose = true
+}
+kotlin {
+    jvmToolchain(toolchain)
+}
+dependencyLocking { lockAllConfigurations() }
+dependencies {
+    implementation(catalog.findLibrary("compose-runtime").get())
+    testImplementation(catalog.findLibrary("junit4").get())
+    testImplementation(catalog.findLibrary("robolectric").get())
+}
+"#;
+const DEPENDENCY_OWNERS: &str = r#"[exceptions]
+libraries = [
+    "org.jetbrains.kotlinx:kotlinx-coroutines-core",
+    "org.jetbrains.kotlinx:kotlinx-coroutines-android",
+]
+"#;
+
+fn catalog(facts: &Toml) -> Result<String> {
+    let android = facts
+        .get("android")
+        .ok_or_else(|| invalid("missing Android build facts"))?;
+    let tools = android
+        .get("toolchain")
+        .ok_or_else(|| invalid("missing Android toolchain"))?;
+    let mut doc = DocumentMut::new();
+    doc["versions"] = toml_edit::Item::Table(Table::new());
+    for (name, row, key) in [
+        ("kotlin", tools, "kotlin"),
+        ("agp", tools, "agp"),
+        ("jvmToolchain", tools, "jvm_toolchain"),
+        ("jvmTarget", tools, "jvm_target"),
+        ("minSdk", android, "min_sdk"),
+        ("compileSdk", android, "compile_sdk"),
+    ] {
+        let version = match row.get(key) {
+            Some(Toml::Integer(n)) => n.to_string(),
+            Some(Toml::String(s))
+                if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.') =>
+            {
+                s.clone()
+            }
+            _ => return Err(invalid("invalid Android toolchain version")),
+        };
+        doc["versions"][name] = value(version);
+    }
+    doc["versions"]["agpCompat"] = value("9.1.1");
+    doc["versions"]["sdk"] = value("1.0.0");
+    Ok(format!(
+        r#"{doc}
+[libraries]
+compose-runtime = "androidx.compose.runtime:runtime:1.11.4"
+coroutines = "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2"
+junit-jupiter = "org.junit.jupiter:junit-jupiter:5.13.4"
+junit-platform-launcher = "org.junit.platform:junit-platform-launcher:1.13.4"
+junit4 = "junit:junit:4.13.2"
+robolectric = "org.robolectric:robolectric:4.16"
+"#
+    ))
+}
+
+// The SDK ships the plugin classes and their shared helpers as a multi-file
+// example. Only select known filenames. No template path becomes a destination.
+fn sdk_class(example: &str, filename: &str, app: &Android, team: &str) -> Result<String> {
+    let source = example
+        .split("// android/build-logic/convention/src/main/kotlin/sdk/")
+        .skip(1)
+        .find_map(|chunk| {
+            let (path, source) = chunk.split_once('\n')?;
+            (path.trim() == filename).then_some(source.trim_end())
+        })
+        .ok_or_else(|| invalid("missing SDK convention class"))?;
+    let mut source = source
+        .replace("{Project}", &pascal(&app.name))
+        .replace("{project}", &app.name)
+        .replace("{project_package}", &app.package)
+        .replace("{team}", team);
+    if filename == "{Project}SdkFirewallPlugin.kt" {
+        // Gradle also marks tool classpaths as declarable. Check project
+        // edges there, excluding AGP's test dependency on its own variant.
+        source = source.replace("if (configuration.isCanBeDeclared) {",
+            "if (configuration.isCanBeDeclared && !configuration.isCanBeResolved) {")
+            .replace("is ProjectDependency ->\n", "is ProjectDependency -> if (android && configuration.isCanBeResolved &&\n                        name.contains(\"Test\") && dependency.path == project.path) null else\n");
+    }
+    source.push('\n');
+    Ok(source)
+}
+
 struct Android {
     name: String,
     package: String,
@@ -194,7 +360,7 @@ impl Android {
         let project = config.as_ref().and_then(|v| v.get("project"));
         let name = project.map_or("", |v| field(v, "name"));
         let package = project.map_or("", |v| field(v, "kotlin_base_package"));
-        let valid_name = identifier(name, true);
+        let valid_name = identifier(name, true) && identifier(&pascal(name), true);
         let valid_package = package.split('.').all(|part| identifier(part, true));
         if !valid_name {
             compiler.plan.question("project", PROJECT, "project.name");
@@ -234,22 +400,36 @@ impl Android {
         }))
     }
 
+    // Each precompiled script is registered under the ID from the setup
+    // rules. Its implementation lives in a separate, user-editable class.
+    fn sdk_script(&self, kind: &str) -> Result<(String, String)> {
+        if !matches!(kind, "jvm" | "android" | "publishing" | "firewall") {
+            return Err(invalid("unsupported SDK convention"));
+        }
+        let class = format!("{{Project}}Sdk{}Plugin", pascal(kind));
+        let mut script = format!(
+            "apply<sdk.{}>()\n",
+            class.replace("{Project}", &pascal(&self.name))
+        );
+        if matches!(kind, "jvm" | "android") {
+            // The classes enable strict locking. A new project can resolve
+            // its dependencies until the first --write-locks creates a lock.
+            script.push_str(r#"if (!file("gradle.lockfile").exists()) dependencyLocking.lockMode.set(LockMode.DEFAULT)
+val catalog = extensions.getByType<VersionCatalogsExtension>().named("libs")
+dependencies.add("implementation", catalog.findLibrary("coroutines").get())
+"#);
+            if kind == "jvm" {
+                script.push_str("dependencies.add(\"testImplementation\", catalog.findLibrary(\"junit-jupiter\").get())\n");
+            }
+        }
+        Ok((script, format!("{class}.kt")))
+    }
+
     fn plugins(&self, gradle_path: &str, kind: &str, plan: &mut ChangePlan) -> Option<Vec<String>> {
         let mut plugins = vec![];
         if self.source == APP_MODULES {
-            let rows: Vec<_> = self
-                .rules
-                .get("feature_modules")
-                .into_iter()
-                .flat_map(entries)
-                .filter(|r| field(r, "gradle_path") == gradle_path)
-                .collect();
-            if let [row] = rows.as_slice() {
-                if !active_phase(row)
-                    || ["generated", "included_in_settings"]
-                        .iter()
-                        .any(|key| row.get(*key).and_then(Toml::as_bool) == Some(false))
-                {
+            if let Some(row) = app_module(&self.rules, gradle_path) {
+                if !app_module_eligible(row) {
                     plan.warn("out_of_phase", self.source, gradle_path);
                     return None;
                 }
@@ -448,10 +628,9 @@ impl Compiler {
             if let [owner] = owners {
                 modules.retain(|m| m.name == *owner);
             }
-            if owners.len() > 1
-                || scope.rows.len() > 1
-                || modules.len() > 1
-                || (modules.is_empty() && (!owners.is_empty() || !feature.is_empty()))
+            if modules.len() > 1
+                || (!feature.is_empty()
+                    && (scope.rows.len() != 1 || owners.len() != 1 || modules.is_empty()))
             {
                 self.plan.question(
                     "missing_owner",
@@ -516,22 +695,32 @@ impl Compiler {
         Ok(generated)
     }
 
-    fn build_logic(&mut self, prefix: &str, plugins: BTreeMap<String, String>) -> Result<bool> {
+    fn build_logic(
+        &mut self,
+        prefix: &str,
+        app: &Android,
+        plugins: BTreeMap<String, String>,
+    ) -> Result<bool> {
         let logic = format!("{prefix}android/build-logic");
         let skeleton = [
             (
                 format!("{logic}/settings.gradle.kts"),
+                LOGIC_SETTINGS,
                 "include(\":convention\")\n",
             ),
             (
                 format!("{logic}/convention/build.gradle.kts"),
+                CONVENTION_BUILD,
                 "plugins {\n    `kotlin-dsl`\n}\n\nrepositories {\n    gradlePluginPortal()\n    mavenCentral()\n}\n",
             ),
         ];
         let mut shared = Vec::new();
-        for (path, text) in skeleton {
+        for (path, text, previous) in skeleton {
             let existing = self.existing(&path)?;
-            if existing.as_ref().is_some_and(|s| s != text) {
+            if existing
+                .as_ref()
+                .is_some_and(|s| s != text && s != previous)
+            {
                 self.plan.question(
                     "plugin",
                     &path,
@@ -544,6 +733,15 @@ impl Compiler {
             }
             shared.push((path, text, existing));
         }
+        let versions = catalog(&self.metadata(ANDROID_BUILD)?)?;
+        let catalog_path = format!("{prefix}android/gradle/libs.versions.toml");
+        if !self.seed(&catalog_path, ARBITER, versions, &[ANDROID_BUILD.into()])? {
+            self.plan.question(
+                "plugin",
+                &catalog_path,
+                "Reconcile the existing version catalog with the convention dependencies",
+            );
+        }
         for (path, text, existing) in shared {
             self.propose(
                 &path,
@@ -553,37 +751,81 @@ impl Compiler {
                 [REGISTRY.into()],
             )?;
         }
-        // Gradle registers precompiled script plugins by file name. Each
-        // target can add its own conventions without rewriting the other.
+
+        let root = format!("{logic}/convention/src/main/kotlin");
+        let mut classes = BTreeSet::new();
         for (id, owner) in plugins {
-            let (package, source) = if owner == "kotlin-app" {
-                ("app", APP_MODULES)
+            let (package, source, script, class) = if owner == "kotlin-app" {
+                (
+                    "app",
+                    APP_MODULES,
+                    FEATURE_PLUGIN.replace("{project_package}", &app.package),
+                    None,
+                )
             } else {
-                ("sdk", SDK_SETUP)
+                let kind = id.rsplit('.').next().unwrap();
+                let (script, class) = app.sdk_script(kind)?;
+                ("sdk", SDK_SETUP, script, Some(class))
             };
-            let path = format!("{logic}/convention/src/main/kotlin/{package}/{id}.gradle.kts");
-            if self.seed(
+            let path = format!("{root}/{package}/{id}.gradle.kts");
+            let existing = self.existing(&path)?;
+            // Upgrade the exact generated placeholder, preserving local scripts.
+            let content = if let Some(old) = &existing
+                && old != &script
+                && old != "plugins {\n    base\n}\n"
+            {
+                self.plan
+                    .warn("existing_file", &path, "Preserving existing implementation");
+                old.clone()
+            } else {
+                if let Some(class) = class {
+                    classes.insert("SdkCatalog.kt".to_owned());
+                    if id.ends_with(".android") {
+                        classes.insert("RobolectricTestHome.kt".to_owned());
+                    }
+                    if id.ends_with(".firewall") {
+                        self.seed(
+                            &format!("{prefix}android/sdk/dependency-owners.toml"),
+                            &owner,
+                            DEPENDENCY_OWNERS.into(),
+                            &[SDK_SETUP.into()],
+                        )?;
+                    }
+                    classes.insert(class);
+                }
+                script
+            };
+            self.propose(
                 &path,
                 &owner,
-                "plugins {\n    base\n}\n".into(),
-                &[REGISTRY.into(), PROJECT.into(), source.into()],
-            )? {
-                let action = if owner == "kotlin-app" {
-                    "apply the Android library, Kotlin and Compose plugins"
-                } else if id.ends_with(".jvm") {
-                    "apply the Kotlin/JVM plugin and configure the toolchain"
-                } else if id.ends_with(".android") {
-                    "configure the Android library plugin and Kotlin compilation"
-                } else if id.ends_with(".publishing") {
-                    "configure maven-publish and public ABI validation"
-                } else {
-                    "register the firewall checks checkDependencyOwners and checkLayerEdges"
-                };
-                self.plan.warn(
-                    "incomplete_plugin",
-                    &path,
-                    &format!("{id} only applies Gradle base. To finish the convention, {action}."),
-                );
+                existing.as_deref(),
+                content,
+                [REGISTRY.into(), PROJECT.into(), source.into()],
+            )?;
+        }
+        if !classes.is_empty() {
+            let templates = self.metadata(SDK_CONVENTIONS)?;
+            let example = templates
+                .get("examples")
+                .map_or("", |e| field(e, "output_example"));
+            let developer = self.optional_metadata(DEVELOPER)?;
+            let team = developer
+                .as_ref()
+                .and_then(|d| d.get("developer"))
+                .map(|d| field(d, "team"))
+                .filter(|s| {
+                    !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || " ._-".contains(c))
+                })
+                .unwrap_or(&app.name);
+            for template in classes {
+                let file = template.replace("{Project}", &pascal(&app.name));
+                let source = sdk_class(example, &template, app, team)?;
+                self.seed(
+                    &format!("{root}/sdk/{file}"),
+                    "kotlin-sdk",
+                    source,
+                    &[SDK_CONVENTIONS.into(), PROJECT.into(), DEVELOPER.into()],
+                )?;
             }
         }
         Ok(true)
@@ -683,16 +925,32 @@ impl Compiler {
             feature
         };
         self.plan.scope = json!({"kind":scope,"target":target,"name":name,"feature":(!feature.is_empty()).then_some(feature)});
-        if !feature.is_empty() && !features.eligible(feature) {
+        // Shared contracts have no module of their own. Apply the same
+        // phase gate before dispatching to any target, including the arbiter.
+        let mut contributors = self
+            .graph
+            .scope
+            .modules
+            .iter()
+            .filter(|m| m.features.iter().any(|id| id == feature))
+            .peekable();
+        let deferred =
+            contributors.peek().is_some() && !contributors.any(|m| features.module_eligible(m));
+        if !feature.is_empty() && (!features.eligible(feature) || deferred) {
             self.plan.warn(
                 "out_of_phase",
-                FEATURES,
+                if features.eligible(feature) {
+                    PRODUCT
+                } else {
+                    FEATURES
+                },
                 &format!("{feature} is outside the active phase"),
             );
             return self.plan.finish();
         }
         let mut settings = BTreeSet::new();
         let mut plugins = BTreeMap::new();
+        let mut android_project = None;
         for t in targets {
             check_cancelled()?;
             let mut members = BTreeSet::new();
@@ -874,6 +1132,9 @@ impl Compiler {
                         }
                     }
                 }
+                if android.is_some() {
+                    android_project = android;
+                }
             }
             if !members.is_empty() {
                 let dest = format!("{prefix}{root}/Cargo.toml");
@@ -885,13 +1146,22 @@ impl Compiler {
                 self.propose(&dest, &t, old.as_deref(), content, [REGISTRY.into()])?;
             }
         }
-        if !settings.is_empty() {
+        if !settings.is_empty()
+            && let Some(app) = android_project
+        {
             let dest = format!("{prefix}android/settings.gradle.kts");
             let old = self.existing(&dest)?;
             let mut content = old.clone().unwrap_or_default();
-            let include = self
-                .build_logic(&prefix, plugins)?
-                .then(|| "includeBuild(\"build-logic\")".to_owned());
+            let include = if self.build_logic(&prefix, &app, plugins)? {
+                if !content.contains("pluginManagement")
+                    && !content.contains("dependencyResolutionManagement")
+                {
+                    content.insert_str(0, GRADLE_SETTINGS);
+                }
+                Some("includeBuild(\"build-logic\")".to_owned())
+            } else {
+                None
+            };
             for line in include
                 .into_iter()
                 .chain(settings.into_iter().map(|id| format!("include(\"{id}\")")))

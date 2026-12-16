@@ -1,5 +1,6 @@
 use super::*;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::sync::LazyLock;
 use symbols::Symbol;
@@ -237,7 +238,6 @@ impl Compiler {
                         continue;
                     }
                     let raw = &text[symbol.docs..symbol.doc_end];
-                    let doc = comment_body(raw, lang);
                     let matched = candidates
                         .get(&(owner, symbol.kind.as_str()))
                         .and_then(|v| closest(v, &path));
@@ -252,11 +252,12 @@ impl Compiler {
                     } else {
                         None
                     };
+                    let parsed = Comment::read(raw, lang, schema, &symbol);
+                    let doc = parsed.body;
                     local.symbols += 1;
                     if !doc.trim().is_empty() {
                         local.documented += 1;
                     }
-                    let parsed = Comment::read(doc, lang, schema, &symbol);
                     let mut issues = parsed.audit(&symbol, schema);
                     local.drift += issues.len();
                     for (code, detail) in &issues {
@@ -294,9 +295,8 @@ impl Compiler {
                             parsed.render(&symbol, schema, lang, indent, raw)?
                         };
                         if rendered != raw {
-                            issues =
-                                Comment::read(comment_body(&rendered, lang), lang, schema, &symbol)
-                                    .audit(&symbol, schema);
+                            issues = Comment::read(&rendered, lang, schema, &symbol)
+                                .audit(&symbol, schema);
                         }
                         self.budget.charge(rendered.len() + path.len())?;
                         renderings.push(json!({"path":path,"symbol":symbol.name,"line":symbol.line,"comment":rendered}));
@@ -448,8 +448,9 @@ fn placeholder(value: &str) -> bool {
     static BLANK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?im)(?:^|:\s*|-\s*|^\w+\s+)\[[^\[\]\n]*\][.!]?\s*$|\[\s*(?:description|error conditions|fill)\s*\]|\{[\w.-]+(?: [\w.-]+)*\}").unwrap()
     });
-    static ROUTE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)`(?:[a-z]+[ \t]+)?(?:https?://|/)[^\s`]*`").unwrap());
+    static ROUTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)`(?:[a-z]+[ \t]+)?(?:https?://|/)[^\s`]*`|\b(?:GET|HEAD|POST|PUT|PATCH|DELETE|CONNECT|OPTIONS|TRACE)[ \t]+/[^\s`),]*").unwrap()
+    });
     ROUTE.split(value.trim()).any(|text| BLANK.is_match(text))
 }
 
@@ -526,21 +527,6 @@ impl Section {
     }
 }
 
-// Python replacement spans include the literal delimiters. Only the literal's
-// contents belong to the documentation read by the schema and the caller.
-fn comment_body<'a>(raw: &'a str, lang: &str) -> &'a str {
-    if lang != "python" {
-        return raw;
-    }
-    let text = raw.trim().trim_start_matches(['u', 'U', 'r', 'R']);
-    for q in ["\"\"\"", "'''", "\"", "'"] {
-        if let Some(body) = text.strip_prefix(q).and_then(|s| s.strip_suffix(q)) {
-            return body;
-        }
-    }
-    text
-}
-
 #[derive(Default)]
 struct Part {
     label: String,
@@ -562,6 +548,8 @@ impl Part {
 
 #[derive(Default)]
 struct Comment<'a> {
+    body: &'a str,
+    python_literal: Option<(&'a str, &'static str)>,
     lines: Vec<&'a str>,
     parts: BTreeMap<String, Part>,
     params: BTreeMap<String, Vec<usize>>,
@@ -663,11 +651,42 @@ fn section_heading(label: &str, schema: Option<&Schema>, top_level: bool) -> boo
 }
 
 impl<'a> Comment<'a> {
-    fn read(doc: &'a str, lang: &str, schema: Option<&Schema>, symbol: &Symbol) -> Self {
-        let mut result = Self::default();
+    // Keep the Python delimiters for repair, but expose only the contents to
+    // the schema and the caller. A repaired single-line literal may grow.
+    fn from_raw(raw: &'a str, lang: &str) -> Self {
+        if lang != "python" {
+            return Self {
+                body: raw,
+                ..Self::default()
+            };
+        }
+        let raw = raw.trim();
+        let literal = raw.strip_prefix(['r', 'R', 'u', 'U']).unwrap_or(raw);
+        let prefix = &raw[..raw.len() - literal.len()];
+        let quote = if literal.starts_with('\'') {
+            "'''"
+        } else {
+            "\"\"\""
+        };
+        let body = [quote, &quote[..1]]
+            .into_iter()
+            .find_map(|q| literal.strip_prefix(q)?.strip_suffix(q))
+            .unwrap_or(literal);
+        Self {
+            body,
+            python_literal: Some((prefix, quote)),
+            ..Self::default()
+        }
+    }
+
+    fn read(raw: &'a str, lang: &str, schema: Option<&Schema>, symbol: &Symbol) -> Self {
+        let mut result = Self::from_raw(raw, lang);
+        let doc = result.body;
         let mut current = String::new();
         let mut section_indent = 0;
         let mut entry_indent = None;
+        let mut bare_parameters = false;
+        let mut bare_candidates = BTreeMap::<String, Vec<usize>>::new();
         let mut active_param = None;
         let mut fenced = false;
         let block = lang != "python" && doc.trim_start().starts_with("/*");
@@ -750,22 +769,32 @@ impl<'a> Comment<'a> {
             let part = result.parts.get_mut(&current).unwrap();
             part.last = index;
             if !continuation {
-                // Within a list, disambiguate a bare flush-left "name:" from
-                // continuation prose such as "note:" using the declaration.
+                // A bare key can also introduce prose. Infer a bare list from
+                // declared parameters, never from a line becoming first after
+                // the previous repair removed a bulleted entry.
                 let marked = list_item(value).is_some();
                 active_param = None;
                 if !fenced
                     && matches!(current.as_str(), "parameters" | "output parameters")
                     && let Some((name, _)) = parameter_entry(value, tagged)
-                    && (tagged
-                        || marked
-                        || value.starts_with('`')
-                        || indent > section_indent
-                        || entry_indent.is_none()
-                        || symbol.parameters.iter().any(|p| p == name))
                 {
-                    active_param = Some(result.params.entry(name.into()).or_default());
-                    entry_indent = Some(indent);
+                    let bare =
+                        !tagged && !marked && !value.starts_with('`') && indent <= section_indent;
+                    if !bare || symbol.parameters.iter().any(|p| p == name) {
+                        active_param = Some(result.params.entry(name.into()).or_default());
+                        entry_indent = Some(indent);
+                        bare_parameters |= bare;
+                    } else if value[name.len()..]
+                        .strip_prefix(':')
+                        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+                        && !matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "note" | "notes" | "warning" | "example" | "tip"
+                        )
+                    {
+                        active_param = Some(bare_candidates.entry(name.into()).or_default());
+                        entry_indent = Some(indent);
+                    }
                 } else if !fenced && marked {
                     entry_indent = Some(indent);
                 }
@@ -782,11 +811,32 @@ impl<'a> Comment<'a> {
                 part.text.push_str(value);
             }
         }
+        if bare_parameters {
+            for (name, indices) in bare_candidates {
+                result.params.entry(name).or_default().extend(indices);
+            }
+        }
         result
     }
 
     fn value(&self, key: &str) -> &str {
         self.parts.get(key).map_or("", |p| p.text.as_str())
+    }
+
+    // Compare and insert the same source spelling. Python will decode these
+    // escapes when it reads the docstring, leaving the annotation intact.
+    fn type_text<'t>(&self, ty: &'t str) -> Cow<'t, str> {
+        let mut value = Cow::Borrowed(ty);
+        if let Some((prefix, quote)) = self.python_literal {
+            if !prefix.eq_ignore_ascii_case("r") && ty.contains('\\') {
+                value = Cow::Owned(ty.replace('\\', "\\\\"));
+            }
+            if ty.contains(quote) {
+                let delimiter = &quote[..1];
+                value = Cow::Owned(value.replace(delimiter, &format!("\\{delimiter}")));
+            }
+        }
+        value
     }
 
     fn audit(&self, s: &Symbol, schema: Option<&Schema>) -> Vec<(&'static str, String)> {
@@ -842,12 +892,19 @@ impl<'a> Comment<'a> {
                     .parts
                     .get("returns")
                     .and_then(Part::documented_type)
-                    .is_some_and(|ty| ret != Some(ty))
+                    .is_some_and(|ty| ret.map(|t| self.type_text(t)).as_deref() != Some(ty))
             {
                 issues.push(("return_drift", ret.unwrap_or("None").into()));
             }
+            // Doxygen @retval describes status codes returned by a non-void
+            // function, independent of exception or Result-based failures.
+            let status_codes = ret.is_some()
+                && self
+                    .parts
+                    .get("errors")
+                    .is_some_and(|part| self.lines[part.first].trim_start().starts_with("@retval"));
             if (errors && absent(self.value("errors")) && absent(self.value("error handling")))
-                || (!errors && !absent(self.value("errors")))
+                || (!errors && !status_codes && !absent(self.value("errors")))
             {
                 issues.push(("error_drift", "error conditions".into()));
             }
@@ -920,7 +977,7 @@ impl<'a> Comment<'a> {
                             }
                         }
                     }
-                    let missing = s
+                    let mut missing = s
                         .parameters
                         .iter()
                         .filter(|n| !self.params.contains_key(*n))
@@ -932,7 +989,8 @@ impl<'a> Comment<'a> {
                             } else {
                                 format!("- `{n}`: [description]")
                             }
-                        });
+                        })
+                        .peekable();
                     if tagged {
                         insert.extend(missing);
                     } else if let Some(part) = existing
@@ -944,14 +1002,14 @@ impl<'a> Comment<'a> {
                         insert.extend(missing);
                     } else if s.parameters.is_empty() {
                         append.push(format!("{label}: None"));
-                    } else {
+                    } else if missing.peek().is_some() {
                         append.push(format!("{label}:"));
                         append.extend(missing);
                     }
                 }
                 "returns" | "errors" if callable(s) => {
                     let value = if key == "returns" {
-                        ret.map_or_else(|| "None".into(), |ty| format!("`{ty}`"))
+                        ret.map_or_else(|| "None".into(), |ty| format!("`{}`", self.type_text(ty)))
                     } else if errors {
                         "[error conditions]".into()
                     } else {
@@ -988,18 +1046,7 @@ impl<'a> Comment<'a> {
         if lines == self.lines {
             return Ok(raw.into());
         }
-        if lang == "python" {
-            let prefix = raw
-                .strip_prefix(['r', 'R', 'u', 'U'])
-                .map_or("", |_| &raw[..1]);
-            let quote = if raw
-                .trim_start_matches(['r', 'R', 'u', 'U'])
-                .starts_with('\'')
-            {
-                "'''"
-            } else {
-                "\"\"\""
-            };
+        if let Some((prefix, quote)) = self.python_literal {
             let mut out = if raw.is_empty() {
                 indent.to_owned()
             } else {

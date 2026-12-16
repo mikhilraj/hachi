@@ -159,6 +159,89 @@ fn wrapped_declarations_keep_their_names_and_parameters() {
 }
 
 #[test]
+fn arrow_types_can_wrap_before_the_result_or_inside_parameters() {
+    let tmp = workflow_repo();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    write_file(
+        &tmp.path().join("loan.ts"),
+        r#"export const wrapped: (n: number) =>
+    number = n => n * 2;
+export const twice: (
+    value: number
+) => number = actual => actual * 2;
+const obj = {
+    id: 1
+}
+const after = (x: string): string => x;
+"#,
+    );
+    let symbols = inspect(&mut session, "loan.ts");
+    assert_eq!(symbols.as_array().unwrap().len(), 3, "{symbols}");
+    for (i, (name, param, ty)) in [
+        ("wrapped", "n", "number"),
+        ("twice", "actual", "number"),
+        ("after", "x", "string"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(symbols[i]["name"], *name);
+        assert_eq!(symbols[i]["parameters"], json!([param]));
+        assert_eq!(symbols[i]["return_type"], *ty);
+    }
+    session.finish();
+}
+
+#[test]
+fn literal_union_returns_continue_across_lines() {
+    let tmp = workflow_repo();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    write_file(
+        &tmp.path().join("loan.ts"),
+        r#"export function state(): "open" |
+    "closed" { return "open"; }
+const current: () => "open"
+    | "closed" = () => "closed";
+const next = (): "open" | // includes past loans
+    "closed" => "open";
+"#,
+    );
+    let symbols = inspect(&mut session, "loan.ts");
+    assert_eq!(symbols.as_array().unwrap().len(), 3, "{symbols}");
+    for symbol in symbols.as_array().unwrap() {
+        assert_eq!(symbol["return_type"], r#""open" | "closed""#);
+    }
+    session.finish();
+}
+
+#[test]
+fn native_function_declarations_start_on_the_return_type_line() {
+    let tmp = workflow_repo();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    write_file(
+        &tmp.path().join("loan.h"),
+        "/** Find peaks. */\nLOANS_NATIVE_NODISCARD loans_native_status_t\nloans_native_scan_peaks(void *state, loans_native_i16_span_t input,\n                        loans_native_f32_span_t *out);\n",
+    );
+    let symbols = inspect(&mut session, "loan.h");
+    assert_eq!(symbols.as_array().unwrap().len(), 1, "{symbols}");
+    assert_eq!(symbols[0]["name"], "loans_native_scan_peaks");
+    assert_eq!(symbols[0]["line"], 2);
+    assert_eq!(symbols[0]["comment"], "/** Find peaks. */\n");
+    assert_eq!(symbols[0]["parameters"], json!(["state", "input", "out"]));
+    assert_eq!(
+        symbols[0]["return_type"],
+        "LOANS_NATIVE_NODISCARD loans_native_status_t"
+    );
+    session.finish();
+}
+
+#[test]
 fn swift_constraints_are_excluded_from_typed_throws_results() {
     let tmp = workflow_repo();
     let repo = tmp.path();

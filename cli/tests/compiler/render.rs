@@ -59,6 +59,63 @@ fn descriptive_rust_metadata_does_not_generate_source() {
 }
 
 #[test]
+fn incompatible_rust_declarations_produce_actionable_diagnostics() {
+    let templates = [
+        (
+            "rust-backend",
+            "rust/modules/_template/presentation/responses/responses.toml",
+        ),
+        ("desktop", "rust/modules/_template/app/window_and_tray.toml"),
+        ("desktop", "rust/modules/_template/platform/keyring.toml"),
+    ];
+    let tmp = template_repo(&templates);
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    for ((target, template), problem) in templates.into_iter().zip([
+        "undeclared generic parameter T",
+        "duplicate method build",
+        "prevents use of dyn KeyStore",
+    ]) {
+        let result = session.call(
+            "hachi_render_artifact",
+            json!({"target":target,"template_path":template,"mode":"stub","output_path":"lib.rs",
+                "substitutions":{"ResponseType":"Api"}}),
+        );
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        assert!(tool_text(&result).contains(problem), "{result}");
+    }
+    session.finish();
+}
+
+#[test]
+fn complete_rust_body_is_checked_after_substitution() {
+    let tmp = workflow_repo();
+    write_file(
+        &tmp.path()
+            .join(".code-generation-config/stack/rust-backend/code-structures/loan.toml"),
+        "[template]\nbody='pub fn loan() { {body} }'\n",
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    let mut args = json!({"target":"rust-backend","template_path":"loan.toml","mode":"complete","output_path":"loan.rs"});
+    let plan = tool_payload(&session.call("hachi_render_artifact", args.clone()));
+    assert_eq!(plan["next_questions"][0]["prompt"], "body");
+    args["substitutions"] = json!({"body":"let x = ;"});
+    let result = session.call("hachi_render_artifact", args.clone());
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    assert!(
+        tool_text(&result).contains("invalid assembled file"),
+        "{result}"
+    );
+    args["substitutions"]["body"] = json!("todo!()");
+    let plan = preview(&mut session, tmp.path(), "hachi_render_artifact", args);
+    assert_eq!(plan["next_questions"], json!([]));
+    session.finish();
+}
+
+#[test]
 fn collection_stub_compiles_with_an_opaque_iterator() {
     let template = "rust/modules/_template/domain/models/types/collections.toml";
     let tmp = template_repo(&[("rust-backend", template)]);
@@ -94,6 +151,95 @@ fn collection_stub_compiles_with_an_opaque_iterator() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    session.finish();
+}
+
+#[test]
+fn kotlin_when_stubs_provide_an_exhaustive_branch() {
+    let template = "kotlin/modules/_template/api/errors.toml";
+    let tmp = template_repo(&[("kotlin-sdk", template)]);
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    let plan = preview(
+        &mut session,
+        tmp.path(),
+        "hachi_render_artifact",
+        json!({"target":"kotlin-sdk","template_path":template,"mode":"stub","output_path":"Errors.kt",
+            "substitutions":{"sdk_version":"1","CODE":"INVALID_INPUT","Variant":"InvalidInput",
+                "Project":"Library","PayloadType":"String","payload":"detail","retryable":"false",
+                "NoPayloadVariant":"Unavailable"}}),
+    );
+    assert_eq!(plan["next_questions"], json!([]));
+    let content = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        content.contains("when (this) { else -> TODO() }"),
+        "{content}"
+    );
+    session.finish();
+}
+
+#[test]
+fn kotlin_enum_entries_require_distinct_answers() {
+    let template = "kotlin/modules/_template/domain/models/types/enums.toml";
+    let tmp = template_repo(&[("kotlin-sdk", template)]);
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    for mode in ["stub", "complete"] {
+        let mut args = json!({"target":"kotlin-sdk","template_path":template,"mode":mode,"output_path":"LoanStatus.kt",
+            "substitutions":{"Type":"LoanStatus","ENTRY":"ACTIVE","body":"return UNKNOWN"}});
+        let plan = tool_payload(&session.call("hachi_render_artifact", args.clone()));
+        assert_eq!(plan["next_questions"][0]["prompt"], "ENTRY_2");
+        for duplicate in ["ACTIVE", "UNKNOWN"] {
+            args["substitutions"]["ENTRY_2"] = json!(duplicate);
+            let result = session.call("hachi_render_artifact", args.clone());
+            assert_eq!(result["result"]["isError"], true, "{result}");
+            assert!(
+                tool_text(&result).contains("duplicate Kotlin enum entry"),
+                "{result}"
+            );
+        }
+        args["substitutions"]["ENTRY_2"] = json!("CLOSED");
+        let plan = preview(&mut session, tmp.path(), "hachi_render_artifact", args);
+        assert_eq!(plan["next_questions"], json!([]));
+        let content = plan["operations"][0]["content"].as_str().unwrap();
+        assert!(
+            content.contains("ACTIVE,\n    CLOSED,\n    UNKNOWN,"),
+            "{content}"
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn route_search_strings_are_literal_even_with_matching_substitutions() {
+    let template = "typescript/api-client/_template/testing.toml";
+    let tmp = template_repo(&[("react-web", template)]);
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    for values in [
+        json!({"project":"library"}),
+        json!({"project":"library","loan_id":"42"}),
+    ] {
+        let plan = preview(
+            &mut session,
+            tmp.path(),
+            "hachi_render_artifact",
+            json!({"target":"react-web","template_path":template,"mode":"complete","output_path":"loanHandlers.ts","substitutions":values}),
+        );
+        assert_eq!(plan["next_questions"], json!([]));
+        let content = plan["operations"][0]["content"].as_str().unwrap();
+        assert!(content.contains("@library/generated-types"));
+        assert_eq!(
+            content
+                .matches(r#".replace("{loan_id}", ":loan_id")"#)
+                .count(),
+            2,
+            "{content}"
+        );
+    }
     session.finish();
 }
 
