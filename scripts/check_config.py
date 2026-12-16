@@ -8427,43 +8427,68 @@ class _DeclTsBindings:
 
 # Share the recognised names with the lexical fallback for incomplete fragments.
 _DECL_PYTHON_ALIAS_FACTORIES = ("NewType", "Literal", "Annotated")
-_DECL_PYTHON_GENERICS = (
-    "dict list set tuple frozenset type Union Optional Callable Sequence Mapping Iterable Iterator "
+_DECL_PYTHON_BUILTIN_GENERICS = "dict list set tuple frozenset type".split()
+_DECL_PYTHON_GENERICS = _DECL_PYTHON_BUILTIN_GENERICS + (
+    "Dict List Set Tuple FrozenSet Union Optional Callable Sequence Mapping Iterable Iterator "
     "ClassVar Final Awaitable Coroutine Generator AsyncIterator AsyncIterable Type Generic Protocol "
     "NamedTuple TypedDict Deque DefaultDict Counter OrderedDict ChainMap"
 ).split()
-_DECL_PYTHON_TYPE_ARGS = "int str bytes bool float complex object list dict set tuple frozenset type".split()
+_DECL_PYTHON_TYPE_ARGS = "int str bytes bool float complex object".split() + _DECL_PYTHON_BUILTIN_GENERICS
 _DECL_PYTHON_IMPLICIT_ALIASES = (
     rf"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:{'|'.join(_DECL_PYTHON_ALIAS_FACTORIES)})\s*[\[(]",
     rf"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:{'|'.join(_DECL_PYTHON_GENERICS)})\s*\[",
     r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*"
     r"(?!(?:Literal|Annotated)\s*\[)[A-Z]\w*\s*"
-    rf"\[\s*(?:[A-Z]\w*|{'|'.join(_DECL_PYTHON_TYPE_ARGS)}|None\b|\.\.\.|['\"]\s*[A-Z]\w*)",
+    rf"\[\s*(?:[A-Z]\w*|{'|'.join(_DECL_PYTHON_TYPE_ARGS)}|None\b|\.\.\.)",
 )
 
 
-def _decl_python_implicit_alias(value):
+def _decl_python_implicit_alias(value, scope=None, *, operand=False):
+    if isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr):
+        types = [part for part in (value.left, value.right)
+                 if not (isinstance(part, ast.Constant) and part.value is None)]
+        return bool(types) and all(_decl_python_implicit_alias(part, scope, operand=True) for part in types)
     if isinstance(value, ast.Call):
         return isinstance(value.func, ast.Name) and value.func.id in _DECL_PYTHON_ALIAS_FACTORIES
-    if not isinstance(value, ast.Subscript) or not isinstance(value.value, ast.Name):
+    if operand and isinstance(value, ast.Attribute):
+        return value.attr[0].isupper()
+    base = value.value if isinstance(value, ast.Subscript) else value
+    if not isinstance(base, ast.Name):
         return False
-    name = value.value.id
+    name = base.id
+    # Use the binding at this assignment, before any later rebinding.
+    if scope and (name in scope.iterables or isinstance(scope.origins.get(name), (ast.Constant, ast.Tuple))):
+        return False
+    if isinstance(value, ast.Name):
+        return operand and (name[0].isupper() or name in _DECL_PYTHON_TYPE_ARGS)
+    args = value.slice.elts if isinstance(value.slice, ast.Tuple) else [value.slice]
+    # Literal values and Annotated metadata are not forward references.
+    if name == "Literal":
+        return True
+    for arg in args[:1] if name == "Annotated" else args:
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            if name not in _DECL_PYTHON_GENERICS and name != "Annotated":
+                return False
+            try:
+                ref = ast.parse(arg.value.strip(), mode="eval").body
+            except (SyntaxError, ValueError, RecursionError):
+                return False
+            if isinstance(ref, ast.Name) or (isinstance(ref, ast.Constant) and ref.value is None):
+                continue
+            if not _decl_python_implicit_alias(ref, scope, operand=True):
+                return False
     if name in _DECL_PYTHON_GENERICS or name in _DECL_PYTHON_ALIAS_FACTORIES:
         return True
     if not name[0].isupper():
         return False
     # A user-defined generic must start with a type argument. Catalog[0]
     # and Table["k"] are ordinary value lookups.
-    arg = value.slice
-    if isinstance(arg, ast.Tuple) and arg.elts:
-        arg = arg.elts[0]
+    arg = args[0] if args else None
     while isinstance(arg, (ast.Subscript, ast.Attribute, ast.BinOp)):
         arg = arg.left if isinstance(arg, ast.BinOp) else arg.value
     if isinstance(arg, ast.Name):
         return arg.id[0].isupper() or arg.id in _DECL_PYTHON_TYPE_ARGS
-    return isinstance(arg, ast.Constant) and (
-        arg.value is None or arg.value is Ellipsis
-        or (isinstance(arg.value, str) and arg.value.lstrip()[:1].isupper()))
+    return isinstance(arg, ast.Constant) and (arg.value is None or arg.value is Ellipsis)
 
 
 def _decl_parse(code, lang, *, file="", python=None):
@@ -10002,13 +10027,8 @@ class _DeclPythonUses(ast.NodeVisitor):
         except (SyntaxError, ValueError, RecursionError):
             return None
         visitor = cls(allowed)
+        visitor.module_assignments = {node for node in tree.body if isinstance(node, ast.Assign)}
         visitor.resolve(tree.body)
-        # Keep the inventory and the order check on the same module aliases.
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and _decl_python_implicit_alias(node.value):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        visitor.declare(target.id, "type")
         return visitor
 
     def __init__(self, allowed):
@@ -10370,6 +10390,10 @@ class _DeclPythonUses(ast.NodeVisitor):
         return result
 
     def visit_Assign(self, node):
+        if node in self.module_assignments and _decl_python_implicit_alias(node.value, self.module):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    self.declare(target.id, "type")
         yield from self.assign(node.targets, node.value)
 
     def visit_Dict(self, node):
@@ -10463,7 +10487,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         # Generic aliases may also appear on the RHS of plain assignments.
         name = node.value.id if isinstance(node.value, ast.Name) else getattr(node.value, "attr", "")
         if not self.context and isinstance(node.ctx, ast.Load) and (
-                name[:1].isupper() or name in ("list", "tuple", "dict", "set")):
+                name[:1].isupper() or name in _DECL_PYTHON_BUILTIN_GENERICS):
             yield from self.visit(node.value)
             yield from self.annotation(node.slice)
         else:
@@ -10520,6 +10544,25 @@ class _DeclPythonUses(ast.NodeVisitor):
             if not owner and isinstance(value, ast.Call) and isinstance(getattr(builtins, name.id, None), type):
                 return value
 
+    def call_target(self, func):
+        """Resolve a direct function or builtin before evaluating the arguments."""
+        base = func.value if isinstance(func, ast.Subscript) else func
+        if not isinstance(base, ast.Name):
+            return None, None
+        name = base.id
+        owner, at = self.owner(name, (base.lineno, base.col_offset))
+        if owner and owner.bound(name, at):
+            origin = owner.origins.get(name)
+            if not isinstance(origin, str) or not origin.startswith("builtins."):
+                return (owner.functions.get(name) if base is func else None), None
+            name = origin.removeprefix("builtins.")
+        elif owner and owner.kind != "module":
+            # A deleted function local still hides the builtin.
+            return None, None
+        if base is not func and name not in _DECL_PYTHON_BUILTIN_GENERICS:
+            return None, None
+        return None, name
+
     def list_receiver(self, receiver, collection):
         if collection:
             return collection.is_list
@@ -10536,10 +10579,7 @@ class _DeclPythonUses(ast.NodeVisitor):
             func = receiver.func
             if isinstance(func, ast.Attribute) and func.attr == "copy":
                 return self.list_receiver(func.value, self.named_iterable(func.value))
-            if isinstance(func, ast.Subscript) and isinstance(func.value, ast.Name) and func.value.id == "list":
-                func = func.value
-            return (isinstance(func, ast.Name) and func.id in ("list", "sorted")
-                    and not self.owner(func.id, (func.lineno, func.col_offset))[0])
+            return self.call_target(func)[1] in ("list", "sorted")
         return isinstance(receiver, (ast.List, ast.ListComp, ast.Attribute))
 
     def visit_FunctionDef(self, node):
@@ -10763,16 +10803,14 @@ class _DeclPythonUses(ast.NodeVisitor):
 
     def visit_Call(self, node):
         func = node.func
-        inner = consumer = mutation = None
+        inner, builtin = self.call_target(func)
+        consumer = mutation = None
+        if builtin in ("next", "list", "tuple", "set", "dict", "frozenset", "sum", "any", "all",
+                       "sorted", "min", "max", "bytes", "bytearray"):
+            consumer = builtin
+            if consumer in ("min", "max") and (len(node.args) != 1 or isinstance(node.args[0], ast.Starred)):
+                consumer = None
         if isinstance(func, ast.Name):
-            owner, at = self.owner(func.id, (func.lineno, func.col_offset))
-            if owner and owner.bound(func.id, at):
-                inner = owner.functions.get(func.id)
-            elif func.id in ("next", "list", "tuple", "set", "dict", "frozenset", "sum", "any", "all",
-                             "sorted", "min", "max", "bytes", "bytearray"):
-                consumer = func.id
-                if consumer in ("min", "max") and (len(node.args) != 1 or isinstance(node.args[0], ast.Starred)):
-                    consumer = None
             self.record(func, func.id, "ctor")
         elif isinstance(func, ast.Attribute):
             receiver = func.value

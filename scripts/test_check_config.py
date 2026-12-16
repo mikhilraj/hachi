@@ -341,6 +341,31 @@ del Later""", [])
                          "((sorted([]) + items) * 2)"):
             self.assert_consumption_order(f"items = []\n{receiver}.extend(defer())")
 
+    def test_parameterized_and_imported_consumers_run_generators_at_the_call(self):
+        for call in ("list[int]", "tuple[int, ...]", "set[int]", "frozenset[int]",
+                     "from builtins import list\nlist", "from builtins import sorted\nsorted",
+                     "from builtins import list as make_list\nmake_list",
+                     "from builtins import tuple as collect\ncollect[int, ...]"):
+            with self.subTest(call=call):
+                self.assert_consumption_order(f"{call}(defer())")
+                self.assert_factory(f"def defer(): global Factory; Factory = int; yield 1\n{call}(defer())", True)
+
+    def test_non_builtin_and_rebound_consumers_leave_generators_deferred(self):
+        for call in ("from custom import list\nlist", "from .builtins import sorted\nsorted",
+                     "from builtins import list as make_list\nmake_list = sink\nmake_list",
+                     "list = sink\nlist[int]"):
+            with self.subTest(call=call):
+                self.assert_factory(f"g = ((Factory := int) for _ in [1])\n{call}(g)", False)
+
+    def test_extend_after_deleting_a_builtin_shadow(self):
+        for name, receiver in (("sorted", "sorted([])"), ("list", "list()"), ("list", "list[int]()")):
+            with self.subTest(receiver=receiver):
+                prefix = f"{name} = 42\ndel {name}\n"
+                self.assert_consumption_order(f"{prefix}{receiver}.extend(defer())")
+                self.assert_factory(f"{prefix}{name} = sink\ng = ((Factory := int) for _ in [1])\n"
+                                    f"{receiver}.extend(g)", False)
+        self.assert_consumption_order("from builtins import list as make_list\nmake_list[int]().extend(defer())")
+
     def test_shadowed_sorted_does_not_imply_a_list_receiver(self):
         self.assert_factory("""class Sink:
     def extend(self, values): pass
@@ -390,6 +415,44 @@ sink = Sink()
                     declaration = f"Record = {alias}"
                     self.assert_findings(f"{prefix}{call}\n{declaration}", [("K1", "Record", context)])
                     self.assert_findings(f"{declaration}\n{prefix}{call}", [])
+
+    def test_union_aliases_require_type_operands(self):
+        consumer = "from schema import Record\ndef read(value: Record): pass"
+        for value, exported in (("list[int] | None", True), ("dict[str, int] | list[int]", True),
+                                ("None | list[int] | str", True), ("int | str", True),
+                                ("None | None", False), ("list[int] | 1", False), ("Code | None", False),
+                                ("list[int] + list[int]", False), ("{} | {}", False)):
+            with self.subTest(value=value):
+                provider = f"Code = 1\nRecord = {value}"
+                findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [] if exported else [("K1", "Record", "import")])
+
+    def test_value_lookups_do_not_export_type_aliases(self):
+        for provider, exported in (('Table = {"User ID": 1}; Record = Table["User ID"]', False),
+                                   ('Table = {"Code": 1}; Record = Table["Code"]', False),
+                                   ('Record = Table["Code"]', False), ('Record = list["User ID"]', False),
+                                   ("Table = {int: 1}; Record = Table[int]", False),
+                                   ("Optional = {int: 1}; Record = Optional[int]", False),
+                                   ("Table = {}; Record = Table[int]; Table = list", False),
+                                   ("Table = {}; Table = list; Record = Table[int]", True),
+                                   ('Record = list["Code"]', True), ('Record = Optional["list[int]"]', True),
+                                   ('Record = Annotated["Code", "User ID"]', True),
+                                   ('Record = tuple["code", "None"]', True),
+                                   ('Record = Literal["User ID"]', True), ("Record = Box[int]", True)):
+            for consumer, context in (("def read(value: Record): pass", "type"), ("Record()", "ctor")):
+                with self.subTest(provider=provider, consumer=consumer):
+                    findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [] if exported else [("K1", "Record", context)])
+
+    def test_eager_builtin_generic_arguments_require_an_earlier_declaration(self):
+        for name in ("type", "frozenset"):
+            with self.subTest(name=name):
+                use = f"Alias = {name}[Record]"
+                self.assert_findings(use, [("K1", "Record", "type")])
+                self.assert_findings(f"{use}\nRecord = list[int]", [("K1", "Record", "type")])
+                self.assert_findings(f"Record = list[int]\n{use}", [])
 
     def test_eager_type_references_respect_alias_order(self):
         for use, context in (("class Child(Record): pass", "base"), ("Alias = list[Record]", "type"),
