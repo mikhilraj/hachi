@@ -215,9 +215,9 @@ When generated paths differ, callable evidence must agree across the candidate e
 
 ### Static scope of check 19
 
-The scan covers the direct lexical bindings, single-pass effects and identifier or member calls
-exercised by its tests. It does not interpret Python or compile TypeScript. The following cases
-fall outside check 19's contract and belong to Python, `mypy` and `tsc` on generated code.
+The scan checks declarations, imports, static receivers and direct template conformance. It
+follows lexical bindings and the single-pass effects exercised by its tests. It does not
+interpret Python or compile TypeScript. The following cases fall outside its scope.
 
 - **Python execution and control flow.** Interleaved consumption of nested generators across
   statements, mutation of a collection during comprehension iteration, self-modifying global
@@ -231,13 +231,24 @@ fall outside check 19's contract and belong to Python, `mypy` and `tsc` on gener
   through `tuple`, `set`, `frozenset`, `sorted`, `bytes` or `bytearray`, first-class callable aliases
   (`run = fn; run()`) and alias chains wrapped in assignment expressions
   (`(Other := Record).__value__()`) are also outside scope.
+- **Python attributes and method calls.** The scan does not follow class attribute changes
+  through instances (`Cls.attr = value; inst.attr`) or recompute a function's effects when
+  class or instance attributes change between calls. It does not model unbound or alternate
+  builtin calls such as `list.append(xs, x)`, `list.clear(xs)`, `list.pop(xs)`, `dict.copy(d)`
+  or `{}.fromkeys(keys)`.
+- **Python collection sizes.** The scan does not track exact sizes or distinct key counts
+  across mutations or comprehensions. This includes counting keys after `del` on a dictionary
+  built with `dict.fromkeys()` and testing whether `.keys()`, `.values()` or `.items()` views
+  are empty. Do not rely on the scan to prove that a comprehension or generator binds a name
+  with `:=` or deletes a global through a call.
 - **TypeScript compiler analysis.** Angle-bracket assertions (`<T>x`, `[<const>"k"]`), type-level
   assertions or constraints (`as typeof X.y`, `satisfies T`), type applications in default exports
   (`export default Foo<T>`), and arbitrary chains of parenthesized or assertion-wrapped receivers.
 
-Run the target checks on the generated project as well. `tsc`, `kotlinc`, `rustc`, `swiftc`
-and `mypy` resolve the project's dependencies and check type compatibility, generic constraints
-and signatures. A green snippet scan alone cannot establish those properties.
+Run the target checks on the generated project as well. Check Python runtime effects with
+unit tests and Python types with `mypy` or `pyright`. The target compilers (`tsc`, `kotlinc`,
+`rustc`, `swiftc`) and type checkers resolve dependencies and check type compatibility, generic
+constraints and signatures. A green snippet scan alone cannot establish those properties.
 
 ## What the stack expects of `product/`
 
@@ -587,7 +598,8 @@ member access match the declaring template. Stack files are judged against the s
 only, never against an app's `product/`, so the result is the same in every app. In 0.5.x the findings
 known at release were recorded in a baseline file that only shrank; 0.6.0 cleared them and removed
 the record (see "Upgrading from 0.5.x"). Nothing in `config/` or `product/` changes.
-See [Static scope of check 19](#static-scope-of-check-19) for the limits of snippet analysis.
+See [Static scope of check 19](#static-scope-of-check-19) for the limits of lexical checks
+and the runtime and type checks to run on generated code.
 
 0.5.0 also settles the rule snippets whose members disagreed with their templates (S-62). The rules now
 show the templates' current shapes, and six templates gain the members their rules named: the Rust

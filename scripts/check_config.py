@@ -8434,6 +8434,7 @@ _DECL_PYTHON_GENERICS = _DECL_PYTHON_BUILTIN_GENERICS + (
     "NamedTuple TypedDict Deque DefaultDict Counter OrderedDict ChainMap"
 ).split()
 _DECL_PYTHON_TYPE_ARGS = "int str bytes bool float complex object".split() + _DECL_PYTHON_BUILTIN_GENERICS
+_DECL_PYTHON_VALUE_ORIGINS = (ast.Constant, ast.Tuple, ast.Call, ast.BinOp)
 _DECL_PYTHON_IMPLICIT_ALIASES = (
     rf"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:{'|'.join(_DECL_PYTHON_ALIAS_FACTORIES)})\s*[\[(]",
     rf"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:{'|'.join(_DECL_PYTHON_GENERICS)})\s*\[",
@@ -10294,11 +10295,11 @@ class _DeclPythonUses(ast.NodeVisitor):
         known = ()
         if not node.level and (root in sys.stdlib_module_names or root in self.allowed):
             known = _DECL_PYTHON_EXPORTS.get(module, ())
+        prefix = "." * node.level + (module + "." if module else "")
         for item in node.names:
             if item.name not in known:
                 self.record(item, item.name, "import")
-            origin = None if node.level else module + "." + item.name
-            self.bind(item.asname or item.name, item, origin)
+            self.bind(item.asname or item.name, item, prefix + item.name)
 
     def annotation(self, node, context="type"):
         if node:
@@ -10368,6 +10369,10 @@ class _DeclPythonUses(ast.NodeVisitor):
             return origin if isinstance(origin, _DeclPythonScope) else None, node.attr
         return None, ""
 
+    @staticmethod
+    def generic_base(node):
+        return node.value if isinstance(node, ast.Subscript) else node
+
     def implicit_alias(self, value, *, operand=False):
         if isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr):
             types = [part for part in (value.left, value.right)
@@ -10375,13 +10380,13 @@ class _DeclPythonUses(ast.NodeVisitor):
             return bool(types) and all(self.implicit_alias(part, operand=True) for part in types)
         if isinstance(value, ast.Call):
             return isinstance(value.func, ast.Name) and value.func.id in _DECL_PYTHON_ALIAS_FACTORIES
-        base = value.value if isinstance(value, ast.Subscript) else value
+        base = self.generic_base(value)
         scope, name = self.reference_binding(base)
         if not name:
             return False
         # Inspect the binding before the assignment or any later rebinding.
         origin = scope.origins.get(name) if scope else None
-        if scope and (name in scope.iterables or isinstance(origin, (ast.Constant, ast.Tuple, ast.Call))):
+        if scope and (name in scope.iterables or isinstance(origin, _DECL_PYTHON_VALUE_ORIGINS)):
             return False
         builtin = self.call_target(base)[1]
         if builtin in _DECL_PYTHON_TYPE_ARGS:
@@ -10411,6 +10416,13 @@ class _DeclPythonUses(ast.NodeVisitor):
         if isinstance(arg, ast.Constant):
             if isinstance(arg.value, str):
                 # A string key alone cannot establish that the base is a generic.
+                if not scope and isinstance(base, ast.Attribute):
+                    # An imported module has no local class suite for its members.
+                    root = base.value
+                    while isinstance(root, ast.Attribute):
+                        root = root.value
+                    owner, key = self.reference_binding(root)
+                    return bool(owner and isinstance(owner.origins.get(key), str))
                 return (isinstance(origin, (_DeclPythonScope, ast.Assign, ast.AnnAssign))
                         or (isinstance(origin, str) and "." in origin)
                         or bool(scope and name in scope.type_aliases))
@@ -10566,19 +10578,28 @@ class _DeclPythonUses(ast.NodeVisitor):
         # Preserve known non-list receivers through simple aliases and construction.
         if isinstance(value, (ast.Constant, ast.Tuple)):
             return value
-        name = value.func if isinstance(value, ast.Call) else value
-        owner, key = self.reference_binding(name)
+        if isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr):
+            if all(isinstance(self.non_list_origin(part), _DECL_PYTHON_VALUE_ORIGINS)
+                   for part in (value.left, value.right)):
+                return value
+            return None
+        base = self.generic_base(value.func) if isinstance(value, ast.Call) else value
+        owner, key = self.reference_binding(base)
         origin = owner.origins.get(key) if owner else None
         if isinstance(origin, (ast.AST, _DeclPythonScope)):
             return origin
+        if isinstance(value, (ast.Name, ast.Attribute)):
+            builtin = self.call_target(value)[1]
+            if builtin in _DECL_PYTHON_BUILTIN_GENERICS:
+                return "builtins." + builtin
         if isinstance(value, ast.Call):
-            builtin = self.call_target(name)[1]
+            builtin = self.call_target(value.func)[1]
             if builtin and builtin != "type" and isinstance(getattr(builtins, builtin, None), type):
                 return value
 
     def call_target(self, func):
         """Resolve a direct function or builtin before evaluating the arguments."""
-        base = func.value if isinstance(func, ast.Subscript) else func
+        base = self.generic_base(func)
         root = base.value if isinstance(base, ast.Attribute) else base
         if not isinstance(root, ast.Name):
             return None, None
@@ -10603,10 +10624,10 @@ class _DeclPythonUses(ast.NodeVisitor):
     def list_receiver(self, receiver, collection):
         if collection:
             return collection.is_list
-        if isinstance(receiver, ast.Name):
+        if isinstance(receiver, (ast.Name, ast.Attribute)):
             # A variable from an unknown factory may still hold a list.
-            owner, _ = self.owner(receiver.id, (receiver.lineno, receiver.col_offset))
-            return not owner or (not owner.origins.get(receiver.id) and receiver.id not in owner.functions)
+            owner, name = self.reference_binding(receiver)
+            return not owner or (not owner.origins.get(name) and name not in owner.functions)
         if isinstance(receiver, ast.Subscript) and isinstance(receiver.slice, ast.Slice):
             return self.list_receiver(receiver.value, self.named_iterable(receiver.value))
         if isinstance(receiver, ast.BinOp) and isinstance(receiver.op, (ast.Add, ast.Mult)):
@@ -10617,7 +10638,7 @@ class _DeclPythonUses(ast.NodeVisitor):
             if isinstance(func, ast.Attribute) and func.attr == "copy":
                 return self.list_receiver(func.value, self.named_iterable(func.value))
             return self.call_target(func)[1] in ("list", "sorted")
-        return isinstance(receiver, (ast.List, ast.ListComp, ast.Attribute))
+        return isinstance(receiver, (ast.List, ast.ListComp))
 
     def visit_FunctionDef(self, node):
         for decorator in getattr(node, "decorator_list", ()):
@@ -10858,14 +10879,15 @@ class _DeclPythonUses(ast.NodeVisitor):
             consumer = builtin
             if consumer in ("min", "max") and (len(node.args) != 1 or isinstance(node.args[0], ast.Starred)):
                 consumer = None
-        constructor = func.value if isinstance(func, ast.Subscript) else func
-        if isinstance(constructor, ast.Name):
-            self.record(constructor, constructor.id, "ctor")
-        elif isinstance(func, ast.Attribute):
-            receiver = func.value
-            base = receiver.value if isinstance(receiver, ast.Subscript) else receiver
+        callee = self.generic_base(func)
+        if isinstance(callee, ast.Name):
+            self.record(callee, callee.id, "ctor")
+        elif isinstance(callee, ast.Attribute):
+            base = self.generic_base(callee.value)
             if isinstance(base, ast.Name):
                 self.record(base, base.id, "receiver")
+        if isinstance(func, ast.Attribute):
+            receiver = func.value
             if func.attr == "fromkeys" and self.call_target(receiver)[1] == "dict":
                 consumer = "fromkeys"
             if self.running and func.attr in ("append", "insert", "extend", "clear", "pop", "popitem",

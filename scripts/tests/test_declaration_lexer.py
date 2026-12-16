@@ -2943,6 +2943,30 @@ Holder.build()"""
                 findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")
                 self.assertEqual(findings, [])
 
+    def test_python_quoted_arguments_on_imported_generics(self):
+        consumer = "from schema import Record\ndef read(value: Record): pass"
+        for setup, base in (
+            ("import collections", "collections.UserList"),
+            ("import example", "example.Box"),
+            ("import example as model", "model.Box"),
+            ("from .example import Box", "Box"),
+            ("from . import Box as Container", "Container"),
+            ("class Registry: Table = {}\nRegistry.Table = list", "Registry.Table"),
+        ):
+            with self.subTest(setup=setup):
+                provider = f'{setup}\nRecord = {base}["Code"]\nclass Code: pass'
+                snippets = ("class Box(list): pass", provider, consumer)
+                findings, _ = self.scan_targets("python", "source", (), snippets, "")
+                self.assertEqual(findings, [])
+
+        for setup, base in (("import example", "example.Box"), ("from .example import Box", "Box")):
+            with self.subTest(setup=setup):
+                provider = f'{setup}\n{base} = {{"Code": 1}}\nRecord = {base}["Code"]'
+                snippets = ("class Box(list): pass", provider, consumer)
+                findings, _ = self.scan_targets("python", "source", (), snippets, "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "Record", "import")])
+
     def test_python_dictionary_operations_do_not_export_types(self):
         for provider in (
             'Table = lookup()\nRecord = Table["k"]',
@@ -2979,6 +3003,14 @@ Holder.build()"""
                 self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                  [("K1", "Record", "ctor")])
 
+    def test_python_intermediate_unions_preserve_value_and_type_bindings(self):
+        for value in ("set()", "frozenset()", "int(1)", "list[int]"):
+            with self.subTest(value=value):
+                code = f"Left = {value}\nRight = {value}\nBoth = Left | Right\nRecord = Both | Both"
+                findings, _ = self.scan_targets("python", "source", (), (code, "Record()"), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [] if value == "list[int]" else [("K1", "Record", "ctor")])
+
     def test_python_renamed_builtin_generic_aliases_are_exported(self):
         consumer = "from schema import Record\ndef read(value: Record): pass"
         for expression in ("collect[int]", 'collect["Code"]', "mapping[str, int]"):
@@ -3007,6 +3039,16 @@ Holder.build()"""
                     findings, _ = self.scan_targets("python", "source", (), (code,), "")
                     self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                      [] if before else [("K1", "Record", context)])
+
+    def test_python_parameterized_member_calls_check_receiver_order(self):
+        declaration = "class Record(list): make = list"
+        for call in ("Record.make[int]()", "Record[int].make[str]()"):
+            for before, after in (("", ""), ("", declaration), (declaration, ""), ("import example as Record", "")):
+                with self.subTest(call=call, before=before, after=after):
+                    code = f"{before}\n{call}\n{after}"
+                    findings, _ = self.scan_targets("python", "source", (), (code,), "")
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [] if before else [("K1", "Record", "receiver")])
 
     def test_python_renamed_builtin_generics_check_eager_arguments(self):
         for before, after in (("", ""), ("", "Record = list[int]"), ("Record = list[int]", "")):
@@ -3513,6 +3555,26 @@ g = (Fault.Path() for _ in [1])
 sum(g)
 import pathlib as Fault"""
         self.assertEqual(check_config._decl_type_uses(code, "python"), [])
+
+    @unittest.skipUnless(sys.version_info >= (3, 12), "requires generic declaration syntax")
+    def test_python_extend_distinguishes_user_instances_from_lists(self):
+        for setup, receiver, consumes in (
+            ("sink = Sink[int]()", "sink", False),
+            ("class Registry: sink = Sink()", "Registry.sink", False),
+            ("class Registry: sink = Sink[int]()", "Registry.sink", False),
+            ("sink = list[int]()", "sink", True),
+            ("class Registry: sink = []", "Registry.sink", True),
+        ):
+            with self.subTest(setup=setup):
+                code = f"""class Sink[T]:
+    def extend(self, values): pass
+{setup}
+g = ((Factory := int) for _ in [1])
+{receiver}.extend(g)
+Factory()"""
+                findings, _ = self.scan_targets("python", "source", (), (code,), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [] if consumes else [("K1", "Factory", "ctor")])
 
     def test_python_generator_local_assignment_expressions(self):
         for consume in ("", "next(g)"):
