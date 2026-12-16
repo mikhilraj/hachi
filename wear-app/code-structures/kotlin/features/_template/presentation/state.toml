@@ -55,8 +55,9 @@ internal sealed interface {Screen}UiState {
         val lines: ImmutableList<{Name}UiModel>,
         val reviewed: Boolean = false,
         val submitting: Boolean = false,
+        val revalidating: Boolean = false,
     ) : {Screen}UiState {
-        /** Match the signed-in owner and the displayed fields, ignoring both controls. */
+        /** Match the signed-in owner and the displayed fields, ignoring control flags. */
         fun hasSameReviewTarget(other: Content): Boolean =
             sessionEpoch == other.sessionEpoch &&
                 {id} == other.{id} &&
@@ -171,8 +172,8 @@ text = "UiText for every user-visible string; a String field is a key, an id's t
 notes = """
 A UiState variant carries only what its branch renders. A derived value (a count, a formatted
 label, a boolean the screen shows) is computed by the mapper or the ViewModel, never by the
-composable, so a screenshot test needs no logic. The `reviewed` and `submitting` flags are fields
-of `Content`; they are not separate variants, because they qualify the same content.
+composable, so a screenshot test needs no logic. The `reviewed`, `submitting` and `revalidating`
+flags qualify the same `Content`. Freshly mapped content starts with all three flags false.
 """
 
 # ============================================================
@@ -185,7 +186,7 @@ constructor = "none"
 name = "hasSameReviewTarget"
 visibility = "internal"
 signature = "fun hasSameReviewTarget(other: Content): Boolean"
-description = "Review and dispatch compare the same session epoch, id, title and lines, ignoring the two control flags"
+description = "Review and dispatch compare the same session epoch, id, title and lines, ignoring the control flags"
 
 [[methods.common]]
 name = "withReviewed"
@@ -305,14 +306,13 @@ output_example = """
 //   renewals/presentation/state/RenewalDetailUiState.kt
 /*
 # Renewal Detail UiState
-The whole rendering input of the renewal detail screen: one variant per renderable state, with the
-review gate and the submitting flag as fields of Content so a second intent cannot be lost. The
-three state helpers keep the gate honest: one opens it, one sets the submitting guard, and one
-carries a review across a pending-approvals update only for identical fields in the same signed-in
-session. A new session needs a fresh review even if the next approval looks identical.
+The renewal detail screen renders one variant at a time. Content keeps the review visible while
+a new read checks the approval. Submission and revalidation each disable both decision controls.
+A successful read retains review only for identical fields in the same signed-in session. A new
+session needs a fresh review even if the next approval looks identical.
 
 ## Provides
-- `RenewalDetailUiState`: Loading, Content, Empty and Failed, with the two Content flags
+- `RenewalDetailUiState`: Loading, Content, Empty and Failed, with the three Content flags
 - `withReviewed`, `withSubmitting` and `keepingReviewFrom`: the three Content flag helpers
 
 ## Architecture Layer: Presentation
@@ -348,20 +348,22 @@ import {project_package}.wear.feature.renewals.presentation.uimodels.RenewalLine
  * The renewal detail screen's one rendering input.
  *
  * Purpose: The stateless Screen switches on this type and renders one branch per variant. The type
- * keeps the four states explicit, so a screen cannot render stale content while a load is in
- * flight: Loading is not an empty Content with a null field. Content carries the review gate and
- * the submitting guard as fields, so the ViewModel can refuse a sign-off on an unreviewed or
- * changed approval and a second tap while one decision call is already running.
+ * distinguishes the first guarded read of a session from a later read that revalidates displayed
+ * content. A fresh signal leaves the fields and review visible and disables both decisions until
+ * the latest read completes. A later signal can restore Content automatically from Empty or Failed
+ * without restoring the previous review. A retryable failure also lets the member restart the
+ * approvals collector.
  *
  * Variants:
  * - `Loading`: the current session has yet to supply an approvals result
- * - `Content`: a pending approval, its formatted lines, the review gate and the busy flag
+ * - `Content`: a pending approval, formatted lines, review, submission and revalidation flags
  * - `Empty`: the current session has no matching pending renewal
  * - `Failed`: the mapped error message and whether a retry can help
  *
  * Invariants: A `Content` always carries at least one line and its approval id; `reviewed` is
- * true only after review of these fields in `sessionEpoch`. The `submitting` flag is true only
- * while a decision call runs.
+ * true only after review of these fields in `sessionEpoch`. A pending decision sets `submitting`.
+ * A pending read sets `revalidating` on existing Content. Fresh Content defaults to false for
+ * both flags before the ViewModel applies any ongoing submission.
  *
  * Stability: Every variant is `@Immutable` and the line list is an `ImmutableList`, so the Screen
  * is skippable and a screenshot test can render any variant directly.
@@ -402,14 +404,17 @@ internal sealed interface RenewalDetailUiState {
         /** The lines the member scrolls through before sign-off is enabled; an immutable list of
          * RenewalLineUiModel; immutable, read on any thread; never null, two lines today */
         val lines: ImmutableList<RenewalLineUiModel>,
-        /** Whether the member scrolled to the last line, which enables the sign-off; Boolean set by
+        /** Whether the member scrolled to the last line, as sign-off requires. Boolean set by
          * withReviewed; immutable, read on any thread; false by default, closed gate */
         val reviewed: Boolean = false,
         /** Whether one approve or deny call is in flight, disabling both controls; Boolean set by
          * withSubmitting; immutable, read on any thread; false by default, nothing in flight */
         val submitting: Boolean = false,
+        /** Whether a newer approvals signal awaits a guarded read. Boolean from the ViewModel.
+         * Immutable, read on any thread. Never null, false on newly mapped content. */
+        val revalidating: Boolean = false,
     ) : RenewalDetailUiState {
-        /** Match the signed-in owner and the displayed fields, ignoring both controls. */
+        /** Match the signed-in owner and the displayed fields, ignoring control flags. */
         fun hasSameReviewTarget(other: Content): Boolean =
             sessionEpoch == other.sessionEpoch &&
                 approvalId == other.approvalId &&
@@ -513,8 +518,8 @@ internal fun RenewalDetailUiState.withSubmitting(submitting: Boolean): RenewalDe
  * Keeps an earlier review only for unchanged fields in the same session.
  *
  * Purpose: The pending-approvals stream emits again whenever any approval changes, including an
- * unrelated one. The ViewModel maps each emission to a fresh state and passes it through this
- * function with the state it replaces: the review survives only when both are Content for the same
+ * unrelated one. The ViewModel maps the latest guarded read to fresh state and passes it through
+ * this function. The review survives only when both states are Content for the same
  * approval, session epoch, title and lines. An unrelated update keeps the gate open. Even if
  * sign-out and sign-in happen between emissions, a new epoch always requires a fresh review.
  *

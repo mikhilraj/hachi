@@ -51,7 +51,7 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
 @HiltViewModel
 internal class {Screen}ViewModel @Inject constructor(
     private val agent: Circulation,
-    /** The session that owns the displayed approval and guards each decision. A WearSession
+    /** The session that guards approval reads and decisions. A WearSession
      * supplied by Hilt. Read on the main thread. Never null, no default. */
     private val session: WearSession,
     private val mapper: {Name}UiMapper,
@@ -140,12 +140,13 @@ internal class {Screen}ViewModel @Inject constructor(
                     }
                     if (approve) agent.approveStep({id}) else agent.denyStep({id})
                 }
-                if (session.featureEpoch() != started) return@launch
                 if (result == null) {
+                    if (!isCurrent()) return@launch
                     val message = errorMessages.map(ErrorCodes.INTERNAL)
                     _effects.send({Screen}UiEffect.ShowMessage(message, started))
                     return@launch
                 }
+                if (session.featureEpoch() != started) return@launch
                 when (result) {
                     is Outcome.Ok ->
                         _effects.send({Screen}UiEffect.NavigateBack(started))
@@ -183,7 +184,15 @@ internal class {Screen}ViewModel @Inject constructor(
 
             // Invalidate on receipt, before mapLatest waits for a superseded read.
             agent.pendingApprovals.map {
-                pendingRefresh.incrementAndGet()
+                val ticket = pendingRefresh.incrementAndGet()
+                contentState.update { state ->
+                    if (state is {Screen}UiState.Content) {
+                        state.copy(revalidating = true)
+                    } else {
+                        state
+                    }
+                }
+                ticket
             }.mapLatest { ticket ->
                 val result = session.withFeatureGuard(epoch) { agent.listApprovals() }
                 Triple(epoch, ticket, result)
@@ -234,7 +243,8 @@ state is reviewed Content for the screen's subject: a hold that reaches the View
 unreviewed or expired state makes no SDK call. Clear content on each epoch before
 `flatMapLatest` cancels the old subscription. Treat each `pendingApprovals` value, including
 replay, as a signal only. Advance `pendingRefresh` on every epoch and signal before cancellation.
-Only the latest guarded read in the live epoch can publish. Apply `keepingReviewFrom(previous)`
+Set `revalidating` on existing Content immediately. The mapper returns fresh Content with the
+flag cleared. Only the latest live read can publish. Apply `keepingReviewFrom(previous)`
 before confirming a successful read. Only matching fields and epoch keep a review, even when
 sign-out is conflated. Require a confirmed refresh and compare the displayed Content with both
 state flows before claiming submission and again after admission. If either check fails inside
@@ -293,7 +303,8 @@ visibility = "private"
 signature = "private suspend fun observe()"
 description = """
 Resets to Loading on each epoch and uses flatMapLatest to subscribe only while signed in.
-Use mapLatest for guarded reads. Discard superseded tickets and epochs, including failures.
+Mark existing Content revalidating before mapLatest waits for the previous read to finish.
+Discard superseded tickets and epochs, including failures.
 Confirm only after publishing the latest successful read on the main thread.
 """
 
@@ -301,7 +312,7 @@ Confirm only after publishing the latest successful read on the main thread.
 name = "submit"
 visibility = "private"
 signature = "private fun submit(displayed: {Screen}UiState.Content, approve: Boolean)"
-description = "Use event.displayed from HoldConfirmed or DenyClicked. Require displayed.sessionEpoch to match session.featureEpoch(). Require pendingRefresh.get() == confirmedRefresh.get() and match the epoch, route id, title and lines against both uiState.value and contentState.value before claiming submitting and again inside withFeatureGuard immediately before SDK dispatch. Approval requires reviewed Content in the event and both flows. Denial needs no review. Ignore a stale event before submission or cancel only the stale decision after admission. Make no SDK call, emit no effect and log no failure. After withFeatureGuard returns, discard even a completed result if the session epoch changed. Check before handling null, navigating, logging, showing a message or setting Failed. Send the starting epoch with each decision effect. Release acquired guards in finally."
+description = "Use event.displayed from HoldConfirmed or DenyClicked. Require displayed.sessionEpoch to match session.featureEpoch(). Require pendingRefresh.get() == confirmedRefresh.get() and match the epoch, route id, title and lines against both uiState.value and contentState.value before claiming submitting and again inside withFeatureGuard immediately before SDK dispatch. Approval requires reviewed Content in the event and both flows. Denial needs no review. Ignore a stale event before submission or cancel only the stale decision after admission. Make no SDK call, emit no effect and log no failure. After withFeatureGuard returns, discard even a completed result if the session epoch changed. For null admission, recheck isCurrent() before sending ShowMessage. For completed calls check the epoch before navigating, logging, showing a message or setting Failed. Send the starting epoch with each decision effect. Release acquired guards in finally."
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -558,9 +569,9 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
  * and the submitting guard keeps a second tap from starting a second call. It holds no business
  * rule: the SDK decides whether a decision is allowed and returns the outcome.
  *
- * UI State: One `StateFlow<RenewalDetailUiState>`: Loading until a session read returns,
- * Content, Empty or Failed; the submitting flag is combined into Content and the review gate lives
- * in Content itself, so the Screen renders a single value.
+ * UI State: One `StateFlow<RenewalDetailUiState>` exposes Loading, Content, Empty or Failed.
+ * Content keeps the review visible while `revalidating` or `submitting` disables both decisions.
+ * Approval also requires review of these fields in the current session.
  *
  * Events Handled:
  * - `ReviewCompleted`: opens the gate only for the same epoch, id, title and lines
@@ -569,8 +580,10 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
  * - `RetryClicked`: restarts the observation of the pending approvals stream
  *
  * Effects Emitted:
- * - `NavigateBack`: the starting epoch after a successful approval or denial
- * - `ShowMessage`: mapped retryable failure text and the starting epoch
+ * - `NavigateBack`: the Route requests a pop after success in the originating session
+ * - `OpenLoan(loanId)`: the Route forwards the loan id to the shell via `onNavigateToLoan`
+ * - `ShowMessage`: the Route forwards a retryable refusal or current admission failure
+ *   with the starting epoch for the shell to check before showing the text
  *
  * Surfaces Used:
  * - `WearSession`: guards reads and decisions and reports expiry before returning
@@ -578,17 +591,24 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
  * - `Circulation.listApprovals`: supplies the current session's pending approvals
  * - `Circulation.approveStep` and `denyStep`: the two decision calls on the approval
  *
- * Flows & Lifecycle: Sharing starts the approvals collector on subscription and cancels it
+ * Flows & Lifecycle: After process death, `SavedStateHandle` restores `ARG_RENEWAL_ID`.
+ * `stateIn` starts the approvals collector on subscription and cancels it
  * five seconds after the last subscriber leaves. Retry replaces it through `collectLatest`.
  * A new subscription after the timeout starts at Loading with no stale review.
  * Each epoch starts at Loading. Each signal blocks both decisions until the latest guarded
  * read succeeds. Matching fields in the same session retain the completed review.
  *
- * Error Handling: The guard handles authentication loss. The ViewModel discards results from
- * an expired session before logging or updating the screen. In the same session it logs a
- * refusal by registry code. A retryable refusal keeps the review and shows one message. A
- * permanent refusal sets Failed. Read errors retain the SDK retry flag. An unexpected
- * stream failure or failed admission offers retry while the same session is active.
+ * Error Handling: The guard handles authentication loss. Expired sessions produce no message.
+ * A retryable refusal preserves review and shows one message. A permanent refusal sets Failed.
+ * SDK read errors retain their code and retry flag. The mappers return UiText.Resource values.
+ * - `UNAUTHENTICATED` maps to `R.string.error_unauthenticated` if still current.
+ * - `TOKEN_EXPIRED` falls back to `R.string.core_ui_unknown_error` if still current.
+ * - `RATE_LIMITED` falls back to `R.string.core_ui_unknown_error`.
+ * - `OFFLINE` maps to `R.string.error_offline`.
+ * - `RENEWAL_TIME_BOX_ENDED` maps to `R.string.renewals_error_renewal_time_box_ended` for
+ *   decisions and `R.string.error_renewal_time_box_ended` for reads.
+ * - `INTERNAL` maps to `R.string.core_ui_unknown_error`. Unexpected stream failures and failed
+ *   read admission allow retry. Failed decision admission shows text only if still eligible.
  *
  * Threading: Main thread: `viewModelScope` runs on the main dispatcher, and the SDK's suspend
  * calls are main-safe, so no dispatcher is injected.
@@ -612,7 +632,7 @@ internal class RenewalDetailViewModel
         /** The SDK circulation surface that streams pending approvals and takes each decision; the
          * Circulation from SdkModule; called in the viewModelScope; never null, one per process */
         private val agent: Circulation,
-        /** The session that owns the displayed approval and guards each decision. A WearSession
+        /** The session that guards approval reads and decisions. A WearSession
          * supplied by Hilt. Read on the main thread. Never null, no default. */
         private val session: WearSession,
         /** The renewal mapper that turns the approvals stream into this screen's state; the
@@ -642,10 +662,12 @@ internal class RenewalDetailViewModel
          * MutableStateFlow in this class. Updated on main thread. Never null, initially false. */
         private val submitting = MutableStateFlow(false)
 
-        /** The latest epoch or approval signal. Incremented on main before cancellation. */
+        /** Ticket for the latest session change or pending approvals signal. The ViewModel owns
+         * this AtomicLong. Incremented on main before cancellation. Non-null, starts at 0L. */
         private val pendingRefresh = AtomicLong(0L)
 
-        /** The last successful read published on main. A failed read leaves this behind. */
+        /** Ticket of the last successful read published by the observer. The ViewModel owns
+         * this AtomicLong. Updated on main after publication. Non-null, starts at 0L. */
         private val confirmedRefresh = AtomicLong(0L)
 
         /** The counter that replaces the active approvals collection after each retry. Int
@@ -760,12 +782,13 @@ internal class RenewalDetailViewModel
                         }
                         if (approve) agent.approveStep(approvalId) else agent.denyStep(approvalId)
                     }
-                    if (session.featureEpoch() != started) return@launch
                     if (result == null) {
+                        if (!isCurrent()) return@launch
                         val message = errorMessages.map(ErrorCodes.INTERNAL)
                         _effects.send(RenewalDetailUiEffect.ShowMessage(message, started))
                         return@launch
                     }
+                    if (session.featureEpoch() != started) return@launch
                     when (result) {
                         is Outcome.Ok ->
                             _effects.send(RenewalDetailUiEffect.NavigateBack(started))
@@ -807,7 +830,15 @@ internal class RenewalDetailViewModel
 
                 // Invalidate on receipt, before mapLatest waits for a superseded read.
                 agent.pendingApprovals.map {
-                    pendingRefresh.incrementAndGet()
+                    val ticket = pendingRefresh.incrementAndGet()
+                    contentState.update { state ->
+                        if (state is RenewalDetailUiState.Content) {
+                            state.copy(revalidating = true)
+                        } else {
+                            state
+                        }
+                    }
+                    ticket
                 }.mapLatest { ticket ->
                     val result = session.withFeatureGuard(epoch) { agent.listApprovals() }
                     Triple(epoch, ticket, result)
