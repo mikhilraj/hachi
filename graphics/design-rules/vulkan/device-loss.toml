@@ -17,7 +17,8 @@ version = "1.0.0"
 [rule]
 name = "One recreation, then Unsupported; the session never loops on a lost device"
 description = """
-Render reports a lost surface or device through FrameStatus. On DEVICE_LOST the Kotlin
+Render reports a new pre-submit loss through FrameStatus. The binding also maps an already
+latched VulkanError::DeviceLost to DEVICE_LOST. On DEVICE_LOST the Kotlin
 DefaultGraphicsSession calls nativeDestroy then nativeCreate once and resumes; a second loss reports
 GraphicsAvailability.Unsupported(DeviceLost) and the feature keeps its Compose fallback for the rest
 of the process. A lost surface recreates the swapchain without destroying the device. Every native
@@ -27,24 +28,31 @@ model.
 
 [renderer]
 first_loss = """
-Latch VulkanError::DeviceLost wherever it first occurs and drop the target. During render before
-submission, report FrameStatus::DeviceLost immediately. Resize, upload (including allocation and
-pipeline preparation), headless compute and poll_readback return the original error after latching
-it. This includes both fence queries and mapped-memory reads. Other errors from upload, compute
-or polling leave the target and any pending surface loss unchanged. Failed swapchain recreation
-still requires target recovery under the swapchain rule.
+Latch VulkanError::DeviceLost wherever it first occurs and immediately detach the target.
+Before submission, report a new loss during render as FrameStatus::DeviceLost. Resize, upload,
+headless compute and poll_readback return VulkanError::DeviceLost on discovery. This includes
+fence queries and mapped-memory reads. Move a detached target to teardown without waiting in
+poll_readback. Other errors from upload, compute or polling leave the target and any pending
+surface loss unchanged. Failed recreation still requires recovery under the swapchain rule.
+"""
+retirement = """
+Check vkDeviceWaitIdle during active retirement, including zero-extent parking, recreation,
+surface loss and rollback of partially built targets or prospective pipelines. Device loss
+takes priority over a creation or upload error. Otherwise preserve the original failure.
+Release only unpublished pipelines on rollback. Keep published owners and delivery prefixes
+unchanged. Drop never repeats a successful wait or one that reported device loss.
 """
 after_submit = """
-A loss on present or subsequent recreation returns Submitted first so the engine retires the work
-and the published readbacks stay registered. Drop the failed target and report the deferred loss
-on the next render, before any new upload, acquisition or submission touches the device.
+A loss on present, recreation or retirement returns Submitted first so the engine retires
+the work and published readbacks stay registered. Detach the failed target and report the
+deferred loss on the next render before any acquisition or submission.
 """
 pending_loss = """
-A pending loss keeps the reporting callback enabled even without a swapchain. Render reports it
-before checking for a missing target. Upload does nothing and caps and timings are cached.
-DeviceLost supersedes SurfaceLost and stays latched until teardown. Resize, headless compute and
-polling then fail with VulkanError::DeviceLost without touching the device or consuming the status.
-SurfaceLost alone remains visible until a successful resize.
+A pending loss keeps the reporting callback enabled even without a swapchain. Upload does
+nothing and caps and timings are cached. DeviceLost supersedes SurfaceLost until teardown.
+Render entered with device loss latched returns Err(VulkanError::DeviceLost) before checking
+for a target. Resize, headless compute and polling also return that error without device work.
+SurfaceLost alone remains a FrameStatus until successful resize.
 """
 surface_lost = """\
   VK_ERROR_SURFACE_LOST_KHR or a surface that no longer presents returns FrameStatus::SurfaceLost; \
@@ -55,7 +63,7 @@ surface_lost = """\
   Skipped, parking and successful resize never reset it"""
 device_lost = """\
   Only VK_ERROR_DEVICE_LOST maps to VulkanError::DeviceLost and triggers the session's device \
-  recovery through FrameStatus::DeviceLost. The renderer stops recording and drops its \
+  recovery. The renderer stops recording and drops its \
   device-owned objects in teardown order"""
 no_panic = """\
   A lost device is never a panic or an abort; a Vulkan error is a VulkanError and a state is a \
@@ -124,7 +132,9 @@ review = """\
 
 [quick_check]
 check = """
-- Does render report a lost surface or device through FrameStatus?
+- Does the binding map both FrameStatus::DeviceLost and Err(VulkanError::DeviceLost) to DEVICE_LOST?
+- Can retirement detect loss when parking, rolling back an upload or recreating after submit?
+- Does the first failing poll issue zero idle waits with or without an attached target?
 - If polling first detects device loss, does a second poll skip the fence query and preserve the
   loss for render even without a swapchain?
 - Does a deferred device loss guard resize, compute and poll while remaining visible to render?
@@ -193,7 +203,7 @@ read_first = [
   "design-rules/android/surface-lifecycle.toml",
 ]
 do = [
-  "return lost states as FrameStatus codes",
+  "map both new and latched losses to the corresponding native status codes",
   "recreate once, then set Unsupported and fall back",
   "surface every failure to the feature through the flow",
 ]

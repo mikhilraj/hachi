@@ -164,6 +164,16 @@ fn descriptor_type(kind: BindingKind) -> vk::DescriptorType {
 pub(crate) struct Pipelines(Vec<std::sync::Arc<Pipeline>>);
 
 impl Pipelines {
+    /// Shared entries stay published. Only the new, unsubmitted owners need retirement.
+    pub(crate) fn rollback(self, mut error: VulkanError) -> VulkanError {
+        for pipeline in self.0.into_iter().filter_map(std::sync::Arc::into_inner) {
+            if let Err(VulkanError::DeviceLost) = pipeline.retire() {
+                error = VulkanError::DeviceLost;
+            }
+        }
+        error
+    }
+
     fn get(&self, kind: PipelineKind) -> Result<vk::Pipeline, VulkanError> {
         self.0.iter().find(|entry| entry.kind() == kind)
             .map(|entry| entry.handle())
@@ -656,11 +666,15 @@ impl CommandRecorder {
         let mut ready = self.pipelines.clone();
         for &kind in frame.resources.pipelines {
             if ready.get(kind).is_err() {
-                let pipeline = cache.pipeline_for(kind, shaders)?;
-                ready.0.push(std::sync::Arc::new(pipeline));
+                match cache.pipeline_for(kind, shaders) {
+                    Ok(pipeline) => ready.0.push(std::sync::Arc::new(pipeline)),
+                    Err(error) => return Err(ready.rollback(error)),
+                }
             }
         }
-        ready.check(frame.work, frame.draw_list, &self.layouts)?;
+        if let Err(error) = ready.check(frame.work, frame.draw_list, &self.layouts) {
+            return Err(ready.rollback(error));
+        }
         Ok(ready)
     }
 

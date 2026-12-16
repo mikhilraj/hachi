@@ -65,6 +65,7 @@ Properties:
 - device: Arc<ash::Device>, required for creating and destroying child objects.
 - loader: swapchain::Device, required for swapchain operations.
 - handle: vk::SwapchainKHR, the required presentation target.
+- waited: whether the owner can be destroyed without another idle wait.
 - images: Vec<vk::Image>, required swapchain images.
 - views: Vec<vk::ImageView>, one required view per image.
 - render_finished: Vec<vk::Semaphore>, one required semaphore per image.
@@ -111,6 +112,7 @@ pub(crate) struct Swapchain {
     device: Arc<ash::Device>,
     loader: swapchain::Device,
     handle: vk::SwapchainKHR,
+    waited: bool,
     images: Vec<vk::Image>,
     views: Vec<vk::ImageView>,
     render_finished: Vec<vk::Semaphore>,
@@ -169,6 +171,7 @@ impl Swapchain {
             device: Arc::clone(device),
             loader,
             handle,
+            waited: false,
             images: Vec::new(),
             views: Vec::new(),
             render_finished: Vec::new(),
@@ -176,14 +179,27 @@ impl Swapchain {
             extent,
             rotation,
         };
+        if let Err(error) = swapchain.create_children() {
+            // This unpublished target has no in-flight work. Preserve the creation error
+            // unless cleanup discovers device loss.
+            swapchain.waited = true;
+            if let Err(VulkanError::DeviceLost) = teardown::wait_idle(&swapchain.device) {
+                return Err(VulkanError::DeviceLost);
+            }
+            return Err(error);
+        }
+        Ok(Some(swapchain))
+    }
+
+    fn create_children(&mut self) -> Result<(), VulkanError> {
         // SAFETY: handle was just created on this device and has not been presented.
-        swapchain.images = unsafe { swapchain.loader.get_swapchain_images(swapchain.handle)? };
-        swapchain.views.reserve(swapchain.images.len());
-        for &image in &swapchain.images {
+        self.images = unsafe { self.loader.get_swapchain_images(self.handle)? };
+        self.views.reserve(self.images.len());
+        for &image in &self.images {
             let view_info = vk::ImageViewCreateInfo {
                 image,
                 view_type: vk::ImageViewType::TYPE_2D,
-                format,
+                format: self.format,
                 subresource_range: vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
@@ -194,18 +210,26 @@ impl Swapchain {
                 ..Default::default()
             };
             // SAFETY: image belongs to the swapchain just created and format matches it.
-            swapchain.views.push(unsafe { swapchain.device.create_image_view(&view_info, None) }?);
+            self.views.push(unsafe { self.device.create_image_view(&view_info, None) }?);
         }
-        swapchain.render_finished.reserve(swapchain.images.len());
-        for _ in &swapchain.images {
+        self.render_finished.reserve(self.images.len());
+        for _ in &self.images {
             // SAFETY: the device is live and the semaphore is owned by this swapchain.
-            swapchain.render_finished.push(
+            self.render_finished.push(
                 unsafe {
-                    swapchain.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                    self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
                 }?,
             );
         }
-        Ok(Some(swapchain))
+        Ok(())
+    }
+
+    /// No further submissions may use this target, even if the wait fails.
+    pub(crate) fn wait_for_retirement(&mut self) -> Result<(), VulkanError> {
+        let result = teardown::wait_idle(&self.device);
+        // Other failures leave completion unknown. Keep the owner for recovery or teardown.
+        self.waited = matches!(result, Ok(()) | Err(VulkanError::DeviceLost));
+        result
     }
 
     /// The surface frames on this swapchain are laid out for (Renderer::surface_size): the extent
@@ -268,7 +292,10 @@ fn pre_rotation(
 
 impl Drop for Swapchain {
     fn drop(&mut self) {
-        // The one teardown order, including the image views, lives in vk/teardown.rs.
+        // Final teardown includes targets detached by a nonblocking readback poll.
+        if !self.waited {
+            let _ = self.wait_for_retirement();
+        }
         teardown::swapchain(
             &self.device,
             &self.loader,
@@ -368,6 +395,11 @@ impl NativeWindowHandle {
 // graphics/crates/vulkan/infrastructure/src/vk/teardown.rs: the one destroy order of every owner.
 use ash::khr::swapchain;
 
+pub(super) fn wait_idle(device: &ash::Device) -> Result<(), VulkanError> {
+    // SAFETY: the device is live and the render thread exclusively owns its queues.
+    unsafe { device.device_wait_idle() }.map_err(VulkanError::from)
+}
+
 pub(crate) fn swapchain(
     device: &ash::Device,
     loader: &swapchain::Device,
@@ -375,18 +407,15 @@ pub(crate) fn swapchain(
     views: &[vk::ImageView],
     semaphores: &[vk::Semaphore],
 ) {
-    // SAFETY: device is live; waiting idle ensures no in-flight submission references these
-    // objects.
-    let _ = unsafe { device.device_wait_idle() };
     for &view in views {
-        // SAFETY: vkDeviceWaitIdle ran above and view belongs to this swapchain.
+        // SAFETY: the retiring owner waited before releasing its views.
         unsafe { device.destroy_image_view(view, None) };
     }
     for &semaphore in semaphores {
-        // SAFETY: vkDeviceWaitIdle ran above and semaphore belongs to this swapchain.
+        // SAFETY: the retiring owner waited before releasing its semaphores.
         unsafe { device.destroy_semaphore(semaphore, None) };
     }
-    // SAFETY: every child object is destroyed and the device is idle.
+    // SAFETY: the owner waited and destroyed every child before the swapchain.
     unsafe { loader.destroy_swapchain(handle, None) };
 }
 
@@ -400,11 +429,11 @@ pub(super) fn resource(device: &ash::Device, handle: &super::memory::ResourceHan
     }
 }
 
-pub(crate) fn pipeline(device: &ash::Device, handle: vk::Pipeline) {
-    // SAFETY: device is live; waiting idle ensures no submission still uses the pipeline.
-    let _ = unsafe { device.device_wait_idle() };
-    // SAFETY: the pipeline was created on this device and nothing in flight uses it.
+pub(super) fn pipeline(device: &ash::Device, handle: vk::Pipeline) -> Result<(), VulkanError> {
+    let result = wait_idle(device);
+    // SAFETY: rollback pipelines were never submitted. Published owners wait at teardown.
     unsafe { device.destroy_pipeline(handle, None) };
+    result
 }
 
 pub(crate) fn shader_module(device: &ash::Device, handle: vk::ShaderModule) {
@@ -1036,6 +1065,11 @@ impl Pipeline {
         self.kind
     }
 
+    /// Consume an unpublished owner and report the wait exactly once.
+    pub(super) fn retire(mut self) -> Result<(), VulkanError> {
+        teardown::pipeline(&self.device, std::mem::take(&mut self.handle))
+    }
+
     /// The VkPipeline a command buffer binds.
     pub(crate) const fn handle(&self) -> vk::Pipeline {
         self.handle
@@ -1044,7 +1078,9 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        teardown::pipeline(&self.device, self.handle);
+        if self.handle != vk::Pipeline::null() {
+            let _ = teardown::pipeline(&self.device, self.handle);
+        }
     }
 }
 
@@ -1370,6 +1406,7 @@ check = """
 Is every Vulkan object an RAII owner destroyed in vk/teardown.rs after vkDeviceWaitIdle?
 Does every unsafe block have one SAFETY line?
 Is the destruction order written once?
+Do active retirements report idle failures without repeating the wait in Drop?
 Does the plan charge full backing capacities and concurrent growth through the last use fence?
 Do only unbound blocks grow, with each planned binding committed at its checked offset?
 Does a fence or readback failure reach the renderer with its original VulkanError?

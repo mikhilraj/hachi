@@ -70,7 +70,7 @@ Contract:
   the scissor turn by the rotation the target was created with
 - normal image acquisition waits at most one acquire timeout. Fence waits have their own bounds.
   Recovery, swapchain recreation and teardown may wait for device idle beyond that timeout.
-  A lost surface or device is a FrameStatus.
+  Report a new pre-submit loss through FrameStatus.
 - before submission, successful recreation skips the frame. Report a loss during recreation
   immediately and keep device loss latched until teardown.
 - after submission, recreation (even at the same size) reports Submitted so the binding retires
@@ -79,10 +79,10 @@ Contract:
   renderer did not submit is delivered again with the same changes first
 
 Errors:
-- Render reports DeviceLost and SurfaceLost through FrameStatus for the binding to handle.
-- Other methods that detect device loss latch it before returning the backend error. Until
-  teardown, render reports DeviceLost even without a target. On Vulkan, polling then returns
-  the device loss error without querying a fence.
+- Latch device loss even when first detected during active retirement or rollback.
+- On Vulkan, render entered with device loss latched returns Err(VulkanError::DeviceLost)
+  even without a target. The binding handles it like FrameStatus::DeviceLost. Polling then
+  returns the same error without querying a fence.
 - For other errors the caller can retry or fall back.
 
 Thread Safety:
@@ -100,7 +100,7 @@ Related_tickets: N/A
 */
 /// The one boundary between the frame model and a GPU API; it names no GPU type.
 pub trait Renderer {
-    /// The backend's own failure. Render reports a lost surface or device through FrameStatus.
+    /// The backend's own failure, including an already latched device loss on Vulkan.
     type Error: std::error::Error + 'static;
     /// The limits the core splits work against.
     fn capabilities(&self) -> RendererCaps;
@@ -119,12 +119,13 @@ pub trait Renderer {
     /// the frame reached. After a successful submission the only outcomes are statuses: a
     /// target recreated internally before returning (at the same size included) is Submitted,
     /// never Presented, and a later failure (a failed recreation included) is absorbed into a
-    /// status with the target dropped for the next call, never an error that would leave the
+    /// status with the target detached for the next call, never an error that would leave the
     /// submitted one-shot work unretired and replayed.
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error>;
     /// Runs compute jobs with no surface, for headless jobs and tests.
     fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error>;
-    /// A readback's bytes once its copy has landed, None before; it never blocks.
+    /// A readback's bytes once its copy has landed, None before. Never wait, even on loss.
+    /// Latch device loss and detach the target without running blocking teardown.
     fn poll_readback(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, Self::Error>;
     /// The last frame's timings, each None where the backend cannot measure it.
     fn frame_stats(&self) -> FrameStats;

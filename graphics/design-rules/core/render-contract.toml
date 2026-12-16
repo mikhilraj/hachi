@@ -66,7 +66,9 @@ compute = """\
 poll_readback = """
 poll_readback(id: BufferId) -> Result<Option<Vec<u8>>, Error> never blocks.
 Return Ok(None) while pending. If polling discovers device loss, latch it before returning the
-backend error. Other polling errors propagate unchanged without latching a loss.
+backend error. Detach the target without waiting for device idle, including on the first
+failure. Defer blocking teardown. Other polling errors propagate unchanged without latching
+a loss.
 """
 frame_stats = """\
   frame_stats() -> FrameStats: cpu_ns, gpu_ns and compute_ns when supported, and dropped"""
@@ -81,7 +83,7 @@ submitted = """\
   compute work and its uploaded changes ran once and must not run or be uploaded again, while \
   the frame's redraw and presentation stay owed; the session calls \
   Engine::retire_submitted_work and redraws when the target is usable. After submit a renderer \
-  returns a status, never an error (a failed internal recreation drops the target for the next \
+  returns a status, never an error (a failed internal recreation detaches the target for the next \
   render instead), so an error from render always means nothing was submitted and nothing is \
   retired"""
 skipped = """\
@@ -94,12 +96,13 @@ device_lost = """\
   the device is gone; the Android session recreates once and then falls back; the web worker \
   recreates once and then degrades"""
 not_errors = """
-Render reports SurfaceLost and DeviceLost through FrameStatus for the binding to handle.
-Report pre-submit loss immediately, including loss during acquisition-time recreation.
+Report a new pre-submit loss through FrameStatus, including during acquisition-time recreation.
 After submission report Submitted first, then the pending loss on the next render.
-If resize, upload, compute or poll_readback discovers device loss, latch it before returning
-the backend error. Until teardown, render reports DeviceLost even without a target.
-On Vulkan, subsequent calls skip device work, including readback fence queries.
+If resize, upload, compute or poll_readback discovers device loss, including during retirement
+or rollback, latch it before returning the backend error. On Vulkan, render entered with device
+loss latched returns Err(VulkanError::DeviceLost) even without a target. The binding handles
+this as the same recovery state as FrameStatus::DeviceLost. Subsequent calls skip device work,
+including readback fence queries, until teardown.
 """
 
 [plain_data]
@@ -210,7 +213,7 @@ pub trait Renderer {
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error>;
     /// Runs compute jobs with no surface, for headless jobs and tests.
     fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error>;
-    /// A readback's bytes once its copy has landed, None before; it never blocks.
+    /// A readback's bytes once its copy has landed, None before. Never wait, even on loss.
     fn poll_readback(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, Self::Error>;
     /// The last frame's timings, each None where the backend cannot measure it.
     fn frame_stats(&self) -> FrameStats;
@@ -226,7 +229,7 @@ read_first = [
 do = [
   "keep the trait free of every GPU and platform type",
   "run the compute jobs before the draws with the backend's own barriers",
-  "return SurfaceLost and DeviceLost as states",
+  "handle both new and latched losses as recovery states",
 ]
 never = [
   "add a GPU handle, a format or a shader type to the contract",

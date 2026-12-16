@@ -58,7 +58,8 @@ aborted_acquire = """\
   an acquire that fails acquires nothing and leaves the fence signalled: OUT_OF_DATE recreates the \
   swapchain and returns Skipped only on successful recreation. TIMEOUT and NOT_READY return \
   Skipped. During acquire or recreation, SURFACE_LOST returns SurfaceLost and DEVICE_LOST \
-  returns DeviceLost immediately and on subsequent calls until teardown"""
+  returns FrameStatus::DeviceLost immediately. Later renders return Err(VulkanError::DeviceLost) \
+  until teardown"""
 abandoned_frame = """\
   a failure after a successful acquire and before a successful submit (recording, \
   vkEndCommandBuffer or vkQueueSubmit itself) abandons the frame explicitly: the fence is reset if \
@@ -121,15 +122,22 @@ retirement = """\
 readback = """
 Publish readback copies after successful submission with its fence. A present that fails after
 that submission returns Submitted rather than withdrawing the batch: the copies ran once, the
-engine retires the frame's one-shot work, and poll_readback delivers those bytes once even though
-the frame is redrawn. The allocator releases the staging once its fence is latched and the batch
-was polled. poll_readback checks the fence without blocking. After waiting a frame or headless
-fence, latch its copies as complete before its reset or destruction, including on swapchain
-recreation.
+engine retires the frame's one-shot work, and while the device remains usable poll_readback
+delivers those bytes once even on redraw. Release staging once its fence is latched and the
+batch was polled. After waiting a frame or headless fence, latch its copies as complete before
+reset or destruction, including on swapchain recreation.
+poll_readback never waits for a fence or calls vkDeviceWaitIdle. On first device loss during
+a fence query or mapped read, latch the loss and move any target to deferred teardown. Later
+polls return the loss without another fence query, even when there was no target.
 """
-teardown = """\
-  vkDeviceWaitIdle before a swapchain recreate, before the session is destroyed and before any \
-  teardown step of vk/teardown.rs"""
+teardown = """
+Wait for device idle before retiring an old target for recreation or parking, and at session
+teardown. Keep the old owner alive through creation. Check the wait during active retirement
+and pipeline rollback. Propagate device loss even on cleanup, deferring it after submission.
+Destroy each owner once through vk/teardown.rs. Drop waits best-effort at final teardown for
+owners still awaiting retirement, including a target detached during polling. If a wait fails
+without device loss, retain the in-flight target until recovery or teardown can wait again.
+"""
 
 [barrier_rules]
 derivation = """\
@@ -190,7 +198,7 @@ The renewals screen's usage-rings frame, in the order the renderer records it:
 8. publish readbacks with `in_flight[slot]`, present with `render_finished[index]`, and assign
    `images_in_flight[index] = in_flight[slot]`. A present that fails after the submit returns
    `Submitted` (never withdrawing its published batch): the engine retires the one-shot work and
-   redraws without re-running it, while the readback copies stay deliverable.
+   redraws without re-running it. Readback copies stay deliverable while the device is usable.
 The semaphores are per slot and per image, so no present is still waiting on a semaphore that a new
 submission signals.
 """
@@ -217,7 +225,8 @@ check = """
   before that fence is reused, with no block in poll_readback?
 - Does a present failure after a successful submit return Submitted, keeping the readback batch
   and retiring the one-shot compute so no redraw re-runs it?
-- Is vkDeviceWaitIdle called before every recreate and teardown?
+- Does active retirement check vkDeviceWaitIdle without repeating a completed wait?
+- Does polling avoid idle waits even on the first device loss?
 """
 
 [example]

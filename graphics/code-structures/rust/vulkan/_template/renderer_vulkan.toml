@@ -71,6 +71,7 @@ committed SPIR-V table, and it keeps every raw ash type inside src/vk/.
 Properties:
 - instance and device: the Vulkan instance, owning the loader, and the logical device.
 - swapchain: the presentation target, None while detached, parked or waiting for recovery.
+- detached: the old target held until its retirement wait or final device teardown.
 - wanted_size: the latest size supplied by the host, also used for internal recreation.
 - deferred_loss: a surface loss until successful resize or a device loss until teardown.
 - recorder: the command recorder with the session's resolved pipelines and layouts.
@@ -114,6 +115,7 @@ pub struct VulkanRenderer {
     buffers: FrameBuffers,
     sync: Sync,
     swapchain: Option<Swapchain>,
+    detached: Option<Swapchain>,
     wanted_size: SurfaceSize,
     deferred_loss: Option<FrameStatus>,
     device: Device,
@@ -147,36 +149,39 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    /// Resource and compute errors leave the target intact unless the device was lost.
+    /// Moving the owner keeps even the first failing poll free of teardown waits.
+    fn detach_target(&mut self) {
+        if let Some(target) = self.swapchain.take() {
+            debug_assert!(self.detached.is_none());
+            self.detached = Some(target);
+        }
+    }
+
     fn latch_device_loss(&mut self, error: &VulkanError) {
         if matches!(error, VulkanError::DeviceLost) {
-            self.lose_target(error);
+            self.deferred_loss = Some(FrameStatus::DeviceLost);
+            self.detach_target();
         }
     }
 
-    /// A failed target needs recovery even if the current call returns a more specific error.
-    fn lose_target(&mut self, error: &VulkanError) {
-        self.swapchain = None;
-        self.deferred_loss = Some(match error {
-            VulkanError::DeviceLost => FrameStatus::DeviceLost,
-            _ => FrameStatus::SurfaceLost,
-        });
+    /// Stop acquiring before waiting. A failed wait leaves the owner detached for
+    /// recovery or teardown. Only a successful replacement clears the surface loss.
+    fn retire_target(&mut self) -> Result<Option<Swapchain>, VulkanError> {
+        self.deferred_loss = Some(FrameStatus::SurfaceLost);
+        self.detach_target();
+        if let Some(old) = &mut self.detached {
+            old.wait_for_retirement().inspect_err(|error| self.latch_device_loss(error))?;
+        }
+        Ok(self.detached.take())
     }
 
-    /// Keep the old owner alive through creation. Never reacquire a retired oldSwapchain.
+    /// Keep the idle old owner alive through creation, including a zero-extent resize.
     fn recreate(&mut self) -> Result<(), VulkanError> {
-        let old = self.swapchain.take();
-        match self.device.create_swapchain(self.wanted_size, old.as_ref()) {
-            Ok(next) => {
-                self.swapchain = next; // Ok(None) is an unusable extent.
-                self.deferred_loss = None;
-                Ok(())
-            }
-            Err(error) => {
-                self.lose_target(&error);
-                Err(error)
-            }
-        }
+        let old = self.retire_target()?;
+        self.swapchain = self.device.create_swapchain(self.wanted_size, old.as_ref())
+            .inspect_err(|error| self.latch_device_loss(error))?;
+        self.deferred_loss = None;
+        Ok(())
     }
 
     /// OUT_OF_DATE on acquire leaves the frame unsubmitted. Deliver loss on this render.
@@ -202,7 +207,11 @@ impl VulkanRenderer {
                 // recreate records any loss for the next render. Submission takes priority.
                 let _ = self.recreate();
             }
-            Err(error) => self.lose_target(&error),
+            Err(VulkanError::DeviceLost) => self.latch_device_loss(&VulkanError::DeviceLost),
+            Err(_) => {
+                // The wait can upgrade a present failure to deferred device loss.
+                let _ = self.retire_target();
+            }
         }
         FrameStatus::Submitted
     }
@@ -245,8 +254,11 @@ impl Renderer for VulkanRenderer {
         let ready = self.recorder.prospective_pipelines(&self.cache, &self.shaders, frame)
             .inspect_err(|error| self.latch_device_loss(error))?;
         // Publish only a fully bound batch. A failed attempt leaves both prefixes intact.
-        self.allocator.upload(&mut self.buffers, plan)
-            .inspect_err(|error| self.latch_device_loss(error))?;
+        if let Err(error) = self.allocator.upload(&mut self.buffers, plan) {
+            let error = ready.rollback(error);
+            self.latch_device_loss(&error);
+            return Err(error);
+        }
         self.recorder.pipelines = ready;
         let delivered = &mut self.buffers.delivered;
         delivered.buffers.truncate(delta.buffers.len() - pending.buffers.len());
@@ -256,6 +268,7 @@ impl Renderer for VulkanRenderer {
         Ok(())
     }
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
+        self.check_device()?;
         if let Some(loss) = self.deferred_loss {
             return Ok(loss);
         }
@@ -267,10 +280,14 @@ impl Renderer for VulkanRenderer {
             Err(VulkanError::DeviceLost) => FrameStatus::DeviceLost,
             Err(error) => return Err(error),
         };
-        if matches!(status, FrameStatus::DeviceLost | FrameStatus::SurfaceLost) {
-            // A loss before submission is visible on this render and subsequent renders.
-            self.swapchain = None;
-            self.deferred_loss = Some(status);
+        match status {
+            FrameStatus::DeviceLost => self.latch_device_loss(&VulkanError::DeviceLost),
+            FrameStatus::SurfaceLost if self.deferred_loss.is_none() => {
+                if let Err(VulkanError::DeviceLost) = self.retire_target() {
+                    return Ok(FrameStatus::DeviceLost);
+                }
+            }
+            _ => {}
         }
         Ok(status)
     }
@@ -405,6 +422,8 @@ Does a deferred device loss block resize, dispatch and polling without hiding it
 Can upload, compute or polling first detect device loss and preserve it for render without a target?
 Do other errors from those calls leave the target and any pending surface loss unchanged?
 Does failed recreation on acquire report loss or error immediately without retiring any work?
+Do retirement waits take device loss priority during resize, rollback and after submission?
+Can a first polling loss detach the target without waiting for idle?
 Does only ERROR_DEVICE_LOST latch DeviceLost?
 Does SurfaceLost survive until a successful resize, including one with a zero effective extent?
 Does parking preserve the redraw without suspending delivery of a pending loss?
