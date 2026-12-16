@@ -1484,14 +1484,15 @@ internal class SdkAccessTest {
 
         fun implicitReceivers(
             ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
-            scopeReceiver: (org.jetbrains.kotlin.psi.KtFunctionLiteral) -> String? = { null },
+            scopeReceiver: ((org.jetbrains.kotlin.psi.KtFunctionLiteral) -> String?)? = null,
         ): Sequence<String> = sequence {
             for (scope in ref.lookupScopes()) {
                 when (scope) {
                     is org.jetbrains.kotlin.psi.KtClassOrObject ->
                         classKey(scope)?.let { yield(it) }
                     is org.jetbrains.kotlin.psi.KtFunctionLiteral -> {
-                        val type = lambdaReceiver(scope, this@FeatureTypes)?.name ?: scopeReceiver(scope)
+                        val type = lambdaReceiver(scope, this@FeatureTypes)?.name
+                            ?: scopeReceiver?.invoke(scope)
                         if (type != null) yield(type)
                     }
                     is org.jetbrains.kotlin.psi.KtCallableDeclaration ->
@@ -1616,6 +1617,7 @@ internal class SdkAccessTest {
         fun resolveValue(
             ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
             explicit: String? = null,
+            scopeReceiver: ((org.jetbrains.kotlin.psi.KtFunctionLiteral) -> String?)? = null,
         ): ResolvedValue {
             val bindings = bindingsOf(ref, allScopes = true, types = this)
             val value = bindings.firstOrNull {
@@ -1628,8 +1630,8 @@ internal class SdkAccessTest {
                     value.parent.parent !in ref.parents)
             ) return ResolvedValue(value)
             val name = ref.getReferencedName()
-            if (name !in modelFlows && name !in members && name !in extensions &&
-                ref.containingKtFile.findImportByAlias(name) == null
+            if (scopeReceiver == null && name !in modelFlows && name !in members &&
+                name !in extensions && ref.containingKtFile.findImportByAlias(name) == null
             ) return ResolvedValue(value)
             val candidates = (bindings + topLevelCallables(ref))
                 .filterIsInstance<org.jetbrains.kotlin.psi.KtProperty>().distinct()
@@ -1637,8 +1639,13 @@ internal class SdkAccessTest {
                     val type = userType(property.receiverTypeReference)?.let(::resolve)
                     type?.let { it to property }
                 }
-            val receivers = if (explicit == null) implicitReceivers(ref) else sequenceOf(explicit)
+            val receivers = if (explicit == null) implicitReceivers(ref, scopeReceiver)
+                else sequenceOf(explicit)
             for (receiver in receivers) {
+                // An unresolved scope receiver may hide the outer stored value.
+                if (scopeReceiver != null && receiver == "<unbound>") {
+                    return ResolvedValue(null, receiver, value)
+                }
                 val property = memberCallables(ref, receiver).singleOrNull(::stored)
                     ?: candidates.firstOrNull { canonical(it.first) == canonical(receiver) }?.second
                     ?: candidates.firstOrNull { acceptsReceiver(receiver, it.first) }?.second
@@ -6416,10 +6423,19 @@ internal class SdkAccessTest {
             ?: return null
         val call = argument.getParentOfType<org.jetbrains.kotlin.psi.KtCallExpression>(true)
             ?: return null
-        if (argument != call.valueArguments.lastOrNull()) return null
+        val arguments = call.valueArguments
+        fun argumentFor(name: String, index: Int) = arguments.singleOrNull {
+            it.getArgumentName()?.asName?.asString() == name
+        } ?: arguments.getOrNull(index)?.takeUnless { it.isNamed() }
         val receiver = when (operationName(call, types)) {
-            "with" -> call.valueArguments.firstOrNull { it != argument }?.getArgumentExpression()
-            "run", "apply" -> call.calleeRef?.receiver
+            "with" -> {
+                if (argument != argumentFor("block", 1)) return null
+                argumentFor("receiver", 0)?.getArgumentExpression()
+            }
+            "run", "apply" -> {
+                if (argument != argumentFor("block", 0)) return null
+                call.calleeRef?.receiver
+            }
             else -> null
         } ?: return null
         return providerReceiverType(receiver.unwrapped(), ref, types) ?: "<unbound>"
@@ -6441,18 +6457,21 @@ internal class SdkAccessTest {
             }.toList()
             // Local functions and callbacks can shadow a provider. A plain property
             // cannot rule out a method on an enclosing extension or lambda receiver.
-            fun callable(binding: org.jetbrains.kotlin.psi.KtNamedDeclaration) = when (binding) {
-                is org.jetbrains.kotlin.psi.KtNamedFunction -> {
-                    val extension = userType(binding.receiverTypeReference)?.let(types::resolve)
-                    (binding.receiverTypeReference == null || extension != null &&
-                        receivers.any { it != "<unbound>" && types.acceptsReceiver(it, extension) }) &&
-                        (call == null || applicableFunction(binding, call, types))
+            fun callable(binding: org.jetbrains.kotlin.psi.KtNamedDeclaration): Boolean {
+                if (binding !is org.jetbrains.kotlin.psi.KtCallableDeclaration) return false
+                binding.receiverTypeReference?.let {
+                    val extension = userType(it)?.let(types::resolve) ?: return false
+                    val applicable = receivers.any { type ->
+                        type != "<unbound>" && types.acceptsReceiver(type, extension)
+                    }
+                    if (!applicable) return false
                 }
-                is org.jetbrains.kotlin.psi.KtCallableDeclaration ->
-                    functionType(binding, types) != null ||
-                        binding is org.jetbrains.kotlin.psi.KtProperty &&
-                        binding.initializer?.unwrapped() is org.jetbrains.kotlin.psi.KtLambdaExpression
-                else -> false
+                if (binding is org.jetbrains.kotlin.psi.KtNamedFunction) {
+                    return call == null || applicableFunction(binding, call, types)
+                }
+                return functionType(binding, types) != null ||
+                    binding is org.jetbrains.kotlin.psi.KtProperty &&
+                    binding.initializer?.unwrapped() is org.jetbrains.kotlin.psi.KtLambdaExpression
             }
             val nearest = bindingsOf(ref, accepts = ::callable)
             if (nearest.any { it in moduleProviders }) return true
@@ -6637,8 +6656,16 @@ internal class SdkAccessTest {
         }
         val binding = when (receiver) {
             is org.jetbrains.kotlin.psi.KtThisExpression -> return thisType(receiver, types)?.name
-            is org.jetbrains.kotlin.psi.KtNameReferenceExpression ->
-                types.valueBinding(receiver) as? org.jetbrains.kotlin.psi.KtCallableDeclaration
+            is org.jetbrains.kotlin.psi.KtNameReferenceExpression -> {
+                val value = if (providerAliases == null) {
+                    types.valueBinding(receiver)
+                } else {
+                    types.resolveValue(receiver) {
+                        providerScopeReceiver(it, receiver, types)
+                    }.declaration
+                }
+                value as? org.jetbrains.kotlin.psi.KtCallableDeclaration
+            }
             is org.jetbrains.kotlin.psi.KtQualifiedExpression -> {
                 val member = receiver.selectorExpression
                     as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return null
@@ -6680,8 +6707,7 @@ internal class SdkAccessTest {
                     applicableFunction(it, call, types)
             }
         ) return null
-        val field = candidates.singleOrNull(::stored) ?: return null
-        return field.takeIf { call == null || functionType(it, types) != null }
+        return candidates.singleOrNull(::stored)
     }
 
     private fun unrelatedAppValue(
@@ -6690,15 +6716,15 @@ internal class SdkAccessTest {
     ): Boolean {
         val callable = ref.parent as? org.jetbrains.kotlin.psi.KtCallableReferenceExpression
         if (callable?.callableReference == ref) return false
+        val call = ref.withParentheses().invocation()
         val binding = if (ref.receiver == null) {
-            val call = ref.parent as? org.jetbrains.kotlin.psi.KtCallExpression
             if (call?.calleeExpression == ref && types.bareFunction(call) != null) return false
             // Resolve the lexical value and any shadowing receiver in the same scope walk.
             val value = types.resolveValue(ref)
             if (value.declaration != value.lexical) return false
             value.declaration as? org.jetbrains.kotlin.psi.KtCallableDeclaration
         } else appMember(ref, types)
-        if (binding == null) return false
+        if (binding == null || call != null && functionType(binding, types) == null) return false
         if (binding is org.jetbrains.kotlin.psi.KtProperty && binding.typeReference == null) {
             if ((!binding.isLocal && binding.isVar) || binding.hasDelegate() ||
                 binding.getter != null
@@ -7004,6 +7030,62 @@ internal class SdkAccessTest {
             expectAllowed(allowed(MODULE, header + explicit + " } }"), explicit)
         }
         expectAllowed(allowed(MODULE, header + "with(this) { $method() } } }"))
+    }
+
+    @Test
+    fun `given named with arguments then the block uses the receiver in either order`() {
+        val method = "provideCirculation"
+        val provider = "@Provides @Singleton fun $method() = $SDK.agent"
+        val header = "@Module abstract class SdkModule { companion object Factory { $provider }" +
+            Char(10) + "class Host { fun $method() = 42; fun read() = "
+        for (use in listOf("$method()", "::$method")) {
+            for (body in listOf(
+                "with(block = { $use }, receiver = Factory)",
+                "with(receiver = Factory, block = { $use })",
+                "with(Factory, block = { $use })",
+                "with(Factory, { $use })",
+                "with(receiver = Factory) { $use }",
+            )) {
+                assertFalse(allowed(MODULE, header + body + " } }"), body)
+                val host = body.replace("Factory", "this")
+                expectAllowed(allowed(MODULE, header + host + " } }"), host)
+            }
+        }
+    }
+
+    @Test
+    fun `given a scope property then it precedes the host property as a provider receiver`() {
+        val method = "provideCirculation"
+        val provider = "@Provides @Singleton fun $method() = $SDK.agent"
+        val header = "object Other { fun $method() = 42 }" + Char(10) +
+            "@Module abstract class SdkModule { companion object Factory { " +
+            "val source: Factory = this; $provider }" + Char(10) +
+            "class Host { val source: Other = Other; fun read() = "
+        for (use in listOf("source.$method()", "source::$method")) {
+            expectAllowed(allowed(MODULE, header + use + " } }"), use)
+            for (scope in listOf("with(Factory)", "Factory.run", "Factory.apply", "with(load())")) {
+                fun read(body: String) = header + "$scope { $body } } }"
+                assertFalse(allowed(MODULE, read(use)), read(use))
+                val getter = read(use).replace(": Factory = this", " get(): Factory = this")
+                assertFalse(allowed(MODULE, getter), getter)
+                expectAllowed(allowed(MODULE, read("this@Host.$use")), read(use))
+                expectAllowed(allowed(MODULE, read("val source: Other = Other; $use")), read(use))
+            }
+        }
+    }
+
+    @Test
+    fun `given a callable extension property then a bare use requires a matching receiver`() {
+        val file = "$MAIN/Labels.kt"
+        val property = "val String.providesAgent: () -> Int get() = { 42 }" + Char(10)
+        for (use in listOf("providesAgent()", "::providesAgent")) {
+            val read = "fun read() = $use"
+            assertFalse(allowed(file, property + read), use)
+            assertFalse(allowed(file, property + "fun read(providesAgent: String) = $use"), use)
+            assertFalse(allowed(file, property + "fun Int.read() = $use"), use)
+            expectAllowed(allowed(file, property + "fun String.read() = $use"), use)
+            expectAllowed(allowed(file, property.replace("String.", "") + read), use)
+        }
     }
 
     @Test
@@ -7463,6 +7545,24 @@ internal class SdkAccessTest {
             }
             val outer = "fun outer($name: String): String { "
             expectAllowed(allowed(file, outer + function + "return $name }"), name)
+        }
+    }
+
+    @Test
+    fun `given a bare guarded call then a stored value must be callable`() {
+        val file = "$MAIN/Labels.kt"
+        for (name in listOf("agent", "account", "diagnostics")) {
+            val host = "class Host(val $name: String) { fun read() = "
+            assertFalse(allowed(file, host + "$name() }"), name)
+            assertFalse(allowed(file, "fun read() { val $name = 1; $name() }"), name)
+            expectAllowed(allowed(file, host + "$name }"), name)
+            expectAllowed(allowed(file, host.replace("String", "() -> Int") + "$name() }"), name)
+            val header = "object X { fun $name() = 42 }" + Char(10) + host
+            for (scope in listOf("with(X)", "X.run", "X.apply")) {
+                val body = "$scope { $name() }"
+                assertFalse(allowed(file, header + body + " }"), body)
+                expectAllowed(allowed(file, header + "$scope { $name } }"), name)
+            }
         }
     }
 
