@@ -347,18 +347,27 @@ internal class SdkAccessTest {
         expectAllowed(files.any { it.path.endsWith(SEED) })
         expectAllowed(files.any { it.path.endsWith(ENTRY) })
         val tests = setOf("test", "androidTest", "screenshotTest")
-        // Index each production root so owner fields and package declarations are visible.
-        val roots = files.groupBy { it.path.substringAfterLast("/android/").substringBefore('/') }
-        for (root in roots.values) {
-            val sources = root.filter { it.sourceSetName !in tests }
-                .associate { it.path to parser.createFile(it.path.substringAfterLast('/'), it.text) }
-            val types = FeatureTypes(sources.values)
-            root.assertTrue { file ->
-                val path = file.path.substringAfterLast("/android/")
-                val tree = sources[file.path]
-                    ?: parser.createFile(path.substringAfterLast('/'), file.text)
-                allowed(path, tree, file.sourceSetName in tests, types)
-            }
+        val production = ProductionSources(
+            files.filter { it.sourceSetName !in tests }
+                .associate { it.path.substringAfterLast("/android/") to it.text },
+        )
+        files.assertTrue { file ->
+            val path = file.path.substringAfterLast("/android/")
+            production.accepts(path, if (file.sourceSetName in tests) file.text else null)
+        }
+    }
+
+    // Resolve imports across all production roots without indexing test declarations.
+    private inner class ProductionSources(sources: Map<String, String>) {
+        private val trees = sources.mapValues { (path, text) ->
+            parser.createFile(path.substringAfterLast('/'), text)
+        }
+        private val types = FeatureTypes(trees.values)
+
+        fun accepts(path: String, testSource: String? = null): Boolean {
+            val tree = testSource?.let { parser.createFile(path.substringAfterLast('/'), it) }
+                ?: trees.getValue(path)
+            return allowed(path, tree, testSource != null, types)
         }
     }
 
@@ -1766,7 +1775,7 @@ internal class SdkAccessTest {
 
         // An explicit type takes precedence. For inferred aliases every producing
         // alternative must leave the call visible, even across shared names.
-        private fun passiveBinding(
+        fun passiveBinding(
             binding: org.jetbrains.kotlin.psi.KtCallableDeclaration,
             call: org.jetbrains.kotlin.psi.KtCallExpression,
         ): Boolean {
@@ -2396,7 +2405,7 @@ internal class SdkAccessTest {
             is org.jetbrains.kotlin.psi.KtObjectLiteralExpression ->
                 types.classKey(value.objectDeclaration)
             is org.jetbrains.kotlin.psi.KtNameReferenceExpression -> {
-                val binding = bindingOf(value)
+                val binding = types.valueBinding(value)
                 when (binding) {
                     null -> types.singletonType(value)
                         ?: types.resolve(value, value.getReferencedName())
@@ -2405,6 +2414,7 @@ internal class SdkAccessTest {
                     else -> storedType(binding, types)
                 }
             }
+            is org.jetbrains.kotlin.psi.KtQualifiedExpression -> storedReceiver(value, types)?.type
             is org.jetbrains.kotlin.psi.KtCallExpression -> types.constructorName(value)
             else -> null
         }
@@ -2996,9 +3006,7 @@ internal class SdkAccessTest {
         val ref = call.calleeRef ?: return false
         val receiver = ref.receiver
         if (shadowsRead(literal, injected, types)) return false
-        val targets = if (receiver == null) {
-            bindingOf(ref)?.let(::listOf) ?: types.topLevelCallables(ref)
-        } else qualifiedCallables(receiver, ref, types)
+        val targets = callbackTargets(call, types)
         if (targets.isNotEmpty()) return targets.all { target ->
             val function = target as? org.jetbrains.kotlin.psi.KtNamedFunction ?: return@all false
             val type = callbackType(call, argument, function, types)
@@ -3009,12 +3017,16 @@ internal class SdkAccessTest {
                 types.standardCall(call) || types.standardCall(call, "kotlin.collections")
             "flatMapLatest", "combine", "zip" -> types.standardCall(call)
             "let", "also" -> types.standardCall(call, "kotlin")
+            "run" -> plainRun(call, types)
             "launch" -> receiver?.namePath() == "viewModelScope" &&
                 types.standardCall(call, "kotlinx.coroutines")
             "withContext" -> receiver == null && types.standardCall(call, "kotlinx.coroutines")
             else -> false
         }
     }
+
+    private fun plainRun(call: org.jetbrains.kotlin.psi.KtCallExpression, types: FeatureTypes) =
+        call.calleeRef?.receiver == null && types.standardCall(call, "kotlin")
 
     // An ordinary lambda inherits this. Check every enclosing lambda: a map inside
     // launch still sees the coroutine scope, and an unknown signature may add a receiver.
@@ -3031,8 +3043,9 @@ internal class SdkAccessTest {
             val type = functionType(owner, types) ?: return false
             return type.receiverTypeReference == null
         }
-        return matchesCallback(owner, types, { it.receiverTypeReference == null }) { name, base ->
-            plainUnaryCallback(name, base) || name in setOf("combine", "zip", "collectIndexed")
+        return matchesCallback(owner, types, { it.receiverTypeReference == null }) { name, call ->
+            plainUnaryCallback(name, call) || name in setOf("combine", "zip", "collectIndexed") ||
+                name == "run" && plainRun(call, types)
         }
     }
 
@@ -6276,8 +6289,9 @@ internal class SdkAccessTest {
 
     private fun plainUnaryCallback(
         name: String?,
-        receiver: org.jetbrains.kotlin.psi.KtExpression?,
+        call: org.jetbrains.kotlin.psi.KtCallExpression,
     ): Boolean {
+        val receiver = call.calleeRef?.receiver
         if (name == "repeat") return receiver == null || receiver.namePath() == "kotlin"
         return name in unaryElementCallbacks || name in setOf(
             "let", "also", "forEach", "takeIf", "takeUnless",
@@ -6318,14 +6332,39 @@ internal class SdkAccessTest {
         return owner
     }
 
-    // Keep every structurally applicable candidate. Unknown parameter types
-    // still compete with known ones when deciding what a lambda can shadow.
     private fun callbackSignatures(
         argument: org.jetbrains.kotlin.psi.KtValueArgument,
         types: FeatureTypes?,
     ): List<org.jetbrains.kotlin.psi.KtFunctionType?> {
         val call = argument.getParentOfType<org.jetbrains.kotlin.psi.KtCallExpression>(true)
             ?: return emptyList()
+        return callbackTargets(call, types).map { callbackType(call, argument, it, types) }
+    }
+
+    // Use one identity for each Kotlin type and its boxed JVM spelling.
+    private val finalStandardTypes = buildMap {
+        fun group(pkg: String, vararg names: String) {
+            for (name in names) put("$pkg.$name", name)
+        }
+        group("kotlin", "String", "Unit", "Pair", "Triple", "Result", "Array")
+        for (name in listOf(
+            "Boolean", "Char", "Byte", "Short", "Int", "Long", "Float", "Double",
+            "UByte", "UShort", "UInt", "ULong",
+        )) {
+            group("kotlin", name, name + "Array")
+        }
+        group("kotlin.ranges", "CharRange", "IntRange", "LongRange", "UIntRange", "ULongRange")
+        group("java.lang", "String", "Boolean", "Byte", "Short", "Long", "Float", "Double")
+        put("java.lang.Character", "Char")
+        put("java.lang.Integer", "Int")
+    }
+
+    // Keep every structurally applicable candidate. Unknown parameter types
+    // still compete with known ones when deciding what a lambda can shadow.
+    private fun callbackTargets(
+        call: org.jetbrains.kotlin.psi.KtCallExpression,
+        types: FeatureTypes?,
+    ): List<org.jetbrains.kotlin.psi.KtCallableDeclaration> {
         val ref = call.calleeRef ?: return emptyList()
         val receiver = ref.receiver
         val explicit = if (receiver != null && types != null) qualifiedOwner(receiver, types)
@@ -6341,10 +6380,10 @@ internal class SdkAccessTest {
             else (lexical + qualifiedCallables(receiver, ref, types, explicit)).distinct()
         }
         val constructors = types?.constructors(call).orEmpty()
-        val targets = candidates.filter { target ->
-            if (target is org.jetbrains.kotlin.psi.KtNamedFunction &&
-                !acceptsArguments(target, call)
-            ) return@filter false
+        return candidates.filter { target ->
+            if (target is org.jetbrains.kotlin.psi.KtNamedFunction) {
+                if (!acceptsArguments(target, call)) return@filter false
+            } else if (types?.passiveBinding(target, call) == true) return@filter false
             if (types == null || receiver == null) return@filter true
             val extension = userType(target.receiverTypeReference)
             // A classifier qualifying a nested constructor can supply its object
@@ -6366,14 +6405,16 @@ internal class SdkAccessTest {
             if (extension == null || explicit == null) return@filter true
             val expected = types.resolve(extension)
             if (types.declaration(explicit) == null) {
-                // The index omits standard supertypes such as CharSequence for String,
-                // but a standard type cannot extend an application declaration.
-                return@filter types.declaration(expected) == null ||
-                    types.standardType(explicit) == null
+                // A standard type cannot extend an application declaration. Keep possible
+                // supertypes such as CharSequence unless both standard types are final.
+                val actual = types.standardType(explicit) ?: return@filter true
+                if (types.declaration(expected) != null) return@filter false
+                val known = finalStandardTypes[actual] ?: return@filter true
+                val other = finalStandardTypes[types.standardType(expected)]
+                return@filter other == null || other == known
             }
             expected == "<unbound>" || types.acceptsReceiver(explicit, expected)
         } + constructors
-        return targets.map { callbackType(call, argument, it, types) }
     }
 
     private fun lambdaReceiver(
@@ -6403,7 +6444,7 @@ internal class SdkAccessTest {
         owner: org.jetbrains.kotlin.com.intellij.psi.PsiElement?,
         types: FeatureTypes?,
         matches: (org.jetbrains.kotlin.psi.KtFunctionType) -> Boolean,
-        standard: (String?, org.jetbrains.kotlin.psi.KtExpression?) -> Boolean,
+        standard: (String?, org.jetbrains.kotlin.psi.KtCallExpression) -> Boolean,
     ): Boolean {
         val argument = owner as? org.jetbrains.kotlin.psi.KtValueArgument ?: return false
         val signatures = callbackSignatures(argument, types)
@@ -6412,7 +6453,7 @@ internal class SdkAccessTest {
             ?: return false
         val ref = call.calleeRef ?: return false
         val name = types?.let { operationName(call, it) } ?: ref.getReferencedName()
-        return standard(name, ref.receiver)
+        return standard(name, call)
     }
 
     // Only a known one-argument callback can hide an outer it. A receiver alone
@@ -6540,7 +6581,7 @@ internal class SdkAccessTest {
             parameter.typeReference?.text?.removeSurrounding("`") == surface
     }
 
-    // Standard scope functions carry the receiver in an argument or the call qualifier.
+    // Standard scope functions use an argument, a qualifier or the enclosing receiver.
     // An unknown receiver must not silently disappear from the lookup order.
     private fun standardScopeReceiver(
         argument: org.jetbrains.kotlin.psi.KtValueArgument,
@@ -6560,7 +6601,8 @@ internal class SdkAccessTest {
             }
             "run", "apply" -> {
                 if (argument != argumentFor("block", 0)) return null
-                call.calleeRef?.receiver
+                // Bare apply receives the enclosing this, and bare run inherits it.
+                call.calleeRef?.receiver ?: return thisType(call, types)?.name
             }
             else -> null
         } ?: return null
@@ -7495,6 +7537,99 @@ internal class SdkAccessTest {
             val visit = "fun $type.visit(block: (Other) -> Unit) = Unit" + Char(10)
             expectAllowed(allowed(file, other + visit + show), type)
             assertFalse(allowed(file, other + visit.replace("(Other)", "()") + show), type)
+        }
+    }
+
+    @Test
+    fun `given a passive property then the bare extension supplies the callback signature`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val line = Char(10)
+        val owner = "class Owner(val model: NoticesViewModel, val visit: Int)" + line
+        val plain = "fun Owner.visit(block: () -> Unit) = block()" + line
+        val show = "val show: Owner.() -> Unit = { " +
+            "visit { render(this.model.uiState.value.items[0]) } }"
+        assertFalse(allowed(file, owner + plain + show))
+        expectAllowed(allowed(file, owner + plain + show.replace("items[0]", "items")))
+        val collect = "val show: suspend Owner.() -> Unit = { " +
+            "model.effects.collect { visit { render(it.labels[key]) } } }"
+        assertFalse(allowed(file, owner + plain + collect))
+        val unary = "fun Owner.visit(block: (Other) -> Unit) = Unit" + line
+        expectAllowed(allowed(file, owner + unary + collect))
+        val callback = owner.replace("visit: Int", "visit: ((Other) -> Unit) -> Unit")
+        expectAllowed(allowed(file, callback + collect))
+        val guarded = "object Scope { fun agent() = 91 }" + line +
+            "class Host(val agent: () -> Int, val visit: Int)" + line +
+            "fun Host.visit(block: Scope.() -> Int) = block(Scope)" + line +
+            "val read: Host.() -> Int = { visit { agent() } }"
+        assertFalse(allowed("$MAIN/Labels.kt", guarded))
+    }
+
+    @Test
+    fun `given bare scope calls then this and its labels resolve to the enclosing receiver`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val owner = "class Owner(val model: NoticesViewModel)"
+        for (scope in listOf("apply", "run")) {
+            val labels = listOf("" to "this", "" to "this@$scope", "here@" to "this@here")
+            for ((label, self) in labels) {
+                val body = "$scope $label{ render($self.model.uiState.value.items[0]) }"
+                for (source in listOf(
+                    "$owner { fun show() { $body } }",
+                    owner + Char(10) + "val show: Owner.() -> Unit = { $body }",
+                    owner + Char(10) + "fun show(owner: Owner) = with(owner) { $body }",
+                    "val screen = object { val model: NoticesViewModel = input; init { $body } }",
+                )) {
+                    assertFalse(allowed(file, source), source)
+                    expectAllowed(allowed(file, source.replace("items[0]", "items")), source)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `given stored receivers then explicit and implicit fields select their declared owner`() {
+        val line = Char(10)
+        val scope = "object Scope { fun agent() = 91 }" + line
+        val host = "class Host { fun visit(block: Scope.() -> Int) = block(Scope) }" + line
+        val screen = "class Screen(val host: Host, val agent: () -> Int) { " +
+            "fun read() = this.host.visit { agent() } }"
+        val app = "$MAIN/Labels.kt"
+        for (other in listOf(
+            "class Unrelated { fun visit(block: () -> Int) = block() }",
+            "class Unrelated" + line + "fun Unrelated.visit(block: () -> Int) = block()",
+        )) {
+            val source = scope + host + screen + line + other
+            assertFalse(allowed(app, source), other)
+            expectAllowed(allowed(app, source.replace("agent() = 91", "other() = 91")))
+        }
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val owner = "class Host { fun visit(block: () -> Unit) = block() }" + line +
+            "class Owner(val host: Host, val model: NoticesViewModel)" + line
+        for (field in listOf("host", "this.host")) {
+            val show = "val show: Owner.() -> Unit = { " +
+                "$field.visit { render(this.model.uiState.value.items[0]) } }"
+            assertFalse(allowed(file, owner + show), field)
+            expectAllowed(allowed(file, owner + show.replace("items[0]", "items")), field)
+        }
+    }
+
+    @Test
+    fun `given distinct final standard receivers then only the matching extension competes`() {
+        val line = Char(10)
+        val guarded = "object Scope { fun agent() = 91 }" + line +
+            "fun String.visit(block: Scope.() -> Int) = block(Scope)" + line +
+            "class Host(val agent: () -> Int) { fun read(value: String) = value.visit { agent() } }"
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val unary = "fun String.visit(block: (Other) -> Unit) = Unit" + line +
+            "suspend fun show(value: String, model: NoticesViewModel) { " +
+            "model.effects.collect { value.visit { render(it.labels[key]) } } }"
+        for (type in listOf(
+            "Boolean", "kotlin.Int", "Long", "Double", "Float", "Short", "Byte", "Char",
+            "UInt", "ULong", "UByte", "UShort", "Unit", "java.lang.Integer",
+            "IntArray", "LongRange",
+        )) {
+            val other = "fun $type.visit(block: () -> Int) = block()" + line
+            assertFalse(allowed("$MAIN/Labels.kt", other + guarded), type)
+            expectAllowed(allowed(file, other.replace("-> Int", "-> Unit") + unary), type)
         }
     }
 
@@ -14672,6 +14807,31 @@ internal class SdkAccessTest {
     }
 
     @Test
+    fun `given an app consumer then with keeps the imported feature model as receiver`() {
+        val pkg = "{project_package}.feature.notices.presentation.viewmodels"
+        val feature = "feature/notices/src/main/kotlin/presentation/viewmodels/NoticesViewModel.kt"
+        val app = "$MAIN/Notices.kt"
+        val line = Char(10)
+        val model = "package $pkg" + line +
+            "import kotlinx.coroutines.flow.MutableStateFlow" + line +
+            "import kotlinx.coroutines.flow.StateFlow" + line +
+            "import kotlinx.coroutines.flow.asStateFlow" + line +
+            "data class NoticesUiState(val items: List<String>)" + line +
+            "class NoticesViewModel(values: MutableStateFlow<NoticesUiState>) { " +
+            "val uiState: StateFlow<NoticesUiState> = values.asStateFlow() }"
+        val header = "package {project_package}.app" + line +
+            "import $pkg.NoticesViewModel" + line + "fun show(model: NoticesViewModel) = "
+        for (prefix in listOf("", "this.", "this@with.")) {
+            for (index in listOf("", "[0]")) {
+                val source = header + "with(model) { render(${prefix}uiState.value.items$index) }"
+                val project = ProductionSources(mapOf(feature to model, app to source))
+                expectAllowed(project.accepts(feature))
+                expectAllowed(project.accepts(app) == index.isEmpty(), source)
+            }
+        }
+    }
+
+    @Test
     fun `given a bare member callback then plain lambdas inherit the implicit owner`() {
         val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
         val owner = "class Owner(val model: NoticesViewModel) { " +
@@ -17484,6 +17644,29 @@ internal class SdkAccessTest {
         val types = "$state $events $effects"
         assertFalse(allowed(file, "$model $types companion object { $helper } }"))
         expectAllowed(allowed(file, "$model $types }"))
+    }
+
+    @Test
+    fun `given a qualified decision then unrelated extensions cannot hide the injection`() {
+        val file = "feature/renewals/src/main/kotlin/presentation/viewmodels/DetailViewModel.kt"
+        val line = Char(10)
+        val source = "import {project_package}.sdk.lending.api.surface.Circulation" + line +
+            "@HiltViewModel class DetailViewModel @Inject constructor(" +
+            "private val agent: Circulation) { " +
+            "private suspend fun submit(gate: Gate, id: ApprovalId) { " +
+            "gate.decide { agent.approveStep(id) } } }" + line +
+            "class Gate { suspend fun decide(block: suspend () -> Unit) = block() }" + line +
+            "class Unrelated" + line +
+            "fun Unrelated.decide(block: suspend Gate.() -> Unit) = Unit"
+        expectAllowed(allowed(file, source))
+        assertFalse(allowed(file, source.replace("gate: Gate", "gate: Unrelated")))
+        assertFalse(allowed(file, source.replace("agent.approveStep", "other.approveStep")))
+        for (receiver in listOf("agent", "this.agent")) {
+            val plain = source.replace("gate.decide", "run")
+                .replace("agent.approve", "$receiver.approve")
+            expectAllowed(allowed(file, plain), receiver)
+            assertFalse(allowed(file, "import other.run" + line + plain), receiver)
+        }
     }
 
     @Test
