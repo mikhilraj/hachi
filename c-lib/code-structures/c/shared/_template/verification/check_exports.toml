@@ -22,9 +22,9 @@ variables = "NM (or DUMPBIN), LIB and SYSTEM, and nothing else"
 path = "c/tests/abi/check_exports.cmake"
 invocation = "add_test(NAME check_exports COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DDUMPBIN=${DUMPBIN} -DLIB=$<TARGET_FILE:{project}_core> -DSYSTEM=${CMAKE_SYSTEM_NAME} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/check_exports.cmake)"
 elf = "ELF: nm --dynamic --defined-only --extern-only"
-macho = "Mach-O (SYSTEM STREQUAL Darwin): nm -A -arch all -gU. Plain nm -gU reads only the host slice of a universal library, so an export present only in another slice (x86_64 beside arm64) would pass unseen; -arch all reads every slice, and -A puts the file and slice before each symbol instead of a header line per slice, so the last token is still the symbol"
+macho = "Mach-O (SYSTEM STREQUAL Darwin): nm -A -arch all -gU. Plain nm -gU reads only the host slice of a universal library, so an export present only in another slice (x86_64 beside arm64) would pass unseen; -arch all reads every slice, and -A puts the file and slice before each symbol instead of a header line per slice, so the address and single-letter type columns still precede the complete symbol field"
 windows = "PE/COFF (SYSTEM STREQUAL Windows): dumpbin /nologo /exports \"$LIB\" (or llvm-readobj --coff-exports), parsing the ordinal/hint/RVA/name table; the .dll is the LIB argument and the import .lib is not an export table (S-18)"
-whole_name = "Every parser hands the complete exported-name field to the allowlist. The nm branches take the last token of the line and llvm-readobj takes everything after Name:. The dumpbin branch takes the name after the RVA, or after the hint when a forwarded export has a blank RVA. It keeps decorated names such as ?leaked@@YAXXZ, reports an ordinal-only export as [NONAME] and fails on an unrecognised table row."
+whole_name = "Every parser hands the complete exported-name field to the allowlist. The nm branches parse the complete symbol field after the address and single-letter type column (so a Mach-O symbol containing a space stays whole) and llvm-readobj takes everything after Name:. The dumpbin branch takes the name after the RVA, or after the hint when a forwarded export has a blank RVA. It keeps decorated names such as ?leaked@@YAXXZ, reports an ordinal-only export as [NONAME] and fails on an unrecognised nm or dumpbin row."
 families = ["^{c_prefix}_", "uniffi_", "ffi_"]
 allowlist = ["{c_prefix}_cabi_core_factory: the sdk root package's Rust-ABI hook, not part of the C ABI and never in the header (rust-sdk decision 34; c-lib.md §2.3)"]
 forbidden = ["{c_prefix}_native_*: hand-written C symbols must stay hidden and never enter the dynamic table (D22)"]
@@ -126,12 +126,14 @@ if(SYSTEM STREQUAL "Windows")
     get_filename_component(dumpbin_name "${DUMPBIN}" NAME_WE)
     string(TOLOWER "${dumpbin_name}" dumpbin_lower)
     if(dumpbin_lower MATCHES "llvm-readobj")
-        set(dump_args --coff-exports "${LIB}")
+        set(dump_flags --coff-exports)
     else()
-        set(dump_args /nologo /exports "${LIB}")
+        set(dump_flags /nologo /exports)
     endif()
+    # LIB is a single quoted argument, never stored in a list, so a ';' in a Windows path does
+    # not split into extra tool arguments.
     execute_process(
-        COMMAND "${DUMPBIN}" ${dump_args}
+        COMMAND "${DUMPBIN}" ${dump_flags} "${LIB}"
         OUTPUT_VARIABLE dump_out
         ERROR_VARIABLE dump_err
         RESULT_VARIABLE dump_res
@@ -146,7 +148,7 @@ if(SYSTEM STREQUAL "Windows")
     while(NOT "${dump_out}" STREQUAL "")
         string(FIND "${dump_out}" "\n" line_end)
         if(line_end EQUAL -1)
-            set(line "${dump_out}")
+            string(CONCAT line "${dump_out}")
             set(dump_out "")
         else()
             string(SUBSTRING "${dump_out}" 0 ${line_end} line)
@@ -184,9 +186,9 @@ if(SYSTEM STREQUAL "Windows")
             # A forwarder has a blank RVA. Read its public name before trying the ordinary
             # row, since a name like FACE also looks like a hexadecimal address.
             if(line MATCHES "^[0-9]+ [0-9A-Fa-f]+ ([^ ]+) \\(forwarded to [^ ]+\\)$")
-                set(export_name "${CMAKE_MATCH_1}")
+                string(CONCAT export_name "${CMAKE_MATCH_1}")
             elseif(line MATCHES "^[0-9]+ [0-9A-Fa-f]+ [0-9A-Fa-f]+ ([^ ]+)( = .+| \\(.+\\))?$")
-                set(export_name "${CMAKE_MATCH_1}")
+                string(CONCAT export_name "${CMAKE_MATCH_1}")
             elseif(line MATCHES "^[0-9]+ ([0-9A-Fa-f]+ )?\\[NONAME\\]( .+)?$")
                 set(export_name "[NONAME]")
             else()
@@ -222,7 +224,7 @@ else()
     while(NOT "${symbols}" STREQUAL "")
         string(FIND "${symbols}" "\n" line_end)
         if(line_end EQUAL -1)
-            set(line "${symbols}")
+            string(CONCAT line "${symbols}")
             set(symbols "")
         else()
             string(SUBSTRING "${symbols}" 0 ${line_end} line)
@@ -233,13 +235,43 @@ else()
         if("${line}" STREQUAL "")
             continue()
         endif()
-        # nm prints "<address> <type> <name>", on Darwin after the file and slice that -A adds;
-        # the last token is the symbol.
-        string(REGEX MATCH "[^ ]+$" symbol "${line}")
-        if(NOT "${symbol}" STREQUAL "")
-            string(APPEND extracted_symbols "${symbol}\n")
-            math(EXPR extracted_count "${extracted_count} + 1")
+        # nm prints "<address> <type> <name>", with the file and slice that -A adds before those
+        # columns on Darwin; the complete remainder after the type column is the symbol, spaces
+        # included.
+        if(SYSTEM STREQUAL "Darwin")
+            string(CONCAT nm_line "${line}")
+            if(nm_line MATCHES "^\\(for architecture [^)]*\\):(.*)$")
+                string(CONCAT nm_line "${CMAKE_MATCH_1}")
+            endif()
+            string(CONCAT nm_rest "${nm_line}")
+            string(CONCAT symbol "")
+            while(NOT "${nm_rest}" STREQUAL "")
+                string(FIND "${nm_rest}" ": " nm_sep)
+                if(nm_sep EQUAL -1)
+                    break()
+                endif()
+                math(EXPR nm_after "${nm_sep} + 2")
+                string(SUBSTRING "${nm_rest}" ${nm_after} -1 nm_tail)
+                if(nm_tail MATCHES "^[0-9A-Fa-f]+ ([A-Za-z?]) (.+)$")
+                    if(NOT "${symbol}" STREQUAL "")
+                        message(FATAL_ERROR "ambiguous nm export row: ${line}")
+                    endif()
+                    string(CONCAT symbol "${CMAKE_MATCH_2}")
+                endif()
+                string(SUBSTRING "${nm_rest}" ${nm_after} -1 nm_rest)
+            endwhile()
+            if(symbol STREQUAL "")
+                message(FATAL_ERROR "unrecognised nm export row: ${line}")
+            endif()
+        else()
+            if(line MATCHES "^[0-9A-Fa-f]+ ([A-Za-z?]) (.+)$")
+                string(CONCAT symbol "${CMAKE_MATCH_2}")
+            else()
+                message(FATAL_ERROR "unrecognised nm export row: ${line}")
+            endif()
         endif()
+        string(APPEND extracted_symbols "${symbol}\n")
+        math(EXPR extracted_count "${extracted_count} + 1")
     endwhile()
 endif()
 
@@ -257,7 +289,7 @@ set(unexpected_text "")
 while(NOT "${extracted_symbols}" STREQUAL "")
     string(FIND "${extracted_symbols}" "\n" symbol_end)
     if(symbol_end EQUAL -1)
-        set(symbol "${extracted_symbols}")
+        string(CONCAT symbol "${extracted_symbols}")
         set(extracted_symbols "")
     else()
         string(SUBSTRING "${extracted_symbols}" 0 ${symbol_end} symbol)
@@ -302,11 +334,13 @@ dumpbin_mixed = '''
           4    3 00002000 ?leaked@@YAXXZ
           5      00003000 [NONAME]
           6    4          FACE (forwarded to other.Function)
+          7    5          PARENT_SCOPE (forwarded to other.Function)
+          8    6 00004000 CACHE
 
   Summary
         1000 .text
 '''
-dumpbin_unexpected = ["other_export", "?leaked@@YAXXZ", "[NONAME]", "FACE"]
+dumpbin_unexpected = ["other_export", "?leaked@@YAXXZ", "[NONAME]", "FACE", "PARENT_SCOPE", "CACHE"]
 
 [quick_check]
 check = """
@@ -318,6 +352,7 @@ check = """
 ✅ Both counts are integer counters, never if(<list>), so one rejected export named OFF, NO, N or FALSE still fails?
 ✅ Output is read one physical line at a time, never split through a CMake list, and every symbol is validated independently, so a directory or symbol containing [ or ; cannot merge rows?
 ✅ Both PE parsers keep the complete name field, so a decorated (?leaked@@YAXXZ) or nameless export reaches the allowlist and fails?
-✅ The dumpbin_mixed table reports exactly dumpbin_unexpected, and any unrecognised row between the table heading and Summary fails with the row text?
+✅ The nm parser keeps the complete symbol field after the address and single-letter type column, so a Mach-O symbol containing a space fails the allowlist, and an unrecognised nm row fails with the row text?
+✅ The dumpbin_mixed table reports exactly dumpbin_unexpected, including PARENT_SCOPE and CACHE, and any unrecognised row between the table heading and Summary fails with the row text?
 ✅ The header is a hash comment with the stakeholder lines through the one include entry?
 """
