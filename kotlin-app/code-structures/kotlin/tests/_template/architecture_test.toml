@@ -2155,6 +2155,9 @@ internal class SdkAccessTest {
             val name = directive.importedFqName?.asString() ?: continue
             // Match the original import before any alias, including imports of members.
             if (!test && (name == SDK_MODULE || name.startsWith("$SDK_MODULE."))) return false
+            if (path == MODULE && directive.visibleName == SDK &&
+                name != "{project_package}.sdk.$SDK"
+            ) return false
             if (!name.startsWith("{project_package}.sdk.") && name != "{project_package}.sdk") continue
             if (directive.isAllUnder || name.startsWith("{project_package}.sdk.$SDK.")) return false
             if (name == "{project_package}.sdk.$SDK" &&
@@ -2178,12 +2181,14 @@ internal class SdkAccessTest {
         }
         val app = path.startsWith("app/src/")
         val feature = path.startsWith("feature/")
-        if (surfaces.isNotEmpty() && !app && !test &&
-            (!feature || "/presentation/viewmodels/" !in path)
-        ) return false
+        val declarations = if (test) emptyList() else {
+            tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtClassOrObject>()
+        }
+        if (!test && (!feature || "/presentation/viewmodels/" !in path)) {
+            if (!app && surfaces.isNotEmpty()) return false
+            if (declarations.any { it.isHiltViewModel() }) return false
+        }
         if (feature && !test) {
-            val declarations = tree
-                .collectDescendantsOfType<org.jetbrains.kotlin.psi.KtClassOrObject>()
             if (retainsBehavior(tree, types)) return false
             if (tree.anyDescendantOfType<org.jetbrains.kotlin.psi.KtCallExpression> {
                     types.constructsInvalidType(it) || !validResource(it, types)
@@ -2197,12 +2202,16 @@ internal class SdkAccessTest {
             }
         }
         if (app && !test) {
-            val declarations = tree.declarations.filterIsInstance<org.jetbrains.kotlin.psi.KtClass>()
-                .map { it.name }
-            if ("ProfileSeedReceiver" in declarations && path != SEED) return false
-            if ("ProfileSeedEntryPoint" in declarations && path != ENTRY) return false
-            if (path == SEED && "ProfileSeedReceiver" !in declarations) return false
-            if (path == ENTRY && "ProfileSeedEntryPoint" !in declarations) return false
+            val names = declarations.map { it.name }
+            if (("ProfileSeedReceiver" in names) != (path == SEED)) return false
+            if (("ProfileSeedEntryPoint" in names) != (path == ENTRY)) return false
+            // A replacement provider may contain no reference to the SDK at all.
+            if (path == MODULE &&
+                tree.anyDescendantOfType<org.jetbrains.kotlin.psi.KtNamedFunction> {
+                    val property = it.sdkProperty()
+                    property != null && it.bodyExpression?.namePath() != "$SDK.$property"
+                }
+            ) return false
         }
         val refs = tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression>()
         for (ref in refs) {
@@ -2241,14 +2250,24 @@ internal class SdkAccessTest {
                     return false
                 }
             }
-            if (app && !appReference(path, ref, owner?.name)) return false
+            if (app && !appReference(path, ref, owner?.name, types)) return false
         }
         return true
     }
 
+    private fun org.jetbrains.kotlin.psi.KtAnnotated.hasAnnotationNamed(fqName: String) =
+        annotationEntries.any { entry ->
+            val name = entry.shortName?.asString() ?: return@any false
+            name == fqName.substringAfterLast('.') || entry.containingKtFile.importDirectives.any {
+                it.aliasName == name && it.importedFqName?.asString() == fqName
+            }
+        }
+
+    private fun org.jetbrains.kotlin.psi.KtClassOrObject.isHiltViewModel() =
+        hasAnnotationNamed("dagger.hilt.android.lifecycle.HiltViewModel")
+
     private fun isViewModel(owner: org.jetbrains.kotlin.psi.KtClass) =
-        owner.name?.endsWith("ViewModel") == true ||
-            owner.annotationEntries.any { it.shortName?.asString() == "HiltViewModel" }
+        owner.name?.endsWith("ViewModel") == true || owner.isHiltViewModel()
 
     // Both member lookup and assignment tracking need the type of a stored receiver.
     private fun storedType(
@@ -2451,7 +2470,7 @@ internal class SdkAccessTest {
         val ctor = parameter.parent.parent as? org.jetbrains.kotlin.psi.KtPrimaryConstructor ?: return false
         val model = ctor.parent as? org.jetbrains.kotlin.psi.KtClass ?: return false
         return parameter.typeReference == direct && model.name?.endsWith("ViewModel") == true &&
-            model.annotationEntries.any { it.shortName?.asString() == "HiltViewModel" } &&
+            model.isHiltViewModel() &&
             ctor.annotationEntries.any {
                 it.shortName?.asString() in setOf("Inject", "AssistedInject")
             }
@@ -6326,6 +6345,13 @@ internal class SdkAccessTest {
             parameter.typeReference?.text?.removeSurrounding("`") == surface
     }
 
+    private fun org.jetbrains.kotlin.psi.KtNamedFunction.sdkProperty(): String? {
+        val property = providers[name] ?: return null
+        val module = parent.parent as? org.jetbrains.kotlin.psi.KtClassOrObject
+        if (module?.name != "SdkModule" || !hasAnnotationNamed("dagger.Provides")) return null
+        return property
+    }
+
     private fun sdkAccess(
         path: String,
         ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
@@ -6338,10 +6364,9 @@ internal class SdkAccessTest {
         return when (path) {
             APPLICATION -> owner.name == "onCreate" && selector is org.jetbrains.kotlin.psi.KtCallExpression &&
                 selector.calleeName == "initialize"
-            MODULE -> owner.name in providers && providers[owner.name] == selector?.namePath() &&
-                owner.getParentOfType<org.jetbrains.kotlin.psi.KtObjectDeclaration>(true)
-                    ?.name == "SdkModule" && owner.bodyExpression?.unwrapped() == access &&
-                owner.annotationEntries.any { it.shortName?.asString() == "Provides" }
+            MODULE -> owner.parent.parent is org.jetbrains.kotlin.psi.KtObjectDeclaration &&
+                owner.sdkProperty() != null && owner.bodyExpression?.unwrapped() == access &&
+                bindingOf(ref) == null
             else -> false
         }
     }
@@ -6367,10 +6392,33 @@ internal class SdkAccessTest {
         }
     }
 
+    // Standalone source examples may omit imports for SDK surface types.
+    private val surfaceTypes = setOf(
+        "Circulation", "Tasks", "Notices", "Receipts", "Desk", "Fines", "Holds",
+        "ReadingLog", "Access", "Account", "Overlay", "Diagnostics",
+    )
+
+    private fun unrelatedAppValue(
+        ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+        types: FeatureTypes,
+    ): Boolean {
+        // A selector such as other.account cannot be shadowed by a local account.
+        if (ref.receiver != null) return false
+        val binding = bindingOf(ref) as? org.jetbrains.kotlin.psi.KtCallableDeclaration
+            ?: return false
+        if (binding is org.jetbrains.kotlin.psi.KtNamedFunction) return false
+        val reference = binding.typeReference ?: return false
+        if (reference.typeElement is org.jetbrains.kotlin.psi.KtFunctionType) return true
+        val type = userType(reference)?.let(types::resolve) ?: return false
+        return type !in surfaceTypes && type !in setOf("<unbound>", "Any", "kotlin.Any") &&
+            !(type.startsWith("{project_package}.sdk.") && ".api.surface." in type)
+    }
+
     private fun appReference(
         path: String,
         ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
         owner: String?,
+        types: FeatureTypes,
     ): Boolean {
         val name = ref.getReferencedName()
         if (name == "ProfileSeedEntryPoint" && path != SEED) return false
@@ -6383,6 +6431,8 @@ internal class SdkAccessTest {
         if (name == "signIn" || name == "verifyOtp") {
             return path == SEED && owner == "onReceive" && receiver == "account"
         }
+        val surfaceValue = name in setOf("agent", "account", "diagnostics")
+        if (surfaceValue && unrelatedAppValue(ref, types)) return true
         if (name in setOf("agent", "account", "sdkState") && expression != null &&
             expression.calleeRef == ref
         ) {
@@ -6393,7 +6443,7 @@ internal class SdkAccessTest {
             return (path == STATE && receiver == "entryPoint" && owner == "rememberAppState") ||
                 (path == SEED && receiver == "graph" && name == "account" && owner == "onReceive")
         }
-        if (receiver == SDK || name !in setOf("agent", "account", "diagnostics")) return true
+        if (receiver == SDK || !surfaceValue) return true
         // Surface values can only be forwarded to the named wiring and routing helpers.
         if (value.parent is org.jetbrains.kotlin.psi.KtValueArgument) {
             val call = ref.getParentOfType<org.jetbrains.kotlin.psi.KtCallExpression>(true)
@@ -6430,6 +6480,75 @@ internal class SdkAccessTest {
                 call?.calleeName in setOf("signIn", "verifyOtp")
             else -> false
         }
+    }
+
+    @Test
+    fun `given SDK providers when a binding replaces the SDK or its property then it fails`() {
+        fun module(methods: String) = "@Module object SdkModule { $methods }"
+        val agent = "@Provides fun providesAgent(): Circulation = "
+        val valid = agent + "$SDK.agent"
+        expectAllowed(allowed(MODULE, module(valid)))
+        assertFalse(allowed(MODULE, module(agent + "$SDK.account")))
+        assertFalse(allowed(MODULE, module(agent + "Alternate.circulation")))
+        assertFalse(allowed(MODULE, module(valid.replace("()", "($SDK: Replacement)"))))
+        assertFalse(allowed(MODULE, module("val $SDK = Replacement(); $valid")))
+        assertFalse(allowed(MODULE, "import other.Replacement as $SDK" + Char(10) + module(valid)))
+        val alias = "import dagger.Provides as Bind" + Char(10)
+        val bound = module(valid.replace("@Provides", "@Bind"))
+        expectAllowed(allowed(MODULE, alias + bound))
+        assertFalse(allowed(MODULE, alias + bound.replace(SDK, "Alternate")))
+        val state = "@Provides fun providesSdkState() = "
+        expectAllowed(allowed(MODULE, module("$valid; $state$SDK.state")))
+        assertFalse(allowed(MODULE, module("$valid; ${state}Alternate.state")))
+    }
+
+    @Test
+    fun `given nested profile declarations when outside their designated file then they fail`() {
+        val receiver = "object Tools { class ProfileSeedReceiver : BroadcastReceiver() }"
+        val entry = "class Tools { interface ProfileSeedEntryPoint }"
+        for ((path, source) in listOf(SEED to receiver, ENTRY to entry)) {
+            for (sourceSet in listOf("main", "release")) {
+                assertFalse(allowed(path.replace("nonMinifiedRelease", sourceSet), source))
+            }
+            expectAllowed(allowed(path, source))
+        }
+        assertFalse(allowed("$MAIN/Tools.kt", "object Tools { object ProfileSeedReceiver }"))
+        expectAllowed(allowed("$MAIN/Tools.kt", "object Tools { class OtherReceiver }"))
+    }
+
+    @Test
+    fun `given a Hilt model without surfaces when outside viewmodels then placement fails`() {
+        val root = "feature/notices/src/main/kotlin/presentation"
+        val model = "import dagger.hilt.android.lifecycle.HiltViewModel" + Char(10) +
+            "import javax.inject.Inject" + Char(10) + "import androidx.lifecycle.ViewModel" +
+            Char(10) + "@HiltViewModel class NoticesViewModel @Inject constructor() : ViewModel()"
+        assertFalse(allowed("$root/screens/NoticesViewModel.kt", model))
+        expectAllowed(allowed("$root/viewmodels/NoticesViewModel.kt", model))
+        val alias = model.replace("lifecycle.HiltViewModel", "lifecycle.HiltViewModel as Model")
+            .replace("@HiltViewModel", "@Model")
+        assertFalse(allowed("$root/screens/NoticesViewModel.kt", alias))
+        expectAllowed(allowed("$root/viewmodels/NoticesViewModel.kt", alias))
+        expectAllowed(allowed("$root/screens/NoticesScreen.kt", "class NoticesScreen"))
+    }
+
+    @Test
+    fun `given app surface names when bound to unrelated values then ordinary reads pass`() {
+        val file = "$MAIN/Other.kt"
+        for (name in listOf("account", "agent", "diagnostics")) {
+            expectAllowed(allowed(file, "fun label($name: String) = $name.uppercase()"))
+            expectAllowed(allowed(file, "fun count($name: Int) = format($name)"))
+            assertFalse(allowed(file, "fun leak() = $name.export()"))
+        }
+        val label = "fun label(account: Account) { val account: Label = title; show(account) }"
+        expectAllowed(allowed(file, label))
+        expectAllowed(allowed(file, "fun label(agent: Agent) = agent.name"))
+        expectAllowed(allowed(file, "fun label(account: () -> String) = account()"))
+        assertFalse(allowed(file, "fun <T> leak(account: T) = show(account)"))
+        assertFalse(allowed(file, "fun leak(account: Account) = account.export()"))
+        assertFalse(allowed(file, "fun leak(agent: Circulation?) = agent?.events"))
+        assertFalse(allowed(file, "fun leak(diagnostics: Diagnostics) = diagnostics.export()"))
+        assertFalse(allowed(file, "fun leak(account: String) = other.account.export()"))
+        assertFalse(allowed(file, "fun leak() { val agent = unknown(); agent.export() }"))
     }
 
     @Test
