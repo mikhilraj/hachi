@@ -26,7 +26,7 @@ one_file = true
 version_check = "if ({c_prefix}_abi_version() != {C_PREFIX}_ABI_VERSION) { ...; return 1; }"
 config_keys = ["{PROJECT}_DATA_DIR", "{PROJECT}_DATABASE_KEY_HEX", "{PROJECT}_DEVICE_TOKEN", "{PROJECT}_LANGUAGE_TAG", "{PROJECT}_HOST_APP_VERSION", "{PROJECT}_ENVIRONMENT", "{PROJECT}_BASE_URL"]
 data_dir = "{PROJECT}_DATA_DIR is the absolute path to a writable, app-private directory, read through read_env into caller-owned stack storage."
-language_default = "language_tag is a required BCP-47 tag (CoreConfigRecord's LanguageTag), so an empty view is refused by core_new. When {PROJECT}_LANGUAGE_TAG is absent, main points the view at the static text \"<market.default_locale>\", which the generator expands to product/contracts/market.toml [market] default_locale, so the default environment creates the core. No locale tag is typed into this template (S-51)."
+language_default = "language_tag is a required BCP-47 tag (CoreConfigRecord's LanguageTag), so an empty view is refused by core_new. When {PROJECT}_LANGUAGE_TAG is absent, main points the view at the static text \"<market.default_locale>\", which the generator expands to product/contracts/market.toml [market] default_locale, so the default environment creates the core; a set but empty {PROJECT}_LANGUAGE_TAG is refused before core_new. No locale tag is typed into this template (S-51)."
 create = "{c_prefix}_core_new(&config, &core)"
 callbacks = "a table with on_event and a read_screen stub and the host record as user_data; the other members NULL"
 host_record = "typedef struct host_state_t: a mutex, a condition variable and one completion slot (correlation id, status, result length, its arrival timestamp on the deadline's clock, a has_completion flag and a completion_clock_ok flag). It is prepared before set_callbacks, touched only under its lock, and destroyed only after {c_prefix}_core_free has returned, because free waits for every admitted callback"
@@ -56,7 +56,7 @@ read_screen = "The request/response stub: answers UNSUPPORTED, which the core re
 read_env = "A static helper that copies one {PROJECT}_* environment variable into caller-owned stack storage at once: getenv_s on MSVC (where /WX makes getenv C4996) and getenv plus an immediate copy elsewhere, so no later lookup can overwrite the value (C11 7.22.4.6)."
 hex_nibble = "A static helper that converts one hex digit to 0..15, or -1; it never reads past the string."
 parse_key = "A static helper that turns 64 hex characters into the 32-byte store key; exits 1 on a malformed value."
-environment_from = "A static helper that maps the optional environment text to LOCAL, STAGING or PRODUCTION."
+environment_from = "A static helper that maps the optional environment text to LOCAL, STAGING or PRODUCTION, defaulting an absent value to PRODUCTION and returning -1 for any other value."
 report_sync_failure = "A static helper that reads the calling thread's error detail, prints the numeric status, status text and available registry code to stderr, and releases both detail buffers."
 
 [includes]
@@ -120,9 +120,11 @@ output_example = '''/**
  * - {PROJECT}_DATABASE_KEY_HEX: 64 hex characters for the 32-byte store key (required; synthetic)
  * - {PROJECT}_DEVICE_TOKEN: an optional device token; absent means unauthenticated
  * - {PROJECT}_LANGUAGE_TAG: an optional BCP-47 tag; absent means the product's default locale,
- *   <market.default_locale> (product/contracts/market.toml [market] default_locale)
+ *   <market.default_locale> (product/contracts/market.toml [market] default_locale); an empty
+ *   value exits 1
  * - {PROJECT}_HOST_APP_VERSION: the host version text (default 1.0.0)
- * - {PROJECT}_ENVIRONMENT: LOCAL, STAGING or PRODUCTION (default PRODUCTION)
+ * - {PROJECT}_ENVIRONMENT: LOCAL, STAGING or PRODUCTION (default PRODUCTION when absent; any
+ *   other value exits 1)
  * - {PROJECT}_BASE_URL: the local backend URL, read only for LOCAL
  *
  * @par Output
@@ -731,39 +733,48 @@ static int parse_key(const char *hex, uint8_t out[HOST_KEY_BYTES]) {
 /**
  * @brief Maps the optional environment text to its enum value.
  *
- * Translates the {PROJECT}_ENVIRONMENT string into LOCAL, STAGING or the PRODUCTION default. An
- * absent or unknown value selects PRODUCTION, so a typing mistake can never point the example at
- * a local or staging backend by accident. The comparison is exact and case-sensitive, and the
- * helper keeps no copy of the text.
+ * Translates the {PROJECT}_ENVIRONMENT string into LOCAL, STAGING or PRODUCTION. An absent value
+ * selects the PRODUCTION default, while any present value outside those three exact,
+ * case-sensitive tokens is refused with -1 instead of silently falling back to PRODUCTION, so a
+ * typing mistake can never point the example at an unintended backend. The helper keeps no copy
+ * of the text and writes out only on success.
  *
- * @param[in] name  The {PROJECT}_ENVIRONMENT value, or NULL.
- * @return {C_PREFIX}_ENVIRONMENT_LOCAL or _STAGING for an exact match, else the PRODUCTION default.
+ * @param[in]  name  The {PROJECT}_ENVIRONMENT value, or NULL when it is absent.
+ * @param[out] out   The environment value, written only on success.
+ * @return 0 on success, -1 on a malformed value.
  * @note Thread-safety: Reads only the borrowed C string and immutable tokens. Safe on any thread.
  *
  * @par Usage
  * Called once in main to populate config.environment from {PROJECT}_ENVIRONMENT, after the
- * required keys were read and before the core is created.
+ * required keys were read and before the core is created; a -1 result prints an error and exits 1.
  *
  * Created_on: 23rd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-static {c_prefix}_environment_t environment_from(const char *name) {
+static int environment_from(const char *name, {c_prefix}_environment_t *out) {
+    static const char production_name[] = "PRODUCTION";
     static const char local_name[] = "LOCAL";
     static const char staging_name[] = "STAGING";
 
-    if (name != NULL && strcmp(name, local_name) == 0) {
-        return {C_PREFIX}_ENVIRONMENT_LOCAL;
+    if (name == NULL || strcmp(name, production_name) == 0) {
+        *out = {C_PREFIX}_ENVIRONMENT_PRODUCTION;
+        return 0;
     }
-    if (name != NULL && strcmp(name, staging_name) == 0) {
-        return {C_PREFIX}_ENVIRONMENT_STAGING;
+    if (strcmp(name, local_name) == 0) {
+        *out = {C_PREFIX}_ENVIRONMENT_LOCAL;
+        return 0;
     }
-    return {C_PREFIX}_ENVIRONMENT_PRODUCTION;
+    if (strcmp(name, staging_name) == 0) {
+        *out = {C_PREFIX}_ENVIRONMENT_STAGING;
+        return 0;
+    }
+    return -1;
 }
 
 /**
@@ -902,7 +913,11 @@ int main(void) {
     have_environment = read_env(environment_env, sizeof environment, environment);
     have_language = read_env(language_env, sizeof language, language);
     have_host_version = read_env(host_version_env, sizeof host_version, host_version);
-    environment_value = environment_from(have_environment != 0 ? environment : NULL);
+    environment_value = {C_PREFIX}_ENVIRONMENT_PRODUCTION;
+    if (environment_from(have_environment != 0 ? environment : NULL, &environment_value) != 0) {
+        (void)fprintf(stderr, "{PROJECT}_ENVIRONMENT must be LOCAL, STAGING or PRODUCTION\n");
+        return 1;
+    }
     // base_url is read only for LOCAL; for any other environment it is never read at all.
     have_base_url = 0;
     if (environment_value == {C_PREFIX}_ENVIRONMENT_LOCAL) {
@@ -916,6 +931,10 @@ int main(void) {
     }
     if (parse_key(key_hex, key) != 0) {
         (void)fprintf(stderr, "{PROJECT}_DATABASE_KEY_HEX must be 64 hex characters\n");
+        return 1;
+    }
+    if (have_language != 0 && language[0] == '\0') {
+        (void)fprintf(stderr, "{PROJECT}_LANGUAGE_TAG must not be empty\n");
         return 1;
     }
     config.data_dir.ptr = (const uint8_t *)data_dir;
@@ -1008,6 +1027,7 @@ cleanup:
 [quick_check]
 check = """
 ✅ Checks {c_prefix}_abi_version() first, before reading any configuration, and reads {PROJECT}_BASE_URL only when the environment is LOCAL?
+✅ Rejects an empty {PROJECT}_LANGUAGE_TAG and any {PROJECT}_ENVIRONMENT value outside LOCAL, STAGING and PRODUCTION before core_new, exiting 1?
 ✅ Reads only {PROJECT}_* environment variables, never a literal path, host or credential?
 ✅ Copies each value into caller-owned stack storage with read_env before the next lookup: getenv_s on MSVC (no C4996 under /WX), getenv plus an immediate copy elsewhere?
 ✅ Uses only <{project}_core.h>, hosted libc, <time.h> and the platform mutex/condition-variable header (with <unistd.h> on POSIX for _POSIX_CLOCK_SELECTION); creates no thread?

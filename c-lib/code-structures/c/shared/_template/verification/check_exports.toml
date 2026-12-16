@@ -24,7 +24,7 @@ invocation = "add_test(NAME check_exports COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_
 elf = "ELF: nm --dynamic --defined-only --extern-only"
 macho = "Mach-O (SYSTEM STREQUAL Darwin): nm -A -arch all -gU. Plain nm -gU reads only the host slice of a universal library, so an export present only in another slice (x86_64 beside arm64) would pass unseen; -arch all reads every slice, and -A puts the file and slice before each symbol instead of a header line per slice, so the address and single-letter type columns still precede the complete symbol field"
 windows = "PE/COFF (SYSTEM STREQUAL Windows): dumpbin /nologo /exports \"$LIB\" (or llvm-readobj --coff-exports), parsing the ordinal/hint/RVA/name table; the .dll is the LIB argument and the import .lib is not an export table (S-18)"
-whole_name = "Every parser hands the complete exported-name field to the allowlist. The nm branches parse the complete symbol field after the address and single-letter type column (so a Mach-O symbol containing a space stays whole), and on Darwin a row must start with the exact LIB: prefix before that one parse. llvm-readobj takes everything after the single Name: delimiter. The dumpbin branch takes the name after the RVA, or after the hint when a forwarded export has a blank RVA, and accepts a row ending in (forwarded to ...) only through the forwarder pattern. It keeps decorated names such as ?leaked@@YAXXZ, reports an ordinal-only export as [NONAME] and fails on an unrecognised nm or dumpbin row."
+whole_name = "Every parser hands the complete exported-name field to the allowlist. The nm branches parse the complete symbol field after the address and single-letter type column (so a Mach-O symbol containing a space stays whole), and on Darwin a row must start with the exact LIB: prefix before that one parse. llvm-readobj takes everything after the single Name: delimiter and fails on a malformed Name: row. The dumpbin branch takes the name after the single delimiter space following the RVA, or after the ten-column blank RVA gap when a forwarded export has no RVA, while preserving leading spaces and names containing spaces, and accepts a row ending in (forwarded to ...) only through the forwarder pattern that allows parentheses inside the target. It keeps decorated names such as ?leaked@@YAXXZ, reports an ordinal-only export as [NONAME], including in a headerless table, and fails on an unrecognised nm or dumpbin row."
 families = ["^{c_prefix}_", "uniffi_", "ffi_"]
 allowlist = ["{c_prefix}_cabi_core_factory: the sdk root package's Rust-ABI hook, not part of the C ABI and never in the header (rust-sdk decision 34; c-lib.md §2.3)"]
 forbidden = ["{c_prefix}_native_*: hand-written C symbols must stay hidden and never enter the dynamic table (D22)"]
@@ -164,6 +164,8 @@ if(SYSTEM STREQUAL "Windows")
                 string(CONCAT export_name "${CMAKE_MATCH_1}")
             elseif(line STREQUAL "Name:")
                 set(export_name "[NONAME]")
+            elseif(line MATCHES "^Name:")
+                message(FATAL_ERROR "unrecognised llvm-readobj export row: ${line}")
             else()
                 continue()
             endif()
@@ -171,34 +173,42 @@ if(SYSTEM STREQUAL "Windows")
             math(EXPR extracted_count "${extracted_count} + 1")
         else()
             # Skip the dumpbin preamble (including the ordinal base) and section summary.
-            # A bare table can also start directly with an ordinal and a hexadecimal hint.
-            string(REGEX REPLACE "[ \t]+" " " line "${line}")
-            if(line STREQUAL "ordinal hint RVA name")
+            # A bare table can also start directly with an ordinal/hint/RVA row or a [NONAME]
+            # row. Spaces are never collapsed: the ten-column blank RVA gap and the single
+            # delimiter before an ordinary name are matched directly, so a leading space in a
+            # name survives.
+            if(line MATCHES "^ordinal[ \t]+hint[ \t]+RVA[ \t]+name$")
                 set(in_export_table TRUE)
                 continue()
             elseif(line STREQUAL "Summary")
                 break()
             elseif(line STREQUAL "")
                 continue()
-            elseif(NOT in_export_table AND NOT line MATCHES "^[0-9]+ [0-9A-Fa-f]+ ")
+            elseif(NOT in_export_table AND
+                    NOT line MATCHES "^[0-9]+[ \t]+[0-9A-Fa-f]+[ \t]+" AND
+                    NOT line MATCHES "^[0-9]+[ \t]+\\[NONAME\\]")
                 continue()
             endif()
             set(in_export_table TRUE)
 
-            # A forwarder has a blank RVA. Read its public name before trying the ordinary
-            # row, since a name like FACE also looks like a hexadecimal address. A row ending
-            # in " (forwarded to ...)" is accepted only through the forwarder pattern, so its
-            # name can never be misread as an RVA beside a later name field.
-            if(line MATCHES " \\(forwarded to [^)]+\\)$")
-                if(line MATCHES "^[0-9]+ [0-9A-Fa-f]+ (.+) \\(forwarded to [^)]+\\)$")
+            # A [NONAME] row carries no name; its optional columns may include hint and RVA.
+            # A forwarder has a blank RVA, shown as the ten-column gap between the hint and the
+            # public name. Read it before trying the ordinary row, since a name like FACE also
+            # looks like a hexadecimal address. The suffix ends at the last ')', so a target
+            # such as other.Func() stays whole. A row ending in " (forwarded to ...)" is
+            # accepted only through the forwarder pattern, so its name can never be misread as
+            # an RVA beside a later name field.
+            if(line MATCHES
+                    "^[0-9]+[ \t]+([0-9A-Fa-f]+[ \t]+)?([0-9A-Fa-f]+[ \t]+)?\\[NONAME\\]( .+)?$")
+                set(export_name "[NONAME]")
+            elseif(line MATCHES " \\(forwarded to .+\\)$")
+                if(line MATCHES "^[0-9]+[ \t]+[0-9A-Fa-f]+          (.+) \\(forwarded to .+\\)$")
                     string(CONCAT export_name "${CMAKE_MATCH_1}")
                 else()
                     message(FATAL_ERROR "unrecognised dumpbin export row: ${line}")
                 endif()
-            elseif(line MATCHES "^[0-9]+ [0-9A-Fa-f]+ [0-9A-Fa-f]+ ([^ ]+)( = .+| \\(.+\\))?$")
+            elseif(line MATCHES "^[0-9]+[ \t]+[0-9A-Fa-f]+[ \t]+[0-9A-Fa-f]+ (.+)$")
                 string(CONCAT export_name "${CMAKE_MATCH_1}")
-            elseif(line MATCHES "^[0-9]+ ([0-9A-Fa-f]+ )?\\[NONAME\\]( .+)?$")
-                set(export_name "[NONAME]")
             else()
                 message(FATAL_ERROR "unrecognised dumpbin export row: ${line}")
             endif()
@@ -341,12 +351,12 @@ dumpbin_mixed = '''
           6    4          FACE (forwarded to other.Function)
           7    5          PARENT_SCOPE (forwarded to other.Function)
           8    6 00004000 CACHE
-          9    7          FACE abcdefghij_ok (forwarded to other.Function)
+          9    7          FACE {c_prefix}_ok (forwarded to other.Function)
 
   Summary
         1000 .text
 '''
-dumpbin_unexpected = ["other_export", "?leaked@@YAXXZ", "[NONAME]", "FACE", "PARENT_SCOPE", "CACHE", "FACE abcdefghij_ok"]
+dumpbin_unexpected = ["other_export", "?leaked@@YAXXZ", "[NONAME]", "FACE", "PARENT_SCOPE", "CACHE", "FACE {c_prefix}_ok"]
 
 [quick_check]
 check = """
@@ -357,8 +367,8 @@ check = """
 ✅ Accepts the {c_prefix}_*, uniffi_* and ffi_* families and fails on any other symbol, with one line each?
 ✅ Both counts are integer counters, never if(<list>), so one rejected export named OFF, NO, N or FALSE still fails?
 ✅ Output is read one physical line at a time, never split through a CMake list, and every symbol is validated independently, so a directory or symbol containing [ or ; cannot merge rows?
-✅ Both PE parsers keep the complete name field, so a decorated (?leaked@@YAXXZ) or nameless export reaches the allowlist and fails?
+✅ Both PE parsers keep the complete name field, so a decorated (?leaked@@YAXXZ) or nameless export reaches the allowlist and fails, and a malformed llvm-readobj Name: row fails with the row text?
 ✅ The nm parser keeps the complete symbol field after the address and single-letter type column; on Darwin it requires the exact "<LIB>: " prefix after any "(for architecture ...):" and parses the rest once, so a spaced symbol whose name starts with a non-allowed prefix or a space is caught while a spaced symbol like _ffi_valid leaked whose prefix matches an allowed family passes the prefix rule, and an unrecognised nm row fails with the row text?
-✅ The dumpbin_mixed table reports exactly dumpbin_unexpected, including PARENT_SCOPE, CACHE and a forwarded name with a space, and any unrecognised row between the table heading and Summary fails with the row text?
+✅ The dumpbin_mixed table reports exactly dumpbin_unexpected, including PARENT_SCOPE, CACHE and a forwarded name with a space, while a leading-space name stays leading, a name containing spaces stays whole, a forwarder target with parentheses stays whole, a [NONAME] row starts a headerless table, and any unrecognised row between the table heading and Summary fails with the row text?
 ✅ The header is a hash comment with the stakeholder lines through the one include entry?
 """
