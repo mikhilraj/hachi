@@ -271,8 +271,64 @@ output_example = '''
 //!
 //! The event pump accepts copied callback records, resolves waiting operations by correlation id
 //! and delivers domain events to the `EventSink` in dequeue order. It reserves capacity for
-//! progress and notices separately so completions can still arrive under load. The composition
-//! root converts domain events to IPC events.
+//! progress and notices separately so completions can still arrive under load. The composition root
+//! converts domain events to IPC events.
+//!
+//! ## Responsibilities
+//! - Queue owned reports from the callbacks
+//! - Prioritize completions, terminal failures and update notices
+//! - Match early and registered completions to their callers
+//! - Deliver events in dequeue order and flush accepted logs at shutdown
+//!
+//! ## Contains
+//! - `PendingMap` tracks admission, registrations and completed ids
+//! - `EventPump` accepts records and coordinates closing
+//! - `PumpTask` consumes the queues and maps records to domain events
+//!
+//! ## Collaborators
+//! - `CabiCore` admits reads and registers dispatched operations
+//! - `CallbackSink` submits event records and log lines
+//! - `EventSink` and `LogSink` receive the ordered events and diagnostics
+//!
+//! ## Invariants
+//! - Each queue preserves arrival order
+//! - An early completion holds its place until resolved
+//! - A matching waiter receives its result before the event leaves
+//! - UI capacity includes records held behind earlier completions
+//! - Delivery occurs outside the pending lock
+//!
+//! ## Thread Safety
+//! Callback producers submit records under a short queue lock. One blocking worker consumes the
+//! queues. A dispatch worker can resolve an early completion at registration while the pending map
+//! preserves its delivery position.
+//!
+//! ## Error Handling
+//! An unknown record produces a diagnostic. A malformed completion fails its waiter. Duplicate or
+//! unmatched completions do not reach the sink. If delivery or the final log flush stalls, close
+//! can report `DeadlineExpired` to the caller.
+//!
+//! ## Performance Considerations
+//! Separate UI and log bounds protect the priority queue from bursts. A bounded set of recently
+//! completed ids supports duplicate checks without scanning the history.
+//!
+//! ## IPC Contract
+//! - The pump supplies domain values to the composition root through `EventSink`
+//! - `ipc_event_from_core` maps those values to presentation events
+//! - The UI channel sends the versioned envelope on `EVENT_NAME`
+//!
+//! ## Examples
+//! - A completion that arrives before registration waits for its caller
+//! - A full UI queue can refuse a notice while accepting a terminal event
+//! - Closing the pending map answers outstanding waiters with `SHUT_DOWN`
+//!
+//! Created_on: 5th-Nov-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tech Lead
+//! Review_date: N/A
+//! Domain_expert: Platform Engineer
+//! Related_tickets: N/A
 // crates/shell/infrastructure/src/core/events.rs
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -349,7 +405,19 @@ pub struct PendingMap {
     sink: Arc<dyn EventSink>,
 }
 
-/// One registered network-backed verb: the result it expects and the oneshot it awaits.
+/*
+Purpose: Binds the expected completion kind to the channel that returns the typed result to one
+caller.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 struct Waiter {
     /// The result shape the dispatched operation requires.
     expected: CompletionKind,
@@ -357,7 +425,19 @@ struct Waiter {
     sender: oneshot::Sender<Result<CoreOutcome, CoreError>>,
 }
 
-/// One priority event in the pump's dequeue order; it leaves only after every entry ahead of it.
+/*
+Purpose: Preserves a record's position in delivery order while earlier completions await
+registration or resolution.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 enum Outbound {
     /// A completion that arrived during an FFI dispatch before its waiter registered.
     Early(AgentEventRecord),
@@ -373,6 +453,19 @@ enum Outbound {
     Ui(CoreEvent),
 }
 
+/*
+Purpose: Tracks admission, waiters, ordered delivery and bounded completion history under the
+pending map lock.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 #[derive(Default)]
 struct PendingState {
     /// Outstanding operations keyed by the correlation id returned at dispatch.
@@ -414,6 +507,19 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 impl PendingState {
+    /*
+    Purpose: Indexes each completed id once and evicts the oldest ids from both collections at the
+    history limit.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn record_completed(&mut self, id: CoreCorrelationId) {
         if self.completed_set.insert(id.clone()) {
             self.completed.push_back(id);
@@ -600,6 +706,18 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 impl Drop for Registration {
+    /*
+    Purpose: Cancels any outstanding waiter for this id when its owning future goes away.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn drop(&mut self) {
         self.pending.cancel(&self.id);
     }
@@ -636,6 +754,19 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 impl Drop for ReadGuard {
+    /*
+    Purpose: Finishes the admitted read under the pending lock so shutdown can observe the idle
+    state.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn drop(&mut self) {
         self.pending
             .inner
@@ -1246,6 +1377,18 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 impl Drop for DispatchGuard {
+    /*
+    Purpose: Releases a dispatch slot only if registration has yet to take responsibility for it.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn drop(&mut self) {
         if self.armed {
             self.pending.abort_dispatch();
@@ -1253,7 +1396,19 @@ impl Drop for DispatchGuard {
     }
 }
 
-/// One record waiting for the pump; completions and terminal failures drain ahead of UI notices.
+/*
+Purpose: Identifies the next queued record for the pump, which drains terminal events ahead of UI
+notices.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 #[derive(Debug)]
 enum InboundEvent {
     /// A completion that resolves the adapter's pending entry before it leaves in dequeue order.
@@ -1270,7 +1425,18 @@ enum InboundEvent {
     Log(ShellLogLine),
 }
 
-/// Shared queues between the callbacks' `submit()`/`submit_log()` and the single `PumpTask`.
+/*
+Purpose: Shares the event and log queues between callback producers and the single pump consumer.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 #[derive(Default)]
 struct PumpQueues {
     /// Dedicated unbounded priority FIFO for OPERATION_COMPLETED and terminal Failure records;
@@ -1586,12 +1752,36 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 impl Drop for EventPump {
+    /*
+    Purpose: Requests a bounded drain when the pump leaves scope, even without an explicit close.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn drop(&mut self) {
         self.close();
     }
 }
 
-/// The pump task's private state; one consumer per core.
+/*
+Purpose: Owns the consumer loop for one core and connects its callback queues to pending operations
+and the log sink.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 struct PumpTask {
     /// Matches completions to waiting operations and orders sink delivery.
     pending: PendingMap,

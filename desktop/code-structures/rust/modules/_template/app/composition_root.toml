@@ -300,10 +300,62 @@ must_read = [
 output_example = '''
 //! # Desktop Composition Root
 //!
-//! The composition root builds the infrastructure adapters, passes their ports to `AppState::new`
-//! and registers the presentation commands. It connects core events to the UI and native
-//! notifications. Process guards keep the instance lock and core handle alive while the shell
-//! shuts down.
+//! The composition root builds the Tauri application and controls the lifetime of the shell. It
+//! settles single-instance ownership before opening the rolling log, wires platform and core ports
+//! into application state, registers the presentation commands and connects the main window to
+//! queued events and native notifications.
+//!
+//! ## Responsibilities
+//! - Forward a second launch to the process that owns the session
+//! - Select the platform services and start the core before installing command handlers
+//! - Attach the UI channel and start both listeners once the window is ready
+//! - Coordinate core shutdown, native notice delivery and the final log flush
+//!
+//! ## Contains
+//! - `run` and `setup` build the application and connect its window
+//! - `UiChannel` tracks document readiness, delivery acknowledgements and retries
+//! - `ProcessGuards` keeps the instance guard and optional core handle alive
+//! - `shutdown` coordinates bounded drains at exit
+//!
+//! ## Collaborators
+//! - `shell_application::AppState` exposes the injected ports to commands
+//! - `shell_presentation::commands` supplies the registered handlers
+//! - `shell_infrastructure::core::adapter` checks compatibility and owns ABI calls
+//! - `window` and `tray` configure the main window and its menu
+//!
+//! ## Invariants
+//! - Only the first instance opens `shell.log`
+//! - The handler set matches `ipc::commands::ALL_COMMANDS`
+//! - A new document must report its own listener before it receives events
+//! - A retained delivery requires an acknowledgement from the matching document
+//!
+//! ## Thread Safety
+//! Tauri owns the event loop. Listener workers request focus on the main thread. The notice worker
+//! calls the native notifier independently so a delayed notification cannot stall UI delivery.
+//!
+//! ## Error Handling
+//! A keyring failure stops startup before setup and triggers recovery guidance. An ABI mismatch
+//! selects `IncompatibleCore` and the update-required view. Shell settings remain available while
+//! operations that require the core return the recorded refusal.
+//!
+//! ## Performance Considerations
+//! Independent quotas bound pending notices, routes and transient events. A failed emit schedules a
+//! retry with bounded backoff. Shutdown limits the wait for native notifications and can defer the
+//! final flush.
+//!
+//! ## Platform Support
+//! - Windows uses the package mode to select toast or tray notifications
+//! - Linux checks for a tray host and can use the window menu instead
+//! - macOS requires additional platform adapters
+//!
+//! Created_on: 5th-Nov-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tech Lead
+//! Review_date: N/A
+//! Domain_expert: Platform Engineer
+//! Related_tickets: N/A
 // src-tauri/src/app/composition_root.rs
 
 use std::collections::VecDeque;
@@ -490,7 +542,18 @@ const EMIT_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 /// The longest the shutdown order waits for the notice worker to attempt retained notices.
 const NOTICE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The lane of one event in the IPC order: its quota and how it leaves.
+/*
+Purpose: Determines which retention quota an event consumes and when the channel may release it.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lane {
     /// An Event::Notice; it leaves once the current document acknowledges its delivery.
@@ -527,7 +590,19 @@ impl Lane {
     }
 }
 
-/// One event of the IPC order.
+/*
+Purpose: Tracks one queued event by sequence number so an emit outside the lock can mark the same
+entry as sent.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 struct Outgoing {
     /// Its quota and how it leaves.
     lane: Lane,
@@ -581,7 +656,19 @@ impl Outgoing {
     }
 }
 
-/// The IPC order and what the current document's UI reported.
+/*
+Purpose: Keeps the delivery order, acknowledgements and listener state for the current UI document
+together under one lock.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 #[derive(Default)]
 struct PendingUi {
     /// Set by the current document's LISTENER_READY_NAME report; cleared when a document starts
@@ -715,7 +802,19 @@ impl PendingUi {
 /// The held lock of UiChannel's IPC state; flush() takes it and hands it back after its walk.
 type PendingLock<'a> = std::sync::MutexGuard<'a, PendingUi>;
 
-/// What one UiChannel::flush() did.
+/*
+Purpose: Distinguishes a finished flush from a concurrent emitter or a failed delivery that needs a
+retry.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flushed {
     /// Everything was emitted, or nothing can be: no document listens or detach() ran.
@@ -728,7 +827,19 @@ enum Flushed {
     Failed,
 }
 
-/// The native copies of notices, in arrival order, for the one notice worker.
+/*
+Purpose: Keeps native notifications in arrival order and tracks the worker through shutdown
+independently of UI delivery.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 #[derive(Default)]
 struct NativeNotices {
     /// Notification-safe bodies not yet handed to AppState::notify, oldest first.
@@ -754,7 +865,19 @@ struct NativeNotices {
     running: bool,
 }
 
-/// The native verdict distinguishes lost notices from work left at the deadline.
+/*
+Purpose: Reports earlier evictions separately from notifications still waiting or in progress at the
+drain deadline.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 struct NativeDrain {
     /// Total native copies evicted, even when the retained queue has since emptied.
     evicted: u64,
@@ -788,6 +911,15 @@ the native queue. No lock is held across an IPC emit: one thread at a time emits
 (PendingUi::emitting) while the others queue behind it, so detach(), a page load or an
 acknowledgement never waits on a stalled emit. The AppHandle is cloned out of its slot before each
 emit and no lock is held across AppState::notify.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
 */
 struct UiChannel {
     /// The AppHandle slot the setup hook fills and the exit handler clears.
@@ -1333,6 +1465,15 @@ and kept, so every listener report replays it. Other events join the order and s
 next document starts loading after their emit. emit never waits on the OS notifier.
 
 Thread Safety: Called on the pump task and the dispatch workers; UiChannel orders its state.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
 */
 pub struct TauriEventSink {
     /// The one path to the UI's listener and the notice worker.
@@ -1411,6 +1552,15 @@ The logging infrastructure crate owns the local rolling log.
 
 Thread Safety: Both sides are Send + Sync. Appends and rotation run only on the background
 writer thread, off the callback thread and off every calling thread.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
 */
 struct ShellLogSink(Arc<dyn ShellLog>);
 
@@ -1461,7 +1611,18 @@ impl LogSink for ShellLogSink {
 /// ProcessGuards::drop wakes both listeners immediately on shutdown.
 const LISTENER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// What one listener poll found.
+/*
+Purpose: Tells a listener whether to deliver an item, wait, retry a failed read or exit permanently.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 enum Poll<T> {
     /// One item to hand on now; the listener polls again at once.
     Item(T),
@@ -1583,6 +1744,19 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 impl Drop for ProcessGuards {
+    /*
+    Purpose: Sets the stop flag under the listener lock and wakes both workers before releasing the
+    guards.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn drop(&mut self) {
         let (lock, cvar) = &*self.listener_stop;
         *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -1590,8 +1764,19 @@ impl Drop for ProcessGuards {
     }
 }
 
-/// The core run() starts with: the port AppState holds and, for a live CabiCore, the handle
-/// ProcessGuards shares.
+/*
+Purpose: Pairs the port destined for AppState with the optional live handle retained by
+ProcessGuards.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 struct StartedCore {
     /// CabiCore, or IncompatibleCore when the ABI check refused the library.
     port: Arc<dyn CorePort>,
@@ -2023,7 +2208,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// What the setup hook hands the two listeners once the main window is ready.
+/*
+Purpose: Groups the inputs setup passes to the launch and activation listeners once the main window
+is ready.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 struct Listeners {
     /// The single-instance guard the forwarded-launch listener polls through a Weak reference.
     single_instance: Weak<SingleInstanceGuard>,

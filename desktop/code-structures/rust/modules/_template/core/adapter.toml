@@ -342,6 +342,69 @@ output_example = '''
 //! creating a handle, installs the callback table and pairs each asynchronous operation with its
 //! completion. The handwritten extern declarations live here so `cargo xtask check-header` can
 //! compare them directly with the exported header at `c/include/{project}_core.h`.
+//!
+//! ## Responsibilities
+//! - Declare the ABI symbols and build the production function table
+//! - Check compatibility before calling `_core_new`
+//! - Install callbacks and retain the sink through detachment
+//! - Run local reads and dispatch network operations on blocking workers
+//! - Read error details before another ABI call can overwrite them
+//! - Close admission before shutting down the core
+//!
+//! ## Contains
+//! - `CabiCore` implements the live port
+//! - `CabiTable` groups the function pointers used by the adapter
+//! - `read_buffer` decodes a local result and releases its buffer
+//! - `dispatch` pairs a returned correlation id with a waiter
+//! - `IncompatibleCore` preserves the startup refusal
+//!
+//! ## Collaborators
+//! - `CoreHandle` guards shutdown and frees the last reference
+//! - `CallbackSink` supplies the callback table and its context
+//! - `PendingMap` matches callers to completions from the event pump
+//! - `core::json` decodes the SDK records
+//!
+//! ## Invariants
+//! - The version check precedes handle creation
+//! - The SDK receives record arguments as UTF-8 JSON views
+//! - An early completion retains its place until registration
+//! - The worker that receives a result buffer also frees it
+//! - A failed detach keeps the sink alive through the final free
+//! - Closed admission takes precedence over malformed input
+//!
+//! ## Thread Safety
+//! Blocking workers own their ABI calls and read thread-local diagnostics on the same thread. The
+//! pending map coordinates dispatch and completion without holding its lock while awaiting a reply.
+//! The registration guard removes abandoned waiters when a future drops.
+//!
+//! ## Error Handling
+//! The adapter preserves a registry code supplied by the core and falls back to the status when
+//! necessary. Unsupported operations return `CAPABILITY_UNSUPPORTED` while admission is open. After
+//! shutdown starts, new operations return `SHUT_DOWN` before entering the library.
+//!
+//! ## Performance Considerations
+//! A local read decodes its output before releasing the buffer. A network operation uses a single
+//! reply channel and a pending entry. The completion wait is bounded by `COMMAND_TIMEOUT_MS` and
+//! requires no polling.
+//!
+//! ## Platform Support
+//! - Windows links the core and checks the exported ABI version at startup
+//! - Linux uses the same linked symbols and ownership rules
+//! - A future macOS build requires the same ABI contract
+//!
+//! ## Examples
+//! - `list_loans` sends a limit to `_core_list_tasks`
+//! - `decide_approval` selects the approve or deny verb and awaits its completion
+//! - `shutdown` attempts to detach the callback table before stopping the core
+//!
+//! Created_on: 5th-Nov-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tech Lead
+//! Review_date: N/A
+//! Domain_expert: Platform Engineer
+//! Related_tickets: N/A
 // crates/shell/infrastructure/src/core/adapter.rs
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -576,8 +639,19 @@ const FFI_DECISION_DENIED: &str = "denied";
 /// pay_fine. After shutdown the adapter returns SHUT_DOWN instead.
 const UNBOUND_OPERATION_CODE: &str = "CAPABILITY_UNSUPPORTED";
 
-/// Private FFI wire records serialized via shared_json_infrastructure so shell_domain inputs stay
-/// serde-free (S-66).
+/*
+Purpose: Encodes the requested loan limit for the task list ABI without adding serialization
+dependencies to the domain.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 #[derive(Serialize)]
 #[serde(crate = "shared_json_infrastructure::__serde")]
 struct ListTasksRecord {
@@ -585,8 +659,19 @@ struct ListTasksRecord {
     limit: u16,
 }
 
-/// The SDK's DecideApprovalRecord: approve_step and deny_step take it as UTF-8 JSON in a
-/// {c_prefix}_str_t; the decision is the verb, never a field.
+/*
+Purpose: Carries the approval id as UTF-8 JSON in a borrowed string view. The selected approve or
+deny verb conveys the decision.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 #[derive(Serialize)]
 #[serde(crate = "shared_json_infrastructure::__serde")]
 struct DecideApprovalRecord {
@@ -715,13 +800,8 @@ pointer; ids, scalars and views stay typed parameters (c-abi-contract.toml [reco
 
 Threading: The declarations are unsafe to call; every call site documents its SAFETY.
 */
-// SAFETY: Every declared symbol matches `{project}_core.h` verbatim (verified by `cargo xtask
-// check-header`)
-// and is linked from `{project}-core` built with `--features cabi`; every call site validates its
-// own invariants.
-// reason: `{project}_core::cabi::{c_prefix}_core_t` is an opaque handle declared without
-// `#[repr(C)]`
-// by `rust-sdk` and passed strictly behind raw pointers across the C ABI.
+// SAFETY: cargo xtask check-header checks these declarations against the linked core's C header
+// reason: the opaque core type lacks #[repr(C)] and crosses the ABI only through raw pointers
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     /// The ABI version the linked library was built with.
@@ -1212,6 +1292,19 @@ impl CabiCore {
         Ok({c_prefix}_id_t { bytes })
     }
 
+    /*
+    Purpose: Decodes one ASCII hexadecimal digit in either case and rejects any other byte before
+    assembling an id.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn hex_nibble(byte: u8) -> Option<u8> {
         match byte {
             b'0'..=b'9' => Some(byte - b'0'),
@@ -1468,6 +1561,19 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 impl Drop for CabiCore {
+    /*
+    Purpose: Runs the guarded shutdown path even if construction stopped before callbacks were
+    installed.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn drop(&mut self) {
         // Edge case: even if startup fails before sink installation, shutdown runs once
         // and consumes its thread-local diagnostic before the last handle frees the core.
@@ -2031,14 +2137,50 @@ impl CorePort for IncompatibleCore {
         Err(self.refusal.clone())
     }
 
+    /*
+    Purpose: Returns the startup refusal before allocating a correlation id for the loan list.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn list_loans(&self, _: LoanListInput) -> BoxFuture<'_, Result<LoanListOutcome, CoreError>> {
         self.refuse()
     }
 
+    /*
+    Purpose: Reports the ABI mismatch without parsing the requested loan id.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn get_loan(&self, _: GetLoanInput) -> BoxFuture<'_, Result<LoanSummaryOutcome, CoreError>> {
         self.refuse()
     }
 
+    /*
+    Purpose: Refuses the decision before choosing an approval verb or registering a waiter.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn decide_approval(
         &self,
         _: DecideApprovalInput,
@@ -2046,26 +2188,98 @@ impl CorePort for IncompatibleCore {
         self.refuse()
     }
 
+    /*
+    Purpose: Returns the compatibility error without submitting a login request.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn login(&self, _: LoginInput) -> BoxFuture<'_, Result<LoginOutcome, CoreError>> {
         self.refuse()
     }
 
+    /*
+    Purpose: Rejects verification before passing any input to the incompatible library.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn verify_otp(&self, _: VerifyOtpInput) -> BoxFuture<'_, Result<SessionOutcome, CoreError>> {
         self.refuse()
     }
 
+    /*
+    Purpose: Reports the startup failure without attempting a session change.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn sign_out(&self) -> BoxFuture<'_, Result<SignOutOutcome, CoreError>> {
         self.refuse()
     }
 
+    /*
+    Purpose: Returns the ABI refusal even when the linked library lacks a hold listing operation.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn list_holds(&self, _: HoldListInput) -> BoxFuture<'_, Result<HoldListOutcome, CoreError>> {
         self.refuse()
     }
 
+    /*
+    Purpose: Preserves the startup error for a hold request without dispatching it.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn place_hold(&self, _: PlaceHoldInput) -> BoxFuture<'_, Result<PlaceHoldOutcome, CoreError>> {
         self.refuse()
     }
 
+    /*
+    Purpose: Refuses cancellation without attempting to resolve the supplied hold id.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn cancel_hold(
         &self,
         _: CancelHoldInput,
@@ -2073,18 +2287,66 @@ impl CorePort for IncompatibleCore {
         self.refuse()
     }
 
+    /*
+    Purpose: Skips the local fine read and returns the recorded compatibility failure.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn list_fines(&self) -> BoxFuture<'_, Result<FineListOutcome, CoreError>> {
         self.refuse()
     }
 
+    /*
+    Purpose: Rejects payment with the startup refusal before any operation can begin.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn pay_fine(&self, _: PayFineInput) -> BoxFuture<'_, Result<PayFineOutcome, CoreError>> {
         self.refuse()
     }
 
+    /*
+    Purpose: Returns the stored incompatibility error in place of a profile lookup.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn get_profile(&self) -> BoxFuture<'_, Result<ProfileOutcome, CoreError>> {
         self.refuse()
     }
 
+    /*
+    Purpose: Rejects profile changes without forwarding the submitted fields to the core.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn update_profile(
         &self,
         _: UpdateProfileInput,
@@ -2092,6 +2354,18 @@ impl CorePort for IncompatibleCore {
         self.refuse()
     }
 
+    /*
+    Purpose: Reports the ABI refusal without reading the core log or substituting the shell log.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn export_logs(&self) -> BoxFuture<'_, Result<LogExportOutcome, CoreError>> {
         self.refuse()
     }
