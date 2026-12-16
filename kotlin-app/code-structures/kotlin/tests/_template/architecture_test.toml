@@ -1586,7 +1586,7 @@ internal class SdkAccessTest {
             // Stop at the first lexical scope with an applicable candidate. Functions
             // win ties, but an outer local function cannot displace a nearer callback.
             val locals = bindingsOf(ref, types = this) {
-                localBinding(it) && (it == binding || it in functions)
+                localBinding(it, ref) && (it == binding || it in functions)
             }
             if (locals.isNotEmpty()) return locals.any { it in functions }
 
@@ -1685,8 +1685,7 @@ internal class SdkAccessTest {
             }?.takeIf { explicit == null }
             if (value != null && value.parent !is org.jetbrains.kotlin.psi.KtFile &&
                 value.parent !is org.jetbrains.kotlin.psi.KtClassBody &&
-                !(value is org.jetbrains.kotlin.psi.KtParameter && value.hasValOrVar() &&
-                    value.parent.parent !in ref.parents)
+                (value !is org.jetbrains.kotlin.psi.KtParameter || localBinding(value, ref))
             ) return ResolvedValue(value)
             val name = ref.getReferencedName()
             if (implicit == null && name !in modelFlows && name !in members &&
@@ -2890,10 +2889,12 @@ internal class SdkAccessTest {
     private fun functionType(
         declaration: org.jetbrains.kotlin.psi.KtDeclarationWithReturnType?,
         types: FeatureTypes?,
+        allowNullable: Boolean = true,
     ): org.jetbrains.kotlin.psi.KtFunctionType? {
         var type = declaration?.typeReference?.typeElement
         val seen = mutableSetOf<org.jetbrains.kotlin.psi.KtTypeAlias>()
         while (true) {
+            if (!allowNullable && type is org.jetbrains.kotlin.psi.KtNullableType) return null
             val base = (type as? org.jetbrains.kotlin.psi.KtNullableType)?.innerType ?: type
             if (base !is org.jetbrains.kotlin.psi.KtUserType) {
                 return base as? org.jetbrains.kotlin.psi.KtFunctionType
@@ -6514,10 +6515,17 @@ internal class SdkAccessTest {
         return providerReceiverType(receiver.unwrapped(), ref, types) ?: "<unbound>"
     }
 
-    private fun localBinding(binding: org.jetbrains.kotlin.psi.KtNamedDeclaration) =
-        binding is org.jetbrains.kotlin.psi.KtNamedFunction && binding.isLocal ||
-            binding is org.jetbrains.kotlin.psi.KtProperty && binding.isLocal ||
-            binding is org.jetbrains.kotlin.psi.KtParameter && !binding.hasValOrVar()
+    private fun localBinding(
+        binding: org.jetbrains.kotlin.psi.KtNamedDeclaration,
+        ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
+    ) = when (binding) {
+        is org.jetbrains.kotlin.psi.KtNamedFunction -> binding.isLocal
+        is org.jetbrains.kotlin.psi.KtProperty -> binding.isLocal
+        // A property parameter is still a lexical input in later constructor defaults.
+        is org.jetbrains.kotlin.psi.KtParameter ->
+            !binding.hasValOrVar() || binding.parent.parent in ref.parents
+        else -> false
+    }
 
     private fun providerUse(
         ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
@@ -6528,16 +6536,24 @@ internal class SdkAccessTest {
         val call = ref.withParentheses().invocation()
         if (reference?.callableReference != ref && call == null) return false
 
-        // A same-scope function wins name(), but (name)() and name.invoke() read
-        // the property first. Require a declared non-null callback of matching arity.
+        fun applicableCallback(binding: org.jetbrains.kotlin.psi.KtCallableDeclaration): Boolean {
+            if (binding.typeReference != null) {
+                val type = functionType(binding, types, allowNullable = false) ?: return false
+                return call == null || acceptsArity(type, call)
+            }
+            val lambda = (binding as? org.jetbrains.kotlin.psi.KtProperty)
+                ?.initializer?.unwrapped() as? org.jetbrains.kotlin.psi.KtLambdaExpression
+                ?: return false
+            return call == null || lambda.valueParameters.size == call.valueArguments.size
+        }
+
+        // An applicable same-scope function wins a direct name() call.
         fun storedCallback(candidates: List<org.jetbrains.kotlin.psi.KtNamedDeclaration>):
             org.jetbrains.kotlin.psi.KtCallableDeclaration? {
             if (call == null) return null
             val field = candidates.singleOrNull(::stored)
                 as? org.jetbrains.kotlin.psi.KtCallableDeclaration ?: return null
-            val callback = field.typeReference?.typeElement
-                as? org.jetbrains.kotlin.psi.KtFunctionType ?: return null
-            if (!acceptsArity(callback, call)) return null
+            if (!applicableCallback(field)) return null
             if (call.calleeExpression == ref && candidates.any {
                     it is org.jetbrains.kotlin.psi.KtNamedFunction &&
                         applicableFunction(it, call, types)
@@ -6550,6 +6566,14 @@ internal class SdkAccessTest {
         val receiver = reference?.receiverExpression?.unwrapped() ?: ref.receiver
         if (receiver == null) {
             val receivers = types.appReceivers(ref)
+            // (name)() and name.invoke() read a value first. A nearer function
+            // cannot hide it, but an unknown receiver or a different value can.
+            if (call != null && call.calleeExpression != ref) {
+                val value = types.resolveValue(ref, implicit = receivers)
+                val field = value.declaration as? org.jetbrains.kotlin.psi.KtCallableDeclaration
+                    ?: return true
+                return field != value.lexical || !applicableCallback(field)
+            }
 
             // Local functions and callbacks can shadow a provider. A plain property
             // cannot rule out a method on an enclosing extension or lambda receiver.
@@ -6566,19 +6590,13 @@ internal class SdkAccessTest {
                     return call == null || applicableFunction(binding, call, types)
                 }
                 // Local values support invoke(), but ::name cannot refer to a local variable.
-                if (reference != null && localBinding(binding)) return false
-                val callback = functionType(binding, types)
-                if (callback != null) return call == null || acceptsArity(callback, call)
-                if (binding.typeReference != null) return false
-                val lambda = (binding as? org.jetbrains.kotlin.psi.KtProperty)
-                    ?.initializer?.unwrapped() as? org.jetbrains.kotlin.psi.KtLambdaExpression
-                    ?: return false
-                return call == null || lambda.valueParameters.size == call.valueArguments.size
+                if (reference != null && localBinding(binding, ref)) return false
+                return applicableCallback(binding)
             }
             val nearest = bindingsOf(ref, accepts = ::callable)
             val callback = storedCallback(nearest)
             if (callback == null && nearest.any { it in moduleProviders }) return true
-            if (nearest.any(::localBinding)) return false
+            if (nearest.any { localBinding(it, ref) }) return false
             var found = nearest.isNotEmpty()
             for (type in receivers) {
                 if (type == "<unbound>") return true
@@ -7070,6 +7088,81 @@ internal class SdkAccessTest {
                 assertFalse(allowed(MODULE, module("this.$name()")), members)
                 expectAllowed(allowed(MODULE, module("($name)()")), members)
                 expectAllowed(allowed(MODULE, module("$name.invoke()")), members)
+            }
+        }
+    }
+
+    @Test
+    fun `given a callback alias or literal then only a matching non-null value wins`() {
+        for (name in listOf("provideCirculation", "providesAgent")) {
+            val provider = "@Provides @Singleton fun $name() = $SDK.agent"
+            fun module(field: String, use: String, type: String = "() -> Int") =
+                "typealias Callback = $type" + Char(10) +
+                    "@Module class SdkModule { val $name$field; companion object Factory { " +
+                    "$provider }" + Char(10) + "fun read() = $use }"
+            val alias = ": Callback = { 3 }"
+            val literal = " = { 3 }"
+            for (use in listOf("$name()", "this.$name()", "($name)()", "$name.invoke()")) {
+                expectAllowed(allowed(MODULE, module(alias, use)), use)
+                expectAllowed(allowed(MODULE, module(literal, use)), use)
+                assertFalse(allowed(MODULE, module(": Any$literal", use)), use)
+                assertFalse(allowed(MODULE, module(": Callback? = null", use)), use)
+                assertFalse(allowed(MODULE, module(alias, use, "(() -> Int)?")), use)
+                assertFalse(allowed(MODULE, module(alias, use, "(Int) -> Int")), use)
+                assertFalse(allowed(MODULE, module(" = { id: Int -> id }", use)), use)
+            }
+            for (field in listOf(alias, literal)) {
+                assertFalse(allowed(MODULE, module(field, "Factory.$name()")), field)
+                assertFalse(allowed(MODULE, module(field, "with(Factory) { $name() }")), field)
+            }
+        }
+    }
+
+    @Test
+    fun `given a nearer provider then explicit invocation reads the visible outer callback`() {
+        for (name in listOf("provideCirculation", "providesAgent")) {
+            val provider = "@Provides @Singleton fun $name() = $SDK.agent"
+            val field = "val $name: () -> Int = { 3 }"
+            fun checkModule(header: String, end: String = " }") {
+                fun module(use: String) = header + "$provider; fun read() = $use" + end
+                for (use in listOf("($name)()", "$name.invoke()")) {
+                    expectAllowed(allowed(MODULE, module(use)), use)
+                    assertFalse(allowed(MODULE, module("with(unknown) { $use }")), use)
+                    assertFalse(allowed(MODULE, module("run { val $name: Any = 1; $use }")), use)
+                }
+                assertFalse(allowed(MODULE, module("$name()")), header)
+                assertFalse(allowed(MODULE, module("this.$name()")), header)
+            }
+            checkModule("@Module class SdkModule { companion object Factory { $field }" + Char(10))
+            checkModule("$field" + Char(10) + "@Module class SdkModule { ")
+            checkModule("@Module object SdkModule { $field; class Host { ", " } }")
+        }
+    }
+
+    @Test
+    fun `given a constructor default then only earlier callback parameters are in scope`() {
+        for (name in listOf("provideCirculation", "providesAgent")) {
+            val provider = "@Provides @Singleton fun $name() = $SDK.agent"
+            for (prefix in listOf("", "val ", "var ")) {
+                val input = "${prefix}$name: () -> Int = { 3 }"
+                fun module(parameters: String, body: String = "") =
+                    "@Module class SdkModule($parameters) { companion object Factory { " +
+                        "$provider }" + Char(10) + "$body }"
+                for (use in listOf("$name()", "($name)()", "$name.invoke()")) {
+                    val result = "val result: Int = $use"
+                    expectAllowed(allowed(MODULE, module("$input, $result")), use)
+                    expectAllowed(allowed(MODULE, module(input, "$result; init { $use }")), use)
+                    assertFalse(allowed(MODULE, module("$result, $input")), use)
+                }
+                val direct = "val result: Int = Factory.$name()"
+                assertFalse(allowed(MODULE, module("$input, $direct")), prefix)
+                val wrong = "${prefix}$name: (Int) -> Int, val result: Int = $name()"
+                assertFalse(allowed(MODULE, module(wrong)), prefix)
+                if (prefix.isNotEmpty()) {
+                    val sameOwner = "@Module class SdkModule($input) { $provider; "
+                    assertFalse(allowed(MODULE, sameOwner + "val result = $name() }"), prefix)
+                    assertFalse(allowed(MODULE, sameOwner + "init { $name() } }"), prefix)
+                }
             }
         }
     }
