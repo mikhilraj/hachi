@@ -70,6 +70,7 @@ type SpirvFlags = naga::back::spv::WriterFlags;
 type PipelineOptions = naga::back::spv::PipelineOptions;
 type WriterFlags = naga::back::wgsl::WriterFlags;
 type AddressSpace = naga::AddressSpace;
+type Alignment = naga::proc::Alignment;
 type StorageAccess = naga::StorageAccess;
 type ShaderStage = naga::ShaderStage;
 type TypeInner = naga::TypeInner;
@@ -92,7 +93,8 @@ Parameters: None
 Returns: Unit once every output is written.
 
 Errors:
-- Shader: naga fails to parse, validate or translate a source. Nothing is written.
+- Shader: naga fails to parse, validate or translate a source, or a uniform stride is incompatible
+  with Vulkan 1.1. Nothing is written.
 - Layout: entry points or vertex inputs differ from the kind, or normalisation changes a buffer
   layout. Nothing is written.
 - MissingShader or ExtraShader: a kind without its source, or a file no kind owns.
@@ -243,7 +245,7 @@ impl ShaderTree {
     }
 }
 
-/// Parses and validates one source; a failure carries naga's message and writes nothing.
+/// Build and check validate the same source before accepting either backend's layout.
 fn validate(source: &Path) -> Result<(naga::Module, ModuleInfo), XtaskError> {
     validate_text(source, &std::fs::read_to_string(source)?)
 }
@@ -257,7 +259,37 @@ fn validate_text(source: &Path, text: &str) -> Result<(naga::Module, ModuleInfo)
     )
         .validate(&module)
         .map_err(|error| shader_error(source, error.emit_to_string(text)))?;
+    for (_, global) in module.global_variables.iter() {
+        if global.space != AddressSpace::Uniform {
+            continue;
+        }
+        if let Some(stride) = invalid_uniform_stride(&module, global.ty) {
+            let name = global.name.as_deref().unwrap_or("<unnamed>");
+            return Err(shader_error(source, format!(
+                "uniform {name} has stride {stride}, expected a multiple of 16 for Vulkan 1.1"
+            )));
+        }
+    }
     Ok((module, info))
+}
+
+/// naga validates WGSL member offsets and padding. Vulkan 1.1 also requires std140 strides
+/// throughout each uniform. Derive MatrixStride as naga's SPIR-V writer does, from the column
+/// vector's alignment. A two-row f32 column has stride 8 even inside a 16-byte array element.
+fn invalid_uniform_stride(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Option<u32> {
+    let invalid = |stride| (!Alignment::MIN_UNIFORM.is_aligned(stride)).then_some(stride);
+    match module.types[ty].inner {
+        TypeInner::Struct { ref members, .. } => {
+            members.iter().find_map(|member| invalid_uniform_stride(module, member.ty))
+        }
+        TypeInner::Array { base, stride, .. } => {
+            invalid(stride).or_else(|| invalid_uniform_stride(module, base))
+        }
+        TypeInner::Matrix { rows, scalar, .. } => {
+            invalid(Alignment::from(rows) * u32::from(scalar.width))
+        }
+        _ => None,
+    }
 }
 
 /// Match buffers by group and binding. Names and type handles are local to each module.
@@ -616,6 +648,26 @@ mod tests {
     }
 
     #[test]
+    fn uniform_strides_must_also_work_on_vulkan_1_1() {
+        let path = Path::new("uniform.wgsl");
+        let check = |ty: &str, space: &str| {
+            let text = format!("
+                struct Entry {{ colour: mat2x2<f32> }}
+                struct Block {{ transform: mat3x3<f32>, data: {ty} }}
+                @group(0) @binding(0) var<{space}> params: Block;
+            ");
+            validate_text(path, &text)
+        };
+        for ty in ["mat2x2<f32>", "mat3x2<f32>", "mat4x2<f32>", "array<Entry, 2>"] {
+            assert!(matches!(check(ty, "uniform"),
+                Err(XtaskError::Shader { message, .. }) if message.contains("stride 8")));
+            assert!(check(ty, "storage, read").is_ok());
+        }
+        assert!(check("array<vec2<f32>, 2>", "uniform").is_err());
+        assert!(check("array<mat2x3<f32>, 2>", "uniform").is_ok());
+    }
+
+    #[test]
     fn normalised_buffers_must_preserve_explicit_member_sizes() {
         let path = Path::new("points.wgsl");
         let kind = PipelineKind::Render(RenderKind::Points);
@@ -714,7 +766,7 @@ supporting_types_example = '''
 /*
 # XtaskError
 Purpose:
-One enum for every xtask command: XtaskError carries the shader source and the naga message, the
+One enum for every xtask command: XtaskError carries the shader source and its diagnostic, the
 PipelineKind with a missing output, the path of an extra output or unregistered source, a kind
 whose reflected entry points or layout drifted, an artefact file that is not TOML, a missing budget
 key and the size-gate path with the measured and budgeted bytes. It stays in xtask; the build tool
@@ -722,7 +774,7 @@ never ships in a crate.
 
 Variants:
 - `Io`: a filesystem or process I/O error.
-- `Shader`: the source path and the naga message that failed.
+- `Shader`: the source path and the naga or Vulkan uniform layout diagnostic.
 - `MissingShader`: the PipelineKind with no source or committed output.
 - `ExtraShader`: a source or output no PipelineKind owns.
 - `Layout`: the PipelineKind whose reflected interface differs from its declaration or whose
@@ -750,12 +802,12 @@ pub enum XtaskError {
     /// A filesystem or process I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    /// A source naga could not parse, validate or translate.
+    /// A shader that failed parsing, validation, uniform stride checks or translation.
     #[error("shader validation failed for {path:?}: {message}")]
     Shader {
         /// The WGSL source.
         path: PathBuf,
-        /// naga's message.
+        /// The translation or validation diagnostic.
         message: String,
     },
     /// A kind with no source or no committed output.
@@ -813,6 +865,7 @@ Is naga named only by xtask?
 Does the command write SPIR-V 1.3 and the normalised WGSL only after every source validates?
 Are SPIR-V bytes identical with debug assertions enabled and disabled?
 Do build and check reparse the normalised WGSL and reject any change to a buffer layout?
+Do both reject non-std140 matrix and array strides in every uniform, including nested members?
 Does each stage file carry the stage its suffix prescribes, from exactly the declared entry points?
 Is the WGSL banner the canonical shaders/{family}/{stem}.wgsl path, whatever the build root?
 Does check fail a missing or extra output, an unregistered source, a swapped entry point, a

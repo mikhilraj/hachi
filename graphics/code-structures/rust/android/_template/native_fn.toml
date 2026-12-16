@@ -126,7 +126,7 @@ pub extern "system" fn native_frame(
 
 // graphics/crates/android/presentation/src/exports/surface_changed.rs
 /// JNI Signature: nativeSurfaceChanged (JII)I. Calling Thread: the session's render thread.
-/// On OK, PARKED_BIT signals an unusable extent. A negative size returns LIMIT_EXCEEDED.
+/// On OK, PARKED_BIT signals an unusable extent. Only a live handle can return LIMIT_EXCEEDED.
 /// Resize and handle errors pass through unchanged. A panic poisons the handle and returns PANIC.
 pub extern "system" fn native_surface_changed(
     _env: JNIEnv,
@@ -135,26 +135,38 @@ pub extern "system" fn native_surface_changed(
     width: jint,
     height: jint,
 ) -> jint {
-    panic::contain(Some(handle), || {
-        let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
-            return GraphicsStatus::LIMIT_EXCEEDED.code();
-        };
-        match session::resize(handle, w, h) {
-            Ok(true) => i32::try_from(STATUS_OK | PARKED_BIT)
-                .unwrap_or(GraphicsStatus::PANIC.code()),
-            Ok(false) => GraphicsStatus::OK.code(),
-            Err(status) => status.code(),
-        }
+    panic::contain(Some(handle), || match session::resize(handle, width, height) {
+        Ok(true) => i32::try_from(STATUS_OK | PARKED_BIT)
+            .unwrap_or(GraphicsStatus::PANIC.code()),
+        Ok(false) => GraphicsStatus::OK.code(),
+        Err(status) => status.code(),
     })
 }
 
 // graphics/crates/android/presentation/src/session/lifecycle.rs
-/// Resolve the handle once and sample parking under the same per-session lock as resize.
-pub(crate) fn resize(handle: jlong, width: u32, height: u32) -> Result<bool, GraphicsStatus> {
+/// with_session_mut validates the handle and asserts the render thread before checking dimensions.
+/// Resize and sample parking under the same per-session mutex.
+pub(crate) fn resize(handle: jlong, width: jint, height: jint) -> Result<bool, GraphicsStatus> {
     with_session_mut(table(), handle, |session| {
+        let width = u32::try_from(width).map_err(|_| GraphicsStatus::LIMIT_EXCEEDED)?;
+        let height = u32::try_from(height).map_err(|_| GraphicsStatus::LIMIT_EXCEEDED)?;
         session.port.resize(width, height).map_err(GraphicsStatus::from)?;
         Ok(session.port.is_parked())
     })?
+}
+
+/// Inside nativeDestroy's panic containment, invalidate even a poisoned handle before teardown.
+pub(crate) fn destroy(handle: jlong) {
+    let removed = {
+        let mut slots = table().lock().unwrap_or_else(|error| error.into_inner());
+        slots.remove(handle)
+    };
+    #[cfg(debug_assertions)]
+    if let Some(entry) = &removed {
+        let session = entry.lock().unwrap_or_else(|error| error.into_inner());
+        debug_assert_eq!(session.render_thread, std::thread::current().id());
+    }
+    drop(removed);
 }
 
 '''
@@ -165,6 +177,8 @@ Is unsafe confined to src/exports/ and src/window/?
 Does every body run inside panic::contain and return a status?
 Is the JNI signature repeated in the comment?
 Does only JNI send progress and parking, including a parked resize with positive dimensions?
+Does a stale or poisoned handle return INVALID_HANDLE even for a negative size?
+Does each session call assert the creating render thread in debug builds outside the table lock?
 """
 
 [agent_instructions]

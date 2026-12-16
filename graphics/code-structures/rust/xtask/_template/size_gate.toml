@@ -102,10 +102,28 @@ pub fn run() -> Result<(), XtaskError> {
 }
 
 // graphics/xtask/src/size/gate.rs
+/// The cargo ndk -t targets used by build-android for both compilation and stripping.
+pub(crate) const ANDROID_BUILD_ABIS: [&str; 2] = ["arm64-v8a", "x86_64"];
+
 impl Artefacts {
     /// Called by build-android after stripping every ABI and before reporting success.
     pub(crate) fn check_android(&self) -> Result<(), XtaskError> {
-        for (abi, budget) in &self.graphics.so_size_budget_bytes {
+        let abis = &self.graphics.abis;
+        if abis.len() != ANDROID_BUILD_ABIS.len()
+            || ANDROID_BUILD_ABIS.iter().any(|&abi| !abis.contains(abi))
+        {
+            return Err(XtaskError::Budget {
+                path: ARTEFACTS_TOML.into(),
+                key: format!("[graphics] abis matching {ANDROID_BUILD_ABIS:?}"),
+            });
+        }
+        for abi in ANDROID_BUILD_ABIS {
+            let budget = self.graphics.so_size_budget_bytes.get(abi).ok_or_else(|| {
+                XtaskError::Budget {
+                    path: ARTEFACTS_TOML.into(),
+                    key: format!("[graphics] so_size_budget_bytes for {abi}"),
+                }
+            })?;
             let path = jni_path(abi);
             let stripped = elf::stripped_len(&path)?;
             if stripped > *budget {
@@ -139,14 +157,15 @@ alignment. Every number comes from that file; the gate restates none of them.
 
 Properties:
 - `Artefacts`: the [graphics] and [android] tables read from generated/artefacts.toml
-- `GraphicsBudgets`: the per-ABI .so budget of every [graphics] abis entry and the wasm gzip budget
+- `GraphicsBudgets`: the declared ABIs, their .so budgets and the wasm gzip budget
 - `AndroidBudgets`: the 16 KiB page-alignment value [graphics] cites from [android]
 
 Invariants:
 A budget is read from the file and never written in the command; the file is parsed as TOML by the
 toml crate, never by line matching; an unreadable or invalid file, a missing table, a missing key,
 an ABI without a budget or a value that is not a non-negative integer is an error, never a zero
-budget; a breach names the path and the measured and budgeted bytes.
+budget; a breach names the path and the measured and budgeted bytes. When Android is adopted,
+[graphics] abis must match the nonempty build targets. Each target's stripped library is checked.
 
 Thread Safety:
 Send (plain owned data), not shared across threads: the gate runs as one process.
@@ -172,6 +191,8 @@ pub struct Artefacts {
 /// The graphics size budgets, one per ABI plus the wasm package.
 #[derive(Debug, PartialEq, Eq)]
 pub struct GraphicsBudgets {
+    /// The ABIs declared by [graphics], independently of the budget keys.
+    pub abis: std::collections::BTreeSet<String>,
     /// The stripped lib{project}_graphics.so budget of each [graphics] abis entry.
     pub so_size_budget_bytes: BTreeMap<String, u64>,
     /// The gzip budget of the wasm package plus its glue.
@@ -216,12 +237,14 @@ impl Artefacts {
             let budget = byte_count(budget).ok_or_else(|| missing(&format!("{so_key} {abi}")))?;
             so_size_budget_bytes.insert(abi.clone(), budget);
         }
-        let abis = graphics.get("abis").and_then(TomlValue::as_array);
-        for abi in abis.ok_or_else(|| missing("[graphics] abis"))? {
+        let mut abis = std::collections::BTreeSet::new();
+        let declared = graphics.get("abis").and_then(TomlValue::as_array);
+        for abi in declared.ok_or_else(|| missing("[graphics] abis"))? {
             let abi = abi.as_str().ok_or_else(|| missing("[graphics] abis"))?;
             if !so_size_budget_bytes.contains_key(abi) {
                 return Err(missing(&format!("{so_key} for {abi}")));
             }
+            abis.insert(abi.to_owned());
         }
         let wasm_gzip_budget_bytes = graphics
             .get("wasm_gzip_budget_bytes")
@@ -232,7 +255,7 @@ impl Artefacts {
             .and_then(byte_count)
             .ok_or_else(|| missing("[android] page_alignment_bytes"))?;
         Ok(Self {
-            graphics: GraphicsBudgets { so_size_budget_bytes, wasm_gzip_budget_bytes },
+            graphics: GraphicsBudgets { abis, so_size_budget_bytes, wasm_gzip_budget_bytes },
             android: AndroidBudgets { page_alignment_bytes },
         })
     }
@@ -250,6 +273,8 @@ Does the gate read [graphics] numbers and never a literal?
 Is the file parsed as TOML, so a comment is accepted and an invalid integer is an error?
 Is a missing table, key, ABI budget or file an error rather than a zero budget?
 Does it gate each adopted cdylib by its Cargo manifest and fail if its artefact is missing?
+Does Android reject empty or incomplete abis even if the same targets are missing from budgets?
+Does it inspect every cargo ndk target's stripped .so, regardless of budget key order?
 Does each build run only its own check, including size, alignment and sole export for Android?
 Does a breach fail the command with the path and the budget?
 """

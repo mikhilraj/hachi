@@ -312,7 +312,7 @@ Properties:
 - `FrameBuffers`: every BufferId's buffer with its size and logical usage, the texture table with
   each texture's view, the Composite sampler, the frame's draw and uniform data, the copies staged
   for the next encoder, the retry prefixes and the total bytes written since the last submit
-- `Readbacks`: the published staging buffer of each outstanding readback, oldest first
+- `Readbacks`: outstanding staging buffers and map failures in submission order
 - `DeviceLoss`: the terminal device.lost state and the worker's uncapturederror registration
 - `WebGpuError`: an adapter, device, canvas, pipeline, buffer, readback or device-loss failure
 
@@ -322,8 +322,8 @@ upload and the held table at encoding. Resolve every pipeline, texture and buffe
 Reuse a buffer only at the declared size with a covering usage. A replacement keeps the old bytes
 that fit, in a copy recorded before the passes. The source stays alive until submission. A retry
 skips the delivered buffer and texture changes. A job of no workgroups records only its clears.
-Publish readbacks after submission, poll without blocking and destroy the staging buffer after
-a successful read or a failed map. A lost device stays lost.
+Publish readbacks after submission and poll without blocking. A rejected map releases its staging
+buffer and byte charge immediately and leaves one error in place. A lost device stays lost.
 
 Thread Safety:
 Not Send: the renderer runs only in the dedicated worker's one thread.
@@ -1394,11 +1394,16 @@ fn gpu_usage(usage: BufferUsage) -> u32 {
     mapped.iter().filter(|(flag, _)| usage.contains(*flag)).fold(copies, |all, (_, gpu)| all | gpu)
 }
 
-/// The MAP_READ staging buffers of outstanding readbacks, published in submission order after the
-/// encoder holding their copies was submitted; poll reads GPUBuffer.mapState and never awaits.
+/// Readbacks in submission order. Each id has its own FIFO, including failed maps.
 #[derive(Default)]
 pub struct Readbacks {
-    pending: Vec<Readback>,
+    pending: Vec<PendingReadback>,
+}
+
+/// A rejected map leaves its id and an empty slot until poll reaches it.
+struct PendingReadback {
+    id: BufferId,
+    active: std::rc::Rc<std::cell::RefCell<Option<Readback>>>,
 }
 
 /// One readback's buffer id, the staging buffer its copy lands in, and that buffer's bytes
@@ -1407,6 +1412,12 @@ pub(crate) struct Readback {
     id: BufferId,
     staging: web_sys::GpuBuffer,
     bytes: u64,
+}
+
+impl Drop for Readback {
+    fn drop(&mut self) {
+        self.staging.destroy();
+    }
 }
 
 impl Readbacks {
@@ -1420,63 +1431,59 @@ impl Readbacks {
         work: &WorkList,
         buffers: &FrameBuffers,
     ) -> Result<Vec<Readback>, WebGpuError> {
-        let mut staged: Vec<Readback> = Vec::with_capacity(work.readbacks.len());
-        for id in &work.readbacks {
-            match stage(device, encoder, buffers, *id) {
-                Ok(readback) => staged.push(readback),
-                Err(error) => {
-                    staged.iter().for_each(|readback| readback.staging.destroy());
-                    return Err(error);
-                }
-            }
-        }
-        Ok(staged)
+        work.readbacks.iter().map(|&id| stage(device, encoder, buffers, id)).collect()
     }
 
     /// The staging bytes of every published, still-active readback: the readback share of
     /// the session budget (check_session adds the ones a work list would stage next).
     pub(crate) fn staged_bytes(&self) -> Result<u64, WebGpuError> {
-        self.pending.iter().try_fold(0_u64, |total, readback| {
-            total.checked_add(readback.bytes).ok_or(WebGpuError::Buffer)
-        })
+        self.pending
+            .iter()
+            .filter_map(|entry| entry.active.borrow().as_ref().map(|readback| readback.bytes))
+            .try_fold(0_u64, u64::checked_add)
+            .ok_or(WebGpuError::Buffer)
     }
 
-    /// Publishes the readbacks of a submitted encoder and starts their maps. Each map's promise is
-    /// awaited by its own task, so a rejected map is a handled failure that poll reports once,
-    /// never an unhandled rejection; the frame path still never waits for a map.
+    /// Observe each map after submission. Only the queue owns the staging buffer, so a late
+    /// rejection after polling or session close cannot keep it alive or destroy it twice.
     pub(crate) fn publish(&mut self, staged: Vec<Readback>) {
         for readback in staged {
+            let id = readback.id;
             let mapped = readback.staging.map_async(web_sys::gpu_map_mode::READ);
+            let active = std::rc::Rc::new(std::cell::RefCell::new(Some(readback)));
+            let slot = std::rc::Rc::downgrade(&active);
+            self.pending.push(PendingReadback { id, active });
             wasm_bindgen_futures::spawn_local(async move {
-                let _ = Into::<wasm_bindgen_futures::JsFuture<_>>::into(mapped).await;
+                let result = Into::<wasm_bindgen_futures::JsFuture<_>>::into(mapped).await;
+                if let (Err(_), Some(active)) = (result, slot.upgrade()) {
+                    drop(active.take());
+                }
             });
-            self.pending.push(readback);
         }
     }
 
-    /// The oldest readback of `id`: its bytes once its map resolved and None while it is pending.
-    /// An id with no readback is an error; so is a map that failed back to unmapped and a mapped
-    /// range that cannot be read, and that entry is removed and its staging buffer destroyed, so
-    /// the next readback of the same id is the one polled next.
+    /// Consume only the oldest completed entry for this id. An empty slot reports its failure
+    /// once. A pending map holds its place even if a later map already failed.
     pub fn poll(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, WebGpuError> {
         let index = self
             .pending
             .iter()
             .position(|readback| readback.id == id)
             .ok_or(WebGpuError::Readback)?;
-        let state = self.pending[index].staging.map_state();
-        if state == GpuBufferMapState::Pending {
+        let state = self.pending[index]
+            .active
+            .borrow()
+            .as_ref()
+            .map(|readback| readback.staging.map_state());
+        if state == Some(GpuBufferMapState::Pending) {
             return Ok(None);
         }
-        // Mapped or failed, the entry is done: it leaves the queue and its staging buffer is freed.
-        let readback = self.pending.remove(index);
-        let bytes = match state {
-            GpuBufferMapState::Mapped => readback.staging.get_mapped_range().ok(),
-            _ => None,
-        };
-        let bytes = bytes.map(|range| Uint8Array::new(&range).to_vec());
-        readback.staging.destroy();
-        bytes.map(Some).ok_or(WebGpuError::Readback)
+        let readback = self.pending.remove(index).active.take().ok_or(WebGpuError::Readback)?;
+        if state != Some(GpuBufferMapState::Mapped) {
+            return Err(WebGpuError::Readback);
+        }
+        let range = readback.staging.get_mapped_range().map_err(|_| WebGpuError::Readback)?;
+        Ok(Some(Uint8Array::new(&range).to_vec()))
     }
 }
 
@@ -1492,12 +1499,11 @@ fn stage(
     let staging = device
         .create_buffer(&GpuBufferDescriptor::new(size, usage))
         .map_err(|_| WebGpuError::Readback)?;
-    if encoder.copy_buffer_to_buffer_with_u32_and_u32_and_u32(source, 0, &staging, 0, size).is_err()
-    {
-        staging.destroy();
-        return Err(WebGpuError::Readback);
-    }
-    Ok(Readback { id, staging, bytes: u64::from(size) })
+    let readback = Readback { id, staging, bytes: u64::from(size) };
+    encoder
+        .copy_buffer_to_buffer_with_u32_and_u32_and_u32(source, 0, &readback.staging, 0, size)
+        .map_err(|_| WebGpuError::Readback)?;
+    Ok(readback)
 }
 
 /// The device's loss, watched from the device's creation. device.lost resolves once, on a loss or
@@ -1623,7 +1629,8 @@ the new size covers through copies the next frame's encoder records first, with 
 own and the old buffer kept until that submit?
 Does a retry skip both delivered prefixes and write only appended buffers and textures?
 Does a job of no workgroups record its zero-fills and no bind group or dispatch?
-Are readbacks published only after the submit, and is a failed map removed and destroyed?
+Are readbacks published only after the submit? Does rejection immediately destroy the staging
+buffer and release its bytes while preserving one error in the id's submission order?
 Is device.lost watched from device creation and reported even while idle?
 Does uncapturederror send a typed worker error and log only the category without triggering loss?
 """

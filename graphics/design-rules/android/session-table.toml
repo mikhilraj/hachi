@@ -34,8 +34,8 @@ encoding = """\
   call site"""
 lookup = """\
   checkout(handle) validates the non-zero generation, index bounds, slot generation and poisoned \
-  state under the table lock, clones the slot's Arc<Mutex<Session>>, and drops the table lock \
-  before mutable GPU calls run"""
+  state under the table lock and clones the slot's Arc<Mutex<Session>>. The caller releases the \
+  table lock before taking the per-session mutex"""
 invalid = "any failed check returns GraphicsStatus::INVALID_HANDLE and touches nothing"
 destroyed = """\
   nativeDestroy removes the session from its slot, increments the generation and invalidates every \
@@ -50,8 +50,8 @@ init = """\
   android_presentation::exports::jni_onload::on_load and lives for the process; it holds at most \
   one session per slot and no unbounded growth"""
 locks = """\
-  the table's one lock guards slot state only; no GPU call is made while it is held, so a long \
-  frame never blocks nativeApiVersion"""
+  the table mutex guards slot metadata only. The separate per-session mutex guards mutable \
+  session access including GPU calls. Never hold both or call the GPU under the table lock"""
 slots = """\
   a freed slot is reused only with a new generation; the index is never handed out twice with the \
   same generation"""
@@ -67,17 +67,20 @@ owns = """\
   assertion state and the cacheDir; android-presentation never names VulkanRenderer or \
   graphics-domain directly (S-65)"""
 create = """\
-  nativeCreate builds the table entry and returns its handle; the instance and device are built \
-  lazily on the first surface, so a screen that never draws costs nothing"""
+  nativeCreate builds the table entry and returns its handle. Debug builds record the creating \
+  render thread's ThreadId on each new session and assert it before use and teardown. The first \
+  surface triggers lazy instance and device creation"""
 destroy = """\
-  nativeDestroy drops the session, waits idle, writes the pipeline cache and invalidates the \
-  handle"""
+  nativeDestroy removes the session and invalidates the handle under the table lock. Release \
+  that lock before checking the owner thread and dropping the session, including the idle wait \
+  and pipeline cache write"""
 frame = """\
   nativeFrame steps and renders the session. FrameOutcome::jni_status preserves presentation, \
   submission, idleness and parking on OK (jni-boundary.toml [status_codes])"""
 resize = """\
-  nativeSurfaceChanged samples AndroidSessionPort::is_parked after successful resize under the \
-  same per-session lock. The composition root delegates to VulkanRenderer::is_parked, which \
+  nativeSurfaceChanged checks the handle before dimensions, then samples \
+  AndroidSessionPort::is_parked after successful resize under the same per-session mutex. The \
+  composition root delegates to VulkanRenderer::is_parked, which \
   excludes a deferred loss. A zero effective extent returns OK with PARKED_BIT"""
 stats = """\
   nativeFrameStats fills a LongArray with cpu, gpu, compute and dropped; a missing timestamp \
@@ -87,7 +90,8 @@ stats = """\
 tests = """\
   a JVM test and the emulator suite cover a stale handle, a forged index, a double destroy, a \
   forged handle carrying a vacant slot's generation (refused, the generation left as it was), a \
-  poisoned session and a second create (§15.3)"""
+  poisoned session and a second create (§15.3). Test negative dimensions with both invalid and \
+  live handles. In a debug build, a wrong-thread resize must give PANIC then INVALID_HANDLE"""
 xtask = """\
   cargo xtask check greps for a raw pointer cast to or from jlong and for unsafe outside exports/ \
   and window/"""
@@ -134,7 +138,9 @@ pub(crate) fn with_session_mut<R>(
         let guard = table.lock().map_err(|_| GraphicsStatus::PANIC)?;
         guard.checkout(handle)?
     };
-    let mut session = entry.lock().map_err(|_| GraphicsStatus::PANIC)?;
+    let mut session = entry.lock().map_err(|_| GraphicsStatus::INVALID_HANDLE)?;
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(session.render_thread, std::thread::current().id());
     Ok(f(&mut session))
 }
 '''
