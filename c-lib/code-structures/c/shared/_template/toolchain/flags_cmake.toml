@@ -25,7 +25,7 @@ included_by = "c/CMakeLists.txt, once, before any target is defined"
 reader = "{c_prefix}_read_flags(<out-var> <file>) reads the UTF-8 text with file(READ), splits at LF and skips blank and # lines before adding flags to the CMake list. It registers the file with set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS) so the next cmake --build reconfigures after a flag file changes."
 appliers = ["{c_prefix}_apply_c_flags(target): cflags.txt + conditional cflags_werror.txt on GCC/Clang, or cflags_msvc.txt + conditional cflags_msvc_werror.txt + ldflags_msvc.txt (via target_link_options) on MSVC, through $<$<COMPILE_LANGUAGE:C>:...>", "{c_prefix}_apply_cxx_flags(target): cxxflags.txt (or cxxflags_msvc.txt on MSVC) only, through $<$<COMPILE_LANGUAGE:CXX>:...>", "{c_prefix}_apply_sanitizers(target): cflags_sanitize.txt (compile and link on GCC/Clang) or cflags_msvc_sanitize.txt (compile on MSVC), through $<$<COMPILE_LANGUAGE:C,CXX>:...> so the C and C++ sources of a target are instrumented alike (test_header_cpp.cpp included), when {C_PREFIX}_SANITIZE holds the preset; nothing when it is empty"]
 sanitize_values = "{C_PREFIX}_SANITIZE is a switch between the whole list and no list, not a list of sanitizers: c/CMakeLists.txt accepts exactly the preset \"address,undefined\" and the empty string and fails configuration for anything else, so this reader never sees a value it would have to ignore. On MSVC the preset applies the address-only list, because MSVC has no UBSan."
-file_format = "One flag per UTF-8 line, separated by LF. Skip blank lines and lines whose first non-space character is #. Keep the flags in order without quoting or variable expansion."
+file_format = "Every UTF-8 line ends in LF without trailing spaces or tabs. Skip blank lines and lines whose first non-space character is #. Reject flags with unequal counts of [ and ] or a final backslash. Keep the flags in order without quoting or variable expansion."
 never_applied_to = "the imported {project}_core target: c-lib only compiles its own tests and examples"
 parity = "the same [file_format] is implemented by sdk/crates/shared/native/infrastructure/build.rs at first admission; the cflags-parity check compares both readers"
 
@@ -41,6 +41,7 @@ sanitize_compile_and_link = true
 not_applicable = "A CMake include has no fields."
 
 [functions]
+read_toolchain_text = "Checks UTF-8, control characters and line endings for flag lists and version pins, including in the standalone tool runner."
 read_flags = "Reads one list with the [file_format] protocol into a parent-scope variable and registers the file as a configure dependency."
 apply_c_flags = "Applies the C list and the conditional -Werror list to a target, C only."
 apply_cxx_flags = "Applies the C++ list to a target, C++ only."
@@ -114,6 +115,37 @@ output_example = '''
 # Domain_expert: Product Owner
 # Related_tickets: N/A
 
+# Configure and the standalone pinned-tool runner use the same text reader.
+set({C_PREFIX}_TEXT_READER [=[
+function({c_prefix}_read_toolchain_text out_var file_path)
+    # A text read normalises CRLF and can truncate at NUL. Check the original byte count.
+    file(SIZE "${file_path}" byte_count)
+    file(READ "${file_path}" contents)
+    string(LENGTH "${contents}" text_length)
+    if(NOT text_length EQUAL byte_count OR NOT contents MATCHES "\n$")
+        message(FATAL_ERROR "${file_path}: expected LF-terminated text")
+    endif()
+
+    # Mark byte boundaries before matching UTF-8 sequences, including those in comments.
+    # Allow printable ASCII, tab and LF. Restrict the second byte after E0, ED, F0 and F4
+    # to exclude overlong encodings, surrogates and code points above U+10FFFF.
+    string(HEX "${contents}" hex)
+    string(REGEX REPLACE "(..)" "x\\1" bytes "${hex}")
+    set(tail "x[89ab][0-9a-f]")
+    string(CONCAT utf8
+        "x(09|0a|[2-6][0-9a-f]|7[0-9a-e])"
+        "|x(c[2-9a-f]|d[0-9a-f])${tail}"
+        "|x(e0x[ab][0-9a-f]|edx[89][0-9a-f]|e[1-9abcef]${tail})${tail}"
+        "|x(f0x[9ab][0-9a-f]|f4x8[0-9a-f]|f[1-3]${tail})${tail}${tail}")
+    string(REGEX REPLACE "${utf8}" "" invalid "${bytes}")
+    if(NOT invalid STREQUAL "")
+        message(FATAL_ERROR "${file_path}: invalid UTF-8 or control character")
+    endif()
+    set(${out_var} "${contents}" PARENT_SCOPE)
+endfunction()
+]=])
+cmake_language(EVAL CODE "${{C_PREFIX}_TEXT_READER}")
+
 # [file_format]: one flag per line, blank and # lines skipped, no quoting, no $ expansion.
 # Every list read here is a configure dependency, so an edited list reconfigures the next build.
 function({c_prefix}_read_flags out_var file_path)
@@ -121,10 +153,10 @@ function({c_prefix}_read_flags out_var file_path)
         message(FATAL_ERROR "flag list not found: ${file_path}")
     endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${file_path}")
-    # Keep UTF-8 comments out of CMake lists. A bracket or final backslash in a list
-    # element can otherwise absorb the next flag.
-    file(READ "${file_path}" contents)
-    string(APPEND contents "\n")
+    {c_prefix}_read_toolchain_text(contents "${file_path}")
+    if(contents MATCHES "[ \t]\n")
+        message(FATAL_ERROR "${file_path}: trailing whitespace")
+    endif()
     set(flags "")
     while(contents MATCHES "^([^\n]*)\n")
         string(STRIP "${CMAKE_MATCH_1}" line)
@@ -132,6 +164,15 @@ function({c_prefix}_read_flags out_var file_path)
         string(SUBSTRING "${contents}" ${length} -1 contents)
         if(line STREQUAL "" OR line MATCHES "^#")
             continue()
+        endif()
+        # CMake only splits at a semicolon outside brackets and after a non-backslash.
+        string(REPLACE "[" "" without_open "${line}")
+        string(REPLACE "]" "" without_close "${line}")
+        string(LENGTH "${without_open}" open_length)
+        string(LENGTH "${without_close}" close_length)
+        if(NOT open_length EQUAL close_length OR line MATCHES "\\\\$")
+            message(FATAL_ERROR
+                "${file_path}: unequal bracket counts or final backslash in flag '${line}'")
         endif()
         string(REPLACE ";" "\\;" flag "${line}")
         list(APPEND flags "${flag}")
@@ -202,6 +243,8 @@ endfunction()'''
 check = """
 ✅ Reads the GCC/Clang and MSVC flag lists (including cflags_msvc_werror.txt, ldflags_msvc.txt via target_link_options and cflags_msvc_sanitize.txt) with [file_format], no flag spelled in this reader?
 ✅ Does a cmake -P check with an unmatched bracket, a final backslash and non-ASCII text in separate comments return the exact same flags in the same order?
+✅ Does the reader reject unequal bracket counts and a final backslash in flags before building the list?
+✅ Does it reject invalid UTF-8, CRLF, trailing whitespace and a missing final LF?
 ✅ cflags_werror.txt / cflags_msvc_werror.txt is applied only when {PROJECT}_C_WERROR is set and non-empty?
 ✅ Every list read is registered with set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS), so an edited cflags.txt reaches the next cmake --build without a manual configure?
 ✅ C flags use $<$<COMPILE_LANGUAGE:C>:...>, the C++ list uses COMPILE_LANGUAGE:CXX and the sanitizer list COMPILE_LANGUAGE:C,CXX, so test_header_cpp.cpp is instrumented too?
