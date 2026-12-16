@@ -2925,6 +2925,54 @@ Holder.build()"""
         self.assertEqual([(f["name"], f["line"], f["context"]) for f in findings],
                          [("Paths", line, "receiver") for line in (7, 8, 9)])
 
+    @unittest.skipUnless(sys.version_info >= (3, 12), "requires generic declaration syntax")
+    def test_python_quoted_generic_aliases_are_exported(self):
+        consumer = "from schema import Record\ndef read(value: Record): pass"
+        for setup, expression in (
+            ("class Box[T]: pass", 'Box["Code"]'),
+            ("class Box[T, U]: pass", 'Box[int, "Code"]'),
+            ("import typing", 'list["typing.Optional[int]"]'),
+            ("import typing", 'typing.Optional["Code"]'),
+        ):
+            with self.subTest(expression=expression):
+                provider = f"{setup}\nRecord = {expression}\nclass Code: pass"
+                findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")
+                self.assertEqual(findings, [])
+
+    def test_python_dictionary_operations_do_not_export_types(self):
+        for provider in (
+            'Table = lookup()\nRecord = Table["k"]',
+            'Table = lookup()\nRecord = Table["not a type"]',
+            'Table = {int: 1}\nRecord = Table["Key"]',
+            "Left = dict()\nRight = dict()\nRecord = Left | Right",
+            "Table = dict({int: 1})\nRecord = Table[int]",
+            'from builtins import dict as make\nTable = make()\nRecord = Table["Key"]',
+            "import builtins\nTable = builtins.dict()\nRecord = Table[int]",
+        ):
+            with self.subTest(provider=provider):
+                findings, _ = self.scan_targets("python", "source", (), (provider, "Record()"), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "Record", "ctor")])
+
+    def test_python_implicit_aliases_check_eager_operands_and_bases(self):
+        for expression in ("list[int] | Record", "Record | None", "Record[int]", "None | Record[int]"):
+            for before, after in (("", ""), ("", "Record = list[int]"), ("Record = list[int]", "")):
+                with self.subTest(expression=expression, before=before, after=after):
+                    code = f"{before}\nAlias = {expression}\n{after}"
+                    findings, _ = self.scan_targets("python", "source", (), (code,), "")
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [] if before else [("K1", "Record", "type")])
+
+    def test_python_renamed_builtin_generics_check_eager_arguments(self):
+        for before, after in (("", ""), ("", "Record = list[int]"), ("Record = list[int]", "")):
+            with self.subTest(before=before, after=after):
+                code = f"from builtins import list as collect\n{before}\ncollect[Record]([])\n{after}"
+                findings, _ = self.scan_targets("python", "source", (), (code,), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [] if before else [("K1", "Record", "type")])
+        code = "from builtins import list as collect\ncollect = {}\ncollect[Record]"
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [])
+
     def test_python_qualified_generic_alias_arguments(self):
         for generic in ("List", "Optional", "Sequence"):
             code = f"""import typing
@@ -3447,6 +3495,32 @@ g = defer()
 Factory()"""
                 self.assertEqual(check_config._decl_type_uses(code, "python"),
                                  [] if consume else [("Factory", 6, "ctor")])
+
+    def test_python_qualified_builtin_consumers_run_generators_immediately(self):
+        for setup, consume in (
+            ("import builtins", "builtins.list(defer())"),
+            ("import builtins", "builtins.list[int](defer())"),
+            ("import builtins as b", "b.sorted(defer())"),
+            ("import builtins", "builtins.list().extend(defer())"),
+        ):
+            for before, after in (("", "import pathlib as Fault"), ("import pathlib as Fault", "del Fault")):
+                with self.subTest(consume=consume, before=before):
+                    code = f"""{setup}
+{before}
+def defer():
+    global Factory
+    Factory = int
+    yield Fault.Path()
+{consume}
+Factory()
+{after}"""
+                    findings, _ = self.scan_targets("python", "source", (), (code,), "")
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [] if before else [("K1", "Fault", "receiver")])
+        for setup in ("import other as b", "import builtins as b\nb = other"):
+            with self.subTest(setup=setup):
+                code = f"{setup}\ndef defer(): yield Fault.Path()\nb.list(defer())\nimport pathlib as Fault"
+                self.assertEqual(check_config._decl_type_uses(code, "python"), [])
 
     def test_python_eager_builtin_generator_reads_respect_shadowing(self):
         for name in ("sorted", "min", "max", "frozenset", "dict", "bytes", "bytearray"):

@@ -8450,40 +8450,44 @@ def _decl_python_implicit_alias(value, scope=None, *, operand=False):
         return bool(types) and all(_decl_python_implicit_alias(part, scope, operand=True) for part in types)
     if isinstance(value, ast.Call):
         return isinstance(value.func, ast.Name) and value.func.id in _DECL_PYTHON_ALIAS_FACTORIES
-    if operand and isinstance(value, ast.Attribute):
-        return value.attr[0].isupper()
+    if isinstance(value, ast.Attribute):
+        return operand and value.attr[0].isupper()
     base = value.value if isinstance(value, ast.Subscript) else value
-    if not isinstance(base, ast.Name):
-        return False
-    name = base.id
-    # Use the binding at this assignment, before any later rebinding.
-    if scope and (name in scope.iterables or isinstance(scope.origins.get(name), (ast.Constant, ast.Tuple))):
+    if isinstance(base, ast.Name):
+        name = base.id
+        # Use the binding at this assignment, before any later rebinding.
+        if scope and (name in scope.iterables or isinstance(scope.origins.get(name), (ast.Constant, ast.Tuple))):
+            return False
+    elif isinstance(base, ast.Attribute):
+        name = base.attr
+    else:
         return False
     if isinstance(value, ast.Name):
         return operand and (name[0].isupper() or name in _DECL_PYTHON_TYPE_ARGS)
     args = value.slice.elts if isinstance(value.slice, ast.Tuple) else [value.slice]
+    known = name in _DECL_PYTHON_GENERICS or name in _DECL_PYTHON_ALIAS_FACTORIES
     # Literal values and Annotated metadata are not forward references.
     if name == "Literal":
         return True
     for arg in args[:1] if name == "Annotated" else args:
         if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-            if name not in _DECL_PYTHON_GENERICS and name != "Annotated":
-                return False
             try:
                 ref = ast.parse(arg.value.strip(), mode="eval").body
             except (SyntaxError, ValueError, RecursionError):
                 return False
-            if isinstance(ref, ast.Name) or (isinstance(ref, ast.Constant) and ref.value is None):
+            # On an unknown base, distinguish a type name from a key such as Table["k"].
+            if (known and isinstance(ref, ast.Name)) or (isinstance(ref, ast.Constant) and ref.value is None):
                 continue
             if not _decl_python_implicit_alias(ref, scope, operand=True):
                 return False
-    if name in _DECL_PYTHON_GENERICS or name in _DECL_PYTHON_ALIAS_FACTORIES:
+    if known:
         return True
     if not name[0].isupper():
         return False
-    # A user-defined generic must start with a type argument. Catalog[0]
-    # and Table["k"] are ordinary value lookups.
+    # A quoted first argument has already been checked as a forward reference.
     arg = args[0] if args else None
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        return True
     while isinstance(arg, (ast.Subscript, ast.Attribute, ast.BinOp)):
         arg = arg.left if isinstance(arg, ast.BinOp) else arg.value
     if isinstance(arg, ast.Name):
@@ -10180,6 +10184,8 @@ class _DeclPythonUses(ast.NodeVisitor):
     def declare(self, name, kind):
         if self.scope is self.module and re.fullmatch(_DECL_TYPE_NAME, name):
             self.declarations.append(_DeclType(name, kind, "python", ""))
+            return True
+        return False
 
     def bind(self, name, node, origin=None):
         self.scope.bind(name, node, origin)
@@ -10348,8 +10354,9 @@ class _DeclPythonUses(ast.NodeVisitor):
         if node:
             previous = self.context
             self.context = context
-            yield from self.visit(node)
+            result = yield from self.visit(node)
             self.context = previous
+            return result
 
     def defer_annotation(self, node, context="type"):
         if node:
@@ -10363,8 +10370,8 @@ class _DeclPythonUses(ast.NodeVisitor):
         if self.context and isinstance(node.ctx, ast.Load):
             self.record(node, node.id, self.context)
 
-    def assign(self, targets, value, *, named=False):
-        result = yield from self.iterable(value)
+    def assign(self, targets, value, *, named=False, type_alias=False):
+        result = yield from (self.annotation(value) if type_alias else self.iterable(value))
         scope = self.scope
         if named:
             if not self.executing:
@@ -10390,11 +10397,12 @@ class _DeclPythonUses(ast.NodeVisitor):
         return result
 
     def visit_Assign(self, node):
+        type_alias = False
         if node in self.module_assignments and _decl_python_implicit_alias(node.value, self.module):
             for target in node.targets:
-                if isinstance(target, ast.Name):
-                    self.declare(target.id, "type")
-        yield from self.assign(node.targets, node.value)
+                if isinstance(target, ast.Name) and self.declare(target.id, "type"):
+                    type_alias = True
+        yield from self.assign(node.targets, node.value, type_alias=type_alias)
 
     def visit_Dict(self, node):
         for key, value in zip(node.keys, node.values):
@@ -10487,7 +10495,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         # Generic aliases may also appear on the RHS of plain assignments.
         name = node.value.id if isinstance(node.value, ast.Name) else getattr(node.value, "attr", "")
         if not self.context and isinstance(node.ctx, ast.Load) and (
-                name[:1].isupper() or name in _DECL_PYTHON_BUILTIN_GENERICS):
+                name[:1].isupper() or self.call_target(node)[1] in _DECL_PYTHON_BUILTIN_GENERICS):
             yield from self.visit(node.value)
             yield from self.annotation(node.slice)
         else:
@@ -10547,11 +10555,16 @@ class _DeclPythonUses(ast.NodeVisitor):
     def call_target(self, func):
         """Resolve a direct function or builtin before evaluating the arguments."""
         base = func.value if isinstance(func, ast.Subscript) else func
-        if not isinstance(base, ast.Name):
+        root = base.value if isinstance(base, ast.Attribute) else base
+        if not isinstance(root, ast.Name):
             return None, None
-        name = base.id
-        owner, at = self.owner(name, (base.lineno, base.col_offset))
-        if owner and owner.bound(name, at):
+        name = root.id
+        owner, at = self.owner(name, (root.lineno, root.col_offset))
+        if isinstance(base, ast.Attribute):
+            if not owner or not owner.bound(name, at) or owner.origins.get(name) != "builtins":
+                return None, None
+            name = base.attr
+        elif owner and owner.bound(name, at):
             origin = owner.origins.get(name)
             if not isinstance(origin, str) or not origin.startswith("builtins."):
                 return (owner.functions.get(name) if base is func else None), None
@@ -10842,6 +10855,9 @@ class _DeclPythonUses(ast.NodeVisitor):
         count = (yield from self.consume(gen, node, once=consumer == "next")) if gen else 0
         if consumer == "list":
             return _DeclPythonIterable(count, is_list=True)
+        if consumer == "dict":
+            # A constructor proves a mapping, but not how many keys are distinct.
+            return _DeclPythonIterable(0, keys=frozenset())
         if mutation:
             if func.attr in ("append", "insert", "extend"):
                 added = count if func.attr == "extend" else 1
