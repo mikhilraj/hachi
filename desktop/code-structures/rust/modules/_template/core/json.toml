@@ -14,8 +14,8 @@ layer = "core"
 description = """
 The one record codec of the core layer. json.rs copies the borrowed C callback payloads into owned
 Rust values and decodes the UTF-8 JSON the C ABI returns for a bounded local read. It names
-shared_json_infrastructure, never serde_json directly, and it maps every malformed value to a typed CoreError,
-never a panic. AgentEventRecord is the shell's local projection of the C event struct: it reads
+shared_json_infrastructure and returns CoreError for malformed results or EventDecodeError for
+discarded events. AgentEventRecord projects the C event struct into owned fields. It reads
 only the fields the C contract makes meaningful for the event's kind, keeps the ones the pump maps
 and sets the rest locally. decode_completion decodes an OPERATION_COMPLETED once, against the
 CompletionKind its verb registered, into the verb's declared return record (SessionRecord for
@@ -75,8 +75,8 @@ description = "Decodes an OPERATION_COMPLETED once against the record its verb r
 [[methods.common]]
 name = "into_core_event"
 visibility = "pub"
-signature = "pub fn into_core_event(self) -> Result<CoreEvent, String>"
-description = "Maps a progress, terminal-failure, UPDATE_REQUIRED or notice record to CoreEvent after dequeue; a notice becomes CoreEvent::Notice { kind, text } only when its text is UTF-8 and not blank, or, for FINE_ALERT_RAISED, when alert_kind is a FineAlertKindRecord ordinal (0 duplicate_fine, 1 fine_due, 2 refund_failed) and the currency is absent or three upper-case letters and a NUL; anything else is the reason string the pump logs as one warn line"
+signature = "pub fn into_core_event(self) -> Result<CoreEvent, EventDecodeError>"
+description = "Maps a progress, terminal-failure, UPDATE_REQUIRED or notice record to CoreEvent after dequeue; a notice becomes CoreEvent::Notice { kind, text } only when its text is UTF-8 and not blank, or, for FINE_ALERT_RAISED, when alert_kind is a FineAlertKindRecord ordinal (0 duplicate_fine, 1 fine_due, 2 refund_failed) and the currency is absent or three upper-case letters and a NUL; otherwise EventDecodeError supplies the fixed warning the pump logs once"
 
 [[methods.common]]
 name = "copy_log_line"
@@ -866,7 +866,7 @@ Collaborators:
 - CoreApprovalHandoff carries the domain result
 
 Invariants:
-- Missing destinations remain absent
+- A present handoff must supply exactly one of url and payment_uri
 - Required fields must decode at their declared types
 - The decoder retains no borrowed C views
 - The domain owns the converted values
@@ -875,7 +875,7 @@ Thread Safety: Each decode owns a separate ApprovalHandoffWire value. The worker
 fields into the result without a lock or a reference to the original input buffer. No destination
 is stored in shared decoder state.
 
-Error Handling: A numeric task_id fails decoding. The enclosing decoder rejects the result as
+Error Handling: A numeric task_id or a handoff with zero or two destinations fails as
 INTERNAL so callers never receive an outcome assembled from only the fields that happened to
 decode.
 
@@ -1068,7 +1068,7 @@ impl From<ApprovalHandoffWire> for CoreApprovalHandoff {
 }
 
 /*
-Purpose: Rejects unknown decision names before exposing an approval outcome.
+Purpose: Checks the decision and the single destination of any handoff before conversion.
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1080,8 +1080,13 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 impl DecideApprovalWire {
-    /// The outcome, or None when a present decision is not one of the SDK's exact names.
+    /// Reject an unknown decision or a handoff without exactly one destination.
     fn into_outcome(self) -> Option<DecideApprovalOutcome> {
+        if self.handoff.as_ref().is_some_and(|handoff| {
+            handoff.url.is_some() == handoff.payment_uri.is_some()
+        }) {
+            return None;
+        }
         let decision = match self.decision {
             Some(name) => Some(exact_name(&APPROVAL_DECISIONS, &name)?.to_owned()),
             None => None,
@@ -1103,28 +1108,60 @@ impl DecideApprovalWire {
 /// alert_kind carries: 0 DuplicateFine, 1 FineDue, 2 RefundFailed.
 const FINE_ALERT_KINDS: [&str; 3] = ["duplicate_fine", "fine_due", "refund_failed"];
 
+/// Fixed diagnostic categories for discarded events. No event contents enter the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventDecodeError {
+    /// Malformed notice text.
+    NoticeText,
+    /// Unknown fine alert kind.
+    AlertKind,
+    /// Malformed fine alert amount.
+    AlertAmount,
+    /// Completion outside the pending map.
+    UnexpectedCompletion,
+    /// Unknown event kind.
+    UnknownKind,
+}
+
+impl EventDecodeError {
+    /// Stable warning text for the local log.
+    pub(super) fn status(self) -> &'static str {
+        match self {
+            Self::NoticeText => "malformed notice text",
+            Self::AlertKind => "unknown fine alert kind",
+            Self::AlertAmount => "malformed fine alert amount",
+            Self::UnexpectedCompletion => "completion outside the pending map",
+            Self::UnknownKind => "unknown event kind",
+        }
+    }
+}
+
 /// The notice text the in-app UI shows: UTF-8 and not blank, or the record is malformed.
-fn notice_text(bytes: Vec<u8>) -> Result<String, String> {
+fn notice_text(bytes: Vec<u8>) -> Result<String, EventDecodeError> {
     String::from_utf8(bytes)
         .ok()
         .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| "malformed notice text".to_owned())
+        .ok_or(EventDecodeError::NoticeText)
 }
 
 /// Builds a localization key from the alert kind and optional amount (fine_due EUR 1250).
 /// Rejects unknown kinds and currencies other than four zeros or three uppercase letters plus NUL.
-fn fine_alert_text(alert_kind: i32, minor_units: i64, currency: [u8; 4]) -> Result<String, String> {
+fn fine_alert_text(
+    alert_kind: i32,
+    minor_units: i64,
+    currency: [u8; 4],
+) -> Result<String, EventDecodeError> {
     let name = usize::try_from(alert_kind)
         .ok()
         .and_then(|ordinal| FINE_ALERT_KINDS.get(ordinal))
-        .ok_or_else(|| "unknown fine alert kind".to_owned())?;
+        .ok_or(EventDecodeError::AlertKind)?;
     match currency {
         [0, 0, 0, 0] => Ok((*name).to_owned()),
         [a, b, c, 0] if [a, b, c].iter().all(u8::is_ascii_uppercase) => {
             let code: String = [a, b, c].into_iter().map(char::from).collect();
             Ok(format!("{name} {code} {minor_units}"))
         }
-        _ => Err("malformed fine alert amount".to_owned()),
+        _ => Err(EventDecodeError::AlertAmount),
     }
 }
 
@@ -1157,7 +1194,7 @@ impl AgentEventRecord {
     Domain_expert: Platform Engineer
     Related_tickets: N/A
     */
-    pub fn into_core_event(self) -> Result<CoreEvent, String> {
+    pub fn into_core_event(self) -> Result<CoreEvent, EventDecodeError> {
         match self.kind {
             AgentEventKind::Progress => Ok(CoreEvent::OperationProgress {
                 correlation_id: self.correlation_id,
@@ -1191,8 +1228,8 @@ impl AgentEventRecord {
                 };
                 Ok(CoreEvent::Notice { kind, text })
             }
-            AgentEventKind::Completed => Err("completion outside the pending map".to_owned()),
-            AgentEventKind::Other => Err("unknown event kind".to_owned()),
+            AgentEventKind::Completed => Err(EventDecodeError::UnexpectedCompletion),
+            AgentEventKind::Other => Err(EventDecodeError::UnknownKind),
         }
     }
 

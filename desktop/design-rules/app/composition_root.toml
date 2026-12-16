@@ -37,12 +37,13 @@ order = [
   "platform::paths::select_paths() and the four directories",
   "platform::single_instance::acquire() -> InstanceRole::First(SingleInstanceGuard) BEFORE the log, the keyring or CabiCore (InstanceRole::Second runs forward_second_launch: it forwards std::env::args_os() losslessly and returns the forward result, so a failed forward is SingleInstanceUnavailable, never Ok, and it never opens shell.log)",
   "platform::logging::init_log(log_dir, level, LOG_MAX_FILES, LOG_MAX_BYTES), in the first instance only, so one process alone owns the rolling shell.log, its byte count, its rotation and LOG_MAX_BYTES",
+  "generate_context!(\"Tauri.toml\", ::shared_tauri_presentation::tauri) and read app_name from context.package_info() for startup errors and notifications",
   "open_keyring takes the result of platform::keyring::select() and calls platform::keyring::read_or_generate only on success. It returns the store and KeyBytes together.",
   "shared_tauri_infrastructure::async_runtime::install_handle(shared_tauri_presentation::tauri::async_runtime::handle().inner().clone())",
   "start_core(CabiConfig::new(key, data_dir, event_sink, platform::keyring::random_correlation_id, APP_VERSION.to_owned()), &log_sink), APP_VERSION being the binary's own env!(\"CARGO_PKG_VERSION\"), the packaged app version the SDK receives as host_app_version (never a library crate's version): CabiCore::new checks the ABI version and the status, then adopts the handle through unsafe CoreHandle::new (KeyBytes drops and zeroizes) and builds its PendingMap over event_sink, EventPump::start(core.pending(), log_sink) and CabiCore::install_callbacks follow; a CoreError::Incompatible is logged and becomes IncompatibleCore with no handle, so the window opens on the update-required view with every core-backed command answering CORE_INCOMPATIBLE, while any other failure exits",
   "platform::startup::detect_mode() -> platform::notifications::select(startup_mode, app_name) (the packaged toast, the NSIS tray balloon or the Linux notification) and platform::startup::select(startup_mode)",
   "AppState::new(core.port, tray, key_store, Arc::clone(&notifier), startup, paths, log, APP_VERSION.to_owned()) (hello reports that version) and ProcessGuards { _handle: core.handle, _single_instance: single_instance, listener_stop }, keeping a Weak guard, the notifier, a clone of the log and the stop signal for the setup hook",
-  "the generate_handler! list and generate_context!(\"Tauri.toml\", ::shared_tauri_presentation::tauri)",
+  "register managed state and the generate_handler! list",
   "Builder::on_page_load(...): a document that starts loading (shared_tauri_presentation::document_started) clears the UI's listener report and advances UiChannel's document count, so UiChannel keeps every event until the new document reports and only the new document's acknowledgements release a notice or a route",
   "the setup hook: attach AppHandle to UiChannel, configure Tauri.toml's tray (menu and primary click; without a tray host the icon is removed and the menu goes on the main window) and main window, listen on the main window for the UI's LISTENER_READY_NAME report and its DELIVERY_ACK_NAME acknowledgements (Delivery::from_ack -> UiChannel::acknowledge), emit hello on ipc::events::EVENT_NAME or hand update-required (while IncompatibleCore stands in) to UiChannel for replay, then spawn_notice_worker(...) (which starts with retained pre-setup notices), spawn_single_instance_listener(...) and spawn_activation_listener(...) so a launch forwarded or a notification clicked during startup is read only once the window can take focus",
   "the RunEvent loop via app.run_return(...): RunEvent::Exit runs shutdown, which bounds the wait for retained notices, and then detaches the UiChannel (the shared AppHandle slot cleared and the notice worker stopped)",
@@ -176,7 +177,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         ),
         &log_sink,
     )?;
-    // Edge case: on ABI refusal, min_shell holds the numeric result of the earlier check
+    // Edge case: on ABI refusal, abi_version holds the numeric result of the earlier check
     let (first_event, abi_version) = match core.port.compatibility() {
         Ok(()) => (
             Event::Hello(shell_presentation::ipc::version::hello_payload(
@@ -185,11 +186,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             )),
             EXPECTED_ABI_VERSION.to_string(),
         ),
-        Err(CoreError::Incompatible { min_shell }) => (
+        Err(CoreError::Incompatible { abi_version }) => (
             Event::UpdateRequired {
                 min_app_version: None,
             },
-            min_shell,
+            abi_version.to_string(),
         ),
         Err(error) => return Err(error.into()),
     };
@@ -256,7 +257,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 });
                 crate::app::tray::release_menu();
                 ui.detach();
-                // Invariant: returning Err here panics inside Tauri's Ready callback.
+                // Invariant: returning Err here panics inside Tauri's Ready callback
                 app.handle().exit(1);
             }
             Ok(())

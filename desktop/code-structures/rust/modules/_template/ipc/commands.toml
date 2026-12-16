@@ -51,7 +51,7 @@ private_after_public = false
 visibility = "pub"
 file = "crates/shell/presentation/src/ipc/commands.rs"
 name_pattern = "{Command}Request | {Command}Response | CorrelationId | ValidationError"
-companion = "the SCREAMING_SNAKE command constants, ALL_COMMANDS, Envelope<T>, CorrelationId, ValidationError and check_version"
+companion = "the SCREAMING_SNAKE command constants, ALL_COMMANDS, Envelope<T>, CorrelationId, ValidationError, decode_request and check_version"
 mutability = "immutable"
 mod_file = "crates/shell/presentation/src/ipc/mod.rs"
 mod_rule = "mod.rs declares commands, events, errors and version and re-exports the public names"
@@ -117,6 +117,12 @@ signature = "pub fn validate(&self) -> Result<(), ValidationError>"
 description = "Checks the declared version through check_version, then a length, a range or an enum membership only; never a policy or a business rule"
 
 [[methods.common]]
+name = "decode_request"
+visibility = "pub(crate)"
+signature = "pub(crate) fn decode_request<T: for<'de> Deserialize<'de>>(body: &Value) -> Result<T, ValidationError>"
+description = "Check the declared version before decoding the typed request. Discard all serde diagnostics and name only a static field on failure."
+
+[[methods.common]]
 name = "check_version"
 visibility = "pub"
 signature = "pub fn check_version(declared: Option<u32>) -> Result<(), ValidationError>"
@@ -150,7 +156,7 @@ std = [
     "std::fmt",
 ]
 external = [
-    "shared_json_presentation::{Deserialize, Serialize}",
+    "shared_json_presentation::{Deserialize, Serialize, Value, de}",
 ]
 crate = []
 
@@ -201,7 +207,7 @@ output_example = '''
 
 use std::fmt;
 
-use shared_json_presentation::{Deserialize, Serialize};
+use shared_json_presentation::{Deserialize, Serialize, Value, de};
 
 /*
 Purpose: The one ipc-local validation error. A command maps a field that failed its shape check to
@@ -293,6 +299,25 @@ impl fmt::Display for ValidationError {
             }
         }
     }
+}
+
+/// Check the declared version before serde sees any operation-specific field.
+/// Only Option<T> accepts a missing request. Never expose a deserializer's input or error.
+pub(crate) fn decode_request<T: for<'de> Deserialize<'de>>(
+    body: &Value,
+) -> Result<T, ValidationError> {
+    let invalid = || ValidationError::new("request");
+    let args = body.as_object().ok_or_else(invalid)?;
+    let request = args.get("request").unwrap_or(&Value::Null);
+    if !request.is_null() {
+        let fields = request.as_object().ok_or_else(invalid)?;
+        if let Some(version) = fields.get("v") {
+            let declared = Option::<u32>::deserialize(version)
+                .map_err(|_| ValidationError::new("v"))?;
+            check_version(declared)?;
+        }
+    }
+    T::deserialize(request).map_err(|_| invalid())
 }
 
 /*
@@ -462,7 +487,8 @@ IPC Contract:
 
 Examples:
 - {"v":1,"data":{"ipc_version":1,"app_version":"1.0.0","abi_version":2}}
-- {"v":1,"data":{"operation-completed":{"correlation_id":"c-1","outcome":{"ok":true}}}}
+- {"v":1,"data":{"operation-completed":{"correlation_id":
+  "b9175b1a-3fd5-4804-83c2-b6cf3eabe241","outcome":{"ok":true}}}}
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1537,7 +1563,7 @@ Fields:
 - task_id optionally links a task
 
 Serde Shape: The object uses five optional strings. Serde writes absent values as JSON null and
-accepts missing optional fields when reading the object.
+requires exactly one non-null destination when decoding a response.
 
 Responsibilities:
 - Carry the destination and its constraints
@@ -1681,7 +1707,21 @@ pub struct DecideApprovalResponse {
     pub decision: Option<String>,
 
     /// The checkout hand-off, when the decision completes a payment or purchase.
+    #[serde(default, deserialize_with = "decode_handoff")]
     pub handoff: Option<ApprovalHandoff>,
+}
+
+/// An absent handoff is valid. A supplied handoff must select exactly one destination.
+fn decode_handoff<'de, D: de::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<ApprovalHandoff>, D::Error> {
+    let handoff = Option::<ApprovalHandoff>::deserialize(input)?;
+    if handoff.as_ref().is_some_and(|value| {
+        value.url.is_some() == value.payment_uri.is_some()
+    }) {
+        return Err(de::Error::custom("expected one checkout destination"));
+    }
+    Ok(handoff)
 }
 
 /*
@@ -3972,7 +4012,7 @@ impl HelloRequest {
 /*
 Purpose: The core_status request: the diagnostics view reads the core status. Its one field is the
 optional declared version, so the UI's bare invoke with no argument is the same request declaring
-none. This query can report the expected ABI and a false availability flag even when the initial
+none. This query can report the linked ABI and a false availability flag even when the initial
 handshake could not proceed with a refused library.
 
 Fields:

@@ -44,7 +44,7 @@ visibility = "pub"
 file = "crates/shell/application/src/state.rs"
 name_pattern = "AppState"
 companion = "ShellError, CoreStatus, ShellSettings, AppState::new, the command/query orchestration methods (one per core command plus core_status, settings and set_settings), key_store(), notify(), enable_startup(), disable_startup(), is_startup_enabled(), log(), paths(), shutdown_core() and pure domain re-exports in lib.rs"
-mutability = "immutable after construction"
+mutability = "shutdown takes the core port once and caches the drain outcome"
 lib_file = "crates/shell/application/src/lib.rs"
 lib_rule = "lib.rs declares pub mod state and re-exports AppState, ShellError and pure shell-domain/logging types; no logic lives in lib.rs (L-148)"
 
@@ -66,8 +66,13 @@ accessor_pattern = "typed delegation methods"
 
 [[fields.common]]
 name = "core"
-type = "Arc<dyn CorePort>"
+type = "Mutex<Option<Arc<dyn CorePort>>>"
 description = "The one domain core port; private so shell-presentation cannot bypass AppState methods"
+
+[[fields.common]]
+name = "shutdown_outcome"
+type = "OnceLock<DrainOutcome>"
+description = "Repeated shutdown callers receive the first drain result"
 
 [[fields.common]]
 name = "tray"
@@ -131,10 +136,16 @@ signature = "pub fn expected_abi_version(&self) -> Result<u32, ShellError>"
 description = "Checks CorePort::compatibility, then returns CorePort::expected_abi_version, so hello fails with CORE_INCOMPATIBLE (and the UI opens the update-required view) while IncompatibleCore stands in; hello never imports shell-infrastructure"
 
 [[methods.common]]
+name = "hello_versions"
+visibility = "pub"
+signature = "pub fn hello_versions(&self) -> Result<(&str, u32), ShellError>"
+description = "Returns the packaged app version and the verified ABI version in one handshake query"
+
+[[methods.common]]
 name = "core_status"
 visibility = "pub"
 signature = "pub fn core_status(&self) -> CoreStatus"
-description = "Reports availability (CorePort::compatibility is Ok) and the compiled ABI version without failing, so the diagnostics view works while the core is refused"
+description = "Reports availability (CorePort::compatibility is Ok) and the reported ABI version without failing, so the diagnostics view works while the core is refused"
 
 [[methods.common]]
 name = "set_tray_labels"
@@ -284,7 +295,7 @@ description = "Returns the resolved app directories without exposing OS adapters
 name = "shutdown_core"
 visibility = "pub"
 signature = "pub fn shutdown_core(&self) -> DrainOutcome"
-description = "Runs CorePort::shutdown once during composition_root::shutdown before dropping CoreHandle and returns whether admitted calls and the pump finished within their deadlines"
+description = "Takes the port out of managed state, calls CorePort::shutdown once, releases the port and returns whether admitted calls and the pump finished within their deadlines"
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -303,7 +314,7 @@ holds zero infrastructure types.
 # ============================================================
 [imports]
 std = [
-    "std::sync::Arc",
+    "std::sync::{Arc, Mutex, OnceLock}",
 ]
 external = [
     "shared_logging_domain::ShellLog",
@@ -447,7 +458,7 @@ pub use state::{AppState, CoreStatus, ShellError, ShellSettings};
 //! Related_tickets: N/A
 // crates/shell/application/src/state.rs
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use shared_logging_domain::ShellLog;
 use shared_platform_domain::{KeyStore, Notice, Notifier, Paths, PlatformError, Startup};
@@ -495,15 +506,15 @@ pub enum ShellError {
 }
 
 /*
-Purpose: The core's availability and the shell's compiled ABI version, as core_status reports them.
+Purpose: The linked library’s availability and reported ABI version for diagnostics.
 The diagnostics view can ask for this snapshot even when startup refused the linked library. The
 availability flag records whether the installed port accepts the compatibility check. The
-accompanying number tells the user which ABI the shell expects, so it remains useful when no live
+accompanying number tells the user which ABI the library reports, so it remains useful when no live
 core can answer operations.
 
 Responsibilities:
 - Report availability
-- Expose the expected ABI number
+- Expose the reported ABI number
 - Keep diagnostics readable after refusal
 
 Collaborators:
@@ -514,7 +525,7 @@ Collaborators:
 
 Invariants:
 - Availability reflects compatibility
-- The version is the compiled expectation
+- The version is the reported ABI, or zero if no report is available
 - No live handle leaves the application
 - A refused library still yields a status value
 
@@ -522,7 +533,7 @@ Thread Safety: Each caller receives a copy of both scalar fields. Sharing the sn
 requires no lock or borrow of application state. A later command can query the port again
 without affecting an earlier result.
 
-Error Handling: A failed compatibility check yields available set to false. The expected version
+Error Handling: A failed compatibility check yields available set to false. The reported version
 remains available to diagnostics. Callers can display that number without having to recover it from
 the error returned by a failed handshake.
 
@@ -531,12 +542,12 @@ a message or calling an operational core verb. The check reads the installed por
 and needs no local database query.
 
 Platform Support:
-- Windows reports the ABI expected by the packaged shell
+- Windows reports the ABI reported by the linked library
 - Linux exposes the same status fields through the diagnostics command
 
 Examples:
 - A compatible port reports true
-- A refused port still supplies the expected version
+- A refused port still supplies the reported version
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -552,7 +563,7 @@ pub struct CoreStatus {
     /// True for the live core; false while IncompatibleCore stands in for a refused library.
     pub available: bool,
 
-    /// The C ABI version the shell was compiled against.
+    /// The C ABI version the core reported at startup.
     pub abi_version: u32,
 }
 
@@ -627,7 +638,8 @@ Responsibilities:
 - Borrow the immutable app_version: String through app_version()
 - Fail hello with the core's startup refusal and report core_status without failing
 - Validate a Notice before any Notifier sees it
-- Expose app_version(), expected_abi_version(), core_status(), settings(), set_settings(),
+- Expose hello_versions(), app_version(), expected_abi_version(), core_status(), settings(),
+  set_settings(),
   key_store(), notify(), enable_startup(), disable_startup(), is_startup_enabled(), log(), paths()
   and shutdown_core() without leaking infra types
 - Report the packaged app version the composition root passed in, never a library crate's own
@@ -676,7 +688,10 @@ Related_tickets: N/A
 */
 pub struct AppState {
     /// The shell's one core port; private so presentation calls typed methods on AppState.
-    core: Arc<dyn CorePort>,
+    core: Mutex<Option<Arc<dyn CorePort>>>,
+
+    /// The shared drain result, even after the core has been released.
+    shutdown_outcome: OnceLock<DrainOutcome>,
 
     /// Outbound desktop tray port backed by TauriTrayAdapter wired in src-tauri/src/app/.
     tray: Arc<dyn TrayPort>,
@@ -739,7 +754,8 @@ impl AppState {
         app_version: String,
     ) -> Self {
         Self {
-            core,
+            core: Mutex::new(Some(core)),
+            shutdown_outcome: OnceLock::new(),
             tray,
             key_store,
             notifier,
@@ -767,6 +783,15 @@ impl AppState {
         &self.app_version
     }
 
+    /// Borrow the port only long enough to clone it. Never hold the lock across a call.
+    fn core(&self) -> Result<Arc<dyn CorePort>, CoreError> {
+        self.core
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .ok_or_else(CoreError::shut_down)
+    }
+
     /*
     Purpose: Reads the compiled C ABI version through CorePort so hello never imports
     shell-infrastructure. If IncompatibleCore reports CORE_INCOMPATIBLE, the method passes the
@@ -782,12 +807,18 @@ impl AppState {
     Related_tickets: N/A
     */
     pub fn expected_abi_version(&self) -> Result<u32, ShellError> {
-        self.core.compatibility()?;
-        Ok(self.core.expected_abi_version())
+        let core = self.core()?;
+        core.compatibility()?;
+        Ok(core.expected_abi_version())
+    }
+
+    /// Answer hello in one query, preserving the startup refusal when the ABI differs.
+    pub fn hello_versions(&self) -> Result<(&str, u32), ShellError> {
+        Ok((self.app_version(), self.expected_abi_version()?))
     }
 
     /*
-    Purpose: Reports the core's availability and the compiled ABI version. It never fails, so the
+    Purpose: Reports availability and the linked ABI version. It never fails, so the
     diagnostics view works while the core is refused.
 
     Created_on: 5th-Nov-2026
@@ -800,10 +831,12 @@ impl AppState {
     Related_tickets: N/A
     */
     pub fn core_status(&self) -> CoreStatus {
-        CoreStatus {
-            available: self.core.compatibility().is_ok(),
-            abi_version: self.core.expected_abi_version(),
-        }
+        let (available, abi_version) = match self.expected_abi_version() {
+            Ok(version) => (true, version),
+            Err(ShellError::Core(CoreError::Incompatible { abi_version })) => (false, abi_version),
+            Err(_) => (false, 0),
+        };
+        CoreStatus { available, abi_version }
     }
 
     /*
@@ -836,7 +869,7 @@ impl AppState {
     Related_tickets: N/A
     */
     pub async fn list_loans(&self, input: LoanListInput) -> Result<LoanListOutcome, ShellError> {
-        Ok(self.core.list_loans(input).await?)
+        Ok(self.core()?.list_loans(input).await?)
     }
 
     /*
@@ -852,7 +885,7 @@ impl AppState {
     Related_tickets: N/A
     */
     pub async fn get_loan(&self, input: GetLoanInput) -> Result<LoanSummaryOutcome, ShellError> {
-        Ok(self.core.get_loan(input).await?)
+        Ok(self.core()?.get_loan(input).await?)
     }
 
     /*
@@ -871,7 +904,7 @@ impl AppState {
         &self,
         input: DecideApprovalInput,
     ) -> Result<DecideApprovalOutcome, ShellError> {
-        Ok(self.core.decide_approval(input).await?)
+        Ok(self.core()?.decide_approval(input).await?)
     }
 
     /*
@@ -887,7 +920,7 @@ impl AppState {
     Related_tickets: N/A
     */
     pub async fn login(&self, input: LoginInput) -> Result<LoginOutcome, ShellError> {
-        Ok(self.core.login(input).await?)
+        Ok(self.core()?.login(input).await?)
     }
 
     /*
@@ -903,7 +936,7 @@ impl AppState {
     Related_tickets: N/A
     */
     pub async fn verify_otp(&self, input: VerifyOtpInput) -> Result<SessionOutcome, ShellError> {
-        Ok(self.core.verify_otp(input).await?)
+        Ok(self.core()?.verify_otp(input).await?)
     }
 
     /*
@@ -919,7 +952,7 @@ impl AppState {
     Related_tickets: N/A
     */
     pub async fn place_hold(&self, input: PlaceHoldInput) -> Result<PlaceHoldOutcome, ShellError> {
-        Ok(self.core.place_hold(input).await?)
+        Ok(self.core()?.place_hold(input).await?)
     }
 
     /*
@@ -935,7 +968,7 @@ impl AppState {
     Related_tickets: N/A
     */
     pub async fn pay_fine(&self, input: PayFineInput) -> Result<PayFineOutcome, ShellError> {
-        Ok(self.core.pay_fine(input).await?)
+        Ok(self.core()?.pay_fine(input).await?)
     }
 
     /*
@@ -951,7 +984,7 @@ impl AppState {
     Related_tickets: N/A
     */
     pub async fn sign_out(&self) -> Result<SignOutOutcome, ShellError> {
-        Ok(self.core.sign_out().await?)
+        Ok(self.core()?.sign_out().await?)
     }
 
     /*
@@ -967,7 +1000,7 @@ impl AppState {
     Related_tickets: N/A
     */
     pub async fn list_holds(&self, input: HoldListInput) -> Result<HoldListOutcome, ShellError> {
-        Ok(self.core.list_holds(input).await?)
+        Ok(self.core()?.list_holds(input).await?)
     }
 
     /*
@@ -986,7 +1019,7 @@ impl AppState {
         &self,
         input: CancelHoldInput,
     ) -> Result<CancelHoldOutcome, ShellError> {
-        Ok(self.core.cancel_hold(input).await?)
+        Ok(self.core()?.cancel_hold(input).await?)
     }
 
     /*
@@ -1002,7 +1035,7 @@ impl AppState {
     Related_tickets: N/A
     */
     pub async fn list_fines(&self) -> Result<FineListOutcome, ShellError> {
-        Ok(self.core.list_fines().await?)
+        Ok(self.core()?.list_fines().await?)
     }
 
     /*
@@ -1018,7 +1051,7 @@ impl AppState {
     Related_tickets: N/A
     */
     pub async fn get_profile(&self) -> Result<ProfileOutcome, ShellError> {
-        Ok(self.core.get_profile().await?)
+        Ok(self.core()?.get_profile().await?)
     }
 
     /*
@@ -1037,7 +1070,7 @@ impl AppState {
         &self,
         input: UpdateProfileInput,
     ) -> Result<ProfileOutcome, ShellError> {
-        Ok(self.core.update_profile(input).await?)
+        Ok(self.core()?.update_profile(input).await?)
     }
 
     /*
@@ -1054,7 +1087,7 @@ impl AppState {
     Related_tickets: N/A
     */
     pub async fn export_logs(&self) -> Result<LogExportOutcome, ShellError> {
-        Ok(self.core.export_logs().await?)
+        Ok(self.core()?.export_logs().await?)
     }
 
     /*
@@ -1229,7 +1262,15 @@ impl AppState {
     Related_tickets: N/A
     */
     pub fn shutdown_core(&self) -> DrainOutcome {
-        self.core.shutdown()
+        *self.shutdown_outcome.get_or_init(|| {
+            // Invariant: Tauri may retain managed state after the event loop exits
+            let core = self
+                .core
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            core.map_or(DrainOutcome::Drained, |port| port.shutdown())
+        })
     }
 }
 '''
@@ -1240,7 +1281,7 @@ impl AppState {
 [quick_check]
 check = """
 - Are all AppState fields private, with construction strictly through AppState::new(...)?
-- Does AppState implement one delegation method per core command plus app_version(), core_status(), settings(), set_settings(), key_store(), notify(), enable_startup(), disable_startup(), is_startup_enabled(), log(), paths() and shutdown_core()?
+- Does AppState implement one delegation method per core command plus hello_versions(), app_version(), core_status(), settings(), set_settings(), key_store(), notify(), enable_startup(), disable_startup(), is_startup_enabled(), log(), paths() and shutdown_core()?
 - Does AppState report the app version the composition root passed in, never a library crate's own CARGO_PKG_VERSION?
 - Does expected_abi_version() fail with the core's startup refusal, and does notify() validate the Notice before any Notifier sees it?
 - Does ShellError wrap CoreError, PlatformError and TrayError via #[from]?

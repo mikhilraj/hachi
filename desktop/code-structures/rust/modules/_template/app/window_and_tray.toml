@@ -122,7 +122,7 @@ description = "Looks up the one Tauri.toml-created tray icon by TRAY_ID, attache
 name = "set_labels"
 visibility = "pub"
 signature = "pub fn set_labels(app: &AppHandle, labels: &TrayLabels) -> Result<(), TrayError>"
-description = "Validates four nonblank, control-free labels of at most MAX_TRAY_LABEL_LEN chars and updates the installed items in place on the main thread. Emits TrayLabelsApplied only after all four writes and Tauri readbacks match. On a failed write, tries to restore every item touched so far and returns TrayError::Unavailable."
+description = "Validates four nonblank, control-free labels of at most MAX_TRAY_LABEL_LEN chars and updates the installed items in place on the main thread. Emits TrayLabelsApplied only after all four writes and Tauri readbacks match. On a failed write, tries to restore every item touched so far and returns TrayError::Unavailable. A failed emit logs a warning and returns Unavailable without undoing confirmed writes."
 
 [[methods.common]]
 name = "release_menu"
@@ -360,9 +360,10 @@ impl TrayPort for TauriTrayAdapter {
         let main_app = app.clone();
         let owned_labels = labels.clone();
         app.run_on_main_thread(move || {
-            // Invariant: the command confirms dispatch.
-            // set_labels reports native errors locally and emits TrayLabelsApplied only on success.
-            let _ = set_labels(&main_app, &owned_labels);
+            // Invariant: set_labels logs backend failures and the command confirms dispatch
+            if let Err(TrayError::InvalidLabel { .. }) = set_labels(&main_app, &owned_labels) {
+                warn_ui(&main_app, "invalid_tray_labels");
+            }
         })
         .map_err(|_| TrayError::Unavailable)
     }
@@ -443,9 +444,15 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 pub fn show_and_focus(window: &WebviewWindow) {
-    let _ = window.show();
-    let _ = window.unminimize();
-    let _ = window.set_focus();
+    if window.show().is_err() {
+        warn_ui(window.app_handle(), "show");
+    }
+    if window.unminimize().is_err() {
+        warn_ui(window.app_handle(), "unminimize");
+    }
+    if window.set_focus().is_err() {
+        warn_ui(window.app_handle(), "focus");
+    }
 }
 
 /*
@@ -481,11 +488,14 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 pub fn hide(app: &AppHandle, window: &WebviewWindow) {
-    let _ = if app.tray_by_id(TRAY_ID).is_some() {
+    let result = if app.tray_by_id(TRAY_ID).is_some() {
         window.hide()
     } else {
         window.minimize()
     };
+    if result.is_err() {
+        warn_ui(app, "hide_or_minimize");
+    }
 }
 
 /*
@@ -611,9 +621,24 @@ pub(crate) fn release_menu() {
     INSTALLED_MENU.set(None);
 }
 
+/// Initial action names until the UI supplies the current locale.
+const DEFAULT_SHOW: &str = "Show";
+const DEFAULT_HIDE: &str = "Hide";
+const DEFAULT_SETTINGS: &str = "Settings";
+const DEFAULT_QUIT: &str = "Quit";
+
+fn default_labels() -> TrayLabels {
+    TrayLabels {
+        show: DEFAULT_SHOW.to_owned(),
+        hide: DEFAULT_HIDE.to_owned(),
+        settings: DEFAULT_SETTINGS.to_owned(),
+        quit: DEFAULT_QUIT.to_owned(),
+    }
+}
+
 /// Install once. Tauri 2 cannot replace an installed tray menu on Linux.
 fn install_menu(app: &AppHandle, tray: Option<&TrayIcon>) -> Result<(), PlatformError> {
-    let labels = TrayLabels::new();
+    let labels = default_labels();
     let item = |id: &'static str, text: &str| {
         MenuItem::with_id(app, id, text, true, None::<&str>).map_err(|_| PlatformError::Internal)
     };
@@ -642,7 +667,7 @@ fn install_menu(app: &AppHandle, tray: Option<&TrayIcon>) -> Result<(), Platform
 /*
 Purpose: build() retrieves the one tray icon already created from src-tauri/Tauri.toml
 ([app.trayIcon] id = "tray", iconPath = "icons/icon.png", showMenuOnLeftClick = false), sets the
-constant {display_name} tooltip once, attaches the four-item menu using TrayLabels defaults,
+app name as a best-effort tooltip, attaches the menu using the four English defaults,
 registers the global menu-event handler on AppHandle and registers the primary click (a
 left-button release on the icon) through shared_tauri_presentation::on_tray_primary_click, which
 restores the main window with focus_main_window. It never builds a duplicate TrayIconBuilder with
@@ -650,11 +675,12 @@ TRAY_ID. When the session has no tray host, setup has removed the icon first: bu
 installs the same four items as the main window's application menu, so Show, Hide, Settings and
 Quit stay reachable, and returns None.
 
-Side Effects: Sets the tooltip and attaches the four-item menu, the menu-event listener and the
+Side Effects: Requests the tooltip and attaches the four-item menu, the menu-event listener and the
 primary-click handler to the config-created tray icon, or attaches the menu to the main window.
 
-Error Handling: A tooltip failure or a menu failure maps to PlatformError::Internal; the process
-exits at startup. A missing tray icon is the application-menu fallback, never a startup error.
+Error Handling: A menu failure stops startup. A tooltip failure logs a warning so Windows can
+register the icon on TaskbarCreated. GTK StatusNotifier hosts may ignore the tooltip entirely.
+A missing tray icon selects the application menu.
 
 Accessibility: Every item has a keyboard path through the tray menu on Windows and through the
 window's menu bar in the fallback; the label is its screen-reader name. The menu follows the
@@ -672,8 +698,10 @@ Related_tickets: N/A
 pub fn build(app: &AppHandle) -> Result<Option<TrayIcon>, PlatformError> {
     let tray = app.tray_by_id(TRAY_ID);
     if let Some(icon) = &tray {
-        icon.set_tooltip(Some(&app.package_info().name))
-            .map_err(|_| PlatformError::Internal)?;
+        // Edge case: Explorer may register the icon later on TaskbarCreated
+        if icon.set_tooltip(Some(&app.package_info().name)).is_err() {
+            warn_ui(app, "tray_tooltip");
+        }
         on_tray_primary_click(icon, focus_main_window);
     }
     install_menu(app, tray.as_ref())?;
@@ -715,6 +743,8 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 enum LabelFailure {
+    /// The labels were applied but the UI confirmation failed.
+    EmitFailed,
     /// The menu was missing or the update failed without a rollback error.
     Unavailable,
     /// At least one previous label could not be restored after an update failed.
@@ -768,30 +798,44 @@ impl InstalledMenu {
 /// Record only the failure kind. The command acknowledges dispatch before the result is known.
 fn report_label_failure(app: &AppHandle, failure: LabelFailure) -> TrayError {
     let status = match failure {
+        LabelFailure::EmitFailed => "emit_failed",
         LabelFailure::Unavailable => "unavailable",
         LabelFailure::RollbackFailed => "rollback_failed",
     };
+    record_warning(app, "tray_labels", status);
+    TrayError::Unavailable
+}
+
+// src-tauri/src/app/window.rs: tray.rs imports warn_ui and record_warning from this module
+
+/// Only static operation names enter diagnostics, never backend messages or window contents.
+pub(crate) fn warn_ui(app: &AppHandle, action: &'static str) {
+    record_warning(app, action, "failed");
+}
+
+pub(crate) fn record_warning(app: &AppHandle, action: &'static str, status: &'static str) {
     if let Some(state) = app.try_state::<AppState>() {
         state.log().try_log(ShellLogLine {
             level: LogLevel::Warn,
-            action_kind: Some("tray_labels".to_owned()),
+            action_kind: Some(action.to_owned()),
             status: Some(status.to_owned()),
             ..ShellLogLine::empty()
         });
     }
-    TrayError::Unavailable
 }
+
+// src-tauri/src/app/tray.rs
 
 /*
 Purpose: set_labels() updates the installed tray or application-menu items in place. Both paths
-keep the same ids and actions. The tooltip stays at the app name set by build().
+keep the same ids and actions. Relabeling leaves the tooltip alone.
 
 Parameters:
 - `app: &AppHandle`: the application that owns the menu and emits TrayLabelsApplied
 - `labels: &TrayLabels`: the four non-empty strings the UI sent
 
-Returns: Ok(()) after four matching readbacks. A rejected label returns TrayError::InvalidLabel.
-A missing menu, failed write, read error or mismatch returns TrayError::Unavailable.
+Returns: Ok(()) after four matching readbacks and emission. Invalid labels fail validation.
+A missing menu, failed write, read error, mismatch or emit failure returns TrayError::Unavailable.
 
 Side Effects: On a failed write, restore each item touched so far and suppress the event.
 If restoration also fails, the last complete labels remain the rollback source for the next call.
@@ -816,8 +860,8 @@ pub fn set_labels(app: &AppHandle, labels: &TrayLabels) -> Result<(), TrayError>
     let result = menu.update(labels);
     INSTALLED_MENU.set(Some(menu));
     result.map_err(|failure| report_label_failure(app, failure))?;
-    let _ = app.emit(EVENT_NAME, Event::TrayLabelsApplied.envelope());
-    Ok(())
+    app.emit(EVENT_NAME, Event::TrayLabelsApplied.envelope())
+        .map_err(|_| report_label_failure(app, LabelFailure::EmitFailed))
 }
 
 /// A tray or application-menu item runs its action; Show and Settings focus the main window, Hide
@@ -850,5 +894,5 @@ check = """
 - Does any failed write or mismatched readback trigger rollback and suppress TrayLabelsApplied, even if rollback fails?
 - Does a second launch focus the existing window, never build one?
 - Does a primary click on the tray icon restore the main window through focus_main_window, leaving hover and the secondary-click menu alone?
-- Are the window title, tray tooltip and every item accessible and keyboard reachable?
+- Are the title and items accessible even on hosts that ignore the tooltip?
 """

@@ -50,12 +50,13 @@ wraps = ["tauri"]
 tier = 1
 facade_kind = "reexport-facade"
 whole_crate_reexport = "tauri: `pub use tauri;` is the one whole re-export in the workspace; commands pass `root = \"shared_tauri_presentation\"` to the command macro and src-tauri passes `::shared_tauri_presentation::tauri` to generate_context!"
-src_tauri_macro_exception = "src-tauri/Cargo.toml (outside crates/, alongside its tauri-build build-dependency) carries the one named macro-resolution dependency `tauri = { workspace = true }` strictly because Tauri 2's `generate_handler![]` expands to `::tauri::ipc::Invoke`; direct `use tauri::...` in src-tauri/src/**/*.rs remains forbidden and zero crates under desktop/crates/ other than shared-tauri-presentation depend on tauri"
+src_tauri_macro_exception = "src-tauri/Cargo.toml (outside crates/, alongside its tauri-build build-dependency) carries the one direct dependency `tauri = { workspace = true }` for `generate_context!()` and `tauri-build` metadata; direct `use tauri::...` in src-tauri/src/**/*.rs remains forbidden and zero crates under desktop/crates/ other than shared-tauri-presentation depend on tauri"
 no_tokio = "tokio runtime primitives (async_runtime, Mutex, oneshot, timeout) belong strictly to shared-tauri-infrastructure (S-65)"
 no_plugin = "no tauri-plugin-http, tauri-plugin-updater, tauri-plugin-shell or any plugin that opens a socket, spawns a process or downloads a file"
 no_http = "no reqwest, hyper, ureq, curl, isahc or updater crate crosses this facade"
 
 [facade]
+command = "CommandRequest and CommandBody are the borrowed Tauri request and its raw body. Commands decode arguments inside log_command so failures use ErrorPayload."
 builder = "Builder, App, AppHandle, RunEvent, Manager, Emitter, Listener"
 window = "Window, WebviewWindow, WebviewWindowBuilder, WindowEvent"
 menu = "Menu and MenuItem specialize tauri::menu types for tauri::Wry. Re-export MenuEvent and tauri::ipc for command expansion."
@@ -64,7 +65,13 @@ page_load = "document_started(payload), the one reader of Tauri's page-load payl
 reexported_tauri = '''
 /// The facade supplies the command attribute and its generated IPC paths.
 pub use tauri;
-pub use tauri::ipc;'''
+pub use tauri::ipc;
+
+/// The logged command boundary borrows the full invocation before decoding any fields.
+pub type CommandRequest<'a> = tauri::ipc::Request<'a>;
+
+/// Match JSON and binary bodies without exposing Tauri types to the IPC data module.
+pub type CommandBody = tauri::ipc::InvokeBody;'''
 error = "a tauri::Error is mapped to shared_platform_domain::PlatformError or shell_domain::port::TrayError at the composition-root call site; no tauri error escapes into domain or application"
 not_exported = "tokio primitives, a plugin type, an HTTP client, a shell process type, an updater type, a second runtime"
 
@@ -128,9 +135,8 @@ output_example = '''
 //!   separated
 //!
 //! Invariants:
-//! - No other crate under desktop/crates/ names tauri; src-tauri carries only the named
-//!   generate_handler![] macro-resolution Cargo.toml dependency with zero direct `use tauri::`
-//!   in Rust source
+//! - Under desktop/crates/ only this facade names tauri. The binary needs the direct dependency
+//!   for generate_context!() and tauri-build metadata. Its Rust imports still use the facade.
 //! - No shell-infrastructure, shell-domain or shell-application crate depends on this crate
 //! - No tauri-plugin-* that opens a socket, spawns a process or downloads a file is added
 //! - The whole re-export is the only one
@@ -156,6 +162,12 @@ output_example = '''
 pub use tauri;
 /// Command expansion resolves its IPC support through the facade root.
 pub use tauri::ipc;
+
+/// The logged command boundary borrows the full invocation before decoding any fields.
+pub type CommandRequest<'a> = tauri::ipc::Request<'a>;
+
+/// Match JSON and binary bodies without exposing Tauri types to the IPC data module.
+pub type CommandBody = tauri::ipc::InvokeBody;
 pub use tauri::menu::MenuEvent;
 
 /// The installed menu uses the same runtime as AppHandle.
@@ -276,13 +288,14 @@ Related_tickets: N/A
 #[shared_tauri_presentation::tauri::command(root = "shared_tauri_presentation")]
 pub async fn list_loans(
     state: State<'_, AppState>,
-    request: LoanListRequest,
+    raw: shared_tauri_presentation::CommandRequest<'_>,
 ) -> Result<LoanListResponse, IpcError> {
     log_command(
         &state,
         LIST_LOANS,
         |response: &LoanListResponse| Some(response.correlation_id.as_str()),
         async {
+            let request: LoanListRequest = crate::commands::command_request(raw.body())?;
             request.validate()?;
             let outcome = state.list_loans(request.into()).await?;
             Ok(LoanListResponse::from(outcome))
@@ -294,7 +307,7 @@ pub async fn list_loans(
 
 [quick_check]
 check = """
-- Is shared-tauri-presentation the only crate under desktop/crates/ that names tauri (with src-tauri limited strictly to the named generate_handler![] macro-resolution dependency and zero `use tauri::` in Rust source)?
+- Is shared-tauri-presentation the only crate under desktop/crates/ that names tauri (with src-tauri limited strictly to the direct dependency for generate_context!() and tauri-build metadata and zero `use tauri::` in Rust source)?
 - Are Menu and MenuItem Wry aliases, ipc and MenuEvent re-exported and TrayIcon/TrayIconBuilder from tauri::tray with workspace feature `tray-icon` enabled?
 - Do all commands pass `root = "shared_tauri_presentation"` to the command macro?
 - Are tokio runtime primitives strictly absent here (owned by shared-tauri-infrastructure)?
