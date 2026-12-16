@@ -772,11 +772,12 @@ pub struct ResourceId {
 
 /// Only metadata is cloned for planning. Each physical block is charged exactly once,
 /// even when no range in it is live. Its first id remains its key across slot reuse.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AllocationTable {
     slots: Vec<AllocationSlot>,
     blocks: Vec<Block>,
     live_bytes: u64,
+    max_memory_allocation_count: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -794,6 +795,21 @@ struct AllocationSlot {
 }
 
 impl AllocationTable {
+    /// One table per logical device, initialised from its selected physical device.
+    pub(super) fn new(limits: &vk::PhysicalDeviceLimits) -> Self {
+        Self {
+            slots: Vec::new(),
+            blocks: Vec::new(),
+            live_bytes: 0,
+            max_memory_allocation_count: limits.max_memory_allocation_count,
+        }
+    }
+
+    /// One VkDeviceMemory per block, including empty blocks and unpolled readbacks.
+    fn remaining_blocks(&self) -> usize {
+        (self.max_memory_allocation_count as usize).saturating_sub(self.blocks.len())
+    }
+
     /// Find one contiguous, aligned gap. Only blocks in the unallocated tail of the plan
     /// may grow. A bound block never moves and fragmentation never counts as free capacity.
     fn placement(
@@ -849,6 +865,9 @@ impl AllocationTable {
         req: vk::MemoryRequirements,
     ) -> Result<ResourceId, VulkanError> {
         let (index, range) = self.placement(fixed, class, memory_type, req)?;
+        if index == self.blocks.len() && self.remaining_blocks() == 0 {
+            return Err(VulkanError::OutOfMemory);
+        }
         let capacity = self.blocks.get(index).map_or(0, |block| block.capacity);
         let growth = range.end.saturating_sub(capacity);
         let peak = self.live_bytes.checked_add(growth)
@@ -1019,7 +1038,8 @@ pub(crate) struct UploadPlan<'a> {
 
 // vk/memory.rs: the allocator's pending queue holds ReadbackBatch in submission order.
 // ReadbackBuffer owns its allocation, buffer and declared size; bytes() reads the mapped range
-// after invalidating non-coherent memory. Release after completion or a safe final wait.
+// after invalidating non-coherent memory. Register each dedicated block in the device table
+// before binding. Keep it charged through completion until poll or teardown frees it.
 struct ReadbackBatch {
     fence: Option<vk::Fence>,
     entries: Vec<StagedReadback>,
@@ -1106,36 +1126,43 @@ impl Allocator {
             let reservation = self.reserve(&mut plan.table, image)?;
             plan.textures.push((change, reservation));
         }
-        self.plan_readbacks(work, plan.table.live_bytes())?;
+        self.plan_readbacks_from(work, &plan.table)?;
         Ok(plan)
     }
 
-    /// Validate all staging together, both before upload and at preparation (including
-    /// headless compute). Dedicated blocks use exactly requirements.size at offset zero.
-    /// check_prospective or check_declared has already excluded nonempty bindings for each
-    /// zero-byte request, so no staging buffer or copy is needed for it.
+    /// At preparation, including headless compute, all growth is already in the live table.
     pub(super) fn plan_readbacks(
         &self,
         work: &WorkList,
-        mut total: u64,
     ) -> Result<Vec<(BufferId, u64, Option<PlannedResource>)>, VulkanError> {
+        self.plan_readbacks_from(work, &self.table)
+    }
+
+    /// Check the whole batch against the projected upload table or the live table. Each
+    /// nonempty request needs a dedicated block of requirements.size at offset zero.
+    fn plan_readbacks_from(
+        &self,
+        work: &WorkList,
+        table: &AllocationTable,
+    ) -> Result<Vec<(BufferId, u64, Option<PlannedResource>)>, VulkanError> {
+        let mut total = table.live_bytes();
+        let mut remaining = table.remaining_blocks();
         let mut staged = Vec::with_capacity(work.readbacks.len());
         for &id in &work.readbacks {
             let size = work.buffer_desc(id).ok_or(VulkanError::StaleResource)?.size;
             let pending = if size == 0 {
                 None
             } else {
+                remaining = remaining.checked_sub(1).ok_or(VulkanError::OutOfMemory)?;
                 let buffer = PlannedResource::buffer(
                     &self.device, size, vk::BufferUsageFlags::TRANSFER_DST, ResourceClass::Readback,
                 )?;
                 total = total.checked_add(buffer.requirements.size)
+                    .filter(|&bytes| bytes <= MAX_SESSION_BYTES)
                     .ok_or(VulkanError::OutOfMemory)?;
                 Some(buffer)
             };
             staged.push((id, size, pending));
-        }
-        if total > MAX_SESSION_BYTES {
-            return Err(VulkanError::OutOfMemory);
         }
         Ok(staged)
     }
@@ -1212,6 +1239,24 @@ impl Allocator {
 #[cfg(test)]
 mod buffer_tests {
     use super::*;
+
+    #[test]
+    fn only_freeing_memory_returns_an_allocation_to_the_device_budget() {
+        let limits: vk::PhysicalDeviceLimits = Default::default();
+        let limits = limits.max_memory_allocation_count(2);
+        let mut table = AllocationTable::new(&limits);
+        let req: vk::MemoryRequirements = Default::default();
+        let req = req.size(256).alignment(256).memory_type_bits(1);
+        let id = table.reserve(0, ResourceClass::Readback, 0, req).unwrap();
+        table.reserve(1, ResourceClass::Storage, 0, req).unwrap();
+        // The planned storage block may still grow without another driver allocation.
+        table.reserve(1, ResourceClass::Storage, 0, req).unwrap();
+        let key = table.release(id).unwrap();
+        assert!(matches!(table.reserve(2, ResourceClass::Readback, 0, req),
+            Err(VulkanError::OutOfMemory)));
+        table.free_empty(key, || {}).unwrap();
+        table.reserve(1, ResourceClass::Readback, 0, req).unwrap();
+    }
 
     fn empty_buffers() -> FrameBuffers {
         FrameBuffers {

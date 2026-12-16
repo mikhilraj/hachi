@@ -1,7 +1,7 @@
 # ============================================================
-# FOLDER STRUCTURE: the one WGSL shader source (graphics/shaders/)
+# FOLDER STRUCTURE: portable WGSL shader sources (graphics/shaders/)
 # ============================================================
-# The single shader source of every render and compute pipeline (L-154, D10; graphics.md §2.1,
+# The single shader source of every portable pipeline (L-154, D10; graphics.md §2.1,
 # §4.4, §12.6). One file per PipelineKind: render/{render_kind}.wgsl with vs_main and fs_main,
 # compute/{compute_kind}.wgsl with cs_main. naga translates it in xtask; no build ever compiles a
 # shader and no GLSL, HLSL, MSL or SPIR-V assembly is written by hand.
@@ -9,8 +9,9 @@
 
 name = "shaders"
 description = """
-graphics/shaders/ is hand-authored WGSL, one file per kind, and the only shader source in the
-repository. Every PipelineKind has exactly one source file and one output per active backend;
+graphics/shaders/ holds all portable WGSL. The sole other source, WebGPU's internal canvas
+resolve in crates/webgpu/infrastructure/src/render/present.wgsl, has no PipelineKind or
+generated outputs. Every PipelineKind has exactly one source file and both output families;
 cargo xtask check fails a missing or extra file and a source whose bindings differ from the layout
 the kind declares in graphics-domain. A shader file carries a // header block (the wgsl-module
 comment structure), a // line above each entry point and each binding, and no stakeholder block in
@@ -57,7 +58,7 @@ naming = """\
   new kind is a new file in the same PR as the Rust variant, its CPU reference (compute) and the \
   regenerated outputs (§4.4)"""
 bindings = """\
-  A source's bind group and binding numbers equal the layout the kind declares in graphics-domain; \
+  Portable bind group and binding numbers equal the layout the kind declares in graphics-domain; \
   cargo xtask check fails a mismatch (D10)"""
 inter_stage = """
 Both build-shaders and check link the reflected render entry points in source and normalised
@@ -86,7 +87,7 @@ no_stakeholder = """\
 
 [enforcement]
 xtask = """\
-  cargo xtask build-shaders parses and validates every file with naga; cargo xtask check fails a \
+  cargo xtask build-shaders validates every portable source with naga; cargo xtask check fails a \
   missing or extra file or a mismatch in workgroup size, bindings, vertex inputs, inter-stage \
   limits, interpolation defaults, fragment outputs or storage array strides"""
 drift = """\
@@ -105,11 +106,11 @@ check = """
 - Is every PipelineKind represented by exactly one source file, with the right entry points?
 - Is every file WGSL, and is any GLSL, HLSL, MSL or SPIR-V assembly absent?
 - Does each file carry the // header and a // line per entry point and binding?
-- Do the bindings equal the kind's layout in graphics-domain?
+- Do portable bindings equal the kind's layout in graphics-domain?
 - Do the inter-stage locations, variable counts and interpolation defaults fit WebGPU's limits?
 - Does the fragment output match the renderer's location-0 vec4<f32> colour target and blend?
 - Is naga named nowhere but xtask, with no glslc or shaderc anywhere?
-- Does a source change come with regenerated, committed outputs?
+- Does a portable source change come with regenerated, committed outputs?
 """
 
 [example]
@@ -182,13 +183,36 @@ fn stop_offset(index: u32) -> f32 {
     return uniforms.offsets[index / 4u][index % 4u];
 }
 
+// Stops lie in [0, 1]. Saturate before taking the norm and keep its largest component at
+// unit magnitude during squaring, even when the radius is very large.
+fn radial_position(uv: vec2<f32>) -> f32 {
+    let m = max(abs(uv.x), abs(uv.y));
+    if (m == 0.0) { return 0.0; }
+    if (m >= 1.0) { return 1.0; }
+    return min(1.0, m * length(uv / m));
+}
+
+// Multiplying by 2^24 before subtraction makes even a one-ulp gap at the smallest normal
+// offset normal. Only scale positions strictly between stops, so all operands are in [0, 1].
+fn stop_fraction(pos: f32, low: f32, high: f32) -> f32 {
+    const SCALE: f32 = 0x1p24;
+    let start = low * SCALE;
+    let end = high * SCALE;
+    // Subnormal inputs themselves may flush to zero. Treat collapsed stops as coincident.
+    if (end <= start) { return 1.0; }
+    return (pos * SCALE - start) / (end - start);
+}
+
 // Fragment entry point: the premultiplied colour of the place between the two stops around it,
 // where the place is uv.x for a linear gradient and length(uv), the distance from the centre in
 // radii, for a radial one, evaluated per fragment; before the first stop it is the first colour
 // and after the last the last.
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
-    let pos = select(input.uv.x, length(input.uv), uniforms.shape == GRADIENT_SHAPE_RADIAL);
+    var pos = input.uv.x;
+    if (uniforms.shape == GRADIENT_SHAPE_RADIAL) {
+        pos = radial_position(input.uv);
+    }
     var colour = uniforms.colours[0];
     for (var index = 1u; index < uniforms.count; index++) {
         let low = stop_offset(index - 1u);
@@ -199,7 +223,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
             continue;
         }
         if (pos <= low) { break; }
-        return mix(colour, uniforms.colours[index], (pos - low) / (high - low));
+        return mix(colour, uniforms.colours[index], stop_fraction(pos, low, high));
     }
     return colour;
 }
