@@ -50,26 +50,37 @@ import os
 import {Project}CoreCommon
 import {Project}CorePreferences
 import {Project}SdkKernel
+// FakePreferencesRepository.swift
+/// Publishes in-memory changes for an isolated test.
 @_exported import {Project}SdkTestingSurfaces
 
 nonisolated public final class FakePreferencesRepository: PreferencesRepository {
+    /// Groups the fake’s mutable values under one lock.
     private struct LockedState: Sendable {
+        /// Provides the current snapshot of the stored preferences.
         var value: AppPreferences
+        /// Supplies the error injected for the next operation.
         var failure: (any Error)?
+        /// Issues a unique identifier for the next subscriber.
         var nextSubscription = 0
+        /// Holds the active test subscriptions.
         var subscriptions: [Int: AsyncStream<AppPreferences>.Continuation] = [:]
 
+        /// Delivers the latest value to each active subscriber.
         func publish() {
             subscriptions.values.forEach { $0.yield(value) }
         }
     }
 
+    /// Protects the mutable values shared by callers.
     private let state: OSAllocatedUnfairLock<LockedState>
 
+    /// Provides the current snapshot of the stored preferences.
     public var value: AppPreferences {
         state.withLock { $0.value }
     }
 
+    /// Creates a subscription for the observing caller.
     public var changes: AsyncStream<AppPreferences> {
         let (stream, continuation) = AsyncStream.makeStream(
             of: AppPreferences.self,
@@ -86,10 +97,12 @@ nonisolated public final class FakePreferencesRepository: PreferencesRepository 
         return stream
     }
 
+    /// Seeds the in-memory preference snapshot.
     public init(value: AppPreferences = .defaults) {
         self.state = OSAllocatedUnfairLock(initialState: LockedState(value: value, failure: nil))
     }
 
+    /// Commits the supplied preference snapshot.
     public func set(_ value: AppPreferences) {
         state.withLock { state in
             if state.failure != nil {
@@ -101,6 +114,7 @@ nonisolated public final class FakePreferencesRepository: PreferencesRepository 
         }
     }
 
+    /// Applies a change to the latest preferences in a single transaction.
     public func update(
         _ transform: @Sendable (AppPreferences) -> AppPreferences,
     ) -> AppPreferences {
@@ -124,29 +138,40 @@ nonisolated public final class FakePreferencesRepository: PreferencesRepository 
         }
     }
 
+    /// Makes the next save fail once.
     public func failNextWith(_ error: any Error) {
         state.withLock { $0.failure = error }
     }
 }
 
+// FakeBookmarkStore.swift
+/// The in-memory bookmark store.
 nonisolated public final class FakeBookmarkStore: BookmarkStore {
+    /// Groups the fake’s mutable values under one lock.
     private struct LockedState: Sendable {
+        /// Holds the current values keyed by bookmark slot.
         var stored: [BookmarkKey: SecurityScopedBookmark] = [:]
+        /// Supplies the error injected for the next operation.
         var failure: (any Error)?
     }
 
+    /// Protects the mutable values shared by callers.
     private let state = OSAllocatedUnfairLock(initialState: LockedState())
 
+    /// Holds the current values keyed by bookmark slot.
     public var stored: [BookmarkKey: SecurityScopedBookmark] {
         state.withLock { $0.stored }
     }
 
+    /// Starts with no recorded writes or stored grants.
     public init() {}
 
+    /// Reads the grant stored under the requested key.
     public func bookmark(for key: BookmarkKey) -> SecurityScopedBookmark? {
         state.withLock { $0.stored[key] }
     }
 
+    /// Stores the supplied bookmark under its typed key.
     public func save(_ bookmark: SecurityScopedBookmark, for key: BookmarkKey) {
         state.withLock { state in
             if state.failure != nil {
@@ -157,35 +182,47 @@ nonisolated public final class FakeBookmarkStore: BookmarkStore {
         }
     }
 
+    /// Clears the grant for the supplied key.
     public func remove(_ key: BookmarkKey) {
         state.withLock { _ = $0.stored.removeValue(forKey: key) }
     }
 
+    /// Makes the next save fail once.
     public func failNextWith(_ error: any Error) {
         state.withLock { $0.failure = error }
     }
 }
 
+// FakeClock.swift
+/// Advances test time explicitly.
 nonisolated public final class FakeClock: Clock {
+    /// Explains why an advance could not produce a valid instant.
+    /// Rejects an instant outside the supported timestamp range.
     private enum AdvanceError: Error { case instantOutOfRange }
+    /// Protects the clock’s current instant.
     private let instantLock: OSAllocatedUnfairLock<Timestamp>
 
+    /// Provides the clock’s current test time.
     public var instant: Timestamp {
         instantLock.withLock { $0 }
     }
 
+    /// Sets the clock’s starting instant for the test.
     public init(now: Timestamp) {
         self.instantLock = OSAllocatedUnfairLock(initialState: now)
     }
 
+    /// Sets the clock’s starting instant for the test.
     public convenience init() throws {
         self.init(now: try Timestamp(unixMillis: 0))
     }
 
+    /// Returns the current instant from this clock.
     public func now() -> Timestamp {
         instantLock.withLock { $0 }
     }
 
+    /// Suspends until the requested interval elapses or the task is cancelled.
     public func sleep(for duration: Duration) async throws {
         try Task.checkCancellation()
         guard duration > .zero else { return }
@@ -194,6 +231,7 @@ nonisolated public final class FakeClock: Clock {
         try advance(milliseconds: seconds * 1_000 + attoseconds / 1_000_000_000_000_000)
     }
 
+    /// Moves the clock forward by the supplied interval.
     public func advance(by interval: TimeInterval) throws {
         guard let milliseconds = Int64(exactly: (interval * 1_000).rounded(.towardZero)) else {
             throw AdvanceError.instantOutOfRange
@@ -201,6 +239,7 @@ nonisolated public final class FakeClock: Clock {
         try advance(milliseconds: milliseconds)
     }
 
+    /// Moves the clock forward by the supplied interval.
     private func advance(milliseconds: Int64) throws {
         try instantLock.withLock { instant in
             let (next, overflow) = instant.unixMillis.addingReportingOverflow(milliseconds)
@@ -210,32 +249,43 @@ nonisolated public final class FakeClock: Clock {
     }
 }
 
+// RecordingLogger.swift
+/// Collects typed events for assertions.
 nonisolated public final class RecordingLogger: {Project}CoreCommon.Logger {
+    /// Captures the event and fields for test assertions.
     public struct Entry: Sendable, Equatable {
+        /// Identifies the recorded operation.
         public let event: LogEvents
+        /// Stores the typed fields attached to this event.
         public let fields: [AppLogField]
     }
 
+    /// Serializes access to recorded events.
     private let entriesLock = OSAllocatedUnfairLock(initialState: [Entry]())
 
+    /// Captures the event and fields for test assertions.
     public var entries: [Entry] {
         entriesLock.withLock { $0 }
     }
 
+    /// Starts an empty event history for the test.
     public init() {}
 
+    /// Forwards the typed event and permitted fields to the configured sink.
     public func log(_ event: LogEvents, _ fields: [AppLogField]) {
         entriesLock.withLock { entries in
             entries.append(Entry(event: event, fields: fields))
         }
     }
 
+    /// Clears the recorded state between tests.
     public func reset() {
         entriesLock.withLock { $0 = [] }
     }
 }
 """
 notes = """
+Each filename starts a separate file. Apply the file and element templates when rendering it.
 One nonisolated fake per port, one file. Every fake guards its mutable state with
 `OSAllocatedUnfairLock` (`import os`), giving compiler-checked `Sendable` conformance with zero
 `@unchecked Sendable` and zero data races across actors. A fake implements the same public protocol
@@ -441,12 +491,22 @@ import {Project}CorePreferences
 ///
 /// Implements: `BookmarkStore.bookmark(for:)`, `save(_:for:)` and `remove(_:)`.
 ///
+/// Conformances: BookmarkStore
+///
 /// Switches: `failNextWith(_:)`; `recordedSaves` for the call assertion;
 /// `reset()` for TestLifetime.
 ///
 /// Isolation: `nonisolated`; `OSAllocatedUnfairLock` guards every read and write across actors.
 ///
 /// Never: a product rule, an assertion, `@unchecked Sendable` and a stored path.
+///
+/// Fields: `state`, `stored`, `recordedSaves`
+///
+/// Invariants: Each operation observes the injected failure and updates the stored values under
+/// the same lock.
+///
+/// Sendable: The port requires Sendable so callers can share the implementation safely across
+/// tasks.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -457,28 +517,57 @@ import {Project}CorePreferences
 /// Domain_expert: macOS Platform Lead
 /// Related_tickets: N/A
 nonisolated public final class FakeBookmarkStore: BookmarkStore {
+    /// Groups the fake’s mutable values under one lock.
     private struct LockedState: Sendable {
+        /// Holds the current values keyed by bookmark slot.
         var stored: [BookmarkKey: SecurityScopedBookmark] = [:]
+        /// Records the bookmark writes observed by the fake.
         var recordedSaves: [BookmarkKey] = []
+        /// Supplies the error injected for the next operation.
         var failure: (any Error)?
     }
 
+    /// Serializes access to the fake’s values and recorded calls.
     private let state = OSAllocatedUnfairLock(initialState: LockedState())
 
+    /// Holds the current values keyed by bookmark slot.
     public var stored: [BookmarkKey: SecurityScopedBookmark] {
         state.withLock { $0.stored }
     }
 
+    /// Records the bookmark writes observed by the fake.
     public var recordedSaves: [BookmarkKey] {
         state.withLock { $0.recordedSaves }
     }
 
+    /// Starts with no recorded writes or stored grants.
+    ///
+    /// Purpose: Initialize `FakeBookmarkStore` with its default configuration.
+    ///
+    /// Parameters: None.
+    ///
+    /// Returns: `FakeBookmarkStore`.
+    ///
+    /// Throws: None.
+    ///
+    /// Isolation: None. No actor hop is required.
+    ///
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: macOS Platform Lead
+    /// Related_tickets: N/A
     public init() {}
 
+    /// Reads the grant stored under the requested key.
     public func bookmark(for key: BookmarkKey) -> SecurityScopedBookmark? {
         state.withLock { $0.stored[key] }
     }
 
+    /// Stores the supplied bookmark under its typed key.
     public func save(_ bookmark: SecurityScopedBookmark, for key: BookmarkKey) {
         state.withLock { state in
             if state.failure != nil {
@@ -490,16 +579,59 @@ nonisolated public final class FakeBookmarkStore: BookmarkStore {
         }
     }
 
+    /// Clears the grant for the supplied key.
     public func remove(_ key: BookmarkKey) {
         state.withLock { _ = $0.stored.removeValue(forKey: key) }
     }
 
-    /// Makes the next save fail once.
+    /// Arms an error for the next operation.
+    ///
+    /// Purpose: Makes the next save fail once.
+    ///
+    /// Parameters: `_ error: any Error`.
+    ///
+    /// Returns: Void.
+    ///
+    /// Throws: None.
+    ///
+    /// Isolation: None. No actor hop is required.
+    ///
+    /// Switches: The fake records saves and retains the next injected failure until use or reset.
+    ///
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: macOS Platform Lead
+    /// Related_tickets: N/A
     public func failNextWith(_ error: any Error) {
         state.withLock { $0.failure = error }
     }
 
-    /// Clears the recorded state between tests.
+    /// Restores the fake to its initial state.
+    ///
+    /// Purpose: Clears the recorded state between tests.
+    ///
+    /// Parameters: None.
+    ///
+    /// Returns: Void.
+    ///
+    /// Throws: None.
+    ///
+    /// Isolation: None. No actor hop is required.
+    ///
+    /// Switches: The fake records saves and retains the next injected failure until use or reset.
+    ///
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: macOS Platform Lead
+    /// Related_tickets: N/A
     public func reset() {
         state.withLock { state in
             state.stored = [:]

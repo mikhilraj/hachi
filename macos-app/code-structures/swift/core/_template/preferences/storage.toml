@@ -47,43 +47,66 @@ access = "public"
 name_pattern = "UserDefaultsPreferencesRepository, UserDefaultsBookmarkStore, IsolatedPreferenceStores"
 mutability = "a final class with immutable stored fields; the suite mutates"
 body = """
+// UserDefaultsPreferencesRepository.swift
+/// Serializes preference updates and publishes changes within a defaults domain.
 nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRepository {
+    /// Delivers snapshots to one subscribing task.
     private typealias Continuation = AsyncStream<AppPreferences>.Continuation
 
+    /// Groups active subscribers and fallback notices under the access lock.
     private struct State: Sendable {
+        /// Identifies the streams awaiting the next preference commit.
         var subscribers: [UUID: Continuation] = [:]
+        /// Tracks the fallback keys already reported for a defaults domain.
         var reportedFallbacks: Set<String> = []
     }
 
+    /// Shares writer serialization and subscriber state across store handles.
     private final class Domain: Sendable {
+        /// Serializes commits to this defaults domain.
         let writers = OSAllocatedUnfairLock()
+        /// Protects subscriptions and fallback bookkeeping.
         let access = OSAllocatedUnfairLock(initialState: State())
     }
 
+    /// Identifies a defaults domain by suite name or injected handle.
     private enum Key: Hashable {
+        /// Identifies the preferences suite by name.
         case name(String)
+        /// Distinguishes an injected defaults handle without a public suite name.
         case handle(UUID)
     }
 
+    /// Pairs a registry key with the resources that serve it.
     private struct Entry {
+        /// Shares access to the writable preferences domain.
         weak var domain: Domain?
+        /// Isolates the stored values in the injected defaults domain.
         let suite: UserDefaults
     }
 
+    /// Tracks shared domains across repository instances.
     private struct Registry {
+        /// Keeps the current registry entries.
         var entries: [Key: Entry] = [:]
+        /// Tracks the fallback keys already reported for a defaults domain.
         var reportedFallbacks: [Key: Set<String>] = [:]
+        /// Detects a concurrent change during domain identification.
         var version = 0
     }
 
+    /// Guards the registry of active defaults domains.
     private static let domains = OSAllocatedUnfairLock(uncheckedState: Registry())
     /// Serializes the temporary-key domain probe against the DEBUG fixture reset: a reset that
     /// erased the probe key between its write and its read would split one suite across two
     /// publication domains. The probe takes it alone; the reset takes it before the writer lock,
     /// so the whole reset, not only its domain removal, is ordered against a probe.
     private static let identification = OSAllocatedUnfairLock()
+    /// Shares access to the writable preferences domain.
     private let domain: Domain
+    /// Identifies this repository’s registry entry.
     private let domainKey: Key
+    /// Serializes access to the defaults handle.
     private let defaults: OSAllocatedUnfairLock<UserDefaults>
     /// Posted by a standalone store when a stored window frame is unreadable.
     public static let windowFrameFallback = fallbackNotification(for: PreferenceKeys.windowFrame)
@@ -91,12 +114,15 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
     public static let themeFallback = fallbackNotification(for: PreferenceKeys.theme)
     /// Posted when a standalone store cannot read its first-run flag.
     public static let firstRunFallback = fallbackNotification(for: PreferenceKeys.firstRun)
+    /// Records typed events and their permitted fields.
     private let logger: {Project}CoreCommon.Logger?
 
+    /// Connects the store to its preference domain and optional logger.
     public convenience init(logger: {Project}CoreCommon.Logger? = nil) {
         self.init(.standard, name: AppInfo.bundleIdentifier, logger: logger)
     }
 
+    /// Connects the store to its preference domain and optional logger.
     public convenience init?(
         suiteName: String, logger: {Project}CoreCommon.Logger? = nil,
     ) {
@@ -109,12 +135,14 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         self.init(defaults, name: suiteName, logger: logger)
     }
 
+    /// Connects the store to its preference domain and optional logger.
     public convenience init(
         suite: UserDefaults, logger: {Project}CoreCommon.Logger? = nil,
     ) {
         self.init(suite, name: nil, logger: logger)
     }
 
+    /// Connects the store to its preference domain and optional logger.
     private init(_ suite: UserDefaults, name: String?, logger: {Project}CoreCommon.Logger?) {
         self.logger = logger
         defaults = OSAllocatedUnfairLock(uncheckedState: suite)
@@ -123,6 +151,7 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         domainKey = resolved.key
     }
 
+    /// Resolves the registry entry for an injected defaults handle.
     private static func domain(
         for suite: UserDefaults, name: String?,
     ) -> (domain: Domain, key: Key) {
@@ -170,6 +199,7 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         }
     }
 
+    /// Checks whether two handles share a writable defaults domain.
     private static func sameDomain(_ lhs: UserDefaults, _ rhs: UserDefaults) -> Bool {
         if lhs === rhs { return true }
         // A unique temporary key cannot overwrite a setting. Verify both directions to
@@ -188,6 +218,7 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
     }
 
     #if DEBUG
+    /// Connects the store to its preference domain and optional logger.
     convenience init(
         clearing defaults: UserDefaults, fixtureDomain: String, logger: {Project}CoreCommon.Logger?,
     ) {
@@ -214,12 +245,14 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
     }
     #endif
 
+    /// Provides the current snapshot of the stored preferences.
     public var value: AppPreferences {
         let current = snapshot()
         reportFallbacks(current.fallbacks)
         return current.value
     }
 
+    /// Creates a subscription for the observing caller.
     public var changes: AsyncStream<AppPreferences> {
         let (stream, continuation) = AsyncStream.makeStream(
             of: AppPreferences.self,
@@ -233,10 +266,12 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         return stream
     }
 
+    /// Commits the supplied preference snapshot.
     public func set(_ value: AppPreferences) {
         _ = update { _ in value }
     }
 
+    /// Applies a change to the latest preferences in a single transaction.
     public func update(
         _ transform: @Sendable (AppPreferences) -> AppPreferences,
     ) -> AppPreferences {
@@ -258,6 +293,7 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         return committed.value
     }
 
+    /// Reads a consistent set of preferences.
     private func snapshot() -> (value: AppPreferences, fallbacks: Set<String>) {
         let (value, fresh) = domain.access.withLock { state in
             let alreadyReported = state.reportedFallbacks
@@ -286,10 +322,12 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         }
     }
 
+    /// Names the notification for a rejected preference value.
     private static func fallbackNotification(for key: String) -> Notification.Name {
         Notification.Name(key + "Fallback")
     }
 
+    /// Reports newly detected preference fallbacks.
     private func reportFallbacks(_ keys: Set<String>) {
         for key in keys {
             if let logger {
@@ -310,6 +348,7 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         return object as? Bool
     }
 
+    /// Decodes the current values and records any fallback keys.
     private func read(from suite: UserDefaults, state: inout State) -> AppPreferences {
         var theme: ThemeMode?
         if let stored = suite.object(forKey: PreferenceKeys.theme) {
@@ -358,6 +397,7 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         )
     }
 
+    /// Persists the supplied snapshot to the selected suite.
     private func write(_ value: AppPreferences, to suite: UserDefaults) {
         suite.set(value.theme.rawValue, forKey: PreferenceKeys.theme)
         suite.set(value.firstRun, forKey: PreferenceKeys.firstRun)
@@ -376,13 +416,17 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
     }
 }
 
+// IsolatedPreferenceStores.swift
 #if DEBUG
 /// The two stores over one emptied suite of their own, for a DEBUG UI-test launch that must never
 /// read or write the user's store; the suite is opened and emptied here, in the storage layer.
 nonisolated public struct IsolatedPreferenceStores: Sendable {
+    /// Supplies the preferences used by the shell.
     public let preferences: UserDefaultsPreferencesRepository
+    /// Provides typed access to the feature’s folder grants.
     public let bookmarks: UserDefaultsBookmarkStore
 
+    /// Opens separate stores for an isolated launch.
     public init?(suiteName: String, logger: {Project}CoreCommon.Logger? = nil) {
         guard !suiteName.isEmpty, suiteName != AppInfo.bundleIdentifier,
             let suite = UserDefaults(suiteName: suiteName)
@@ -395,13 +439,18 @@ nonisolated public struct IsolatedPreferenceStores: Sendable {
 }
 #endif
 
+// UserDefaultsBookmarkStore.swift
+/// The live bookmark store.
 nonisolated public final class UserDefaultsBookmarkStore: BookmarkStore {
+    /// Isolates the stored values in the injected defaults domain.
     private let suite: OSAllocatedUnfairLock<UserDefaults>
 
+    /// Selects the defaults suite used for bookmark storage.
     public init(suite: UserDefaults = .standard) {
         self.suite = OSAllocatedUnfairLock(uncheckedState: suite)
     }
 
+    /// Reads the grant stored under the requested key.
     public func bookmark(for key: BookmarkKey) -> SecurityScopedBookmark? {
         let suite = suite.withLockUnchecked { $0 }
         guard let data = suite.data(forKey: key.value) else { return nil }
@@ -419,11 +468,13 @@ nonisolated public final class UserDefaultsBookmarkStore: BookmarkStore {
         }
     }
 
+    /// Stores the supplied bookmark under its typed key.
     public func save(_ bookmark: SecurityScopedBookmark, for key: BookmarkKey) {
         let suite = suite.withLockUnchecked { $0 }
         suite.set(bookmark.data, forKey: key.value)
     }
 
+    /// Clears the grant for the supplied key.
     public func remove(_ key: BookmarkKey) {
         let suite = suite.withLockUnchecked { $0 }
         suite.removeObject(forKey: key.value)
@@ -431,6 +482,7 @@ nonisolated public final class UserDefaultsBookmarkStore: BookmarkStore {
 }
 """
 notes = """
+Each filename starts a separate file. Apply the file and element templates when rendering it.
 One nonisolated final class per port, one file. The `UserDefaults` suite is wrapped in
 `OSAllocatedUnfairLock<UserDefaults>` (`import os`), which is unconditionally `Sendable` so neither
 store needs `@unchecked Sendable`. A preferences write holds its domain's writer lock while it
@@ -699,6 +751,15 @@ import {Project}CoreCommon
 ///
 /// Never: a path beside the Data, a Security.framework call and a second suite.
 ///
+/// Fields: `suite`
+///
+/// Conformances: BookmarkStore
+///
+/// Isolation: None at the type level. Individual methods specify any actor requirements.
+///
+/// Sendable: The port requires Sendable so callers can share the implementation safely across
+/// tasks.
+///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
 /// Updated_on: 11th-Dec-2026
@@ -708,12 +769,34 @@ import {Project}CoreCommon
 /// Domain_expert: macOS Platform Lead
 /// Related_tickets: N/A
 nonisolated public final class UserDefaultsBookmarkStore: BookmarkStore {
+    /// Isolates the stored values in the injected defaults domain.
     private let suite: OSAllocatedUnfairLock<UserDefaults>
 
+    /// Selects the defaults suite used for bookmark storage.
+    ///
+    /// Purpose: Initialize `UserDefaultsBookmarkStore` from the supplied `suite`.
+    ///
+    /// Parameters: `suite: UserDefaults = .standard`.
+    ///
+    /// Returns: `UserDefaultsBookmarkStore`.
+    ///
+    /// Throws: None.
+    ///
+    /// Isolation: None. No actor hop is required.
+    ///
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: macOS Platform Lead
+    /// Related_tickets: N/A
     public init(suite: UserDefaults = .standard) {
         self.suite = OSAllocatedUnfairLock(uncheckedState: suite)
     }
 
+    /// Reads the grant stored under the requested key.
     public func bookmark(for key: BookmarkKey) -> SecurityScopedBookmark? {
         let suite = suite.withLockUnchecked { $0 }
         guard let data = suite.data(forKey: key.value) else { return nil }
@@ -731,11 +814,13 @@ nonisolated public final class UserDefaultsBookmarkStore: BookmarkStore {
         }
     }
 
+    /// Stores the supplied bookmark under its typed key.
     public func save(_ bookmark: SecurityScopedBookmark, for key: BookmarkKey) {
         let suite = suite.withLockUnchecked { $0 }
         suite.set(bookmark.data, forKey: key.value)
     }
 
+    /// Clears the grant for the supplied key.
     public func remove(_ key: BookmarkKey) {
         let suite = suite.withLockUnchecked { $0 }
         suite.removeObject(forKey: key.value)
