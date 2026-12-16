@@ -574,10 +574,14 @@ internal class SdkAccessTest {
                 }
         }
 
+        private val knownPackages = files.map { it.packageFqName.asString() }.toSet() +
+            standardPackages + coroutinePackages + "kotlinx.coroutines"
+
         fun topLevelCallables(
             ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
             name: String = ref.getReferencedName(),
         ): List<org.jetbrains.kotlin.psi.KtCallableDeclaration> {
+            packageCallables(ref, name)?.let { return it }
             val receiver = ref.receiver
             val direct = receiver.memberPath(name)
             fun candidates(path: String) = lookupPaths(ref, path, callables.keys)
@@ -592,18 +596,18 @@ internal class SdkAccessTest {
             return (targets + extensions).distinct().filter { it.visibleFrom(ref) }.toList()
         }
 
-        // A package prefix has no value type. A bound value or classifier takes
-        // precedence over an identically spelled package.
+        // Null leaves value and classifier lookup open. Even an empty package
+        // lookup is final because a package cannot supply an extension receiver.
         fun packageCallables(
-            ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
-        ): List<org.jetbrains.kotlin.psi.KtCallableDeclaration> {
-            val receiver = ref.receiver ?: return emptyList()
-            val path = receiver.namePath() ?: return emptyList()
-            val targets = callables["$path.${ref.getReferencedName()}"] ?: return emptyList()
-            if (path in declarations || resolvePath(receiver) != path || !typePath(receiver)) {
-                return emptyList()
-            }
-            return targets.filter {
+            ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
+            name: String = ref.getReferencedName(),
+        ): List<org.jetbrains.kotlin.psi.KtCallableDeclaration>? {
+            val receiver = ref.receiver ?: return null
+            val path = receiver.namePath() ?: return null
+            if (path !in knownPackages || path in declarations ||
+                resolvePath(receiver) != path || !typePath(receiver)
+            ) return null
+            return callables["$path.$name"].orEmpty().filter {
                 it.parent is org.jetbrains.kotlin.psi.KtFile &&
                     it.receiverTypeReference == null && it.visibleFrom(ref)
             }
@@ -751,12 +755,15 @@ internal class SdkAccessTest {
             (includeEntries || it !is org.jetbrains.kotlin.psi.KtEnumEntry) && it.visibleFrom(ref)
         } == true || visibleAlias(key, ref) != null
 
-        private fun org.jetbrains.kotlin.psi.KtImportDirective.valueOnly(
+        private fun org.jetbrains.kotlin.psi.KtImportDirective.applicableAt(
             ref: org.jetbrains.kotlin.psi.KtElement,
+            typeOnly: Boolean,
         ): Boolean {
-            val key = importedFqName?.asString() ?: return false
-            val entry = declarations[key] is org.jetbrains.kotlin.psi.KtEnumEntry
-            return (entry || key in callables) && !visibleClassifier(key, ref)
+            val key = importedFqName?.asString() ?: return true
+            if (visibleClassifier(key, ref, includeEntries = !typeOnly)) return true
+            if (typeOnly && declarations[key] is org.jetbrains.kotlin.psi.KtEnumEntry) return false
+            val targets = callables[key] ?: return true
+            return !typeOnly && targets.any { it.visibleFrom(ref) && it.competesAt(ref) }
         }
 
         private fun path(type: org.jetbrains.kotlin.psi.KtUserType) =
@@ -783,7 +790,9 @@ internal class SdkAccessTest {
             }
             for (directive in file.importDirectives) {
                 if (directive.visibleName != first) continue
-                if (typeOnly && directive.valueOnly(context)) continue
+                if ((typeOnly || context is org.jetbrains.kotlin.psi.KtDotQualifiedExpression) &&
+                    !directive.applicableAt(context, typeOnly)
+                ) continue
                 val imported = directive.importedFqName?.asString() ?: continue
                 yield(imported + name.removePrefix(first))
             }
@@ -1005,17 +1014,25 @@ internal class SdkAccessTest {
             }
         }
 
-        // A bare call can only use a top-level extension through an implicit receiver.
+        // A dotted value starts with a bare reference, not a call. Only an implicit
+        // receiver can supply a top-level extension for that root or a bare call.
         private fun org.jetbrains.kotlin.psi.KtNamedDeclaration.competesAt(
             ref: org.jetbrains.kotlin.psi.KtElement,
         ): Boolean {
             if (this !is org.jetbrains.kotlin.psi.KtCallableDeclaration ||
-                parent !is org.jetbrains.kotlin.psi.KtFile ||
-                ref !is org.jetbrains.kotlin.psi.KtSimpleNameExpression || ref.receiver != null
+                parent !is org.jetbrains.kotlin.psi.KtFile
             ) return true
+            var root = ref
+            while (root is org.jetbrains.kotlin.psi.KtDotQualifiedExpression) {
+                if (this is org.jetbrains.kotlin.psi.KtNamedFunction) return false
+                root = root.receiverExpression.unwrapped()
+            }
+            if (root !is org.jetbrains.kotlin.psi.KtSimpleNameExpression || root.receiver != null) {
+                return true
+            }
             val receiver = receiverTypeReference ?: return true
             val expected = userType(receiver)?.let(::resolve)
-            return implicitReceivers(ref).any {
+            return implicitReceivers(root).any {
                 expected == null || expected == "<unbound>" || it == "<unbound>" ||
                     acceptsReceiver(it, expected)
             }
@@ -1058,7 +1075,7 @@ internal class SdkAccessTest {
             val name = ref.getReferencedName()
             val imports = ref.containingKtFile.importDirectives
             val explicit = imports.filter {
-                it.visibleName == name && (!typeOnly || !it.valueOnly(ref))
+                it.visibleName == name && it.applicableAt(ref, typeOnly)
             }
             val imported = if (explicit.isNotEmpty()) {
                 explicit.all { it.importedFqName?.asString() == target }
@@ -1493,7 +1510,7 @@ internal class SdkAccessTest {
             val functions = if (ref.receiver == null) {
                 bareFunctions(call)
             } else {
-                packageCallables(ref).asSequence()
+                packageCallables(ref).orEmpty().asSequence()
                     .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
             }
             val target = functions.singleOrNull { acceptsArguments(it, call) } ?: return null
@@ -3338,7 +3355,7 @@ internal class SdkAccessTest {
                         "$sdk.surface.Tasks" to "tasks" ->
                             return flow(list(ProjectionType("$sdk.models.LoanSummary")))
                         "$sdk.surface.Circulation" to "pendingApprovals" -> return flow(null)
-                        else -> types.packageCallables(ref).singleOrNull(::stored)
+                        else -> types.packageCallables(ref)?.singleOrNull(::stored)
                             ?: infer(receiver)?.let {
                                 types.memberCallables(ref, it.name).singleOrNull(::stored)
                             } ?: return null
@@ -9805,6 +9822,102 @@ internal class SdkAccessTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun `given qualified factories then packages cannot supply extension receivers`() {
+        val line = Char(10)
+        for ((target, args) in listOf(channelFactory to "<Int>()", stateFactory to "(0)")) {
+            val name = target.substringAfterLast('.')
+            val box = "class Box { infix fun matches(v: $target<Int>): Boolean = true }"
+            val flag = "val flag = Box() matches $target$args"
+            for (extension in listOf(
+                "val String.$name: Int get() = 0", "fun String.$name() = Unit",
+            )) {
+                checkImportedBooleanCoverage("", extension + line + box, flag)
+                checkImportedBooleanCoverage("package auxiliary" + line + extension,
+                    "import auxiliary.*" + line + box, flag)
+            }
+            val network = parser.createFile("Network.kt", "package auxiliary")
+            val tree = parser.createFile("Other.kt", "fun String.$name() = Unit" + line +
+                "fun show(auxiliary: String) = auxiliary.$name()")
+            val call = tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtCallExpression>()
+                .single()
+            val types = FeatureTypes(listOf(tree, network))
+            expectAllowed(types.topLevelCallables(requireNotNull(call.calleeRef)).size == 1)
+        }
+    }
+
+    @Test
+    fun `given explicit extension imports then bare factories need a competing receiver`() {
+        val line = Char(10)
+        for ((target, args) in listOf(channelFactory to "<Int>()", stateFactory to "(0)")) {
+            val name = target.substringAfterLast('.')
+            val box = "class Box { infix fun matches(v: $target<Int>): Boolean = true }"
+            for (extension in listOf(
+                "val String.$name: Int get() = 0", "fun String.$name() = Unit",
+            )) {
+                val support = "package auxiliary" + line + extension
+                val header = "import auxiliary.$name"
+                for (directive in listOf(target, target.substringBeforeLast('.') + ".*")) {
+                    val imports = header + line + "import $directive" + line
+                    checkImportedBooleanCoverage(support, imports + box,
+                        "val flag = Box() matches $name$args")
+                }
+                val aliases = "$header as make" + line + "import $target as make" + line
+                checkImportedBooleanCoverage(support, aliases + box,
+                    "val flag = Box() matches make$args")
+                val tree = parser.createFile("Other.kt", aliases + "fun String.show() = make$args")
+                val network = parser.createFile("Network.kt", support)
+                val call = tree
+                    .collectDescendantsOfType<org.jetbrains.kotlin.psi.KtCallExpression>()
+                    .single()
+                val types = FeatureTypes(listOf(tree, network))
+                assertFalse(types.standardCoroutineCall(requireNotNull(call.calleeRef), target))
+            }
+        }
+    }
+
+    private fun checkCompanionImports(wildcard: Boolean) {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val line = Char(10)
+        for (name in listOf("Boolean", "Int", "String")) {
+            val header = "import auxiliary." + (if (wildcard) "*" else name) + line
+            val box = "class Box { infix fun matches(v: kotlin.$name.Companion): Boolean = true }"
+            val flag = "val flag = Box() matches $name.Companion"
+            val source = "package example" + line + header +
+                "class Holder(var selected: NoticesUiState)" + line +
+                "fun show(model: NoticesViewModel, other: NoticesUiState) { " +
+                "val Holder = $name.Companion; val h = Holder(other); " +
+                "h.selected = model.uiState.value; println(h.selected.items[0]) }"
+            val pkg = "package auxiliary" + line
+            fun accepts(text: String, extension: String): Boolean {
+                val network = parser.createFile("Network.kt", pkg + extension)
+                val tree = parser.createFile("Other.kt", text)
+                return allowed(file, tree, false, FeatureTypes(listOf(tree, network)))
+            }
+            val function = "fun Long.$name() = Unit"
+            for (extension in listOf("val Long.$name: Int get() = 0", function)) {
+                assertFalse(accepts(source, extension), source)
+                expectAllowed(accepts(source.replace("[0]", ""), extension), source)
+                checkImportedBooleanCoverage(pkg + extension, header + box, flag)
+            }
+            val scoped = source.replace("fun show", "fun Long.show")
+            val property = "class Choice(val Companion: (NoticesUiState) -> example.Holder)" +
+                line + "val Long.$name: Choice get() = source()"
+            expectAllowed(accepts(scoped, property), scoped)
+            assertFalse(accepts(scoped, function), scoped)
+        }
+    }
+
+    @Test
+    fun `given wildcard imports then unrelated extensions leave companion roots visible`() {
+        checkCompanionImports(wildcard = true)
+    }
+
+    @Test
+    fun `given explicit imports then unreachable extensions cannot redirect companion paths`() {
+        checkCompanionImports(wildcard = false)
     }
 
     @Test
