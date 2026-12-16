@@ -10,11 +10,25 @@ pub(super) fn substitute(
     values: &Map<String, Value>,
     missing: &mut BTreeSet<String>,
 ) -> Result<String> {
+    substitute_in(input, "", values, missing)
+}
+
+fn substitute_in(
+    input: &str,
+    language: &str,
+    values: &Map<String, Value>,
+    missing: &mut BTreeSet<String>,
+) -> Result<String> {
     let mut output = String::new();
     let mut pos = 0;
     for capture in SLOT.captures_iter(input) {
         check_cancelled()?;
         let slot = capture.get(0).unwrap();
+        // Keep ${name} intact for source-language interpolation, even if the
+        // caller supplied a substitution with the same name.
+        if language == "typescript" && input[..slot.start()].ends_with('$') {
+            continue;
+        }
         output.push_str(&input[pos..slot.start()]);
         let key = capture.get(1).or_else(|| capture.get(2)).unwrap().as_str();
         if let Some(s) = values.get(key).and_then(Value::as_str) {
@@ -32,7 +46,14 @@ pub(super) fn substitute(
     Ok(output)
 }
 
-fn rust(doc: &Toml, mode: &str, name: &str, kind: &str, visibility: &str) -> Result<String> {
+fn rust(
+    doc: &Toml,
+    mode: &str,
+    name: &str,
+    kind: &str,
+    visibility: &str,
+    values: &Map<String, Value>,
+) -> Result<String> {
     let mut result = String::new();
     if mode != "skeleton"
         && matches!(kind, "struct" | "enum")
@@ -47,6 +68,16 @@ fn rust(doc: &Toml, mode: &str, name: &str, kind: &str, visibility: &str) -> Res
         }
     }
     let keyword = match kind {
+        "module" if name == "mod" => {
+            return Err(invalid(
+                "unsupported Rust template: a module index needs explicit child declarations",
+            ));
+        }
+        "crate" | "crate + proc-macro crate" => {
+            return Err(invalid(
+                "unsupported Rust template: a crate layout needs an explicit source body",
+            ));
+        }
         "module" => "mod",
         "impl" => "impl",
         "trait" => "trait",
@@ -136,20 +167,37 @@ fn rust(doc: &Toml, mode: &str, name: &str, kind: &str, visibility: &str) -> Res
             result.push_str(&format!("    {};\n", sig.trim_start_matches("pub ")));
             continue;
         }
+        result.push_str(&format!("    {sig} {{\n"));
         let body = if mode == "stub" {
+            // A slot may supply several parameters. Inspect the expanded
+            // signature but leave the source for the single rendering pass.
+            let expanded = substitute(sig, values, &mut BTreeSet::new())?;
+            for method in symbols::scan(&expanded, "rust")? {
+                for param in method.parameters {
+                    let id = param.strip_prefix("r#").unwrap_or(&param);
+                    if id.chars().all(|c| c == '_' || c.is_alphanumeric()) {
+                        result.push_str(&format!("        let _ = {param};\n"));
+                    }
+                }
+            }
             "todo!()".into()
         } else if !field(m, "body").is_empty() {
             field(m, "body").to_owned()
         } else {
             format!("{{{}_body}}", field(m, "name"))
         };
-        result.push_str(&format!("    {sig} {{\n        {body}\n    }}\n"));
+        result.push_str(&format!("        {body}\n    }}\n"));
     }
     result.push_str("}\n");
     Ok(result)
 }
 
-pub(super) fn template(doc: &Toml, mode: &str, index: usize) -> Result<String> {
+pub(super) fn template(
+    doc: &Toml,
+    mode: &str,
+    index: usize,
+    values: &Map<String, Value>,
+) -> Result<String> {
     let meta = doc.get("metadata").unwrap_or(doc);
     let t = doc.get("template").unwrap_or(doc);
     let literal = |k: &str| {
@@ -193,7 +241,7 @@ pub(super) fn template(doc: &Toml, mode: &str, index: usize) -> Result<String> {
     }
     let kind = field(meta, "rust_type");
     if !kind.is_empty() {
-        return rust(doc, mode, name, kind, visibility);
+        return rust(doc, mode, name, kind, visibility, values);
     }
     let kotlin = field(meta, "kotlin_type");
     if !kotlin.is_empty() {
@@ -247,7 +295,21 @@ fn expression_slots(text: &str, language: &str) -> Result<String> {
     let masked = symbols::mask(text, language)?;
     let mut out = String::new();
     let mut pos = 0;
-    for (i, (start, _)) in masked.match_indices("...").enumerate() {
+    let elisions = masked.match_indices("...").filter(|&(start, _)| {
+        // A spread has a right operand. A Swift range may have either
+        // operand, and a variadic parameter ends in an ellipsis.
+        let after = text[start + 3..].trim_start();
+        let no_rhs = after.is_empty() || after.starts_with([',', ')', ']', '}', ';']);
+        match language {
+            "typescript" => no_rhs,
+            "swift" => {
+                let before = text[..start].trim_end();
+                no_rhs && (before.is_empty() || before.ends_with(['(', ',', ':', '=', '{']))
+            }
+            _ => true,
+        }
+    });
+    for (i, (start, _)) in elisions.enumerate() {
         if i >= 256 {
             return Err(invalid("too many template elisions"));
         }
@@ -292,11 +354,13 @@ impl Compiler {
             .cloned()
             .unwrap_or_default();
         let mut missing = BTreeSet::new();
-        let mut raw = template(&doc, mode, 0)?;
+        let language =
+            symbols::language(&output).unwrap_or_else(|| rel.split('/').next().unwrap_or(target));
+        let mut raw = template(&doc, mode, 0, &values)?;
         if mode == "complete" && raw.contains("...") {
-            raw = expression_slots(&raw, symbols::language(&output).unwrap_or(target))?;
+            raw = expression_slots(&raw, language)?;
         }
-        let proposed = substitute(&raw, &values, &mut missing)?;
+        let proposed = substitute_in(&raw, language, &values, &mut missing)?;
         for key in missing {
             self.plan.question("placeholder", &source, &key);
         }
@@ -317,7 +381,7 @@ mod tests {
             let doc = format!(
                 "rust_type='struct'\nname_pattern='Pair'\n[fields]\ncommon=[{{name=0,type='u8'}},{{name='{second}',type='i32'}}]"
             ).parse().unwrap();
-            let result = template(&doc, "stub", 0);
+            let result = template(&doc, "stub", 0, &Map::new());
             if valid {
                 assert_eq!(result.unwrap(), "struct Pair(u8, i32);\n");
             } else {
@@ -332,7 +396,42 @@ mod tests {
             expression_slots("call(..., \"...\") // ...\nnext(...)", "kotlin").unwrap(),
             "call({expression_1}, \"...\") // ...\nnext({expression_2})"
         );
+        assert_eq!(
+            expression_slots("use(1 ... 5, a[...], a[start...], ...)", "swift").unwrap(),
+            "use(1 ... 5, a[...], a[start...], {expression_1})"
+        );
+        assert_eq!(
+            expression_slots("call(...options, ... (a || b), ...)", "typescript").unwrap(),
+            "call(...options, ... (a || b), {expression_1})"
+        );
     }
+
+    #[test]
+    fn stub_uses_parameters_from_expanded_signatures() {
+        let doc = "rust_type='struct'\nname_pattern='Pair'\n[[methods.common]]\nsignature='pub fn set(&self, {params})'".parse().unwrap();
+        let params = json!({"params":"key: u32, value: (u32, u32)"});
+        let raw = template(&doc, "stub", 0, params.as_object().unwrap()).unwrap();
+        assert!(raw.contains("let _ = key;\n        let _ = value;\n        todo!()"));
+        assert!(!raw.contains("let _ = self;"));
+    }
+
+    #[test]
+    fn interpolation_keeps_its_identifier_even_when_a_slot_matches() {
+        let mut blanks = BTreeSet::new();
+        let values = json!({"locale":"en"});
+        assert_eq!(
+            substitute_in(
+                "`${locale}:${timeZone}` {locale}",
+                "typescript",
+                values.as_object().unwrap(),
+                &mut blanks,
+            )
+            .unwrap(),
+            "`${locale}:${timeZone}` en"
+        );
+        assert!(blanks.is_empty());
+    }
+
     #[test]
     fn substitutions_are_literal_single_pass_and_ordered() {
         let mut blanks = BTreeSet::new();

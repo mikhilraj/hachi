@@ -181,7 +181,7 @@ impl Compiler {
         parse(&self.source(source)?, source)
     }
 
-    fn optional_metadata(&mut self, source: &str) -> Result<Option<Toml>> {
+    fn optional_source(&mut self, source: &str) -> Result<Option<String>> {
         check_cancelled()?;
         let Some(app) = &self.ctx.app else {
             return Ok(None);
@@ -190,7 +190,13 @@ impl Compiler {
             return Ok(None);
         };
         self.budget.charge(text.len())?;
-        parse(&text, source).map(Some)
+        Ok(Some(text))
+    }
+
+    fn optional_metadata(&mut self, source: &str) -> Result<Option<Toml>> {
+        self.optional_source(source)?
+            .map(|text| parse(&text, source))
+            .transpose()
     }
 
     fn existing(&mut self, raw: &str) -> Result<Option<String>> {

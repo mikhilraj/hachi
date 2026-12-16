@@ -1,5 +1,6 @@
 use super::super::bindings::{Binding, Bindings};
 use super::*;
+use toml_edit::Item;
 
 pub(super) const FEATURES: &str = "product/features/feature-scope.toml";
 pub(super) const PRODUCT: &str = "product/product.toml";
@@ -12,12 +13,22 @@ pub(super) fn owner_target(alias: &str) -> String {
     }
 }
 
+fn has_fill(value: &str) -> bool {
+    value.split('[').skip(1).any(|part| {
+        part.split_once(']')
+            .is_some_and(|(marker, _)| marker.trim().eq_ignore_ascii_case("fill"))
+    })
+}
+
 fn unanswered(value: &str) -> bool {
-    matches!(value.trim(), "" | "?" | "TBD" | "TODO")
-        || value.split('[').skip(1).any(|part| {
-            part.split_once(']')
-                .is_some_and(|(marker, _)| marker.trim().eq_ignore_ascii_case("fill"))
-        })
+    matches!(value.trim(), "" | "?" | "TBD" | "TODO") || has_fill(value)
+}
+
+fn table_marker(item: &Item) -> bool {
+    item.as_table()
+        .and_then(|table| table.decor().suffix())
+        .and_then(toml_edit::RawString::as_str)
+        .is_some_and(has_fill)
 }
 
 impl Bindings {
@@ -44,7 +55,12 @@ impl Compiler {
                 .issue("feature_scope", FEATURES, "Supply a feature ID");
             return Ok(result);
         }
-        let doc = self.optional_metadata(FEATURES)?;
+        // Preserve trailing comments on numeric, boolean and array answers.
+        let doc = self
+            .optional_source(FEATURES)?
+            .unwrap_or_default()
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {FEATURES}")))?;
         let modules: Vec<_> = self
             .graph
             .scope
@@ -58,11 +74,11 @@ impl Compiler {
             result.add(&m.target, "binding", PRODUCT, "Declared");
         }
         let rows: Vec<_> = doc
-            .as_ref()
-            .and_then(|d| d.get("features"))
+            .get("features")
             .into_iter()
-            .flat_map(entries)
-            .filter(|r| field(r, "id") == id)
+            // A single table, an array of tables and an inline array all retain their decor.
+            .flat_map(|item| std::iter::once(item).chain((0..).map_while(|i| item.get(i))))
+            .filter(|r| r.get("id").and_then(Item::as_str).map(str::trim) == Some(id))
             .collect();
         if rows.len() != 1 {
             self.plan.issue(
@@ -72,12 +88,34 @@ impl Compiler {
             );
         }
         for row in rows {
-            if unanswered(field(row, "name")) {
+            if table_marker(row) {
+                self.plan.issue(
+                    "feature_scope",
+                    FEATURES,
+                    &format!("Complete the definition of {id}"),
+                );
+            }
+            let Some(row) = row.as_table_like() else {
+                continue;
+            };
+            let missing_name =
+                unanswered(row.get("name").and_then(Item::as_str).unwrap_or_default());
+            if missing_name {
                 self.plan
                     .issue("missing_domain", FEATURES, "Supply a feature name");
             }
-            if let Some(owners) = row.get("owners").and_then(Toml::as_table) {
-                for (alias, module) in owners {
+            for (key, value) in row.iter() {
+                if !(key == "name" && missing_name)
+                    && (table_marker(value)
+                        || value.as_str().is_some_and(has_fill)
+                        || has_fill(&value.to_string()))
+                {
+                    self.plan
+                        .issue("feature_scope", FEATURES, &format!("Supply {key} for {id}"));
+                }
+            }
+            if let Some(owners) = row.get("owners").and_then(Item::as_table_like) {
+                for (alias, module) in owners.iter() {
                     let t = owner_target(alias);
                     if module.as_str() == Some("none") && !targets.contains(t.as_str()) {
                         continue;
@@ -375,6 +413,24 @@ impl Compiler {
                         .cloned(),
                 );
             }
+        }
+        for (source, location) in &declared.invalid_tables {
+            if !target.is_empty()
+                && location
+                    .strip_prefix("targets.")
+                    .is_some_and(|t| t != target)
+                || !filter.is_empty()
+                    && location.strip_prefix("contracts.").is_some_and(|id| {
+                        id != filter && (selected.is_none() || graph.contract_index(id) != selected)
+                    })
+            {
+                continue;
+            }
+            self.plan.issue(
+                "invalid_binding",
+                source,
+                &format!("Declare {location} as a single table"),
+            );
         }
         for (location, malformed) in &declared.malformed {
             for b in &malformed.0 {

@@ -101,3 +101,32 @@ fn callbacks_do_not_mask_or_invent_declarations() {
     assert_eq!(symbols[2]["parameters"], json!(["cb", "i"]));
     session.finish();
 }
+
+#[test]
+fn callback_repair_preserves_doxygen_parameters() {
+    let tmp = schema_repo(
+        "c-lib",
+        "c-lib/comment-structures/modules/_template/abi/callbacks/typedef.toml",
+    );
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let callback = "/**\n * @param id Loan identifier.\n * @param ctx Context supplied by the caller.\n */\ntypedef void (*loan_callback_t)(int id, void *ctx);\n";
+    write_file(&repo.join("loan.h"), callback);
+    let repair = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"c-lib","action":"repair-preview","paths":["loan.h"]}),
+    );
+    assert_eq!(repair["coverage"]["matched"], 1);
+    assert_eq!(repair["files"][0]["symbols"][0]["kind"], "typedef");
+    let content = repair["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        content
+            .contains("@param id Loan identifier.\n * @param ctx Context supplied by the caller.")
+    );
+    assert!(!content.contains("@param loan_callback_t"));
+    session.finish();
+}

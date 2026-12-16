@@ -613,6 +613,8 @@ fn render_compilable_newtype_and_entry_point_and_resolve_elisions() {
             .current_dir(&repo)
             .args([
                 "--edition=2024",
+                "-D",
+                "warnings",
                 "--emit=metadata",
                 "--crate-type",
                 kind,
@@ -624,6 +626,22 @@ fn render_compilable_newtype_and_entry_point_and_resolve_elisions() {
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    for template in [
+        "rust/composition_root/bootstrap/mod.toml",
+        "rust/shared/_template/dependency_owner/tier1_facade.toml",
+    ] {
+        let result = session.call(
+            "hachi_render_artifact",
+            json!({"target":"rust-backend","template_path":template,"mode":"stub","output_path":"lib.rs",
+                   "substitutions":{"capability":"time","layer":"domain"}}),
+        );
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        assert!(
+            tool_text(&result).contains("unsupported Rust template"),
+            "{result}"
         );
     }
 
@@ -643,6 +661,53 @@ fn render_compilable_newtype_and_entry_point_and_resolve_elisions() {
             && output.contains("core.get(command.id)")
             && !output.contains("...")
     );
+    session.finish();
+}
+
+#[test]
+fn render_preserves_swift_ranges_and_typescript_spread_and_interpolation() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let config = repo.join(".code-generation-config");
+    write_file(
+        &config.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.swift-app]\nstatus='active'\n[targets.react-web]\nstatus='active'\n",
+    );
+    write_file(
+        &config.join("product/product.toml"),
+        "[targets]\nactive=['swift-app','react-web']\n",
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    for (target, template, output) in [
+        (
+            "swift-app",
+            "swift/core/_template/common/platform.toml",
+            "AppInfo.swift",
+        ),
+        (
+            "react-web",
+            "typescript/i18n/_template/format_timestamp.toml",
+            "formatTimestamp.ts",
+        ),
+    ] {
+        let source = format!("{target}/code-structures/{template}");
+        let text = fs::read_to_string(real_stack_root().join(&source)).unwrap();
+        write_file(&config.join("stack").join(&source), &text);
+        let doc: toml::Value = text.parse().unwrap();
+        let plan = preview(
+            &mut session,
+            repo,
+            "hachi_render_artifact",
+            json!({"target":target,"template_path":template,"mode":"complete","output_path":output}),
+        );
+        assert_eq!(plan["next_questions"], json!([]));
+        assert_eq!(
+            plan["operations"][0]["content"],
+            doc["template"]["body"].as_str().unwrap()
+        );
+    }
     session.finish();
 }
 
@@ -713,29 +778,37 @@ fn repair_only_changes_inconsistent_entries_and_audit_requires_real_answers() {
     session.finish();
 }
 
-#[test]
-fn python_repairs_insert_real_docstrings_for_class_and_method() {
+fn schema_repo(target: &str, schema: &str) -> TempDir {
     let tmp = workflow_repo();
-    let repo = tmp.path();
-    let config = repo.join(".code-generation-config");
-    let registry = "_cross_target/folder-structures/repo.toml";
-    write_file(
-        &config.join("stack").join(registry),
-        &fs::read_to_string(real_stack_root().join(registry)).unwrap(),
-    );
+    let config = tmp.path().join(".code-generation-config");
     write_file(
         &config.join("product/product.toml"),
-        "[targets]\nactive=['python-worker']\n",
+        &format!("[targets]\nactive=['{target}']\n"),
     );
-    let schema = "python-worker/comment-structures/python/modules/_template/application/services/method.toml";
-    write_file(
-        &config.join("stack").join(schema),
-        &fs::read_to_string(real_stack_root().join(schema)).unwrap(),
-    );
+    for path in [
+        "_cross_target/folder-structures/repo.toml",
+        "_cross_target/comment-structures/_stakeholder_metadata.toml",
+        schema,
+    ] {
+        write_file(
+            &config.join("stack").join(path),
+            &fs::read_to_string(real_stack_root().join(path)).unwrap(),
+        );
+    }
+    tmp
+}
+
+const SERVICE_METHOD: &str =
+    "python-worker/comment-structures/python/modules/_template/application/services/method.toml";
+
+#[test]
+fn python_repairs_insert_real_docstrings_for_class_and_method() {
+    let tmp = schema_repo("python-worker", SERVICE_METHOD);
+    let repo = tmp.path();
     let file = "workers/library/application/services/loans.py";
     write_file(
         &repo.join(file),
-        "# Class notes\nclass Loans:\n    # Method notes\n    async def start(self, n: int) -> int:\n        # Implementation notes\n        return n\n\ndef size(n): return n\n",
+        "# Class notes\nclass Loans:\n    # Method notes\n    async def start(self, n: int) -> tuple[\n        int,\n        int,\n    ]:\n        # Implementation notes\n        return (n, n)\n\ndef size(n): return n\n",
     );
     let mut session = McpSession::spawn(|cmd| {
         cmd.current_dir(repo);
@@ -743,7 +816,7 @@ fn python_repairs_insert_real_docstrings_for_class_and_method() {
     let mut args = json!({"target":"python-worker","action":"audit","paths":[file]});
     let before = tool_payload(&session.call("hachi_docs", args.clone()));
     assert_eq!(before["coverage"]["documented"], 0);
-    assert_eq!(before["files"][0]["symbols"][1]["schema"], schema);
+    assert_eq!(before["files"][0]["symbols"][1]["schema"], SERVICE_METHOD);
     args["action"] = json!("repair-preview");
     let plan = preview(&mut session, repo, "hachi_docs", args.clone());
     let code = plan["operations"][0]["content"].as_str().unwrap();
@@ -755,7 +828,7 @@ fn python_repairs_insert_real_docstrings_for_class_and_method() {
         code.contains("# Implementation notes\n        \"\"\""),
         "{code}"
     );
-    assert!(code.contains("        return n\n\ndef size(n):\n    \"\"\""));
+    assert!(code.contains("        return (n, n)\n\ndef size(n):\n    \"\"\""));
     assert!(code.ends_with("    return n\n"));
     let validate = "import ast, pathlib, sys\ncls, fn = ast.parse(pathlib.Path(sys.argv[1]).read_text()).body\nassert all(ast.get_docstring(node) for node in (cls, cls.body[1], fn))";
     let check = Command::new("python3")
@@ -777,6 +850,165 @@ fn python_repairs_insert_real_docstrings_for_class_and_method() {
             .unwrap()
             .iter()
             .all(|f| f["code"] != "missing_comment")
+    );
+    session.finish();
+}
+
+#[test]
+fn python_exception_list_and_handling_policy_are_independent() {
+    let tmp = schema_repo("python-worker", SERVICE_METHOD);
+    let repo = tmp.path();
+    let file = "workers/library/application/services/loans.py";
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let args =
+        json!({"target":"python-worker","action":"audit","paths":[file],"symbol_kind":"method"});
+    let policy = "Storage failures cause the service to roll back the transaction and release all reservations before reporting the reason to the caller for a later retry.";
+    for (raises, handling, expected) in [
+        ("None", "", Some(("missing_section", "Error Handling"))),
+        (
+            "None",
+            "Too short.",
+            Some(("invalid_section", "Error Handling")),
+        ),
+        ("Bad", policy, Some(("invalid_section", "Raises"))),
+        ("None", policy, None),
+        (
+            "\n            LookupError: The loan is missing.",
+            policy,
+            None,
+        ),
+    ] {
+        let handling = if handling.is_empty() {
+            String::new()
+        } else {
+            format!("\n        Error Handling: {handling}")
+        };
+        write_file(
+            &repo.join(file),
+            &format!(
+                "class Loans:\n    def start(self):\n        \"\"\"Starts the selected loan.\n        Raises: {raises}{handling}\n        \"\"\"\n        pass\n"
+            ),
+        );
+        let report = tool_payload(&session.call("hachi_docs", args.clone()));
+        assert_eq!(report["coverage"]["matched"], 1);
+        let issues: Vec<_> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| {
+                let label = f["detail"].as_str().unwrap();
+                f["code"] == "error_drift"
+                    || label.starts_with("Raises")
+                    || label.starts_with("Error Handling")
+            })
+            .collect();
+        if let Some((code, label)) = expected {
+            assert_eq!(issues.len(), 1, "{issues:?}");
+            assert_eq!(issues[0]["code"], code);
+            assert!(issues[0]["detail"].as_str().unwrap().starts_with(label));
+        } else {
+            assert!(issues.is_empty(), "{issues:?}");
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn mapper_repair_preserves_parameter_continuations_and_renders_multiline_types() {
+    let tmp = schema_repo(
+        "rust-backend",
+        "rust-backend/comment-structures/modules/_template/application/transformation/mappers/function.toml",
+    );
+    let repo = tmp.path();
+    let file = "backend/crates/loans/application/src/transformation/mappers/items.rs";
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let prose = "/// Parameters:\n/// - `item`: Loan item reference.\n///   for example: a digital loan or a print copy.\n///   note: `item` can be borrowed.\n";
+    let code = "pub fn borrow(item: u32) -> Result<\n    u32,\n    String,\n> { Ok(item) }\n";
+    write_file(&repo.join(file), &format!("{prose}{code}"));
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"action":"repair-preview","target":"rust-backend","paths":[file]}),
+    );
+    assert_eq!(plan["coverage"]["matched"], 1);
+    assert!(
+        plan["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["code"] != "unknown_parameter" && f["code"] != "missing_parameter")
+    );
+    let repaired = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        repaired.starts_with(prose) && repaired.ends_with(code),
+        "{repaired}"
+    );
+    assert!(repaired.contains("Return Value: `Result<u32, String>`"));
+    session.finish();
+}
+
+#[test]
+fn composable_audit_groups_wrapped_entries_and_flags_metadata_tokens() {
+    let tmp = schema_repo(
+        "kotlin-app",
+        "kotlin-app/comment-structures/features/_template/presentation/screens/composable.toml",
+    );
+    let repo = tmp.path();
+    let file = "android/feature/loans/presentation/screens/BorrowScreen.kt";
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let text = r#"/**
+ * Purpose: {purpose}
+ * Parameters:
+ * - `onEvent: (RenewalDetailUiEvent) -> Unit`: the single intent channel, stable because the Route
+ *   remembers it
+ * - `modifier: Modifier`: the caller's layout modifier, applied to the root surface last
+ * Created_by: {developer.name}
+ * Created_on: {DD-MMM-YYYY}
+ */
+internal @Composable fun BorrowScreen(onEvent: (RenewalDetailUiEvent) -> Unit, modifier: Modifier) {}
+"#;
+    let args =
+        json!({"action":"audit","target":"kotlin-app","paths":[file],"symbol_kind":"composable"});
+    write_file(&repo.join(file), text);
+    let report = tool_payload(&session.call("hachi_docs", args.clone()));
+    assert_eq!(report["coverage"]["matched"], 1);
+    let findings = report["findings"].as_array().unwrap();
+    for label in ["Created_by", "Created_on", "Purpose"] {
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["code"] == "placeholder" && f["detail"] == label),
+            "{findings:?}"
+        );
+    }
+    assert!(
+        findings.iter().all(|f| f["code"] != "invalid_section"
+            && f["code"] != "unknown_parameter"
+            && f["code"] != "missing_parameter"),
+        "{findings:?}"
+    );
+    write_file(
+        &repo.join(file),
+        &text.replace(
+            "the caller's layout modifier, applied to the root surface last",
+            "too short",
+        ),
+    );
+    let report = tool_payload(&session.call("hachi_docs", args));
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "invalid_section"
+                && f["detail"].as_str().unwrap().starts_with("Parameters"))
     );
     session.finish();
 }

@@ -264,3 +264,97 @@ fn required_domain_and_feature_answers_distinguish_absent_owners() {
     assert!(has_issue(&plan["next_questions"], "feature_scope"));
     session.finish();
 }
+
+#[test]
+fn malformed_declaration_tables_block_completion() {
+    let tmp = workflow_repo();
+    let cfg = tmp.path().join(".code-generation-config");
+    write_file(
+        &cfg.join("product/contracts/routes.toml"),
+        &contract("routes"),
+    );
+    let mut session = McpSession::spawn(|c| {
+        c.current_dir(tmp.path());
+    });
+    for (text, location) in [
+        (
+            "[[targets.rust-backend]]\nproduces=['missing']",
+            "targets.rust-backend",
+        ),
+        (
+            "[[contracts.routes]]\nproducer='missing'",
+            "contracts.routes",
+        ),
+        ("targets.rust-backend = false", "targets.rust-backend"),
+        ("contracts.routes = ['bad']", "contracts.routes"),
+        ("contracts = 3", "contracts"),
+        ("targets = 'bad'", "targets"),
+    ] {
+        write_file(&cfg.join("stack/stack.toml"), text);
+        let resolution = tool_payload(&session.call("hachi_resolve_contract", json!({})));
+        let plan = tool_payload(&session.call("hachi_finalize_product", json!({})));
+        for diagnostics in [&resolution["conflicts"], &plan["next_questions"]] {
+            assert!(has_issue(diagnostics, "invalid_binding"), "{diagnostics}");
+            assert!(diagnostics.to_string().contains(location), "{diagnostics}");
+        }
+        let result = verify_workflow(
+            &mut session,
+            tmp.path(),
+            json!({"workflow":"contracts","scope":"repository"}),
+            json!({"domain":"Loans"}),
+        );
+        assert_eq!(
+            result["error_code"], "VERIFICATION_FAILED",
+            "{text} {result}"
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn feature_markers_are_scoped_to_the_selected_row_and_include_comments() {
+    let tmp = workflow_repo();
+    let product = tmp.path().join(".code-generation-config/product");
+    write_file(&product.join("contracts/routes.toml"), &contract("routes"));
+    let mut session = McpSession::spawn(|c| {
+        c.current_dir(tmp.path());
+    });
+    let args = json!({"feature":"LF-02"});
+    for (field, answer, pending) in [
+        ("feature_flag", "'[fill] choose value'", true),
+        ("phase", "1 # [ FiLl ] choose phase", true),
+        ("channel", "'web' # [fill]", true),
+        ("enabled", "true # [FILL]", true),
+        ("approval_kinds", "[] # [fill]", true),
+        ("task_kind", "['one', '[fill] choose another']", true),
+        ("task_kind", "[\n 'one', # [fill]\n 'two',\n]", true),
+        ("phase", "1 # [filled] agreed", false),
+    ] {
+        write_file(
+            &product.join("features/feature-scope.toml"),
+            &format!(
+                "[[features]]\nid='LF-01'\nphase=1 # [fill]\n[[features]]\nid='LF-02'\nname='Borrow'\n{field}={answer}\n[[features]]\nid='LF-03'\nchannel='[fill]'\n"
+            ),
+        );
+        let resolution = tool_payload(&session.call("hachi_resolve_contract", args.clone()));
+        let plan = tool_payload(&session.call("hachi_finalize_product", args.clone()));
+        for diagnostics in [&resolution["conflicts"], &plan["next_questions"]] {
+            assert_eq!(
+                diagnostics.as_array().unwrap().len(),
+                usize::from(pending),
+                "{field} {diagnostics}"
+            );
+            if pending {
+                assert!(has_issue(diagnostics, "feature_scope"));
+                assert!(diagnostics.to_string().contains(field), "{diagnostics}");
+            }
+        }
+    }
+    write_file(
+        &product.join("features/feature-scope.toml"),
+        "[[features]] # [fill] choose scope\nid='LF-02'\nname='Borrow'\n[features.owners]\nbackend='none' # [fill] choose owner\n",
+    );
+    let plan = tool_payload(&session.call("hachi_finalize_product", args));
+    assert_eq!(plan["next_questions"].as_array().unwrap().len(), 2);
+    session.finish();
+}

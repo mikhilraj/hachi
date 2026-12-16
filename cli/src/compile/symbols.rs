@@ -36,16 +36,31 @@ pub(super) fn language(path: &str) -> Option<&'static str> {
 }
 
 static DECL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:pub(?:\([^)]*\))?|public|protected|private|internal|export|default|open|final|sealed|data|value|companion|abstract|async|unsafe|static|inline|override|suspend|extern|const|mutating|readonly|virtual|fileprivate|nonisolated)\s+)*(?P<kind>package|namespace|mod|struct|class|enum(?: class)?|trait|interface|protocol|object|actor|extension|typealias|type|fn|fun(?: interface)?|func|function|def)\b(?:\s+(?:<[^>]*>\s*)?(?P<name>[\w.]+))?").unwrap()
+    Regex::new(r"^(?:(?:pub(?:\([^)]*\))?|public|protected|private|internal|export|default|open|final|abstract|async|unsafe|static|inline|override|extern|const|mutating|readonly|virtual|fileprivate|nonisolated)\s+)*(?P<kind>package|namespace|mod|struct|class|enum(?: class)?|trait|interface|protocol|object|actor|extension|typealias|type|fn|fun(?: interface)?|func|function|def)\b(?:\s+(?:<[^>]*>\s*)?(?P<name>[\w.]+))?").unwrap()
+});
+static KOTLIN_MODIFIER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:public|protected|private|internal|expect|actual|final|open|abstract|sealed|override|data|value|inner|annotation|companion|inline|infix|operator|tailrec|suspend|external|const|lateinit)\s+").unwrap()
 });
 static C_FN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:template\s*<[^>]+>\s*)?(?:static\s+|inline\s+|virtual\s+|extern\s+)*(?P<ret>[\w:<>]+(?:\s+[\w:<>]+)*[\s*&]+)(?P<name>[\w:]+)\s*\(").unwrap()
 });
 static TS_FN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:export|abstract|static|async|public|private|protected|readonly)\s+)*(?:(?:const|let|var)\s+)?(?P<name>[\w$]+)\s*(?P<assignment>=\s*(?:async\s+)?)?[(<]").unwrap()
+    // An arrow in the binding's declared type is not the assignment.
+    Regex::new(
+        r"(?x)^
+        (?:(?:export|abstract|static|async|public|private|protected|readonly)\s+)*
+        (?:(?:const|let|var)\s+)?(?P<name>[\w$]+)\s*
+        (?:
+            (?::\s*(?P<ty>[^;=]+(?:=>[^;=]+)*))? =\s*(?:async\s+)?
+            (?P<arrow>[(<]|[\w$]+\s*=>)
+          | (?P<method>[(<])
+        )",
+    )
+    .unwrap()
 });
 static C_CALLBACK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\(\s*[*&]+\s*(?:(?:const|volatile|restrict)\s+)*(\w+)\s*\)\s*\(").unwrap()
+    Regex::new(r"\(\s*(?:\w+\s+)?[*&]+\s*(?:(?:const|volatile|restrict)\s+)*(\w+)\s*\)\s*\(")
+        .unwrap()
 });
 
 fn literal_len(s: &[u8]) -> Option<usize> {
@@ -168,11 +183,12 @@ fn parameter_name(param: &str, lang: &str) -> Option<String> {
             return Some(c[1].to_string());
         }
         param
-            .split_whitespace()
-            .next_back()?
-            .trim_start_matches(['*', '&'])
             .split('[')
             .next()?
+            .rsplit(['*', '&'])
+            .next()?
+            .split_whitespace()
+            .next_back()?
     } else {
         param
             .split(':')
@@ -186,6 +202,13 @@ fn parameter_name(param: &str, lang: &str) -> Option<String> {
 
 fn parameters(sig: &str, lang: &str) -> Option<(Vec<String>, usize)> {
     let mut rest = sig.trim_start();
+    if lang == "typescript" && !rest.starts_with(['(', '<']) {
+        let (single, _) = rest.split_once("=>")?;
+        return Some((
+            vec![single.trim_end().into()],
+            sig.len() - rest.len() + single.len(),
+        ));
+    }
     if rest.starts_with('<') {
         rest = rest[group_len(rest)?..].trim_start();
     }
@@ -249,12 +272,11 @@ fn python_body(
     after: usize,
     indent: &str,
 ) -> Option<(usize, usize, String)> {
-    let mut tail = masked[after..].trim_start_matches([' ', '\t']);
-    if tail.starts_with('(') {
-        tail = &tail[group_len(tail)?..]; // class bases
-    }
-    let colon = tail.lines().next()?.find(':')?;
-    let mut pos = text.len() - tail.len() + colon + 1;
+    // Function return annotations have already been consumed. Class bases
+    // and type parameters can also span lines and contain nested colons.
+    let sig = signature(&masked[after..]);
+    let (_, tail) = return_type(sig, "python");
+    let mut pos = after + sig.len() - tail.strip_prefix(':')?.len();
     let mut inline = true;
     for line in text[pos..].split_inclusive('\n') {
         let code = line.trim_start();
@@ -326,18 +348,43 @@ fn attribute(text: &str) -> Option<(&str, usize)> {
 }
 
 fn return_type<'a>(ty: &'a str, lang: &str) -> (&'a str, &'a str) {
+    static MARKER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\(\[<{;=\n:]|\bwhere\b").unwrap());
     let ty = ty.trim_start();
     let mut end = 0;
-    while let Some(i) = ty[end..].find(['(', '[', '<', '{', ';', '=', '\n', ':']) {
-        end += i;
-        match ty.as_bytes()[end] {
-            b':' if lang != "python" => end += 1,
-            b'(' | b'[' | b'<' => end += group_len(&ty[end..]).unwrap_or(ty.len() - end),
-            b'{' if lang == "typescript" && end == 0 => end += group_len(ty).unwrap_or(1),
+    while let Some(marker) = MARKER.find_at(ty, end) {
+        end = marker.start();
+        match marker.as_str() {
+            "where" if lang != "rust" || ty[..end].ends_with("r#") => end = marker.end(),
+            ":" if lang != "python" => end = marker.end(),
+            "(" | "[" | "<" => end += group_len(&ty[end..]).unwrap_or(ty.len() - end),
+            "{" if lang == "python" || (lang == "typescript" && end == 0) => {
+                end += group_len(&ty[end..]).unwrap_or(ty.len() - end)
+            }
             _ => return (ty[..end].trim(), &ty[end..]),
         }
     }
     (ty.trim(), "")
+}
+
+// Return types are also embedded in single lines of generated documentation.
+// Keep the trailing comma of a singleton tuple, where it changes the type.
+fn type_text(ty: &str) -> String {
+    if !ty.contains(['\r', '\n']) {
+        return ty.into();
+    }
+    let mut out = String::with_capacity(ty.len());
+    for word in ty.split_whitespace() {
+        if word.starts_with(['>', ']']) && out.ends_with(',') {
+            out.pop();
+        }
+        if !out.is_empty() && !out.ends_with(['<', '[', '(']) && !word.starts_with(['>', ']', ')'])
+        {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
@@ -346,6 +393,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
     let mut offset = 0;
     let mut attr = None;
     let mut annotations = Vec::new();
+    let mut kotlin_modifier = None;
     let mut pending_impl = false;
     let mut depth = 0usize;
     let mut parents: Vec<(usize, String)> = vec![];
@@ -368,6 +416,17 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         }
         let mut code = masked[line_start.max(skip)..offset].trim_start();
         while !code.is_empty() {
+            if lang == "kotlin"
+                && let Some(m) = KOTLIN_MODIFIER.find(code)
+            {
+                attr.get_or_insert(line_start);
+                let modifier = m.as_str().trim_end();
+                if matches!(modifier, "sealed" | "companion") {
+                    kotlin_modifier = Some(modifier);
+                }
+                code = &code[m.end()..];
+                continue;
+            }
             let at = offset - code.len();
             let Some((name, len)) = attribute(signature(&masked[at..])) else {
                 break;
@@ -383,6 +442,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         let at = offset - code.len();
         let start = attr.take().unwrap_or(line_start);
         let attrs = std::mem::take(&mut annotations);
+        let modifier = kotlin_modifier.take();
         parents.retain(|(level, _)| {
             if lang == "python" {
                 indent > *level
@@ -407,6 +467,24 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         let mut ret = None;
         let mut arrow = false;
         let (mut kind, name, after) = if lang == "c"
+            && let Some(decl) = code.strip_prefix("typedef")
+            && decl.starts_with(char::is_whitespace)
+        {
+            let Some(c) = C_CALLBACK.captures(decl) else {
+                continue;
+            };
+            let callback = c.get(0).unwrap();
+            let ty = decl[..callback.start()].trim();
+            if ty.contains(['(', '{', ';']) {
+                continue;
+            }
+            ret = Some(ty.into());
+            (
+                "typedef",
+                c.get(1).unwrap().as_str(),
+                code.len() - decl.len() + callback.end() - 1,
+            )
+        } else if lang == "c"
             && let Some(c) = C_FN.captures(code)
         {
             if matches!(
@@ -423,9 +501,6 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             )
         } else if let Some(c) = DECL.captures(code) {
             let token = c.name("kind").unwrap();
-            let modifier = |name| {
-                lang == "kotlin" && code[..token.start()].split_whitespace().any(|m| m == name)
-            };
             let kind = match token.as_str() {
                 "actor" | "extension" if lang != "swift" => continue,
                 "typealias" if !matches!(lang, "kotlin" | "swift") => continue,
@@ -433,8 +508,8 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 "fn" | "fun" | "def" | "func" => "function",
                 "mod" | "namespace" => "module",
                 "enum class" => "enum",
-                "class" | "interface" if modifier("sealed") => "enum",
-                "object" if modifier("companion") => "companion",
+                "class" | "interface" if modifier == Some("sealed") => "enum",
+                "object" if modifier == Some("companion") => "companion",
                 "fun interface" => "interface",
                 s => s,
             };
@@ -450,7 +525,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             && let Some(c) = TS_FN.captures(code)
             && !matches!(&c["name"], "if" | "while" | "switch" | "for" | "catch")
         {
-            arrow = c.name("assignment").is_some();
+            arrow = c.name("arrow").is_some();
             if !arrow
                 && !parents.last().is_some_and(|(level, kind)| {
                     matches!(kind.as_str(), "class" | "interface") && enclosing == *level + 1
@@ -458,10 +533,19 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             {
                 continue;
             }
+            if let Some(ty) = c.name("ty").map(|m| m.as_str())
+                && let Some(end) = group_len(ty)
+                && let Some(result) = ty[end..].trim_start().strip_prefix("=>")
+            {
+                ret = Some(result.trim().into());
+            }
             (
                 "function",
                 &code[c.name("name").unwrap().range()],
-                c.get(0).unwrap().end() - 1,
+                c.name("arrow")
+                    .or_else(|| c.name("method"))
+                    .unwrap()
+                    .start(),
             )
         } else {
             continue;
@@ -491,7 +575,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 kind.into(),
             ));
         }
-        let parameters = if matches!(kind, "function" | "method") {
+        let parameters = if matches!(kind, "function" | "method" | "typedef") {
             let sig = signature(&masked[at + after..]);
             let Some((names, end)) = parameters(sig, lang) else {
                 continue;
@@ -506,6 +590,13 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 .trim_start_matches("rethrows")
                 .trim_start_matches("throws")
                 .trim_start();
+            if lang == "swift"
+                && throws
+                && tail.starts_with('(')
+                && let Some(len) = group_len(tail)
+            {
+                tail = tail[len..].trim_start();
+            }
             let ty = match lang {
                 "python" | "rust" | "swift" | "c" => tail.strip_prefix("->"),
                 _ => tail.strip_prefix(':'),
@@ -513,8 +604,9 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             if let Some(t) = ty {
                 let (ty, rest) = return_type(t, lang);
                 tail = rest;
+                skip = at + after + sig.len() - rest.len();
                 if !ty.is_empty() {
-                    ret = Some(ty.into());
+                    ret = Some(type_text(ty));
                 }
             }
             if arrow && !tail.starts_with("=>") {
@@ -565,6 +657,107 @@ mod tests {
         let symbols = scan(text, "rust").unwrap();
         assert_eq!(symbols[0].parameters, ["f", "x", "g"]);
         assert_eq!(symbols[0].return_type.as_deref(), Some("Result<u32, E>"));
+    }
+
+    #[test]
+    fn multiline_types_are_single_lines_and_exclude_rust_bounds() {
+        let text = "pub fn borrow(item: u32) -> Result<\n    u32,\n    String,\n> { Ok(item) }\n\
+                    pub fn clone<T>(item: T) -> T where T: Clone { item }\n\
+                    pub fn wrap<T>(item: T) -> Option<\n    (T,),\n> where T: Clone { Some((item,)) }";
+        let symbols = scan(text, "rust").unwrap();
+        assert_eq!(
+            symbols[0].return_type.as_deref(),
+            Some("Result<u32, String>")
+        );
+        assert_eq!(symbols[1].return_type.as_deref(), Some("T"));
+        assert_eq!(symbols[2].return_type.as_deref(), Some("Option<(T,)>"));
+    }
+
+    #[test]
+    fn kotlin_annotations_and_modifiers_can_interleave() {
+        let text = "/// Loan\ninternal @Composable fun BorrowScreen() {}\n\
+                    @Composable internal fun Loan() {}\n\
+                    public @Composable inline fun Screen() {}\n\
+                    internal @Preview(name = label())\ninline @ui.Composable fun Details() {}";
+        let symbols = scan(text, "kotlin").unwrap();
+        assert_eq!(symbols.len(), 4);
+        for symbol in &symbols[..3] {
+            assert_eq!(symbol.annotations, ["Composable"]);
+        }
+        assert_eq!(&text[symbols[0].docs..symbols[0].doc_end], "/// Loan\n");
+        assert_eq!(symbols[3].annotations, ["Preview", "Composable"]);
+        assert_eq!(symbols[3].start, text.find("internal @Preview").unwrap());
+    }
+
+    #[test]
+    fn callback_typedefs_and_pointer_parameters_have_distinct_names() {
+        let text = "/**\n * @param id Loan ID.\n * @param ctx Context.\n */\n\
+                    typedef void (*loan_callback_t)(int id, void *ctx);\n\
+                    int run(const char*name, int*count, int **values, void (*cb)(int));";
+        let symbols = scan(text, "c").unwrap();
+        assert_eq!(symbols.len(), 2);
+        assert_eq!(symbols[0].kind, "typedef");
+        assert_eq!(symbols[0].name, "loan_callback_t");
+        assert_eq!(symbols[0].return_type.as_deref(), Some("void"));
+        assert_eq!(symbols[0].parameters, ["id", "ctx"]);
+        assert_eq!(symbols[0].docs, 0);
+        assert_eq!(symbols[1].parameters, ["name", "count", "values", "cb"]);
+    }
+
+    #[test]
+    fn typescript_arrows_use_the_assigned_parameter() {
+        let text = "export const twice: (n: number) => number = n => n * 2;\n\
+                    export const identify = x => x;\n\
+                    const lend: (item: Loan) => Promise<Loan> = async loan => loan;\n\
+                    const other = use(loan => loan);\n\
+                    const next = (id: string): string => id;";
+        let symbols = scan(text, "typescript").unwrap();
+        assert_eq!(symbols.len(), 4, "{symbols:?}");
+        assert_eq!(symbols[0].name, "twice");
+        assert_eq!(symbols[0].parameters, ["n"]);
+        assert_eq!(symbols[0].return_type.as_deref(), Some("number"));
+        assert_eq!(symbols[1].name, "identify");
+        assert_eq!(symbols[1].parameters, ["x"]);
+        assert_eq!(symbols[1].return_type, None);
+        assert_eq!(symbols[2].parameters, ["loan"]);
+        assert_eq!(symbols[2].return_type.as_deref(), Some("Promise<Loan>"));
+        assert_eq!(symbols[3].parameters, ["id"]);
+    }
+
+    #[test]
+    fn python_multiline_return_annotations_end_at_the_suite_colon() {
+        let mut text = String::from(
+            "class Loans:
+    async def start(self, n: int) -> tuple[
+        int,
+        int,
+    ]:
+        return (n, n)
+    def finish(self) -> Annotated[
+        int, {'key': (1, 2)},
+    ]:
+        '''Done.'''
+        return 1
+",
+        );
+        // Source offsets must stay absolute even when signatures are bounded.
+        text.push_str(&"# another line\n".repeat(1200));
+        let symbols = scan(&text, "python").unwrap();
+        assert_eq!(symbols.len(), 3);
+        assert_eq!(symbols[1].kind, "method");
+        assert_eq!(symbols[1].return_type.as_deref(), Some("tuple[int, int]"));
+        assert_eq!(symbols[1].docs, text.find("        return (n, n)").unwrap());
+        assert_eq!(symbols[1].docs, symbols[1].doc_end);
+        assert_eq!(symbols[1].body_indent.as_deref(), Some("        "));
+        assert_eq!(&text[symbols[2].docs..symbols[2].doc_end], "'''Done.'''");
+    }
+
+    #[test]
+    fn swift_typed_throws_preserves_return_type() {
+        let text = "func borrow() async throws(LoanError) -> Bool { true }";
+        let symbols = scan(text, "swift").unwrap();
+        assert!(symbols[0].throws);
+        assert_eq!(symbols[0].return_type.as_deref(), Some("Bool"));
     }
 
     #[test]

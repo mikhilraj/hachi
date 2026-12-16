@@ -19,6 +19,7 @@ pub(super) struct Bindings(pub(super) BTreeSet<Binding>);
 #[derive(Default)]
 pub(super) struct Declarations {
     pub(super) invalid_source: Option<&'static str>,
+    pub(super) invalid_tables: BTreeSet<(String, String)>,
     pub(super) resolved: BTreeMap<NodeIndex, Bindings>,
     pub(super) missing: BTreeMap<String, Bindings>,
     pub(super) malformed: BTreeMap<String, Bindings>,
@@ -75,10 +76,42 @@ impl ArchGraph {
 }
 
 impl Builder {
+    fn invalid_table(
+        &mut self,
+        source: &str,
+        location: String,
+        node: Option<NodeIndex>,
+    ) -> Result<()> {
+        self.budget.charge(source.len() + location.len())?;
+        if let Some(node) = node {
+            self.unresolved(node, source, Relation::AppliesTo, &location)?;
+        } else {
+            self.arch.invalid_contracts = true;
+        }
+        self.arch
+            .declarations
+            .invalid_tables
+            .insert((source.into(), location));
+        Ok(())
+    }
+
     pub(super) fn declarations(&mut self, doc: &Toml, source: &str) -> Result<()> {
+        for key in ["contracts", "targets"] {
+            if doc.get(key).is_some_and(|item| !item.is_table()) {
+                self.invalid_table(source, key.into(), None)?;
+            }
+        }
         if let Some(rows) = doc.get("contracts").and_then(Toml::as_table) {
             for (name, row) in rows {
                 check_cancelled()?;
+                if !row.is_table() {
+                    self.invalid_table(
+                        source,
+                        format!("contracts.{name}"),
+                        self.arch.contract_index(name),
+                    )?;
+                    continue;
+                }
                 let reference = self.arch.contract_ref(name);
                 self.binding_table(reference, source, row)?;
                 if let ContractRef::Missing(name) = reference
@@ -97,7 +130,16 @@ impl Builder {
         if let Some(rows) = doc.get("targets").and_then(Toml::as_table) {
             for (target, row) in rows {
                 check_cancelled()?;
-                if self.target(target).is_none() && self.arch.registered_targets.contains(target) {
+                // Product scope metadata shares this namespace with target declarations.
+                if row.is_array() && matches!(target.as_str(), "active" | "exemptions") {
+                    continue;
+                }
+                let owner = self.target(target);
+                if owner.is_none() && self.arch.registered_targets.contains(target) {
+                    continue;
+                }
+                if !row.is_table() {
+                    self.invalid_table(source, format!("targets.{target}"), owner)?;
                     continue;
                 }
                 for key in ["produces", "consumes"] {

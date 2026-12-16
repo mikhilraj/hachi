@@ -135,24 +135,32 @@ impl<'a> FeatureScope<'a> {
 // path. Mask comments and literals before skipping attributes and nested items.
 fn module_index(text: &str, component: &str) -> Result<Option<String>> {
     static TOKENS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\bmod\s+(?:r#)?(\w+)\s*([;{])|[{}()\[\]]").unwrap());
+        LazyLock::new(|| Regex::new(r"\bmod\s+(?:r#)?(\w+)\s*([;{])|[;{}()\[\]]").unwrap());
+    static REDIRECT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"#\s*\[\s*(?:cfg_attr\s*\([^\]]*\b)?path\s*=").unwrap());
     if !identifier(component, false) {
         return Err(invalid("invalid Rust module identifier"));
     }
     let mut depth = 0usize;
+    let mut item_start = 0;
     let mut found = false;
     let masked = symbols::mask(text, "rust")?;
     for token in TOKENS.captures_iter(&masked) {
+        let span = token.get(0).unwrap();
         if depth == 0 && token.get(1).is_some_and(|name| name.as_str() == component) {
-            if found || &token[2] == "{" {
+            if found || &token[2] == "{" || REDIRECT.is_match(&masked[item_start..span.start()]) {
                 return Ok(None);
             }
             found = true;
         }
-        match token[0].as_bytes().last() {
+        let end = token[0].as_bytes().last();
+        match end {
             Some(b'{' | b'(' | b'[') => depth += 1,
             Some(b'}' | b')' | b']') => depth = depth.saturating_sub(1),
             _ => (),
+        }
+        if depth == 0 && matches!(end, Some(b';' | b'}')) {
+            item_start = span.end();
         }
     }
     let mut content = text.to_owned();
@@ -274,7 +282,7 @@ impl Android {
         }))
     }
 
-    fn build_file(&self, gradle_path: &str, kind: &str, plan: &mut ChangePlan) -> Option<String> {
+    fn plugins(&self, gradle_path: &str, kind: &str, plan: &mut ChangePlan) -> Option<Vec<String>> {
         let mut plugins = vec![];
         if self.source == APP_MODULES {
             let rows: Vec<_> = self
@@ -330,7 +338,7 @@ impl Android {
                 plugins.push(id.unwrap_or(""));
             }
         }
-        let mut content = String::from("plugins {\n");
+        let mut ids = Vec::new();
         for pattern in plugins {
             let plugin = pattern.replace("{project}", &self.name);
             if !plugin.split('.').all(|s| {
@@ -345,10 +353,9 @@ impl Android {
                 );
                 return None;
             }
-            content.push_str(&format!("    id(\"{plugin}\")\n"));
+            ids.push(plugin);
         }
-        content.push_str("}\n");
-        Some(content)
+        Some(ids)
     }
 }
 
@@ -425,7 +432,7 @@ impl Compiler {
             if index > 0 && (!kotlin || file.is_empty()) {
                 continue;
             }
-            let raw = render::template(&template, "skeleton", index)?;
+            let raw = render::template(&template, "skeleton", index, &slots)?;
             let body = render::substitute(&raw, &slots, &mut missing)?;
             let file = render::substitute(file, &slots, &mut missing)?;
             if !missing.is_empty() {
@@ -455,9 +462,10 @@ impl Compiler {
         &mut self,
         target: &str,
         args: &Args,
+        feature: &str,
         scope: &FeatureScope<'_>,
     ) -> Vec<(String, Vec<String>)> {
-        let (kind, name, feature) = (arg(args, "kind"), arg(args, "name"), arg(args, "feature"));
+        let (kind, name) = (arg(args, "kind"), arg(args, "name"));
         let mut modules: Vec<_> = self
             .graph
             .scope
@@ -556,6 +564,61 @@ impl Compiler {
         )
     }
 
+    fn build_logic(&mut self, prefix: &str, plugins: BTreeMap<String, String>) -> Result<bool> {
+        let logic = format!("{prefix}android/build-logic");
+        let skeleton = [
+            (
+                format!("{logic}/settings.gradle.kts"),
+                "include(\":convention\")\n",
+            ),
+            (
+                format!("{logic}/convention/build.gradle.kts"),
+                "plugins {\n    `kotlin-dsl`\n}\n\nrepositories {\n    gradlePluginPortal()\n    mavenCentral()\n}\n",
+            ),
+        ];
+        let mut shared = Vec::new();
+        for (path, text) in skeleton {
+            let existing = self.existing(&path)?;
+            if existing.as_ref().is_some_and(|s| s != text) {
+                self.plan.question(
+                    "plugin",
+                    &path,
+                    &format!(
+                        "Include build-logic and register {} in the existing build",
+                        plugins.keys().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                );
+                return Ok(false);
+            }
+            shared.push((path, text, existing));
+        }
+        for (path, text, existing) in shared {
+            self.propose(
+                &path,
+                ARBITER,
+                existing.as_deref(),
+                text.into(),
+                [REGISTRY.into()],
+            )?;
+        }
+        // Gradle registers precompiled script plugins by file name. Each
+        // target can add its own conventions without rewriting the other.
+        for (id, owner) in plugins {
+            let (package, source) = if owner == "kotlin-app" {
+                ("app", APP_MODULES)
+            } else {
+                ("sdk", SDK_SETUP)
+            };
+            self.seed(
+                &format!("{logic}/convention/src/main/kotlin/{package}/{id}.gradle.kts"),
+                &owner,
+                "plugins {\n    base\n}\n".into(),
+                &[REGISTRY.into(), PROJECT.into(), source.into()],
+            )?;
+        }
+        Ok(true)
+    }
+
     fn layout(&self, target: &str, layer: &str) -> Result<(String, String)> {
         let prefix = format!("{target}/folder-structures/{layer}/");
         let category = match (target, layer) {
@@ -626,15 +689,29 @@ impl Compiler {
             "layer" => "module",
             s => s,
         };
-        self.plan.scope =
-            json!({"kind":scope,"target":target,"name":name,"feature":args.get("feature")});
         let targets = if kind == "repo" {
             self.graph.active_targets().to_vec()
         } else {
             vec![target.into()]
         };
         let lock = self.optional_metadata(FEATURES)?;
-        let features = FeatureScope::new(lock.as_ref(), feature);
+        // A declared ID passed as the name selects the same feature as an
+        // explicit argument. Keep free-form names available for new features.
+        let by_name = kind == "feature" && feature.is_empty();
+        let features = FeatureScope::new(lock.as_ref(), if by_name { name } else { feature });
+        let feature = if by_name
+            && (!features.rows.is_empty()
+                || features.deferred.contains(name)
+                || features
+                    .active
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(name)))
+        {
+            name
+        } else {
+            feature
+        };
+        self.plan.scope = json!({"kind":scope,"target":target,"name":name,"feature":(!feature.is_empty()).then_some(feature)});
         if !feature.is_empty() && !features.eligible(feature) {
             self.plan.warn(
                 "out_of_phase",
@@ -644,6 +721,7 @@ impl Compiler {
             return self.plan.finish();
         }
         let mut settings = BTreeSet::new();
+        let mut plugins = BTreeMap::new();
         for t in targets {
             check_cancelled()?;
             let mut members = BTreeSet::new();
@@ -684,7 +762,7 @@ impl Compiler {
                     &sources,
                 )?;
             } else {
-                let modules = self.scaffold_modules(&t, args, &features);
+                let modules = self.scaffold_modules(&t, args, feature, &features);
                 if modules.is_empty() {
                     continue;
                 }
@@ -740,11 +818,17 @@ impl Compiler {
                                 .filter(|s| s.starts_with('/'))
                                 .ok_or_else(|| invalid("invalid Android root"))?
                                 .replace('/', ":");
-                            let Some(build) =
-                                app.build_file(&gradle_path, &project_kind, &mut self.plan)
+                            let Some(ids) =
+                                app.plugins(&gradle_path, &project_kind, &mut self.plan)
                             else {
                                 continue;
                             };
+                            let mut build = String::from("plugins {\n");
+                            for id in ids {
+                                build.push_str(&format!("    id(\"{id}\")\n"));
+                                plugins.insert(id, t.clone());
+                            }
+                            build.push_str("}\n");
                             settings.insert(gradle_path);
                             self.seed(
                                 &format!("{prefix}{project}/build.gradle.kts"),
@@ -776,7 +860,7 @@ impl Compiler {
                                     module_index(old.as_deref().unwrap_or_default(), component)?
                                 else {
                                     let reason = format!(
-                                        "Resolve conflicting declarations for module {component}"
+                                        "Resolve duplicate, inline or #[path]-redirected declarations for module {component}"
                                     );
                                     self.plan.issue("conflicting_module", &dest, &reason);
                                     continue 'layers;
@@ -834,8 +918,13 @@ impl Compiler {
             let dest = format!("{prefix}android/settings.gradle.kts");
             let old = self.existing(&dest)?;
             let mut content = old.clone().unwrap_or_default();
-            for id in settings {
-                let line = format!("include(\"{id}\")");
+            let include = self
+                .build_logic(&prefix, plugins)?
+                .then(|| "includeBuild(\"build-logic\")".to_owned());
+            for line in include
+                .into_iter()
+                .chain(settings.into_iter().map(|id| format!("include(\"{id}\")")))
+            {
                 if !content.lines().any(|l| l.trim() == line) {
                     if !content.is_empty() && !content.ends_with('\n') {
                         content.push('\n');
@@ -862,13 +951,21 @@ mod tests {
         for text in [
             "pub(crate) mod models; // shared within the crate\n",
             "#[doc(hidden)] pub(super) mod models;",
+            "#[path = \"legacy.rs\"] mod other; pub mod models;",
+            "// #[path = \"legacy.rs\"]\nmod models;",
             "#[cfg(test)]\npub(in crate::domain) mod\n models /* types */;",
             "mod r#models;",
             "mod other; pub mod models;",
         ] {
             assert_eq!(module_index(text, "models").unwrap().as_deref(), Some(text));
         }
-        for text in ["mod models {}", "pub mod models;\npub(crate) mod models;\n"] {
+        for text in [
+            "mod models {}",
+            "pub mod models;\npub(crate) mod models;\n",
+            "#[path = \"legacy.rs\"] pub(crate) mod models;",
+            "#[path=\"legacy.rs\"]\n#[doc(hidden)]\npub mod models;",
+            "#[cfg_attr(unix, path = \"legacy.rs\")] mod models;",
+        ] {
             assert_eq!(module_index(text, "models").unwrap(), None);
         }
         let text = "mod nested { pub mod models; }\n// pub mod models;\nconst LINE: &str = \"pub mod models;\";\n";

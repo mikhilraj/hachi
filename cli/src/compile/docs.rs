@@ -415,9 +415,7 @@ fn section_key(label: &str) -> String {
     match label.as_str() {
         "params" | "arguments" | "args" | "parameter" | "param" => "parameters".into(),
         "return value" | "return" | "return type" | "result" => "returns".into(),
-        "error handling" | "throws" | "exceptions" | "raises" | "error" | "domain errors" => {
-            "errors".into()
-        }
+        "throws" | "exceptions" | "error" | "domain errors" => "errors".into(),
         _ => label,
     }
 }
@@ -439,7 +437,7 @@ fn absent(value: &str) -> bool {
 
 fn placeholder(value: &str) -> bool {
     static BLANK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?im)(?:^|:\s*|-\s*|^\w+\s+)\[[^\[\]\n]*\][.!]?\s*$|\[\s*(?:description|error conditions|fill)\s*\]").unwrap()
+        Regex::new(r"(?im)(?:^|:\s*|-\s*|^\w+\s+)\[[^\[\]\n]*\][.!]?\s*$|\[\s*(?:description|error conditions|fill)\s*\]|\{[\w.-]+(?: [\w.-]+)*\}").unwrap()
     });
     BLANK.is_match(value.trim())
 }
@@ -461,7 +459,7 @@ impl Section {
                     self.kind.contains("metadata")
                         || matches!(
                             section_key(&self.name).as_str(),
-                            "parameters" | "errors" | "returns"
+                            "parameters" | "errors" | "raises" | "returns"
                         ),
                 );
             return (!allowed).then(|| "requires a value".into());
@@ -547,10 +545,29 @@ struct Comment<'a> {
     params: BTreeMap<String, usize>,
 }
 
+// A bare name can introduce a Google-style argument, with an optional type.
+// A colon elsewhere in a sentence is not a parameter delimiter.
+fn parameter_entry(value: &str, tagged: bool) -> Option<&str> {
+    if absent(value) {
+        return None;
+    }
+    let bare = value.trim_start_matches(['-', '*', ' ', '`']);
+    let name = bare.split([':', ' ', '`']).next()?;
+    let rest = bare[name.len()..].trim_start();
+    (!name.is_empty()
+        && (tagged
+            || bare != value
+            || rest.starts_with(':')
+            || rest.starts_with('(') && rest.contains("):")))
+    .then_some(name)
+}
+
 impl<'a> Comment<'a> {
     fn read(doc: &'a str, lang: &str) -> Self {
         let mut result = Self::default();
         let mut current = String::new();
+        let mut section_indent = 0;
+        let mut entry_indent = None;
         let mut fenced = false;
         let block = lang != "python" && doc.trim_start().starts_with("/*");
         let content = if block {
@@ -588,8 +605,10 @@ impl<'a> Comment<'a> {
             if line.starts_with("```") {
                 fenced = !fenced;
             }
+            let indent = body.len() - body.trim_start().len();
+            let continuation = entry_indent.is_some_and(|col| indent > col);
             let tag = line.strip_prefix('@');
-            let heading = if fenced {
+            let heading = if fenced || continuation {
                 None
             } else if let Some(tag) = tag {
                 Some(tag.split_once(' ').unwrap_or((tag, "")))
@@ -599,11 +618,15 @@ impl<'a> Comment<'a> {
                 line.split_once(':').filter(|(key, _)| {
                     !key.starts_with(['-', '`', '*'])
                         && key.len() < 100
+                        && !(matches!(current.as_str(), "parameters" | "raises")
+                            && indent > section_indent)
                         && !(current == "parameters" && key.starts_with(char::is_lowercase))
                 })
             };
             let value = if let Some((label, value)) = heading {
                 let label = label.split('[').next().unwrap();
+                section_indent = indent;
+                entry_indent = None;
                 current = section_key(label);
                 result.parts.entry(current.clone()).or_insert_with(|| Part {
                     label: label.into(),
@@ -627,24 +650,23 @@ impl<'a> Comment<'a> {
             };
             let part = result.parts.get_mut(&current).unwrap();
             part.last = index;
+            if !fenced && !continuation {
+                if current == "parameters"
+                    && let Some(name) = parameter_entry(value, tag.is_some())
+                {
+                    result.params.insert(name.into(), index);
+                    entry_indent = Some(indent);
+                } else if value.starts_with("- ") || value.starts_with("* ") {
+                    entry_indent = Some(indent);
+                }
+            }
             if !value.is_empty() {
                 if !part.text.is_empty() {
-                    part.text.push('\n');
+                    // Validate a wrapped list item as one entry. The original
+                    // physical lines remain untouched for repair.
+                    part.text.push(if continuation { ' ' } else { '\n' });
                 }
                 part.text.push_str(value);
-            }
-            if current == "parameters"
-                && !absent(value)
-                && (heading.is_some() || line.starts_with(['-', '*', '`']) || line.contains(':'))
-            {
-                let param = value
-                    .trim_start_matches(['-', '*', ' ', '`'])
-                    .split([':', ' ', '`'])
-                    .next()
-                    .unwrap();
-                if !param.is_empty() {
-                    result.params.insert(param.into(), index);
-                }
             }
         }
         result
@@ -709,7 +731,9 @@ impl<'a> Comment<'a> {
             {
                 issues.push(("return_drift", ret.unwrap_or("None").into()));
             }
-            if errors == absent(self.value("errors")) {
+            if (errors && absent(self.value("errors")) && absent(self.value("error handling")))
+                || (!errors && !absent(self.value("errors")))
+            {
                 issues.push(("error_drift", "error conditions".into()));
             }
         }
@@ -739,7 +763,12 @@ impl<'a> Comment<'a> {
                     "Returns",
                     ret.is_some() || self.parts.contains_key("returns"),
                 ),
-                ("Errors", errors),
+                (
+                    "Errors",
+                    errors
+                        && !self.parts.contains_key("error handling")
+                        && !labels.iter().any(|n| section_key(n) == "error handling"),
+                ),
             ] {
                 if needed && !labels.iter().any(|n| section_key(n) == section_key(name)) {
                     labels.push(name.into());
