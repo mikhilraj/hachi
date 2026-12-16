@@ -385,7 +385,11 @@ internal class SdkAccessTest {
     }
 
     private fun allowed(path: String, source: String, test: Boolean = false): Boolean {
-        val tree = parser.createFile(path.substringAfterLast('/'), source)
+        // Short module fixtures omit the package header supplied by the template.
+        val file = parser.createFile(path.substringAfterLast('/'), source)
+        val tree = if (path == MODULE && file.packageFqName.isRoot) {
+            parser.createFile(file.name, "package {project_package}.app.di" + Char(10) + source)
+        } else file
         return allowed(path, tree, test, FeatureTypes(listOf(tree)))
     }
 
@@ -2238,6 +2242,8 @@ internal class SdkAccessTest {
         }
         // A replacement provider may contain no reference to the SDK at all.
         val modules = declarations.filter { it.name == "SdkModule" }
+        if (!test && modules.isNotEmpty() != (path == MODULE)) return false
+        if (modules.any { it.parent != tree || it.fqName?.asString() != SDK_MODULE }) return false
         val moduleProviders = modules
             .flatMap { it.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtDeclaration>() }
             .mapNotNull { binding ->
@@ -2247,7 +2253,6 @@ internal class SdkAccessTest {
                 binding as? org.jetbrains.kotlin.psi.KtNamedFunction ?: return false
             }
         if (moduleProviders.any { !it.validModuleProvider(types) }) return false
-        if (!test && modules.isNotEmpty() != (path == MODULE)) return false
         val providerNames = moduleProviders.mapNotNullTo(mutableSetOf()) { it.name }
         val refs = tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression>()
         for (ref in refs) {
@@ -2967,9 +2972,20 @@ internal class SdkAccessTest {
         if (receiver is org.jetbrains.kotlin.psi.KtDotQualifiedExpression) {
             val self = receiver.receiverExpression.unwrapped()
                 as? org.jetbrains.kotlin.psi.KtThisExpression ?: return null
-            if (self.getLabelName() == null) return null
             val member = receiver.selectorExpression
                 as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return null
+            if (self.getLabelName() == null) {
+                if (!types.isHiltViewModel(model)) return null
+                // Even an extension on the same model type supplies a different instance.
+                for (scope in self.parents.takeWhile { it != model }) {
+                    when (scope) {
+                        is org.jetbrains.kotlin.psi.KtFunctionLiteral ->
+                            if (!inheritsThis(scope, types)) return null
+                        is org.jetbrains.kotlin.psi.KtCallableDeclaration ->
+                            if (scope.receiverTypeReference != null) return null
+                    }
+                }
+            }
             return thisMember(self, member, types) as? org.jetbrains.kotlin.psi.KtParameter
         }
         val ref = receiver as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return null
@@ -6390,8 +6406,11 @@ internal class SdkAccessTest {
             val nearest = bindingsOf(ref)
             return nearest.isEmpty() || nearest.any { it in moduleProviders }
         }
-        if (receiver !is org.jetbrains.kotlin.psi.KtThisExpression) return false
-        val owner = types.declaration(thisType(receiver, types)?.name) ?: return true
+        val owner = if (receiver is org.jetbrains.kotlin.psi.KtThisExpression) {
+            types.declaration(thisType(receiver, types)?.name) ?: return true
+        } else {
+            types.declaration(types.singletonType(receiver)) ?: return false
+        }
         return owner.name == "SdkModule" || moduleProviders.any {
             it.parent == owner.body && it.name == ref.getReferencedName()
         }
@@ -6485,24 +6504,38 @@ internal class SdkAccessTest {
         type !in surfaceProperties && type !in setOf("<unbound>", "Any", "kotlin.Any") &&
             !(type.startsWith("{project_package}.sdk.") && ".api.surface." in type)
 
+    private fun appMember(
+        ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+        types: FeatureTypes,
+    ): org.jetbrains.kotlin.psi.KtCallableDeclaration? {
+        val receiver = ref.receiver ?: return null
+        // Resolve a whole classifier path before treating its last name as a stored member.
+        val owner = types.singletonType(receiver) ?: when (receiver) {
+            is org.jetbrains.kotlin.psi.KtThisExpression -> thisType(receiver, types)?.name
+            is org.jetbrains.kotlin.psi.KtNameReferenceExpression -> {
+                val value = types.valueBinding(receiver)
+                    as? org.jetbrains.kotlin.psi.KtCallableDeclaration ?: return null
+                userType(value.typeReference)?.let(types::resolve)
+            }
+            is org.jetbrains.kotlin.psi.KtDotQualifiedExpression -> {
+                val member = receiver.selectorExpression
+                    as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return null
+                userType(appMember(member, types)?.typeReference)?.let(types::resolve)
+            }
+            else -> null
+        } ?: return null
+        if (!unrelatedAppType(owner)) return null
+        return types.memberCallables(ref, owner).singleOrNull(::stored)
+    }
+
     private fun unrelatedAppValue(
         ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
         types: FeatureTypes,
     ): Boolean {
-        val binding = when (val receiver = ref.receiver) {
-            null -> bindingOf(ref) as? org.jetbrains.kotlin.psi.KtCallableDeclaration
-            is org.jetbrains.kotlin.psi.KtThisExpression -> thisMember(receiver, ref, types)
-            is org.jetbrains.kotlin.psi.KtNameReferenceExpression -> {
-                val value = types.valueBinding(receiver)
-                val owner = if (value is org.jetbrains.kotlin.psi.KtCallableDeclaration) {
-                    userType(value.typeReference)?.let(types::resolve)
-                } else types.singletonType(receiver)
-                if (owner == null || !unrelatedAppType(owner)) return false
-                types.memberCallables(ref, owner).singleOrNull(::stored)
-            }
-            else -> null
-        } ?: return false
-        if (binding is org.jetbrains.kotlin.psi.KtNamedFunction) return false
+        val binding = if (ref.receiver == null) {
+            bindingOf(ref) as? org.jetbrains.kotlin.psi.KtCallableDeclaration
+        } else appMember(ref, types)
+        if (binding == null || binding is org.jetbrains.kotlin.psi.KtNamedFunction) return false
         if (binding is org.jetbrains.kotlin.psi.KtProperty && binding.typeReference == null) {
             if ((!binding.isLocal && binding.isVar) || binding.hasDelegate() ||
                 binding.getter != null
@@ -6631,6 +6664,27 @@ internal class SdkAccessTest {
     }
 
     @Test
+    fun `given a companion provider then its qualified calls and references fail`() {
+        for (name in listOf("Companion", "Factory")) {
+            val suffix = if (name == "Companion") "" else " $name"
+            for (method in listOf("providesAgent", "provideCirculation")) {
+                val provider = "@Provides @Singleton fun $method() = $SDK.agent"
+                fun module(body: String) = "object Other { fun $method() = 42 }" + Char(10) +
+                    "@Module abstract class SdkModule { companion object$suffix { $provider }" +
+                    Char(10) + "$body }"
+                expectAllowed(allowed(MODULE, module("fun read() = Other.$method()")))
+                expectAllowed(allowed(MODULE, module("fun read() = Other::$method")))
+                expectAllowed(allowed(MODULE, module("fun read($name: Other) = $name.$method()")))
+                for (owner in listOf(name, "SdkModule", "SdkModule.$name")) {
+                    for (use in listOf("$owner.$method()", "$owner::$method")) {
+                        assertFalse(allowed(MODULE, module("fun read() = $use")), use)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     fun `given a production SDK module then only the canonical file can declare it`() {
         val header = "package {project_package}.app.di" + Char(10)
         val other = parser.createFile("SdkModule.kt", header + "object Other")
@@ -6646,6 +6700,22 @@ internal class SdkAccessTest {
             }
         }
         expectAllowed(allowed("app/src/test/Bindings.kt", "object SdkModule", test = true))
+    }
+
+    @Test
+    fun `given the module file then its declaration must have the canonical identity`() {
+        val header = "package {project_package}.app.di" + Char(10)
+        val module = "@Module object SdkModule { @Provides fun provideCirculation() = $SDK.agent }"
+        fun accepts(source: String): Boolean {
+            val tree = parser.createFile("SdkModule.kt", source)
+            return allowed(MODULE, tree, false, FeatureTypes(listOf(tree)))
+        }
+        expectAllowed(accepts(header + module))
+        assertFalse(accepts(module))
+        assertFalse(accepts(header.replace(".di", ".other") + module))
+        assertFalse(accepts(header + "object Modules { $module }"))
+        assertFalse(accepts("package {project_package}.app" + Char(10) + "object di { $module }"))
+        assertFalse(accepts(header + module + Char(10) + "object Modules { $module }"))
     }
 
     @Test
@@ -6749,6 +6819,36 @@ internal class SdkAccessTest {
     }
 
     @Test
+    fun `given an explicit this then only the enclosing injected model supplies the surface`() {
+        val file = "feature/notices/src/main/kotlin/presentation/viewmodels/NoticesViewModel.kt"
+        for ((surface, call) in listOf(
+            "Circulation" to "agent.approveStep(id)", "Circulation" to "agent.denyStep(id)",
+            "Circulation" to "agent.answer(text, id)", "Notices" to "notices.send(text, id)",
+        )) {
+            val name = call.substringBefore('.')
+            val model = "import {project_package}.sdk.lending.api.surface.$surface" + Char(10) +
+                "@HiltViewModel class NoticesViewModel @Inject constructor(" +
+                "private val $name: $surface) : ViewModel() { "
+            val method = "private suspend fun decide()"
+            fun source(body: String) = "$model$method { $body } }"
+            expectAllowed(allowed(file, source("this.$call")), call)
+            expectAllowed(allowed(file, source("val $name = other; this.$call")), call)
+            expectAllowed(allowed(file, source("other.let { this.$call }")), call)
+            expectAllowed(allowed(file, source("with(other) { this@NoticesViewModel.$call }")))
+            assertFalse(allowed(file, source("with(other) { this.$call }")), call)
+            assertFalse(allowed(file, source("viewModelScope.launch { this.$call }")), call)
+            assertFalse(allowed(file, source("val act: suspend NoticesViewModel.() -> Unit = " +
+                "{ this.$call }")), call)
+            val nested = "val other = object { suspend fun act() = this.$call }"
+            assertFalse(allowed(file, source(nested)), call)
+            assertFalse(allowed(file, source("this.$call").replace("fun decide",
+                "fun NoticesViewModel.decide")), call)
+            assertFalse(allowed(file, source("this.$call").replace("@Inject", "@AssistedInject")
+                .replace("private val", "@Assisted private val")), call)
+        }
+    }
+
+    @Test
     fun `given a mapper parameter then assisted inputs cannot stand in for injection`() {
         val file = "feature/lending/src/main/kotlin/presentation/viewmodels/PlanViewModel.kt"
         val line = Char(10)
@@ -6841,6 +6941,33 @@ internal class SdkAccessTest {
     }
 
     @Test
+    fun `given longer app paths then every receiver must resolve outside the SDK`() {
+        val file = "$MAIN/Labels.kt"
+        val line = Char(10)
+        val pkg = "{project_package}.app"
+        for (name in listOf("account", "agent", "diagnostics")) {
+            val label = "class Label(val $name: String)" + line
+            val page = "class Page(val value: Label) { fun show() = this.value.$name }"
+            expectAllowed(allowed(file, label + page))
+            expectAllowed(allowed(file, label + page + line +
+                "class Book(val page: Page) { fun show() = this.page.value.$name }"))
+            assertFalse(allowed(file, label + page.replace(": Label", ": Unknown")))
+            assertFalse(allowed(file, label.replace("String", "Account") + page))
+            val nested = "object Outer { object Label { const val $name = 1 } }" + line
+            expectAllowed(allowed(file, nested + "fun show() = Outer.Label.$name"))
+            assertFalse(allowed(file, nested + "fun show(Outer: Unknown) = Outer.Label.$name"))
+            for (property in listOf("var $name: String = title", "val $name: String get() = title",
+                "val $name: String by lazy { title }",
+            )) {
+                val source = "package $pkg" + line + "object Label { $property }" + line +
+                    "fun show() = $pkg.Label.$name"
+                expectAllowed(allowed(file, source), property)
+                assertFalse(allowed(file, source.replace("String", "Circulation")), property)
+            }
+        }
+    }
+
+    @Test
     fun `given renamed SDK providers then only the corresponding SDK property passes`() {
         val surfaces = mapOf(
             "Circulation" to "agent", "Tasks" to "tasks", "Notices" to "notices",
@@ -6866,7 +6993,7 @@ internal class SdkAccessTest {
         val inferred = "object SdkModule { @Provides fun provideCirculation() = "
         expectAllowed(allowed(MODULE, "$inferred$SDK.agent }"))
         assertFalse(allowed(MODULE, "${inferred}Alternate.circulation }"))
-        val pkg = "package wiring" + Char(10)
+        val pkg = "package {project_package}.app.di" + Char(10)
         val shadow = parser.createFile("Other.kt", pkg + "object $SDK { val agent = other }")
         val module = parser.createFile("SdkModule.kt", pkg + "$header$SDK.agent }")
         assertFalse(allowed(MODULE, module, false, FeatureTypes(listOf(module, shadow))))
