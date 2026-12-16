@@ -60,15 +60,17 @@ output_example = '''
 
 Purpose:
 The size-gate command compares each ABI's stripped lib{project}_graphics.so and the gzipped wasm
-package with the [graphics] budgets in generated/artefacts.toml. It checks the graphics library's
-ELF LOAD alignment and sole export (JNI_OnLoad). At packaging, checkGraphicsLibraries enforces
-16 KiB ELF LOAD alignment on every packaged .so, including the debug validation layer.
+package with the [graphics] budgets in generated/artefacts.toml. Each platform build calls only
+its own check. The standalone command checks every adopted platform. At packaging,
+checkGraphicsLibraries enforces 16 KiB ELF LOAD alignment on every packaged .so, including the
+debug validation layer.
 
 Parameters: None
 
-Returns: Unit when every present artefact is within its budget.
+Returns: Unit when every required artefact passes.
 
 Errors:
+- Io: a missing artefact or a failed ELF alignment or export check.
 - Size: an artefact over its budget, naming the path and both byte counts.
 - Toml or Budget: an unreadable artefacts file or a missing or invalid budget key.
 
@@ -91,25 +93,39 @@ Related_tickets: N/A
 pub fn run() -> Result<(), XtaskError> {
     let artefacts = Artefacts::read(Path::new(ARTEFACTS_TOML))?;
     if Path::new("android-cdylib/Cargo.toml").try_exists()? {
-        for (abi, budget) in &artefacts.graphics.so_size_budget_bytes {
+        artefacts.check_android()?;
+    }
+    if Path::new("webgpu-cdylib/Cargo.toml").try_exists()? {
+        artefacts.check_web(wasm_pkg())?;
+    }
+    Ok(())
+}
+
+// graphics/xtask/src/size/gate.rs
+impl Artefacts {
+    /// Called by build-android after stripping every ABI and before reporting success.
+    pub(crate) fn check_android(&self) -> Result<(), XtaskError> {
+        for (abi, budget) in &self.graphics.so_size_budget_bytes {
             let path = jni_path(abi);
             let stripped = elf::stripped_len(&path)?;
             if stripped > *budget {
                 return Err(XtaskError::Size { path, measured: stripped, budget: *budget });
             }
-            elf::assert_page_alignment(&path, artefacts.android.page_alignment_bytes)?;
+            elf::assert_page_alignment(&path, self.android.page_alignment_bytes)?;
             elf::assert_single_export(&path, "JNI_OnLoad")?;
         }
+        Ok(())
     }
-    if Path::new("webgpu-cdylib/Cargo.toml").try_exists()? {
-        let path = wasm_pkg();
+
+    /// Called by build-web on the staged package before copying it to pkg/.
+    pub(crate) fn check_web(&self, path: PathBuf) -> Result<(), XtaskError> {
         let measured = wasm::gzip_len(&path)?;
-        let budget = artefacts.graphics.wasm_gzip_budget_bytes;
+        let budget = self.graphics.wasm_gzip_budget_bytes;
         if measured > budget {
             return Err(XtaskError::Size { path, measured, budget });
         }
+        Ok(())
     }
-    Ok(())
 }
 '''
 
@@ -234,6 +250,7 @@ Does the gate read [graphics] numbers and never a literal?
 Is the file parsed as TOML, so a comment is accepted and an invalid integer is an error?
 Is a missing table, key, ABI budget or file an error rather than a zero budget?
 Does it gate each adopted cdylib by its Cargo manifest and fail if its artefact is missing?
+Does each build run only its own check, including size, alignment and sole export for Android?
 Does a breach fail the command with the path and the budget?
 """
 

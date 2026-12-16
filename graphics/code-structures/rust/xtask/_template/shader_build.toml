@@ -66,6 +66,7 @@ const SPIRV_VERSION: (u8, u8) = (1, 3);
 
 // naga's per-stage option, writer and reflection types this command names.
 type SpirvOptions<'a> = naga::back::spv::Options<'a>;
+type SpirvFlags = naga::back::spv::WriterFlags;
 type PipelineOptions = naga::back::spv::PipelineOptions;
 type WriterFlags = naga::back::wgsl::WriterFlags;
 type AddressSpace = naga::AddressSpace;
@@ -92,7 +93,8 @@ Returns: Unit once every output is written.
 
 Errors:
 - Shader: naga fails to parse, validate or translate a source. Nothing is written.
-- Layout: a source's entry points differ from its kind's; nothing is written.
+- Layout: entry points or vertex inputs differ from the kind, or normalisation changes a buffer
+  layout. Nothing is written.
 - MissingShader or ExtraShader: a kind without its source, or a file no kind owns.
 - Io: publication stops and attempts to remove its own temporary file. Earlier renames stand.
 
@@ -142,18 +144,26 @@ impl ShaderTree {
     /// with concurrent builds. An I/O failure stops the build without undoing earlier renames.
     pub fn build(&self) -> Result<(), XtaskError> {
         self.check_sources()?;
+        // Keep Vulkan's coordinate conversion and varying labels without profile-dependent DEBUG.
+        let options = SpirvOptions {
+            lang_version: SPIRV_VERSION,
+            flags: SpirvFlags::ADJUST_COORDINATE_SPACE
+                | SpirvFlags::LABEL_VARYINGS
+                | SpirvFlags::CLAMP_FRAG_DEPTH,
+            ..Default::default()
+        };
         let mut staged: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         for kind in PipelineKind::ALL {
             let source = self.source(kind);
             let (module, info) = validate(&source)?;
             check_entry_points(kind, &module)?;
+            check_vertex_inputs(kind, &module)?;
             for (entry_point, suffix) in kind.stages() {
                 let shader_stage = stage_of(suffix).ok_or(XtaskError::Layout {
                     kind,
                     detail: "entry points",
                 })?;
                 let pipeline = PipelineOptions { shader_stage, entry_point: (*entry_point).into() };
-                let options = SpirvOptions { lang_version: SPIRV_VERSION, ..Default::default() };
                 let words = naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline))
                     .map_err(|error| shader_error(&source, error.to_string()))?;
                 let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -161,8 +171,10 @@ impl ShaderTree {
             }
             let text = naga::back::wgsl::write_string(&module, &info, WriterFlags::empty())
                 .map_err(|error| shader_error(&source, error.to_string()))?;
-            let wgsl = format!("{}{text}", banner(kind)).into_bytes();
-            staged.push((self.wgsl_output(kind), wgsl));
+            let wgsl = format!("{}{text}", banner(kind));
+            let path = self.wgsl_output(kind);
+            check_normalised(kind, &module, &path, &wgsl)?;
+            staged.push((path, wgsl.into_bytes()));
         }
         for (path, bytes) in &staged {
             publish(path, bytes)?;
@@ -176,7 +188,7 @@ impl ShaderTree {
     /// a sampled texture and a sampler told apart by type), vertex inputs, storage strides,
     /// Bin2d record and parameter members (names in order, u32 words) or workgroup size
     /// differ from its kind's declaration in graphics-domain. The uniform block must fit
-    /// one UNIFORM_BLOCK_BYTES slot.
+    /// one UNIFORM_BLOCK_BYTES slot. The committed WGSL must preserve every buffer layout.
     pub fn check(&self) -> Result<(), XtaskError> {
         self.check_sources()?;
         let spirv: Vec<(PipelineKind, PathBuf)> = PipelineKind::ALL
@@ -193,6 +205,8 @@ impl ShaderTree {
             let (module, info) = validate(&self.source(kind))?;
             check_entry_points(kind, &module)?;
             check_vertex_inputs(kind, &module)?;
+            let path = self.wgsl_output(kind);
+            check_normalised(kind, &module, &path, &std::fs::read_to_string(&path)?)?;
             if reflected_bindings(kind, &module, &info)? != kind.bindings() {
                 return Err(XtaskError::Layout { kind, detail: "bindings" });
             }
@@ -231,16 +245,69 @@ impl ShaderTree {
 
 /// Parses and validates one source; a failure carries naga's message and writes nothing.
 fn validate(source: &Path) -> Result<(naga::Module, ModuleInfo), XtaskError> {
-    let text = std::fs::read_to_string(source)?;
-    let module = naga::front::wgsl::parse_str(&text)
-        .map_err(|error| shader_error(source, error.emit_to_string(&text)))?;
+    validate_text(source, &std::fs::read_to_string(source)?)
+}
+
+fn validate_text(source: &Path, text: &str) -> Result<(naga::Module, ModuleInfo), XtaskError> {
+    let module = naga::front::wgsl::parse_str(text)
+        .map_err(|error| shader_error(source, error.emit_to_string(text)))?;
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty()
     )
         .validate(&module)
-        .map_err(|error| shader_error(source, error.emit_to_string(&text)))?;
+        .map_err(|error| shader_error(source, error.emit_to_string(text)))?;
     Ok((module, info))
+}
+
+/// Match buffers by group and binding. Names and type handles are local to each module.
+fn check_normalised(
+    kind: PipelineKind,
+    source: &naga::Module,
+    path: &Path,
+    text: &str,
+) -> Result<(), XtaskError> {
+    fn buffers(module: &naga::Module) -> Vec<&naga::GlobalVariable> {
+        let mut globals: Vec<_> = module.global_variables.iter()
+            .map(|(_, global)| global)
+            .filter(|g| matches!(g.space, AddressSpace::Uniform | AddressSpace::Storage { .. }))
+            .collect();
+        globals.sort_by_key(|g| &g.binding);
+        globals
+    }
+
+    let (output, _) = validate_text(path, text)?;
+    let expected = buffers(source);
+    let actual = buffers(&output);
+    if expected.len() != actual.len() || !expected.iter().zip(actual).all(|(a, b)| {
+        a.binding == b.binding && a.space == b.space
+            && same_buffer_layout(source, a.ty, &output, b.ty)
+    }) {
+        return Err(XtaskError::Layout { kind, detail: "normalised buffer layouts" });
+    }
+    Ok(())
+}
+
+/// A lost @size or @align can move an inner member even when the outer size is unchanged.
+/// Compare every offset, struct span and array stride down to the scalar, vector or matrix.
+fn same_buffer_layout(
+    source: &naga::Module,
+    left: naga::Handle<naga::Type>,
+    output: &naga::Module,
+    right: naga::Handle<naga::Type>,
+) -> bool {
+    match (&source.types[left].inner, &output.types[right].inner) {
+        (TypeInner::Struct { members: a, span: x }, TypeInner::Struct { members: b, span: y }) => {
+            x == y && a.len() == b.len() && a.iter().zip(b).all(|(m, n)| {
+                m.offset == n.offset && same_buffer_layout(source, m.ty, output, n.ty)
+            })
+        }
+        (
+            TypeInner::Array { base: a, size: x, stride: s },
+            TypeInner::Array { base: b, size: y, stride: t },
+        ) => x == y && s == t && same_buffer_layout(source, *a, output, *b),
+        (a, b) => a == b,
+    }
 }
 
 /// The source family folder of a kind under graphics/shaders/.
@@ -292,11 +359,13 @@ fn check_entry_points(kind: PipelineKind, module: &naga::Module) -> Result<(), X
     Ok(())
 }
 
-/// Match every consumed attribute to the interleaved host Vertex. A shader may omit unused
-/// attributes. Built-ins such as vertex_index come from the API, outside the vertex buffer.
+/// Match the exact locations Vulkan supplies and their formats in the interleaved host Vertex.
+/// Built-ins such as vertex_index come from the API, outside the vertex buffer.
 fn check_vertex_inputs(kind: PipelineKind, module: &naga::Module) -> Result<(), XtaskError> {
+    let PipelineKind::Render(render) = kind else { return Ok(()) };
+    let mut locations = Vec::new();
     let mismatch = || XtaskError::Layout { kind, detail: "vertex inputs" };
-    let check = |binding: Option<&naga::Binding>, ty: naga::Handle<naga::Type>| {
+    let mut check = |binding: Option<&naga::Binding>, ty: naga::Handle<naga::Type>| {
         let location = match binding {
             Some(naga::Binding::BuiltIn(_)) => return Ok(()),
             Some(naga::Binding::Location { location, .. }) => *location,
@@ -310,6 +379,7 @@ fn check_vertex_inputs(kind: PipelineKind, module: &naga::Module) -> Result<(), 
         if !compatible {
             return Err(mismatch());
         }
+        locations.push(location);
         Ok(())
     };
     for entry in module.entry_points.iter().filter(|entry| entry.stage == ShaderStage::Vertex) {
@@ -322,6 +392,10 @@ fn check_vertex_inputs(kind: PipelineKind, module: &naga::Module) -> Result<(), 
                 check(arg.binding.as_ref(), arg.ty)?;
             }
         }
+    }
+    locations.sort_unstable();
+    if locations != render.vertex_locations() {
+        return Err(mismatch());
     }
     Ok(())
 }
@@ -518,10 +592,10 @@ mod tests {
 
     #[test]
     fn vertex_inputs_match_the_host_in_arguments_and_structs() {
-        let kind = PipelineKind::Render(RenderKind::SolidFill);
+        let kind = PipelineKind::Render(RenderKind::Gradient);
         let source = "
             struct Input { @builtin(vertex_index) index: u32, @location(0) p: vec2<f32> }
-            @vertex fn vs_main(input: Input, @location(1) colour: vec4<f32>)
+            @vertex fn vs_main(@location(2) uv: vec2<f32>, input: Input)
                 -> @builtin(position) vec4<f32> { return vec4<f32>(1.0); }
         ";
         let check = |text: &str| {
@@ -531,11 +605,39 @@ mod tests {
         assert!(check(source).is_ok());
         for invalid in [
             source.replace("vec2<f32>", "vec2<u32>"),
-            source.replace("colour: vec4", "colour: vec2"),
-            source.replace("location(1)", "location(3)"),
+            source.replace("uv: vec2", "uv: vec4"),
+            source.replace("location(2)", "location(3)"),
+            source.replace("@location(2) uv: vec2<f32>, ", ""),
+            source.replace("input: Input", "input: Input, @location(1) colour: vec4<f32>"),
         ] {
             assert!(matches!(check(&invalid),
                 Err(XtaskError::Layout { detail: "vertex inputs", .. })));
+        }
+    }
+
+    #[test]
+    fn normalised_buffers_must_preserve_explicit_member_sizes() {
+        let path = Path::new("points.wgsl");
+        let kind = PipelineKind::Render(RenderKind::Points);
+        let uniform = "
+            struct Uniforms {
+                @size(64) transform: mat3x3<f32>,
+                point_size: f32,
+                colour: vec4<f32>,
+            }
+            @group(0) @binding(0) var<uniform> params: Uniforms;
+        ";
+        let storage = "
+            struct Pair { @size(8) first: u32, second: u32, tail: vec4<u32> }
+            @group(0) @binding(0) var<storage, read> pairs: array<Pair>;
+        ";
+        // The storage element retains its 32-byte stride even when the second word moves.
+        for (text, annotation) in [(uniform, "@size(64)"), (storage, "@size(8)")] {
+            let (source, _) = validate_text(path, text).expect("valid source layout");
+            check_normalised(kind, &source, path, text).expect("unchanged layout");
+            let stripped = text.replace(annotation, "");
+            assert!(matches!(check_normalised(kind, &source, path, &stripped),
+                Err(XtaskError::Layout { detail: "normalised buffer layouts", .. })));
         }
     }
 
@@ -623,8 +725,8 @@ Variants:
 - `Shader`: the source path and the naga message that failed.
 - `MissingShader`: the PipelineKind with no source or committed output.
 - `ExtraShader`: a source or output no PipelineKind owns.
-- `Layout`: the PipelineKind whose reflected entry points, vertex inputs, bindings, uniform size,
-  storage elements or workgroup size differ from its declaration.
+- `Layout`: the PipelineKind whose reflected interface differs from its declaration or whose
+  normalised WGSL changes a buffer layout.
 - `Toml`: the artefact file that is not valid TOML and the parser's message.
 - `Budget`: the artefact file and the key it lacks or holds with another type.
 - `Size`: the artefact path, its measured bytes and its budget.
@@ -668,13 +770,12 @@ pub enum XtaskError {
         /// The file.
         path: PathBuf,
     },
-    /// A source whose reflected layout differs from its kind's declaration.
+    /// A shader interface mismatch or a buffer layout changed by normalisation.
     #[error("{kind:?} shader {detail} differ from the declared layout")]
     Layout {
         /// The kind.
         kind: PipelineKind,
-        /// What differs: its entry points, bindings, uniform size, storage elements, uniform
-        /// members or workgroup size.
+        /// The interface or buffer layout that differs.
         detail: &'static str,
     },
     /// An artefact file that is not valid TOML.
@@ -710,6 +811,8 @@ pub enum XtaskError {
 check = """
 Is naga named only by xtask?
 Does the command write SPIR-V 1.3 and the normalised WGSL only after every source validates?
+Are SPIR-V bytes identical with debug assertions enabled and disabled?
+Do build and check reparse the normalised WGSL and reject any change to a buffer layout?
 Does each stage file carry the stage its suffix prescribes, from exactly the declared entry points?
 Is the WGSL banner the canonical shaders/{family}/{stem}.wgsl path, whatever the build root?
 Does check fail a missing or extra output, an unregistered source, a swapped entry point, a
