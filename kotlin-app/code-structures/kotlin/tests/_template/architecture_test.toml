@@ -6413,7 +6413,8 @@ internal class SdkAccessTest {
             val nearest = bindingsOf(ref)
             return nearest.isEmpty() || nearest.any { it in moduleProviders }
         }
-        val owner = types.declaration(appReceiverType(receiver, types))
+        val type = appReceiverType(receiver, types, providerAliases = mutableSetOf())
+        val owner = types.declaration(type)
             ?: return receiver is org.jetbrains.kotlin.psi.KtThisExpression
         return owner.name == "SdkModule" || moduleProviders.any {
             it.parent == owner.body && it.name == ref.getReferencedName()
@@ -6511,7 +6512,21 @@ internal class SdkAccessTest {
     private fun appReceiverType(
         receiver: org.jetbrains.kotlin.psi.KtExpression,
         types: FeatureTypes,
+        providerAliases: MutableSet<org.jetbrains.kotlin.psi.KtProperty>? = null,
     ): String? {
+        // Follow explicit receiver expressions only to identify provider uses. They cannot
+        // establish that a guarded property read is unrelated to the SDK.
+        if (providerAliases != null) {
+            if (receiver is org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS) {
+                return receiver.castType(types)?.name
+            }
+            if (receiver is org.jetbrains.kotlin.psi.KtPostfixExpression &&
+                receiver.operationToken == org.jetbrains.kotlin.lexer.KtTokens.EXCLEXCL
+            ) {
+                val base = receiver.baseExpression?.unwrapped() ?: return null
+                return appReceiverType(base, types, providerAliases)
+            }
+        }
         // Resolve a whole classifier path before treating its last name as a stored member.
         types.singletonType(receiver)?.let { return it }
         val binding = when (receiver) {
@@ -6524,6 +6539,13 @@ internal class SdkAccessTest {
                 appMember(member, types)
             }
             else -> null
+        }
+        if (providerAliases != null && binding is org.jetbrains.kotlin.psi.KtProperty &&
+            binding.typeReference == null && !binding.isVar && binding.getter == null &&
+            providerAliases.add(binding)
+        ) {
+            val value = binding.initializer?.unwrapped() ?: return null
+            return appReceiverType(value, types, providerAliases)
         }
         return userType(binding?.typeReference)?.let(types::resolve)
     }
@@ -6542,8 +6564,21 @@ internal class SdkAccessTest {
         ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
         types: FeatureTypes,
     ): Boolean {
+        val callable = ref.parent as? org.jetbrains.kotlin.psi.KtCallableReferenceExpression
+        if (callable?.callableReference == ref) return false
         val binding = if (ref.receiver == null) {
-            bindingOf(ref) as? org.jetbrains.kotlin.psi.KtCallableDeclaration
+            val lexical = bindingOf(ref) as? org.jetbrains.kotlin.psi.KtCallableDeclaration
+                ?: return false
+            // Locals and parameters win inside an extension. Its receiver's members
+            // take precedence over declarations outside the extension.
+            for (scope in ref.parents) {
+                if (scope !is org.jetbrains.kotlin.psi.KtCallableDeclaration) continue
+                val receiver = scope.receiverTypeReference ?: continue
+                if (scope in lexical.parents) break
+                val type = userType(receiver)?.let(types::resolve) ?: return false
+                if (types.memberCallables(ref, type).any(::stored)) return false
+            }
+            lexical
         } else appMember(ref, types)
         if (binding == null || binding is org.jetbrains.kotlin.psi.KtNamedFunction) return false
         if (binding is org.jetbrains.kotlin.psi.KtProperty && binding.typeReference == null) {
@@ -6715,6 +6750,48 @@ internal class SdkAccessTest {
                     expectAllowed(accepts("$field; fun read(source: Other) = $use"), use)
                 }
             }
+        }
+    }
+
+    @Test
+    fun `given immutable provider aliases then calls and references keep the original owner`() {
+        for (name in listOf("Companion", "Factory")) {
+            val suffix = if (name == "Companion") "" else " $name"
+            for (method in listOf("providesAgent", "provideCirculation")) {
+                val provider = "@Provides @Singleton fun $method() = $SDK.agent"
+                fun accepts(body: String) = allowed(MODULE,
+                    "object Other { fun $method() = 42 }" + Char(10) +
+                        "@Module abstract class SdkModule { companion object$suffix { $provider }" +
+                        Char(10) + "$body }")
+                for (use in listOf("source.$method()", "source::$method")) {
+                    expectAllowed(accepts("fun read() { val source = Other; $use }"), use)
+                    val shadow = "fun read($name: Other) { val source = $name; $use }"
+                    expectAllowed(accepts(shadow), use)
+                    for (owner in listOf(name, "SdkModule", "SdkModule.$name")) {
+                        assertFalse(accepts("fun read() { val source = $owner; $use }"), owner)
+                    }
+                    assertFalse(accepts("val source = $name; fun read() = this.$use"), use)
+                    assertFalse(accepts("fun read(input: $name) { val source = input; $use }"), use)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `given asserted or cast provider receivers then the visible type determines access`() {
+        val method = "provideCirculation"
+        val provider = "@Provides @Singleton fun $method() = $SDK.agent"
+        fun accepts(input: String, use: String) = allowed(MODULE,
+            "class Other { fun $method() = 42 }" + Char(10) +
+                "@Module abstract class SdkModule { companion object Factory { $provider }" +
+                Char(10) + "fun read(source: $input) = $use }")
+        for (suffix in listOf(".$method()", "::$method")) {
+            expectAllowed(accepts("Other?", "source!!$suffix"), suffix)
+            expectAllowed(accepts("Any", "(source as Other)$suffix"), suffix)
+            assertFalse(accepts("Factory?", "source!!$suffix"), suffix)
+            assertFalse(accepts("Any", "(source as Factory)$suffix"), suffix)
+            val read = "fun read(source: Any) = (source as SdkModule)$suffix"
+            assertFalse(allowed(MODULE, "@Module object SdkModule { $provider; $read }"), suffix)
         }
     }
 
@@ -6997,6 +7074,43 @@ internal class SdkAccessTest {
                 assertFalse(allowed(file, singleton(property)), property)
             }
         }
+    }
+
+    @Test
+    fun `given computed receivers then guarded properties still require a direct binding`() {
+        val label = "class Label(val agent: String)" + Char(10)
+        for (read in listOf(
+            "fun show(x: Label?) = x!!.agent",
+            "fun show(x: Any) = (x as Label).agent",
+            "fun show() = Label(title).agent",
+        )) assertFalse(allowed("$MAIN/Labels.kt", label + read), read)
+    }
+
+    @Test
+    fun `given property references then a lexical namesake cannot establish the member type`() {
+        val file = "$MAIN/Labels.kt"
+        val header = "val agent: String = title" + Char(10) +
+            "class Label(val agent: Circulation)" + Char(10)
+        expectAllowed(allowed(file, header + "fun read() = agent"))
+        for (use in listOf("label::agent", "Label::agent")) {
+            val source = header + "fun read(label: Label) = $use"
+            assertFalse(allowed(file, source), use)
+            assertFalse(allowed(file, source.replace("Circulation", "String")), use)
+        }
+    }
+
+    @Test
+    fun `given extension bodies then receiver members shadow outer properties`() {
+        val file = "$MAIN/Labels.kt"
+        val header = "val agent: String = title" + Char(10) +
+            "class Label(val agent: Circulation)" + Char(10)
+        for (read in listOf("fun Label.read() = agent", "val Label.read get() = agent")) {
+            assertFalse(allowed(file, header + read), read)
+            assertFalse(allowed(file, header.replace("Circulation", "String") + read), read)
+        }
+        expectAllowed(allowed(file, header + "fun Label.read(agent: String) = agent"))
+        expectAllowed(allowed(file, header + "fun Label.read() { val agent = 1; print(agent) }"))
+        expectAllowed(allowed(file, header + "fun String.read() = agent"))
     }
 
     @Test
