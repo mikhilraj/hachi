@@ -9945,7 +9945,8 @@ class _DeclPythonScope:
 class _DeclPythonModule:
     """The canonical module bound by an import."""
 
-    def __init__(self, name):
+    def __init__(self, level, name):
+        self.level = level
         self.name = name
 
 
@@ -9978,11 +9979,12 @@ class _DeclPythonIterable:
             self.count = max(self.count, len(self.keys))
 
 
-# Standard-library exports and the backend types of the worker's explicitly
-# allowed HTTP package. Keep these scoped to their exact import paths.
+# Standard-library and explicitly allowed package exports. Keep these
+# scoped to their exact import paths.
 _DECL_PYTHON_EXPORTS = {
     "types": {"SimpleNamespace"},
-    "typing": {"BinaryIO", "SupportsIndex", "TextIO"},
+    "typing": {"BinaryIO", "ParamSpec", "SupportsIndex", "TextIO", "TypeVarTuple"},
+    "typing_extensions": {"ParamSpec", "TypeVarTuple"},
     "httpcore._backends.anyio": {"AnyIOBackend", "AnyIOStream"},
 }
 
@@ -10012,8 +10014,8 @@ class _DeclPythonUses(ast.NodeVisitor):
             if isinstance(node, ast.Import):
                 for item in node.names:
                     visitor.register_module(item.name)
-            elif isinstance(node, ast.ImportFrom) and not node.level:
-                visitor.register_module(node.module)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                visitor.register_module(node.module, node.level)
         visitor.resolve(tree.body)
         return visitor
 
@@ -10324,30 +10326,32 @@ class _DeclPythonUses(ast.NodeVisitor):
             yield from self.statements(node.body)
         yield from self.statements(node.orelse)
 
-    def register_module(self, path):
+    def register_module(self, path, level=0):
         # Every spelling of a package sees the same imported submodules.
-        while path and path not in self.imported_modules:
-            self.imported_modules[path] = _DeclPythonModule(path)
+        while path and (level, path) not in self.imported_modules:
+            self.imported_modules[level, path] = _DeclPythonModule(level, path)
             path = path.rpartition(".")[0]
+
+    def import_origin(self, level, path):
+        # Unproven members retain their qualified spelling, including relative depth.
+        return self.imported_modules.get((level, path), "." * level + path)
 
     def visit_Import(self, node):
         for item in node.names:
             prefix = item.name if item.asname else item.name.partition(".")[0]
-            self.bind(item.asname or prefix, item, self.imported_modules[prefix])
+            self.bind(item.asname or prefix, item, self.imported_modules[0, prefix])
 
     def visit_ImportFrom(self, node):
         module = node.module or ""
         root = module.partition(".")[0]
         known = ()
-        members = None
-        if not node.level and module:
-            members = self.module.members.get(self.imported_modules[module])
-            if root in sys.stdlib_module_names or root in self.allowed:
-                known = _DECL_PYTHON_EXPORTS.get(module, ())
-        prefix = "." * node.level + (module + "." if module else "")
+        members = self.module.members.get(self.imported_modules[node.level, module]) if module else None
+        if not node.level and (root in sys.stdlib_module_names or root in self.allowed):
+            known = _DECL_PYTHON_EXPORTS.get(module, ())
+        prefix = module + "." if module else ""
         for item in node.names:
-            path = prefix + item.name
-            if item.name not in known and path not in self.imported_modules:
+            origin = self.import_origin(node.level, prefix + item.name)
+            if item.name not in known and not isinstance(origin, _DeclPythonModule):
                 self.record(item, item.name, "import")
             name = item.asname or item.name
             if members and item.name in members.bindings:
@@ -10359,7 +10363,7 @@ class _DeclPythonUses(ast.NodeVisitor):
                 if item.name in members.type_aliases:
                     owner.type_aliases[name] = members.type_aliases[item.name]
             else:
-                self.bind(name, item, path)
+                self.bind(name, item, origin)
 
     def annotation(self, node, context="type"):
         if node:
@@ -10446,9 +10450,9 @@ class _DeclPythonUses(ast.NodeVisitor):
         return result
 
     def member_overrides(self, owner, name, origin, *, create=False):
-        # Classes and modules share writes across aliases, including dotted
-        # module paths with no local binding of their own.
-        if isinstance(origin, (_DeclPythonScope, _DeclPythonModule)):
+        # Imported members share writes by qualified origin even when there
+        # is no evidence that the member itself is a module.
+        if isinstance(origin, (_DeclPythonScope, _DeclPythonModule, str)):
             owner, name = self.module, origin
         if not owner:
             return None
@@ -10472,16 +10476,15 @@ class _DeclPythonUses(ast.NodeVisitor):
                 owner = origin.suite
             elif isinstance(origin, _DeclPythonScope):
                 owner = origin
-            elif isinstance(origin, (_DeclPythonModule, str)):
-                module = origin.name if isinstance(origin, _DeclPythonModule) else origin
-                path = module + "." + name
-                return None, name, self.imported_modules.get(path, path)
+            elif isinstance(origin, _DeclPythonModule):
+                return None, name, self.import_origin(origin.level, origin.name + "." + name)
+            elif isinstance(origin, str):
+                return None, name, origin + "." + name
             else:
                 return None, name, None
         else:
             return None, "", None
-        origin = owner.origins.get(name) if owner else None
-        return owner, name, self.imported_modules.get(origin, origin) if isinstance(origin, str) else origin
+        return owner, name, owner.origins.get(name) if owner else None
 
     @staticmethod
     def generic_base(node):
@@ -10520,7 +10523,7 @@ class _DeclPythonUses(ast.NodeVisitor):
                      if not (isinstance(part, ast.Constant) and part.value is None)]
             return bool(types) and all(self.implicit_alias(part, operand=True) for part in types)
         if isinstance(value, ast.Call):
-            return (self.typing_member(value.func, "NewType")
+            return (self.typing_member(value.func) == "NewType"
                     or (isinstance(value.func, ast.Name) and value.func.id in ("Literal", "Annotated")))
         base = self.generic_base(value)
         name, declared = self.generic_binding(base, subscript=isinstance(value, ast.Subscript))
@@ -10598,16 +10601,22 @@ class _DeclPythonUses(ast.NodeVisitor):
         if node.name:
             target.set_binding(node.name, (node.end_lineno, node.end_col_offset), False)
 
-    def typing_member(self, node, member):
+    def typing_member(self, node):
         scope, key, origin = self.reference_binding(node)
+        # Excerpts may omit imports for alias markers. Type parameter
+        # factories require an actual binding from a typing module.
         if not scope and isinstance(node, ast.Name):
-            return key == member
-        return origin in ("typing." + member, "typing_extensions." + member)
+            if key == "TypeAlias" or key in _DECL_PYTHON_ALIAS_FACTORIES:
+                return key
+        if isinstance(origin, str):
+            module, _, member = origin.rpartition(".")
+            if module in ("typing", "typing_extensions"):
+                return member
 
     def visit_AnnAssign(self, node):
         annotation = self.unquote_type(node.annotation)
         if node.value:
-            if self.typing_member(annotation, "TypeAlias"):
+            if self.typing_member(annotation) == "TypeAlias":
                 yield from self.assign((node.target,), node.value, type_alias=node)
                 if isinstance(node.target, ast.Name):
                     self.declare(node.target.id, "type")
@@ -10652,12 +10661,11 @@ class _DeclPythonUses(ast.NodeVisitor):
             # Check eager names in a possible generic, but leave string keys alone.
             context = "implicit"
         if context:
-            literal = self.typing_member(node.value, "Literal")
-            annotated = self.typing_member(node.value, "Annotated")
+            member = self.typing_member(node.value)
             yield from self.visit(node.value)
-            if literal:
+            if member == "Literal":
                 yield from self.annotation(node.slice, None)
-            elif annotated and isinstance(node.slice, ast.Tuple):
+            elif member == "Annotated" and isinstance(node.slice, ast.Tuple):
                 for index, arg in enumerate(node.slice.elts):
                     yield from self.annotation(arg, context if index == 0 else None)
             else:
@@ -10745,7 +10753,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         owner, at = self.owner(name, (root.lineno, root.col_offset))
         if isinstance(base, ast.Attribute):
             module = owner.origins.get(name) if owner and owner.bound(name, at) else None
-            if not isinstance(module, _DeclPythonModule) or module.name != "builtins":
+            if not isinstance(module, _DeclPythonModule) or module.level or module.name != "builtins":
                 return None, None
             name = base.attr
         elif owner and owner.bound(name, at):
@@ -11011,7 +11019,7 @@ class _DeclPythonUses(ast.NodeVisitor):
     def visit_Call(self, node):
         func = node.func
         inner, builtin = self.call_target(func)
-        new_type = self.typing_member(func, "NewType")
+        factory = self.typing_member(func)
         consumer = mutation = None
         iterable_index = 0
         if builtin in ("next", "list", "tuple", "set", "dict", "frozenset", "sum", "any", "all",
@@ -11059,14 +11067,16 @@ class _DeclPythonUses(ast.NodeVisitor):
         for index, arg in enumerate(node.args):
             if consumer and index == iterable_index:
                 gen = yield from self.iterable(arg)
-            elif new_type and index == 1:
+            elif (factory == "NewType" and index == 1) or (factory == "TypeVar" and index > 0):
                 yield from self.annotation(arg)
             elif index == 1 and isinstance(func, ast.Name) and func.id in ("isinstance", "issubclass"):
                 yield from self.annotation(arg, "isinstance")
             else:
                 yield from self.visit(arg)
         for keyword in node.keywords:
-            if new_type and keyword.arg == "tp":
+            if ((factory == "NewType" and keyword.arg == "tp")
+                    or (factory in ("TypeVar", "ParamSpec") and keyword.arg == "bound")
+                    or (factory in ("TypeVar", "ParamSpec", "TypeVarTuple") and keyword.arg == "default")):
                 yield from self.annotation(keyword.value)
             else:
                 yield from self.visit(keyword)

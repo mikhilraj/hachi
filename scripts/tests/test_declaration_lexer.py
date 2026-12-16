@@ -3063,6 +3063,19 @@ Holder.build()"""
                                      [("MissingType", imports.index(member), "import"),
                                       ("ElementTree", 3, "import")])
 
+    def test_python_relative_submodules_require_matching_depth_and_path(self):
+        for parent, source in ((".", ".WidgetTools"), ("..tools", "..tools.WidgetTools.helpers")):
+            member = f"from {parent} import WidgetTools as wt"
+            evidence = f"from {source} import parse"
+            for imports in ((member, evidence), (evidence, member)):
+                with self.subTest(imports=imports):
+                    code = "\n".join((*imports, "wt.parse(path)"))
+                    self.assertEqual(check_config._decl_type_uses(code, "python"), [])
+        for parent in ("tools", "..tools", ".other"):
+            with self.subTest(parent=parent):
+                code = f"from .tools.WidgetTools import parse\nfrom {parent} import WidgetTools as wt"
+                self.assertEqual(check_config._decl_type_uses(code, "python"), [("WidgetTools", 1, "import")])
+
     def test_python_module_writes_follow_import_paths(self):
         consumer = "from schema import Record\ndef read(value: Record): pass"
         for setup, write, read in (
@@ -3071,6 +3084,10 @@ Holder.build()"""
             ("import xml.etree as e\nimport xml", "xml.etree", "e"),
             ("import xml.etree as e\nimport xml", "e", "xml.etree"),
             ("from xml import etree as e\nfrom xml.etree.ElementTree import parse\nimport xml", "xml.etree", "e"),
+            ("from xml import etree as first, etree as second", "first", "second"),
+            ("from . import etree as first, etree as second", "first", "second"),
+            ("from ..xml import etree as first\nfrom ..xml import etree as second", "first", "second"),
+            ("from . import xml\nfrom .xml import etree as e\nfrom .xml.etree import parse", "xml.etree", "e"),
         ):
             for member, replacement in (("Box", "{int: 1}"), ("box", "list")):
                 with self.subTest(setup=setup, write=write, member=member):
@@ -3081,6 +3098,22 @@ Holder.build()"""
                     self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                      [("K1", *expected)])
         self.assert_python_generic("import types as a, other as b\na.Box = {}", "b.Box")
+
+    def test_python_imported_member_writes_stay_with_their_origin(self):
+        for parent in ("xml", "..xml", ".other"):
+            setup = f"from .xml import etree as a\nfrom {parent} import etree as b\na.Box = {{}}"
+            self.assert_python_generic(setup, "b.Box")
+
+    def test_python_relative_direct_import_captures_current_member(self):
+        code = """from . import widgets as w
+from .widgets import box as before
+w.box = list
+from .widgets import box as after
+w.box = {}
+before[BeforeKey]
+after[MissingType]
+w.box[CurrentKey]"""
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [("MissingType", 6, "type")])
 
     def test_python_module_writes_survive_later_submodule_imports(self):
         consumer = "from schema import Record\ndef read(value: Record): pass"
@@ -3528,6 +3561,61 @@ print(settings.Config["Value"])"""
                 findings, _ = self.scan_targets("python", "source", (), (provider, "Record()"), "")
                 self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                  [("K1", "Record", "ctor")])
+
+    def test_python_typevar_checks_constraints_bounds_and_defaults(self):
+        for module in ("typing", "typing_extensions"):
+            for setup, factory in (
+                (f"from {module} import TypeVar", "TypeVar"),
+                (f"from {module} import TypeVar as make", "make"),
+                (f"import {module}", f"{module}.TypeVar"),
+                (f"import {module} as t", "t.TypeVar"),
+            ):
+                with self.subTest(setup=setup):
+                    code = f'''{setup}
+class Known: pass
+Item = {factory}("ItemName", bound=MissingBound, covariant=Flag)
+Choice = {factory}("ChoiceName", MissingFirst, "MissingSecond")
+Fallback = {factory}("FallbackName", default=MissingDefault)
+Valid = {factory}("ValidName", Known, "Later", default=Known)
+Forward = {factory}("ForwardName", bound="Known", default="MissingForward")
+class Later: pass
+def read(v: Item, x: Choice, y: Fallback) -> Valid: pass'''
+                    findings, _ = self.scan_targets("python", "source", (), (code,), "")
+                    self.assertEqual([(f["kind"], f["name"], f["line"], f["context"]) for f in findings],
+                                     [("K1", "MissingBound", 4, "type"), ("K1", "MissingFirst", 5, "type"),
+                                      ("K1", "MissingSecond", 5, "type"), ("K1", "MissingDefault", 6, "type"),
+                                      ("K1", "MissingForward", 8, "type")])
+
+    def test_python_paramspec_and_typevartuple_check_type_arguments(self):
+        allow = '[language.python.stdlib]\nreason = "Typing module"\nnames = ["typing_extensions"]'
+        for module in ("typing", "typing_extensions"):
+            with self.subTest(module=module):
+                code = f'''import {module} as t
+from {module} import ParamSpec as params, TypeVarTuple as items
+class Known: pass
+Args = params("ArgsName", bound="MissingBound", default=[Known, "MissingParam"])
+Types = items("TypesName", default=t.Unpack[tuple[MissingItem, ...]])
+Valid = t.ParamSpec("ValidName", default=[Known, "Known"])
+More = t.TypeVarTuple("MoreName", default="tuple[Known, ...]")'''
+                findings, _ = self.scan_targets("python", "source", (), (code,), "", allow)
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", name, "type") for name in ("MissingBound", "MissingParam", "MissingItem")])
+
+    def test_python_type_parameter_factories_require_a_typing_binding(self):
+        for setup, factory in (
+            ("", "TypeVar"),
+            ("import other", "other.TypeVar"),
+            ("from other import TypeVar", "TypeVar"),
+            ("from .typing import TypeVar", "TypeVar"),
+            ("from typing import TypeVar as make\nmake = factory", "make"),
+            ("def TypeVar(*args, **kwargs): pass", "TypeVar"),
+            ("import typing as t\nt.TypeVar = factory", "t.TypeVar"),
+            ("import typing as t\nt = other", "t.ParamSpec"),
+            ("import typing_extensions as t\nt.TypeVarTuple = factory", "t.TypeVarTuple"),
+        ):
+            with self.subTest(setup=setup):
+                code = f'{setup}\nItem = {factory}("ItemName", Key, "Choice", bound=Limit, default="Value")'
+                self.assertEqual(check_config._decl_type_uses(code, "python"), [])
 
     def test_python_type_alias_marker_follows_typing_imports(self):
         allow = '[target.source.stdlib]\nreason = "Typing marker"\nnames = ["TypeAlias"]'
