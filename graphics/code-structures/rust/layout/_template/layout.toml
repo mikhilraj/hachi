@@ -71,8 +71,8 @@ Properties:
 - surface: the surface size in physical pixels the slots divide.
 
 Invariants:
-Every ring's geometry and gradient is checked before the first node is written, so a fraction
-outside 0..=1 or fewer than two stops writes nothing; the layout draws no text.
+Every ring must tessellate and have a valid gradient before the first node is written.
+A zero sweep has no contour. A positive sweep that collapses at f32 precision is an error.
 
 Thread Safety: Borrowed plain data, used on the binding's one render thread.
 
@@ -100,9 +100,8 @@ impl<'a> UsageRingsLayout<'a> {
         Self { values, stops, surface }
     }
 
-    /// Writes one ring per value with its percentage anchor then its name anchor. Its geometry and
-    /// gradient is checked before the first node is written, so a fraction outside 0..=1 or fewer
-    /// than two stops writes nothing.
+    /// Writes one ring per value with its percentage anchor then its name anchor. Invalid geometry
+    /// or gradient stops leave the builder unchanged.
     pub fn write(&self, builder: &mut SceneBuilder) -> Result<Vec<LabelAnchor>, CoreError> {
         let count = self.values.len();
         let (inner, outer) = ring_radii(count, self.surface);
@@ -110,6 +109,8 @@ impl<'a> UsageRingsLayout<'a> {
         for (index, fraction) in self.values.iter().enumerate() {
             let centre = ring_centre(index, count, self.surface);
             let path = PathData::ring(centre, inner, outer, *fraction)?;
+            // A positive sweep can round to coincident endpoints. Check before staging any ring.
+            tessellate_path(&path)?;
             let top = [centre[0], centre[1] - outer];
             let bottom = [centre[0], centre[1] + outer];
             let paint = Paint::linear(Gradient::new(self.stops.to_vec(), top, bottom)?);
@@ -139,6 +140,34 @@ fn ring_radii(count: usize, surface: SurfaceSize) -> (f32, f32) {
     let slot = surface.width as f32 / count.max(1) as f32;
     let outer = slot.min(surface.height as f32) / 2.0 * (1.0 - RING_GAP_RATIO);
     (outer * (1.0 - RING_BAND_RATIO), outer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SURFACE: SurfaceSize =
+        SurfaceSize { width: 400, height: 200, rotation: SurfaceRotation::Identity };
+    const STOPS: [(f32, [f32; 4]); 2] = [(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0; 4])];
+
+    #[test]
+    fn a_collapsed_positive_sweep_stages_no_rings() {
+        let mut builder = SceneBuilder::new(Caps::default());
+        let result = UsageRingsLayout::new(&[0.5, 1e-9], &STOPS, SURFACE).write(&mut builder);
+        assert!(matches!(result, Err(CoreError::Geometry { kind: GeometryError::Degenerate, .. })));
+        assert!(builder.build().expect("unchanged builder").roots().is_empty());
+    }
+
+    #[test]
+    fn zero_small_partial_and_full_sweeps_build() {
+        let values = [0.0, 1e-6, 0.5, 1.0];
+        let mut builder = SceneBuilder::new(Caps::default());
+        let anchors = UsageRingsLayout::new(&values, &STOPS, SURFACE)
+            .write(&mut builder)
+            .expect("valid rings");
+        assert_eq!(anchors.len(), 2 * values.len());
+        assert_eq!(builder.build().expect("valid scene").roots().len(), values.len());
+    }
 }
 '''
 
