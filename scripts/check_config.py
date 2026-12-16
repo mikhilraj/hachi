@@ -8425,25 +8425,45 @@ class _DeclTsBindings:
             yield from self.publish(d, i, symbol)
 
 
-# Recognise implicit aliases at column zero using the same shapes in fragments.
-# An ordinary value assignment (`X = 5`, `X = "a"`, `X = SomeClass()`) is not a type.
+# Share the recognised names with the lexical fallback for incomplete fragments.
+_DECL_PYTHON_ALIAS_FACTORIES = ("NewType", "Literal", "Annotated")
+_DECL_PYTHON_GENERICS = (
+    "dict list set tuple frozenset type Union Optional Callable Sequence Mapping Iterable Iterator "
+    "ClassVar Final Awaitable Coroutine Generator AsyncIterator AsyncIterable Type Generic Protocol "
+    "NamedTuple TypedDict Deque DefaultDict Counter OrderedDict ChainMap"
+).split()
+_DECL_PYTHON_TYPE_ARGS = "int str bytes bool float complex object list dict set tuple frozenset type".split()
 _DECL_PYTHON_IMPLICIT_ALIASES = (
-    r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:NewType|Literal|Annotated)\s*[\[(]",
-    r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:"
-    r"dict|list|set|tuple|frozenset|type|Union|Optional|Callable|Sequence|Mapping|"
-    r"Iterable|Iterator|ClassVar|Final|Awaitable|Coroutine|Generator|AsyncIterator|"
-    r"AsyncIterable|Type|Generic|Protocol|NamedTuple|TypedDict|Deque|DefaultDict|"
-    r"Counter|OrderedDict|ChainMap)"
-    r"\s*\[",
-    # A bare capitalised name before `[` is a generic type alias only when the subscript
-    # starts with a type: another capitalised name, a builtin type, `None`, `...` or a
-    # quoted forward reference. `Items = Catalog[0]` and `X = Table["k"]` are value
-    # subscripts, not declarations.
+    rf"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:{'|'.join(_DECL_PYTHON_ALIAS_FACTORIES)})\s*[\[(]",
+    rf"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:{'|'.join(_DECL_PYTHON_GENERICS)})\s*\[",
     r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*"
     r"(?!(?:Literal|Annotated)\s*\[)[A-Z]\w*\s*"
-    r"\[\s*(?:[A-Z]\w*|int|str|bytes|bool|float|complex|object|list|dict|set|tuple|"
-    r"frozenset|type|None\b|\.\.\.|['\"]\s*[A-Z]\w*)",
+    rf"\[\s*(?:[A-Z]\w*|{'|'.join(_DECL_PYTHON_TYPE_ARGS)}|None\b|\.\.\.|['\"]\s*[A-Z]\w*)",
 )
+
+
+def _decl_python_implicit_alias(value):
+    if isinstance(value, ast.Call):
+        return isinstance(value.func, ast.Name) and value.func.id in _DECL_PYTHON_ALIAS_FACTORIES
+    if not isinstance(value, ast.Subscript) or not isinstance(value.value, ast.Name):
+        return False
+    name = value.value.id
+    if name in _DECL_PYTHON_GENERICS or name in _DECL_PYTHON_ALIAS_FACTORIES:
+        return True
+    if not name[0].isupper():
+        return False
+    # A user-defined generic must start with a type argument. Catalog[0]
+    # and Table["k"] are ordinary value lookups.
+    arg = value.slice
+    if isinstance(arg, ast.Tuple) and arg.elts:
+        arg = arg.elts[0]
+    while isinstance(arg, (ast.Subscript, ast.Attribute, ast.BinOp)):
+        arg = arg.left if isinstance(arg, ast.BinOp) else arg.value
+    if isinstance(arg, ast.Name):
+        return arg.id[0].isupper() or arg.id in _DECL_PYTHON_TYPE_ARGS
+    return isinstance(arg, ast.Constant) and (
+        arg.value is None or arg.value is Ellipsis
+        or (isinstance(arg.value, str) and arg.value.lstrip()[:1].isupper()))
 
 
 def _decl_parse(code, lang, *, file="", python=None):
@@ -9929,7 +9949,7 @@ class _DeclPythonScope:
                         and name not in current.type_aliases and name not in source.type_aliases
                         and current.iterables.get(name) is source.iterables.get(name)):
                     continue
-                changed.add(name)
+                changed.add((name, current))
                 target = self.effect_target(owner)
                 target.set_binding(name, position, present, origin)
                 if name in source.functions:
@@ -9984,10 +10004,11 @@ class _DeclPythonUses(ast.NodeVisitor):
         visitor = cls(allowed)
         visitor.resolve(tree.body)
         # Keep the inventory and the order check on the same module aliases.
-        cleaned = _decl_clean(code, "python")
-        for pattern in _DECL_PYTHON_IMPLICIT_ALIASES:
-            for match in re.finditer(pattern, cleaned):
-                visitor.declarations.append(_DeclType(match.group("name"), "type", "python", ""))
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and _decl_python_implicit_alias(node.value):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        visitor.declare(target.id, "type")
         return visitor
 
     def __init__(self, allowed):
@@ -10110,18 +10131,17 @@ class _DeclPythonUses(ast.NodeVisitor):
                 self.pending_generators.discard(gen)
         elif call:
             reads, self.reads = self.reads, caller_reads
-            if inner.effects:
-                # Helpers and comprehensions can read this call's pending writes.
-                # Only reads of the incoming binding constrain post-write reuse.
-                writes = set(inner.effects.values())
-                reads = {(name, source) for name, source in reads if source not in writes}
+            # Reads of this frame's locals or its own pending writes are
+            # private, even when a nested helper performed the lookup.
+            private = {inner, *inner.effects.values()}
+            reads = {(name, source) for name, source in reads if source not in private}
             self.reads.update(reads)
             if inner.effects:
                 stable = state == self.call_state(parent)
                 changed = self.scope.apply_effects(inner, call)
                 # Cache the post-write state for unread names, including
                 # plain collections. Lazy objects have their own execution state.
-                if (not stable or not changed.isdisjoint(name for name, _ in reads)
+                if (not stable or not changed.isdisjoint(reads)
                         or (changed and any(s.functions or s.type_aliases
                                             or any(i.definition or i.node for i in s.iterables.values())
                                             for s in inner.effects.values()))):
@@ -10148,9 +10168,10 @@ class _DeclPythonUses(ast.NodeVisitor):
         scope = self.scope
         lexical = scope.lexical_owner(name, position)
         owner, at = scope.visible_binding(lexical, name, None if self.deferred else position)
-        # Keep the source of a pending write distinct from an earlier read
-        # of the same name, even across nested calls and cache hits.
-        self.reads.add((name, owner if owner is not lexical else None))
+        # Compare reads with writes to the same binding. Iteration targets
+        # never belong to the enclosing suite.
+        if lexical.kind != "comprehension":
+            self.reads.add((name, owner))
         if (name in owner.bindings or name in owner.events or (owner.kind == "def" and name in owner.locals)
                 or (owner is self.module and name in owner.classes)):
             return owner, at
@@ -10178,11 +10199,13 @@ class _DeclPythonUses(ast.NodeVisitor):
             self.uses[position] = (name, context, owner is not None)
 
     def results(self, *, scoped=False):
-        # An unresolved earlier call cannot use a later alias from the inventory.
+        # Deferred annotations have already seen their completed scopes.
+        # An unresolved eager use cannot borrow a later inventory alias.
         aliases = {decl.name for decl in self.declarations if decl.kind == "type"}
         for position, (name, context, unbound) in sorted(self.uses.items()):
             use = (name, position[0] - 1, context)
-            if context in ("ctor", "receiver") and name in aliases and not hasattr(builtins, name):
+            if (context in ("ctor", "receiver", "base", "type", "isinstance")
+                    and name in aliases and not hasattr(builtins, name)):
                 unbound = True
             yield (*use, True) if scoped and unbound else use
 
@@ -10506,13 +10529,16 @@ class _DeclPythonUses(ast.NodeVisitor):
             return not owner or (not owner.origins.get(receiver.id) and receiver.id not in owner.functions)
         if isinstance(receiver, ast.Subscript) and isinstance(receiver.slice, ast.Slice):
             return self.list_receiver(receiver.value, self.named_iterable(receiver.value))
+        if isinstance(receiver, ast.BinOp) and isinstance(receiver.op, (ast.Add, ast.Mult)):
+            return any(self.list_receiver(part, self.named_iterable(part))
+                       for part in (receiver.left, receiver.right))
         if isinstance(receiver, ast.Call):
             func = receiver.func
             if isinstance(func, ast.Attribute) and func.attr == "copy":
                 return self.list_receiver(func.value, self.named_iterable(func.value))
-            if isinstance(func, ast.Subscript):
+            if isinstance(func, ast.Subscript) and isinstance(func.value, ast.Name) and func.value.id == "list":
                 func = func.value
-            return (isinstance(func, ast.Name) and func.id == "list"
+            return (isinstance(func, ast.Name) and func.id in ("list", "sorted")
                     and not self.owner(func.id, (func.lineno, func.col_offset))[0])
         return isinstance(receiver, (ast.List, ast.ListComp, ast.Attribute))
 

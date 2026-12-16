@@ -239,6 +239,24 @@ use()"""
                     self.assert_factory("\n".join(lines), True)
                     self.assertLessEqual(visits.call_count, 30)
 
+    def test_shadowed_collection_reads_reuse_post_write_state(self):
+        visitor = check_config._DeclPythonUses
+        for helper, body, populated in (
+                ("def fill(): items = []; items.append(1)", "items = []; fill()", False),
+                ("def fill(items): items.append(1)", "items = []; fill([])", False),
+                ("", "items = [1]; [x for items in [[1]] for x in items]", True)):
+            with self.subTest(helper=helper, body=body):
+                lines = [helper, f"def leaf(): global items; {body}"]
+                name = "leaf"
+                for index in range(12):
+                    lines.append(f"def step{index}(): {name}(); {name}()")
+                    name = f"step{index}"
+                lines.extend((f"{name}()", "[(Factory := int) for _ in items]"))
+                with mock.patch.object(visitor, "visit_body", autospec=True,
+                                       side_effect=visitor.visit_body) as visits:
+                    self.assert_factory("\n".join(lines), populated)
+                    self.assertLessEqual(visits.call_count, 20)
+
     def test_nested_reads_before_rebinding_still_observe_previous_collection(self):
         for read in ("observe()", "[(Factory := int) for _ in [1] for x in items]"):
             with self.subTest(read=read):
@@ -318,6 +336,18 @@ del Later""", [])
             self.assert_consumption_order(f"items = make_items()\n{receiver}.extend(defer())")
             self.assert_iterations("[]", f"{receiver}.extend([1])", False)
 
+    def test_extend_on_list_operations_consumes_at_the_call(self):
+        for receiver in ("([] + [])", "([] * 2)", "sorted([])", "(2 * [])", "(items + [])",
+                         "((sorted([]) + items) * 2)"):
+            self.assert_consumption_order(f"items = []\n{receiver}.extend(defer())")
+
+    def test_shadowed_sorted_does_not_imply_a_list_receiver(self):
+        self.assert_factory("""class Sink:
+    def extend(self, values): pass
+def sorted(items): return Sink()
+g = ((Factory := int) for _ in [1])
+sorted([]).extend(g)""", False)
+
     def test_extend_on_non_list_expressions_leaves_generators_deferred(self):
         for receiver in ("sink[:]", "sink.copy()", "list[int]()"):
             with self.subTest(receiver=receiver):
@@ -360,6 +390,30 @@ sink = Sink()
                     declaration = f"Record = {alias}"
                     self.assert_findings(f"{prefix}{call}\n{declaration}", [("K1", "Record", context)])
                     self.assert_findings(f"{declaration}\n{prefix}{call}", [])
+
+    def test_eager_type_references_respect_alias_order(self):
+        for use, context in (("class Child(Record): pass", "base"), ("Alias = list[Record]", "type"),
+                             ("isinstance(0, Record)", "isinstance")):
+            for declaration in ("Record = list[int]", "Record: typing.TypeAlias = int"):
+                with self.subTest(use=use, declaration=declaration):
+                    self.assert_findings(f"import typing\n{use}\n{declaration}", [("K1", "Record", context)])
+                    self.assert_findings(f"import typing\n{declaration}\n{use}", [])
+
+    def test_deferred_type_references_can_use_later_aliases(self):
+        for use in ("from __future__ import annotations\ndef read(x: Record): pass", "x: 'Record'"):
+            self.assert_findings(f"{use}\nRecord = list[int]", [])
+        if sys.version_info >= (3, 12):
+            self.assert_findings("type Alias = list[Record]\nRecord = list[int]\nAlias.__value__", [])
+
+    def test_column_zero_keyword_does_not_hide_a_visible_declaration(self):
+        consumer = "Record()\ndef send(**kwargs): pass\nsend(\nRecord=list[int],\n)"
+        findings, _ = self.scan_targets("python", "source", (), ("class Record: pass", consumer), "")
+        self.assertEqual(findings, [])
+
+    def test_column_zero_keyword_does_not_export_an_alias(self):
+        provider = "def send(**kwargs): pass\nsend(\nRecord=list[int],\n)"
+        findings, _ = self.scan_targets("python", "source", (), (provider, "Record()"), "")
+        self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings], [("K1", "Record", "ctor")])
 
     def test_module_type_alias_calls_respect_declaration_order(self):
         cases = [("Record: TypeAlias = int", "Record()", "ctor"), ("Record: Marker = int", "Record()", "ctor")]
