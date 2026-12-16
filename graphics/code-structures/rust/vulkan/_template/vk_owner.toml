@@ -41,8 +41,10 @@ elements = ["module", "struct", "impl", "method", "function", "inline-constant"]
 blueprint = "stack/_blueprints/graphics.md §10.3, §12.2 and §12.3"
 design_rules = [
   ".code-generation-config/stack/graphics/design-rules/vulkan/memory.toml",
+  ".code-generation-config/stack/graphics/design-rules/vulkan/swapchain.toml",
   ".code-generation-config/stack/graphics/design-rules/vulkan/synchronisation.toml",
   ".code-generation-config/stack/graphics/design-rules/vulkan/device-loss.toml",
+  ".code-generation-config/stack/graphics/design-rules/_cross_cutting/no-inline-literals.toml",
 ]
 folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
 cross_target = [
@@ -54,6 +56,15 @@ cross_target = [
 
 [examples]
 output_example = '''
+// graphics/crates/vulkan/infrastructure/src/vk/mod.rs
+pub(crate) type PresentMode = ash::vk::PresentModeKHR;
+
+// graphics/crates/vulkan/infrastructure/src/constants/formats.rs
+use crate::vk::PresentMode;
+
+/// Every presentation surface supports FIFO (swapchain.toml [present]).
+pub(crate) const PRESENT_MODE: PresentMode = PresentMode::FIFO;
+
 // graphics/crates/vulkan/infrastructure/src/vk/swapchain.rs
 /*
 # Swapchain
@@ -63,7 +74,7 @@ scissors turn each frame onto the display's natural orientation so the composito
 
 Properties:
 - device: Arc<DeviceOwner>, shared by every child of this logical device.
-- _surface: Arc<SurfaceOwner>, keeps the target's surface and acquired window alive.
+- surface_owner: Arc<SurfaceOwner>, keeps the target's surface and acquired window alive.
 - loader: swapchain::Device, required for swapchain operations.
 - handle: vk::SwapchainKHR, the required presentation target.
 - waited: whether the owner can be destroyed without another idle wait.
@@ -106,13 +117,14 @@ use std::sync::Arc;
 use ash::khr::swapchain;
 use ash::vk;
 
+use crate::constants::formats::PRESENT_MODE;
 use crate::vk::{device::DeviceOwner, surface::SurfaceOwner, teardown};
 
 type Extent2D = vk::Extent2D;
 
 pub(crate) struct Swapchain {
     device: Arc<DeviceOwner>,
-    _surface: Arc<SurfaceOwner>,
+    surface_owner: Arc<SurfaceOwner>,
     loader: swapchain::Device,
     pub(super) handle: vk::SwapchainKHR,
     waited: bool,
@@ -163,7 +175,7 @@ impl Swapchain {
             image_sharing_mode: vk::SharingMode::EXCLUSIVE,
             pre_transform,
             composite_alpha: support.composite_alpha(),
-            present_mode: vk::PresentModeKHR::FIFO,
+            present_mode: PRESENT_MODE,
             clipped: vk::TRUE,
             old_swapchain: old.unwrap_or(vk::SwapchainKHR::null()),
             ..Default::default()
@@ -175,7 +187,7 @@ impl Swapchain {
         // teardown::swapchain.
         let mut swapchain = Self {
             device: Arc::clone(device),
-            _surface: Arc::clone(surface),
+            surface_owner: Arc::clone(surface),
             loader,
             handle,
             waited: false,
@@ -300,8 +312,10 @@ fn pre_rotation(
 impl Drop for Swapchain {
     fn drop(&mut self) {
         // Retry an unresolved retirement or wait for a target detached by polling.
-        if !self.waited && !teardown::wait_for_teardown(&self.device) {
-            // The shared device owner also keeps the instance and loader alive.
+        let safe = self.waited || teardown::wait_for_teardown(&self.device);
+        // A detached target may hold the last reference to its original surface.
+        teardown::retain_surface_if_needed(&self.surface_owner);
+        if !safe {
             return;
         }
         teardown::swapchain(
@@ -410,7 +424,7 @@ impl NativeWindowHandle {
 pub(crate) struct SurfaceOwner {
     loader: ash::khr::surface::Instance,
     pub(super) handle: vk::SurfaceKHR,
-    window: Arc<dyn Send + std::marker::Sync>,
+    _window: Arc<dyn Send + std::marker::Sync>,
     pub(super) instance: Arc<InstanceOwner>,
 }
 
@@ -429,7 +443,7 @@ impl SurfaceOwner {
         Ok(Arc::new(Self {
             loader,
             handle,
-            window: native.window,
+            _window: native.window,
             instance: Arc::clone(instance),
         }))
     }
@@ -437,7 +451,7 @@ impl SurfaceOwner {
 
 impl Drop for SurfaceOwner {
     fn drop(&mut self) {
-        teardown::surface(&self.instance, &self.loader, self.handle, &self.window);
+        teardown::surface(&self.loader, self.handle);
     }
 }
 
@@ -512,6 +526,15 @@ impl Device {
     }
 }
 
+impl Drop for Device {
+    fn drop(&mut self) {
+        // The renderer drops its children first. Even a parked device can have a surface.
+        if let Some(surface) = &self.surface {
+            teardown::retain_surface_if_needed(surface);
+        }
+    }
+}
+
 impl std::ops::Deref for DeviceOwner {
     type Target = ash::Device;
 
@@ -529,22 +552,21 @@ use std::sync::atomic::Ordering;
 
 use ash::khr::swapchain;
 
+use crate::vk::surface::SurfaceOwner;
+
 pub(super) fn device(device: &ash::Device) {
     // SAFETY: the last owner can drop only after all children retired without retention.
     unsafe { device.destroy_device(None) };
 }
 
-pub(super) fn surface(
-    instance: &InstanceOwner,
-    loader: &ash::khr::surface::Instance,
-    handle: vk::SurfaceKHR,
-    window: &Arc<dyn Send + std::marker::Sync>,
-) {
-    if instance.retain_parents.load(Ordering::Acquire) {
-        // Keep the acquired reference even after the factory releases its own Arc.
-        std::mem::forget(Arc::clone(window));
-        return;
+/// Keep the owner, its acquired window and its instance before the last Arc can drop.
+pub(super) fn retain_surface_if_needed(surface: &Arc<SurfaceOwner>) {
+    if surface.instance.retain_parents.load(Ordering::Acquire) {
+        std::mem::forget(Arc::clone(surface));
     }
+}
+
+pub(super) fn surface(loader: &ash::khr::surface::Instance, handle: vk::SurfaceKHR) {
     // SAFETY: the last swapchain released its reference and the instance and window are live.
     unsafe { loader.destroy_surface(handle, None) };
 }
@@ -1450,6 +1472,9 @@ fn vertex_attributes() -> Result<[vk::VertexInputAttributeDescription; 3], Vulka
 }
 
 // graphics/crates/vulkan/infrastructure/src/vk/debug.rs
+#[cfg(feature = "debug-validation")]
+use crate::vk::teardown;
+
 // ash's debug-utils flag types this file names, gated with their only users, so a release build
 // without debug-validation declares no unused alias.
 #[cfg(feature = "debug-validation")]
@@ -1539,8 +1564,8 @@ pub(crate) fn create_instance_with_validation(
     match DebugMessenger::new(entry, &instance) {
         Ok(messenger) => Ok((instance, Some(messenger))),
         Err(error) => {
-            // SAFETY: nothing was created from the instance yet, so it is destroyed alone.
-            unsafe { instance.destroy_instance(None) };
+            // The unpublished instance has no children.
+            teardown::instance(&instance);
             Err(error)
         }
     }
@@ -1587,11 +1612,12 @@ unsafe extern "system" fn debug_callback(
 
 [quick_check]
 check = """
-Does each RAII owner route destruction through vk/teardown.rs?
+Do RAII owners and debug messenger rollback both route destruction through vk/teardown.rs?
 Does every unsafe block have one SAFETY line?
 Is the destruction order written once?
 Does Drop retry only unresolved waits and leak potentially in-flight handles on non-loss failure?
-Does any unresolved final wait retain the device, surface, acquired window, instance and loader?
+Does an unresolved final wait keep strong references to the device and each SurfaceOwner,
+including its acquired window, instance and loader, even for a detached or parked target?
 Does the plan charge full backing capacities and concurrent growth through the last use fence?
 Do only unbound blocks grow, with each planned binding committed at its checked offset?
 Does a fence or readback failure reach the renderer with its original VulkanError?

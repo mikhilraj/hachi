@@ -115,11 +115,11 @@ Related_tickets: N/A
  * nativeTrimMemory and `close()`, idempotent and refusing a later attach, drives nativeDestroy.
  *
  * Threading:
- * One HandlerThread per session; surfaceDestroyed invalidates its generation under the lock each
- * acquisition holds, then waits outside it until its registration's own generation is released,
- * even after detach() or close() took the registration; close() waits for the one teardown off the
- * render thread and runs it inline on it, so each close(), a re-entrant one too, ends after
- * nativeDestroy.
+ * Each session owns one HandlerThread. surfaceDestroyed invalidates its generation under the
+ * acquisition lock, then waits outside it for native retirement (release or safe retention of the
+ * surface and window), even if detach() or close() removed the registration. close() waits for
+ * teardown off the render thread and runs it inline on that thread. Every close(), including a
+ * re-entrant call, returns after nativeDestroy.
  *
  * Created_on: 28th-Oct-2026
  * Created_by: Rusty
@@ -173,9 +173,8 @@ internal class DefaultGraphicsSession(
     private var started: Boolean = false
     private var frameArmed: Boolean = false
     private var surfaceAttached: Boolean = false
-    // The surface generation the render thread acquired natively and has not released yet, 0 for
-    // none. A release posted for an outgoing surface names its generation, so one that runs after
-    // a newer surface was acquired (a detach racing the next attach) leaves that surface alone.
+    // The generation attached on the render thread, or 0 for none. Each retirement request names
+    // its generation so a delayed detach leaves a newer attachment alone.
     private var attachedGeneration: Int = 0
     // Only a successful, usable resize sets readiness. Loss, release and parking clear it.
     private var renderReady: Boolean = false
@@ -201,10 +200,9 @@ internal class DefaultGraphicsSession(
     // an earlier registration (a detached holder's, or this holder's before a detach and reattach)
     // never takes, resizes or releases the surface of the registration that replaced it.
     private fun callbackFor(owner: SurfaceHolder, number: Int) = object : SurfaceHolder.Callback {
-        // The generation this registration's surfaceCreated started and its own surfaceDestroyed
-        // has not released, 0 for none; guarded by surfaceLock. It outlives the registration, so a
-        // surfaceDestroyed the platform dispatched before detach() or close() took the
-        // registration away still releases that generation and waits for it.
+        // Guarded by surfaceLock. Keep this registration's generation (0 for none) until its
+        // surfaceDestroyed runs, so even a callback dispatched before detach() or close() removed
+        // the registration can wait for native retirement of its own generation.
         private var created: Int = 0
 
         // Called under surfaceLock: this registration is the attached one, and for its holder.
@@ -225,7 +223,7 @@ internal class DefaultGraphicsSession(
                 // A lost generation may already have detached without clearing its last size.
                 surfaceWidth = 0
                 surfaceHeight = 0
-                // An overtaken detach can leave its outgoing surface attached; release it first.
+                // A delayed detach can leave the outgoing surface attached. Retire it first.
                 if (attachedGeneration != 0) releaseSurface(attachedGeneration)
                 if (handle == 0L) return@post
                 val status = acquireSurface(holder, generation) ?: return@post
@@ -252,11 +250,9 @@ internal class DefaultGraphicsSession(
 
         // Transient: the platform took the surface away; the session, its device and its render
         // thread stay alive until the next surfaceCreated or close(). The generation turns invalid
-        // under surfaceLock, so an acquisition either finished before it (and the release below
-        // undoes it) or never starts; the release, of that generation only, is waited for outside
-        // the lock, and none is posted when no surface was created. A callback the platform
-        // dispatched before detach() or close() took its registration away still releases its own
-        // generation and waits for native retirement, including retention on an unresolved wait.
+        // under surfaceLock, so an acquisition either finished before it or never starts. Wait
+        // outside the lock for native retirement of this generation only, even if detach() or
+        // close() removed the registration. Post nothing if no surface was created.
         // A post refused because teardown quit the render thread follows nativeDestroy.
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             val releasedGeneration = synchronized(surfaceLock) {
@@ -381,9 +377,8 @@ internal class DefaultGraphicsSession(
         }
     }
 
-    // Releases only the detached holder's own surface generation: once surfaceLock is released a
-    // next holder may attach and acquire its surface before this release runs, and that surface is
-    // then left alone (releaseSurface). A holder that never created a surface posts nothing.
+    // Retire only the detached holder's generation. If a new holder acquires its surface first,
+    // releaseSurface leaves it alone. A holder that never created a surface posts nothing.
     override fun detach(holder: SurfaceHolder) {
         val releasedGeneration = synchronized(surfaceLock) {
             if (surface !== holder) return
@@ -545,9 +540,9 @@ internal class DefaultGraphicsSession(
         armFrameCallback()
     }
 
-    // Releases the outgoing surface `generation` and the render state it carried, and returns at
-    // once unless that generation is the one acquired: a newer surface acquired first, or none,
-    // is left exactly as it is.
+    // Clear render state and request native retirement only for the attached generation.
+    // Native code releases the surface and window after idle or confirmed device loss and
+    // safely retains them if the wait remains unresolved.
     private fun releaseSurface(generation: Int) {
         if (attachedGeneration != generation) return
         attachedGeneration = 0
@@ -609,8 +604,8 @@ internal class DefaultGraphicsSession(
         attachSurface(generation)
     }
 
-    // A lost surface keeps the device: the stale surface is destroyed and the holder's still-valid
-    // one is rebuilt on the render thread, resized and re-armed.
+    // Surface recovery keeps the device. The render thread retires the stale surface before
+    // rebuilding, resizing and re-arming the holder's still-valid one.
     private fun queueSurfaceRecovery(generation: Int) {
         if (generation == 0 || generation != liveSurface || queuedSurfaceGeneration == generation) {
             return
@@ -653,7 +648,7 @@ internal class DefaultGraphicsSession(
     // The one native acquisition of a platform surface: the generation check and
     // nativeSurfaceCreated run under surfaceLock, the lock surfaceDestroyed, detach and close take
     // to invalidate a generation, so an invalidated generation is never acquired and one acquired
-    // first is undone by the release they post and wait for outside the lock. Null when the
+    // first is retired by the request they post and wait for outside the lock. Null when the
     // generation is no longer live; the status is handled by the caller, outside the lock.
     private fun acquireSurface(holder: SurfaceHolder, generation: Int): Int? {
         synchronized(surfaceLock) {
@@ -879,9 +874,9 @@ the reason the process lock selected, for the process and in one assignment of t
 sessions' shared availability, before its status is reported and before any teardown starts?
 Is that status reserved first and reported once by whichever teardown runs, a close() from an
 availability collector included, after nativeDestroy and before the failure queue closes?
-Does every close(), one a collector makes on the render thread included, return after
-nativeDestroy, and does surfaceDestroyed return only after its surface's release, also when
-detach() or close() took its registration away first?
+Does every close(), even from a collector on the render thread, return after nativeDestroy?
+Does surfaceDestroyed wait for native retirement of its generation (release or safe retention),
+even when detach() or close() removed its registration first?
 Is an admitted session live before its native start, and does a fallback cancel a start not run?
 Is one holder attached at a time, with a callback per attach(), and is a callback of an earlier
 registration (a detached holder's, or the same holder's before a reattach) ignored?

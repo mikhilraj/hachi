@@ -41,6 +41,7 @@ blueprint = "stack/_blueprints/graphics.md §13.1"
 design_rules = [
   ".code-generation-config/stack/graphics/design-rules/web/webgpu-renderer.toml",
   ".code-generation-config/stack/graphics/design-rules/core/render-contract.toml",
+  ".code-generation-config/stack/graphics/design-rules/_cross_cutting/no-inline-literals.toml",
 ]
 folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
 cross_target = [
@@ -337,11 +338,33 @@ Review_date: N/A
 Domain_expert: Product Owner
 Related_tickets: N/A
 */
+// graphics/crates/webgpu/infrastructure/src/constants/formats.rs
+type GpuCanvasAlphaMode = web_sys::GpuCanvasAlphaMode;
+type GpuTextureFormat = web_sys::GpuTextureFormat;
+
+/// Preferred canvas formats and their matching sRGB attachment views (graphics.md §13.1).
+const CANVAS_FORMATS: [(GpuTextureFormat, GpuTextureFormat); 2] = [
+    (GpuTextureFormat::Bgra8unorm, GpuTextureFormat::Bgra8unormSrgb),
+    (GpuTextureFormat::Rgba8unorm, GpuTextureFormat::Rgba8unormSrgb),
+];
+
+/// The canvas receives premultiplied colours (graphics.md §10.3, §13.1).
+pub(crate) const CANVAS_ALPHA_MODE: GpuCanvasAlphaMode = GpuCanvasAlphaMode::Premultiplied;
+
+/// TextureChange supplies tightly packed RGBA8 pixels (design-rules/core/render-contract.toml).
+pub(crate) const UPLOAD_FORMAT: GpuTextureFormat = GpuTextureFormat::Rgba8unorm;
+
+/// Only a view compatible with the browser's preferred format can resolve the attachment.
+pub(crate) fn srgb_view_format(preferred: GpuTextureFormat) -> Option<GpuTextureFormat> {
+    CANVAS_FORMATS.into_iter().find_map(|(base, view)| (base == preferred).then_some(view))
+}
+
 // graphics/crates/webgpu/infrastructure/src/render/canvas.rs
+use crate::constants::formats::{CANVAS_ALPHA_MODE, srgb_view_format};
+
 // The web-sys texture types this file names.
 type GpuTextureDescriptor = web_sys::GpuTextureDescriptor;
 type GpuTextureViewDescriptor = web_sys::GpuTextureViewDescriptor;
-type GpuTextureFormat = web_sys::GpuTextureFormat;
 
 /// The colour attachment's sample count: 4x MSAA, resolved in the render pass.
 pub(crate) const MSAA_SAMPLES: u32 = 4;
@@ -387,14 +410,10 @@ impl Canvas {
             .dyn_into::<web_sys::GpuCanvasContext>()
             .map_err(|_| WebGpuError::Canvas)?;
         let preferred = gpu.get_preferred_canvas_format();
-        let (format, name) = if preferred == GpuTextureFormat::Bgra8unorm {
-            (GpuTextureFormat::Bgra8unormSrgb, "bgra8unorm-srgb")
-        } else {
-            (GpuTextureFormat::Rgba8unormSrgb, "rgba8unorm-srgb")
-        };
-        let srgb_view: js_sys::JsString = name.into();
+        let format = srgb_view_format(preferred).ok_or(WebGpuError::Canvas)?;
+        let srgb_view: js_sys::JsString = web_sys::wasm_bindgen::JsValue::from(format).into();
         let config = web_sys::GpuCanvasConfiguration::new(device, preferred);
-        config.set_alpha_mode(web_sys::GpuCanvasAlphaMode::Premultiplied);
+        config.set_alpha_mode(CANVAS_ALPHA_MODE);
         let usage = web_sys::gpu_texture_usage::RENDER_ATTACHMENT
             | web_sys::gpu_texture_usage::COPY_SRC;
         config.set_usage(usage);
@@ -771,10 +790,11 @@ fn vertex_attributes() -> Result<[web_sys::GpuVertexAttribute; 3], WebGpuError> 
 }
 
 // graphics/crates/webgpu/infrastructure/src/render/device.rs
+use crate::constants::formats::UPLOAD_FORMAT;
+
 // The web-sys buffer, texture and copy types this file names.
 type GpuBufferDescriptor = web_sys::GpuBufferDescriptor;
 type GpuTextureDescriptor = web_sys::GpuTextureDescriptor;
-type GpuTextureFormat = web_sys::GpuTextureFormat;
 type GpuBufferBinding = web_sys::GpuBufferBinding;
 type GpuBufferMapState = web_sys::GpuBufferMapState;
 type GpuTexelCopyTextureInfo = web_sys::GpuTexelCopyTextureInfo;
@@ -1210,7 +1230,7 @@ impl FrameBuffers {
         let extent: [js_sys::Number; 2] = [change.width.into(), change.height.into()];
         let usage =
             web_sys::gpu_texture_usage::TEXTURE_BINDING | web_sys::gpu_texture_usage::COPY_DST;
-        let descriptor = GpuTextureDescriptor::new(GpuTextureFormat::Rgba8unorm, &extent, usage);
+        let descriptor = GpuTextureDescriptor::new(UPLOAD_FORMAT, &extent, usage);
         let texture = device.create_texture(&descriptor).map_err(|_| WebGpuError::Buffer)?;
         let layout = GpuTexelCopyBufferLayout::new();
         layout.set_bytes_per_row(stride);
