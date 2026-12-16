@@ -52,6 +52,10 @@ cross_target = [
 [examples]
 output_example = '''
 // graphics/crates/vulkan/infrastructure/src/vk/commands.rs
+use std::sync::Arc;
+
+use crate::vk::device::DeviceOwner;
+
 // ash's recording constants this file names.
 type DescriptorType = vk::DescriptorType;
 type IndexType = vk::IndexType;
@@ -66,6 +70,7 @@ type ImageLayout = vk::ImageLayout;
 const UNIFORM_SLOT_BYTES: usize = UNIFORM_BLOCK_BYTES as usize;
 
 pub(crate) struct Layouts {
+    device: Arc<DeviceOwner>,
     pipeline_layouts: Vec<(PipelineKind, vk::PipelineLayout)>,
     descriptor_set_layouts: Vec<(PipelineKind, vk::DescriptorSetLayout)>,
 }
@@ -75,19 +80,24 @@ impl Layouts {
     /// (PipelineKind::bindings in graphics-domain) and the pipeline layout over it, so a set
     /// written from the same table always matches the layout its pipeline was built with; a
     /// failure destroys what was made.
-    pub(crate) fn create(device: &ash::Device) -> Result<Self, VulkanError> {
-        let mut layouts = Self { pipeline_layouts: Vec::new(), descriptor_set_layouts: Vec::new() };
+    pub(crate) fn create(device: &Arc<DeviceOwner>) -> Result<Self, VulkanError> {
+        let mut layouts = Self {
+            device: Arc::clone(device),
+            pipeline_layouts: Vec::new(),
+            descriptor_set_layouts: Vec::new(),
+        };
         for kind in PipelineKind::ALL {
-            if let Err(error) = layouts.create_kind(device, kind) {
+            if let Err(error) = layouts.create_kind(kind) {
                 // These layouts were never published or used by a submission.
-                layouts.release(device);
+                layouts.release();
                 return Err(error);
             }
         }
         Ok(layouts)
     }
 
-    fn create_kind(&mut self, device: &ash::Device, kind: PipelineKind) -> Result<(), VulkanError> {
+    fn create_kind(&mut self, kind: PipelineKind) -> Result<(), VulkanError> {
+        let device = &self.device;
         let stages = match kind {
             PipelineKind::Render(_) => ShaderStageFlags::VERTEX | ShaderStageFlags::FRAGMENT,
             PipelineKind::Compute(_) => ShaderStageFlags::COMPUTE,
@@ -118,17 +128,12 @@ impl Layouts {
         Ok(())
     }
 
-    /// Only release published layouts after idle or confirmed device loss.
-    pub(crate) fn destroy(&mut self, device: &ash::Device) {
-        if teardown::wait_for_teardown(device) {
-            self.release(device);
-        }
-    }
-
-    fn release(&mut self, device: &ash::Device) {
-        let pipeline_layouts: Vec<_> = self.pipeline_layouts.drain(..).map(|(_, l)| l).collect();
-        let set_layouts: Vec<_> = self.descriptor_set_layouts.drain(..).map(|(_, l)| l).collect();
-        teardown::layouts(device, &pipeline_layouts, &set_layouts);
+    fn release(&mut self) {
+        teardown::layouts(
+            &self.device,
+            self.pipeline_layouts.drain(..).map(|(_, layout)| layout),
+            self.descriptor_set_layouts.drain(..).map(|(_, layout)| layout),
+        );
     }
 
     pub(crate) fn pipeline_layout(
@@ -151,6 +156,18 @@ impl Layouts {
             .find(|(entry, _)| *entry == kind)
             .map(|(_, layout)| *layout)
             .ok_or(VulkanError::Pipeline)
+    }
+}
+
+impl Drop for Layouts {
+    fn drop(&mut self) {
+        // Rollback already drained both collections without waiting for unrelated work.
+        if self.pipeline_layouts.is_empty() && self.descriptor_set_layouts.is_empty() {
+            return;
+        }
+        if teardown::wait_for_teardown(&self.device) {
+            self.release();
+        }
     }
 }
 
@@ -656,12 +673,20 @@ impl PreparedWork<'_> {
 }
 
 pub(crate) struct CommandRecorder {
-    device: std::sync::Arc<ash::Device>,
+    device: Arc<DeviceOwner>,
     pub(crate) pipelines: Pipelines,
     layouts: Layouts,
 }
 
 impl CommandRecorder {
+    pub(crate) fn new(device: &Arc<DeviceOwner>) -> Result<Self, VulkanError> {
+        Ok(Self {
+            device: Arc::clone(device),
+            pipelines: Pipelines::default(),
+            layouts: Layouts::create(device)?,
+        })
+    }
+
     /// Resolve first-use kinds through the cache outside render. The cache returns a live
     /// handle only after successful creation. A failed lookup never publishes a partial index.
     pub(crate) fn prospective_pipelines(
@@ -1358,6 +1383,7 @@ Does every binding and zero-fill cover the declared bytes, never vk::WHOLE_SIZE?
 Does a job of no workgroups record only its zero-fills, then their TRANSFER_WRITE barrier?
 Is every barrier derived from both jobs' reads/writes in commands.rs, WAW, WAR and fills included,
 with SHADER_READ and SHADER_WRITE before a later read-write binding?
+After idle or loss, do published pipelines drop before both layout collections exactly once?
 Are pipelines and both layouts resolved during upload and rechecked before acquisition?
 Does the frame-entry barrier precede retained-buffer transfers, even on upload-only frames?
 Is each overlap copied before patching the replacement, with visibility to later consumers?

@@ -62,7 +62,8 @@ Owns the presentation target, image views and render-finished semaphores. The cl
 scissors turn each frame onto the display's natural orientation so the compositor makes no turn.
 
 Properties:
-- device: Arc<ash::Device>, required for creating and destroying child objects.
+- device: Arc<DeviceOwner>, shared by every child of this logical device.
+- _surface: Arc<SurfaceOwner>, keeps the target's surface and acquired window alive.
 - loader: swapchain::Device, required for swapchain operations.
 - handle: vk::SwapchainKHR, the required presentation target.
 - waited: whether the owner can be destroyed without another idle wait.
@@ -82,9 +83,9 @@ The swapchain is used only on the renderer's one render thread.
 
 Lifetime & Teardown:
 After vkDeviceWaitIdle succeeds or reports ERROR_DEVICE_LOST, vk/teardown.rs destroys the views
-and semaphores before the swapchain, then the surface. On any other final wait failure, leak the
-potentially in-flight handles. The acquire timeout bounds normal image acquisition only.
-Device-idle waits for recovery, recreation or teardown may take longer.
+and semaphores before the swapchain. On any other final wait failure, retain the target,
+device, surface, acquired window, instance and loader. The acquire timeout bounds only normal
+image acquisition. Device-idle waits for recovery, recreation or teardown may take longer.
 
 GPU Synchronisation:
 - the per-image render_finished semaphores, waited by present
@@ -105,14 +106,15 @@ use std::sync::Arc;
 use ash::khr::swapchain;
 use ash::vk;
 
-use crate::vk::teardown;
+use crate::vk::{device::DeviceOwner, surface::SurfaceOwner, teardown};
 
 type Extent2D = vk::Extent2D;
 
 pub(crate) struct Swapchain {
-    device: Arc<ash::Device>,
+    device: Arc<DeviceOwner>,
+    _surface: Arc<SurfaceOwner>,
     loader: swapchain::Device,
-    handle: vk::SwapchainKHR,
+    pub(super) handle: vk::SwapchainKHR,
     waited: bool,
     images: Vec<vk::Image>,
     views: Vec<vk::ImageView>,
@@ -126,15 +128,18 @@ impl Swapchain {
     /// Propagate each driver result through VulkanError::from, including failures while
     /// creating the views and semaphores. Only ERROR_DEVICE_LOST signals device loss.
     pub(crate) fn create(
-        device: &Arc<ash::Device>,
+        device: &Arc<DeviceOwner>,
         loader: swapchain::Device,
         physical: vk::PhysicalDevice,
-        surface: &Surface,
+        surface: &Arc<SurfaceOwner>,
         wanted: SurfaceSize,
         old: Option<vk::SwapchainKHR>,
     ) -> Result<Option<Self>, VulkanError> {
         if wanted.width == 0 || wanted.height == 0 {
             return Ok(None);
+        }
+        if !Arc::ptr_eq(&device.instance, &surface.instance) {
+            return Err(VulkanError::Surface);
         }
         let support = surface.query(physical)?;
         let caps = &support.capabilities;
@@ -148,7 +153,7 @@ impl Swapchain {
             image_count = image_count.min(caps.max_image_count);
         }
         let info = vk::SwapchainCreateInfoKHR {
-            surface: surface.handle(),
+            surface: surface.handle,
             min_image_count: image_count,
             image_format: format,
             image_color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
@@ -170,6 +175,7 @@ impl Swapchain {
         // teardown::swapchain.
         let mut swapchain = Self {
             device: Arc::clone(device),
+            _surface: Arc::clone(surface),
             loader,
             handle,
             waited: false,
@@ -295,7 +301,7 @@ impl Drop for Swapchain {
     fn drop(&mut self) {
         // Retry an unresolved retirement or wait for a target detached by polling.
         if !self.waited && !teardown::wait_for_teardown(&self.device) {
-            // Completion is still unknown. Leak the swapchain and all its children together.
+            // The shared device owner also keeps the instance and loader alive.
             return;
         }
         teardown::swapchain(
@@ -384,18 +390,169 @@ mod tests {
 // vulkan-infrastructure.
 // Defined inside src/vk/ (the only folder in vulkan-infrastructure with unsafe) and re-exported by
 // src/lib.rs.
-/// An acquired `ANativeWindow*` the surface is built from; only the composition root makes one.
-pub struct NativeWindowHandle(*mut c_void);
+/// The pointer is used only for surface creation. Its owner moves into SurfaceOwner.
+pub struct NativeWindowHandle {
+    raw: *mut c_void,
+    window: Arc<dyn Send + std::marker::Sync>,
+}
 
 impl NativeWindowHandle {
     /// # Safety
-    /// `raw` is a valid `ANativeWindow*` with an acquired reference that outlives the surface
-    /// built from it.
-    pub unsafe fn from_raw(raw: *mut c_void) -> Self { Self(raw) }
+    /// `raw` must come from the same acquired `ANativeWindow` reference held by `window`.
+    /// The factory passes `window.as_ptr()` and a clone of its Arc<AcquiredWindow>.
+    pub unsafe fn from_raw(raw: *mut c_void, window: Arc<dyn Send + std::marker::Sync>) -> Self {
+        Self { raw, window }
+    }
+}
+
+/// Keep the acquired window through surface destruction or retention. The raw pointer is
+/// used only during creation and never stored in the renderer.
+pub(crate) struct SurfaceOwner {
+    loader: ash::khr::surface::Instance,
+    pub(super) handle: vk::SurfaceKHR,
+    window: Arc<dyn Send + std::marker::Sync>,
+    pub(super) instance: Arc<InstanceOwner>,
+}
+
+impl SurfaceOwner {
+    #[cfg(target_os = "android")]
+    pub(crate) fn create(
+        instance: &Arc<InstanceOwner>,
+        native: NativeWindowHandle,
+    ) -> Result<Arc<Self>, VulkanError> {
+        let loader = ash::khr::surface::Instance::new(&instance.entry, &instance.raw);
+        let android = ash::khr::android_surface::Instance::new(&instance.entry, &instance.raw);
+        let info: vk::AndroidSurfaceCreateInfoKHR<'_> = Default::default();
+        let info = info.window(native.raw.cast());
+        // SAFETY: from_raw ties this pointer to native.window and both extensions are enabled.
+        let handle = unsafe { android.create_android_surface(&info, None) }?;
+        Ok(Arc::new(Self {
+            loader,
+            handle,
+            window: native.window,
+            instance: Arc::clone(instance),
+        }))
+    }
+}
+
+impl Drop for SurfaceOwner {
+    fn drop(&mut self) {
+        teardown::surface(&self.instance, &self.loader, self.handle, &self.window);
+    }
+}
+
+// graphics/crates/vulkan/infrastructure/src/vk/instance.rs
+/// One per session, shared by the device and every surface created on this instance.
+pub(crate) struct InstanceOwner {
+    pub(super) retain_parents: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "debug-validation")]
+    messenger: Option<DebugMessenger>,
+    pub(super) raw: ash::Instance,
+    pub(super) entry: ash::Entry,
+}
+
+impl InstanceOwner {
+    pub(super) fn new(
+        entry: ash::Entry,
+        raw: ash::Instance,
+        #[cfg(feature = "debug-validation")] messenger: Option<DebugMessenger>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            retain_parents: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "debug-validation")]
+            messenger,
+            raw,
+            entry,
+        })
+    }
+}
+
+impl Drop for InstanceOwner {
+    fn drop(&mut self) {
+        #[cfg(feature = "debug-validation")]
+        drop(self.messenger.take());
+        teardown::instance(&self.raw);
+    }
+}
+
+// graphics/crates/vulkan/infrastructure/src/vk/device.rs
+/// The renderer holds the device through the last child, then releases the attached surface.
+/// A detached swapchain has its own reference to the surface it was created against.
+pub(crate) struct Device {
+    pub(super) owner: Arc<DeviceOwner>,
+    surface: Option<Arc<SurfaceOwner>>,
+    physical: vk::PhysicalDevice,
+    caps: RendererCaps,
+}
+
+/// All device children clone this owner, never just the dispatch table.
+pub(crate) struct DeviceOwner {
+    raw: ash::Device,
+    pub(super) instance: Arc<InstanceOwner>,
+}
+
+impl Device {
+    pub(crate) fn caps(&self) -> RendererCaps { self.caps }
+
+    pub(crate) fn create_swapchain(
+        &self,
+        wanted: SurfaceSize,
+        old: Option<&Swapchain>,
+    ) -> Result<Option<Swapchain>, VulkanError> {
+        let surface = self.surface.as_ref().ok_or(VulkanError::Surface)?;
+        let loader = ash::khr::swapchain::Device::new(&self.owner.instance.raw, &self.owner);
+        Swapchain::create(
+            &self.owner,
+            loader,
+            self.physical,
+            surface,
+            wanted,
+            old.map(|target| target.handle),
+        )
+    }
+}
+
+impl std::ops::Deref for DeviceOwner {
+    type Target = ash::Device;
+
+    fn deref(&self) -> &Self::Target { &self.raw }
+}
+
+impl Drop for DeviceOwner {
+    fn drop(&mut self) {
+        teardown::device(&self.raw);
+    }
 }
 
 // graphics/crates/vulkan/infrastructure/src/vk/teardown.rs: the one destroy order of every owner.
+use std::sync::atomic::Ordering;
+
 use ash::khr::swapchain;
+
+pub(super) fn device(device: &ash::Device) {
+    // SAFETY: the last owner can drop only after all children retired without retention.
+    unsafe { device.destroy_device(None) };
+}
+
+pub(super) fn surface(
+    instance: &InstanceOwner,
+    loader: &ash::khr::surface::Instance,
+    handle: vk::SurfaceKHR,
+    window: &Arc<dyn Send + std::marker::Sync>,
+) {
+    if instance.retain_parents.load(Ordering::Acquire) {
+        // Keep the acquired reference even after the factory releases its own Arc.
+        std::mem::forget(Arc::clone(window));
+        return;
+    }
+    // SAFETY: the last swapchain released its reference and the instance and window are live.
+    unsafe { loader.destroy_surface(handle, None) };
+}
+
+pub(super) fn instance(instance: &ash::Instance) {
+    // SAFETY: device, surfaces and any validation messenger are gone, and entry is still live.
+    unsafe { instance.destroy_instance(None) };
+}
 
 pub(super) fn wait_idle(device: &ash::Device) -> Result<(), VulkanError> {
     // SAFETY: the device is live and the render thread exclusively owns its queues.
@@ -406,9 +563,21 @@ pub(super) fn can_destroy(wait: &Result<(), VulkanError>) -> bool {
     matches!(wait, Ok(()) | Err(VulkanError::DeviceLost))
 }
 
-/// A final non-loss error leaves completion unknown. Leak any potentially in-flight handles.
-pub(super) fn wait_for_teardown(device: &ash::Device) -> bool {
-    can_destroy(&wait_idle(device))
+/// Only final waits may retain the hierarchy. Active retirement and rollback stay retryable.
+pub(super) fn wait_for_teardown(device: &Arc<DeviceOwner>) -> bool {
+    let retained = &device.instance.retain_parents;
+    if retained.load(Ordering::Acquire) {
+        return false;
+    }
+    if can_destroy(&wait_idle(device)) {
+        return true;
+    }
+    // Keep one strong owner forever. Neither DeviceOwner nor its InstanceOwner (including
+    // the loader and optional messenger) can then reach Drop, even as Rust drops every field.
+    if !retained.swap(true, Ordering::AcqRel) {
+        std::mem::forget(Arc::clone(device));
+    }
+    false
 }
 
 /// The owner is unpublished, idle or on a confirmed lost device.
@@ -454,14 +623,14 @@ pub(crate) fn shader_module(device: &ash::Device, handle: vk::ShaderModule) {
 
 pub(crate) fn layouts(
     device: &ash::Device,
-    pipeline_layouts: &[vk::PipelineLayout],
-    set_layouts: &[vk::DescriptorSetLayout],
+    pipeline_layouts: impl Iterator<Item = vk::PipelineLayout>,
+    set_layouts: impl Iterator<Item = vk::DescriptorSetLayout>,
 ) {
-    for &layout in pipeline_layouts {
+    for layout in pipeline_layouts {
         // SAFETY: Layouts releases only unpublished layouts or those cleared by the final wait.
         unsafe { device.destroy_pipeline_layout(layout, None) };
     }
-    for &layout in set_layouts {
+    for layout in set_layouts {
         // SAFETY: every pipeline layout over this set layout was destroyed above.
         unsafe { device.destroy_descriptor_set_layout(layout, None) };
     }
@@ -707,7 +876,7 @@ pub(super) enum ResourceHandle {
 }
 
 pub(super) struct PlannedResource {
-    device: Arc<ash::Device>,
+    device: Arc<DeviceOwner>,
     handle: ResourceHandle,
     class: ResourceClass,
     requirements: vk::MemoryRequirements,
@@ -718,7 +887,7 @@ type ImageTiling = vk::ImageTiling;
 type Extent3D = vk::Extent3D;
 
 impl PlannedResource {
-    fn texture(device: &Arc<ash::Device>, change: &TextureChange) -> Result<Self, VulkanError> {
+    fn texture(device: &Arc<DeviceOwner>, change: &TextureChange) -> Result<Self, VulkanError> {
         let info: vk::ImageCreateInfo<'_> = Default::default();
         let info = info
             .image_type(ImageType::TYPE_2D)
@@ -742,7 +911,7 @@ impl PlannedResource {
     }
 
     fn buffer(
-        device: &Arc<ash::Device>,
+        device: &Arc<DeviceOwner>,
         size: u64,
         usage: vk::BufferUsageFlags,
         class: ResourceClass,
@@ -761,7 +930,7 @@ impl PlannedResource {
         })
     }
 
-    fn held(device: &Arc<ash::Device>, desc: BufferDesc) -> Result<Self, VulkanError> {
+    fn held(device: &Arc<DeviceOwner>, desc: BufferDesc) -> Result<Self, VulkanError> {
         use vk::BufferUsageFlags as Flags;
         // Every held buffer is a possible source of a later size or usage replacement.
         let mut flags = Flags::TRANSFER_DST | Flags::TRANSFER_SRC;
@@ -803,7 +972,7 @@ pub(crate) struct UploadPlan<'a> {
 
 // vk/memory.rs: the allocator's pending queue holds ReadbackBatch in submission order.
 // ReadbackBuffer owns its allocation, buffer and declared size; bytes() reads the mapped range
-// after invalidating non-coherent memory, and Drop releases the allocation.
+// after invalidating non-coherent memory. Release after completion or a safe final wait.
 struct ReadbackBatch {
     fence: Option<vk::Fence>,
     entries: Vec<StagedReadback>,
@@ -1050,7 +1219,7 @@ impl Blend {
 /// An owned compute or graphics pipeline. A failed preflight drops just the new owners.
 /// The session keeps the published ones until teardown.
 pub struct Pipeline {
-    device: Arc<ash::Device>,
+    device: Arc<DeviceOwner>,
     handle: vk::Pipeline,
     kind: PipelineKind,
 }
@@ -1148,9 +1317,9 @@ impl GraphicsPipelineBuilder {
     /// as its quad's corners, Vertex::point_corners), dynamic viewport and scissor, the sample
     /// count and the premultiplied blend. A missing part, malformed SPIR-V or a failed
     /// vkCreateGraphicsPipelines is an error, never a pipeline.
-    pub fn build(
+    pub(crate) fn build(
         self,
-        device: &Arc<ash::Device>,
+        device: &Arc<DeviceOwner>,
         cache: vk::PipelineCache,
     ) -> Result<Pipeline, VulkanError> {
         let kind = self.kind.ok_or(VulkanError::Pipeline)?;
@@ -1422,6 +1591,7 @@ Does each RAII owner route destruction through vk/teardown.rs?
 Does every unsafe block have one SAFETY line?
 Is the destruction order written once?
 Does Drop retry only unresolved waits and leak potentially in-flight handles on non-loss failure?
+Does any unresolved final wait retain the device, surface, acquired window, instance and loader?
 Does the plan charge full backing capacities and concurrent growth through the last use fence?
 Do only unbound blocks grow, with each planned binding committed at its checked offset?
 Does a fence or readback failure reach the renderer with its original VulkanError?

@@ -55,8 +55,8 @@ android = """\
   body runs inside panic::contain; graphics/android-cdylib/src/jni_onload.rs exports \
   #[unsafe(no_mangle)] JNI_OnLoad (declared as pub mod jni_onload in src/lib.rs per L-148) calling \
   unsafe { on_load(...) } under // SAFETY:, and graphics/android-cdylib/src/factory.rs implements \
-  AndroidSessionPort, holding AcquiredWindow alive alongside VulkanRenderer for the lifetime of \
-  VkSurfaceKHR and calling NativeWindowHandle::from_raw(window.as_ptr()) under a // SAFETY: line"""
+  AndroidSessionPort, sharing the AcquiredWindow with VulkanRenderer by calling \
+  NativeWindowHandle::from_raw(window.as_ptr(), window.clone()) under a // SAFETY: line"""
 
 # ============================================================
 # THE VULKAN OWNER
@@ -67,8 +67,8 @@ public_api = "VulkanRenderer (implementing Renderer), VulkanConfig and NativeWin
 native_window = """\
   NativeWindowHandle::from_raw is the one pub unsafe fn in vulkan-infrastructure (paired with \
   jni_onload::on_load in android-presentation as the workspace's two FFI-handoff pub unsafe fns); \
-  its # Safety doc states the contract: a valid ANativeWindow* with an acquired reference that \
-  outlives the surface built from it"""
+  its # Safety doc requires the pointer and the shared AcquiredWindow owner to refer to the \
+  same live ANativeWindow. The surface holds its own strong reference"""
 raii = """\
   Every Vulkan object (instance, device, queue, surface, swapchain, image views, pipelines, \
   buffers, command pools, descriptors, sync objects) is wrapped in an owner whose Drop follows \
@@ -84,8 +84,9 @@ synchronisation = """\
   Every unsafe call that records or waits on GPU work sits beside its fence or semaphore and is \
   covered by the Vulkan rule of the same name (§5.4, §12.3)"""
 no_manual_drop = """\
-  No mem::forget, no ManuallyDrop and no second destroy path; the owner's Drop is the one \
-  teardown"""
+  No ManuallyDrop or second destroy path. Only vk/teardown.rs may use mem::forget, solely to \
+  retain strong device and window references after an unresolved final wait as required by \
+  synchronisation.toml"""
 
 # ============================================================
 # THE ANDROID BOUNDARY
@@ -108,9 +109,10 @@ window = """\
   non-forgeable RAII AcquiredWindow newtype (constructible only from a live android.view.Surface \
   via ndk::native_window::NativeWindow::from_surface, exposing as_ptr()); AndroidSessionPort (in \
   android-presentation, never graphics-application) passes AcquiredWindow to \
-  graphics/android-cdylib/src/factory.rs, which keeps AcquiredWindow alive alongside \
-  VulkanRenderer for the entire lifetime of VkSurfaceKHR and calls \
-  NativeWindowHandle::from_raw(window.as_ptr()) under a // SAFETY: line"""
+  graphics/android-cdylib/src/factory.rs, which wraps it in Arc and calls \
+  NativeWindowHandle::from_raw(window.as_ptr(), window.clone()) under a // SAFETY: line. Drop \
+  the factory's reference before renderer teardown. The surface keeps its own reference until \
+  destruction or retains it permanently if the final wait remains unresolved"""
 on_load = """\
   android_presentation::exports::jni_onload::on_load(vm: *mut c_void, factory: SessionFactory) -> \
   i32 is the one pub unsafe fn in android-presentation; its # Safety doc requires a valid non-null \
@@ -158,7 +160,7 @@ check = """
 - Is every unsafe block inside vulkan-infrastructure/src/vk/, android-presentation/src/exports/, \
   android-presentation/src/window/ or graphics/android-cdylib/src/ (jni_onload.rs for \
   #[unsafe(no_mangle)] JNI_OnLoad + unsafe { on_load(...) } and factory.rs for \
-  NativeWindowHandle::from_raw(window.as_ptr()) from AcquiredWindow under // SAFETY:)?
+  NativeWindowHandle::from_raw(window.as_ptr(), window.clone()) under // SAFETY:)?
 - Does every unsafe block carry exactly one // SAFETY: line naming the invariant?
 - Are NativeWindowHandle::from_raw (vulkan-infrastructure), jni_onload::on_load \
   (android-presentation), and the single C-ABI entrypoint JNI_OnLoad (android-cdylib) the only pub \
@@ -200,7 +202,7 @@ read_first = [
 ]
 do = [
   "keep unsafe in the owner folder and write one SAFETY line per block",
-  "wrap every GPU object in an RAII owner and destroy it in one teardown order",
+  "use RAII and follow the synchronisation rule for safe destruction or parent retention",
   "run every native body through panic::contain",
 ]
 never = [

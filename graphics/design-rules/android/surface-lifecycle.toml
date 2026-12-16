@@ -21,8 +21,9 @@ DefaultGraphicsSession owns one HandlerThread per session, the render thread. Ev
 nativeApiVersion is called on it; the Rust side holds no thread, no runtime and no lock beyond the
 handle table's. Frames are driven by Choreographer.postFrameCallback on that thread and stop when
 nativeFrame reports idle or parked. Only a usable resize wakes a parked target. surfaceDestroyed
-posts to the render thread and waits on a latch so the window is released before the callback
-returns. The Kotlin side mirrors the table's events one for one.
+posts to the render thread and waits on a latch for native retirement before the callback
+returns. An unresolved wait keeps the acquired window alive under the Vulkan synchronisation rule.
+The Kotlin side mirrors the table's events one for one.
 """
 
 [lifecycle]
@@ -35,11 +36,10 @@ surface_changed = """\
   extent recreates the swapchain with oldSwapchain and the current transform. The session \
   invalidates the engine's surface to force a redraw even at the same size and rotation"""
 surface_destroyed = """\
-  surfaceDestroyed posts nativeSurfaceDestroyed and waits on a latch: vkDeviceWaitIdle, swapchain \
-  and surface destroyed, window released, then the callback returns; one the platform dispatched \
-  before detach() or close() took its registration away still releases the generation its own \
-  registration created and waits, so it returns only after nativeSurfaceDestroyed or after the \
-  teardown's nativeDestroy dropped the window"""
+  surfaceDestroyed posts nativeSurfaceDestroyed and waits on a latch. After idle or confirmed \
+  device loss, destroy the swapchain and surface and release the window. Otherwise keep them \
+  alive. Even a callback dispatched before detach() or close() removed its registration waits \
+  for nativeSurfaceDestroyed or nativeDestroy for its own generation"""
 pause = """\
   lifecycle ON_STOP removes the Choreographer callback; no frames run, and the device and \
   pipelines are kept"""
@@ -62,8 +62,8 @@ attach = """\
   replacement's surface"""
 detach = """\
   a permanent release (GraphicsSurface's AndroidView.onRelease) calls the session's idempotent \
-  close(), which posts nativeDestroy: everything is dropped, the render thread quits and the \
-  pipeline cache is written to cacheDir; a transient surfaceDestroyed releases only the surface"""
+  close(), which posts nativeDestroy. Write the pipeline cache to cacheDir before Vulkan \
+  teardown, then quit the thread. A transient surfaceDestroyed retires only the target"""
 
 [threading]
 one_thread = """\
@@ -163,7 +163,7 @@ check = """
 - Is there exactly one HandlerThread per session, with every native on it?
 - Does parking stop the loop even on applyScene, play or start until a usable resize?
 - Does a deferred loss after Submitted get reported without granting another rebuild?
-- Does surfaceDestroyed wait on a latch until the window is released, also when detach() or
+- Does surfaceDestroyed wait on a latch for release or safe retention, also when detach() or
   close() took its registration away first?
 - Does a pause remove the callback and keep the device?
 - Is close() idempotent, does every off-render caller wait for the teardown, does a re-entrant
@@ -237,7 +237,7 @@ private fun callbackFor(owner: SurfaceHolder, number: Int) = object : SurfaceHol
         // Invalidated under the lock every acquisition holds, before the release is posted: one
         // already holding it finishes first and the release undoes it; no later one starts. A
         // registration detach() or close() took away first still releases its own generation and
-        // waits, so the window is released, or nativeDestroy dropped it, before this returns.
+        // waits for release or safe retention of the window before this returns.
         val releasedGeneration = synchronized(surfaceLock) {
             if (holder !== owner) return
             if (current(holder)) liveSurface = 0
