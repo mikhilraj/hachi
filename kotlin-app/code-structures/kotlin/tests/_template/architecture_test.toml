@@ -526,9 +526,12 @@ internal class SdkAccessTest {
             (name.endsWith("UiState") || name.endsWith("UiEffect") ||
                 name.endsWith("UiEvent") || name.endsWith("UiModel"))
 
-        private val topLevelNames = files.flatMap { it.declarations }
+        private val topLevel = files.flatMap { it.declarations }
             .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedDeclaration>()
-            .mapNotNull { it.fqName?.asString() }.toSet()
+            .groupBy { it.fqName?.asString() }
+
+        private fun visibleTopLevel(name: String, ref: org.jetbrains.kotlin.psi.KtElement) =
+            topLevel[name].orEmpty().any { it.visibleFrom(ref) }
 
         // Both ordinary members and extensions can enter another file's scope by import.
         private val objectMembers =
@@ -548,8 +551,8 @@ internal class SdkAccessTest {
                 paths.map { it.asString() to member }
             }.groupBy({ it.first }, { it.second })
 
-        private fun org.jetbrains.kotlin.psi.KtCallableDeclaration.visibleFrom(
-            ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
+        private fun org.jetbrains.kotlin.psi.KtNamedDeclaration.visibleFrom(
+            ref: org.jetbrains.kotlin.psi.KtElement,
             receiver: String? = null,
         ): Boolean {
             val isProtected = hasModifier(org.jetbrains.kotlin.lexer.KtTokens.PROTECTED_KEYWORD)
@@ -748,7 +751,9 @@ internal class SdkAccessTest {
         ): Sequence<String> = sequence {
             val file = context.containingKtFile
             val first = name.substringBefore('.')
-            fun known(key: String) = key in declarations || key in aliases || key in candidates
+            fun known(key: String) = key in candidates ||
+                (key in declarations || key in aliases) &&
+                (key !in topLevel || visibleTopLevel(key, context))
             val owners = context.parents
                 .filterIsInstance<org.jetbrains.kotlin.psi.KtClassOrObject>()
             for (owner in owners) {
@@ -947,15 +952,16 @@ internal class SdkAccessTest {
         }
 
         private fun competingCall(
-            callee: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
+            callee: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
         ): Boolean {
             val name = callee.getReferencedName()
             val file = callee.containingKtFile
             val pkg = file.packageFqName
             val local = if (pkg.isRoot) name else "$pkg.$name"
-            return local in topLevelNames || topLevelCallables(callee).isNotEmpty() ||
+            return visibleTopLevel(local, callee) || topLevelCallables(callee).isNotEmpty() ||
                 file.importDirectives.any {
-                    it.isAllUnder && "${it.importedFqName}.$name" in callables
+                    it.isAllUnder && callables["${it.importedFqName}.$name"].orEmpty()
+                        .any { member -> member.visibleFrom(callee) }
                 } ||
                 memberCallables(callee, null).any { it.receiverTypeReference != null }
         }
@@ -964,25 +970,30 @@ internal class SdkAccessTest {
             callee: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
             target: String,
         ): Boolean {
+            val receiver = callee.receiver ?: return standardCoroutineImport(callee, target)
+            return callee.getReferencedName() == target.substringAfterLast('.') &&
+                resolvePath(receiver) == target.substringBeforeLast('.') &&
+                typePath(receiver) && topLevelCallables(callee).isEmpty()
+        }
+
+        fun standardCoroutineImport(
+            ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
+            target: String,
+        ): Boolean {
             val pkg = target.substringBeforeLast('.')
             val expected = target.substringAfterLast('.')
-            val name = callee.getReferencedName()
-            val receiver = callee.receiver
-            if (receiver != null) {
-                return name == expected && resolvePath(receiver) == pkg &&
-                    typePath(receiver) && topLevelCallables(callee).isEmpty()
-            }
-            val imports = callee.containingKtFile.importDirectives
+            val name = ref.getReferencedName()
+            val imports = ref.containingKtFile.importDirectives
             val explicit = imports.filter { it.visibleName == name }
             val imported = if (explicit.isNotEmpty()) {
                 explicit.all { it.importedFqName?.asString() == target }
             } else {
                 name == expected && imports.any {
                     it.isAllUnder && it.importedFqName?.asString() == pkg
-                }
+                } && (target !in coroutineStreams || !competingImport(ref, target))
             }
-            return imported && target !in topLevelNames && bindingOf(callee) == null &&
-                !competingCall(callee)
+            return imported && !visibleTopLevel(target, ref) && bindingOf(ref) == null &&
+                !competingCall(ref)
         }
 
         fun standardCall(
@@ -993,7 +1004,7 @@ internal class SdkAccessTest {
             if (competingCall(callee)) return false
             val name = callee.getReferencedName()
             val resolved = resolve(callee, name)
-            if (resolved in topLevelNames) return false
+            if (visibleTopLevel(resolved, callee)) return false
             // A Flow extension imported for the outer pipeline is inapplicable
             // to a list. Its default-imported collection overload remains visible.
             if (pkgName == "kotlin.collections" && name in setOf("map", "mapNotNull", "filter") &&
@@ -1031,6 +1042,8 @@ internal class SdkAccessTest {
             }
             val key = base.memberPath(name)?.let { resolve(this, it) } ?: return null
             if (call != null && key in declarations) {
+                // An unresolved simple name can still name a private class in the root package.
+                if (key in topLevel && !visibleTopLevel(key, this)) return null
                 if (base != null && !typePath(base)) return null
                 if (base == null && !classifierBinding(this, call)) return null
             }
@@ -1572,14 +1585,16 @@ internal class SdkAccessTest {
             val candidate = "$source.$name"
             val owner = declarations[source]
             when {
-                candidate in declarations || candidate in topLevelNames ||
-                    candidate in callables -> true
+                candidate in topLevel -> visibleTopLevel(candidate, value)
+                candidate in declarations || candidate in callables -> true
                 owner != null -> owner.declarations.any { member ->
                     member is org.jetbrains.kotlin.psi.KtNamedDeclaration && member.name == name
                 } || owner.primaryConstructorParameters.any { p ->
                     p.hasValOrVar() && p.name == name
                 }
                 source in standardPackages -> standardType(candidate) != null
+                standard in coroutineStreams && source in coroutinePackages ->
+                    candidate in coroutineStreams
                 else -> files.none { file -> file.packageFqName.asString() == source }
             }
         }
@@ -1788,7 +1803,7 @@ internal class SdkAccessTest {
             call: org.jetbrains.kotlin.psi.KtCallExpression,
         ): Boolean {
             if (!key.startsWith("{project_package}.sdk.kernel.models.types.identifiers.") ||
-                key !in values || key in topLevelNames
+                key !in values || key in topLevel
             ) return false
             val raw = call.valueArguments.singleOrNull() ?: return false
             return raw.getSpreadElement() == null &&
@@ -2879,6 +2894,26 @@ internal class SdkAccessTest {
 
     private enum class StreamInput { FLOW, MUTABLE_STATE, CHANNEL, LIST }
 
+    private val channelFactory = "kotlinx.coroutines.channels.Channel"
+    private val stateFactory = "kotlinx.coroutines.flow.MutableStateFlow"
+    private val coroutineStreams = mapOf(
+        channelFactory to StreamInput.CHANNEL,
+        "kotlinx.coroutines.channels.ReceiveChannel" to StreamInput.CHANNEL,
+        // A send-only channel has a classifier but cannot supply receiveAsFlow.
+        "kotlinx.coroutines.channels.SendChannel" to null,
+        stateFactory to StreamInput.MUTABLE_STATE,
+        "kotlinx.coroutines.flow.Flow" to StreamInput.FLOW,
+        "kotlinx.coroutines.flow.StateFlow" to StreamInput.FLOW,
+        "kotlinx.coroutines.flow.SharedFlow" to StreamInput.FLOW,
+        "kotlinx.coroutines.flow.MutableSharedFlow" to StreamInput.FLOW,
+    )
+    private val coroutinePackages = coroutineStreams.keys.mapTo(mutableSetOf()) {
+        it.substringBeforeLast('.')
+    }
+    private val coroutineClassifiers = coroutineStreams.keys.associateBy {
+        it.substringAfterLast('.')
+    }
+
     // Keep the wrapper and its element together. A transform may emit another
     // collection, and flatMapLatest unwraps exactly one flow.
     private data class ProjectionType(
@@ -2938,21 +2973,21 @@ internal class SdkAccessTest {
                 names.zip(arguments).toMap(), expanding + alias)
             return annotated(expanded)
         }
-        val name = types.canonical(types.resolve(type))
+        val resolved = types.resolve(type)
+        val ref = type.referenceExpression
+        val wildcard = coroutineClassifiers[resolved]?.takeIf {
+            ref != null && type.qualifier == null && type.referencedName == resolved &&
+                types.standardCoroutineImport(ref, it)
+        }
+        val name = wildcard ?: types.canonical(resolved)
         if (name == "<unbound>") return null
         if (types.declaration(name) != null) {
             return ProjectionType(name, arguments = arguments, nullable = nullable)
         }
         val kind = when (name) {
-            "kotlinx.coroutines.flow.Flow", "kotlinx.coroutines.flow.StateFlow",
-            "kotlinx.coroutines.flow.SharedFlow", "kotlinx.coroutines.flow.MutableSharedFlow" ->
-                StreamInput.FLOW
-            "kotlinx.coroutines.flow.MutableStateFlow" -> StreamInput.MUTABLE_STATE
-            "kotlinx.coroutines.channels.Channel",
-            "kotlinx.coroutines.channels.ReceiveChannel" -> StreamInput.CHANNEL
             "kotlin.collections.List", "kotlinx.collections.immutable.ImmutableList",
             "kotlinx.collections.immutable.PersistentList" -> StreamInput.LIST
-            else -> null
+            else -> coroutineStreams[name]
         }
         return ProjectionType(name, kind, arguments, nullable)
     }
@@ -3109,20 +3144,27 @@ internal class SdkAccessTest {
                 val block = argument?.getArgumentExpression()?.unwrapped()
                 return transform(block as? org.jetbrains.kotlin.psi.KtLambdaExpression)
             }
-            return when (val operation = callee.getReferencedName()) {
-                "MutableStateFlow", "Channel" -> {
-                    val channel = operation == "Channel"
-                    val target = if (channel) "kotlinx.coroutines.channels.Channel"
-                        else "kotlinx.coroutines.flow.MutableStateFlow"
-                    // ViewModel projections also accept unqualified standard calls without imports.
-                    val projection = !forCoverage && receiver == null && bindingOf(callee) == null &&
+            val operation = callee.getReferencedName()
+            val factory = when {
+                types.standardCoroutineCall(callee, channelFactory) -> channelFactory
+                types.standardCoroutineCall(callee, stateFactory) -> stateFactory
+                operation == "Channel" || operation == "MutableStateFlow" -> {
+                    // ViewModel projections also accept unqualified calls without imports.
+                    val target = if (operation == "Channel") channelFactory else stateFactory
+                    if (forCoverage || receiver != null || bindingOf(callee) != null ||
                         call.getParentOfType<org.jetbrains.kotlin.psi.KtClass>(true)
-                            ?.let(::isViewModel) == true &&
-                        types.standardCall(call, target.substringBeforeLast('.'))
-                    if (!projection && !types.standardCoroutineCall(callee, target)) return null
-                    if (channel) ProjectionType(target, StreamInput.CHANNEL, listOf(argument()))
-                    else ProjectionType(target, StreamInput.MUTABLE_STATE, listOf(elements()))
+                            ?.let(::isViewModel) != true ||
+                        !types.standardCall(call, target.substringBeforeLast('.'))
+                    ) return null
+                    target
                 }
+                else -> null
+            }
+            if (factory != null) {
+                val element = if (factory == channelFactory) argument() else elements()
+                return ProjectionType(factory, coroutineStreams[factory], listOf(element))
+            }
+            return when (operation) {
                 "listOf", "persistentListOf" -> list(elements())
                 "flowOf" -> flow(elements())
                 "isEnabled", "planUpdates" -> {
@@ -9338,6 +9380,102 @@ internal class SdkAccessTest {
             expectAllowed(inferred("Network.$call") == null)
             expectAllowed(inferred(call, "import other.$name") == null)
             expectAllowed(inferred(call) == null)
+        }
+    }
+
+    @Test
+    fun `given private factory names then only declarations in the calling file compete`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val line = Char(10)
+        for ((target, args) in listOf(
+            "kotlinx.coroutines.channels.Channel" to "<Int>()",
+            "kotlinx.coroutines.flow.MutableStateFlow" to "(0)",
+        )) {
+            val name = target.substringAfterLast('.')
+            val box = "class Box { infix fun matches(v: $target<Int>): Boolean = true }"
+            val flag = "val flag = Box() matches $name$args"
+            for (other in listOf("fun $name() = Unit", "val $name = 1", "class $name")) {
+                val wildcard = target.substringBeforeLast('.') + ".*"
+                val named = "package example" + line
+                for ((pkg, directive) in listOf(
+                    named to target, named to wildcard, "" to wildcard,
+                )) {
+                    val hidden = parser.createFile("Network.kt", pkg + "private $other")
+                    val visible = parser.createFile("Network.kt", pkg + other)
+                    val header = pkg + "import $directive" + line + box + line
+                    val source = header + "class Holder(var selected: NoticesUiState)" + line +
+                        "fun show(model: NoticesViewModel, other: NoticesUiState) { " +
+                        "val a = Holder(other); a.selected = model.uiState.value; $flag; " +
+                        "val h: Holder; when (flag) { true -> h = a; false -> h = a }; " +
+                        "println(h.selected.items[0]) }"
+                    fun accepts(text: String, support: org.jetbrains.kotlin.psi.KtFile): Boolean {
+                        val tree = parser.createFile("Other.kt", text)
+                        return allowed(file, tree, false, FeatureTypes(listOf(tree, support)))
+                    }
+                    assertFalse(accepts(source, hidden), "$directive / $other")
+                    expectAllowed(accepts(source.replace("[0]", ""), hidden))
+                    expectAllowed(accepts(source, visible), "$directive / $other")
+                    checkBooleanFallthrough(flag, header + "private $other")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `given coroutine factory aliases then direct and stored calls keep stream identity`() {
+        for ((target, args) in listOf(
+            "kotlinx.coroutines.channels.Channel" to "<Int>()",
+            "kotlinx.coroutines.flow.MutableStateFlow" to "(0)",
+        )) {
+            for (alias in listOf("Pipe", "pipe")) {
+                val header = "import $target as $alias" + Char(10)
+                val match = "infix fun $alias<Int>.matches(v: Boolean): Boolean = v"
+                val call = "$alias$args"
+                val flag = "val flag = $call matches c"
+                checkBooleanAssignment(flag, declarations = header + match)
+                checkBooleanAssignment("val x = $call; val flag = x matches c",
+                    declarations = header + match)
+                checkBooleanFallthrough(flag, header + match.replace("Int", "Long"))
+                checkBooleanFallthrough(flag, header + "private val $alias = 1" + Char(10) + match)
+            }
+        }
+    }
+
+    @Test
+    fun `given coroutine wildcards then only unambiguous classifiers match stream types`() {
+        val line = Char(10)
+        val channels = "kotlinx.coroutines.channels"
+        val flow = "kotlinx.coroutines.flow"
+        for ((pkg, names) in listOf(
+            channels to listOf("Channel", "ReceiveChannel", "SendChannel"),
+            flow to listOf(
+                "MutableStateFlow", "StateFlow", "MutableSharedFlow", "SharedFlow", "Flow",
+            ),
+        )) {
+            val header = "import $pkg.*" + line
+            for (name in names) {
+                val type = "$name<Int>"
+                val box = "class Box { infix fun matches(v: $type): Boolean = true }"
+                val flag = "val input: $pkg.$type = source(); val flag = Box() matches input"
+                checkBooleanAssignment(flag, declarations = header + box)
+                checkBooleanFallthrough(flag, header + "class $name<T>" + line + box)
+                checkBooleanFallthrough(flag, header + "import other.*" + line + box)
+            }
+            val name = names.first()
+            val call = if (pkg == channels) "$name<Int>()" else "$name(0)"
+            val box = "class Box { infix fun matches(v: $name<Int>): Boolean = true }"
+            val match = "infix fun $name<Int>.matches(v: Boolean): Boolean = v"
+            for (value in listOf(call, "$pkg.$call")) {
+                checkBooleanAssignment("val flag = Box() matches $value",
+                    declarations = header + box)
+                checkBooleanAssignment("val flag = $value matches c", declarations = header + match)
+            }
+            val flag = "val flag = Box() matches $call"
+            val exact = box.replace("$name<Int>", "$pkg.$name<Int>")
+            val both = "import $channels.*" + line + "import $flow.*" + line
+            checkBooleanAssignment(flag, declarations = both + box)
+            checkBooleanFallthrough(flag, header + "import other.*" + line + exact)
+            checkBooleanFallthrough(flag, header + "fun $name() = Unit" + line + exact)
         }
     }
 
