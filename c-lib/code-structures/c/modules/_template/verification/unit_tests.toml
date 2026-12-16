@@ -29,7 +29,7 @@ one_executable_per_file = true
 main = "int main(void) { if (!expect_state_storage_fits()) { return {C_PREFIX}_TEST_EXIT(); } {C_PREFIX}_RUN(...); return {C_PREFIX}_TEST_EXIT(); }"
 storage_precondition = "main calls expect_state_storage_fits before any test: it asserts state_size() <= TEST_STATE_BYTES and state_align() <= _Alignof({c_prefix}_align_t), and a false answer returns {C_PREFIX}_TEST_EXIT() at once, so the failure is reported and no test copies state_size() bytes into a fixed stack buffer that cannot hold them"
 harness = "the feature's FFI header first (quote include from -I c/src), then the feature's internal header only when a test seeds a state through the two state accessors, then any common/ support header the test itself uses, then \"{c_prefix}_test.h\", then the system headers"
-coverage = "every status path the unit can reach (OK, INVALID_ARGUMENT, UNSUPPORTED, OVERFLOW for a fixed-size result; plus BUFFER_TOO_SMALL via the two-call sizing protocol for functions taking a writable output span) and every bounds refusal, each NULL in its own call beside valid arguments: NULL state, NULL params, NULL out, a NULL sample pointer with a positive count, a zero-length input frame, a short input frame, an enabled sample outside the normalised [-1, 1] or a NaN, an unsupported frame size, an overflowing byte count and a frame index at SIZE_MAX whose checked frame_index + 1 overflows, every refusal leaving each state byte and both result sentinels unchanged; state_reset after a processed frame must leave the block byte-equal to a fresh init and give the fresh result, so a no-op reset fails; state_init(NULL) and state_reset(NULL) are no-ops, not statuses; a non-NULL block state_init never prepared, filled with one byte value that cannot hold the magic, is left byte for byte by state_reset and refused by process with INVALID_ARGUMENT before any write, each in its own test so each magic check is proven on its own"
+coverage = "every status path the unit can reach (OK, INVALID_ARGUMENT, UNSUPPORTED, OVERFLOW for a fixed-size result; plus BUFFER_TOO_SMALL via the two-call sizing protocol for functions taking a writable output span) and every bounds refusal, each NULL in its own call beside valid arguments: NULL state, NULL params, NULL out, a NULL sample pointer with a positive count, a zero-length input frame, a short input frame, an enabled sample below -1, above 1 or a NaN, an unsupported frame size or sample rate, an overflowing byte count and a frame index at SIZE_MAX whose checked frame_index + 1 overflows, every refusal leaving each state byte and both result sentinels unchanged; state_reset after a processed frame must leave the block byte-equal to a fresh init and give the fresh result, so a no-op reset fails; state_init(NULL) and state_reset(NULL) are no-ops, not statuses; a non-NULL block state_init never prepared, filled with one byte value that cannot hold the magic, is left byte for byte by state_reset and refused by process with INVALID_ARGUMENT before any write, each in its own test so each magic check is proven on its own"
 tolerance_rule = "_ASSERT_NEAR_F32 is added to the harness with this template; the tolerance is absolute, written at the call and justified in @par Performance or @par Algorithm; a bit-exact-safe data flow uses exact equality instead"
 synthetic = "every vector is synthetic or produced by a documented script: no recording, no device capture and no user content"
 state_storage = "a local _Alignas({c_prefix}_align_t) uint8_t storage[TEST_STATE_BYTES] buffer over the local alignment union, so the block is aligned without a VLA or union object and one run never shares state"
@@ -50,7 +50,7 @@ not_applicable = "A test file has no runtime data fields; the only file-local re
 
 [functions]
 main = "Checks the storage precondition first and returns {C_PREFIX}_TEST_EXIT() at once when it fails; otherwise runs every static test once with {C_PREFIX}_RUN and returns {C_PREFIX}_TEST_EXIT()."
-tests = "One static function per concern: init, reset after use, reset and process of a block without the magic value, each NULL refusal alone, a zero-length frame, a short span, an out-of-range or NaN sample, an unsupported size, an overflowing count, an overflowing frame index and the near-float result."
+tests = "One static function per concern: init, reset after use, reset and process of a block without the magic value, each NULL refusal alone, a zero-length frame, a short span, an out-of-range or NaN sample, an unsupported size or rate, an overflowing count, an overflowing frame index and the near-float result."
 fill_samples = "A static fixture helper that fills a float array with one constant value."
 init_state = "A static fixture helper that calls the void state_init on the local storage."
 fill_frame = "A static fixture helper that fills one valid 160-sample frame at 8000 Hz and its params; a refusal test then changes one field."
@@ -102,13 +102,13 @@ output_example = '''/**
  *   every state byte and both result sentinels unchanged
  * - process refusals: a NULL state, NULL params, a NULL out and a non-empty sample or pcm span
  *   with a NULL pointer, each alone beside valid arguments, a zero-length input frame and a
- *   short input frame with INVALID_ARGUMENT; an enabled frame of 2.0f samples, or one NaN
- *   sample, outside the normalised [-1, 1] with INVALID_ARGUMENT; a frame size outside the
- *   table with UNSUPPORTED; a length whose byte count would overflow size_t with OVERFLOW; a
- *   state seeded at frame index SIZE_MAX, whose checked frame_index + 1 overflows, with OVERFLOW
- *   (BUFFER_TOO_SMALL is tested via the two-call sizing protocol on functions taking a writable
- *   output span). Every refusal leaves each state byte and both result sentinels (frames 7,
- *   mean_energy 0.5f) unchanged
+ *   short input frame with INVALID_ARGUMENT; an enabled frame of 2.0f or -2.0f samples, or
+ *   one NaN sample, outside the normalised [-1, 1] with INVALID_ARGUMENT; a frame size or
+ *   sample rate outside the table with UNSUPPORTED; a length whose byte count would overflow
+ *   size_t with OVERFLOW; a state seeded at frame index SIZE_MAX, whose checked frame_index + 1
+ *   overflows, with OVERFLOW (BUFFER_TOO_SMALL is tested via the two-call sizing protocol on
+ *   functions taking a writable output span). Every refusal leaves each state byte and both
+ *   result sentinels (frames 7, mean_energy 0.5f) unchanged
  * - process success: one frame of 160 samples at 0.5f yields a mean energy of 0.25f
  *
  * The expected 0.25f is exact in binary. See @par Performance on
@@ -159,6 +159,7 @@ enum {
 };
 
 static const uint32_t test_sample_rate_hz = 8000U;
+static const uint32_t test_unsupported_sample_rate_hz = 16000U;
 
 // Portable maximum-alignment type: the union's alignment is the greatest fundamental alignment,
 // accepted by every C11 compiler including MSVC's C mode.
@@ -339,8 +340,11 @@ static void test_process_out_of_range(void) {
 
     fill_frame(samples, &params);
     init_state(storage);
-    // A 2.0f frame lies outside the normalised [-1, 1]; one NaN sample fails both comparisons.
+    // A 2.0f or -2.0f frame lies outside the normalised [-1, 1]; one NaN sample fails both
+    // comparisons.
     fill_samples(samples, (size_t)TEST_FRAME_SAMPLES, 2.0f);
+    expect_refused_untouched(storage, &params, {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT);
+    fill_samples(samples, (size_t)TEST_FRAME_SAMPLES, -2.0f);
     expect_refused_untouched(storage, &params, {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT);
     fill_samples(samples, (size_t)TEST_FRAME_SAMPLES, 0.5f);
     samples[TEST_FRAME_SAMPLES - 1] = NAN;
@@ -354,6 +358,17 @@ static void test_process_unsupported_frame(void) {
 
     fill_frame(samples, &params);
     params.frame_size = (size_t)TEST_UNSUPPORTED_FRAME_SAMPLES;
+    init_state(storage);
+    expect_refused_untouched(storage, &params, {C_PREFIX}_NATIVE_STATUS_UNSUPPORTED);
+}
+
+static void test_process_unsupported_rate(void) {
+    _Alignas({c_prefix}_align_t) uint8_t storage[TEST_STATE_BYTES];
+    float samples[TEST_FRAME_SAMPLES] = {0.0f};
+    {c_prefix}_native_{feature}_params_t params;
+
+    fill_frame(samples, &params);
+    params.sample_rate_hz = test_unsupported_sample_rate_hz;
     init_state(storage);
     expect_refused_untouched(storage, &params, {C_PREFIX}_NATIVE_STATUS_UNSUPPORTED);
 }
@@ -417,6 +432,7 @@ int main(void) {
     {C_PREFIX}_RUN(test_process_zero_length);
     {C_PREFIX}_RUN(test_process_out_of_range);
     {C_PREFIX}_RUN(test_process_unsupported_frame);
+    {C_PREFIX}_RUN(test_process_unsupported_rate);
     {C_PREFIX}_RUN(test_process_overflow);
     {C_PREFIX}_RUN(test_process_frame_index_overflow);
     {C_PREFIX}_RUN(test_process_ok_near);
@@ -428,7 +444,7 @@ check = """
 ✅ One executable per file, with main calling {C_PREFIX}_RUN and returning {C_PREFIX}_TEST_EXIT()?
 ✅ main checks state_size() and state_align() against the test's storage first and returns {C_PREFIX}_TEST_EXIT() before any test when the block does not fit?
 ✅ The feature FFI header first, then optional common/ support headers, then "{c_prefix}_test.h", then system headers?
-✅ Every status path and bounds refusal covered, including a zero-length frame, OVERFLOW and BUFFER_TOO_SMALL?
+✅ Every status path and bounds refusal covered, including a zero-length frame, a negative below-limit sample, an unsupported frame size and sample rate, OVERFLOW and BUFFER_TOO_SMALL?
 ✅ A block without the magic value is left untouched by state_reset and refused by process, each in its own test?
 ✅ _ASSERT_NEAR_F32 used with the absolute tolerance documented and justified in @par Performance or @par Algorithm?
 ✅ State storage is a local _Alignas({c_prefix}_align_t) byte array, never a VLA, union object or shared between tests?
