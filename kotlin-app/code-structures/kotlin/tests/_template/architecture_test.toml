@@ -2899,7 +2899,15 @@ internal class SdkAccessTest {
     ): org.jetbrains.kotlin.psi.KtFunctionType? {
         // A vararg declares the element type. The parameter itself holds an array.
         if (declaration is org.jetbrains.kotlin.psi.KtParameter && declaration.isVarArg) return null
-        var type = declaration?.typeReference?.typeElement
+        return declaredFunctionType(declaration?.typeReference, types, allowNullable)
+    }
+
+    private fun declaredFunctionType(
+        reference: org.jetbrains.kotlin.psi.KtTypeReference?,
+        types: FeatureTypes?,
+        allowNullable: Boolean = true,
+    ): org.jetbrains.kotlin.psi.KtFunctionType? {
+        var type = reference?.typeElement
         val seen = mutableSetOf<org.jetbrains.kotlin.psi.KtTypeAlias>()
         while (true) {
             if (!allowNullable && type is org.jetbrains.kotlin.psi.KtNullableType) return null
@@ -2922,7 +2930,12 @@ internal class SdkAccessTest {
         val parameters = if (target is org.jetbrains.kotlin.psi.KtFunction) {
             target.valueParameters
         } else functionType(target, types)?.parameters ?: return null
-        return functionType(parameterFor(call, argument, parameters), types)
+        val parameter = parameterFor(call, argument, parameters) ?: return null
+        // Only individual positional arguments take the declared vararg element type.
+        if (parameter.isVarArg && (argument.isNamed() || argument.getSpreadElement() != null ||
+                argument in call.lambdaArguments)
+        ) return null
+        return declaredFunctionType(parameter.typeReference, types)
     }
 
     private fun parameterFor(
@@ -7331,6 +7344,26 @@ internal class SdkAccessTest {
     }
 
     @Test
+    fun `given positional callbacks then only a Factory receiver selects the companion provider`() {
+        for (name in listOf("provideCirculation", "providesAgent")) {
+            val module = "@Module class SdkModule { companion object Factory { " +
+                "@Provides @Singleton fun $name() = $SDK.agent }" + Char(10) +
+                "fun $name() = 3; "
+            for (prefix in listOf("", "vararg ")) {
+                for (use in listOf("$name()", "this.$name()", "::$name", "this::$name")) {
+                    fun source(receiver: String) = module +
+                        "fun visit(${prefix}blocks: ${receiver}() -> Any) = Unit; " +
+                        "fun read() = visit({ $use }) }"
+                    val provider = source("Factory.")
+                    assertFalse(allowed(MODULE, provider), provider)
+                    val helper = source("")
+                    expectAllowed(allowed(MODULE, helper), helper)
+                }
+            }
+        }
+    }
+
+    @Test
     fun `given a companion provider then its qualified calls and references fail`() {
         for (name in listOf("Companion", "Factory")) {
             val suffix = if (name == "Companion") "" else " $name"
@@ -8136,6 +8169,22 @@ internal class SdkAccessTest {
                     "class Host($it) { companion object { $method }" + Char(10) +
                         "fun read() = $name() }"
                 }
+            }
+        }
+    }
+
+    @Test
+    fun `given positional callbacks then a receiver method precedes an outer callback`() {
+        val file = "$MAIN/Labels.kt"
+        for (name in listOf("agent", "account", "diagnostics")) {
+            for (prefix in listOf("", "vararg ")) {
+                val first = if (prefix.isEmpty()) "" else "{ 0 }, "
+                val source = "object Scope { fun $name() = 1 }" + Char(10) +
+                    "class Host(val $name: () -> Int) { " +
+                    "fun visit(${prefix}blocks: Scope.() -> Int) = Unit; " +
+                    "fun read() = visit($first{ $name() }) }"
+                assertFalse(allowed(file, source), source)
+                expectAllowed(allowed(file, source.replace("Scope.()", "()")), source)
             }
         }
     }
@@ -14491,6 +14540,22 @@ internal class SdkAccessTest {
             expectAllowed(allowed(file, source.replace("() ->", "Scope.() ->")), member)
         }
         expectAllowed(allowed(file, owner + "fun bind() { unknown.show = { $read } } }"))
+    }
+
+    @Test
+    fun `given positional callbacks then plain lambdas inherit this and unary lambdas bind it`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        for (prefix in listOf("", "vararg ")) {
+            val visit = "fun visit(${prefix}blocks: () -> Unit) = Unit" + Char(10)
+            val read = visit + "class Owner(val model: NoticesViewModel) { " +
+                "fun show() = visit({ render(this.model.uiState.value.items[0]) }) }"
+            assertFalse(allowed(file, read), read)
+            expectAllowed(allowed(file, read.replace("items[0]", "items")), read)
+            val collect = "suspend fun show(model: NoticesViewModel) { model.effects.collect { " +
+                "visit({ render(it.labels[key]) }) } }"
+            assertFalse(allowed(file, visit + collect), visit)
+            expectAllowed(allowed(file, visit.replace("()", "(Other)") + collect), visit)
+        }
     }
 
     @Test
