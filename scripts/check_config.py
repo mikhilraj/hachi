@@ -8428,6 +8428,7 @@ class _DeclTsBindings:
 # Share the recognised names with the lexical fallback for incomplete fragments.
 _DECL_PYTHON_ALIAS_FACTORIES = ("NewType", "Literal", "Annotated")
 _DECL_PYTHON_BUILTIN_GENERICS = "dict list set tuple frozenset type".split()
+_DECL_PYTHON_STDLIB_GENERICS = {"collections.deque", "collections.defaultdict", "weakref.ref"}
 _DECL_PYTHON_GENERICS = _DECL_PYTHON_BUILTIN_GENERICS + (
     "Dict List Set Tuple FrozenSet Union Optional Callable Sequence Mapping Iterable Iterator "
     "ClassVar Final Awaitable Coroutine Generator AsyncIterator AsyncIterable Type Generic Protocol "
@@ -9941,6 +9942,13 @@ class _DeclPythonScope:
         return changed
 
 
+class _DeclPythonInstance:
+    """An instance shares member lookup with its class, but is a value."""
+
+    def __init__(self, suite):
+        self.suite = suite
+
+
 class _DeclPythonIterable:
     """Aliases share collection mutations and generator consumption."""
 
@@ -10287,7 +10295,8 @@ class _DeclPythonUses(ast.NodeVisitor):
 
     def visit_Import(self, node):
         for item in node.names:
-            self.bind(item.asname or item.name.partition(".")[0], item, item.name)
+            # Keep module imports distinct from the dotted names of imported members.
+            self.bind(item.asname or item.name.partition(".")[0], item, item)
 
     def visit_ImportFrom(self, node):
         module = node.module or ""
@@ -10322,6 +10331,12 @@ class _DeclPythonUses(ast.NodeVisitor):
             self.record(node, node.id, self.context)
 
     def assign(self, targets, value, *, named=False, type_alias=None):
+        # Capture the class suite before evaluating arguments or rebinding its name.
+        specialized = None
+        if isinstance(value, ast.Subscript):
+            owner, key = self.reference_binding(value.value)
+            if owner and isinstance(owner.origins.get(key), _DeclPythonScope):
+                specialized = owner.origins[key]
         result = yield from (self.annotation(value) if type_alias else self.iterable(value))
         scope = self.scope
         if named:
@@ -10330,7 +10345,7 @@ class _DeclPythonUses(ast.NodeVisitor):
             while scope.kind == "comprehension":
                 scope = scope.parent
         alias = self.named_alias(value)
-        origin = type_alias or (self.non_list_origin(value) if not result else None)
+        origin = specialized or type_alias or (self.non_list_origin(value) if not result else None)
         for target in targets:
             if isinstance(target, ast.Name):
                 name = target.id
@@ -10367,27 +10382,62 @@ class _DeclPythonUses(ast.NodeVisitor):
             if owner and name in owner.members and node.attr in owner.members[name].bindings:
                 return owner.members[name], node.attr
             origin = owner.origins.get(name) if owner else None
+            if isinstance(origin, _DeclPythonInstance):
+                return origin.suite, node.attr
             return origin if isinstance(origin, _DeclPythonScope) else None, node.attr
         return None, ""
+
+    def reference_origin(self, node, scope, key):
+        """Resolve qualified imports only when no local member overrides them."""
+        if scope:
+            return scope.origins.get(key)
+        if not isinstance(node, ast.Attribute):
+            return None
+        attrs = []
+        while isinstance(node, ast.Attribute):
+            attrs.append(node.attr)
+            node = node.value
+        owner, name = self.reference_binding(node)
+        module = owner.origins.get(name) if owner else None
+        if isinstance(module, ast.alias):
+            prefix = module.name if module.asname else module.name.partition(".")[0]
+            path = ".".join([prefix, *reversed(attrs)])
+            if path == module.name or module.name.startswith(path + "."):
+                return module
+            return path
+        if isinstance(module, str):
+            return ".".join([module, *reversed(attrs)])
 
     @staticmethod
     def generic_base(node):
         return node.value if isinstance(node, ast.Subscript) else node
 
-    def generic_binding(self, base):
-        """Keep the local binding key separate from the type name it denotes."""
+    def generic_binding(self, base, *, subscript=True):
+        """Return the type name and whether a binding supports quoted arguments."""
         scope, key = self.reference_binding(base)
         if not key:
-            return scope, key, ""
-        origin = scope.origins.get(key) if scope else None
+            return "", False
+        origin = self.reference_origin(base, scope, key)
+        if (isinstance(origin, (ast.alias, _DeclPythonInstance, *_DECL_PYTHON_VALUE_ORIGINS))
+                or (scope and key in scope.iterables)):
+            return "", False
+        if (isinstance(origin, (_DeclPythonScope, ast.Assign, ast.AnnAssign))
+                or (scope and key in scope.type_aliases)):
+            return key, True
+        builtins_allowed = _DECL_PYTHON_BUILTIN_GENERICS if subscript else _DECL_PYTHON_TYPE_ARGS
         if isinstance(origin, str) and "." in origin:
             module, _, target = origin.rpartition(".")
-            if target[:1].isupper() or (module == "builtins" and target in _DECL_PYTHON_TYPE_ARGS):
-                return scope, key, target
+            if target.isupper():
+                return "", False
+            if origin in _DECL_PYTHON_STDLIB_GENERICS:
+                return origin, True
+            if target[:1].isupper() or (module == "builtins" and target in builtins_allowed):
+                return target, True
+            return "", False
         builtin = self.call_target(base)[1]
-        if builtin in _DECL_PYTHON_TYPE_ARGS:
-            return scope, key, builtin
-        return scope, key, key if key[0].isupper() else ""
+        if builtin in builtins_allowed:
+            return builtin, True
+        return (key if key[0].isupper() else ""), False
 
     def implicit_alias(self, value, *, operand=False):
         if isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr):
@@ -10397,17 +10447,14 @@ class _DeclPythonUses(ast.NodeVisitor):
         if isinstance(value, ast.Call):
             return isinstance(value.func, ast.Name) and value.func.id in _DECL_PYTHON_ALIAS_FACTORIES
         base = self.generic_base(value)
-        scope, key, name = self.generic_binding(base)
+        name, declared = self.generic_binding(base, subscript=isinstance(value, ast.Subscript))
         if not name:
-            return False
-        # Inspect the binding before the assignment or any later rebinding.
-        origin = scope.origins.get(key) if scope else None
-        if scope and (key in scope.iterables or isinstance(origin, _DECL_PYTHON_VALUE_ORIGINS)):
             return False
         if not isinstance(value, ast.Subscript):
             return operand
         args = value.slice.elts if isinstance(value.slice, ast.Tuple) else [value.slice]
-        known = name in _DECL_PYTHON_GENERICS or name in _DECL_PYTHON_ALIAS_FACTORIES
+        known = (name in _DECL_PYTHON_GENERICS or name in _DECL_PYTHON_ALIAS_FACTORIES
+                 or name in _DECL_PYTHON_STDLIB_GENERICS)
         # Literal values and Annotated metadata are not forward references.
         if name == "Literal":
             return True
@@ -10423,22 +10470,11 @@ class _DeclPythonUses(ast.NodeVisitor):
                     return False
         if known:
             return True
-        if not name[0].isupper():
-            return False
         arg = args[0] if args else None
         if isinstance(arg, ast.Constant):
             if isinstance(arg.value, str):
                 # A string key alone cannot establish that the base is a generic.
-                if not scope and isinstance(base, ast.Attribute):
-                    # An imported module has no local class suite for its members.
-                    root = base.value
-                    while isinstance(root, ast.Attribute):
-                        root = root.value
-                    owner, key = self.reference_binding(root)
-                    return bool(owner and isinstance(owner.origins.get(key), str))
-                return (isinstance(origin, (_DeclPythonScope, ast.Assign, ast.AnnAssign))
-                        or (isinstance(origin, str) and "." in origin)
-                        or bool(scope and key in scope.type_aliases))
+                return declared
             return arg.value is None or arg.value is Ellipsis
         return self.implicit_alias(arg, operand=True)
 
@@ -10494,7 +10530,8 @@ class _DeclPythonUses(ast.NodeVisitor):
         scope, _ = self.owner(root.id, (root.lineno, root.col_offset))
         origin = scope.origins.get(root.id) if scope else root.id
         if root is not annotation:
-            return origin in ("typing", "typing_extensions") and annotation.attr == "TypeAlias"
+            return (isinstance(origin, ast.alias) and origin.name in ("typing", "typing_extensions")
+                    and annotation.attr == "TypeAlias")
         return origin in ("TypeAlias", "typing.TypeAlias", "typing_extensions.TypeAlias")
 
     def visit_AnnAssign(self, node):
@@ -10543,8 +10580,8 @@ class _DeclPythonUses(ast.NodeVisitor):
         # Generic aliases may also appear on the RHS of plain assignments.
         name = ""
         if not self.context and isinstance(node.ctx, ast.Load):
-            _, _, name = self.generic_binding(node.value)
-        if name[:1].isupper() or name in _DECL_PYTHON_BUILTIN_GENERICS:
+            name, _ = self.generic_binding(node.value)
+        if name:
             yield from self.visit(node.value)
             yield from self.annotation(node.slice)
         else:
@@ -10592,21 +10629,27 @@ class _DeclPythonUses(ast.NodeVisitor):
         # Preserve known non-list receivers through simple aliases and construction.
         if isinstance(value, (ast.Constant, ast.Tuple, ast.Set)):
             return value
-        if (isinstance(value, ast.UnaryOp) and isinstance(value.op, (ast.UAdd, ast.USub, ast.Invert))
-                and isinstance(value.operand, ast.Constant) and isinstance(value.operand.value, (int, float, complex))):
-            return value
+        if isinstance(value, ast.UnaryOp) and isinstance(value.op, (ast.UAdd, ast.USub, ast.Invert)):
+            if isinstance(self.non_list_origin(value.operand), _DECL_PYTHON_VALUE_ORIGINS):
+                return value
+            return None
         if isinstance(value, ast.BinOp):
+            set_operation = isinstance(value.op, (ast.BitAnd, ast.Sub, ast.BitXor, ast.BitOr))
             if all(isinstance(self.non_list_origin(part), _DECL_PYTHON_VALUE_ORIGINS)
-                   or (isinstance(value.op, ast.BitOr) and self.named_iterable(part))
+                   or (set_operation and self.named_iterable(part))
                    for part in (value.left, value.right)):
                 return value
             return None
         base = self.generic_base(value.func) if isinstance(value, ast.Call) else value
         owner, key = self.reference_binding(base)
-        origin = owner.origins.get(key) if owner else None
-        if isinstance(origin, (ast.AST, _DeclPythonScope)):
+        origin = self.reference_origin(base, owner, key)
+        if isinstance(value, ast.Call) and isinstance(origin, _DeclPythonScope):
+            return _DeclPythonInstance(origin)
+        if isinstance(origin, (ast.AST, _DeclPythonScope, _DeclPythonInstance)):
             return origin
         if isinstance(value, (ast.Name, ast.Attribute)):
+            if isinstance(origin, str) and not origin.startswith("builtins."):
+                return origin
             builtin = self.call_target(value)[1]
             if builtin in _DECL_PYTHON_BUILTIN_GENERICS:
                 return "builtins." + builtin
@@ -10624,7 +10667,8 @@ class _DeclPythonUses(ast.NodeVisitor):
         name = root.id
         owner, at = self.owner(name, (root.lineno, root.col_offset))
         if isinstance(base, ast.Attribute):
-            if not owner or not owner.bound(name, at) or owner.origins.get(name) != "builtins":
+            module = owner.origins.get(name) if owner and owner.bound(name, at) else None
+            if not isinstance(module, ast.alias) or module.name != "builtins":
                 return None, None
             name = base.attr
         elif owner and owner.bound(name, at):
@@ -10901,7 +10945,9 @@ class _DeclPythonUses(ast.NodeVisitor):
         if isinstance(callee, ast.Name):
             self.record(callee, callee.id, "ctor")
         elif isinstance(callee, ast.Attribute):
-            base = self.generic_base(callee.value)
+            base = callee.value
+            while isinstance(base, (ast.Attribute, ast.Subscript)):
+                base = base.value
             if isinstance(base, ast.Name):
                 self.record(base, base.id, "receiver")
         if isinstance(func, ast.Attribute):
