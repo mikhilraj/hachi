@@ -530,8 +530,8 @@ internal class SdkAccessTest {
             .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedDeclaration>()
             .groupBy { it.fqName?.asString() }
 
-        private fun visibleTopLevel(name: String, ref: org.jetbrains.kotlin.psi.KtElement) =
-            topLevel[name].orEmpty().any { it.visibleFrom(ref) }
+        private fun competingTopLevel(name: String, ref: org.jetbrains.kotlin.psi.KtElement) =
+            topLevel[name].orEmpty().any { it.visibleFrom(ref) && it.competesAt(ref) }
 
         // Both ordinary members and extensions can enter another file's scope by import.
         private val objectMembers =
@@ -555,12 +555,13 @@ internal class SdkAccessTest {
             ref: org.jetbrains.kotlin.psi.KtElement,
             receiver: String? = null,
         ): Boolean {
+            val owner = getParentOfType<org.jetbrains.kotlin.psi.KtClassOrObject>(true)
+            if (owner != null && !owner.visibleFrom(ref)) return false
             val isProtected = hasModifier(org.jetbrains.kotlin.lexer.KtTokens.PROTECTED_KEYWORD)
             if (!isProtected && !hasModifier(org.jetbrains.kotlin.lexer.KtTokens.PRIVATE_KEYWORD)) {
                 return true
             }
-            val owner = getParentOfType<org.jetbrains.kotlin.psi.KtClassOrObject>(true)
-                ?: return containingKtFile == ref.containingKtFile
+            if (owner == null) return containingKtFile == ref.containingKtFile
             if (owner in ref.parents ||
                 owner is org.jetbrains.kotlin.psi.KtObjectDeclaration && owner.isCompanion() &&
                 owner.parent.parent in ref.parents
@@ -1004,6 +1005,22 @@ internal class SdkAccessTest {
             }
         }
 
+        // A bare call can only use a top-level extension through an implicit receiver.
+        private fun org.jetbrains.kotlin.psi.KtNamedDeclaration.competesAt(
+            ref: org.jetbrains.kotlin.psi.KtElement,
+        ): Boolean {
+            if (this !is org.jetbrains.kotlin.psi.KtCallableDeclaration ||
+                parent !is org.jetbrains.kotlin.psi.KtFile ||
+                ref !is org.jetbrains.kotlin.psi.KtSimpleNameExpression || ref.receiver != null
+            ) return true
+            val receiver = receiverTypeReference ?: return true
+            val expected = userType(receiver)?.let(::resolve)
+            return implicitReceivers(ref).any {
+                expected == null || expected == "<unbound>" || it == "<unbound>" ||
+                    acceptsReceiver(it, expected)
+            }
+        }
+
         private fun competingCall(
             callee: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
         ): Boolean {
@@ -1011,8 +1028,9 @@ internal class SdkAccessTest {
             val file = callee.containingKtFile
             val pkg = file.packageFqName
             val local = if (pkg.isRoot) name else "$pkg.$name"
-            return visibleTopLevel(local, callee) || topLevelCallables(callee).isNotEmpty() ||
-                file.importDirectives.any {
+            return competingTopLevel(local, callee) ||
+                topLevelCallables(callee).any { it.competesAt(callee) } ||
+                callee.receiver != null && file.importDirectives.any {
                     it.isAllUnder && callables["${it.importedFqName}.$name"].orEmpty()
                         .any { member -> member.visibleFrom(callee) }
                 } ||
@@ -1056,7 +1074,8 @@ internal class SdkAccessTest {
         private fun competingCoroutineCall(
             ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
             target: String,
-        ) = visibleTopLevel(target, ref) || bindingOf(ref) != null || competingCall(ref)
+        ) = competingTopLevel(target, ref) || bindingOf(ref)?.competesAt(ref) == true ||
+            competingCall(ref)
 
         // A visible competitor can displace the subject's callable. An unindexed
         // wildcard alone leaves the call unresolved without establishing a rival.
@@ -1097,7 +1116,7 @@ internal class SdkAccessTest {
             if (competingCall(callee)) return false
             val name = callee.getReferencedName()
             val resolved = resolve(callee, name)
-            if (visibleTopLevel(resolved, callee)) return false
+            if (competingTopLevel(resolved, callee)) return false
             // A Flow extension imported for the outer pipeline is inapplicable
             // to a list. Its default-imported collection overload remains visible.
             if (pkgName == "kotlin.collections" && name in setOf("map", "mapNotNull", "filter") &&
@@ -1681,7 +1700,7 @@ internal class SdkAccessTest {
             when {
                 typeOnly && (candidate in topLevel || candidate in declarations ||
                     candidate in aliases || owner != null) -> visibleClassifier(candidate, value)
-                candidate in topLevel -> visibleTopLevel(candidate, value)
+                candidate in topLevel -> competingTopLevel(candidate, value)
                 candidate in declarations || candidate in callables -> true
                 owner != null -> owner.declarations.any { member ->
                     member is org.jetbrains.kotlin.psi.KtNamedDeclaration && member.name == name
@@ -1700,7 +1719,11 @@ internal class SdkAccessTest {
         private fun singletonType(value: org.jetbrains.kotlin.psi.KtExpression): String? {
             if (!typePath(value)) return null
             val key = aliasedReceiver(value) ?: resolvePath(value) ?: return null
-            return when (val owner = declarations[key]) {
+            // An unimported root class can also declare its own companion.
+            val owner = declarations[key]?.takeUnless {
+                key.endsWith(".Companion") && standardType(key, value) != null
+            }
+            return when (owner) {
                 is org.jetbrains.kotlin.psi.KtObjectDeclaration -> key
                 is org.jetbrains.kotlin.psi.KtEnumEntry ->
                     owner.getParentOfType<org.jetbrains.kotlin.psi.KtClass>(true)?.let(::classKey)
@@ -1711,7 +1734,7 @@ internal class SdkAccessTest {
                         resolvePath(value.receiverExpression) in declarations
                     ) return null
                     val standard = if (key == "Unit" || key == "kotlin.Unit") "kotlin.Unit"
-                        else standardType("$base.Companion") ?: return null
+                        else standardType("$base.Companion", value) ?: return null
                     val classifier = standard.removeSuffix(".Companion")
                     standard.takeIf { base == classifier || !competingImport(value, classifier) }
                 }
@@ -1721,7 +1744,7 @@ internal class SdkAccessTest {
 
         private fun standardType(
             type: String,
-            ref: org.jetbrains.kotlin.psi.KtUserType? = null,
+            ref: org.jetbrains.kotlin.psi.KtElement? = null,
         ): String? {
             val first = type.substringBefore('.')
             // A dotted fallback can coincide with an entire out-of-scope root class path.
@@ -9728,11 +9751,16 @@ internal class SdkAccessTest {
         }
     }
 
-    private fun checkImportedBooleanCoverage(support: String, declarations: String, flag: String) {
+    private fun checkImportedBooleanCoverage(
+        support: String,
+        declarations: String,
+        flag: String,
+        pkg: String = "package example",
+    ) {
         val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
         val network = parser.createFile("Network.kt", support)
         val line = Char(10)
-        val start = "package example" + line + declarations + line +
+        val start = pkg + line + declarations + line +
             "class Holder(var selected: NoticesUiState)" + line +
             "fun show(model: NoticesViewModel, other: NoticesUiState) { " +
             "val a = Holder(other); a.selected = model.uiState.value; $flag; "
@@ -9745,6 +9773,91 @@ internal class SdkAccessTest {
         assertFalse(accepts(guarded), start)
         expectAllowed(accepts(guarded, ""), start)
         expectAllowed(accepts("var h = a; when (flag) { true, false -> h = Holder(other) }"), start)
+    }
+
+    @Test
+    fun `given bare factories then only reachable top level extensions compete`() {
+        val line = Char(10)
+        for ((target, args) in listOf(channelFactory to "<Int>()", stateFactory to "(0)")) {
+            val name = target.substringAfterLast('.')
+            val wildcard = target.substringBeforeLast('.') + ".*"
+            val box = "class Box { infix fun matches(v: $target<Int>): Boolean = true }"
+            val flag = "val flag = Box() matches $name$args"
+            for (extension in listOf(
+                "val String.$name: Int get() = 0", "fun String.$name() = Unit",
+            )) {
+                for (directive in listOf(target, wildcard)) {
+                    val header = "import $directive" + line
+                    checkImportedBooleanCoverage("", header + extension + line + box, flag)
+                    checkImportedBooleanCoverage("package auxiliary" + line + extension,
+                        header + "import auxiliary.*" + line + box, flag)
+                    for (receiver in listOf("String", "Int")) {
+                        val tree = parser.createFile("Other.kt", header + extension + line +
+                            "fun $receiver.show() = $name$args")
+                        val call = tree
+                            .collectDescendantsOfType<org.jetbrains.kotlin.psi.KtCallExpression>()
+                            .single()
+                        val types = FeatureTypes(listOf(tree))
+                        val ref = requireNotNull(call.calleeRef)
+                        val standard = types.standardCoroutineCall(ref, target)
+                        expectAllowed(standard == (receiver == "Int"), tree.text)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `given explicit companions then unimported root classes leave constructors visible`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val line = Char(10)
+        for (name in listOf("Boolean", "Int", "String")) {
+            for (root in listOf(
+                "class $name", "private class $name", "class $name { companion object }",
+            )) {
+                val network = parser.createFile("Network.kt", root)
+                val source = "package example" + line +
+                    "class Holder(var selected: NoticesUiState)" + line +
+                    "fun show(model: NoticesViewModel, other: NoticesUiState) { " +
+                    "val Holder = $name.Companion; val h = Holder(other); " +
+                    "h.selected = model.uiState.value; println(h.selected.items[0]) }"
+                fun accepts(text: String): Boolean {
+                    val tree = parser.createFile("Other.kt", text)
+                    return allowed(file, tree, false, FeatureTypes(listOf(tree, network)))
+                }
+                assertFalse(accepts(source), root)
+                expectAllowed(accepts(source.replace("[0]", "")), root)
+                expectAllowed(accepts(source.replace("model.uiState.value", "other")), root)
+                val header = "package example" + line
+                expectAllowed(accepts(source.replace(header, header + "import external.*" + line)))
+                if (root == "class $name") {
+                    expectAllowed(accepts(source.replace(header, header + "import $name" + line)))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `given private enclosing classes then nested types stay in their file`() {
+        val line = Char(10)
+        for (entry in listOf("Map.Entry", "MutableMap.MutableEntry")) {
+            val owner = entry.substringBefore('.')
+            val nested = entry.substringAfter('.')
+            val type = "$entry<Int, Boolean>"
+            val box = "class Box { infix fun matches(v: kotlin.collections.$type): Boolean = true }"
+            val flag = "val input: $type = source(); val flag = Box() matches input"
+            val declaration = "private class $owner { class $nested<K, V> }"
+            for (pkg in listOf("", "package example")) {
+                checkImportedBooleanCoverage(pkg + line + declaration, box, flag, pkg)
+                val tree = parser.createFile("Network.kt",
+                    pkg + line + declaration + line + "val input: $type")
+                val input = tree.declarations.last() as org.jetbrains.kotlin.psi.KtProperty
+                val resolved = declaredType(input.typeReference, FeatureTypes(listOf(tree)))
+                expectAllowed(resolved?.name == if (pkg.isEmpty()) entry else "example.$entry")
+            }
+            checkImportedBooleanCoverage("package auxiliary" + line + declaration,
+                "import auxiliary.*" + line + box, flag)
+        }
     }
 
     @Test
