@@ -4,7 +4,7 @@ use crate::proc;
 use serde_json::json;
 use std::process::Command;
 
-fn git(repo: &Path, args: &[&str], filters: &BTreeSet<&str>) -> Result<String> {
+fn git(repo: &Path, args: &[&str], filters: &BTreeSet<String>) -> Result<String> {
     let mut cmd = Command::new("git");
     proc::clear_git_repo_env(&mut cmd);
     cmd.current_dir(repo)
@@ -115,7 +115,7 @@ fn mixed_revision(
     repo: &Dir,
     mode: ResolutionMode,
     stack_prefix: Option<&str>,
-    filters: &BTreeSet<&str>,
+    filters: &BTreeSet<String>,
 ) -> Result<bool> {
     let mut inputs = vec![
         ".code-generation-config/hachi.toml",
@@ -197,6 +197,92 @@ pub(crate) fn validate_base(base: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn change_list(
+    repo: &Path,
+    base: Option<&str>,
+    untracked: bool,
+) -> Result<(String, String, BTreeSet<String>)> {
+    let empty = BTreeSet::new();
+    let prefix = git(repo, &["rev-parse", "--show-prefix"], &empty)?;
+    let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
+    // Porcelain paths are always relative to the Git root, even with a pathspec.
+    let names = git(
+        repo,
+        &[
+            "config",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|process)$",
+        ],
+        &empty,
+    )?;
+    let filters = names
+        .split_terminator('\0')
+        .filter_map(|s| s.rsplit_once('.').map(|(name, _)| name.to_owned()))
+        .collect::<BTreeSet<_>>();
+    let data = if let Some(name) = base {
+        git(
+            repo,
+            &[
+                "diff",
+                "--name-status",
+                "-z",
+                "--no-relative",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--find-renames",
+                "--ignore-submodules=dirty",
+                &format!("{name}...HEAD"),
+                "--",
+                ".",
+            ],
+            &filters,
+        )?
+    } else {
+        git(
+            repo,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                if untracked { "-uall" } else { "-uno" },
+                "--renames",
+                "--ignore-submodules=dirty",
+                "--",
+                ".",
+            ],
+            &filters,
+        )?
+    };
+    Ok((prefix.into(), data, filters))
+}
+
+// Check the entire change list before any wire limits or ranking are applied.
+pub(super) fn inspect(
+    arch: &ArchGraph,
+    repo: &Path,
+    base: Option<&str>,
+) -> Result<(usize, bool, [u8; 32])> {
+    let (prefix, data, _) = change_list(repo, base, true)?;
+    let changes = parse(&data, &prefix, base.is_some())?;
+    let mut review = review::Review::default();
+    let mut clean = true;
+    for change in &changes {
+        check_cancelled()?;
+        clean &= !matches!(change.status, "AA" | "DD") && !change.status.contains('U');
+        review.add(arch, change.path, change.status.contains('D'));
+        if let Some(old) = change.old_path {
+            review.add(arch, old, change.status.contains('R'));
+        }
+    }
+    Ok((
+        changes.len(),
+        clean && !review.has_errors(arch),
+        Sha256::digest(data).into(),
+    ))
+}
+
 impl GraphCache {
     pub(crate) fn review_diff(
         &self,
@@ -207,60 +293,8 @@ impl GraphCache {
     ) -> Result<String> {
         validate_base(base)?;
         let root = Dir::open(repo)?;
-        let empty = BTreeSet::new();
-        let prefix = git(repo, &["rev-parse", "--show-prefix"], &empty)?;
-        let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
-        // Porcelain paths are always relative to the Git root, even with a pathspec.
-        let names = git(
-            repo,
-            &[
-                "config",
-                "--null",
-                "--name-only",
-                "--get-regexp",
-                r"^filter\..*\.(clean|process)$",
-            ],
-            &empty,
-        )?;
-        let filters = names
-            .split_terminator('\0')
-            .filter_map(|s| s.rsplit_once('.').map(|(name, _)| name))
-            .collect::<BTreeSet<_>>();
-        let data = if let Some(name) = base {
-            git(
-                repo,
-                &[
-                    "diff",
-                    "--name-status",
-                    "-z",
-                    "--no-relative",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--find-renames",
-                    "--ignore-submodules=dirty",
-                    &format!("{name}...HEAD"),
-                    "--",
-                    ".",
-                ],
-                &filters,
-            )?
-        } else {
-            git(
-                repo,
-                &[
-                    "status",
-                    "--porcelain=v1",
-                    "-z",
-                    if untracked { "-uall" } else { "-uno" },
-                    "--renames",
-                    "--ignore-submodules=dirty",
-                    "--",
-                    ".",
-                ],
-                &filters,
-            )?
-        };
-        let changes = parse(&data, prefix, base.is_some())?;
+        let (prefix, data, filters) = change_list(repo, base, untracked)?;
+        let changes = parse(&data, &prefix, base.is_some())?;
         let resolved = Self::resolve(repo)?;
         let arch = self.load(&resolved)?.0;
         let mode = resolved.mode;

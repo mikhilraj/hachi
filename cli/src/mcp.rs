@@ -14,7 +14,10 @@ use crate::graph::{DEFAULT_BYTES, GraphCache, ImpactFilter, MAX_BYTES, MIN_BYTES
 use crate::proc::CancelScope;
 use crate::query;
 
+mod prompts;
 mod resources;
+#[path = "workflow.rs"]
+mod workflow;
 
 /// Most tool calls that may run at once. One more is refused with a JSON-RPC error instead of
 /// starting another thread. A batch that runs tools counts as one slot and executes its members
@@ -79,6 +82,7 @@ const SERVER_NOT_INITIALIZED: i64 = -32002;
 #[derive(Debug, Default)]
 pub struct McpServer {
     graphs: Arc<GraphCache>,
+    workflows: Arc<workflow::Store>,
     offline: bool,
     /// Protocol revision agreed by this session's `initialize`; `None` until the session is
     /// initialized.
@@ -90,6 +94,7 @@ impl McpServer {
         Self {
             offline,
             graphs: Arc::default(),
+            workflows: Arc::default(),
             protocol_version: None,
         }
     }
@@ -143,6 +148,7 @@ impl McpServer {
         Self {
             offline: self.offline,
             graphs: self.graphs.clone(),
+            workflows: self.workflows.clone(),
             protocol_version: self.protocol_version,
         }
     }
@@ -409,6 +415,7 @@ impl McpServer {
                         "protocolVersion": negotiated,
                         "capabilities": {
                             "resources": {},
+                            "prompts": {"listChanged": false},
                             "tools": {
                                 "listChanged": false
                             }
@@ -417,7 +424,7 @@ impl McpServer {
                             "name": "hachi",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. The ten query tools are read-only. hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
+                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. The ten query tools are read-only. Workflow tools keep session state in memory. hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
                     }),
                 ))
             }
@@ -429,6 +436,8 @@ impl McpServer {
             }
             "tools/list"
             | "tools/call"
+            | "prompts/list"
+            | "prompts/get"
             | "resources/templates/list"
             | "resources/list"
             | "resources/read" => {
@@ -445,6 +454,7 @@ impl McpServer {
                 };
                 match method {
                     "tools/call" => self.answer_tool_call(id, params, flag),
+                    "prompts/list" | "prompts/get" => Some(prompts::answer(id, method, params)),
                     "resources/read" => Some(self.read_resource(id, params)),
                     "resources/list" => Some(self.list_resources(id, params)),
                     _ if params.contains_key("cursor") => Some(jsonrpc_error(
@@ -517,7 +527,17 @@ impl McpServer {
 
         // Enforce `additionalProperties: false` advertised in tool schemas.
         for key in args_obj.keys() {
+            if !name.starts_with("hachi_workflow_") && matches!(key.as_str(), "token" | "guide") {
+                continue;
+            }
             if !allowed_keys.contains(&key.as_str()) {
+                if name.starts_with("hachi_workflow_") {
+                    return Err(jsonrpc_error(
+                        id.clone(),
+                        -32602,
+                        "unknown workflow argument",
+                    ));
+                }
                 return Err(self.known_tool_validation_error(
                     id.clone(),
                     format!("tool '{name}' does not accept argument '{key}'"),
@@ -542,7 +562,7 @@ impl McpServer {
             return None;
         }
         let _scope = flag.cloned().map(CancelScope::enter);
-        let outcome = self.dispatch_tool(name, args);
+        let outcome = self.dispatch_guided(name, args);
         if flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
             return None;
         }
@@ -565,7 +585,10 @@ impl McpServer {
                     "content": [{ "type": "text", "text": body.text }],
                     "isError": body.is_error
                 });
-                if self.structured_output() && !body.is_error && graph_fields(name).is_some() {
+                if self.structured_output()
+                    && !body.is_error
+                    && (graph_fields(name).is_some() || name.starts_with("hachi_workflow_"))
+                {
                     // Parse the exact budgeted text so truncation and counters agree.
                     let Ok(value @ Value::Object(_)) = serde_json::from_str(&body.text) else {
                         return Some(jsonrpc_error(id, -32603, "invalid graph result"));
@@ -574,6 +597,7 @@ impl McpServer {
                 }
                 jsonrpc_ok(id, result)
             }
+            Err(ToolCallError::Protocol(msg)) => jsonrpc_error(id, -32602, &msg),
             Err(ToolCallError::InvalidParams(msg)) => self.known_tool_validation_error(id, msg),
             Err(ToolCallError::Internal(msg)) => jsonrpc_error(id, -32603, &msg),
             Err(ToolCallError::ToolError(HachiError::Cancelled)) => return None,
@@ -610,7 +634,7 @@ impl McpServer {
         // `repo_path` selects the repository, so it is used byte-for-byte as given: trimming
         // would silently redirect `consumer ` to its sibling `consumer`. It must be absolute, as
         // advertised: a relative path would resolve against this server's working directory.
-        let repo_key = if graph_fields(name).is_some() {
+        let repo_key = if graph_fields(name).is_some() || name == "hachi_workflow_start" {
             "repo_dir"
         } else {
             "repo_path"
@@ -714,9 +738,23 @@ impl McpServer {
         let invalid = |e: HachiError| ToolCallError::InvalidParams(e.to_string());
         let graph_result =
             |result: Result<String>| result.map(ToolBody::ok).map_err(ToolCallError::ToolError);
-        let offline = self.offline;
+        let offline = self.offline
+            || args.contains_key("token")
+            || args.get("guide") == Some(&Value::Bool(true));
 
         match name {
+            "hachi_workflow_start" => {
+                let cwd;
+                let repo = if args.contains_key(repo_key) {
+                    repo_path()?
+                } else {
+                    cwd = std::env::current_dir()
+                        .map_err(|e| ToolCallError::Internal(e.to_string()))?;
+                    &cwd
+                };
+                self.workflows.start(&self.graphs, args, repo, max_bytes()?)
+            }
+            "hachi_workflow_step" => self.workflows.step(&self.graphs, args, max_bytes()?),
             "hachi_project_context" => {
                 let res = query::project_context(repo_path()?, offline)
                     .map_err(ToolCallError::ToolError)?;
@@ -862,6 +900,7 @@ impl McpServer {
 }
 
 enum ToolCallError {
+    Protocol(String),
     InvalidParams(String),
     Internal(String),
     ToolError(HachiError),
@@ -1874,6 +1913,18 @@ pub fn handle_message(msg: &Value, offline: bool) -> Option<Value> {
 
 fn allowed_keys_for_tool(name: &str) -> Option<&'static [&'static str]> {
     match name {
+        "hachi_workflow_start" => Some(&[
+            "workflow",
+            "scope",
+            "target",
+            "module",
+            "artifact_path",
+            "base_ref",
+            "goal",
+            "repo_dir",
+            "max_bytes",
+        ]),
+        "hachi_workflow_step" => Some(&["token", "event", "inputs", "base_ref", "max_bytes"]),
         "hachi_project_context" => Some(&["repo_path"]),
         "hachi_list_rules" => Some(&[
             "repo_path",
@@ -1981,6 +2032,9 @@ fn graph_fields(name: &str) -> Option<&'static [(&'static str, &'static str, &'s
 }
 
 fn output_schema(name: &str) -> Option<Value> {
+    if name.starts_with("hachi_workflow_") {
+        return Some(workflow::schema());
+    }
     let fields = graph_fields(name)?;
     let mut properties = json!({
         "snapshot_id":{"type":"string","description":"Content identifier for session snapshot resources."},
@@ -1996,11 +2050,12 @@ fn output_schema(name: &str) -> Option<Value> {
         };
         properties[field] = json!({"type":ty,"description":description});
     }
-    let required: Vec<_> = properties.as_object()?.keys().collect();
+    let required: Vec<_> = properties.as_object()?.keys().cloned().collect();
+    properties["guidance"] = workflow::guidance_schema();
     Some(json!({"type":"object","properties":properties,"required":required}))
 }
 
-/// JSON Schema definitions for all eleven MCP tools exposed by `hachi mcp`.
+/// JSON Schema definitions for all thirteen MCP tools exposed by `hachi mcp`.
 ///
 /// `offline` is the server's cache mode: an offline server never contacts a git remote.
 pub fn tool_definitions(offline: bool) -> Value {
@@ -2028,7 +2083,7 @@ pub fn tool_definitions(offline: bool) -> Value {
     let bytes =
         json!({"type":"integer","minimum":MIN_BYTES,"maximum":MAX_BYTES,"default":DEFAULT_BYTES});
     let path = json!({"type":"string","minLength":1,"description":"Nonblank repo-relative file path, without traversal or symlinks."});
-    json!([
+    let mut definitions = json!([
         {
             "name": "hachi_project_context",
             "description": "Return the repository's pinned hachi stack version, resolution mode, active targets from product/product.toml, reading order, and module manifest summary.",
@@ -2259,7 +2314,16 @@ pub fn tool_definitions(offline: bool) -> Value {
                 }
             }
         }
-    ])
+    ]);
+    let tools = definitions.as_array_mut().unwrap();
+    for tool in tools.iter_mut() {
+        let properties = &mut tool["inputSchema"]["properties"];
+        properties["token"] = json!({"type":"string","minLength":1,"description":"Workflow token for this repository."});
+        properties["guide"] =
+            json!({"type":"boolean","description":"Include a suggested workflow start."});
+    }
+    tools.extend(workflow::definitions(&repo, &bytes, &path));
+    definitions
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {

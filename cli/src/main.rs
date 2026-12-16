@@ -101,10 +101,11 @@ enum Command {
 
     /// Start the scoped stdio MCP JSON-RPC 2.0 server.
     ///
-    /// Each of the 11 tools takes its own `repo_path` or `repo_dir`. The server reads no
+    /// Use `repo_path` or `repo_dir` on queries and a token for workflow steps. The server reads no
     /// repository at startup. The offline setting applies to the server's cache mode.
     ///
-    /// Use tools/list to discover tools and resources/templates/list for the read-only
+    /// Use tools/list for the 13 tools, prompts/list for guided workflows and
+    /// resources/templates/list for the read-only
     /// summary, target and contract resources of the last eight graph snapshots.
     Mcp,
 }

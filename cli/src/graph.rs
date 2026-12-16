@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[path = "graph/checks.rs"]
+mod checks;
+pub(crate) use checks::Inspection;
 #[path = "graph/comments.rs"]
 mod comments;
 #[path = "graph/diff.rs"]
@@ -24,6 +27,7 @@ mod review;
 pub(crate) use diff::validate_base;
 pub(crate) use impact::ImpactFilter;
 use output::Output;
+pub(crate) use output::{finish_budget, with_guidance};
 pub(crate) use review::relative;
 
 #[path = "graph/pack.rs"]
@@ -99,7 +103,7 @@ impl GraphCache {
         }
     }
 
-    fn snapshot(&self, repo: &Path) -> Result<Arc<ArchGraph>> {
+    pub(crate) fn snapshot(&self, repo: &Path) -> Result<Arc<ArchGraph>> {
         Ok(self.load(&Self::resolve(repo)?)?.0)
     }
 
@@ -288,6 +292,8 @@ pub(crate) struct ArchGraph {
     index: BTreeMap<String, NodeIndex>,
     scope: ProductScope,
     pub(crate) snapshot_id: String,
+    pub(crate) contract_fingerprint: String,
+    invalid_contracts: bool,
     repo_dir: String,
     app_prefix: Option<String>,
     stack_prefix: Option<String>,
@@ -581,6 +587,8 @@ impl ArchGraph {
                 index: BTreeMap::new(),
                 scope,
                 snapshot_id: String::new(),
+                contract_fingerprint: String::new(),
+                invalid_contracts: false,
                 repo_dir: ctx.resolved.repo_root.to_string_lossy().into_owned(),
                 app_prefix: repo_prefix(&ctx.resolved.repo_root, &ctx.resolved.app_root),
                 stack_prefix: repo_prefix(&repo, &stack),
@@ -702,12 +710,19 @@ impl ArchGraph {
             digest.update([0]);
         }
         digest.update([0]);
+        // Bind the conductor to the same sorted inputs as this snapshot, independently
+        // of ranking, edge serialization, and which results fit a caller's byte budget.
+        let mut inputs = Sha256::new();
         for (path, hash) in builder.fingerprints {
+            inputs.update(path.as_bytes());
+            inputs.update([0]);
+            inputs.update(hash);
             digest.update(path.as_bytes());
             digest.update([0]);
             digest.update(hash);
         }
         digest.update([0]);
+        arch.contract_fingerprint = format!("{:x}", inputs.finalize());
         // Sorted targets and document scans give stable node indices and edge order.
         // Include parallel edges, diagnostic self-edges and ownership payloads.
         for edge in arch.graph.edge_references() {
@@ -927,6 +942,7 @@ impl Builder {
             let parsed = match toml::from_str::<toml::Value>(&text) {
                 Ok(parsed) => parsed,
                 Err(err) => {
+                    self.arch.invalid_contracts |= kind == Kind::Contract;
                     self.warnings.push(
                         &mut self.budget,
                         format!("ignoring {path}: {}", rule_parse_error(&text, &err)),
@@ -1087,6 +1103,7 @@ impl Builder {
                 .or_insert(Some(idx));
             if let Some(id) = declared_id {
                 if let Some(&first) = self.arch.contract_ids.get(id) {
+                    self.arch.invalid_contracts = true;
                     self.warnings.push(
                         &mut self.budget,
                         format!(

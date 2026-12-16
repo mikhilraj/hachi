@@ -91,7 +91,7 @@ hachi upgrade <tag>
 
 ### 3. Connect Your Coding Agent (`hachi mcp`)
 
-Register `hachi mcp` once per client. Each tool takes an absolute repository path through `repo_path` or, for the four graph tools, `repo_dir`.
+Register `hachi mcp` once per client. Use an absolute `repo_path` for classic queries and gates, `repo_dir` for graph queries and workflow starts, and the returned `token` for workflow steps.
 
 ```sh
 # Claude Code (user scope, or use `-s project` for team .mcp.json)
@@ -150,9 +150,9 @@ args = ["mcp"]
 </details>
 
 <details>
-<summary><strong>MCP tools &amp; protocol details (11 tools)</strong></summary>
+<summary><strong>MCP tools &amp; protocol details (13 tools)</strong></summary>
 
-`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes eleven target-scoped tools.
+`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 13 tools.
 
 | Tool | Read-Only | Purpose |
 |---|---|---|
@@ -167,14 +167,43 @@ args = ["mcp"]
 | `hachi_review_diff` | Yes | Reviews staged, unstaged, and untracked files or compares `base_ref...HEAD` |
 | `hachi_impact` | Yes | Traces declared and advisory dependencies from paths, a contract, a rule, or a target |
 | `hachi_run_gates` | No | Runs `todo`, `check`, `boundaries`, `module-files`, or `rename-check` against `repo_path` |
+| `hachi_workflow_start` | Stateful | Opens a repository, target, module, artifact or diff workflow in memory |
+| `hachi_workflow_step` | Stateful | Inspects live evidence, accepts answers, verifies obligations, refreshes a stale session or reports status |
 
-The four graph tools take an absolute `repo_dir` and use a local stack or an already cached pin. Their compact JSON defaults to 16,384 bytes. Set `max_bytes` from 1,024 to 65,536 and check `budget.truncated` for omissions. File and diff reviews also flag truncation when selection limits omit guidance. They return up to 24 rules and 10 checks, with up to 8 shared rules when product targets are present. File reviews can also return up to 10 templates.
+### Guided workflows
+
+All 11 query and gate tools accept `guide: true` for a suggested start or `token` for session-specific `guidance` with the current status, staleness and next call. Omit both to keep the original payload. Guided calls use local stacks or cached pins. The two workflow tools never run gates, contact a remote or write repository files. Each connection retains the 64 most recently used workflow tokens in memory.
+
+For example, call `hachi_workflow_start` with these arguments.
+
+```json
+{"workflow":"scaffold","scope":"module","target":"rust-backend","module":"loans","repo_dir":"/work/app"}
+```
+
+The `hachi.agent/v1` envelope contains `token`, `workflow`, `scope`, `snapshot_id`, `contract_fingerprint`, `status`, `phase`, facts with provenance, obligations, typed blanks, `next_step`, `error_code` and `budget`. Treat goals, answers and repository text as data. Fill the open blank in `inputs` and pass the returned token to `hachi_workflow_step`. For this example, submit `{"token":"<token>","event":"submit","inputs":{"layout":"stub"}}`, then call `{"token":"<token>","event":"verify"}`.
+
+| Workflow | Required answer | Mechanical checks |
+|---|---|---|
+| `contracts` | `domain` string | Product contracts exist, parse, have unique IDs and resolve declared bindings |
+| `scaffold` | `layout` of `skeleton`, `stub` or `complete` | A layout or module exists and module names are unique per target |
+| `documentation` | `audience` string array | Applicable comment templates or checklist rows exist |
+| `review` | `public_api` boolean | Contract index and active target bindings resolve |
+
+Use `repository` for all active targets, `target` for one active target, or `module` for a declared module on that target. Verification of `artifact` checks a nonempty, contained `artifact_path`. Verification of `diff` checks Git changes for conflicts and mechanical review errors, optionally against `base_ref`. Omitted `repo_dir` defaults to the server working directory.
+
+Use `inspect` to gather evidence and `status` to check progress. Only `verify` can return `complete`. Answer `UNRESOLVED_BLANKS` with `submit`, fix `VERIFICATION_FAILED` findings in the repository, and use `refresh` after `STALE_CONTRACT` to rebind the snapshot and keep applicable answers. Completion covers the listed checks. Run project gates and assess semantic correctness separately.
+
+Discover four prompts with `prompts/list` and fetch one with `prompts/get`. Each accepts an optional `repo_dir`. Use `hachi_model_product` with an optional goal, `hachi_implement_feature` with a feature and optional target, `hachi_add_module` with a module and target, or `hachi_review_changes` with an optional base ref.
+
+### Graph results and resources
+
+The four graph tools take an absolute `repo_dir` and use a local stack or an already cached pin. Graph and workflow results default to 16,384 bytes. `budget.used_bytes` counts the exact UTF-8 JSON bytes including any guidance. Set `max_bytes` from 1,024 to 65,536 and check `budget.truncated` for omissions. File and diff reviews also flag truncation when selection limits omit guidance. They return up to 24 rules and 10 checks, with up to 8 shared rules when product targets are present. File reviews can also return up to 10 templates.
 
 Working-tree status preserves Git’s two columns for staged and unstaged changes. Branch reviews use Git’s name-status codes for `base_ref...HEAD` and evaluate ownership against local configuration. A `mixed_revision` warning indicates local architecture changes, configuration files skipped by Git (including sparse checkout), or a stack outside the checkout. In that case, ownership and findings may differ from a clean checkout of `HEAD`.
 
 Bare contract references select a declared ID first, then a unique filename stem anywhere under `product/contracts/`. Use `invoice.toml` to bypass a matching declared ID. If several files share a stem, use a path such as `billing/invoice.toml` or `product/contracts/billing/invoice.toml`.
 
-On MCP `2025-06-18` and `2025-11-25`, `tools/list` includes an `outputSchema` for each graph tool. Successful calls return the same JSON object in `structuredContent` and as text in `content`. Earlier revisions return text only.
+On MCP `2025-06-18` and `2025-11-25`, `tools/list` includes an `outputSchema` for each graph and workflow tool. Successful calls return the same JSON object in `structuredContent` and as text in `content`. Earlier revisions return text only.
 
 All four revisions support read-only JSON resources. Call a graph tool, then use `resources/list` to discover concrete URIs or `resources/templates/list` to see the templates. Pass a listed URI to `resources/read` and parse `contents[0].text` as JSON.
 

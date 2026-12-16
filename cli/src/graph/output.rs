@@ -72,13 +72,63 @@ impl Output {
         self.value["budget"]["returned_rules"] =
             json!(self.value["rules"].as_array().unwrap().len());
     }
-    pub(super) fn finish(mut self) -> String {
-        loop {
-            let text = self.value.to_string();
-            if self.value["budget"]["used_bytes"] == text.len() {
-                return text;
-            }
-            self.value["budget"]["used_bytes"] = json!(text.len());
+    pub(super) fn finish(self) -> String {
+        finish_budget(self.value)
+    }
+}
+
+pub(crate) fn finish_budget(mut value: Value) -> String {
+    loop {
+        let text = value.to_string();
+        if value["budget"]["used_bytes"] == text.len() {
+            return text;
+        }
+        value["budget"]["used_bytes"] = json!(text.len());
+    }
+}
+
+// Reserve guidance first. Reuse the graph writer's accounting for escaped
+// paths, commas, rule counters and the final self-referential byte count.
+pub(crate) fn with_guidance(mut value: Value, guidance: Value) -> String {
+    let max = value["budget"]["max_bytes"].as_u64().unwrap() as usize;
+    value["budget"]["used_bytes"] = json!(max);
+    value["guidance"] = guidance;
+    let mut lists = Vec::new();
+    for (name, item) in value.as_object_mut().unwrap() {
+        if name != "recommended_gates"
+            && let Some(list) = item.as_array_mut()
+        {
+            lists.push((name.clone(), std::mem::take(list)));
         }
     }
+    // A start suggestion can repeat an arbitrarily long repository path or ref.
+    // Reduce only its scope if necessary, before asking Output to fit graph fields.
+    if value["guidance"]["next_step"]["tool"] == "hachi_workflow_start"
+        && value.to_string().len() > max
+    {
+        value["budget"]["truncated"] = json!(true);
+        let args = &mut value["guidance"]["next_step"]["arguments"];
+        *args =
+            json!({"workflow":args["workflow"],"scope":"repository","repo_dir":args["repo_dir"]});
+        if value.to_string().len() > max {
+            let next = &mut value["guidance"]["next_step"];
+            next["arguments"]
+                .as_object_mut()
+                .unwrap()
+                .remove("repo_dir");
+            next["rationale"] = json!("Supply the original repo_dir to start.");
+        }
+    }
+    // Preserve findings and explicit scope ahead of optional recommendations.
+    lists.sort_by_key(|(key, _)| !matches!(key.as_str(), "findings" | "targets" | "seeds"));
+    let mut out = Output::new(value, max);
+    for (name, list) in lists {
+        for item in list {
+            out.push(&name, item);
+        }
+    }
+    if out.value["budget"].get("returned_rules").is_some() {
+        out.count_rules();
+    }
+    out.finish()
 }

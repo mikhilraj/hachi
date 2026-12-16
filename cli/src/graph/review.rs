@@ -635,6 +635,13 @@ impl<'a> Review<'a> {
         }
     }
 
+    pub(super) fn has_errors(&self, arch: &ArchGraph) -> bool {
+        self.confirmed.iter().any(|t| {
+            let owner = arch.index[&key(Kind::Target, t, "")];
+            arch.unresolved(owner)
+        })
+    }
+
     fn diagnostics(&self, arch: &ArchGraph, rules: &[(&GraphNode, pack::Rank)], out: &mut Output) {
         let mut diagnostics = self.contracts.clone();
         diagnostics.extend(&self.selection.nodes);
@@ -651,11 +658,7 @@ impl<'a> Review<'a> {
         );
         for i in diagnostics {
             let n = &arch.graph[i];
-            if arch
-                .graph
-                .edges(i)
-                .any(|e| e.weight().provenance == Unresolved)
-            {
+            if arch.unresolved(i) {
                 let (code, source) = match n.kind {
                     Kind::Target => ("unresolved_contract", &n.target),
                     Kind::Contract => ("unresolved_target", &n.path),
