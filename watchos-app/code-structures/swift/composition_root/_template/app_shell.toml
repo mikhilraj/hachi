@@ -58,7 +58,7 @@ public final class WatchAppState {
     public private(set) var snapshot: WatchSnapshot?
     public private(set) var reachability: Reachability = .unknown
     public private(set) var replies: [UUID: WatchReply] = [:]
-    public let reservations: ActionReservations = ActionReservations()
+    public let reservations: ActionReservations
 
     let dependencies: WatchDependencies
     private var isLoaded = false
@@ -75,8 +75,12 @@ public final class WatchAppState {
     @ObservationIgnored private(set) var replacementTask: Task<Void, Never>?
     @ObservationIgnored private var staleGateTask: Task<Void, Never>?
 
-    public init(dependencies: WatchDependencies) {
+    public init(
+        dependencies: WatchDependencies,
+        reservationNow: @escaping @MainActor @Sendable () -> ContinuousClock.Instant = { .now },
+    ) {
         self.dependencies = dependencies
+        reservations = ActionReservations(now: reservationNow)
     }
 
     public func start() async {
@@ -194,7 +198,9 @@ public final class WatchAppState {
 
     @discardableResult
     public func takeReply(for actionId: UUID) -> WatchReply? {
-        guard let reply = replies.removeValue(forKey: actionId) else { return nil }
+        guard let reply = replies.removeValue(forKey: actionId),
+            reservations.reservation(forActionId: actionId) != nil
+        else { return nil }
         reservations.release(actionId)
         return reply
     }
@@ -782,7 +788,7 @@ back from the environment. No computed property caches a derived display value: 
 """
 
 [methods]
-constructor = "WatchAppState.init(dependencies:); WatchDependencies.live()/test; no other initialiser builds the graph"
+constructor = "WatchAppState.init(dependencies:reservationNow:); WatchDependencies.live()/test; no other initialiser builds the graph"
 
 [[methods.common]]
 name = "start"
@@ -821,7 +827,7 @@ when a matched reply scheduled it.
 name = "takeReply(for:)"
 signature = "public func takeReply(for actionId: UUID) -> WatchReply?"
 returns = "WatchReply?"
-notes = "the detail Route's one acknowledgement: removes and returns the buffered reply for its waiting action and releases the reservation it answers, so one reply is rendered once, a reopened detail still finds its waiting action, and a second reply in the same turn still reaches its own screen"
+notes = "the detail Route's one acknowledgement: discards an expired reply or returns the buffered reply for its waiting action and releases the reservation it answers, so one reply is rendered once, a reopened detail still finds its waiting action, and a second reply in the same turn still reaches its own screen"
 
 [[methods.common]]
 name = "applyGate"
@@ -867,7 +873,7 @@ snapshot = "the last applied WatchSnapshot, or nil before the store read, after 
 signed_out_at = "the run's last sign-out: the phone event's occurredAt, or the later of the watch time and discarded freshnessDate for gate sign-out; a phone event generated before the held snapshot only advances it, one generated at or after it signs out, gate sign-out always clears, and a snapshot generated at or before it is refused. A relaunch starts a new epoch: after store deletion the first snapshot must still postdate any decision already received in the new run"
 reservations = "the owned ActionReservations: at most one reserved action per approval; the screen that takes the matching reply releases it, as do a failed or cancelled send, the deadline and session clearance. Each lookup prunes expired reservations across approvals"
 reachability = "the last WCSession.default.isReachable value; .unknown before activation"
-replies = "the matched WatchReply values awaiting their screens, keyed by action id, held only while their action's reservation is live; a reopened detail takes it with takeReply(for:), a lapsed reservation is pruned at the next gate re-resolve and sign-out clears the buffer"
+replies = "the matched WatchReply values awaiting their screens, keyed by action id, held only while their action's reservation is live; a reopened detail takes it with takeReply(for:), a lapsed reply is discarded on take or at the next gate resolution and sign-out clears the buffer"
 correlation = "the snapshot's correlation id; About and every log line read it from here"
 bounded = "no history, no per-item cache, no second decoded envelope and no reply outliving its reservation"
 
@@ -1136,7 +1142,7 @@ public final class WatchAppState {
     /// lives only while its action's reservation does.
     public private(set) var replies: [UUID: WatchReply] = [:]
     /// The app-lifetime record of the one action in flight per renewal.
-    public let reservations: ActionReservations = ActionReservations()
+    public let reservations: ActionReservations
 
     let dependencies: WatchDependencies
     private var isLoaded = false
@@ -1156,8 +1162,12 @@ public final class WatchAppState {
     @ObservationIgnored private var staleGateTask: Task<Void, Never>?
 
     /// Builds the state over the one dependency value.
-    public init(dependencies: WatchDependencies) {
+    public init(
+        dependencies: WatchDependencies,
+        reservationNow: @escaping @MainActor @Sendable () -> ContinuousClock.Instant = { .now },
+    ) {
         self.dependencies = dependencies
+        reservations = ActionReservations(now: reservationNow)
     }
 
     /// Reads the stored snapshot once, activates the session and asks the phone for a fresh one.
@@ -1288,11 +1298,12 @@ public final class WatchAppState {
         return true
     }
 
-    /// Takes and removes the buffered reply for one action; the detail Route's acknowledgement,
-    /// which releases the reservation the reply answered.
+    /// Discards an expired reply. Taking a live reply releases its reservation.
     @discardableResult
     public func takeReply(for actionId: UUID) -> WatchReply? {
-        guard let reply = replies.removeValue(forKey: actionId) else { return nil }
+        guard let reply = replies.removeValue(forKey: actionId),
+            reservations.reservation(forActionId: actionId) != nil
+        else { return nil }
         reservations.release(actionId)
         return reply
     }

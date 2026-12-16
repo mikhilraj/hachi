@@ -17,8 +17,8 @@ description = """
 A pure Swift Testing suite for a mapper, a formatter, a store, an app port or the shell's state
 object. The locale and the calendar are explicit, a table of inputs is a parameterised `@Test`,
 and fixtures come from `{Project}WatchTesting`. A unit test needs no renderer, no phone and no
-device: the one timing it may measure is the snapshot's encode and the store's write, with a
-generous bound (S-13).
+device. The contract test checks encoded size and decode time on the simulator. The store
+test measures the write with a generous bound (S-13).
 """
 swift_type = "Swift Testing @Suite with parameterised @Test"
 file_pattern = "{Name}MapperTests.swift, {Name}FormatterTests.swift, {Name}StoreTests.swift, {Name}Tests.swift"
@@ -127,10 +127,10 @@ notes = "a non-default shipped locale assertion (worked example: cy); a fixed lo
 
 [test_table]
 locale = "a fixed locale and calendar; never the device's"
-clock = "FakeAppClock; a test advances it, never sleeps"
+clock = "Advance FakeAppClock for wall time or the injected monotonic instant for reservation expiry. Never sleep"
 fixtures = "{Project}WatchTesting's fixtures; a local literal only for a boundary value"
 parametrised = "a table is one @Test with arguments, not a loop with #expect inside"
-timing = "the store's write and the snapshot's encode are the only measured values, with a generous bound"
+timing = "check the encoded fixture against RelayContract.maxEnvelopeBytes and decode in at most 50 ms on the simulator. Measure the store write separately with a generous bound"
 no_network = "a unit test starts no session and reads no App Group file"
 
 [concurrency]
@@ -208,7 +208,7 @@ timing = "a write measurement has a generous bound; a tight simulator number is 
 [examples]
 output_example = """
 //
-// # Deadline Formatter Tests
+// # DeadlineFormatterTests.swift (the relative deadline tests)
 // Asserts the exact relative deadline string for a fixed locale, a fixed calendar time zone and a
 // fixed clock, so no assertion depends on the machine's locale, zone or date. The table covers a
 // future and a past deadline, a non-default Welsh locale, the same-day wording, a New York
@@ -516,7 +516,7 @@ func rejectedReplyLog(code: String, expected: String, invalidId: Bool) async thr
 
 shell_state_example = """
 //
-// # Watch App State Tests
+// # WatchAppStateTests.swift (the shell state tests)
 // Asserts the shell state's gate, the snapshots and events it must refuse and the replies it
 // buffers, driven through its public apply and handle entry points with the testing fakes. A cold
 // start with an empty store waits in loading while the phone is reachable; a snapshot generated at
@@ -1031,20 +1031,33 @@ struct WatchAppStateTests {
         #expect(state.replies.isEmpty)
     }
 
-    @Test("given a reply whose screen never returns when its reservation lapses then it is pruned")
-    func bufferedReplyLapsesWithItsReservation() async throws {
-        let state = makeState(store: FakeSnapshotStore())
+    @Test(
+        "given a buffered reply when its deadline arrives then take and gate resolution drop it",
+        arguments: [false, true],
+    )
+    func bufferedReplyLapsesWithItsReservation(resolveGate: Bool) async {
+        @MainActor
+        final class TestClock {
+            var now = ContinuousClock.now
+        }
+
+        let clock = TestClock()
+        let state = makeState(store: FakeSnapshotStore(), reservationNow: { clock.now })
         await state.start()
         let action = ActionFixtures.approved
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(100))
+        let deadline = clock.now.advanced(by: .seconds(10))
         #expect(state.reservations.reserve(action, until: deadline))
         let reply = ReplyFixtures.applied
         #expect(state.apply(reply))
         #expect(state.replies.count == 1)
-        try await Task.sleep(until: deadline, clock: .continuous)
-        state.setReachability(true)
-        #expect(state.replies.isEmpty)
+        clock.now = deadline
+        if resolveGate {
+            state.setReachability(true)
+            #expect(state.replies.isEmpty)
+        }
         #expect(state.takeReply(for: action.actionId) == nil)
+        #expect(state.replies.isEmpty)
+        #expect(state.reservations.reservation(for: action.approvalId) == nil)
     }
 
     @Test("given an applied and a refused delivery when handled then only the first reports true")
@@ -1103,6 +1116,7 @@ struct WatchAppStateTests {
         logger: RecordingLogger = RecordingLogger(),
         relay: FakeRelaySession = FakeRelaySession(),
         reloader: FakeComplicationReloader = FakeComplicationReloader(),
+        reservationNow: @escaping @MainActor @Sendable () -> ContinuousClock.Instant = { .now },
     ) -> WatchAppState {
         WatchAppState(
             dependencies: WatchDependencies(
@@ -1112,6 +1126,7 @@ struct WatchAppStateTests {
                 logger: logger,
                 reloader: reloader,
             ),
+            reservationNow: reservationNow,
         )
     }
 }

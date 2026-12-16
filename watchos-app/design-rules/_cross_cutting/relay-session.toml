@@ -49,6 +49,7 @@ event = "phone -> watch only: received through didReceiveUserInfo; send(.event) 
 action = "watch -> phone: transferUserInfo for a sign-off action after activation and a final synchronous check of cancellation and the exact live reservation (including its deadline); the system carries it across a lost connection"
 reply = "phone -> watch only: received through didReceiveUserInfo only; send(.reply) throws unsupportedKind"
 request = "watch -> phone: after activation, sendMessage with @Sendable reply and error handlers when the phone is reachable; transferUserInfo when it is not, so an unreachable request queues and never throws. A queue receipt is not data. With no snapshot, loading offers Retry on reconnection"
+receive = "Check the decoded kind before publication. Application context and interactive responses accept only snapshots. User info accepts only replies and events, including signed_out. Reject other kinds without updating correlation or product state."
 matrix = "the watch's send matrix is exactly action and request; snapshot, event, reply and .unknown are the phone's to send and throw RelayError.unsupportedKind"
 request_completion = "one exactly-once completion per request on the main actor: the reply, the error, cancellation and the 10-second timeout race for it; success needs a reply body that decodes to a snapshot; WCError.Code.notReachable (7007) becomes RelayError.unreachable; only the winner removes the pending entry and publishes a validated snapshot; a winning version refusal reaches the shell through the thrown error, and losing callbacks publish nothing"
 one_at_a_time = "one action in flight per renewal: the detail model reserves it in the shell's ActionReservations before the send, so a second confirm, a reload or a second model waits for it and one tap is one action and one action_id (D19)"
@@ -64,11 +65,11 @@ no_network = "reachability is not network reachability: the phone may be reachab
 
 [background]
 task = "every WKWatchConnectivityRefreshBackgroundTask is completed exactly once, by Platform/WatchSessionClient"
-completion = "after the last pending delivery: a drain check queued behind every delivery already handed to the client's ordered inbound stream arms a confirmation behind all of them, and the task completes only when that confirmation finds the session activated with hasContentPending false and no new delivery in between, with true only when the shell applied one; otherwise the task's 10-second deadline completes it false (D17)"
+completion = "after the last pending delivery: a drain check queued behind every delivery already handed to the client's ordered inbound stream arms a confirmation behind all of them, and the task completes only when that confirmation finds the session activated with hasContentPending false and no outstanding delivery, processed delivery or new task registration since the check, with true only when the shell applied one; otherwise the task's 10-second deadline completes it false (D17)"
 early_task = "a task delivered before RootScene attaches the client is kept by WatchExtensionDelegate with its original deadline and handed over on attachment"
 no_scheduled_refresh = "no scheduleBackgroundRefresh and no WKApplicationRefreshBackgroundTask request; a wake is a bonus"
 no_work = "the task starts no network call and no second decode; the client completes it after applying the delivery"
-test = "Exercise late snapshots and version errors after timeout or cancellation, wrong-kind replies and activation delayed past cancellation, release or expiry (no delivery or action transfer). Assert the cancelled waiter returns before activation completes while other waiters still share that activation. WatchSessionClientTests in {Project}WatchShellTests asserts one completion per task on the success and the timeout path, the confirmation behind a delivery queued at a drain check, and false for a refused delivery and at the deadline"
+test = "Exercise late snapshots and version errors after timeout or cancellation, wrong-kind replies and activation delayed past cancellation, release or expiry (no delivery or action transfer). Assert the cancelled waiter returns before activation completes while other waiters still share that activation. WatchSessionClientTests in {Project}WatchShellTests asserts one completion per task on the success and the timeout path, a delivery queued behind a confirmation before a second task registers (neither completes early), and false for a refused delivery and at the deadline"
 
 [forbidden]
 entries = ["a second WatchConnectivity importer", "a second WCSession", "a local outbox or retry loop", "a scheduled background refresh", "a notification scheduler", "a send from a view", "the widget naming the session"]
@@ -135,9 +136,9 @@ import WatchKit
 ///
 /// Background Completion: a `WKWatchConnectivityRefreshBackgroundTask` is held until the session
 /// is activated with no content pending and every delivery already handed to the inbound stream
-/// has been applied. A drain check queued behind those deliveries only arms a confirmation behind
-/// everything yielded so far; the task completes when that confirmation runs with no new delivery
-/// in between, so a delivery queued after the first check still applies before the completion.
+/// has been processed. Registering a task or processing a delivery invalidates all earlier
+/// confirmations. A confirmation also checks for deliveries queued but not yet processed,
+/// including those behind the confirmation itself.
 /// The task's deadline completes it with no snapshot (false) rather than holding it open, and
 /// each task is completed exactly once (D17).
 ///
@@ -185,7 +186,8 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
     private var activationWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var isActivating = false
     private var lastCorrelationId: CorrelationId?
-    private var deliveryEpoch = 0
+    private nonisolated let pendingDeliveries = DispatchGroup()
+    private var drainEpoch = 0
     private var drainObservation: NSObject?
 
     public init(codec: RelayCodec = RelayCodec()) {
@@ -287,6 +289,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
             try? await Task.sleep(until: limit, clock: .continuous)
             self?.completeTask(id: id, applied: false)
         }
+        drainEpoch += 1
         pendingTasks.append(
             PendingBackgroundTask(id: id, task: task, timeout: timeout, applied: false),
         )
@@ -298,7 +301,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         didReceiveApplicationContext applicationContext: [String: Any],
     ) {
         guard let data = applicationContext["body"] as? Data else { return }
-        inbound.yield(.delivery(decode(data)))
+        enqueue(decode(data, allowing: [.snapshot]))
     }
 
     public nonisolated func session(
@@ -306,7 +309,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         didReceiveUserInfo userInfo: [String: Any],
     ) {
         guard let data = userInfo["body"] as? Data else { return }
-        inbound.yield(.delivery(decode(data)))
+        enqueue(decode(data, allowing: [.event, .reply]))
     }
 
     public nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
@@ -360,9 +363,21 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         }
     }
 
-    private nonisolated func decode(_ data: Data) -> Result<RelayEnvelope, RelayError> {
+    private nonisolated func enqueue(_ result: Result<RelayEnvelope, RelayError>) {
+        pendingDeliveries.enter()
+        inbound.yield(.delivery(result))
+    }
+
+    private nonisolated func decode(
+        _ data: Data,
+        allowing kinds: [RelayKind],
+    ) -> Result<RelayEnvelope, RelayError> {
         do {
-            return .success(try codec.decode(data))
+            let envelope = try codec.decode(data)
+            guard kinds.contains(envelope.kind) else {
+                return .failure(.unsupportedKind(envelope.kind))
+            }
+            return .success(envelope)
         } catch let error as RelayError {
             return .failure(error)
         } catch {
@@ -376,7 +391,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         guard let data = reply["body"] as? Data else {
             return .failure(RelayError.malformed(kind: .unknown))
         }
-        return decode(data).mapError { $0 as any Error }
+        return decode(data, allowing: [.snapshot]).mapError { $0 as any Error }
     }
 
     private nonisolated static func relayError(for error: any Error) -> any Error {
@@ -396,7 +411,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
                 pending.continuation.resume(throwing: RelayError.malformed(kind: envelope.kind))
                 return
             }
-            inbound.yield(.delivery(.success(envelope)))
+            enqueue(.success(envelope))
             pending.continuation.resume()
         case .failure(let error):
             pending.continuation.resume(throwing: error)
@@ -415,7 +430,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
     private func process(_ item: Inbound) {
         switch item {
         case .delivery(let result):
-            deliveryEpoch += 1
+            drainEpoch += 1
             switch result {
             case .success(let envelope):
                 recordCorrelationId(from: envelope)
@@ -427,14 +442,16 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
             case .failure(let error):
                 onError?(error)
             }
+            pendingDeliveries.leave()
             scheduleDrainCheck()
         case .drainCheck:
-            // A drained check only arms a confirmation behind the deliveries already yielded;
-            // the task completes only when that confirmation sees nothing new in between.
             guard isDrained, !pendingTasks.isEmpty else { return }
-            inbound.yield(.confirmDrainCheck(epoch: deliveryEpoch))
+            inbound.yield(.confirmDrainCheck(epoch: drainEpoch))
         case .confirmDrainCheck(let epoch):
-            guard epoch == deliveryEpoch, isDrained, !pendingTasks.isEmpty else { return }
+            // Poll without blocking, even for a delivery behind this confirmation.
+            guard epoch == drainEpoch, isDrained,
+                pendingDeliveries.wait(timeout: .now()) == .success
+            else { return }
             for entry in pendingTasks {
                 completeTask(id: entry.id, applied: entry.applied)
             }
