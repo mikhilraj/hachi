@@ -267,11 +267,13 @@ must_read = [
 # ============================================================
 [examples]
 output_example = '''
+//! # Core Events
+//!
+//! The event pump accepts copied callback records, resolves waiting operations by correlation id
+//! and delivers domain events to the `EventSink` in dequeue order. It reserves capacity for
+//! progress and notices separately so completions can still arrive under load. The composition
+//! root converts domain events to IPC events.
 // crates/shell/infrastructure/src/core/events.rs
-//
-// The one pump between the core's callback and the EventSink port. Decodes AgentEventRecord into
-// shell_domain::CoreEvent (ZERO ipc imports; the composition root maps CoreEvent -> ipc::Event;
-// S-66).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -337,17 +339,21 @@ Related_tickets: N/A
 */
 #[derive(Clone)]
 pub struct PendingMap {
+    /// Shared state that orders completions and protects waiter registration.
     inner: Arc<Mutex<PendingState>>,
 
     /// Signalled when the last dispatch or local read ends and when an emitting thread finishes,
     /// for close_admission() and the pump's final delivery wait.
     idle: Arc<Condvar>,
+    /// Destination for events released in dequeue order outside the state lock.
     sink: Arc<dyn EventSink>,
 }
 
 /// One registered network-backed verb: the result it expects and the oneshot it awaits.
 struct Waiter {
+    /// The result shape the dispatched operation requires.
     expected: CompletionKind,
+    /// Returns the decoded outcome or failure to the waiting future.
     sender: oneshot::Sender<Result<CoreOutcome, CoreError>>,
 }
 
@@ -369,10 +375,15 @@ enum Outbound {
 
 #[derive(Default)]
 struct PendingState {
+    /// Outstanding operations keyed by the correlation id returned at dispatch.
     waiters: HashMap<CoreCorrelationId, Waiter>,
+    /// Events in dequeue order, including completions still awaiting registration.
     outbound: VecDeque<Outbound>,
+    /// Recent completion ids in eviction order, oldest first.
     completed: VecDeque<CoreCorrelationId>,
+    /// Membership index for detecting duplicate completions in the retained history.
     completed_set: HashSet<CoreCorrelationId>,
+    /// Admitted calls that have yet to register a waiter or abort.
     dispatching: usize,
 
     /// The admitted local reads still inside the C ABI; close_admission() waits for them too.
@@ -384,10 +395,24 @@ struct PendingState {
 
     /// Set while one thread emits a taken batch outside the lock.
     emitting: bool,
+    /// Blocks new calls while admitted reads and dispatches finish.
     admission_closed: bool,
+    /// Signals that pending and late registrations must receive a shutdown error.
     closed: bool,
 }
 
+/*
+Purpose: Matches early completions to waiters and releases ready events in dequeue order.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 impl PendingState {
     fn record_completed(&mut self, id: CoreCorrelationId) {
         if self.completed_set.insert(id.clone()) {
@@ -535,7 +560,9 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 pub struct DispatchGuard {
+    /// Tracks the admitted dispatch until registration or cancellation.
     pending: PendingMap,
+    /// Whether dropping this guard still needs to abort the dispatch.
     armed: bool,
 }
 
@@ -554,10 +581,24 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 pub struct Registration {
+    /// Owns the waiter to remove when the waiting future ends.
     pending: PendingMap,
+    /// Correlation id used to cancel just this registration.
     id: CoreCorrelationId,
 }
 
+/*
+Purpose: Removes a waiter when its future finishes, times out or is cancelled.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 impl Drop for Registration {
     fn drop(&mut self) {
         self.pending.cancel(&self.id);
@@ -578,9 +619,22 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 pub struct ReadGuard {
+    /// Tracks the read that shutdown must wait for until this guard drops.
     pending: PendingMap,
 }
 
+/*
+Purpose: Releases the read admission so shutdown can proceed after the last local call.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 impl Drop for ReadGuard {
     fn drop(&mut self) {
         self.pending
@@ -591,6 +645,18 @@ impl Drop for ReadGuard {
     }
 }
 
+/*
+Purpose: Shares admission, waiter registration and delivery order between adapter and pump.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 impl PendingMap {
     /*
     Purpose: Creates an empty pending map shared between `CabiCore` and `EventPump`. It emits each
@@ -1126,6 +1192,18 @@ fn resolve(waiter: Waiter, record: AgentEventRecord) -> Option<CoreEvent> {
     waiter.sender.send(result).is_ok().then_some(event)
 }
 
+/*
+Purpose: Transfers an admitted dispatch to a waiter, resolving any completion that arrived early.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 impl DispatchGuard {
     /*
     Purpose: Registers the returned `correlation_id` with the CompletionKind its verb expects. A
@@ -1155,6 +1233,18 @@ impl DispatchGuard {
     }
 }
 
+/*
+Purpose: Ends a dispatch that returned or unwound before registering a waiter.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 impl Drop for DispatchGuard {
     fn drop(&mut self) {
         if self.armed {
@@ -1295,6 +1385,18 @@ pub struct EventPump {
     capacity: usize,
 }
 
+/*
+Purpose: Starts the worker, queues copied callbacks and bounds the wait for shutdown.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 impl EventPump {
     /*
     Purpose: start() creates the shared queues and spawns the one pump task. It is called once by
@@ -1471,6 +1573,18 @@ impl EventPump {
     }
 }
 
+/*
+Purpose: Closes the pump when its owner drops so the worker can finish draining.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 impl Drop for EventPump {
     fn drop(&mut self) {
         self.close();
@@ -1479,11 +1593,26 @@ impl Drop for EventPump {
 
 /// The pump task's private state; one consumer per core.
 struct PumpTask {
+    /// Matches completions to waiting operations and orders sink delivery.
     pending: PendingMap,
+    /// Destination for queued records and the final flush.
     log: Arc<dyn LogSink>,
+    /// Callback queues and the condition variable that wakes the worker.
     queues: Arc<(Mutex<PumpQueues>, Condvar)>,
 }
 
+/*
+Purpose: Drains callback queues, resolves completions and forwards decoded events in order.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 impl PumpTask {
     /*
     Purpose: run() drains priority, UI and log records in that order on Tauri's Tokio blocking
