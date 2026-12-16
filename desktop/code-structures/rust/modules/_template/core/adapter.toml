@@ -374,14 +374,21 @@ use crate::core::handle::{CoreHandle, HandleAbi};
 use crate::core::json::{self, CompletionKind};
 use crate::platform::keyring::KeyBytes;
 
-/// The ABI number the hand-written extern block was compiled against; checked before _core_new.
+/*
+Purpose: The ABI number the hand-written extern block was
+compiled against; checked before _core_new.
+*/
 pub const EXPECTED_ABI_VERSION: u32 = {C_PREFIX}_ABI_VERSION;
 
-/// The one command timeout; every network-backed verb awaits its oneshot for this long.
-/// [confirm] (S-25): provisional 30 s, the value a release review may change.
+/*
+Purpose: The one command timeout; every network-backed verb awaits its oneshot for this long.
+[confirm] (S-25): provisional 30 s, the value a release review may change.
+*/
 pub const COMMAND_TIMEOUT_MS: Duration = Duration::from_secs(30);
 
-/// Default BCP-47 language tag passed to `_core_new` when no user locale override is provided.
+/*
+Purpose: Default BCP-47 language tag passed to `_core_new` when no user locale override is provided.
+*/
 pub const DEFAULT_LANGUAGE_TAG: &str = "en";
 
 /*
@@ -586,9 +593,8 @@ fn str_view(bytes: &[u8]) -> {c_prefix}_str_t {
     }
 }
 
-/// Refuses a declared operation the linked core exports no verb for: SHUT_DOWN once shutdown has
-/// closed `pending`'s admission, as every bound operation answers, and CAPABILITY_UNSUPPORTED
-/// before it; no C ABI call is made and nothing is queued.
+/// Refuses unbound operations without queuing work or calling the ABI. Closed admission yields
+/// SHUT_DOWN as for bound operations, otherwise the result is CAPABILITY_UNSUPPORTED.
 fn unbound<T: Send + 'static>(pending: &PendingMap) -> BoxFuture<'static, Result<T, CoreError>> {
     let pending = pending.clone();
     Box::pin(async move {
@@ -962,9 +968,20 @@ impl CabiCore {
         Self::with_abi(config, CabiTable::production())
     }
 
-    /// The one constructor body. Production passes CabiTable::production(); an adapter/ABI unit
-    /// test passes its own recording table, so the ABI check, init, a verb call, the decode of a
-    /// returned or NULL out buffer, shutdown and free run without the real library.
+    /*
+    Purpose: The one constructor body. Production passes CabiTable::production(); an adapter/ABI
+    unit test passes its own recording table, so the ABI check, init, a verb call, the decode of a
+    returned or NULL out buffer, shutdown and free run without the real library.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn with_abi(config: CabiConfig, abi: CabiTable) -> Result<Self, CoreError> {
         // SAFETY: abi_version takes no arguments and returns a plain u32.
         let version = unsafe { (abi.abi_version)() };
@@ -982,13 +999,12 @@ impl CabiCore {
             unsafe { (abi.core_new)(&dto, &mut raw) }
         }))
         .map_err(|_| CoreError::internal("INTERNAL_PANIC"))?;
-        // Check status and read thread-local detail before touching raw; config (with KeyBytes)
-        // drops here and zeroizes.
+        // Invariant: read thread-local status details before using raw.
+        // Dropping config zeroizes KeyBytes.
         Self::map_status(status, &abi)?;
         drop(config);
-        // SAFETY: the successful _core_new above wrote raw and hands its ownership to this one
-        // CoreHandle. Its lifecycle and diagnostic functions all come from this library.
-        // A null raw is refused with CoreError::Internal.
+        // SAFETY: successful _core_new gives CoreHandle sole ownership of raw.
+        // Lifecycle and diagnostic calls use the same library. Null yields CoreError::Internal.
         let handle = unsafe {
             CoreHandle::new(
                 raw,
@@ -1057,14 +1073,13 @@ impl CabiCore {
     Related_tickets: N/A
     */
     pub fn install_callbacks(&mut self, sink: Arc<CallbackSink>) -> Result<(), CoreError> {
-        // Once shutdown has detached the table, Drop will not run that step again.
+        // Invariant: once shutdown detaches the table, Drop cannot detach it again
         self.pending.check_admission()?;
         let callbacks = sink.to_ffi();
         let mut guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         let previous = guard.replace(Arc::clone(&sink));
-        // SAFETY: both `sink` (held in `self.sink`) and `previous` (held on this stack) remain
-        // alive across `_core_set_callbacks`, which atomically swaps the table and drains any
-        // in-flight callback targeting `previous` before returning.
+        // SAFETY: self.sink and the stack keep both sinks alive while _core_set_callbacks
+        // atomically swaps tables and drains callbacks targeting previous.
         let status = unsafe { (self.abi.core_set_callbacks)(self.handle.as_ptr(), &callbacks) };
         if status != {C_PREFIX}_STATUS_OK {
             *guard = previous;
@@ -1072,7 +1087,7 @@ impl CabiCore {
             return Self::map_status(status, &self.abi);
         }
         drop(guard);
-        // Drop the previous sink strictly after `_core_set_callbacks` has drained old callbacks.
+        // Invariant: previous must outlive the last callback drained by _core_set_callbacks
         drop(previous);
         Ok(())
     }
@@ -1120,7 +1135,7 @@ impl CabiCore {
             .map(|sink| Arc::clone(&sink.log));
         let admitted = self.pending.close_admission();
         let drained = self.clear_callbacks();
-        // Invariant: the pump rejects new events even if the callback table is still installed.
+        // Invariant: the pump rejects new events even with the callback table installed
         self.pending.close();
         if self.handle.shutdown().is_some() {
             let line = self.lifecycle_failure("core_shutdown");
@@ -1175,9 +1190,20 @@ impl CabiCore {
         }
     }
 
-    /// Maps a C status to one CoreError arm on this thread. `{c_prefix}_last_error_detail` is read
-    /// once, before any other ABI call: its registry code is kept verbatim (an INVALID_ARGUMENT
-    /// keeps both code and field) and the coarse status variant is only the fallback.
+    /*
+    Purpose: Maps a C status to one CoreError arm on this thread. `{c_prefix}_last_error_detail` is
+    read once, before any other ABI call: its registry code is kept verbatim (an INVALID_ARGUMENT
+    keeps both code and field) and the coarse status variant is only the fallback.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     fn map_status(status: {c_prefix}_status_t, abi: &CabiTable) -> Result<(), CoreError> {
         if status == {C_PREFIX}_STATUS_OK {
             return Ok(());
@@ -1312,7 +1338,7 @@ impl CabiCore {
         let pending = self.pending.clone();
         let abi = self.abi;
         async_runtime::spawn_blocking(move || {
-            // Admission is taken on the worker, right before the call, and held across it.
+            // Invariant: the worker holds admission from just before the call until it returns
             let _admitted = pending.begin_read()?;
             let mut out = {c_prefix}_buf_t {
                 ptr: std::ptr::null_mut(),
@@ -1320,8 +1346,8 @@ impl CabiCore {
             };
             let status = call(&mut out);
             let result = if status != {C_PREFIX}_STATUS_OK {
-                // The thread-local detail is read before _buf_free, the next ABI call on this
-                // thread, so the cleanup can never clear the failure's registry code and field.
+                // Invariant: _buf_free is the next ABI call and could clear the thread-local
+                // failure code and field before the adapter reads them.
                 Self::map_status(status, &abi).and(Err(CoreError::internal("INTERNAL")))
             } else if out.ptr.is_null() {
                 Err(CoreError::internal("INTERNAL"))
@@ -1393,7 +1419,7 @@ impl CabiCore {
             Ok(Ok(Err(error))) => Err(error.with_correlation(id)),
             Ok(Err(_)) | Err(_) => Err(CoreError::unavailable().with_correlation(id)),
         };
-        // The waiter leaves the map on every path: completed, failed or timed out.
+        // Invariant: completion, failure and timeout all remove the waiter from the map
         drop(registration);
         result
     }
@@ -1401,8 +1427,8 @@ impl CabiCore {
 
 impl Drop for CabiCore {
     fn drop(&mut self) {
-        // Startup can fail before a sink is installed. The same once-only shutdown still
-        // consumes its thread-local diagnostic before the last handle can free the core.
+        // Edge case: even if startup fails before sink installation, shutdown runs once
+        // and consumes its thread-local diagnostic before the last handle frees the core.
         self.shutdown();
     }
 }
@@ -1557,7 +1583,7 @@ impl CorePort for CabiCore {
         input: DecideApprovalInput,
     ) -> BoxFuture<'_, Result<DecideApprovalOutcome, CoreError>> {
         Box::pin(async move {
-            // Admission first: after shutdown a malformed id or decision answers SHUT_DOWN too.
+            // Invariant: shutdown takes precedence over a malformed id or decision
             self.pending.check_admission()?;
             let approval_id = Self::parse_ffi_id(&input.approval_id, "approval_id")?;
             let approve = match input.decision.as_str() {
@@ -1565,7 +1591,7 @@ impl CorePort for CabiCore {
                 FFI_DECISION_DENIED => false,
                 _ => return Err(CoreError::invalid_argument("decision")),
             };
-            // The record carries the canonical hyphenated id, the rendering every 16-byte id uses.
+            // Invariant: every 16-byte id uses the canonical hyphenated form
             let record = DecideApprovalRecord {
                 approval_id: CoreCorrelationId::from_ffi(approval_id.bytes).into_string(),
             };
