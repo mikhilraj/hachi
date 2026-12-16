@@ -2,6 +2,7 @@
 
 import copy
 import io
+import re
 import sys
 import tempfile
 import unittest
@@ -45,6 +46,138 @@ class ProductConfigurationTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
         return check_config.Context(app, stack_root=stack)
+
+    def test_fenced_decisions_do_not_supply_rows_or_confirmations(self):
+        marker = "confirm"
+        rid = "P-" + "99"
+        for fence in ("~~~", "````"):
+            ctx = self.fixture({
+                "_blueprints/DECISIONS.md": "| L-01 | answered |\n",
+                "product/DECISIONS.md": f"| ID | Answer |\n|---|---|\n{fence}md\n"
+                                        f"| {rid} | x | x | x | confirm-later |\n{fence}\n",
+                "product/note.md": f"[{marker}] {rid}",
+            })
+            self.assertEqual(check_config.ledger_rows(ctx, "product/DECISIONS.md"), {})
+            self.assertIn(rid, check_config.check_confirm_markers(ctx).failures[0])
+
+    def test_visible_confirmation_after_owner_label(self):
+        marker = "confirm"
+        ctx = self.fixture({
+            "_blueprints/DECISIONS.md": "| L-38 | x | x | x | deferred |\n",
+            "product/notes.toml": f"# [owner]([{marker}] L-38)\n",
+        })
+        self.assertIn("L-38, a deferred row", check_config.check_confirm_markers(ctx).failures[0])
+
+    def test_confirmation_inside_marker_continues_across_connectors(self):
+        line = "[con" + "firm L-125] and L-38"
+        self.assertEqual(check_config.marker_citations(line, check_config.CONFIRM_MARKER.search(line)),
+                         ["L-125", "L-38"])
+
+    def test_backend_feature_requires_an_implementing_owner(self):
+        ctx = library_context()
+        owners = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]["features"][0]["owners"]
+        del owners["backend"]
+        self.assertIn("owners.backend", check_config.check_manifest(ctx).failures[0])
+        owners["backend"] = "dueback"
+        self.assertIn("does not implement", check_config.check_manifest(ctx).failures[0])
+
+    def test_feature_phase_is_an_integer_in_range(self):
+        ctx = library_context()
+        feature = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]["features"][0]
+        for phase in (True, 1.0, 3, "early"):
+            feature["phase"] = phase
+            self.assertIn("invalid phase", check_config.check_manifest(ctx).failures[0])
+
+    def test_compliance_examples_are_not_tables(self):
+        table = "Rule ID | File\n---|---\nexample | bad.toml\n"
+        self.assertEqual(list(check_config.rule_tables("~~~md\n" + table + "~~~")), [])
+        self.assertEqual(list(check_config.rule_tables(table.replace("---|---\n", ""))), [])
+        self.assertEqual(list(check_config.rule_tables(table.replace("---|---", "---|no"))), [])
+
+    def test_override_comment_ref_resolves_from_target(self):
+        name = "product/overrides/rust-sdk/code-structures/rust/example.toml"
+        ctx = self.fixture({"rust-sdk/code-structures/base.toml": "", name: 'comment_structure_ref = "absent/"'})
+        self.assertIn(name, check_config.check_comment_refs(ctx).failures[0])
+        ctx.toml[ctx.path(name)]["comment_structure_ref"] = "code-structures/"
+        self.assertEqual(check_config.check_comment_refs(ctx).failures, [])
+
+    def test_safety_exclusion_needs_the_entire_target_id(self):
+        table = {"binds": ["one", "two"], "excludes": {"c-lib": "L-01"}}
+        for target, expected in (("static-lib", 1), ("c-lib", 0)):
+            result = check_config.Result("scopes")
+            known = ({"L-01": "redaction testing for " + target}, {}, {}, re.compile(r"(?!)"))
+            check_config.check_pair(result, "example", table, ["one", "two", "c-lib"], known, ["redaction"], True)
+            self.assertEqual(len(result.failures), expected, result.failures)
+
+    def test_multiline_string_is_not_a_grep_table(self):
+        text = '[client]\nnotes = """\n[grep_patterns]\n"""\nname = "BlueRiver"\nprovider = "RainCloud"\n'
+        ctx = self.literal_context(check_config.MODEL_OPACITY_FILE, text)
+        self.assertEqual(len(check_config.check_literal_names(ctx).failures), 2)
+
+    def test_provider_words_must_be_clean_strings_used_by_features(self):
+        ctx = library_context()
+        ctx.citation_files = []  # Only the product answers are at issue here.
+        words = ctx.toml[ctx.path(check_config.PROVIDERS_FILE)]["grep_patterns"]
+        for values in (["UnusedCloud"], [" northbook "], ["northbook", 1]):
+            words["provider_words"] = values
+            for check in (check_config.check_literal_names, check_config.check_data_refs):
+                with self.subTest(values=values, check=check.__name__):
+                    self.assertTrue(any("provider" in f for f in check(ctx).failures))
+
+    def test_manifest_module_values_are_decoded(self):
+        ctx = self.fixture({
+            check_config.MANIFEST_FILE: '[[modules]]\nname = "skyline"\n',
+            check_config.CLEAN_TARGETS_FILE: "rust-backend\n",
+            "rust-backend/guide.toml": 'module = """skyline"""\n[nested]\nmodule = "sky\\u006cine"\n',
+        })
+        self.assertEqual(sum("module-name" in f for f in check_config.check_product_words(ctx).failures), 2)
+
+    def test_metadata_is_scanned_for_vocabulary_and_error_codes(self):
+        name = "rust-backend/.meta.json"
+        ctx = self.fixture({
+            check_config.VOCABULARY_FILE: '[words]\nlist = ["BlueRiver"]\n[patterns]\nlist = []\n',
+            check_config.CLEAN_TARGETS_FILE: "rust-backend\n",
+            name: '{"name": "BlueRiver", "error": "ERR_' + 'STORE_REJECTED"}',
+        })
+        failures = check_config.check_product_words(ctx).failures
+        self.assertEqual(sum(name in f for f in failures), 2, failures)
+
+    def test_mirror_refs_in_dotted_keys_and_inline_tables(self):
+        for text in ('meta.comment_structure_ref = "%s"', 'meta = { comment_structure_ref = "%s" }'):
+            lines, wrong = check_config.normalise_refs(text % (check_config.MODULES_SEGMENT + "domain/"),
+                                                      check_config.SHARED_SEGMENT, check_config.MODULES_SEGMENT)
+            self.assertEqual(wrong, [1])
+            self.assertIn("comment-structures/domain/", lines[0])
+
+    def test_boolean_excludes_is_a_scope_diagnostic(self):
+        ctx = library_context()
+        path = ctx.path(check_config.MODEL_OPACITY_FILE)
+        ctx.toml[path] = copy.deepcopy(ctx.toml[path])
+        ctx.toml[path]["grep_patterns"]["excludes"] = True
+        self.assertTrue(any("excludes is not a table" in f for f in check_config.check_scopes(ctx).failures))
+
+    def test_todo_matches_embedded_planned_paths_and_colon_line_numbers(self):
+        paths = ["config/a:b.ini", "product/my settings.toml"]
+        ctx = self.fixture({
+            check_config.ONBOARDING_FILE: '[[steps]]\nstep = 1\ntitle = "Setup"\nwhy = "Configure"\n'
+                                          f'files = {paths!r}\nneeds_targets = []\nafter = []\n',
+            **{"templates/" + path: "" for path in paths},
+            paths[0]: "[fi" + "ll] value",
+            "rust-backend/rule.toml": '[data]\nsettings = ".code-generation-config/product/my settings.toml"',
+        })
+        output = io.StringIO()
+        with mock.patch.object(check_config, "CHECKS", (check_config.check_fill_markers, check_config.check_data_refs)), \
+                redirect_stdout(output):
+            self.assertEqual(check_config.todo_report(ctx), 1)
+        text = output.getvalue()
+        self.assertEqual(text.count(paths[0]), 1, text)
+        self.assertIn("rule.toml", text.split("other checks:")[0])
+
+    def test_literal_name_documentation_lists_sources_and_exclusions(self):
+        guide = _library_stack().path("_blueprints/GENERATION.md").read_text(encoding="utf-8")
+        row = next(line for line in guide.splitlines() if line.startswith("| 6 |") and "literal-names" in line)
+        for name in (*check_config.LITERAL_SCAN_EXCLUDED, check_config.PROVIDERS_FILE, "provider_words"):
+            self.assertIn(name, row)
 
     def test_adjacent_confirmation_tag_checks_deferred_citation(self):
         marker = "confirm"
@@ -127,6 +260,7 @@ class ProductConfigurationTests(unittest.TestCase):
         return self.fixture({
             "config/project.toml": '[project]\nname = "BlueRiver"\n',
             check_config.PROVIDERS_FILE: '[grep_patterns]\nprovider_words = ["RainCloud"]\n',
+            check_config.FEATURE_SCOPE_FILE: '[[features]]\nchannel = "RainCloud"\n',
             name: text,
         })
 
@@ -936,9 +1070,34 @@ class ContractInventoryTests(unittest.TestCase):
             with self.subTest(since=since):
                 row["since"] = since
                 self.assert_problem("since")
-        for since in (0, 2**32 - 1):
+        for since in (1, 2**32 - 1):
             row["since"] = since
             self.assertEqual(check_config.check_data_refs(self.ctx).failures, [])
+
+    def test_server_errors_start_at_protocol_one(self):
+        self.contract("error-codes")["registry"][0]["since"] = 0
+        self.assert_problem("since")
+
+    def test_no_client_routes_can_leave_only_comments(self):
+        self.contract("contract-inventory")["api_presentation"]["constants"]["path_constant_names"] = []
+        self.contract("wire-routes").clear()
+        self.assertEqual(check_config.check_data_refs(self.ctx).failures, [])
+
+    def test_route_alias_cannot_redeclare_stack_endpoint(self):
+        self.contract("wire-routes")["paths"]["PATH_DIAGNOSTIC"] = {"method": "POST, GET", "path": "/api/v1/health"}
+        self.assert_problem("PATH_HEALTH", "GET", "PATH_DIAGNOSTIC")
+
+    def test_route_table_needs_an_endpoint(self):
+        self.contract("wire-routes")["paths"]["PATH_LOANS"] = {}
+        self.assert_problem("PATH_LOANS", "method", "path")
+
+    def test_deferred_or_disabled_modules_still_require_known_paths_and_features(self):
+        modules = self.contract("kotlin-app-modules")["feature_modules"]
+        for flags in ({"phase": 2}, {"generated": False}, {"included_in_settings": False}):
+            modules[1:] = [dict(modules[0], gradle_path=":feature:archive", feature_ids=["LF-99"], **flags)]
+            failures = check_config.check_data_refs(self.ctx).failures
+            for detail in ("undeclared", "LF-99"):
+                self.assertTrue(any(detail in f for f in failures), failures)
 
     def test_routes_outside_presentation_inventory_require_tables(self):
         self.contract("wire-routes")["paths"]["PATH_APPROVALS"] = "/api/v1/approvals"
@@ -1106,7 +1265,7 @@ class ContractInventoryTests(unittest.TestCase):
         modules.append(dict(modules[0], surfaces=["MemberSurface"]))
         self.assert_problem("kotlin-app-modules.toml", ":feature:shelving", "duplicate")
         modules[1]["generated"] = False
-        self.assertEqual(check_config.check_data_refs(self.ctx).failures, [])
+        self.assertTrue(any("duplicate" in f for f in check_config.check_data_refs(self.ctx).failures))
 
     def test_active_kotlin_features_need_matching_gradle_paths(self):
         contract = self.contract("kotlin-app-modules")

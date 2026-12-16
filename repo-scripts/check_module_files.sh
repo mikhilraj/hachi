@@ -161,7 +161,7 @@ check_rust() {
                     i++
                     continue
                 }
-                if (out ~ /^[ \t]*$/) {
+                if (out ~ /(^|;)[ \t]*$/) {
                     if (substr(line, i, 3) == "#![") {
                         attr_depth = 1
                         i += 3

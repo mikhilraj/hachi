@@ -972,25 +972,23 @@ if [ -s "$TMP/text.z" ]; then
           return 1;
         }
         if ($file =~ m{^desktop/(?:.*/)?window\.rs\z}) {
-          my $copy = $line;
-          if ($copy =~ s/\.title\([[:space:]]*"\Q$display_name\E"[[:space:]]*\)//g) {
-            return 1 unless contains_ci($copy, $value);
-          }
+          $line =~ s/\.title\([[:space:]]*"\Q$display_name\E"[[:space:]]*\)//g;
         }
         if ($file =~ m{^desktop/(?:.*/)?tray\.rs\z}) {
-          my $copy = $line;
-          if ($copy =~ s/\.(?:tooltip\([[:space:]]*"\Q$display_name\E"[[:space:]]*\)|set_tooltip\([[:space:]]*Some\([[:space:]]*"\Q$display_name\E"[[:space:]]*\)[[:space:]]*\))//g) {
-            return 1 unless contains_ci($copy, $value);
-          }
+          $line =~ s/\.(?:tooltip\([[:space:]]*"\Q$display_name\E"[[:space:]]*\)|set_tooltip\([[:space:]]*Some\([[:space:]]*"\Q$display_name\E"[[:space:]]*\)[[:space:]]*\))//g;
         }
         if ($file =~ m{^desktop/(?:.*/)?notifications\.rs\z}) {
-          my $copy = $line;
-          if ($copy =~ s/Notifier::open\([[:space:]]*"\Q$display_name\E"[[:space:]]*\)//g) {
-            return 1 unless contains_ci($copy, $value);
-          }
+          $line =~ s/Notifier::open\([[:space:]]*"\Q$display_name\E"[[:space:]]*\)//g;
         }
       }
 
+      # A derived identifier inside a longer display name cannot excuse the
+      # whole name. Keep scanning the project token itself in its usual forms.
+      if (lc($value) eq lc($display_name) && lc($value) ne lc($project)
+          && contains_ci($line, $value)
+          && length(remove_allowed_forms($file, $lineno, $display_name))) {
+        return 0;
+      }
       # Every other position is decided per occurrence: remove all allowed
       # forms, then insist that this value is gone from what remains.
       my $remainder = remove_allowed_forms($file, $lineno, $line);

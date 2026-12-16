@@ -3857,7 +3857,7 @@ EOF
 { "name": "@fixture/ui", "dependencies": { "@fixture/staff-console": "workspace:core@^" } }
 EOF
   self_test_seal
-  self_test_run "a workspace alias can reach a shared package" 0 "check-boundaries: OK"
+  self_test_run "a workspace alias cannot substitute a range for the workspace pin" 1 "must use workspace:*"
   self_test_add_file web/packages/ui/package.json <<'EOF'
 { "name": "@fixture/ui", "dependencies": { "core": "workspace:../../apps/staff-console" } }
 EOF
@@ -3910,15 +3910,9 @@ EOF
     "web/extensions/browser-extension to web/extensions/other-extension"
 
   self_test_new_case web-good
-  self_test_add_file web/packages/ui/package.json <<'EOF'
+  self_test_add_file web/packages/generated-types/package.json <<'EOF'
 {
-  "name": "@fixture/ui",
-  "version": "0.0.0"
-}
-EOF
-  self_test_add_file web/packages/wasm-redactor/package.json <<'EOF'
-{
-  "name": "@fixture/wasm-redactor",
+  "name": "@fixture/generated-types",
   "version": "0.0.0"
 }
 EOF
@@ -3927,13 +3921,13 @@ EOF
   "name": "@fixture/api-client",
   "version": "0.0.0",
   "dependencies": {
-    "@fixture/ui": "workspace:*",
-    "@fixture/wasm-redactor": "workspace:*"
+    "@fixture/generated-types": "workspace:*",
+    "react": "19.0.0"
   }
 }
 EOF
   self_test_add_file web/packages/api-client/src/index.ts <<'EOF'
-import { Button } from "../../ui";
+import { Button } from "../../generated-types";
 
 export const button = Button;
 EOF
@@ -6258,8 +6252,8 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
           continue
         }
         if (c == "\"" || c == "\047") { q = c; continue }
-        if (c == "{") d++
-        else if (c == "}") d--
+        if (c == "{" || c == "[") d++
+        else if (c == "}" || c == "]") d--
       }
       return d
     }
@@ -6280,7 +6274,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
       return ck
     }
 
-    function apply_dep_attr(ck, attr, rhs, lineno,   v) {
+    function apply_dep_attr(ck, attr, rhs, lineno,   v, items, count, i) {
       if (attr == "package") {
         v = unquote_str(rhs, lineno, "dependency package")
         if (v ~ /[\r\n\t]/) {
@@ -6297,6 +6291,10 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
         if (v != "") dep_path[ck] = v
       } else if (attr == "workspace") {
         if (rhs ~ /^true([[:space:]]|$)/) dep_ws[ck] = 1
+      } else if (attr == "features" && rhs ~ /^\[.*\]$/) {
+        count = split_inline_entries("{" substr(rhs, 2, length(rhs) - 2) "}", items)
+        for (i = 1; i <= count; i++)
+          if (unquote_str(items[i], lineno, "feature") == "cabi") dep_cabi[ck] = 1
       }
     }
 
@@ -6312,7 +6310,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
         }
         if (p_s ~ /[\r\n\t]/) gsub(/[\r\n\t]+/, " ", p_s)
         if (pv_s ~ /[\r\n\t]/) gsub(/[\r\n\t]+/, " ", pv_s)
-        print cur_file "\t" dep_kind[ck] "\t" dep_line[ck] "\t" k_s "\t" p_s "\t" pv_s "\t" (dep_ws[ck] + 0)
+        print cur_file "\t" dep_kind[ck] "\t" dep_line[ck] "\t" k_s "\t" p_s "\t" pv_s "\t" (dep_ws[ck] + 0) "\t" (dep_cabi[ck] + 0)
       }
       dep_count = 0
       split("", dep_order)
@@ -6323,6 +6321,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
       split("", dep_pkg)
       split("", dep_path)
       split("", dep_ws)
+      split("", dep_cabi)
     }
 
     function expand_inline(path_str, rhs, lineno,   items, nitems, idx, eq, lhs, val, kp, kn, subp) {
@@ -6724,6 +6723,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
         r_pkg[n_rows] = pkg
         r_pv[n_rows] = pv
         r_ws[n_rows] = ws_flag
+        r_cabi[n_rows] = f[8] + 0
 
         if (kind == "ws" && m ~ /^[^\/]+\/Cargo\.toml$/) {
           w = ws_of(m)
@@ -6731,6 +6731,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
           wrel = (pv != "" ? rel_from(w, pv) : "")
           ws_dep_pkg[w SUBSEP key] = eff_p
           ws_dep_rel[w SUBSEP key] = wrel
+          ws_cabi[w SUBSEP key] = r_cabi[n_rows]
           if (w == "desktop" && (wrel == "sdk" || wrel ~ /^sdk\//)) {
             desktop_sdk_key[key] = 1
             if (eff_p != "") desktop_sdk_pkg[norm_crate(eff_p)] = 1
@@ -6795,6 +6796,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
         src_target = target_for_path(m)
 
         eff_pkg = (pkg != "" ? pkg : key)
+        cabi = r_cabi[i]
         direct_rel = eff_rel = (pv != "" ? rel_from(mdir, pv) : "")
         if (kind != "ws" && ws_flag) {
           lookup = ""
@@ -6805,11 +6807,14 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
             # the member also spells a package or path. Check the path at its owner.
             eff_pkg = ws_dep_pkg[w SUBSEP lookup]
             eff_rel = ws_dep_rel[w SUBSEP lookup]
+            cabi = cabi || ws_cabi[w SUBSEP lookup]
             pkg = pv = ""
           }
         }
         eff_pkg_norm = norm_crate(eff_pkg)
         label = (eff_pkg != "" ? eff_pkg : key)
+        if (m == desktop_shell_infra && eff_rel == "sdk" && !cabi)
+          print m ":" ln ": desktop SDK dependency must enable the cabi feature"
 
         # ---- 1. Strict 4-layer crate edges + composition-root/xtask ban ----
         if ((m in src_layer) && (kind == "deps" || kind == "build")) {
@@ -7105,15 +7110,15 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
     }
 
     # cfg_attr may attach an export attribute, including its Rust 2024 unsafe form.
-    function graphics_export_attr(attr,   parts, count, i, token, depth, after_predicate, child) {
+    function export_attr(attr,   parts, count, i, token, depth, after_predicate, child) {
       if (attr ~ /^(no_mangle|export_name)( |$)/) return 1
-      if (attr ~ /^unsafe \( /) return graphics_export_attr(substr(attr, length("unsafe ( ") + 1))
+      if (attr ~ /^unsafe \( /) return export_attr(substr(attr, length("unsafe ( ") + 1))
       if (attr !~ /^cfg_attr \( /) return 0
       count = split(attr, parts, " ")
       for (i = 3; i <= count; i++) {
         token = parts[i]
         if (depth == 0 && (token == "," || token == ")")) {
-          if (child != "" && graphics_export_attr(child)) return 1
+          if (child != "" && export_attr(child)) return 1
           if (token == ")") break
           after_predicate = 1
           child = ""
@@ -7127,12 +7132,13 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
     }
 
     # Consume attribute and restricted visibility tokens before reading item qualifiers.
-    function graphics_prefix(token, ln) {
+    function rust_prefix(token, ln) {
       if (attr_depth > 0) {
         if (token == "[") attr_depth++
         if (token == "]" && --attr_depth == 0) {
-          if (graphics_export_attr(attr_text)) {
-            if (jni_file && !attr_inner && attr_text == "unsafe ( no_mangle )" && !item_export)
+          if (export_attr(attr_text)) {
+            if (sdk_file) has_export_attr = 1
+            else if (jni_file && !attr_inner && attr_text == "unsafe ( no_mangle )" && !item_export)
               item_export = attr_line
             else
               print cur_file ":" attr_line ": only JNI_OnLoad may have an export attribute ([forbidden_edges] graphics_exports)"
@@ -7171,7 +7177,7 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
     }
 
     function scan_rust_token(token, ln,   in_prefix) {
-      if (graphics_file) in_prefix = graphics_prefix(token, ln)
+      if (graphics_file || sdk_file) in_prefix = rust_prefix(token, ln)
       if (extern_line > 0) {
         if (extern_abi == "" && token ~ /^"/) { extern_abi = token; return }
         # Read through the name to distinguish a function from an import block or type.
@@ -7191,6 +7197,7 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
       sub(/^\357\273\277/, "", $0)
       cur_file = FILENAME
       graphics_file = (cur_file ~ /^graphics\//)
+      sdk_file = (cur_file ~ /^sdk\//)
       jni_file = (cur_file == "graphics/android-cdylib/src/jni_onload.rs")
       native_file = (cur_file ~ /^graphics\/crates\/android\/presentation\/src\/exports\//)
       debug_file = (cur_file == "graphics/crates/vulkan/infrastructure/src/vk/debug.rs")
@@ -7203,13 +7210,7 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
 
     {
       code = strip_rust_line($0)
-      if (cur_file ~ /^sdk\// && cur_file !~ /^sdk\/crates\/shared\/cabi\/presentation\//) {
-        if (code ~ /(^|[^A-Za-z0-9_])(no_mangle|export_name)([^A-Za-z0-9_]|$)/) {
-          has_export_attr = 1
-        }
-      }
-
-      if (!graphics_file && !extern_line && code !~ /extern/) next
+      if (!graphics_file && !sdk_file && !extern_line && code !~ /extern/) next
       # Keep UTF-8 bytes with their identifier so a longer name cannot match an allowed prefix.
       while (match(code, /^[[:space:]]+|^(r#)?[[:alpha:]_\200-\377][[:alnum:]_\200-\377]*|^"[^"]*"|^./)) {
         token = substr(code, 1, RLENGTH)
@@ -9452,7 +9453,7 @@ done < "$TMP/matches"
 
 # ------------------------------------------------------------------- web ------
 # [forbidden_edges] web_source_edges and web_to_web. The scan runs only when web/ exists.
-# It checks the four source-edge forms the rule names: package.json workspace:/file:/link:
+# It checks the four source-edge forms the rule names: package.json
 # dependencies, tsconfig*.json compilerOptions.paths (and baseUrl), Vite resolve.alias, and
 # relative import specifiers. Every path is resolved lexically from the file that names it
 # and must stay under web/; an app may reach packages, a package may not reach an app or an
@@ -9462,8 +9463,7 @@ done < "$TMP/matches"
 #
 # It does NOT catch: bare package specifiers resolved through node_modules (including a
 # package that points at a directory outside web/ through a symlink), aliased specifiers
-# (an alias definition is checked, not each use resolved through it), package.json
-# dependencies outside the workspace:/file:/link: forms, package.json exports/imports deep
+# (an alias definition is checked, not each use resolved through it), package.json exports/imports deep
 # entries, pnpm-workspace.yaml package globs, tsconfig extends/references/include or
 # unrelated compiler paths, Vite aliases built from variables or plugin configuration,
 # non-literal import specifiers (template strings), CSS @import/url(), HTML script/src
@@ -9507,6 +9507,20 @@ web_internal_edge() {
       ;;
   esac
   [ -n "$src_cat" ] || return 0
+  # The allowed package edges are acyclic by construction (layer-dependencies.toml).
+  if [ "$tgt_cat" = packages ] && [ -n "$tgt_pkg" ] && [ "$src_cat" != extensions ]; then
+    case "$src_cat/$src_pkg:$tgt_pkg" in
+      apps/*:ui|apps/*:api-client|apps/*:i18n|apps/*:generated-types|apps/web:audio|apps/web:wasm-redactor) ;;
+      apps/desktop:charts|apps/desktop:wasm-graphics)
+        violation "$file:$lineno: desktop cannot depend on $tgt_pkg ([package_graph])" ;;
+      apps/*:charts|apps/*:wasm-graphics) ;;
+      packages/ui:i18n|packages/api-client:generated-types|packages/i18n:generated-types|packages/audio:generated-types|packages/charts:ui) ;;
+      *)
+        if [ "$src_cat" != packages ] || [ "$src_pkg" != "$tgt_pkg" ] || [ "$what" = "manifest dependency" ]; then
+          violation "$file:$lineno: forbidden package edge $src_pkg -> $tgt_pkg ([package_graph])"
+        fi ;;
+    esac
+  fi
   # A consumer reaches a package through its exports entry, never its src/ tree (MF-1). A
   # package may import its own src/ files relatively.
   if [ "$tgt_cat" = "packages" ] && [ -n "$tgt_pkg" ]; then
@@ -9711,9 +9725,9 @@ web_json_values() {
             if (mode == "name" && depth == 1 && key == "name") print value
             if (mode == "baseUrl" && depth == 2 && container[2] == "compilerOptions" && key == mode)
               print FNR "\t" value
-            if (mode == "deps" && value ~ /^(workspace|file|link):/ &&
-                (container[depth] ~ /^(dependencies|devDependencies|peerDependencies|optionalDependencies)$/ ||
-                 key !~ /^(name|version|description|license|homepage|repository|author)$/))
+            if (mode == "deps" &&
+                ((depth == 2 && container[depth] ~ /^(dependencies|devDependencies|peerDependencies|optionalDependencies)$/) ||
+                 (value ~ /^(workspace|file|link):/ && key !~ /^(name|version|description|license|homepage|repository|author)$/)))
               print FNR "\t" key "\t" value
           } else if (mode == "paths" && depth == 4 && container[2] == "compilerOptions" &&
                      container[3] == "paths" && opening[depth] == "[") {
@@ -9762,6 +9776,9 @@ if [ -d web ]; then
       printf -v spec '%b' "$spec"
       case "$spec" in
         workspace:*)
+          if [ "$spec" != 'workspace:*' ]; then
+            violation "$file:$lineno: manifest dependency '$name' must use workspace:*"
+          fi
           # A pnpm alias names the destination before the range, e.g. @scope/pkg@*.
           workspace_spec="${spec#workspace:}"
           if [[ "$workspace_spec" == ./* || "$workspace_spec" == ../* ]]; then
@@ -9797,6 +9814,13 @@ if [ -d web ]; then
           esac
           web_check_relative "$file" "$lineno" "$p" "$ROOT_ABS/$file_dir" \
             "manifest dependency"
+          ;;
+        *)
+          if [ -n "$(web_pkg_dir "$name")" ]; then
+            violation "$file:$lineno: manifest dependency '$name' must use workspace:*"
+          elif ! [[ "$spec" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?(\+[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?$ ]]; then
+            violation "$file:$lineno: manifest dependency '$name' needs an exact version pin, found '$spec'"
+          fi
           ;;
       esac
     done < "$TMP/web_rows"
@@ -11055,7 +11079,7 @@ while IFS= read -r file; do
     *.swift|*.c|*.h) comment_marker="//" ;;
     *) comment_marker="#" ;;
   esac
-  LC_ALL=C grep -a -nE '\.\./backend|(^|[^A-Za-z0-9_])backend/|\.\./contracts|(^|[^A-Za-z0-9_])contracts/crates|\.\./sdk|(^|[^A-Za-z0-9_])sdk/crates' "./$file" > "$TMP/ios_refs" || [ "$?" -eq 1 ]
+  LC_ALL=C grep -a -nE '\.\./(backend|contracts|sdk)([^A-Za-z0-9_.-]|$)|(^|[^A-Za-z0-9_])(backend/|(contracts|sdk)/crates)' "./$file" > "$TMP/ios_refs" || [ "$?" -eq 1 ]
   while IFS=: read -r lineno line; do
     [ -n "$lineno" ] || continue
     # A UTF-8 byte order mark can open only the first line.

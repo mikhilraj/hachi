@@ -1325,12 +1325,13 @@ def check_citations(ctx):
 
 def comment_ref_candidates(ctx, decl, value):
     """The folders a comment_structure_ref may name, in the order they are tried."""
-    target = ctx.target_of(decl)
+    owner, under = ctx.override_target_of(decl)
+    target = owner or ctx.target_of(decl)
     target_dir = ctx.path(target)
     if value.startswith(ROOT_ANCHOR):
         return [resolve(ctx, target_dir, value)]
     candidates = [resolve(ctx, target_dir, value)]
-    parts = decl.relative_to(target_dir).parts
+    parts = Path(under).parts if owner else decl.relative_to(target_dir).parts
     # code-structures/{lang}/{group}/_template/...: the short form "comment-structures/{layer}/
     # {category}/" resolves under the declaring template's own {group}/_template/ segment.
     if (
@@ -1351,7 +1352,9 @@ def check_comment_refs(ctx):
     active = active_targets(ctx)
     targets = [t for t in ctx.generated_targets() if active is None or t in active]
     for target in targets:
-        for path, data in ctx.tomls_under(target + "/code-structures/"):
+        rules = ctx.tomls_under(target + "/code-structures/")
+        rules.extend(ctx.tomls_under(f"{OVERRIDES_DIR}/{target}/code-structures/"))
+        for path, data in rules:
             for where, value in find_key(data, "comment_structure_ref"):
                 total += 1
                 if not isinstance(value, str):
@@ -1486,19 +1489,42 @@ def split_row(line):
     return [cell.strip() for cell in re.split(r"(?<!\\)\|", text)]
 
 
+def markdown_lines(text):
+    """Blank fenced examples without joining tables or changing line numbers."""
+    closing = None
+    for line in text.splitlines():
+        if closing:
+            if closing.fullmatch(line):
+                closing = None
+        elif match := re.match(r" {0,3}(`{3,}|~{3,})", line):
+            fence = match[1]
+            closing = re.compile(r" {0,3}%s{%d,}[ \t]*" % (fence[0], len(fence)))
+        else:
+            yield line
+            continue
+        yield ""
+
+
 def rule_tables(text):
     """Yield (line number, cells) for every body row of a table whose first header is Rule ID."""
     in_table = False
-    for number, line in enumerate(text.splitlines(), 1):
+    columns = 0
+    for number, line in enumerate(markdown_lines(text), 1):
         if not re.search(r"(?<!\\)\|", line):
             in_table = False
+            columns = 0
             continue
         cells = split_row(line)
         first = cells[0].strip("`* ").lower() if cells else ""
         if first == "rule id":
-            in_table = True
+            columns = len(cells)
+            in_table = False
             continue
-        if not in_table or all(SEPARATOR_CELL.match(c) for c in cells if c):
+        if columns:
+            in_table = len(cells) == columns and all(SEPARATOR_CELL.fullmatch(c) for c in cells)
+            columns = 0
+            continue
+        if not in_table:
             continue
         yield number, cells
 
@@ -1828,7 +1854,18 @@ def fill_marked_line(ctx, relative, needle):
     return False
 
 
-def provider_words(ctx):
+def feature_strings(obj):
+    if isinstance(obj, dict):
+        for child in obj.values():
+            yield from feature_strings(child)
+    elif isinstance(obj, list):
+        for child in obj:
+            yield from feature_strings(child)
+    elif isinstance(obj, str):
+        yield obj
+
+
+def provider_words(ctx, result):
     """The provider and model word list from its one home, the product providers file.
 
     Returns (words, source, still_filled): `still_filled` is true when provider_words is empty and
@@ -1838,11 +1875,19 @@ def provider_words(ctx):
     if isinstance(providers, dict) and isinstance(providers.get("grep_patterns"), dict):
         words = providers["grep_patterns"].get("provider_words")
         if isinstance(words, list):
-            found = [
-                word
-                for word in words
-                if isinstance(word, str) and word.strip() and not carries_fill(word)
-            ]
+            features = dig(ctx.toml.get(ctx.path(FEATURE_SCOPE_FILE)), "features")
+            values = list(feature_strings(features))
+            found = []
+            for word in words:
+                if not isinstance(word, str) or not word.strip() or word.strip() != word:
+                    result.failures.append("%s: invalid provider_words entry %r" % (source, word))
+                if not isinstance(word, str) or not word.strip() or carries_fill(word):
+                    continue
+                word = word.strip()
+                found.append(word)
+                pattern = re.compile(r"(?<!\w)%s(?!\w)" % re.escape(word), re.I)
+                if not any(pattern.search(value) for value in values):
+                    result.failures.append("%s: provider word %r is unused by any feature" % (source, word))
             if found:
                 return found, source, False
     return [], source, fill_marked_line(ctx, PROVIDERS_FILE, "provider_words")
@@ -1852,8 +1897,21 @@ def exempt_lines(text, tables):
     """Line numbers that sit inside one of the named TOML tables (or their sub-tables)."""
     exempt = set()
     inside = False
-    for number, line in enumerate(text.splitlines(), 1):
-        if line.lstrip().startswith("["):
+    # Only real headers can switch tables. Skip strings and comments, including
+    # header-shaped lines in multiline examples.
+    offset = pos = 0
+    token = re.compile(r"""["'#]""")
+    for number, line in enumerate(text.split("\n"), 1):
+        start = offset
+        offset += len(line) + 1
+        outside = pos <= start
+        while match := token.search(text, pos, offset):
+            if match[0] == "#":
+                pos = offset
+                break
+            pos = _toml_string_end(text, match.start())
+        pos = max(pos, offset)
+        if outside and line.lstrip().startswith("["):
             try:
                 header = tomllib.loads(line)
             except tomllib.TOMLDecodeError:
@@ -1915,7 +1973,7 @@ def check_literal_names(ctx):
     result = Result("literal-names")
     words = identity_words(ctx, result)
     words += [(w, "forbidden name") for w in forbidden_names(ctx, result)]
-    providers, source, providers_filled = provider_words(ctx)
+    providers, source, providers_filled = provider_words(ctx, result)
     if not providers:
         if providers_filled:
             result.notes.append(
@@ -2085,13 +2143,17 @@ def compare_code_mirror(ctx, result, lang_dir):
 
 def normalise_refs(text, own, other):
     """Lines with every comment_structure_ref reduced to the short form, plus wrong-mirror lines."""
-    lines, wrong = [], []
-    for number, line in enumerate(text.splitlines(), 1):
-        if re.match(r"""\s*(?:comment_structure_ref|"comment_structure_ref"|'comment_structure_ref')\s*=""", line):
-            if other in line:
+    lines, wrong = text.splitlines(), []
+    try:
+        for key, _, value, numbers, _ in _decl_toml_values(text):
+            if key != "comment_structure_ref":
+                continue
+            number = numbers[0]
+            if other in value:
                 wrong.append(number)
-            line = line.replace(own, "comment-structures/").replace(other, "comment-structures/")
-        lines.append(line)
+            lines[number - 1] = lines[number - 1].replace(own, "comment-structures/").replace(other, "comment-structures/")
+    except tomllib.TOMLDecodeError:
+        pass  # The parse check owns malformed documents.
     return lines, wrong
 
 
@@ -2558,7 +2620,8 @@ def check_pair(result, label, table, universe, known, critical, file_level):
                 )
         naming = [
             n for n in cited_rows
-            if n in rows and target in rows[n] and any(scope in rows[n] for scope in critical)
+            if n in rows and re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(target), rows[n])
+            and any(scope in rows[n] for scope in critical)
         ]
         if critical and not naming:
             result.failures.append(
@@ -2774,7 +2837,8 @@ def check_blueprint_inner_scopes(ctx, result, rules):
         rule_binds = set(str_list(table.get("binds")) or [])
         if bound == "all":
             bound = set(ctx.registry)
-        rule_excludes = set(table.get("excludes") or {})
+        excludes = table.get("excludes")
+        rule_excludes = set(excludes) if isinstance(excludes, dict) else set()
         excluded = blueprint_scope_excludes(excludes_cell)
         if bound != rule_binds:
             result.failures.append(
@@ -2962,14 +3026,14 @@ def app_c_prefix_upper(ctx):
 
 
 def stack_files_outside_examples(ctx):
-    """The stack files the two code guards scan, in ctx.files order."""
+    """Include bookkeeping files in both code guards."""
     stack_root = ctx.stack_root_str
     examples_root = os.path.abspath(os.path.join(stack_root, EXAMPLES_DIR)) + os.sep
     tooling_roots = tuple(
         os.path.abspath(os.path.join(stack_root, d)) + os.sep for d in STACK_TOOLING_DIRS
     )
     found = []
-    for path in ctx.files:
+    for path in ctx.citation_files:
         absolute = os.path.abspath(str(path))
         if (
             not is_inside(absolute, stack_root)
@@ -3449,6 +3513,7 @@ def product_word_exempt(relative, term, start, end, line):
 def check_product_words(ctx):
     result = Result("product-words")
     matchers, hard_phrases, weak_phrases = product_word_regex(ctx, result)
+    module_names = set(manifest_module_names(ctx))
     matchers.extend(manifest_module_matchers(ctx))
     config_problems = len(result.failures)
     # Both code guards apply even before the app supplies a vocabulary.
@@ -3463,11 +3528,16 @@ def check_product_words(ctx):
         plural(code_scanned, "stack file"),
     )
     enforce = clean_targets(ctx, result)
-    targets = ctx.generated_targets()
+    targets = set(ctx.generated_targets()) | enforce
     # stack/examples/ is a different product by design: its own vocabulary is the input check 18
     # uses, and the app's vocabulary must not be applied to it. The broad group below skips it,
     # and there is no example group here.
-    groups = [(target, ctx.by_top.get(target, []), target in enforce) for target in targets]
+    target_files_by_id = {target: [] for target in sorted(targets)}
+    for path in ctx.citation_files:
+        target = ctx.target_of(path)
+        if target in target_files_by_id:
+            target_files_by_id[target].append(path)
+    groups = [(target, paths, target in enforce) for target, paths in target_files_by_id.items()]
     # Every other published file under stack/: the blueprints, STACK.md, templates, repo-scripts
     # and any future top-level folder. stack/examples/ is a different product by design and
     # stack/scripts/ holds the checker and its own inputs, so neither is scanned here. The target
@@ -3541,6 +3611,12 @@ def check_product_words(ctx):
                         text = data.decode("utf-8", errors="replace")
                         replaced_files += 1
                     scanned += 1
+                    modules = {}
+                    if path in ctx.toml and any(value in module_names for _, value in
+                                                 find_key(ctx.toml[path], "module") if isinstance(value, str)):
+                        for key, _, value, lines, _ in _decl_toml_values(text):
+                            if key == "module" and value in module_names:
+                                modules[lines[0]] = value
                     for number, line in enumerate(text.splitlines(), 1):
                         kept = []
                         for term, found, start, end in vocabulary_hits(line, matchers):
@@ -3553,6 +3629,9 @@ def check_product_words(ctx):
                                 continue
                             kept.append((term, found))
                             word_hits[term] = word_hits.get(term, 0) + 1
+                        if number in modules and not any(term == "module-name" for term, _ in kept):
+                            kept.append(("module-name", modules[number]))
+                            word_hits["module-name"] = word_hits.get("module-name", 0) + 1
                         for phrase, _, _, _ in vocabulary_hits(line, weak_phrases):
                             weak_hits[phrase] = weak_hits.get(phrase, 0) + 1
                             weak_files.add(relative)
@@ -3788,12 +3867,16 @@ def manifest_feature_scope(ctx, result):
             owners_by_target.setdefault(key, {})[name] = str_list(module.get("features")) or []
     for row in feature_scope_rows(data, result):
         ids.add(row["id"])
+        if "phase" in row and (type(row["phase"]) is not int or row["phase"] not in (1, 2)):
+            result.failures.append("%s: %s invalid phase %r" % (FEATURE_SCOPE_FILE, row["id"], row["phase"]))
         owners = row.get("owners", {})
         if not isinstance(owners, dict):
             result.failures.append("%s: %s owners must be a table" % (FEATURE_SCOPE_FILE, row["id"]))
         else:
             for key, modules in owners_by_target.items():
                 if key not in owners:
+                    if key == "backend" and any(row["id"] in features for features in modules.values()):
+                        result.failures.append("%s: %s requires owners.backend" % (FEATURE_SCOPE_FILE, row["id"]))
                     continue
                 owner = owners[key]
                 if owner == "none" and not any(row["id"] in features for features in modules.values()):
@@ -3801,6 +3884,10 @@ def manifest_feature_scope(ctx, result):
                 if not isinstance(owner, str) or owner not in modules:
                     result.failures.append(
                         "%s: %s owners.%s names unknown module %r" % (FEATURE_SCOPE_FILE, row["id"], key, owner)
+                    )
+                elif row["id"] not in modules[owner]:
+                    result.failures.append(
+                        "%s: owners.%s module %r does not implement %s" % (FEATURE_SCOPE_FILE, key, owner, row["id"])
                     )
         if row.get("phase") == 1:
             current.add(row["id"])
@@ -4148,7 +4235,7 @@ def ledger_rows(ctx, relative, result=None):
     # Check the body before filtering on id so malformed rows cannot disappear.
     previous = []
     in_table = has_table = False
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(markdown_lines(text), 1):
         cells = split_row(line)
         if len(cells) < 2 and not (in_table and re.search(r"(?<!\\)\|", line)):
             in_table = False
@@ -4389,7 +4476,7 @@ def check_product_registry(ctx, rule, parsed, path, result):
             invalid.append("http_status")
         if not isinstance(row.get("retired"), bool):
             invalid.append("retired")
-        if type(row.get("since")) is not int or not 0 <= row["since"] <= 0xFFFFFFFF:
+        if type(row.get("since")) is not int or not 1 <= row["since"] <= 0xFFFFFFFF:
             invalid.append("since")
         if invalid:
             result.failures.append("%s has missing or invalid fields %s" % (where, ", ".join(invalid)))
@@ -4442,9 +4529,23 @@ def check_contract_inventories(ctx, active, feature_ids, result):
         result.failures.append(
             "product/contracts/contract-inventory.toml: %s must be a list of names" % route_key
         )
+    if paths is None and routes == [] and ctx.toml.get(ctx.path("product/contracts/wire-routes.toml")) == {}:
+        paths = {}
     if not isinstance(paths, dict):
         result.failures.append("product/contracts/wire-routes.toml: expected a [paths] table")
         paths = {}
+
+    def endpoints(route):
+        method, path = row_field(route, "method"), row_field(route, "path")
+        if not isinstance(method, str) or not isinstance(path, str) or not path.startswith("/"):
+            return set()
+        return {(verb.strip().upper(), path) for verb in method.split(",") if verb.strip()}
+
+    owners = {}
+    if isinstance(stack_paths, dict):
+        for name, route in stack_paths.items():
+            for endpoint in endpoints(route):
+                owners[endpoint] = "%s in %s" % (name, WIRE_CONTRACT_FILE)
     for name in sorted(set(routes or ()) | paths.keys()):
         if row_field(stack_paths, name) is not None:
             result.failures.append(
@@ -4452,6 +4553,16 @@ def check_contract_inventories(ctx, active, feature_ids, result):
             )
         if not isinstance(paths.get(name), dict):
             result.failures.append("product/contracts/wire-routes.toml: expected [paths.%s]" % name)
+        elif not (pairs := endpoints(paths[name])):
+            result.failures.append("product/contracts/wire-routes.toml: %s needs a method and path" % name)
+        elif row_field(stack_paths, name) is None:
+            for pair in sorted(pairs):
+                if pair in owners:
+                    result.failures.append(
+                        "product/contracts/wire-routes.toml: %s duplicates %s %s from %s"
+                        % (name, *pair, owners[pair])
+                    )
+                owners[pair] = name
 
     if "kotlin-app" not in active:
         return
@@ -4464,12 +4575,13 @@ def check_contract_inventories(ctx, active, feature_ids, result):
     if not isinstance(modules, list):
         result.failures.append("product/contracts/kotlin-app-modules.toml: expected [[feature_modules]]")
         return
-    expected = {
-        ":feature:%s" % row.get("name"): str_list(row.get("features")) or []
+    manifest = {
+        ":feature:%s" % row.get("name"): row
         for row in manifest_rows(ctx)
-        if row.get("target") == "kotlin-app" and type(row.get("phase")) is int and row["phase"] == 1
+        if row.get("target") == "kotlin-app"
     }
-    generated = set()
+    expected = {path for path, row in manifest.items() if type(row.get("phase")) is int and row["phase"] == 1}
+    seen = set()
     for index, module in enumerate(modules):
         where = "product/contracts/kotlin-app-modules.toml: feature_modules[%d]" % index
         path = row_field(module, "gradle_path")
@@ -4479,31 +4591,33 @@ def check_contract_inventories(ctx, active, feature_ids, result):
         phase = module.get("phase", 1)
         if type(phase) is not int or phase not in (1, 2):
             result.failures.append("%s: invalid phase %r for %s" % (where, phase, path))
-            continue
-        if (phase != 1 or module.get("generated", True) is not True
-                or module.get("included_in_settings", True) is not True):
-            continue
         if not isinstance(path, str):
             result.failures.append("%s needs a gradle_path" % where)
             continue
-        if path in generated:
+        if path in seen:
             result.failures.append(
-                "product/contracts/kotlin-app-modules.toml: duplicate active [[feature_modules]] row for %s"
+                "product/contracts/kotlin-app-modules.toml: duplicate [[feature_modules]] row for %s"
                 % path
             )
-        generated.add(path)
+        seen.add(path)
+        active_phase = phase == 1
+        flags_match = all(module.get(flag, active_phase) is active_phase
+                          for flag in ("generated", "included_in_settings"))
+        if not flags_match or (path in manifest and phase != manifest[path].get("phase")):
+            result.failures.append("%s: %s phase and generation flags must match %s" % (where, path, MANIFEST_FILE))
+        features = str_list(manifest.get(path, {}).get("features")) or []
         declared = str_list(module.get("feature_ids"))
         if declared is None:
             result.failures.append("%s: %s needs a feature_ids list" % (where, path))
         elif unknown := sorted(set(declared) - feature_ids):
             result.failures.append("%s: %s has unknown feature_ids %s" % (where, path, unknown))
-        elif path in expected and sorted(declared) != sorted(expected[path]):
+        elif path in manifest and sorted(declared) != sorted(features):
             result.failures.append(
-                "%s: %s feature_ids must match %s %s" % (where, path, MANIFEST_FILE, expected[path])
+                "%s: %s feature_ids must match %s %s" % (where, path, MANIFEST_FILE, features)
             )
-    if generated != expected.keys():
-        missing = sorted(expected.keys() - generated)
-        extra = sorted(generated - expected.keys())
+    missing = sorted(expected - seen)
+    extra = sorted(seen - manifest.keys())
+    if missing or extra:
         result.failures.append(
             "product/contracts/kotlin-app-modules.toml: active [[feature_modules]] must match %s "
             "(missing %s, undeclared %s)" % (MANIFEST_FILE, missing, extra)
@@ -4527,6 +4641,8 @@ def check_contract_inventories(ctx, active, feature_ids, result):
 
 def check_data_refs(ctx):
     result = Result("data-refs")
+    if ctx.path(PROVIDERS_FILE) in ctx.toml:
+        provider_words(ctx, result)
     scope = ctx.toml.get(ctx.path(FEATURE_SCOPE_FILE))
     features = feature_scope_rows(scope, result) if isinstance(scope, dict) else []
     references = keys = files = 0
@@ -4770,12 +4886,12 @@ def _citation_text(text, marker):
             if text.startswith("[", pos) and CONFIRM_MARKER.match(text, pos):
                 continue
             if pos < len(text) and text[pos] in "([":
-                parts.append(text[start:pos])
                 hidden = pos
                 opener = text[pos]
                 closer = ")" if opener == "(" else "]"
                 pos += 1
                 nested, quote, first = 1, None, True
+                invalid = False
                 while pos < len(text) and nested:
                     c = text[pos]
                     pos += 1
@@ -4788,11 +4904,18 @@ def _citation_text(text, marker):
                         quote = ">"
                     elif opener == "(" and nested == 1 and c in "\"'" and text[pos - 2].isspace():
                         quote = c
+                    elif opener == "(" and not first and c.isspace() and text[pos:].lstrip()[:1] not in "\"')(":
+                        invalid = True
                     elif c == opener:
                         nested += 1
                     elif c == closer:
                         nested -= 1
                     first = first and c.isspace()
+                # Bare link destinations cannot contain free-standing prose.
+                if nested or invalid:
+                    pos = hidden + 1
+                    continue
+                parts.append(text[start:hidden])
                 if hidden <= marker.start() < pos:
                     return None
                 if pos <= marker.start():
@@ -4878,10 +5001,12 @@ def marker_citations(line, match):
     line, start = visible
     end = start + len(match.group(0))
     ids = LEDGER_CITE.findall(match.group(0))
-    if ids:
-        return list(dict.fromkeys(ids))
     following = CONFIRM_MARKER.search(line, end)
     suffix = line[end:following.start() if following else len(line)]
+    if ids:
+        tokens = [("id", ids, 0), *_citation_tokens(suffix)]
+        rows, _ = next(_citation_lists(tokens))
+        return list(dict.fromkeys(rows))
     ids, _ = _following_citations(suffix)
     if ids:
         return list(dict.fromkeys(ids))
@@ -7190,7 +7315,7 @@ def _decl_enum_variants(body):
     return names
 
 
-def _decl_base_names(value, own_name, name_pattern=r"[A-Z]\w*"):
+def _decl_base_names(value, own_name, name_pattern=r"[A-Z]\w*(?:\.[A-Z]\w*)*"):
     """The supertypes of an inheritance/conformance list, not the generic arguments."""
     names = set()
     value = re.split(r"\bwhere\b", value, maxsplit=1)[0]
@@ -7437,8 +7562,12 @@ def _decl_kotlin_members(body):
     text = re.sub(r"\n\s*(?==(?!=)|get\s*\(|:|\{)", " ", text)
     for part in _decl_split_top(text, ";}\n", expressions=True):
         part = part.strip()
-        while part.startswith("@") and (end := _decl_kotlin_annotation_end(part, 0)):
-            part = part[end:].lstrip()
+        # Annotations may be interleaved with visibility and override modifiers.
+        while prefix := re.match(r"(?:\w+\s+)*(?=@)", part):
+            end = _decl_kotlin_annotation_end(part, prefix.end())
+            if not end:
+                break
+            part = prefix.group() + part[end:].lstrip()
         if part:
             yield part
 
@@ -8863,6 +8992,7 @@ def _decl_parse(code, lang, *, file="", python=None, source=None):
                 declaration.start, declaration.end = opened, ended
             declaration.inits = []
             if lang == "swift":
+                body = re.sub(r"\b(static|class)[ \t]*\n\s*(?=(?:func|var|let)\b)", r"\1 ", body)
                 init_labels, init_required = [], set()
                 if kind == "protocol":
                     for line in _decl_top_lines(body):
@@ -8948,6 +9078,11 @@ def _decl_parse(code, lang, *, file="", python=None, source=None):
                     declaration.inits.append((labels, required))
                     declaration.members.add("init")
                     declaration.funcs.add("init")
+                if kind == "extension":
+                    for members, category in ((declaration.funcs, "method"), (declaration.fields, "property"),
+                                              (declaration.static_funcs, "static method"),
+                                              (declaration.statics, "static property")):
+                        declaration.defaults.update((member, category) for member in members)
                 if kind == "struct" and not declaration.inits:
                     declaration.inits.append((init_labels, init_required))
                     declaration.members.add("init")
@@ -10280,6 +10415,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         self.completed = {}
         self.reads = set()
         self.annotations = {}
+        self.factory_calls = set()
         self.pending_generators = set()
         self.repeating = False
         self.deferred = False
@@ -10670,10 +10806,22 @@ class _DeclPythonUses(ast.NodeVisitor):
                     continue
                 row, col = token.start
                 column = len(lines[row - 1][:col].encode()) + (node.col_offset - 1 if row == 1 else 0)
-                prefix, found, _ = token.string.encode().partition(value)
+                raw = token.string.encode()
+                # A continued Python string loses both the slash and newline.
+                # Keep a span for each physical piece of the decoded value.
+                pieces = re.split(rb"(?<!\\)\\\n", raw)
+                prefix, found, _ = b"".join(pieces).partition(value)
                 if not found:
-                    prefix = b""
-                spans.append((offset, offset + len(value), node.lineno + row - 1, column, prefix, found))
+                    spans.append((offset, offset + len(value), node.lineno + row - 1, column, b""))
+                else:
+                    start = offset - len(prefix)
+                    for piece in pieces:
+                        # The closing quotes must not overlap the following literal.
+                        end = min(start + len(piece), offset + len(value))
+                        spans.append((start, end, node.lineno + row - 1, column, piece))
+                        start += len(piece)
+                        row += piece.count(b"\n") + 1
+                        column = 0
                 offset += len(value)
         except (tokenize.TokenError, SyntaxError, ValueError):
             spans.clear()
@@ -10685,10 +10833,10 @@ class _DeclPythonUses(ast.NodeVisitor):
                 continue
             pos = starts[part.lineno - 1] + part.col_offset
             ast.copy_location(part, node)
-            for start, end, row, column, prefix, found in spans:
+            for start, end, row, column, piece in spans:
                 if start <= pos < end:
                     # Escapes may add decoded newlines. Fall back to the token start.
-                    before = prefix + found[:pos - start]
+                    before = piece[:pos - start]
                     part.lineno = row + before.count(b"\n")
                     part.col_offset = len(before.rpartition(b"\n")[2]) + (0 if b"\n" in before else column)
                     break
@@ -10745,7 +10893,7 @@ class _DeclPythonUses(ast.NodeVisitor):
             for index, part in enumerate(target.elts):
                 yield from self.unpack_targets(part, value.elts[index] if paired else None)
         elif (self.scope is self.module and isinstance(target, ast.Name) and isinstance(value, ast.Call)
-              and self.implicit_alias(value) and self.declare(target.id, "type")):
+              and value in self.factory_calls and self.declare(target.id, "type")):
             yield target, value
         else:
             yield target, self.non_list_origin(value) if value else None
@@ -11359,6 +11507,12 @@ class _DeclPythonUses(ast.NodeVisitor):
         func = node.func
         inner, builtin = self.call_target(func)
         factory = self.typing_member(func)
+        # A later tuple element can rebind this callee before unpacking begins.
+        if self.scope is self.module:
+            if self.implicit_alias(node):
+                self.factory_calls.add(node)
+            else:
+                self.factory_calls.discard(node)
         consumer = mutation = None
         iterable_index = 0
         if builtin in ("next", "list", "tuple", "set", "dict", "frozenset", "sum", "any", "all",
@@ -11562,8 +11716,18 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
         # Preserve offsets while treating explicit line continuations as trivia.
         cleaned = cleaned.replace("\\\n", " \n")
     used_positions = set()
+    kotlin_imports = {}
 
     def add(name, position, context):
+        if lang in ("swift", "kotlin") and context in ("type", "extension") and name in visible:
+            # Resolve a path through a declared owner. Framework/module prefixes
+            # without a local declaration retain their own allow-list handling.
+            tail = re.match(r"(?:\.[A-Z]\w*)+", cleaned[position + len(name):])
+            if tail and not (lang == "swift" and tail.group() in (".Type", ".Protocol")):
+                owner = visible[name].qualified_name
+                imported = kotlin_imports.get(name)
+                if imported is None or imported.endswith("." + owner):
+                    name = owner + tail.group()
         spelling = name
         root, dot, member = name.partition(".")
         if any(start <= position < end for start, end in generic_params.get(root, ())):
@@ -11679,6 +11843,8 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
     elif lang == "kotlin":
         alias_positions = set()
         for match in _DECL_KOTLIN_IMPORT.finditer(cleaned):
+            if not match.group("alias"):
+                kotlin_imports[match.group("leaf")] = "." + re.sub(r"\s+", "", match.group("path"))
             # A member, enum constant or wildcard still references its enclosing type.
             segments = _DECL_KOTLIN_IMPORT_SEGMENT.finditer(cleaned, *match.span("path"))
             for segment in reversed(list(segments)):
@@ -11689,7 +11855,7 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
             if match.group("alias"):
                 alias_positions.add(match.start("alias"))
         type_name = "(" + _DECL_KOTLIN_TYPE_NAME + ")"
-        for match in re.finditer(r"(?<!:):(?!:)[ \t]*(?:@\w+[ \t]+)*\(?[ \t]*" + type_name, cleaned):
+        for match in re.finditer(r"(?<![:?]):(?!:)[ \t]*(?:@\w+[ \t]+)*\(?[ \t]*" + type_name, cleaned):
             add(match.group(1).strip("`"), match.start(1), "type")
         for match, _ in _decl_constructor_calls(cleaned, _DECL_KOTLIN_TYPE_NAME, lang):
             if not skip_call(match.start(1)):
@@ -12018,6 +12184,15 @@ def _decl_ts_base_groups(child):
             tuple(base.split(".")), source.bindings, source.pos, type_use=True, heritage=True)]
 
 
+def _decl_scoped_type(visible, name, namespace):
+    while namespace:
+        key = namespace + "." + name
+        if key in visible:
+            return visible[key]
+        namespace = namespace.rpartition(".")[0]
+    return visible.get(name)
+
+
 def _decl_bases(child, visible):
     """All named requirements apply, including those reached through aliases."""
     if child.lang == "typescript":
@@ -12025,12 +12200,9 @@ def _decl_bases(child, visible):
             yield from group
     else:
         for base in sorted(child.bases, reverse=True):
-            namespace = child.qualified_name.rpartition(".")[0]
-            while namespace and namespace + "." + base not in visible:
-                namespace = namespace.rpartition(".")[0]
-            key = namespace + "." + base if namespace else base
-            if key in visible:
-                yield visible[key]
+            parent = _decl_scoped_type(visible, base, child.qualified_name.rpartition(".")[0])
+            if parent is not None:
+                yield parent
 
 
 def _decl_ts_superclasses(source):
@@ -12381,6 +12553,7 @@ def _decl_scan(ctx):
     rust_use_aliases = {target: {} for target in targets}
     kotlin_extensions = {target: set() for target in targets}
     kotlin_variants = {target: {} for target in targets}
+    type_scopes = {}
     private_extensions = {}
     local_extensions = {}
     # Kotlin functions are callables, not types: a `fun Name(` declaration resolves a call
@@ -12391,9 +12564,15 @@ def _decl_scan(ctx):
     for target in targets:
         for snippet in snippets[target]:
             template = "/code-structures/" in snippet.file
-            if not template and snippet.lang != "kotlin":
+            if not template and snippet.lang not in ("swift", "kotlin"):
                 continue
             for declaration in snippet.declarations():
+                # Record lexical ranges before merging declarations from other snippets.
+                if (snippet.lang in ("swift", "kotlin") and declaration.kind != "fun"
+                        and declaration.start is not None and declaration.end is not None):
+                    type_scopes.setdefault(snippet, []).append(
+                        (declaration.start, declaration.end, declaration.qualified_name)
+                    )
                 if declaration.receiver:
                     key = (declaration.receiver, declaration.name)
                     if declaration.start is not None or not template:
@@ -12780,6 +12959,13 @@ def _decl_scan(ctx):
                 continue
             cleaned = _decl_clean(snippet.text, lang)
             name_pattern = _DECL_KOTLIN_TYPE_NAME if lang == "kotlin" else r"[A-Z]\w*"
+            types = visible.get(lang, {})
+            scopes = sorted(type_scopes.get(snippet, ()), reverse=True)
+
+            def scoped_type(name, position):
+                namespace = next((owner for start, end, owner in scopes if start < position < end), "")
+                return _decl_scoped_type(types, name, namespace)
+
             for call, open_paren in _decl_constructor_calls(cleaned, name_pattern, lang):
                 position = call.start(1)
                 prefix = cleaned[max(0, position - 16):position]
@@ -12787,7 +12973,7 @@ def _decl_scan(ctx):
                     continue
                 if prefix.rstrip().endswith("@"):
                     continue
-                declaration = visible.get(lang, {}).get(call.group(1).strip("`"))
+                declaration = scoped_type(call.group(1).strip("`"), position)
                 if (declaration is None or not declaration.complete
                         or not declaration.concrete or declaration.kind == "variant"):
                     stats["k3_ctor_skipped"] += 1
@@ -12843,7 +13029,9 @@ def _decl_scan(ctx):
                     declaration = None
                     for dep in vis_targets:
                         bucket = declarations.get(dep, {}).get(lang, {})
-                        cand = bucket.get(qualifier + "." + type_name) or bucket.get(type_name)
+                        owner = types.get(qualifier)
+                        prefix = owner.qualified_name if owner else qualifier
+                        cand = bucket.get(prefix + "." + type_name) or bucket.get(type_name)
                         if cand is None:
                             continue
                         if dep != target and not cand.exported:
@@ -12855,9 +13043,8 @@ def _decl_scan(ctx):
                         stats["k3_member_skipped"] += 1
                         continue
                 else:
-                    declaration = visible.get(lang, {}).get(type_name)
-                if (declaration is None or not declaration.complete or not declaration.concrete
-                        or (not declaration.members and declaration.kind != "class")):
+                    declaration = scoped_type(type_name, access.start())
+                if declaration is None or (not declaration.members and declaration.kind != "class"):
                     stats["k3_member_skipped"] += 1
                     continue
                 members = set(declaration.members) | set(declaration.cases)
@@ -12889,6 +13076,11 @@ def _decl_scan(ctx):
                     member in DECLARATIONS_UNIVERSAL_MEMBERS and member not in declaration.statics
                 ):
                     stats["k3_member_checked"] += 1
+                    continue
+                # An excerpt or parameterized body can omit top-level members
+                # while still defining a nested type with its own full shape.
+                if not declaration.namespace and not (declaration.complete and declaration.concrete):
+                    stats["k3_member_skipped"] += 1
                     continue
                 stats["k3_member_checked"] += 1
                 findings.append({
@@ -13449,6 +13641,10 @@ def todo_report(ctx):
     steps_by_file = {
         relative: step["step"] for step in steps for relative in step["files"]
     }
+    paths = "|".join(map(re.escape, sorted(steps_by_file, key=len, reverse=True)))
+    plan_path = re.compile(
+        r"(?<![\w./-])(?:%s)?(%s)(?=$|[\s:;,'\"`)\]])" % (re.escape(ROOT_ANCHOR), paths)
+    ) if paths else None
     companion_step = steps_by_file.get("product/_blueprints/_template.md")
     items = 0
     steps_with_work = 0
@@ -13540,12 +13736,9 @@ def todo_report(ctx):
     other = []
     for name, result in results:
         for message in result.failures:
-            # A direct diagnostic can name any canonical plan path, including spaces
-            # or an extension the prose matcher does not know.
-            relative = message.partition(":")[0]
-            if relative not in steps_by_file:
-                relative = failure_app_file(message)
-            matched = re.match(r"^([^:]+):(\d+):", message)
+            planned = plan_path.search(message) if plan_path else None
+            relative = planned[1] if planned else failure_app_file(message)
+            matched = re.match(r"^(.+?):(\d+):", message)
             if name == "check_fill_markers" and matched is not None:
                 key = (matched.group(1), int(matched.group(2)))
                 if key in fill_keys or key in deleted_lines:

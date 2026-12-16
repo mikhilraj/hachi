@@ -5092,6 +5092,84 @@ class Base { func read() {} }""",
                 self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                       [("K2", name, "Bad conforms to Reader") for name in ("size", "read")])
 
+    def test_unqualified_receiver_prefers_its_enclosing_type(self):
+        for lang, method, param in (("swift", "func", "_ w"), ("kotlin", "fun", "w")):
+            code = f"""class One {{ class Widget {{ {method} read() {{}} }} }}
+class Two {{
+    class Widget {{ {method} write() {{}} }}
+    {method} use({param}: Widget) {{ w.write(); w.read() }}
+}}"""
+            findings, stats = self.scan_targets(lang, "source", (), (code,), "")
+            self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K3", "read")])
+            self.assertEqual(stats["k3_member_checked"], 2)
+
+    def test_excerpt_nested_receivers_still_check_members(self):
+        code = """// excerpt
+sealed interface Event {
+    data class Ready(val message: String) : Event
+}
+fun use(e: Event.Ready) { e.message; e.other }"""
+        for key in ("example", "body"):
+            with self.subTest(key=key):
+                findings, stats = self.scan_targets("kotlin", "source", (), (code,), "", key=key)
+                self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K3", "other")])
+                self.assertEqual(stats["k3_member_checked"], 2)
+
+    def test_qualified_protocol_requires_its_methods(self):
+        for lang, contract, method in (("swift", "protocol", "func"), ("kotlin", "interface", "fun")):
+            code = f"""class Box {{ {contract} Reader {{ {method} read() }} }}
+class Bad: Box.Reader {{ {method} other() {{}} }}"""
+            findings, stats = self.scan_targets(lang, "source", (), (code,), "")
+            self.assertEqual(stats["k2_checked"], 1)
+            self.assertEqual([(f["name"], f["context"]) for f in findings], [("read", "Bad conforms to Box.Reader")])
+
+    def test_nested_parameter_types_require_declared_members(self):
+        for lang, method in (("swift", "func"), ("kotlin", "fun")):
+            code = f"class Box {{ class Present {{}} }}\n{method} use(a: Box.Present, b: Box.Missing) {{}}"
+            findings, _ = self.scan_targets(lang, "source", (), (code,), "")
+            self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "Box.Missing")])
+
+    def test_swift_extension_does_not_declare_a_missing_nested_type(self):
+        code = "struct Box {}\nextension Box.Missing {}"
+        findings, _ = self.scan_targets("swift", "source", (), (code,), "")
+        self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "Box.Missing")])
+
+    def test_swift_protocol_extension_supplies_a_default(self):
+        types = "protocol Reader { func read() }\nstruct Good: Reader {}"
+        extension = "extension Reader { func read() {} }"
+        for snippets in ((types, extension), (extension, types)):
+            findings, stats = self.scan_targets("swift", "source", (), snippets, "")
+            self.assertEqual(findings, [])
+            self.assertEqual(stats["k2_checked"], 1)
+
+    def test_swift_split_static_modifier_cannot_implement_instance_method(self):
+        for modifier in ("static", "class"):
+            code = "protocol Reader { func read() }\nclass Bad: Reader { " + modifier + "\nfunc read() {} }"
+            findings, _ = self.scan_targets("swift", "source", (), (code,), "")
+            self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K2", "read")])
+
+    def test_kotlin_modifiers_before_annotations_preserve_methods(self):
+        code = """interface Reader { public @Deprecated("old") fun read() }
+class Good: Reader { override @Deprecated("old") fun read() {} }
+class Bad: Reader { fun other() {} }"""
+        findings, _ = self.scan_targets("kotlin", "source", (), (code,), "")
+        self.assertEqual([(f["name"], f["context"]) for f in findings], [("read", "Bad conforms to Reader")])
+
+    def test_python_factory_identity_is_captured_before_the_next_element(self):
+        for before, after, expected in (("Factory", "dict", []), ("dict", "Factory", [("WidgetItem", "import")])):
+            provider = (f"from typing import TypeVar as Factory\nTypeVar = {before}\n"
+                        f"def reset():\n    global TypeVar\n    TypeVar = {after}\n"
+                        'WidgetItem, other = TypeVar("WidgetItem"), reset()')
+            consumer = "from schema import WidgetItem"
+            findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")
+            self.assertEqual([(f["name"], f["context"]) for f in findings], expected)
+
+    def test_python_annotation_continuation_retains_physical_lines(self):
+        code = 'field: """tuple[\\\n    FirstMissing,\n    SecondMissing]"""'
+        content = "code = '''\n" + code + "\n'''"
+        findings, _ = self.scan_targets("python", "source", (), (content,), "", key=None)
+        self.assertEqual([(f["name"], f["line"]) for f in findings], [("FirstMissing", 3), ("SecondMissing", 4)])
+
     def test_nested_conformers_with_same_leaf_have_separate_members(self):
         for lang, contract, method in (("swift", "protocol", "func"), ("kotlin", "interface", "fun")):
             with self.subTest(lang=lang):
@@ -5424,7 +5502,10 @@ func readState(_ state: SdkStateSource.State) { _ = state.wrappedValue }
                 findings, stats = self.scan_targets(
                     "swift", "swift-sdk", apps, (sdk_example,), app_example, allow
                 )
-                self.assertEqual(findings, [])
+                # The private nested type is unavailable to consumers; their
+                # unqualified SwiftUI State still resolves through the allow list.
+                self.assertCountEqual([(f["target"], f["kind"], f["name"]) for f in findings],
+                                      [(target, "K1", "SdkStateSource.State") for target in apps])
                 self.assertTrue(any(key[:4] == ("swift-sdk", "State", "swift", "template")
                                     for key in stats["accepted"]))
                 for target in apps:
@@ -5904,6 +5985,83 @@ class RepositoryScriptTests(unittest.TestCase):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source, encoding="utf-8")
+
+    def test_apps_use_only_their_permitted_packages(self):
+        for app, package in (("staff-console", "audio"), ("desktop", "wasm-redactor")):
+            self.write_files({
+                f"web/apps/{app}/package.json": '{"dependencies":{"@demo/' + package + '":"workspace:*"}}',
+                f"web/packages/{package}/package.json": '{"name":"@demo/' + package + '"}',
+            })
+            self.assertIn(f"{app} -> {package}", "\n".join(self.check_script("check_boundaries.sh", 1)))
+
+    def test_web_package_graph_rejects_cycles(self):
+        self.write_files({
+            "web/packages/ui/package.json": '{"name":"ui","dependencies":{"i18n":"workspace:*"}}',
+            "web/packages/i18n/package.json": '{"name":"i18n","dependencies":{"ui":"workspace:*"}}',
+        })
+        self.assertIn("i18n -> ui", "\n".join(self.check_script("check_boundaries.sh", 1)))
+        self.write_files({"web/packages/i18n/package.json": '{"name":"i18n"}'})
+        self.check_script("check_boundaries.sh", 0)
+
+    def test_web_manifest_requires_exact_external_and_workspace_internal_pins(self):
+        path = "web/apps/web/package.json"
+        self.write_files({"web/packages/ui/package.json": '{"name":"ui"}',
+                          path: '{"dependencies":{"ui":"1.0.0","react":"^19.0.0"}}'})
+        output = "\n".join(self.check_script("check_boundaries.sh", 1))
+        self.assertIn("must use workspace:*", output)
+        self.assertIn("exact version pin", output)
+        self.write_files({path: '{"dependencies":{"ui":"workspace:*","react":"19.0.0"}}'})
+        self.check_script("check_boundaries.sh", 0)
+
+    def test_desktop_direct_sdk_path_requires_cabi(self):
+        path = "desktop/crates/shell/infrastructure/Cargo.toml"
+        self.write_files({path: '[dependencies]\ncore = {path = "../../../../sdk", features = ["other"]}'})
+        self.assertIn("cabi", "\n".join(self.check_script("check_boundaries.sh", 1)))
+        self.write_files({path: '[dependencies.core]\npath = "../../../../sdk"\nfeatures = [\n"other", "cabi",\n]'})
+        self.check_script("check_boundaries.sh", 0)
+
+    def test_desktop_inherited_sdk_path_combines_features(self):
+        root = "desktop/Cargo.toml"
+        path = "desktop/crates/shell/infrastructure/Cargo.toml"
+        self.write_files({root: '[workspace.dependencies]\ncore = {path = "../sdk"}',
+                          path: '[dependencies]\ncore.workspace = true'})
+        self.assertIn("cabi", "\n".join(self.check_script("check_boundaries.sh", 1)))
+        self.write_files({path: '[dependencies]\ncore = {workspace = true, features = ["cabi"]}'})
+        self.check_script("check_boundaries.sh", 0)
+        self.write_files({root: '[workspace.dependencies]\ncore = {path = "../sdk", features = ["cabi"]}',
+                          path: '[dependencies]\ncore.workspace = true'})
+        self.check_script("check_boundaries.sh", 0)
+
+    def test_sdk_export_name_as_function_is_not_an_attribute(self):
+        self.write_files({"sdk/src/lib.rs": 'fn export_name() {}\ntype Callback = extern "C" fn();'})
+        self.check_script("check_boundaries.sh", 0)
+
+    def test_swift_package_local_sdk_prefix(self):
+        path = "ios/swift-sdk/Package.swift"
+        self.write_files({path: 'let folder = "../sdk-baselines"'})
+        self.check_script("check_boundaries.sh", 0)
+        self.write_files({path: 'let folder = "../sdk/crates"'})
+        self.check_script("check_boundaries.sh", 1)
+
+    def test_rust_module_attribute_after_semicolon(self):
+        self.write_files({"sdk/src/mod.rs": "mod x; #[cfg(test)] mod tests;"})
+        self.check_script("check_module_files.sh", 0)
+
+    def test_derived_prefix_does_not_hide_a_full_display_name(self):
+        self.write_project_identity("AcmeCore Reader")
+        self.write_files({"docs/notes.md": "AcmeCore Reader"})
+        self.check_script("rename.sh", 1, "--check")
+        self.write_project_identity("AcmeCore")
+        self.check_script("rename.sh", 0, "--check")
+
+    def test_window_title_and_derived_identifier_can_share_a_line(self):
+        self.write_project_identity("Acme Reader")
+        path = "desktop/src/window.rs"
+        title = 'AcmeCore::new().title("Acme Reader")'
+        self.write_files({path: title})
+        self.check_script("rename.sh", 0, "--check")
+        self.write_files({path: title + " // Acme"})
+        self.check_script("rename.sh", 1, "--check")
 
     def test_feature_registration_and_runtime_exposure_are_both_required(self):
         settings = "android/settings.gradle.kts"
@@ -7570,7 +7728,7 @@ class ManifestCoverageTests(unittest.TestCase):
             stack, app = self.copied_library(tmp)
             ctx = check_config.Context(app, app_root=app, stack_root=stack)
             scope = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]
-            scope["features"].append({"id": "LF-04", "phase": 2})
+            scope["features"].append({"id": "LF-04", "phase": 2, "owners": {"backend": "laterbox"}})
             scope["phases"]["phase_2"].append("LF-04")
             module = {"name": "laterbox", "target": "rust-backend", "phase": 1, "layers": ["domain"]}
             ctx.toml[ctx.path(check_config.MANIFEST_FILE)]["modules"].append(module)
@@ -7590,7 +7748,7 @@ class ManifestCoverageTests(unittest.TestCase):
             stack, app = self.copied_library(tmp)
             ctx = check_config.Context(app, app_root=app, stack_root=stack)
             scope = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]
-            feature = {"id": "LF-04"}
+            feature = {"id": "LF-04", "owners": {"backend": "holdings"}}
             scope["features"].append(feature)
             scope["phases"].pop("phase_2", None)
             modules = ctx.toml[ctx.path(check_config.MANIFEST_FILE)]["modules"]
@@ -7658,6 +7816,7 @@ class ManifestCoverageTests(unittest.TestCase):
             unlisted = f"{check_config.FEATURE_SCOPE_FILE}: phase-1 feature LF-04 is missing from [phases] phase_1"
             uncovered = "product/product.toml: phase-1 feature LF-04 has no module"
             self.assertCountEqual(check_config.check_manifest(ctx).failures, [unlisted, uncovered])
+            scope["features"][-1]["owners"] = {"backend": "holdings"}
             ctx.toml[ctx.path(check_config.MANIFEST_FILE)]["modules"][0]["features"].append("LF-04")
             self.assertEqual(check_config.check_manifest(ctx).failures, [unlisted])
             scope["phases"]["phase_1"].append("LF-04")
