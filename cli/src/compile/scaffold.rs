@@ -105,7 +105,7 @@ pub(super) fn active_app_owner(rules: &Toml, module: &str, feature: &str) -> boo
                     || contains(ids),
                     |text| {
                         text.split(|c: char| c.is_whitespace() || c == ',')
-                            .any(|id| id.trim_end_matches(['.', ',', ';']) == feature)
+                            .any(|id| id.trim_matches(['.', ',', ';', '(', ')']) == feature)
                     },
                 )
             })
@@ -543,6 +543,11 @@ fn sdk_class(example: &str, filename: &str, app: &Android, team: &str) -> Result
         // Keep all declarable buckets, including resolvable ones. Exclude
         // only the tool inputs added by the language and Android plugins.
         source = source
+            .replace(
+                r#"configuration.startsWith("test") || configuration.startsWith("androidTest")"#,
+                r#"configuration.matches(Regex("(test|androidTest)([A-Z][A-Za-z0-9]*)?(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor|Classpath)")) ||
+        configuration.matches(Regex(".+(UnitTest|AndroidTest)(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor)"))"#,
+            )
             .replace("(Compile|Runtime)Classpath", "(Compile|Runtime|LintChecks)Classpath")
             .replace("when (dependency) {", r#"if (configuration.isCanBeResolved) {
                     // Some AGP versions mark test classpaths declarable. Check every
@@ -561,7 +566,13 @@ fn sdk_class(example: &str, filename: &str, app: &Android, team: &str) -> Result
                         "kotlinCompilerPluginClasspathMain", "kotlinCompilerPluginClasspathTest" ->
                             coordinate == "org.jetbrains.kotlin:kotlin-scripting-compiler-embeddable"
                         "androidJacocoAnt" -> android && coordinate == "org.jacoco:org.jacoco.ant"
-                        "androidJdkImage", "androidApis" -> android && dependency is FileCollectionDependency
+                        "androidJdkImage" -> android && dependency is FileCollectionDependency
+                        "androidApis" -> android && dependency is FileCollectionDependency &&
+                            dependency.files.files.singleOrNull()?.let { jar ->
+                                jar.name == "android.jar" && project.extensions.getByType(
+                                    com.android.build.api.variant.AndroidComponentsExtension::class.java
+                                ).sdkComponents.bootClasspath.get().any { it.asFile == jar }
+                            } == true
                         else -> android && name == "_internal-unified-test-platform-${dependency.name}" &&
                             dependency.group in setOf("com.android.tools.utp", "com.google.testing.platform")
                     }
@@ -578,11 +589,27 @@ fn applies_plugin(script: &str, id: &str) -> Result<bool> {
     let code = symbols::mask(script, "kotlin")?;
     let visible = symbols::without_comments(script, "kotlin")?;
     let call = Regex::new(&format!(r#"\bid\s*\(\s*"{}"\s*\)"#, regex::escape(id))).unwrap();
-    static DISABLED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^\s*\.?\s*apply\s*(?:\(\s*)?false\b").unwrap());
+    static DISABLED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:\.?\s*version\b[^\n;{}]*?)?\.?\s*\bapply\s*(?:\(\s*)*false\b").unwrap()
+    });
     Ok(call
         .find_iter(&visible)
         .any(|m| code[m.start()..].starts_with("id") && !DISABLED.is_match(&code[m.end()..])))
+}
+
+fn settings_locking(script: &str) -> Result<bool> {
+    static BUILD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bbuildscript\s*\{").unwrap());
+    let code = symbols::mask(script, "kotlin")?;
+    Ok(BUILD.find_iter(&code).any(|m| {
+        let rest = &code[m.end() - 1..];
+        let Some(len) = symbols::group_len(rest) else {
+            return false;
+        };
+        let block = rest[..len].split_whitespace().collect::<String>();
+        block.contains("configurations.classpath")
+            && block.contains("resolutionStrategy.activateDependencyLocking()")
+            && block.contains("lockMode.set(LockMode.STRICT)")
+    }))
 }
 
 struct Android {
@@ -998,6 +1025,20 @@ impl Compiler {
         for dir in [format!("{prefix}android"), logic.clone()] {
             let path = format!("{dir}/settings-gradle.lockfile");
             let old = self.existing(&path)?;
+            if old.as_ref().is_some_and(|text| {
+                !text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.starts_with('#'))
+                    .filter_map(|line| line.split_once('='))
+                    .any(|(_, names)| names.split(',').any(|name| name.trim() == "classpath"))
+            }) {
+                self.plan.question(
+                    "plugin",
+                    &path,
+                    "Reconcile missing settings classpath lock state",
+                );
+            }
             let lock = old
                 .clone()
                 .unwrap_or_else(|| "empty=classpath,incomingCatalogForLibs0\n".into());
@@ -1179,7 +1220,7 @@ impl Compiler {
         // A declared ID passed as the name selects the same feature as an
         // explicit argument. Keep free-form names available for new features.
         let by_name = kind == "feature" && feature.is_empty();
-        let features = FeatureScope::new(lock.as_ref(), if by_name { name } else { feature });
+        let mut features = FeatureScope::new(lock.as_ref(), if by_name { name } else { feature });
         let feature = if by_name
             && (features.declares(name)
                 || self
@@ -1191,19 +1232,23 @@ impl Compiler {
         {
             name
         } else {
+            if by_name {
+                features = FeatureScope::new(lock.as_ref(), "");
+            }
             feature
         };
         self.plan.scope = json!({"kind":scope,"target":target,"name":name,"feature":(!feature.is_empty()).then_some(feature)});
         if self.graph.scope.modules.iter().any(|m| {
-            m.invalid_phase
-                && targets.contains(&m.target)
-                && (feature.is_empty() || m.features.iter().any(|id| id == feature))
+            (m.invalid_features
+                || m.invalid_phase
+                    && (feature.is_empty() || m.features.iter().any(|id| id == feature)))
+                && (targets.contains(&m.target) || target == ARBITER)
                 && (kind != "module" || m.name == name)
         }) {
             self.plan.issue(
                 "feature_scope",
                 PRODUCT,
-                "Supply an integer module phase of 1 or 2",
+                "Confirm module phase (1 or 2) and nonempty feature membership",
             );
             return self.plan.finish();
         }
@@ -1250,8 +1295,19 @@ impl Compiler {
                 {
                     continue;
                 }
-                for key in ["generated", "phase", "included_in_settings"] {
-                    if row.get(key).is_some_and(|v| contracts::marked(v, &text)) {
+                if trailing_marker(row, &text)
+                    || row
+                        .get("feature_ids")
+                        .is_some_and(|list| contracts::marked_selection(list, &text, feature))
+                {
+                    self.plan.issue(
+                        "incomplete_contract",
+                        APP_MODULES,
+                        &format!("Confirm feature membership for {module}"),
+                    );
+                }
+                for key in ["gradle_path", "generated", "phase", "included_in_settings"] {
+                    if row.get(key).is_some_and(|v| marked(v, &text)) {
                         self.plan.issue(
                             "incomplete_contract",
                             APP_MODULES,
@@ -1507,10 +1563,19 @@ impl Compiler {
             let old = self.existing(&dest)?;
             let mut content = old.clone().unwrap_or_default();
             let include = if self.build_logic(&prefix, &app, plugins)? {
+                let locked = settings_locking(&content)?;
+                if old.is_some() && !locked {
+                    self.plan.question(
+                        "plugin",
+                        &dest,
+                        "Enable strict buildscript classpath locking in settings",
+                    );
+                }
                 if !content.contains("pluginManagement")
                     && !content.contains("dependencyResolutionManagement")
                 {
-                    content.insert_str(0, &format!("{GRADLE_SETTINGS}{CLASSPATH_LOCK}"));
+                    let locking = if locked { "" } else { CLASSPATH_LOCK };
+                    content.insert_str(0, &format!("{GRADLE_SETTINGS}{locking}"));
                 }
                 Some("includeBuild(\"build-logic\")".to_owned())
             } else {
@@ -1610,11 +1675,21 @@ mod tests {
     }
 
     #[test]
+    fn raw_path_does_not_hide_existing_module() {
+        let source = r#"pub const PATH: &str = r"C:\";
+pub mod models;"#;
+        assert_eq!(
+            module_index(source, "models").unwrap().as_deref(),
+            Some(source)
+        );
+    }
+
+    #[test]
     fn ownership_prose_accepts_final_punctuation_without_prefix_matches() {
-        for punctuation in [".", ",", ";"] {
+        for phrase in ["LF-02.", "LF-02,", "LF-02;", "LF-01 (LF-02) and LF-03"] {
             let rules = format!(
                 "feature_modules=[{{gradle_path=':feature:loans',feature_ids=['LF-02','LF-0']}}]\n\
-                 [feature_ids]\nloans='Supports LF-02{punctuation}'"
+                 [feature_ids]\nloans='Supports {phrase}'"
             )
             .parse()
             .unwrap();

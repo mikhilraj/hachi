@@ -48,13 +48,6 @@ impl Bindings {
     }
 }
 
-pub(super) fn has_fill(value: &str) -> bool {
-    value.split('[').skip(1).any(|part| {
-        part.split_once(']')
-            .is_some_and(|(marker, _)| marker.trim().eq_ignore_ascii_case("fill"))
-    })
-}
-
 pub(super) fn unanswered(value: &str) -> bool {
     matches!(value.trim(), "" | "?" | "TBD" | "TODO") || has_fill(value)
 }
@@ -198,9 +191,10 @@ impl Builder {
         doc: &Toml,
         text: &str,
     ) -> Result<()> {
-        // Value erases the distinction between an inline list of bindings
-        // and repeated [[bindings]] containers. Check syntax only for lists.
-        let syntax = std::cell::LazyCell::new(|| toml_edit::ImDocument::parse(text));
+        // Inspect the original spans before accepting answers. TOML values
+        // alone lose both decision comments and the form of binding lists.
+        let syntax = toml_edit::ImDocument::parse(text)
+            .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {path}")))?;
         for (key, row) in [
             ("", Some(doc)),
             ("contract", doc.get("contract")),
@@ -210,6 +204,21 @@ impl Builder {
             if !row.is_table() {
                 self.invalid_table(path, key.into(), Some(idx))?;
                 continue;
+            }
+            let source_row = if key.is_empty() {
+                syntax.as_item()
+            } else {
+                &syntax[key]
+            };
+            // A single unresolved edge blocks the contract even for a
+            // pending decision outside the typed identity/selector fields.
+            let pending = source_row.as_table_like().and_then(|table| {
+                table
+                    .iter()
+                    .find_map(|(field, item)| marked(item, text).then_some(field))
+            });
+            if let Some(field) = pending {
+                self.unresolved(idx, path, Relation::AppliesTo, field)?;
             }
             let answered = |v: &Toml| v.as_str().is_some_and(|s| !unanswered(s));
             for field in [
@@ -238,8 +247,10 @@ impl Builder {
                 } else {
                     answered(value)
                 };
-                if !valid {
-                    self.unresolved(idx, path, Relation::AppliesTo, field)?;
+                if !valid || source_row.get(field).is_some_and(|v| marked(v, text)) {
+                    if pending.is_none() {
+                        self.unresolved(idx, path, Relation::AppliesTo, field)?;
+                    }
                     self.arch
                         .declarations
                         .invalid_fields
@@ -255,15 +266,9 @@ impl Builder {
                     continue;
                 };
                 let inline_list = value.is_array()
-                    && syntax.as_ref().is_ok_and(|parsed| {
-                        let row = if key.is_empty() {
-                            Some(parsed.as_item())
-                        } else {
-                            parsed.get(key)
-                        };
-                        row.and_then(|r| r.get(container))
-                            .is_some_and(toml_edit::Item::is_array)
-                    });
+                    && source_row
+                        .get(container)
+                        .is_some_and(toml_edit::Item::is_array);
                 if !value.is_table() && !inline_list {
                     let location = if key.is_empty() {
                         container.into()

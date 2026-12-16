@@ -150,7 +150,7 @@ fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
                     1
                 };
             }
-        } else if lang == "rust" && bytes[i] == b'r' && rest.get(1) == Some(&b'#') {
+        } else if lang == "rust" && bytes[i] == b'r' && matches!(rest.get(1), Some(b'#' | b'"')) {
             let hashes = rest[1..].iter().take_while(|b| **b == b'#').count();
             if rest.get(1 + hashes) != Some(&b'"') {
                 i += 1;
@@ -402,12 +402,15 @@ fn attribute(text: &str) -> Option<(&str, usize)> {
 
 // A colon inside a nested callback or object belongs to that type, not
 // the enclosing parentheses of a grouped return annotation.
-fn callback_parameters(mut text: &str) -> bool {
+fn callback_parameters(mut text: &str, source: &str) -> bool {
     if text.trim().is_empty() {
-        return true;
+        return source.trim().is_empty();
     }
-    while let Some(i) = text.find(['(', '[', '{', '<', ':']) {
+    while let Some(i) = text.find(['(', '[', '{', '<', ':', '?']) {
         text = &text[i..];
+        if let Some(tail) = text.strip_prefix('?') {
+            return tail.trim_start().starts_with(':');
+        }
         if text.starts_with(':') {
             return true;
         }
@@ -443,10 +446,11 @@ fn return_tail<'a>(ty: &'a str, lang: &str, source: &str) -> &'a str {
                     return "";
                 };
                 let params = &ty[end + 1..end + len - 1];
+                let visible = &source[end + 1..end + len - 1];
                 end += len;
                 // A callback's arrow belongs to its type. The next arrow,
                 // after the result, can still introduce the function body.
-                if callback_parameters(params)
+                if callback_parameters(params, visible)
                     && let Some(rest) = ty[end..].trim_start().strip_prefix("=>")
                 {
                     end = ty.len() - rest.len();
@@ -499,6 +503,23 @@ fn type_text(ty: &str) -> String {
     out
 }
 
+fn kotlin_throws(tail: &str) -> bool {
+    static THROW: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(?:throw\b|orElseThrow\s*[(\{])").unwrap());
+    let body = tail.trim_start();
+    if body.starts_with('{') {
+        return group_len(body).is_some_and(|len| THROW.is_match(&body[..len]));
+    }
+    let Some(expr) = body.strip_prefix('=') else {
+        return false;
+    };
+    let mut lines = expr.trim_start().lines();
+    let first = lines.next().unwrap_or_default();
+    std::iter::once(first)
+        .chain(lines.take_while(|l| l.trim_start().starts_with('.')))
+        .any(|line| THROW.is_match(line.split(';').next().unwrap_or_default()))
+}
+
 pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
     let masked = mask(text, lang)?;
     let mut out = vec![];
@@ -507,6 +528,8 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
     let mut annotations = Vec::new();
     let mut kotlin_modifier = None;
     let mut short_kdoc = false;
+    let mut kotlin_override = false;
+    let mut interface_implementations = Vec::new();
     let mut pending_impl = false;
     let mut depth = 0usize;
     let mut parents: Vec<(usize, String)> = vec![];
@@ -534,7 +557,8 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             {
                 attr.get_or_insert(line_start);
                 let modifier = m.as_str().trim_end();
-                short_kdoc |= matches!(modifier, "private" | "override");
+                short_kdoc |= modifier == "private";
+                kotlin_override |= modifier == "override";
                 if matches!(modifier, "sealed" | "companion") {
                     kotlin_modifier = Some(modifier);
                 }
@@ -557,7 +581,13 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         let start = attr.take().unwrap_or(line_start);
         let attrs = std::mem::take(&mut annotations);
         let modifier = kotlin_modifier.take();
-        let short_doc = std::mem::take(&mut short_kdoc);
+        interface_implementations.retain(|level| enclosing > *level);
+        let is_override = std::mem::take(&mut kotlin_override);
+        let short_doc = std::mem::take(&mut short_kdoc)
+            || is_override
+                && interface_implementations
+                    .last()
+                    .is_some_and(|level| enclosing == level + 1);
         parents.retain(|(level, _)| {
             if lang == "python" {
                 indent > *level
@@ -604,7 +634,9 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             && let Some(c) = C_FN.captures(signature(&masked[at..]))
         {
             let mut ty = c["ret"].trim();
-            if ty.ends_with(':')
+            if ty
+                .split_whitespace()
+                .any(|word| word.trim_end_matches(['*', '&']).ends_with(':'))
                 || ty
                     .split(|c: char| !c.is_alphanumeric() && c != '_')
                     .any(|word| {
@@ -628,6 +660,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 continue;
             }
             if let Some(last) = ty.split_whitespace().next_back()
+                && last.len() < ty.len()
                 && (last.ends_with("_CALL")
                     || matches!(
                         last,
@@ -732,6 +765,25 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 | "extension"
         ) && (lang == "python" || code.contains('{'))
         {
+            // A concrete Kotlin superclass requires a constructor invocation.
+            // Only infer interface overrides for a type with uncalled supertypes.
+            if lang == "kotlin" && matches!(kind, "class" | "object" | "interface") {
+                let mut header = code[after..]
+                    .split('{')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_start();
+                for open in ['<', '('] {
+                    if header.starts_with(open)
+                        && let Some(len) = group_len(header)
+                    {
+                        header = header[len..].trim_start();
+                    }
+                }
+                if header.starts_with(':') && !header.contains('(') {
+                    interface_implementations.push(enclosing);
+                }
+            }
             parents.push((
                 if lang == "python" { indent } else { enclosing },
                 kind.into(),
@@ -740,7 +792,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         let parameters = if matches!(kind, "function" | "method" | "typedef") {
             let end = at + after + signature(&text[at + after..]).len();
             let sig = &masked[at + after..end];
-            let Some((names, param_end)) = parameters(sig, lang) else {
+            let Some((mut names, param_end)) = parameters(sig, lang) else {
                 continue;
             };
             skip = at + after + param_end;
@@ -772,6 +824,12 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                     ret = Some(ty);
                 }
             }
+            if lang == "kotlin" {
+                if name.contains('.') {
+                    names.insert(0, "receiver".into());
+                }
+                throws |= kotlin_throws(tail);
+            }
             if arrow && !tail.starts_with("=>") {
                 continue;
             }
@@ -802,7 +860,9 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             docs,
             doc_end,
             body_indent,
-            short_kdoc: short_doc && matches!(kind, "method" | "function"),
+            short_kdoc: short_doc
+                && matches!(kind, "method" | "function")
+                && !(is_override && matches!(name, "toString" | "equals" | "hashCode")),
         });
         if out.len() > 4096 {
             return Err(invalid("too many declarations in one file"));
@@ -1081,6 +1141,32 @@ mod tests {
             decl[0].return_type.as_deref(),
             Some("((n: number) => number)")
         );
+    }
+
+    #[test]
+    fn grouped_conditional_and_literal_types_stop_at_the_implementation() {
+        for ty in [
+            "(typeof window extends Window ? (n: number) => number : never)",
+            "('loan')",
+            "(\"a\" | \"b\")",
+        ] {
+            let src = format!("export const handle = (): {ty} => (n) => n + 1;");
+            let symbols = scan(&src, "typescript").unwrap();
+            assert_eq!(symbols[0].return_type.as_deref(), Some(ty));
+        }
+    }
+
+    #[test]
+    fn c_labelled_dereference_is_not_a_function() {
+        let src = "int *error_slot(int index);\nvoid work(int index) {\ncleanup:\n *error_slot(index) = 0;\n}";
+        let symbols = scan(src, "c").unwrap();
+        assert_eq!(symbols.len(), 2);
+    }
+
+    #[test]
+    fn c_typedef_is_the_only_return_type() {
+        let symbols = scan("typedef int RESULT_CALL;\nRESULT_CALL outcome(void);", "c").unwrap();
+        assert_eq!(symbols[0].return_type.as_deref(), Some("RESULT_CALL"));
     }
 
     #[test]

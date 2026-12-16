@@ -214,6 +214,28 @@ fn kotlin_enum_entries_require_distinct_answers() {
             "{content}"
         );
     }
+    let path = tmp
+        .path()
+        .join(".code-generation-config/stack/kotlin-sdk/code-structures")
+        .join(template);
+    write_file(
+        &path,
+        "[template]\nbody='enum  class Status(val n: Int) { {ENTRY}(1), {ENTRY}(2), UNKNOWN(3) }'",
+    );
+    let mut args = json!({"target":"kotlin-sdk","template_path":template,"mode":"complete","output_path":"Status.kt",
+        "substitutions":{"ENTRY":"ACTIVE","ENTRY_2":"CLOSED"}});
+    let plan = tool_payload(&session.call("hachi_render_artifact", args.clone()));
+    assert!(
+        plan["operations"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ACTIVE(1), CLOSED(2), UNKNOWN(3)")
+    );
+    args["substitutions"]["ENTRY_2"] = json!("UNKNOWN");
+    assert!(
+        tool_text(&session.call("hachi_render_artifact", args))
+            .contains("duplicate Kotlin enum entry")
+    );
     session.finish();
 }
 
@@ -283,12 +305,12 @@ fn primitive_wrappers_only_derive_copy_for_copy_payloads() {
     let mut session = McpSession::spawn(|cmd| {
         cmd.current_dir(repo);
     });
-    for ty in ["String", "Vec<u8>", "u32"] {
+    for ty in ["String", "Vec<u8>", "u32", "f32", "f64"] {
         let plan=tool_payload(&session.call("hachi_render_artifact",json!({"target":"rust-backend","template_path":template,"mode":"stub","output_path":"book.rs",
             "substitutions":{"PrimitiveName":"BookTitle","PrimitiveType":ty,"Aggregate":"Book"}})));
         assert_eq!(plan["next_questions"], json!([]));
         let code = plan["operations"][0]["content"].as_str().unwrap();
-        assert_eq!(code.contains("Copy"), ty == "u32");
+        assert_eq!(code.contains("Copy"), matches!(ty, "u32" | "f32" | "f64"));
         write_file(
             &repo.join("lib.rs"),
             &format!("pub struct BookError;\n{code}"),

@@ -234,7 +234,9 @@ fn required_domain_and_feature_answers_distinguish_absent_owners() {
         write_file(&routes, &contract("routes").replace("Loans", domain));
         write_file(
             &features,
-            &format!("[[features]]\nid='LF-02'\nname='{name}'\nowners={{backend='none'}}\n"),
+            &format!(
+                "[phases]\nphase_1=['LF-02']\n[[features]]\nid='LF-02'\nname='{name}'\nowners={{backend='none'}}\n"
+            ),
         );
         let report = tool_payload(&session.call("hachi_resolve_contract", args.clone()));
         let plan = tool_payload(&session.call("hachi_finalize_product", args.clone()));
@@ -333,7 +335,7 @@ fn feature_markers_are_scoped_to_the_selected_row_and_include_comments() {
         write_file(
             &product.join("features/feature-scope.toml"),
             &format!(
-                "[[features]]\nid='LF-01'\nphase=1 # [fill]\n[[features]]\nid='LF-02'\nname='Borrow'\n{field}={answer}\n[[features]]\nid='LF-03'\nchannel='[fill]'\n"
+                "[phases]\nphase_1=['LF-02']\n[[features]]\nid='LF-01'\nphase=1 # [fill]\n[[features]]\nid='LF-02'\nname='Borrow'\n{field}={answer}\n[[features]]\nid='LF-03'\nchannel='[fill]'\n"
             ),
         );
         let resolution = tool_payload(&session.call("hachi_resolve_contract", args.clone()));
@@ -352,7 +354,7 @@ fn feature_markers_are_scoped_to_the_selected_row_and_include_comments() {
     }
     write_file(
         &product.join("features/feature-scope.toml"),
-        "[[features]] # [fill] choose scope\nid='LF-02'\nname='Borrow'\n[features.owners]\nbackend='none' # [fill] choose owner\n",
+        "[phases]\nphase_1=['LF-02']\n[[features]] # [fill] choose scope\nid='LF-02'\nname='Borrow'\n[features.owners]\nbackend='none' # [fill] choose owner\n",
     );
     let plan = tool_payload(&session.call("hachi_finalize_product", args));
     assert_eq!(plan["next_questions"].as_array().unwrap().len(), 2);
@@ -434,7 +436,7 @@ fn inline_feature_comments_belong_to_the_selected_row_and_contract_answers_keep_
         write_file(
             &features,
             &format!(
-                "features = [\n {{id='LF-01'}}, # [fill]\n {{id='LF-02',name='Borrow',phase=1}}{suffix}\n]\n"
+                "features = [\n {{id='LF-01'}}, # [fill]\n {{id='LF-02',name='Borrow',phase=1}}{suffix}\n]\n[phases]\nphase_1=['LF-02']\n"
             ),
         );
         let report = tool_payload(&session.call("hachi_resolve_contract", args.clone()));
@@ -604,7 +606,7 @@ fn phase_markers_follow_the_selected_feature_in_the_array() {
         write_file(
             &product.join("features/feature-scope.toml"),
             &format!(
-                "[phases]\nphase_1=[\n {values}\n]\n[[features]]\nid='LF-02'\nname='Borrow'\n"
+                "[phases]\nphase_1=[\n {values}\n]\n[[features]]\nid='LF-01'\n[[features]]\nid='LF-03'\n[[features]]\nid='LF-02'\nname='Borrow'\n"
             ),
         );
         let report = tool_payload(&session.call("hachi_resolve_contract", args.clone()));
@@ -831,8 +833,20 @@ fn pending_contract_values_cannot_be_verified_or_finalized() {
     let mut session = McpSession::spawn(|cmd| {
         cmd.current_dir(tmp.path());
     });
+    let marker = "confirm";
     for source in [
         contract("[fill]"),
+        contract("routes").replace("'routes'", "'routes' # [fill]"),
+        contract("routes").replace("'Loans'", &format!("'Loans' # [{marker}]")),
+        contract("routes") + "feature='LF-02' # [fill]\n",
+        format!(
+            "feature='LF-02' # [{marker}]\n[contract]\n{}",
+            contract("routes")
+        ),
+        format!(
+            "[contract]\n{}features=[\n'LF-02', # [fill]\n]",
+            contract("routes")
+        ),
         contract("routes") + "feature='[fill]'\n",
         format!("feature='[fill]'\n[contract]\n{}", contract("routes")),
         format!(
@@ -905,6 +919,10 @@ fn malformed_phase_lists_and_module_phases_block_generation() {
         ("phase_2 = 'LF-02'", "1"),
         ("split = [true]", "1"),
         ("phase_1 = ['LF-02']", "false"),
+        ("phase_1 = ['LF-02']", "1 # [fill]"),
+        ("phase_2 = []", "1"),
+        ("phase_1 = ['LF-02']\nphase_2 = ['LF-02 ']", "1"),
+        ("phase_1 = ['LF-02']\nsplit = ['LF-99']", "1"),
     ] {
         write_file(
             &product.join("features/feature-scope.toml"),
@@ -935,6 +953,61 @@ fn malformed_phase_lists_and_module_phases_block_generation() {
         ));
         assert_eq!(plan["operations"], json!([]));
         assert!(has_issue(&plan["next_questions"], "feature_scope"));
+    }
+    session.finish();
+}
+
+#[test]
+fn unfiltered_generation_validates_feature_rows_and_module_membership() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for (phase, membership) in [
+        ("1 # [fill]", "['LF-02']"),
+        ("'1'", "['LF-02']"),
+        ("2", "'LF-02'"),
+        ("2", "[false]"),
+        ("2", "[]"),
+        ("2", "['LF-02', false]"),
+    ] {
+        let phases = if phase == "2" {
+            "phase_1=[]\nphase_2=['LF-02']"
+        } else {
+            "phase_1=['LF-02']"
+        };
+        write_file(
+            &repo.join("product/features/feature-scope.toml"),
+            &format!("[phases]\n{phases}\n[[features]]\nid='LF-02'\nname='Borrow'\nphase={phase}"),
+        );
+        write_file(
+            &repo.join("product/product.toml"),
+            &format!(
+                "[targets]\nactive=['rust-backend']\n[[modules]]\nname='dueback'\ntarget='rust-backend'\nphase=1\nfeatures={membership}\nlayers=['domain']"
+            ),
+        );
+        for (tool, key) in [
+            ("hachi_resolve_contract", "conflicts"),
+            ("hachi_finalize_product", "next_questions"),
+        ] {
+            let result = tool_payload(&session.call(tool, json!({})));
+            assert!(
+                has_issue(&result[key], "feature_scope"),
+                "{phase} {membership} {tool}"
+            );
+        }
+        for kind in ["target", "repo", "artifact"] {
+            let plan = tool_payload(&session.call(
+                "hachi_scaffold",
+                json!({"kind":kind,"name":"Borrow","target":"rust-backend"}),
+            ));
+            assert!(
+                has_issue(&plan["next_questions"], "feature_scope"),
+                "{phase} {membership} {kind}"
+            );
+            assert_eq!(plan["operations"], json!([]));
+        }
     }
     session.finish();
 }

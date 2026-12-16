@@ -690,6 +690,13 @@ impl<'a> Comment<'a> {
         let mut bare_parameters = false;
         let mut bare_candidates = BTreeMap::<String, Vec<usize>>::new();
         let mut active_param = None;
+        let mut tentative = false;
+        let markdown_title = schema.is_some_and(|s| {
+            s.kind == "file"
+                && s.required
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case("Role Title"))
+        });
         let mut fenced = false;
         let block = lang != "python" && doc.trim_start().starts_with("/*");
         let content = if block {
@@ -722,7 +729,7 @@ impl<'a> Comment<'a> {
             result.lines.push(body);
             let line = body.trim();
             if line.is_empty() {
-                if active_param.is_none() && !fenced {
+                if (active_param.is_none() || tentative) && !fenced {
                     entry_indent = None;
                 }
                 continue;
@@ -740,6 +747,14 @@ impl<'a> Comment<'a> {
                 None
             } else if tagged {
                 Some(tagged_section(line, schema))
+            } else if markdown_title && current.is_empty() && line.starts_with("# ") {
+                Some(("Role Title", line[2..].trim()))
+            } else if current == "role title"
+                && markdown_title
+                && !line.starts_with('#')
+                && !line.starts_with("Purpose:")
+            {
+                Some(("Purpose", line))
             } else if let Some(label) = line.strip_prefix('#') {
                 let label = label.trim_start_matches('#').trim();
                 Some(label.split_once(':').unwrap_or((label, "")))
@@ -783,6 +798,7 @@ impl<'a> Comment<'a> {
                 // the previous repair removed a bulleted entry.
                 let marked = list_item(value).is_some();
                 active_param = None;
+                tentative = false;
                 if !fenced
                     && !reference
                     && matches!(current.as_str(), "parameters" | "output parameters")
@@ -793,17 +809,31 @@ impl<'a> Comment<'a> {
                     entry_indent = Some(indent);
                     let bare =
                         !tagged && !marked && !value.starts_with('`') && indent <= section_indent;
-                    if !bare || symbol.parameters.iter().any(|p| p == name) {
+                    let declared = symbol.parameters.iter().any(|p| p == name);
+                    // A prose bullet has no syntactic parameter marker. Never
+                    // remove its first word as an obsolete argument.
+                    let prose = list_item(value).is_some_and(|item| {
+                        !item.starts_with('`') && !item[name.len()..].trim_start().starts_with(':')
+                    });
+                    if declared || !bare && !prose {
                         active_param = Some(result.params.entry(name.into()).or_default());
                         bare_parameters |= bare;
-                    } else if value[name.len()..]
-                        .strip_prefix(':')
-                        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+                    } else if bare
+                        && value[name.len()..]
+                            .strip_prefix(':')
+                            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
                         && !matches!(
                             name.to_ascii_lowercase().as_str(),
-                            "note" | "notes" | "warning" | "example" | "tip"
+                            "note"
+                                | "notes"
+                                | "warning"
+                                | "example"
+                                | "tip"
+                                | "caution"
+                                | "important"
                         )
                     {
+                        tentative = true;
                         active_param = Some(bare_candidates.entry(name.into()).or_default());
                     }
                 } else if !fenced && marked {
@@ -868,10 +898,9 @@ impl<'a> Comment<'a> {
                 issues.push(("placeholder", label.clone()));
             }
         }
-        if s.short_kdoc {
-            return issues;
-        }
-        if let Some(schema) = schema {
+        if !s.short_kdoc
+            && let Some(schema) = schema
+        {
             for name in &schema.required {
                 if !self.parts.contains_key(&section_key(name)) {
                     issues.push(("missing_section", name.clone()));
@@ -888,7 +917,7 @@ impl<'a> Comment<'a> {
         }
         if accepts_parameters(s) {
             for p in &s.parameters {
-                if !self.params.contains_key(p) {
+                if !s.short_kdoc && !self.params.contains_key(p) {
                     issues.push(("missing_parameter", p.clone()));
                 }
             }
@@ -905,7 +934,8 @@ impl<'a> Comment<'a> {
                 self.lines[part.first].trim_start().starts_with("@return")
                     && returns.starts_with("None (void)")
             });
-            if ret.is_some() == (absent(returns) || void_description)
+            if (!s.short_kdoc || self.parts.contains_key("returns"))
+                && ret.is_some() == (absent(returns) || void_description)
                 || self
                     .parts
                     .get("returns")
@@ -921,7 +951,10 @@ impl<'a> Comment<'a> {
                     .parts
                     .get("errors")
                     .is_some_and(|part| self.lines[part.first].trim_start().starts_with("@retval"));
-            if (errors && absent(self.value("errors")) && absent(self.value("error handling")))
+            if (!s.short_kdoc
+                && errors
+                && absent(self.value("errors"))
+                && absent(self.value("error handling")))
                 || (!errors && !status_codes && !absent(self.value("errors")))
             {
                 issues.push(("error_drift", "error conditions".into()));
@@ -938,13 +971,10 @@ impl<'a> Comment<'a> {
         indent: &str,
         raw: &str,
     ) -> Result<String> {
-        if s.short_kdoc {
-            return Ok(if raw.trim().is_empty() {
-                format!("{indent}/** [description] */\n")
-            } else {
-                raw.into()
-            });
+        if s.short_kdoc && raw.trim().is_empty() {
+            return Ok(format!("{indent}/** [description] */\n"));
         }
+        let schema = schema.filter(|_| !s.short_kdoc);
         let mut labels = schema.map(|v| v.required.clone()).unwrap_or_default();
         if labels.is_empty() && self.parts.is_empty() {
             labels.push("Purpose".into());
@@ -968,7 +998,10 @@ impl<'a> Comment<'a> {
                         && !labels.iter().any(|n| section_key(n) == "error handling"),
                 ),
             ] {
-                if needed && !labels.iter().any(|n| section_key(n) == section_key(name)) {
+                if needed
+                    && (!s.short_kdoc || self.parts.contains_key(&section_key(name)))
+                    && !labels.iter().any(|n| section_key(n) == section_key(name))
+                {
                     labels.push(name.into());
                 }
             }
@@ -998,7 +1031,9 @@ impl<'a> Comment<'a> {
                     for (name, indices) in &self.params {
                         if !s.parameters.contains(name) {
                             for &i in indices {
-                                lines[i] = None;
+                                lines[i] = existing
+                                    .filter(|part| !tagged && part.first == i)
+                                    .map(|part| format!("{}:", part.label));
                             }
                         }
                     }
@@ -1023,7 +1058,9 @@ impl<'a> Comment<'a> {
                     {
                         if s.parameters.is_empty()
                             && !self.params.is_empty()
-                            && self.lines[part.first]
+                            && lines[part.first]
+                                .as_deref()
+                                .unwrap()
                                 .split_once(':')
                                 .is_none_or(|(_, value)| value.trim().is_empty())
                             && lines[part.first + 1..=part.last]
@@ -1319,8 +1356,10 @@ mod tests {
     fn kotlin_helpers_and_overrides_keep_short_kdoc() {
         let raw = "/** Returns whether the configuration is a test. */\n";
         for modifier in ["private", "public override", "override\n    suspend"] {
-            let text = format!("{raw}{modifier} fun isTest(name: String): Boolean = false");
-            let s = symbols::scan(&text, "kotlin").unwrap().remove(0);
+            let text = format!(
+                "class Checker : Predicate {{\n{raw}{modifier} fun isTest(name: String): Boolean = false\n}}"
+            );
+            let s = symbols::scan(&text, "kotlin").unwrap().pop().unwrap();
             let parsed = Comment::read(raw, "kotlin", None, &s);
             assert!(parsed.audit(&s, None).is_empty());
             assert_eq!(parsed.render(&s, None, "kotlin", "", raw).unwrap(), raw);
@@ -1332,6 +1371,98 @@ mod tests {
                 !Comment::read(raw, "kotlin", None, &s)
                     .audit(&s, None)
                     .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn prose_and_parameter_lists_after_blank_lines_are_distinct() {
+        let s = symbols::scan("pub fn purge(item: u8) {}", "rust")
+            .unwrap()
+            .remove(0);
+        for prefix in ["note", "warning", "caution", "tip", "important", "policy"] {
+            let raw = format!(
+                "/// Parameters:\n/// {prefix}: Keep these rules.\n///\n///   - Never log identifiers.\n///   - Verify permission.\n///   - `old`: Obsolete.\n///   - `item`: Valid.\n"
+            );
+            let parsed = Comment::read(&raw, "rust", None, &s);
+            assert_eq!(
+                parsed.render(&s, None, "rust", "", &raw).unwrap(),
+                raw.replace("///   - `old`: Obsolete.\n", "")
+            );
+        }
+    }
+
+    #[test]
+    fn inline_obsolete_argument_keeps_the_heading_on_repeat() {
+        let s = symbols::scan("pub fn purge(item: u8) {}", "rust")
+            .unwrap()
+            .remove(0);
+        let raw = "/// Parameters: `old`: Obsolete.\n/// - `item`: Returned item.\n";
+        let repair = |raw| {
+            Comment::read(raw, "rust", None, &s)
+                .render(&s, None, "rust", "", raw)
+                .unwrap()
+        };
+        let once = repair(raw);
+        assert_eq!(once, "/// Parameters:\n/// - `item`: Returned item.\n");
+        assert_eq!(repair(&once), once);
+    }
+
+    #[test]
+    fn short_kdoc_still_checks_explicit_signature_claims() {
+        let raw = "/**\n * Parameters:\n * - `old`: Gone.\n * Returns: `Int`\n */\n";
+        for header in [
+            "class Parent : Predicate",
+            "class Parent : Concrete()",
+            "class Parent",
+        ] {
+            let modifier = if header.contains(':') {
+                "override"
+            } else {
+                "private"
+            };
+            let src =
+                format!("{header} {{\n{raw}{modifier} fun check(item: Int): Boolean = true\n}}");
+            let s = symbols::scan(&src, "kotlin").unwrap().pop().unwrap();
+            assert_eq!(s.short_kdoc, !header.contains("Concrete"));
+            let doc = Comment::read(raw, "kotlin", None, &s);
+            let issues = doc.audit(&s, None);
+            assert!(issues.contains(&("unknown_parameter", "old".into())));
+            assert!(issues.contains(&("return_drift", "Boolean".into())));
+            let output = doc.render(&s, None, "kotlin", "", raw).unwrap();
+            assert!(!output.contains("old") && output.contains("`Boolean`"));
+        }
+    }
+
+    #[test]
+    fn extension_receiver_and_catalog_exceptions_match_kdoc() {
+        let raw = "/**\n * Parameters:\n * - receiver `BootstrapError`: a sealed variant\n * Returns: SdkError\n */\n";
+        let s = symbols::scan(
+            "internal fun BootstrapError.toSdkError(): SdkError",
+            "kotlin",
+        )
+        .unwrap()
+        .remove(0);
+        let doc = Comment::read(raw, "kotlin", None, &s);
+        assert!(doc.audit(&s, None).is_empty());
+        assert_eq!(doc.render(&s, None, "kotlin", "", raw).unwrap(), raw);
+        for expr in [
+            "findVersion(alias)\n    .orElseThrow { GradleException() }",
+            "findLibrary(alias).orElseThrow { GradleException() }",
+        ] {
+            let code =
+                format!("internal fun VersionCatalog.required(alias: String): String = {expr}");
+            let s = symbols::scan(&code, "kotlin").unwrap().remove(0);
+            let doc = Comment::read(
+                "/** Exceptions: GradleException if absent. */",
+                "kotlin",
+                None,
+                &s,
+            );
+            assert!(
+                !doc.audit(&s, None)
+                    .iter()
+                    .any(|(code, _)| *code == "error_drift")
             );
         }
     }
@@ -1350,15 +1481,23 @@ mod tests {
             kind: "file".into(),
             format: String::new(),
             sections: vec![],
-            required: fields.iter().map(|(key, _)| key.to_string()).collect(),
+            required: fields
+                .iter()
+                .map(|(key, _)| key.to_string())
+                .chain(["Role Title".into(), "Purpose".into()])
+                .collect(),
             sources: vec![],
         };
-        let mut raw = String::from("/**\n");
+        let mut raw = String::from(
+            "/**\n * # Wiring: CirculationWiring\n * Builds the lending surfaces.\n *\n",
+        );
         for (k, v) in fields {
             raw.push_str(&format!(" * ## {k}: {v}\n"));
         }
         raw.push_str(" */\n");
         let parsed = Comment::read(&raw, "kotlin", Some(&schema), &s);
+        assert_eq!(parsed.value("role title"), "Wiring: CirculationWiring");
+        assert_eq!(parsed.value("purpose"), "Builds the lending surfaces.");
         for (k, v) in fields {
             assert_eq!(parsed.value(&section_key(k)), v);
         }

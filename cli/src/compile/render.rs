@@ -9,7 +9,7 @@ static TS_BINDING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:\b(?:const|let|var|import|export)\s*|\(\s*)\{([A-Za-z_]\w*)\}\s*(?:[=:;]|from\b|\)\s*=>)").unwrap()
 });
 static TS_REPLACE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\.\s*replace(?:All)?\s*\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)\s*,"#).unwrap()
+    Regex::new(r#"\.\s*replace(?:All)?\s*\(\s*(?:\(\s*)*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)\s*(?:\)\s*|as\s+const\s*)*,"#).unwrap()
 });
 
 pub(super) fn substitute(
@@ -42,18 +42,37 @@ fn substitute_in(
     let mut operands = BTreeSet::new();
     let mut children = BTreeSet::new();
     if let Some(code) = &code {
-        // JSX text is not JavaScript. An apostrophe is prose and an
-        // entity's semicolon does not terminate the enclosing statement.
-        static CHILD: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"<(?:[A-Za-z][\w.:-]*(?:\s+[^<>]*)?)?>([^<]*)").unwrap());
-        for element in CHILD.captures_iter(input) {
-            let text = element.get(1).unwrap();
-            if code.as_bytes()[element.get(0).unwrap().start()] == b'<' {
-                children.extend(
-                    SLOT.find_iter(text.as_str())
-                        .map(|slot| text.start() + slot.start()),
+        // Only paired JSX tags establish a child region. Type arguments
+        // such as Array<string> have no closing tag. Scan the original text
+        // because apostrophes and entities are ordinary prose in children.
+        static TAG: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"<(/?)([A-Za-z][\w.:-]*)?(?:\s+[^<>]*)?>").unwrap());
+        let mut open = Vec::new();
+        let mut text_start = 0;
+        let mut pending = Vec::new();
+        for tag in TAG.captures_iter(input) {
+            let m = tag.get(0).unwrap();
+            let name = tag.get(2).map(|n| n.as_str());
+            if !open.is_empty() {
+                pending.extend(
+                    SLOT.find_iter(&input[text_start..m.start()])
+                        .map(|slot| text_start + slot.start()),
                 );
             }
+            if &tag[1] == "/" {
+                if open.last() == Some(&name) {
+                    open.pop();
+                    if open.is_empty() {
+                        children.extend(pending.drain(..));
+                    }
+                }
+            } else if !m.as_str().ends_with("/>")
+                && (!open.is_empty()
+                    || code.as_bytes()[m.start()] == b'<' && !code[..m.start()].ends_with(ident))
+            {
+                open.push(name);
+            }
+            text_start = m.end();
         }
         // A single destructured binding can itself look exactly like a slot.
         for capture in TS_BINDING.captures_iter(code) {
@@ -75,7 +94,6 @@ fn substitute_in(
     let mut output = String::new();
     let mut pos = 0;
     let mut in_tag = false;
-    let mut in_text = false;
     for capture in SLOT.captures_iter(input) {
         check_cancelled()?;
         let slot = capture.get(0).unwrap();
@@ -83,13 +101,16 @@ fn substitute_in(
         output.push_str(&input[pos..slot.start()]);
         let start = pos;
         pos = slot.end();
+        if language == "kotlin" && input[..slot.start()].ends_with('$') {
+            output.push_str(slot.as_str());
+            continue;
+        }
         if let Some(code) = &code {
-            if let Some((index, delimiter)) = code[start..slot.start()]
+            if let Some((_, delimiter)) = code[start..slot.start()]
                 .rmatch_indices(['<', '>', ';'])
                 .next()
             {
                 in_tag = delimiter == "<";
-                in_text = delimiter == ">" && !code[..start + index].ends_with('=');
             }
             let before = &input[..slot.start()];
             let after = &input[slot.end()..];
@@ -100,13 +121,12 @@ fn substitute_in(
             // Text can touch both braces in JSX children, e.g. <b>{days}d</b>.
             let standalone = !before.ends_with(ident) && !after.starts_with(ident);
             if operands.contains(&slot.start())
-                || capture.get(2).is_some()
-                    && children.contains(&slot.start())
-                    && names.contains(key)
+                || capture.get(2).is_some() && children.contains(&slot.start())
                 || before.ends_with('$')
                 || capture.get(2).is_some()
                     && code.as_bytes()[slot.start()] == b'{'
-                    && (standalone && jsx || (standalone || in_text) && names.contains(key))
+                    && standalone
+                    && (jsx || names.contains(key))
             {
                 output.push_str(slot.as_str());
                 continue;
@@ -399,6 +419,14 @@ fn overlap<'a>(left: &'a [Cfg], right: &'a [Cfg], values: &mut BTreeMap<&'a str,
                     return true;
                 }
                 let found = [true, false].into_iter().any(|value| {
+                    if value
+                        && let Some((key @ ("target_os" | "target_arch"), _)) = name.split_once('=')
+                        && values.iter().any(|(other, enabled)| {
+                            *enabled && other.split_once('=').is_some_and(|(k, _)| k == key)
+                        })
+                    {
+                        return false;
+                    }
                     values.insert(name, value);
                     overlap(left, right, values)
                 });
@@ -419,7 +447,7 @@ fn gates(attrs: &[syn::Attribute]) -> Vec<Cfg> {
 
 // Normalize generic parameter names across repeated inherent impl blocks.
 // Distinct specializations such as Store<u8> and Store<u16> can reuse names.
-fn inherent_type(block: &syn::ItemImpl) -> Option<String> {
+fn inherent_type(block: &syn::ItemImpl) -> Option<(String, Vec<Option<String>>)> {
     let syn::Type::Path(ty) = &*block.self_ty else {
         return None;
     };
@@ -427,36 +455,38 @@ fn inherent_type(block: &syn::ItemImpl) -> Option<String> {
         return None;
     }
     let target = &ty.path.segments[0];
-    let mut key = target.ident.to_string();
+    let mut arguments = Vec::new();
     if let syn::PathArguments::AngleBracketed(args) = &target.arguments {
         for arg in &args.args {
             if matches!(arg, syn::GenericArgument::Lifetime(_)) {
-                key.push_str(":'_");
+                arguments.push(None);
                 continue;
             }
             let syn::GenericArgument::Type(syn::Type::Path(t)) = arg else {
                 return None;
             };
             let id = t.path.get_ident()?;
-            key.push(':');
-            if block.generics.type_params().any(|p| p.ident == *id) {
-                key.push('_');
-            } else {
-                key.push_str(&id.to_string());
-            }
+            arguments.push(
+                (!block.generics.type_params().any(|p| p.ident == *id)).then(|| id.to_string()),
+            );
         }
     }
-    Some(key)
+    Some((target.ident.to_string(), arguments))
 }
 
 fn check_associated_types(t: &syn::ItemTrait) -> Result<()> {
-    // Supertraits and where bounds may provide nonlocal associated types.
-    let supplies_type = |bound: &syn::TypeParamBound| {
+    // External traits may supply associated types. Standard marker and
+    // comparison traits cannot, even when written with a qualified path.
+    fn supplies_type(bound: &syn::TypeParamBound) -> bool {
         matches!(bound, syn::TypeParamBound::Trait(b)
-        if !b.path.is_ident("Send") && !b.path.is_ident("Sync") && !b.path.is_ident("Sized"))
-    };
-    if t.supertraits.iter().any(supplies_type)
-        || t.generics.where_clause.as_ref().is_some_and(|clause| {
+        if b.path.segments.last().is_some_and(|seg| !matches!(
+            seg.ident.to_string().as_str(),
+            "Send" | "Sync" | "Sized" | "Unpin" | "Copy" | "Clone" | "Default" |
+            "Eq" | "PartialEq" | "Ord" | "PartialOrd" | "Debug" | "Display" | "Hash"
+        )))
+    }
+    fn self_bound(generics: &syn::Generics) -> bool {
+        generics.where_clause.as_ref().is_some_and(|clause| {
             clause.predicates.iter().any(|predicate| {
                 matches!(predicate,
                 syn::WherePredicate::Type(ty)
@@ -464,12 +494,19 @@ fn check_associated_types(t: &syn::ItemTrait) -> Result<()> {
                     && ty.bounds.iter().any(supplies_type))
             })
         })
-    {
+    }
+    if t.supertraits.iter().any(supplies_type) || self_bound(&t.generics) {
         return Ok(());
     }
     #[derive(Default)]
     struct Associated(BTreeSet<String>);
     impl Visit<'_> for Associated {
+        fn visit_trait_item_fn(&mut self, f: &syn::TraitItemFn) {
+            if !self_bound(&f.sig.generics) {
+                visit::visit_trait_item_fn(self, f);
+            }
+        }
+
         fn visit_type_path(&mut self, ty: &syn::TypePath) {
             if ty.qself.is_none()
                 && ty.path.segments.len() == 2
@@ -501,12 +538,19 @@ fn rust_items(items: &[syn::Item], parent: Option<&RustTypes<'_>>) -> Result<()>
     for item in items {
         types.visit_item(item);
     }
+    fn includes_glob(tree: &syn::UseTree) -> bool {
+        match tree {
+            syn::UseTree::Glob(_) => true,
+            syn::UseTree::Group(group) => group.items.iter().any(includes_glob),
+            _ => false,
+        }
+    }
     let imports_parent = items.iter().any(|item| {
         let syn::Item::Use(import) = item else {
             return false;
         };
         matches!(&import.tree, syn::UseTree::Path(path)
-            if path.ident == "super" && matches!(&*path.tree, syn::UseTree::Glob(_)))
+            if path.ident == "super" && includes_glob(&path.tree))
     });
     if imports_parent && let Some(parent) = parent {
         types.declared.extend(
@@ -527,13 +571,19 @@ fn rust_items(items: &[syn::Item], parent: Option<&RustTypes<'_>>) -> Result<()>
             "unsupported Rust template: {name} takes no generic arguments"
         )));
     }
+    struct Method {
+        arguments: Vec<Option<String>>,
+        conditions: Vec<Cfg>,
+    }
     let mut inherent = BTreeMap::new();
     for item in items {
-        let mut local = BTreeMap::<String, Vec<Vec<Cfg>>>::new();
+        let mut local = BTreeMap::<String, Vec<Method>>::new();
+        let mut arguments = vec![];
         let mut impl_gates = vec![];
         let names = if let syn::Item::Impl(block) = item
-            && let Some(key) = inherent_type(block)
+            && let Some((key, params)) = inherent_type(block)
         {
+            arguments = params;
             impl_gates = gates(&block.attrs);
             inherent.entry(key).or_default()
         } else {
@@ -543,16 +593,24 @@ fn rust_items(items: &[syn::Item], parent: Option<&RustTypes<'_>>) -> Result<()>
             let mut conditions = impl_gates.clone();
             conditions.extend(gates(attrs));
             let prior = names.entry(sig.ident.to_string()).or_default();
-            if prior
-                .iter()
-                .any(|other| overlap(other, &conditions, &mut BTreeMap::new()))
-            {
+            if prior.iter().any(|other| {
+                other.arguments.len() == arguments.len()
+                    && other
+                        .arguments
+                        .iter()
+                        .zip(&arguments)
+                        .all(|(a, b)| a.is_none() || b.is_none() || a == b)
+                    && overlap(&other.conditions, &conditions, &mut BTreeMap::new())
+            }) {
                 return Err(invalid(&format!(
                     "unsupported Rust template: duplicate method {}",
                     sig.ident
                 )));
             }
-            prior.push(conditions);
+            prior.push(Method {
+                arguments: arguments.clone(),
+                conditions,
+            });
             Ok(())
         };
         match item {
@@ -672,6 +730,11 @@ fn rust(
                     .iter()
                     .any(|f| field(f, "type") == "{PrimitiveType}")
             });
+        let float = wrapper
+            && values
+                .get("PrimitiveType")
+                .and_then(Value::as_str)
+                .is_some_and(|ty| matches!(ty.trim(), "f32" | "f64"));
         let copy = !wrapper
             || values
                 .get("PrimitiveType")
@@ -701,6 +764,7 @@ fn rust(
             .iter()
             .filter_map(Toml::as_str)
             .filter(|name| *name != "Copy" || copy)
+            .filter(|name| !float || !matches!(*name, "Eq" | "Ord" | "Hash"))
             .collect();
         for item in &list {
             rust_syntax::<syn::Path>(&rust_slot(item, values)?, "derive path")?;
@@ -901,7 +965,7 @@ fn kotlin_stubs(body: &str) -> Result<String> {
 // first entry and ask for numbered keys for additional entries.
 fn kotlin_enum(body: &str, values: &Map<String, Value>) -> Result<String> {
     static ENTRY: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\{ENTRY\}|\b[A-Za-z_]\w*\s*(?:[,;]|$)").unwrap());
+        LazyLock::new(|| Regex::new(r"^(?:\{ENTRY\}|[A-Za-z_]\w*)").unwrap());
     static IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_]\w*$").unwrap());
     let code = symbols::mask(body, "kotlin")?;
     static ENUM: LazyLock<Regex> = LazyLock::new(|| {
@@ -915,12 +979,23 @@ fn kotlin_enum(body: &str, values: &Map<String, Value>) -> Result<String> {
         let Some(len) = symbols::group_len(&code[start - 1..]) else {
             continue;
         };
-        let entries = code[start..start + len - 2]
-            .split_inclusive(';')
-            .next()
-            .unwrap_or_default();
+        let mut rest = &code[start..start + len - 2];
         let mut names = BTreeSet::new();
-        for entry in ENTRY.find_iter(entries) {
+        while !rest.is_empty() {
+            rest = rest.trim_start();
+            let offset = start + len - 2 - rest.len();
+            let Some(entry) = ENTRY.find(rest) else { break };
+            rest = rest[entry.end()..].trim_start();
+            // Constructor arguments and class bodies may contain further
+            // commas and identifiers that are not entries of this enum.
+            for open in ['(', '{'] {
+                if rest.starts_with(open)
+                    && let Some(len) = symbols::group_len(rest)
+                {
+                    rest = rest[len..].trim_start();
+                }
+            }
+            rest = rest.strip_prefix(',').unwrap_or_default();
             let name = if entry.as_str() == "{ENTRY}" {
                 index += 1;
                 let key = if index == 1 {
@@ -928,9 +1003,9 @@ fn kotlin_enum(body: &str, values: &Map<String, Value>) -> Result<String> {
                 } else {
                     format!("ENTRY_{index}")
                 };
-                out.push_str(&body[pos..start + entry.start()]);
+                out.push_str(&body[pos..offset]);
                 out.push_str(&format!("{{{key}}}"));
-                pos = start + entry.end();
+                pos = offset + entry.end();
                 let Some(name) = values.get(&key).and_then(Value::as_str) else {
                     continue;
                 };
@@ -940,7 +1015,7 @@ fn kotlin_enum(body: &str, values: &Map<String, Value>) -> Result<String> {
                 }
                 name
             } else {
-                entry.as_str().trim_end_matches([',', ';']).trim_end()
+                entry.as_str()
             };
             if !names.insert(name) {
                 return Err(invalid(&format!("duplicate Kotlin enum entry: {name}")));
@@ -1118,7 +1193,7 @@ impl Compiler {
                 _ => raw.replace("{ ... }", "{ TODO() }"),
             };
         }
-        if language == "kotlin" && raw.contains("{ENTRY}") && raw.contains("enum class") {
+        if language == "kotlin" && raw.contains("{ENTRY}") {
             raw = kotlin_enum(&raw, &values)?;
         }
         if (mode == "complete" || mode == "stub" && language == "kotlin") && raw.contains("...") {
@@ -1413,6 +1488,98 @@ mod tests {
     }
 
     #[test]
+    fn standard_bounds_cannot_supply_associated_types() {
+        for bound in [
+            "std::marker::Send",
+            "core::marker::Sync",
+            "Clone",
+            "::core::clone::Clone",
+            "Copy",
+        ] {
+            let src = format!("trait Factory where Self: {bound} {{ fn build() -> Self::Cache; }}");
+            assert!(rust_file(&src).is_err(), "{bound}");
+        }
+    }
+
+    #[test]
+    fn associated_type_sources_are_local_to_the_bounded_method() {
+        let src = "trait Parent { type Cache; } trait Factory { fn build() -> Self::Cache where Self: Parent; }";
+        rust_file(src).unwrap();
+        assert!(
+            rust_file(&src.replace("Parent; }", "Parent; fn other() -> Self::Cache; }")).is_err()
+        );
+    }
+
+    #[test]
+    fn generic_implementations_overlap_concrete_specializations() {
+        let src =
+            "struct Store<T>(T); impl<T> Store<T> { fn get() {} } impl Store<u8> { fn get() {} }";
+        assert!(rust_file(src).is_err());
+        rust_file(
+            &src.replace("impl<T>", "#[cfg(test)] impl<T>")
+                .replace("impl Store", "#[cfg(not(test))] impl Store"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn single_valued_target_properties_exclude_other_values() {
+        for (key, first, second) in [
+            ("target_os", "linux", "macos"),
+            ("target_arch", "x86_64", "aarch64"),
+        ] {
+            let src = format!(
+                "struct Store; impl Store {{ #[cfg({key}=\"{first}\")] fn get() {{}} #[cfg({key}=\"{second}\")] fn get() {{}} }}"
+            );
+            rust_file(&src).unwrap();
+            assert!(rust_file(&src.replace(key, "feature")).is_err());
+        }
+    }
+
+    #[test]
+    fn kotlin_interpolation_is_not_a_substitution() {
+        let src = "val label = \"Lender: ${name}\"; val {name} = 1";
+        let values = json!({"name":"other"});
+        let output = substitute_in(
+            src,
+            "kotlin",
+            values.as_object().unwrap(),
+            &mut BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(output, src.replace("val {name}", "val other"));
+    }
+
+    #[test]
+    fn generic_arguments_do_not_start_jsx() {
+        let jsx = "<span><b>{days}d</b>&nbsp;{hours}h</span>";
+        let values = json!({"days":"4", "hours":"7"});
+        assert_eq!(
+            substitute_in(
+                jsx,
+                "typescript",
+                values.as_object().unwrap(),
+                &mut BTreeSet::new()
+            )
+            .unwrap(),
+            jsx
+        );
+        let src = "const Project = 'Loans'; const names: Array<string> = ['{Name}']; class {Project}Client {}";
+        let values = json!({"Project":"Library","Name":"Item"});
+        let output = substitute_in(
+            src,
+            "typescript",
+            values.as_object().unwrap(),
+            &mut BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            output,
+            "const Project = 'Loans'; const names: Array<string> = ['Item']; class LibraryClient {}"
+        );
+    }
+
+    #[test]
     fn unrelated_where_bounds_cannot_supply_associated_types() {
         assert!(
             rust_file("trait Factory<T> where T: Clone { fn build(t: T) -> Self::Cache; }")
@@ -1457,6 +1624,7 @@ mod tests {
     #[test]
     fn super_globs_provide_parent_type_names_only_in_importing_modules() {
         let src = "pub struct K; pub mod nested { use super::*; pub fn use_k(_: K) {} }";
+        rust_file(&src.replace("super::*", "super::{*}")).unwrap();
         rust_file(src).unwrap();
         assert!(rust_file(&src.replace("use super::*;", "")).is_err());
     }
@@ -1502,6 +1670,7 @@ mod tests {
     fn jsx_sibling_expressions_survive_prose_and_fragments() {
         for body in [
             "<span>{days}d&nbsp;{hours}h</span>",
+            "<span><b>{days}d</b>&nbsp;{hours}h</span>",
             "<>It's {days}d and {hours}h</>",
             "<b>{days}d, that's {hours}h</b>",
         ] {
@@ -1525,6 +1694,8 @@ mod tests {
         let values = json!({"loan_id":"42","other":"7"});
         for search in [
             r#""/{loan_id}/""#,
+            r#"("/{loan_id}/")"#,
+            r#""/{loan_id}/" as const"#,
             "'/loans/{loan_id}'",
             "`/{loan_id}/{other}`",
         ] {

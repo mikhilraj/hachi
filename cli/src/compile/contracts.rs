@@ -1,4 +1,4 @@
-use super::super::bindings::{Binding, Bindings, has_fill, unanswered};
+use super::super::bindings::{Binding, Bindings, unanswered};
 use super::*;
 use toml_edit::{ImDocument, Item};
 
@@ -49,20 +49,23 @@ impl<'a> FeatureScope<'a> {
             }) {
                 deferred.insert(id);
             }
-            if !feature.is_empty() && id == feature {
+            if feature.is_empty() || id == feature {
                 rows.push(row);
-                if let Some(table) = row.get("owners").and_then(Item::as_table_like) {
-                    for (alias, value) in table.iter() {
-                        let target = if alias == "backend" {
-                            "rust-backend".into()
-                        } else {
-                            alias.replace('_', "-")
-                        };
-                        owners
-                            .entry(target)
-                            .or_default()
-                            .push(value.as_str().unwrap_or_default());
-                    }
+            }
+            if !feature.is_empty()
+                && id == feature
+                && let Some(table) = row.get("owners").and_then(Item::as_table_like)
+            {
+                for (alias, value) in table.iter() {
+                    let target = if alias == "backend" {
+                        "rust-backend".into()
+                    } else {
+                        alias.replace('_', "-")
+                    };
+                    owners
+                        .entry(target)
+                        .or_default()
+                        .push(value.as_str().unwrap_or_default());
                 }
             }
         }
@@ -82,6 +85,15 @@ impl<'a> FeatureScope<'a> {
         plan: &mut ChangePlan,
     ) {
         let text = doc.raw();
+        let known: BTreeSet<_> = doc
+            .get("features")
+            .into_iter()
+            .flat_map(items)
+            .filter_map(|row| row.get("id")?.as_str())
+            .collect();
+        if doc.get("phases").and_then(|p| p.get("phase_1")).is_none() {
+            plan.issue("feature_scope", FEATURES, "Declare phases.phase_1");
+        }
         if let Some(phases) = doc.get("phases") {
             let scope = if id.is_empty() { "the product" } else { id };
             if !phases.is_table_like() || trailing_marker(phases, text) {
@@ -92,24 +104,19 @@ impl<'a> FeatureScope<'a> {
                 );
             }
             for (key, list) in phases.as_table_like().into_iter().flat_map(|t| t.iter()) {
-                let opening_marker = list.is_array()
-                    && list.span().is_some_and(|span| {
-                        let tail = text[span.start + 1..].trim_start_matches([' ', '\t']);
-                        tail.starts_with('#') && has_fill(tail.lines().next().unwrap_or_default())
-                    });
                 let invalid_list = matches!(
                     key,
                     "phase_1" | "phase_2" | "split" | "phase_2_backend_modules"
-                ) && list
-                    .as_array()
-                    .is_none_or(|array| array.iter().any(|v| v.as_str().is_none_or(unanswered)));
-                if invalid_list
-                    || opening_marker
-                    || trailing_marker(list, text)
-                    || items(list).any(|entry| {
-                        (id.is_empty() || entry.as_str() == Some(id)) && marked(entry, text)
+                ) && list.as_array().is_none_or(|array| {
+                    array.iter().any(|v| {
+                        v.as_str().is_none_or(|value| {
+                            unanswered(value)
+                                || value.trim() != value
+                                || key != "phase_2_backend_modules" && !known.contains(value)
+                        })
                     })
-                {
+                });
+                if invalid_list || marked_selection(list, text, id) {
                     plan.issue(
                         "feature_scope",
                         FEATURES,
@@ -119,6 +126,7 @@ impl<'a> FeatureScope<'a> {
             }
         }
         for row in &self.rows {
+            let id = row.get("id").and_then(Item::as_str).unwrap_or(id);
             if trailing_marker(row, text) {
                 plan.issue(
                     "feature_scope",
@@ -153,35 +161,24 @@ impl<'a> FeatureScope<'a> {
 
     pub(super) fn module_eligible(&self, m: &ModuleSummary) -> bool {
         !m.invalid_phase
+            && !m.invalid_features
             && matches!(m.phase.as_str(), "" | "1")
             && !(m.target == "rust-backend" && self.deferred_backend.contains(m.name.as_str()))
             && (m.features.is_empty() || m.features.iter().any(|f| self.eligible(f)))
     }
 }
 
-// After an inline row's comma TOML attaches the comment to the *next*
-// element (or the array). Read only the remainder of the answer's own line.
-fn trailing_marker(item: &Item, text: &str) -> bool {
-    if let Some(table) = item.as_table() {
-        return table
-            .decor()
-            .suffix()
-            .and_then(|s| s.span())
-            .is_some_and(|span| has_fill(&text[span]));
-    }
-    item.span().is_some_and(|span| {
-        let tail = text[span.end..].trim_start_matches([' ', '\t', ',']);
-        tail.starts_with('#') && has_fill(tail.lines().next().unwrap_or_default())
-    })
-}
-
-pub(super) fn marked(item: &Item, text: &str) -> bool {
-    trailing_marker(item, text)
-        || item.as_str().is_some_and(has_fill)
-        || item.span().is_some_and(|span| has_fill(&text[span]))
-        || item
-            .as_table()
-            .is_some_and(|t| t.iter().any(|(_, v)| marked(v, text)))
+// An array can have a decision on the whole list or on an individual ID.
+pub(super) fn marked_selection(list: &Item, text: &str, id: &str) -> bool {
+    let opening_marker = list.is_array()
+        && list.span().is_some_and(|span| {
+            let tail = text[span.start + 1..].trim_start_matches([' ', '\t']);
+            tail.starts_with('#') && has_fill(tail.lines().next().unwrap_or_default())
+        });
+    opening_marker
+        || trailing_marker(list, text)
+        || items(list)
+            .any(|entry| (id.is_empty() || entry.as_str() == Some(id)) && marked(entry, text))
 }
 
 impl Bindings {
@@ -209,10 +206,7 @@ impl Compiler {
 
     fn feature(&mut self, id: &str) -> Result<Bindings> {
         let mut result = Bindings::default();
-        if id.is_empty() {
-            return Ok(result);
-        }
-        if unanswered(id) {
+        if !id.is_empty() && unanswered(id) {
             self.plan
                 .issue("feature_scope", FEATURES, "Supply a feature ID");
             return Ok(result);
@@ -232,14 +226,24 @@ impl Compiler {
             .scope
             .modules
             .iter()
-            .filter(|m| m.features.iter().any(|f| f == id))
+            .filter(|m| id.is_empty() || m.features.iter().any(|f| f == id))
             .collect();
+        if self.graph.scope.modules.iter().any(|m| m.invalid_features) {
+            self.plan.issue(
+                "feature_scope",
+                PRODUCT,
+                "Supply a nonempty list of module feature IDs",
+            );
+        }
         if modules.iter().any(|m| m.invalid_phase) {
             self.plan.issue(
                 "feature_scope",
                 PRODUCT,
                 "Supply an integer module phase of 1 or 2",
             );
+        }
+        if id.is_empty() {
+            return Ok(result);
         }
         let mut targets = BTreeSet::new();
         for m in &modules {

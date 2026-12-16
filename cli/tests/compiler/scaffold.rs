@@ -565,9 +565,39 @@ fn sdk_conventions_enforce_custom_buckets_and_strict_root_resolution() {
         json!({"target":"kotlin-sdk","kind":"feature","name":"Borrow","feature":"LF-02"}),
     ));
     let firewall = operation(&plan, "sdk/SamplelibSdkFirewallPlugin.kt");
-    assert!(firewall.contains(
-        r#""androidJdkImage", "androidApis" -> android && dependency is FileCollectionDependency"#
-    ));
+    assert!(firewall.contains("dependency.files.files.singleOrNull()"));
+    assert!(firewall.contains(r#"jar.name == "android.jar""#));
+    assert!(firewall.contains("bootClasspath.get().any { it.asFile == jar }"));
+    assert!(!firewall.contains(r#"configuration.startsWith("test")"#));
+    let patterns: Vec<_> = firewall
+        .split("private fun isTest(")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap()
+        .split("Regex(\"")
+        .skip(1)
+        .map(|s| regex::Regex::new(&format!("^{}$", s.split('"').next().unwrap())).unwrap())
+        .collect();
+    for name in [
+        "testImplementation",
+        "testRuntimeOnly",
+        "testCompileOnly",
+        "testDebugCompileClasspath",
+        "androidTestApi",
+        "debugUnitTestImplementation",
+        "debugAndroidTestRuntimeOnly",
+    ] {
+        assert!(patterns.iter().any(|re| re.is_match(name)), "{name}");
+    }
+    for name in [
+        "testimonyCodegen",
+        "dataUnitTestCompileClasspath",
+        "testimonyImplementation",
+    ] {
+        assert!(!patterns.iter().any(|re| re.is_match(name)), "{name}");
+    }
     assert!(!firewall.contains("|| ANDROID_TEST_CLASSPATH.matches(configuration)"));
     assert!(
         firewall
@@ -614,14 +644,18 @@ fn pending_android_decisions_block_artifacts_and_android_only_shared_files() {
     let mut session = McpSession::spawn(|cmd| {
         cmd.current_dir(&repo);
     });
-    for key in [
-        "phase = 1",
-        "generated = true",
-        "included_in_settings = true",
+    for (key, marker) in [
+        ("\"LF-02\",", "confirm"),
+        ("[[feature_modules]]", "fill"),
+        ("gradle_path = \":feature:shelving\"", "confirm"),
+        ("feature_ids = [\"LF-01\", \"LF-02\", \"LF-03\"]", "fill"),
+        ("phase = 1", "fill"),
+        ("generated = true", "fill"),
+        ("included_in_settings = true", "fill"),
     ] {
         write_file(
             &rules,
-            &original.replace(key, &format!("{key} # [fill] confirm")),
+            &original.replace(key, &format!("{key} # [{marker}] decision\n")),
         );
         for (kind, target) in [
             ("artifact", "kotlin-app"),
@@ -660,6 +694,15 @@ fn disabled_resolver_requires_an_application_question() {
         ("// id(\"samplelib.sdk.resolve\")", true),
         ("id(\"samplelib.sdk.resolve\") apply false", true),
         ("id(\"samplelib.sdk.resolve\").apply(false)", true),
+        (
+            r#"id("samplelib.sdk.resolve") version "1.0" apply false"#,
+            true,
+        ),
+        (r#"id("samplelib.sdk.resolve").apply((false))"#, true),
+        (
+            r#"id("samplelib.sdk.resolve").version("1.0").apply(true)"#,
+            false,
+        ),
         ("id ( \"samplelib.sdk.resolve\" )", false),
     ] {
         write_file(
@@ -722,5 +765,54 @@ fn android_locks_cover_settings_buildscript_and_included_projects() {
         .find(|op| op["path"] == "android/build.gradle.kts")
         .unwrap();
     assert_eq!(root["owner_target"], "_cross_target");
+    session.finish();
+}
+
+#[test]
+fn existing_settings_and_locks_require_classpath_state() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let args = json!({"kind":"repo","target":"kotlin-sdk","name":"Borrow","feature":"LF-02"});
+    let initial = tool_payload(&session.call("hachi_scaffold", args.clone()));
+    let settings = "android/settings.gradle.kts";
+    let lock = "android/settings-gradle.lockfile";
+    let included = "android/build-logic/settings-gradle.lockfile";
+    write_file(
+        &repo.join(settings),
+        "dependencyResolutionManagement {}\n// buildscript { configurations.classpath { resolutionStrategy.activateDependencyLocking() } }\n",
+    );
+    for path in [lock, included] {
+        write_file(
+            &repo.join(path),
+            "# empty=classpath\nempty=incomingCatalogForLibs0\n",
+        );
+    }
+    let plan = tool_payload(&session.call("hachi_scaffold", args.clone()));
+    for path in [settings, lock, included] {
+        assert!(
+            plan["next_questions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|q| q["source"] == path),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        operation(&plan, lock),
+        fs::read_to_string(repo.join(lock)).unwrap()
+    );
+    write_file(&repo.join(settings), operation(&initial, settings));
+    for path in [lock, included] {
+        write_file(
+            &repo.join(path),
+            "org.example:plugin:1=classpath\nempty=incomingCatalogForLibs0\n",
+        );
+    }
+    let plan = tool_payload(&session.call("hachi_scaffold", args));
+    assert_eq!(plan["next_questions"], json!([]));
     session.finish();
 }

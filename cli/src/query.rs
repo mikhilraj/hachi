@@ -37,6 +37,40 @@ const MAX_QUERY_DIRECTORY_DEPTH: usize = 128;
 /// Budget charged per directory level for the relative path and traversal handle it retains.
 const QUERY_DIRECTORY_TRAVERSAL_CHARGE: usize = 64;
 
+fn has_fill(value: &str) -> bool {
+    value.split('[').skip(1).any(|part| {
+        part.split_once(']').is_some_and(|(marker, _)| {
+            marker.trim().eq_ignore_ascii_case("fill")
+                || marker.trim().eq_ignore_ascii_case("confirm")
+        })
+    })
+}
+
+// After an inline row's comma TOML attaches the comment to the *next*
+// element (or the array). Read only the remainder of the answer's own line.
+fn trailing_marker(item: &toml_edit::Item, text: &str) -> bool {
+    if let Some(table) = item.as_table() {
+        return table
+            .decor()
+            .suffix()
+            .and_then(|s| s.span())
+            .is_some_and(|span| has_fill(&text[span]));
+    }
+    item.span().is_some_and(|span| {
+        let tail = text[span.end..].trim_start_matches([' ', '\t', ',']);
+        tail.starts_with('#') && has_fill(tail.lines().next().unwrap_or_default())
+    })
+}
+
+fn marked(item: &toml_edit::Item, text: &str) -> bool {
+    trailing_marker(item, text)
+        || item.as_str().is_some_and(has_fill)
+        || item.span().is_some_and(|span| has_fill(&text[span]))
+        || item
+            .as_table()
+            .is_some_and(|t| t.iter().any(|(_, v)| marked(v, text)))
+}
+
 /// Summary of one `[[modules]]` row from `product/product.toml`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ModuleSummary {
@@ -47,6 +81,8 @@ pub struct ModuleSummary {
     // malformed explicit phase as a missing (legacy) phase during generation.
     #[serde(skip)]
     pub(crate) invalid_phase: bool,
+    #[serde(skip)]
+    pub(crate) invalid_features: bool,
     pub layers: Vec<String>,
     pub exports: Option<bool>,
     pub features: Vec<String>,
@@ -1060,7 +1096,9 @@ fn load_scope_from(
     }
 
     if with_modules && let Some(mod_arr) = parsed.get("modules").and_then(|v| v.as_array()) {
-        for item in mod_arr {
+        let syntax = toml_edit::ImDocument::parse(text.as_str())
+            .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {product_rel}")))?;
+        for (index, item) in mod_arr.iter().enumerate() {
             let Some(tbl) = item.as_table() else {
                 continue;
             };
@@ -1099,7 +1137,19 @@ fn load_scope_from(
                 invalid_phase: !matches!(
                     tbl.get("phase"),
                     None | Some(toml::Value::Integer(1 | 2))
-                ),
+                ) || syntax["modules"][index]
+                    .get("phase")
+                    .is_some_and(|v| marked(v, &text)),
+                invalid_features: tbl.get("features").is_some_and(|v| {
+                    v.as_array().is_none_or(|ids| {
+                        ids.is_empty()
+                            || ids.iter().any(|id| {
+                                id.as_str().is_none_or(|s| {
+                                    s.trim().is_empty() || s.trim() != s || has_fill(s)
+                                })
+                            })
+                    })
+                }),
                 layers: charged_strings(tbl, "layers", budget)?,
                 exports: tbl.get("exports").and_then(|v| v.as_bool()),
                 features: charged_strings(tbl, "features", budget)?,

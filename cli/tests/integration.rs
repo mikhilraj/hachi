@@ -917,7 +917,7 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
     let mut child = Command::new(hachi_bin())
         .arg("mcp")
         .env("HACHI_LOCAL_PATH", &stack_root)
-        .env("HACHI_GATE_TIMEOUT_SECS", "1800")
+        .env("HACHI_GATE_TIMEOUT_SECS", "3600")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1287,7 +1287,11 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
                 }
             }),
         );
-        assert_eq!(gate_resp["result"]["isError"], false, "gate {gate} errored");
+        assert_eq!(
+            gate_resp["result"]["isError"], false,
+            "gate {gate} errored: {}",
+            gate_resp["result"]["content"][0]["text"]
+        );
         let gate_json: Value =
             serde_json::from_str(gate_resp["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();

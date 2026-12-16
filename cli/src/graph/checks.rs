@@ -57,6 +57,7 @@ impl ArchGraph {
         for row in &self.scope.modules {
             if target.is_none_or(|t| t == row.target) {
                 report.modules_ok &= !row.invalid_phase
+                    && !row.invalid_features
                     && !row.name.trim().is_empty()
                     && modules.insert((row.target.as_str(), row.name.as_str()));
             }
