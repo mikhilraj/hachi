@@ -94,7 +94,7 @@ Errors:
 - Shader: naga fails to parse, validate or translate a source. Nothing is written.
 - Layout: a source's entry points differ from its kind's; nothing is written.
 - MissingShader or ExtraShader: a kind without its source, or a file no kind owns.
-- Io: a filesystem operation fails. Earlier renames stand and a temporary file may remain.
+- Io: publication stops and attempts to remove its own temporary file. Earlier renames stand.
 
 Side Effects: Publishes each output under graphics/ by atomic rename of a temporary sibling.
 
@@ -138,8 +138,8 @@ impl ShaderTree {
 
     /// Stages one SPIR-V file per stage and one normalised WGSL file per kind in memory.
     /// Every source must validate, match its exact (name, stage) pairs and translate before
-    /// the first write. Each suffix selects its stage. Publication is atomic per file only.
-    /// An I/O failure stops the build without rolling back earlier replacements.
+    /// the first write. Each suffix selects its stage. Publication is atomic per file, even
+    /// with concurrent builds. An I/O failure stops the build without undoing earlier renames.
     pub fn build(&self) -> Result<(), XtaskError> {
         self.check_sources()?;
         let mut staged: Vec<(PathBuf, Vec<u8>)> = Vec::new();
@@ -326,15 +326,35 @@ fn check_vertex_inputs(kind: PipelineKind, module: &naga::Module) -> Result<(), 
     Ok(())
 }
 
-/// Writes one output to a temporary sibling and atomically renames it into place.
+/// Only the writer that exclusively created a sibling may write, rename or remove it.
 fn publish(path: &Path, bytes: &[u8]) -> Result<(), XtaskError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    type ErrorKind = std::io::ErrorKind;
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut staging = path.as_os_str().to_owned();
-    staging.push(".tmp");
-    std::fs::write(&staging, bytes)?;
-    std::fs::rename(&staging, path)?;
+    let (staging, mut file) = loop {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let mut sibling = path.as_os_str().to_owned();
+        sibling.push(format!(".{}.{id}.tmp", std::process::id()));
+        match std::fs::File::options().write(true).create_new(true).open(&sibling) {
+            Ok(file) => break (sibling, file),
+            // A previous process with this PID may have left a file behind.
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written.and_then(|()| std::fs::rename(&staging, path)) {
+        // Preserve the publication error even if cleanup also fails.
+        let _ = std::fs::remove_file(&staging);
+        return Err(error.into());
+    }
     Ok(())
 }
 

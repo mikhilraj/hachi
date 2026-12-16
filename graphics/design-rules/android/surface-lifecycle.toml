@@ -15,7 +15,7 @@ applies_to = ["binding", "kotlin"]
 version = "1.0.0"
 
 [rule]
-name = "One render thread per session, one HandlerThread, and every native on it"
+name = "One HandlerThread per session for every native except nativeApiVersion"
 description = """
 DefaultGraphicsSession owns one HandlerThread per session, the render thread. Every native but
 nativeApiVersion is called on it; the Rust side holds no thread, no runtime and no lock beyond the
@@ -34,8 +34,9 @@ surface_created = """\
   the swapchain. The session invalidates the engine's surface"""
 surface_changed = """\
   On positive dimensions surfaceChanged posts nativeSurfaceChanged(width, height). A usable \
-  extent recreates the swapchain with oldSwapchain and the current transform. The session \
-  invalidates the engine's surface to force a redraw even at the same size and rotation"""
+  extent recreates the swapchain with the current transform, passing oldSwapchain only for the \
+  same surface. The session invalidates the engine's surface to force a redraw even at the same \
+  size and rotation"""
 surface_destroyed = """\
   surfaceDestroyed posts nativeSurfaceDestroyed and waits on a latch even when interrupted. \
   After idle or confirmed device loss, destroy the swapchain and surface and release the window. \
@@ -71,8 +72,8 @@ one_thread = """\
   one HandlerThread per session, named {project}_graphics_render; no second render thread and no \
   thread pool"""
 handler = """\
-  the thread's Handler posts every native call; a caller on another thread posts and waits, never \
-  calls natively"""
+  the Handler posts every session native call to the render thread. Only nativeApiVersion runs \
+  on the capability discovery thread"""
 loop = """\
   Choreographer.postFrameCallback drives nativeFrame. Handle failures first. Re-arm only after \
   a non-idle OK on a usable target. SUBMITTED_BIT without PARKED_BIT requests the redraw or \
@@ -117,6 +118,12 @@ generation = """\
   runs only while its generation is the one the render thread acquired, so a detach that a next \
   holder's attach and acquisition overtook never releases that holder's surface. A queued surface \
   or device recovery reattaches only the generation it was queued for, and only while it is live"""
+device_recovery = """
+Hold surfaceLock across both publishing a new generation and posting its acquisition. Take the
+same lock across reading liveSurface and posting device recovery. A replacement queued first
+is reattached by recovery if still live. One queued later acquires the recreated handle itself.
+Keep retirement waits and failure reporting outside the lock.
+"""
 surface_recovery = """\
   Capture the generation of the native call that lost the surface (the attempted generation on \
   acquisition, otherwise attachedGeneration). Coalesce recoveries only for that generation. In \
@@ -169,11 +176,11 @@ Check flagged errors before scheduling and unknown bits as PANIC.
 """
 check = """\
   cargo xtask check and Kotlin lint/tests reject a second HandlerThread per session, and a Rust \
-  debug build asserts the calling render thread on every registered native"""
+  debug build asserts render-thread use for every registered native except nativeApiVersion"""
 
 [quick_check]
 check = """
-- Is there exactly one HandlerThread per session, with every native on it?
+- Is there one HandlerThread per session for every native except nativeApiVersion?
 - Does parking stop the loop even on applyScene, play or start until a usable resize?
 - Does a deferred loss after Submitted get reported without granting another rebuild?
 - Does surfaceDestroyed wait on a latch for release or safe retention, also when detach() or
@@ -210,25 +217,24 @@ private fun callbackFor(owner: SurfaceHolder, number: Int) = object : SurfaceHol
         holder === owner && surface === owner && registration == number
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        val generation = synchronized(surfaceLock) {
+        synchronized(surfaceLock) {
             if (!current(holder)) return
-            surfaceGenerations.incrementAndGet().also {
-                liveSurface = it
-                created = it
-            }
-        }
-        post {
-            if (handle == 0L || generation != liveSurface) return@post
-            surfaceRebuilt = false
-            surfaceWidth = 0
-            surfaceHeight = 0
-            // A delayed detach can leave the outgoing surface attached. Retire it first.
-            if (attachedGeneration != 0) releaseSurface(attachedGeneration)
-            if (handle == 0L) return@post
-            val status = acquireSurface(holder, generation) ?: return@post
-            if (handleStatus(status, generation)) {
-                surfaceAttached = true
-                attachedGeneration = generation // the generation a release must name
+            val generation = surfaceGenerations.incrementAndGet()
+            liveSurface = generation
+            created = generation
+            post {
+                if (handle == 0L || generation != liveSurface) return@post
+                surfaceRebuilt = false
+                surfaceWidth = 0
+                surfaceHeight = 0
+                // A delayed detach can leave the outgoing surface attached. Retire it first.
+                if (attachedGeneration != 0) releaseSurface(attachedGeneration)
+                if (handle == 0L) return@post
+                val status = acquireSurface(holder, generation) ?: return@post
+                if (handleStatus(status, generation)) {
+                    surfaceAttached = true
+                    attachedGeneration = generation // the generation a release must name
+                }
             }
         }
     }
@@ -290,12 +296,12 @@ read_first = [
   "design-rules/android/native-library.toml",
 ]
 do = [
-  "post every native call to the session's one render thread",
+  "run every native except nativeApiVersion on the session's one render thread",
   "wait on a latch in surfaceDestroyed",
   "re-arm after a frame only on a non-idle OK with a usable target",
 ]
 never = [
-  "call a native from the main thread or a second thread",
+  "call any native except nativeApiVersion from the main thread or a second thread",
   "keep requesting frames while idle or parked",
   "spawn a Rust thread or store a Kotlin callback in Rust",
 ]

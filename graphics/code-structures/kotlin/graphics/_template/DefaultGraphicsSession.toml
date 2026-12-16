@@ -57,8 +57,8 @@ output_example = '''
 # DefaultGraphicsSession.kt
 
 Purpose:
-Declares the internal render-thread session behind GraphicsSession: one HandlerThread per session
-receives every native call, drives frames from Choreographer and queues every failure for the
+Declares the internal implementation of GraphicsSession. One HandlerThread per session runs
+its native calls, drives frames from Choreographer and queues every failure for the
 feature's view model.
 
 Architecture Layer: presentation
@@ -68,8 +68,8 @@ Contents:
   and FrameStats, the public contract and values it carries, live in their own files.
 
 Threading:
-Every native call runs on the session's render thread; surfaceDestroyed and every off-thread close()
-wait for it on a latch.
+Only nativeApiVersion can run outside the render thread, during capability discovery.
+surfaceDestroyed and every off-thread close() wait for retirement on a latch.
 
 Lifecycle:
 Opened by the runtime, started by the host's lifecycle and closed once, through close() or a
@@ -86,8 +86,8 @@ Related_tickets: N/A
 */
 /**
  * Purpose:
- * The one render-thread session: it owns a HandlerThread, posts every native call to it, drives
- * frames from Choreographer, and reports every failure to the feature through its flows.
+ * The session runs its native calls and Choreographer frames on one HandlerThread and
+ * reports every failure to the feature through its flows.
  *
  * Implements:
  * - GraphicsSession: the feature-facing surface, frame and session operations.
@@ -211,26 +211,26 @@ internal class DefaultGraphicsSession(
             holder === owner && surface === owner && registration == number
 
         override fun surfaceCreated(holder: SurfaceHolder) {
-            val generation = synchronized(surfaceLock) {
+            // Recovery must see both the new generation and its queued acquisition together.
+            synchronized(surfaceLock) {
                 if (!current(holder)) return
-                surfaceGenerations.incrementAndGet().also {
-                    liveSurface = it
-                    created = it
-                }
-            }
-            post {
-                if (handle == 0L || generation != liveSurface) return@post
-                surfaceRebuilt = false
-                // A lost generation may already have detached without clearing its last size.
-                surfaceWidth = 0
-                surfaceHeight = 0
-                // A delayed detach can leave the outgoing surface attached. Retire it first.
-                if (attachedGeneration != 0) releaseSurface(attachedGeneration)
-                if (handle == 0L) return@post
-                val status = acquireSurface(holder, generation) ?: return@post
-                if (handleStatus(status, generation)) {
-                    surfaceAttached = true
-                    attachedGeneration = generation
+                val generation = surfaceGenerations.incrementAndGet()
+                liveSurface = generation
+                created = generation
+                post {
+                    if (handle == 0L || generation != liveSurface) return@post
+                    surfaceRebuilt = false
+                    // A lost generation may have detached without clearing its last size.
+                    surfaceWidth = 0
+                    surfaceHeight = 0
+                    // A delayed detach can leave the outgoing surface attached. Retire it first.
+                    if (attachedGeneration != 0) releaseSurface(attachedGeneration)
+                    if (handle == 0L) return@post
+                    val status = acquireSurface(holder, generation) ?: return@post
+                    if (handleStatus(status, generation)) {
+                        surfaceAttached = true
+                        attachedGeneration = generation
+                    }
                 }
             }
         }
@@ -577,8 +577,11 @@ internal class DefaultGraphicsSession(
     private fun queueDeviceRecovery() {
         if (!deviceRecoveryQueued) {
             deviceRecoveryQueued = true
-            val generation = liveSurface
-            post { recoverDevice(generation) }
+            // A replacement is either already queued and captured here, or queued after recovery.
+            synchronized(surfaceLock) {
+                val generation = liveSurface
+                post { recoverDevice(generation) }
+            }
         }
         report(GraphicsStatus.DEVICE_LOST)
     }
@@ -884,7 +887,7 @@ public data class FrameStats(
 
 [quick_check]
 check = """
-Is there exactly one HandlerThread and every native on it?
+Is there exactly one HandlerThread with every session native on it?
 Does a parked frame or resize prevent all scheduling until a usable, nonzero resize?
 Can only PRESENTED_BIT on OK or a new platform surface reset the one-rebuild limit?
 Are non-OK statuses handled first, with only the current call's known flags removed?
@@ -903,6 +906,7 @@ registration (a detached holder's, or the same holder's before a reattach) ignor
 Is every native failure queued for the view model, each DEVICE_LOST after its one recreation was
 queued, and are lost surfaces and devices recovered off the frame callback on a still-live surface?
 Does a stale surface recovery leave a newer attachment, its readiness and its own recovery alone?
+Does a replacement racing device recovery attach and resize on the recreated handle?
 Is an over-cap scene update CODEC_MISMATCH before any copy is allocated?
 """
 

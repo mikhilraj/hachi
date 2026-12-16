@@ -70,7 +70,7 @@ Properties:
 - `buffers` (FrameBuffers) owns buffers, textures and pending copies.
 - `readbacks` (Readbacks) tracks outstanding staging buffers.
 - `stats` (FrameStats) holds the last frame's timings.
-- `lost` (DeviceLoss) records terminal device loss.
+- `lost` (DeviceLoss) records terminal loss and owns the separate uncaptured error handler.
 
 Invariants:
 One encoder and one submit per frame; a buffer is reused only at its declared size with a covering
@@ -102,10 +102,9 @@ pub struct WebGpuRenderer {
 }
 
 impl WebGpuRenderer {
-    /// Requests the worker's adapter and device, watches device.lost before anything else uses the
-    /// device (DeviceLoss::watch, with the worker's `on_device_lost` callback), and configures the
-    /// transferred canvas only when the worker presents: headless compute passes None and needs no
-    /// OffscreenCanvas. Each pipeline is created when a ResourceDelta first names its kind.
+    /// Watches device.lost and uncapturederror before configuring the transferred canvas. Headless
+    /// compute passes None and needs no OffscreenCanvas. Each pipeline is created when a
+    /// ResourceDelta first names its kind.
     pub async fn new(
         canvas: Option<web_sys::OffscreenCanvas>,
         on_device_lost: Option<js_sys::Function>,
@@ -314,7 +313,7 @@ Properties:
   each texture's view, the Composite sampler, the frame's draw and uniform data, the copies staged
   for the next encoder, the retry prefixes and the total bytes written since the last submit
 - `Readbacks`: the published staging buffer of each outstanding readback, oldest first
-- `DeviceLoss`: the device.lost watch registered at device creation and its terminal state
+- `DeviceLoss`: the terminal device.lost state and the worker's uncapturederror registration
 - `WebGpuError`: an adapter, device, canvas, pipeline, buffer, readback or device-loss failure
 
 Invariants:
@@ -800,8 +799,13 @@ fn vertex_attributes() -> Result<[web_sys::GpuVertexAttribute; 3], WebGpuError> 
 
 // graphics/crates/webgpu/infrastructure/src/render/device.rs
 use crate::constants::formats::UPLOAD_FORMAT;
+use web_sys::wasm_bindgen::prelude::*;
 
-// The web-sys buffer, texture and copy types this file names.
+// The web-sys device, error and resource types this file names.
+type UncapturedErrorHandler =
+    web_sys::wasm_bindgen::closure::Closure<dyn Fn(web_sys::GpuUncapturedErrorEvent)>;
+type ErrorEvent = web_sys::ErrorEvent;
+type ErrorEventInit = web_sys::ErrorEventInit;
 type GpuBufferDescriptor = web_sys::GpuBufferDescriptor;
 type GpuTextureDescriptor = web_sys::GpuTextureDescriptor;
 type GpuBufferBinding = web_sys::GpuBufferBinding;
@@ -1501,18 +1505,26 @@ fn stage(
 /// FrameStatus::DeviceLost; the worker's callback runs as the promise resolves (unless the device
 /// was destroyed on purpose), so an idle worker that requests no frame still learns of the loss
 /// and starts its one recreation.
-#[derive(Clone)]
-pub struct DeviceLoss(std::rc::Rc<std::cell::Cell<bool>>);
+pub struct DeviceLoss {
+    lost: std::rc::Rc<std::cell::Cell<bool>>,
+    device: web_sys::GpuDevice,
+    on_error: UncapturedErrorHandler,
+}
 
 impl DeviceLoss {
-    /// Registers the device.lost handler and returns the state it sets.
+    /// Only device.lost sets the terminal flag. Its promise retains just the flag and callback.
     pub fn watch(device: &web_sys::GpuDevice, on_lost: Option<js_sys::Function>) -> Self {
-        let watched = Self(std::rc::Rc::default());
-        let state = watched.clone();
+        let watched = Self {
+            lost: std::rc::Rc::default(),
+            device: device.clone(),
+            on_error: UncapturedErrorHandler::new(report_uncaptured),
+        };
+        device.set_onuncapturederror(Some(watched.on_error.as_ref().unchecked_ref()));
+        let state = watched.lost.clone();
         let lost = device.lost();
         wasm_bindgen_futures::spawn_local(async move {
             let info = Into::<wasm_bindgen_futures::JsFuture<_>>::into(lost).await;
-            state.0.set(true);
+            state.set(true);
             let destroyed = info.is_ok_and(|info| info.reason() == GpuDeviceLostReason::Destroyed);
             if let (false, Some(callback)) = (destroyed, on_lost) {
                 // The worker's handler only schedules its recreation; a throw there is its own.
@@ -1524,7 +1536,40 @@ impl DeviceLoss {
 
     /// Whether the device has been lost.
     pub fn happened(&self) -> bool {
-        self.0.get()
+        self.lost.get()
+    }
+}
+
+impl Drop for DeviceLoss {
+    fn drop(&mut self) {
+        // Detach before dropping the closure, including when canvas configuration fails.
+        self.device.set_onuncapturederror(None);
+    }
+}
+
+/// Report a named JS Error to the worker. GPU messages can contain labels or shader source.
+fn report_uncaptured(event: web_sys::GpuUncapturedErrorEvent) {
+    event.prevent_default();
+    let error = event.error();
+    let kind = if error.is_instance_of::<web_sys::GpuValidationError>() {
+        "GPUValidationError"
+    } else if error.is_instance_of::<web_sys::GpuOutOfMemoryError>() {
+        "GPUOutOfMemoryError"
+    } else if error.is_instance_of::<web_sys::GpuInternalError>() {
+        "GPUInternalError"
+    } else {
+        "GPUError"
+    };
+    web_sys::console::error_1(&JsValue::from_str(kind));
+    let report = js_sys::Error::new("Uncaptured WebGPU error");
+    report.set_name(kind);
+    let init = ErrorEventInit::new();
+    init.set_error(&report);
+    init.set_message(kind);
+    let worker = js_sys::global().dyn_into::<web_sys::WorkerGlobalScope>();
+    let event = ErrorEvent::new_with_event_init_dict("error", &init);
+    if let (Ok(worker), Ok(event)) = (worker, event) {
+        let _ = worker.dispatch_event(&event);
     }
 }
 
@@ -1580,6 +1625,7 @@ Does a retry skip both delivered prefixes and write only appended buffers and te
 Does a job of no workgroups record its zero-fills and no bind group or dispatch?
 Are readbacks published only after the submit, and is a failed map removed and destroyed?
 Is device.lost watched from device creation and reported even while idle?
+Does uncapturederror send a typed worker error and log only the category without triggering loss?
 """
 
 [agent_instructions]

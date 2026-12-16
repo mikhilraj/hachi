@@ -43,6 +43,7 @@ design_rules = [
   ".code-generation-config/stack/graphics/design-rules/vulkan/memory.toml",
   ".code-generation-config/stack/graphics/design-rules/vulkan/swapchain.toml",
   ".code-generation-config/stack/graphics/design-rules/vulkan/synchronisation.toml",
+  ".code-generation-config/stack/graphics/design-rules/vulkan/validation.toml",
   ".code-generation-config/stack/graphics/design-rules/vulkan/device-loss.toml",
   ".code-generation-config/stack/graphics/design-rules/_cross_cutting/no-inline-literals.toml",
 ]
@@ -104,8 +105,9 @@ Properties:
 - rotation: SurfaceRotation, the required turn declared by preTransform.
 
 Invariants:
-Recreate the swapchain and views together with oldSwapchain. Read preTransform and extent from one
-query. Never render to an image while its render_finished semaphore remains signalled.
+Only reuse oldSwapchain on the same device and surface. Recreate its views with the swapchain.
+Read preTransform and extent from one query. Never render to an image while its render_finished
+semaphore remains signalled.
 
 Thread Safety:
 The swapchain is used only on the renderer's one render thread.
@@ -164,7 +166,7 @@ impl Swapchain {
         physical: vk::PhysicalDevice,
         surface: &Arc<SurfaceOwner>,
         wanted: SurfaceSize,
-        old: Option<vk::SwapchainKHR>,
+        old: Option<Self>,
     ) -> Result<Option<Self>, VulkanError> {
         if wanted.width == 0 || wanted.height == 0 {
             return Ok(None);
@@ -172,6 +174,10 @@ impl Swapchain {
         if !Arc::ptr_eq(&device.instance, &surface.instance) {
             return Err(VulkanError::Surface);
         }
+        // A retry may follow a surface replacement. Drop a foreign idle target before creation.
+        let old = old.filter(|target| {
+            Arc::ptr_eq(&target.device, device) && Arc::ptr_eq(&target.surface_owner, surface)
+        });
         let support = surface.query(physical)?;
         let caps = &support.capabilities;
         let (pre_transform, rotation) = pre_rotation(caps.current_transform);
@@ -196,11 +202,10 @@ impl Swapchain {
             composite_alpha: support.composite_alpha(),
             present_mode: PRESENT_MODE,
             clipped: vk::TRUE,
-            old_swapchain: old.unwrap_or(vk::SwapchainKHR::null()),
+            old_swapchain: old.as_ref().map_or(vk::SwapchainKHR::null(), |target| target.handle),
             ..Default::default()
         };
-        // SAFETY: device, surface and old are live handles owned by this renderer, and old is null
-        // or a swapchain that is no longer presented.
+        // SAFETY: the device and surface are live. Any old target is idle and owns both.
         let handle = unsafe { loader.create_swapchain(&info, None) }
             .map_err(VulkanError::from_vk)?;
         // Guard the swapchain handle with RAII immediately so any ? error below runs
@@ -534,18 +539,11 @@ impl Device {
     pub(crate) fn create_swapchain(
         &self,
         wanted: SurfaceSize,
-        old: Option<&Swapchain>,
+        old: Option<Swapchain>,
     ) -> Result<Option<Swapchain>, VulkanError> {
         let surface = self.surface.as_ref().ok_or(VulkanError::Surface)?;
         let loader = ash::khr::swapchain::Device::new(&self.owner.instance.raw, &self.owner);
-        Swapchain::create(
-            &self.owner,
-            loader,
-            self.physical,
-            surface,
-            wanted,
-            old.map(|target| target.handle),
-        )
+        Swapchain::create(&self.owner, loader, self.physical, surface, wanted, old)
     }
 }
 
@@ -1546,7 +1544,10 @@ impl Drop for DebugMessenger {
 #[cfg(feature = "debug-validation")]
 const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
 
-/// Adds the validation layer and VK_EXT_debug_utils when the packaged layer is present.
+#[cfg(feature = "debug-validation")]
+type ValidationFeatureEnableEXT = vk::ValidationFeatureEnableEXT;
+
+/// Request both validation extensions only when the packaged layer is available.
 #[cfg(feature = "debug-validation")]
 pub(crate) fn push_validation_layers(
     entry: &ash::Entry,
@@ -1562,13 +1563,13 @@ pub(crate) fn push_validation_layers(
     if present {
         layers.push(VALIDATION_LAYER_NAME);
         extensions.push(ash::ext::debug_utils::NAME);
+        extensions.push(ash::ext::validation_features::NAME);
     }
     Ok(present)
 }
 
-/// Creates the instance and, only when `extensions` enables VK_EXT_debug_utils, chains the
-/// messenger info (it covers instance creation and destruction) and then creates the persistent
-/// DebugMessenger the instance owner keeps for the instance's whole lifetime.
+/// Enable synchronisation validation explicitly. The chained messenger covers instance
+/// creation and destruction, and the persistent messenger covers the intervening calls.
 #[cfg(feature = "debug-validation")]
 pub(crate) fn create_instance_with_validation(
     entry: &ash::Entry,
@@ -1580,6 +1581,9 @@ pub(crate) fn create_instance_with_validation(
     let extension_names: Vec<*const c_char> = extensions.iter().map(|name| name.as_ptr()).collect();
     let debug_utils = extensions.contains(&ash::ext::debug_utils::NAME);
     let mut chained = messenger_create_info();
+    let enabled = [ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
+    let features: vk::ValidationFeaturesEXT<'_> = Default::default();
+    let mut features = features.enabled_validation_features(&enabled);
     let mut create_info = ash::vk::InstanceCreateInfo::default()
         .application_info(app_info)
         .enabled_layer_names(&layer_names)
@@ -1587,8 +1591,11 @@ pub(crate) fn create_instance_with_validation(
     if debug_utils {
         create_info = create_info.push_next(&mut chained);
     }
-    // SAFETY: app_info (configured with ash::vk::API_VERSION_1_1), the name arrays and `chained`
-    // outlive create_instance, and entry outlives the returned Instance.
+    if extensions.contains(&ash::ext::validation_features::NAME) {
+        create_info = create_info.push_next(&mut features);
+    }
+    // SAFETY: app_info, names, both chain nodes and enabled outlive the call. The instance
+    // owner retains entry for the lifetime of the instance.
     let instance = unsafe { entry.create_instance(&create_info, None) }
         .map_err(VulkanError::from_vk)?;
     if !debug_utils {
@@ -1661,6 +1668,8 @@ unsafe extern "system" fn debug_callback(
 [quick_check]
 check = """
 Do RAII owners and debug messenger rollback both route destruction through vk/teardown.rs?
+Does a change of SurfaceOwner prevent oldSwapchain reuse, even after a failed retirement wait?
+Does the debug instance chain synchronisation validation as well as the debug messenger?
 Does each validation log preserve severity, numeric ID and safe object names without raw text?
 Does every unsafe block have one SAFETY line?
 Is the destruction order written once?

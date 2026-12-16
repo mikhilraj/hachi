@@ -15,15 +15,14 @@ applies_to = ["renderer", "binding", "kotlin"]
 version = "1.0.0"
 
 [rule]
-name = """\
-  Validation is a debug-only input, fetched by a recipe, and a validation error fails the suite"""
+name = "Debug validation includes synchronisation and fails on any warning or error"
 description = """
 The Gradle debug variant alone packages src/debug/jniLibs/{abi}/libVkLayer_khronos_validation.so
 for every ABI in generated/artefacts.toml [graphics] abis (arm64-v8a and x86_64 by default).
 It builds android-cdylib with the debug-validation feature (propagating debug-validation =
 ["android-presentation/debug-validation", "vulkan-infrastructure/debug-validation"]), which enables
-the layer when present and routes VK_EXT_debug_utils messages to logcat. A validation error fails
-the androidTest suite. Release variants contain neither the layer nor the feature, and
+the layer when present and routes VK_EXT_debug_utils messages to logcat. Any validation warning or
+error fails the androidTest suite. Release variants contain neither the layer nor the feature, and
 checkGraphicsLibraries fails a release bundle that contains the layer.
 """
 
@@ -36,12 +35,14 @@ feature = """\
 layer = """\
   cargo xtask fetch-validation-layers installs each ABI's matching library at the git-ignored \
   android/graphics/src/debug/jniLibs/{abi}/libVkLayer_khronos_validation.so"""
-instance = """\
-  the debug instance adds VK_EXT_debug_utils and the layer; only when that extension is enabled is \
-  the messenger info chained into vkCreateInstance (instance creation and destruction), and a \
-  persistent VkDebugUtilsMessengerEXT is then created and kept by the instance owner for the \
-  instance's lifetime, destroyed before the instance. If messenger creation fails, roll back \
-  the unpublished instance through teardown::instance and return the original error"""
+instance = """
+With VK_LAYER_KHRONOS_validation, enable VK_EXT_validation_features and VK_EXT_debug_utils.
+Chain VkValidationFeaturesEXT with VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+into VkInstanceCreateInfo.pNext to enable validate_sync. Chain the debug messenger info for
+instance creation and destruction. Create the persistent VkDebugUtilsMessengerEXT immediately
+afterward and destroy it before the instance. If messenger creation fails, roll back the
+unpublished instance through teardown::instance and return the original error.
+"""
 messenger = """\
   a VK_EXT_debug_utils callback in vulkan-infrastructure/src/vk/debug.rs emits via log (behind \
   debug-validation) to the android_logger sink initialised in android-presentation. Log severity, \
@@ -62,13 +63,22 @@ no_debug_code = """\
   no debug messenger, no layer name and no android_logger symbol exists in a release .so"""
 
 [test]
-android_test = """\
-  the emulator suite runs with the layer and fails on any validation error, including \
-  synchronisation validation (§15.3)"""
+activation = """
+Before the emulator suite, verify synchronisation validation independently of layer presence.
+In an isolated test using the same instance setup, record two vkCmdFillBuffer writes to the
+same valid range without an intervening barrier. On the second write require an error with
+pMessageIdName equal to SYNC-HAZARD-WRITE-AFTER-WRITE in the test callback. Discard the command
+buffer without submission. Fail on a missing diagnostic or any other warning or error. Never
+suppress that ID in the suite or log raw message text.
+"""
+android_test = """
+Require a successful activation check. Every validation warning or error, including a
+synchronisation hazard, fails the emulator suite and CI (§15.3).
+"""
 messages = """\
-  review warnings and fail on errors. Inject multiple named and unnamed objects with unrelated \
+  Inject multiple named and unnamed objects with unrelated \
   message text. Require all valid names, no raw text, and a severity record even with no objects"""
-nightly = "the nightly Android job runs the suite; a validation error is a release-blocking finding"
+nightly = "the nightly Android job blocks release on any suite failure"
 
 [enforcement]
 fetch = """\
@@ -77,8 +87,8 @@ fetch = """\
   if it cannot populate every configured ABI. Gradle holds no second pin"""
 check = """\
   checkGraphicsLibraries checks the release bundle. The validation-enabled androidTest suite \
-  fails if the layer is absent at runtime, even when no errors are logged"""
-ci = "the android fan-out's test phase runs the emulator suite with the layer; a message fails it"
+  fails if the layer is absent or [test] activation fails, even when the renderer logs no errors"""
+ci = "the Android test phase runs [test] activation and android_test with the same thresholds"
 
 [quick_check]
 check = """
@@ -86,7 +96,8 @@ check = """
 - Is it fetched by cargo xtask fetch-validation-layers at the pinned release?
 - Is the messenger created only with VK_EXT_debug_utils enabled and kept for the instance lifetime?
 - Does logcat receive severity, numeric ID and structured object names without raw message text?
-- Does a validation error fail the androidTest suite?
+- Does the instance request validate_sync and does the isolated hazard test prove it is active?
+- Does any validation warning or error fail the androidTest suite and CI?
 - Does a release variant carry neither the layer nor the feature?
 """
 
@@ -103,7 +114,10 @@ use crate::vk::teardown;
 #[cfg(feature = "debug-validation")]
 const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
 
-/// Adds the validation layer and VK_EXT_debug_utils when the packaged layer is present.
+#[cfg(feature = "debug-validation")]
+type ValidationFeatureEnableEXT = vk::ValidationFeatureEnableEXT;
+
+/// Request both validation extensions only when the packaged layer is available.
 #[cfg(feature = "debug-validation")]
 pub(crate) fn push_validation_layers(
     entry: &ash::Entry,
@@ -119,13 +133,13 @@ pub(crate) fn push_validation_layers(
     if present {
         layers.push(VALIDATION_LAYER_NAME);
         extensions.push(ash::ext::debug_utils::NAME);
+        extensions.push(ash::ext::validation_features::NAME);
     }
     Ok(present)
 }
 
-/// Creates the instance and, only when `extensions` enables VK_EXT_debug_utils, chains the
-/// messenger info (it covers instance creation and destruction) and then creates the persistent
-/// DebugMessenger the instance owner keeps for the instance's whole lifetime.
+/// Enable synchronisation validation explicitly. The chained messenger covers instance
+/// creation and destruction, and the persistent messenger covers the intervening calls.
 #[cfg(feature = "debug-validation")]
 pub(crate) fn create_instance_with_validation(
     entry: &ash::Entry,
@@ -137,6 +151,9 @@ pub(crate) fn create_instance_with_validation(
     let extension_names: Vec<*const c_char> = extensions.iter().map(|name| name.as_ptr()).collect();
     let debug_utils = extensions.contains(&ash::ext::debug_utils::NAME);
     let mut chained = messenger_create_info();
+    let enabled = [ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
+    let features: vk::ValidationFeaturesEXT<'_> = Default::default();
+    let mut features = features.enabled_validation_features(&enabled);
     let mut create_info = ash::vk::InstanceCreateInfo::default()
         .application_info(app_info)
         .enabled_layer_names(&layer_names)
@@ -144,8 +161,11 @@ pub(crate) fn create_instance_with_validation(
     if debug_utils {
         create_info = create_info.push_next(&mut chained);
     }
-    // SAFETY: app_info (configured with ash::vk::API_VERSION_1_1), the name arrays and `chained`
-    // outlive create_instance, and entry outlives the returned Instance.
+    if extensions.contains(&ash::ext::validation_features::NAME) {
+        create_info = create_info.push_next(&mut features);
+    }
+    // SAFETY: app_info, names, both chain nodes and enabled outlive the call. The instance
+    // owner retains entry for the lifetime of the instance.
     let instance = unsafe { entry.create_instance(&create_info, None) }
         .map_err(VulkanError::from_vk)?;
     if !debug_utils {
@@ -171,10 +191,10 @@ read_first = [
 do = [
   "keep the layer a debug-only input, fetched by the recipe",
   "route messages to logcat with object names and no data",
-  "fail the suite on a validation error",
+  "verify synchronisation validation and fail the suite on any validation warning or error",
 ]
 never = [
   "commit the validation-layer library",
   "package the layer or the feature in release",
-  "ignore a validation error as a warning",
+  "accept layer presence alone as proof of synchronisation validation",
 ]
