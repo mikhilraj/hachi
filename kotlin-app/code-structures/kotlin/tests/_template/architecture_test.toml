@@ -889,14 +889,16 @@ internal class SdkAccessTest {
 
         fun resolve(type: org.jetbrains.kotlin.psi.KtUserType) = resolve(type, path(type))
 
+        fun matchesType(reference: org.jetbrains.kotlin.psi.KtTypeReference?, fqName: String): Boolean {
+            val type = reference?.typeElement as? org.jetbrains.kotlin.psi.KtUserType ?: return false
+            val name = resolve(type)
+            // Standalone examples may omit imports. A root-package declaration still wins.
+            return name == fqName || name == fqName.substringAfterLast('.') &&
+                !visibleClassifier(name, type)
+        }
+
         fun hasAnnotationNamed(owner: org.jetbrains.kotlin.psi.KtAnnotated, fqName: String) =
-            owner.annotationEntries.any { entry ->
-                val type = userType(entry.typeReference) ?: return@any false
-                val name = resolve(type)
-                // Standalone examples may omit imports. A root-package declaration still wins.
-                name == fqName || name == fqName.substringAfterLast('.') &&
-                    !visibleClassifier(name, type)
-            }
+            owner.annotationEntries.any { matchesType(it.typeReference, fqName) }
 
         fun isHiltViewModel(owner: org.jetbrains.kotlin.psi.KtClassOrObject) =
             hasAnnotationNamed(owner, "dagger.hilt.android.lifecycle.HiltViewModel")
@@ -1454,7 +1456,7 @@ internal class SdkAccessTest {
                         owner.containingKtFile.packageFqName.asString().endsWith(".navigation") &&
                         owner.name?.endsWith("Key") == true &&
                         owner.hasModifier(org.jetbrains.kotlin.lexer.KtTokens.DATA_KEYWORD) &&
-                        owner.annotationEntries.any { it.shortName?.asString() == "Serializable" }
+                        hasAnnotationNamed(owner, "kotlinx.serialization.Serializable")
                 else -> false
             }
         }
@@ -2237,10 +2239,15 @@ internal class SdkAccessTest {
         // A replacement provider may contain no reference to the SDK at all.
         val moduleProviders = if (path != MODULE) emptyList() else declarations
             .filter { it.name == "SdkModule" }
-            .flatMap { it.declarations }
-            .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedFunction>()
-            .filter { types.hasAnnotationNamed(it, "dagger.Provides") }
-        if (moduleProviders.any { !it.validSdkProvider(types) }) return false
+            .flatMap { it.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtDeclaration>() }
+            .mapNotNull { binding ->
+                if (types.hasAnnotationNamed(binding, "dagger.Binds")) return false
+                if (!types.hasAnnotationNamed(binding, "dagger.Provides")) return@mapNotNull null
+                // Only functions can supply bindings, including inside companions and objects.
+                binding as? org.jetbrains.kotlin.psi.KtNamedFunction ?: return false
+            }
+        if (moduleProviders.any { !it.validModuleProvider(types) }) return false
+        val providerNames = moduleProviders.mapNotNullTo(mutableSetOf()) { it.name }
         val refs = tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression>()
         for (ref in refs) {
             if (ref.getParentOfType<org.jetbrains.kotlin.psi.KtImportDirective>(true) != null) continue
@@ -2252,6 +2259,12 @@ internal class SdkAccessTest {
             if (forwardsModel(ref, types)) return false
             // Declarations are not references. Only generated Hilt code invokes the providers.
             if (name == "SdkModule" || (app && name in providers)) return false
+            if (name in providerNames) {
+                val reference = ref.parent as? org.jetbrains.kotlin.psi.KtCallableReferenceExpression
+                if (reference?.callableReference == ref ||
+                    ref.withParentheses().invocation() != null
+                ) return false
+            }
             // Require explicit imports for surface types. A qualified use cannot evade the check.
             if (name == "surface") {
                 val type = ref.parent as? org.jetbrains.kotlin.psi.KtUserType
@@ -2985,7 +2998,7 @@ internal class SdkAccessTest {
             ?: return null
         if (parameter.isMutable || parameter.hasDefaultValue() ||
             (stored && !parameter.hasValOrVar()) ||
-            parameter.annotationEntries.any { it.shortName?.asString() == "Assisted" }
+            types.hasAnnotationNamed(parameter, "dagger.assisted.Assisted")
         ) return null
         val ref = type.referenceExpression ?: return null
         return type.takeIf { injectedParameter(ref, types) }
@@ -4113,7 +4126,7 @@ internal class SdkAccessTest {
         val klass = owner as? org.jetbrains.kotlin.psi.KtClass
         if (klass?.isInner() == true || owner.secondaryConstructors.isNotEmpty()) return false
         if (klass?.isInterface() == true &&
-            owner.annotationEntries.any { it.shortName?.asString() == "AssistedFactory" }
+            types.hasAnnotationNamed(owner, "dagger.assisted.AssistedFactory")
         ) {
             val create = owner.declarations.singleOrNull()
                 as? org.jetbrains.kotlin.psi.KtNamedFunction ?: return false
@@ -6363,11 +6376,37 @@ internal class SdkAccessTest {
             parameter.typeReference?.text?.removeSurrounding("`") == surface
     }
 
-    private fun org.jetbrains.kotlin.psi.KtNamedFunction.validSdkProvider(
+    private fun org.jetbrains.kotlin.psi.KtNamedFunction.validGraphicsProvider(
+        access: org.jetbrains.kotlin.psi.KtDotQualifiedExpression,
+        types: FeatureTypes,
+    ): Boolean {
+        val context = valueParameters.singleOrNull() ?: return false
+        if (receiverTypeReference != null || contextParameters.isNotEmpty() ||
+            context.hasDefaultValue() || !types.hasAnnotationNamed(this, "javax.inject.Singleton") ||
+            !types.hasAnnotationNamed(context, "dagger.hilt.android.qualifiers.ApplicationContext") ||
+            !types.matchesType(context.typeReference, "android.content.Context") ||
+            !types.matchesType(typeReference, "{project_package}.graphics.GraphicsRuntime")
+        ) return false
+        val receiver = access.receiverExpression.unwrapped()
+        val result = userType(typeReference) ?: return false
+        if (!types.typePath(receiver) || types.resolvePath(receiver) != types.resolve(result)) {
+            return false
+        }
+        val call = access.selectorExpression as? org.jetbrains.kotlin.psi.KtCallExpression
+            ?: return false
+        val argument = call.valueArguments.singleOrNull() ?: return false
+        val ref = argument.getArgumentExpression()?.unwrapped()
+            as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return false
+        return call.calleeName == "create" && call.typeArguments.isEmpty() &&
+            argument.getSpreadElement() == null && bindingOf(ref) == context
+    }
+
+    private fun org.jetbrains.kotlin.psi.KtNamedFunction.validModuleProvider(
         types: FeatureTypes,
     ): Boolean {
         val access = bodyExpression?.unwrapped() as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression
             ?: return false
+        if (name == "providesGraphicsRuntime") return validGraphicsProvider(access, types)
         val receiver = access.receiverExpression.unwrapped()
             as? org.jetbrains.kotlin.psi.KtNameReferenceExpression ?: return false
         if (!types.sdkReceiver(receiver)) return false
@@ -6431,9 +6470,10 @@ internal class SdkAccessTest {
             else -> null
         } ?: return false
         if (binding is org.jetbrains.kotlin.psi.KtNamedFunction) return false
-        if (binding is org.jetbrains.kotlin.psi.KtProperty && binding.isLocal &&
-            binding.typeReference == null
-        ) {
+        if (binding is org.jetbrains.kotlin.psi.KtProperty && binding.typeReference == null) {
+            if ((!binding.isLocal && binding.isVar) || binding.hasDelegate() ||
+                binding.getter != null
+            ) return false
             return when (val value = binding.initializer?.unwrapped()) {
                 is org.jetbrains.kotlin.psi.KtStringTemplateExpression -> !value.hasInterpolation()
                 is org.jetbrains.kotlin.psi.KtConstantExpression -> value.text != "null"
@@ -6512,6 +6552,153 @@ internal class SdkAccessTest {
             SEED -> name == "account" && owner == "onReceive" &&
                 call?.calleeName in setOf("signIn", "verifyOtp")
             else -> false
+        }
+    }
+
+    @Test
+    fun `given renamed module providers then handwritten calls and references fail`() {
+        val provider = "@Provides fun provideCirculation(): Circulation = $SDK.agent"
+        fun module(body: String) = "@Module object SdkModule { $provider; $body }"
+        expectAllowed(allowed(MODULE, module("fun helper() = Unit")))
+        val uses = listOf(
+            "provideCirculation()", "this.provideCirculation()", "::provideCirculation",
+            "this::provideCirculation", "SdkModule::provideCirculation",
+        )
+        for (use in uses) {
+            assertFalse(allowed(MODULE, module("fun leak() = $use")), use)
+        }
+        expectAllowed(allowed(MODULE, module("").replace("provideCirculation", "agent")))
+    }
+
+    @Test
+    fun `given a graphics binding then only the runtime factory takes the application context`() {
+        val line = Char(10)
+        val provider = "@Provides @Singleton internal fun providesGraphicsRuntime(" +
+            "@ApplicationContext context: Context,): GraphicsRuntime = GraphicsRuntime.create(context)"
+        val module = "@Module object SdkModule { $provider }"
+        expectAllowed(allowed(MODULE, module))
+        val imports = "import android.content.Context" + line +
+            "import {project_package}.graphics.GraphicsRuntime" + line +
+            "import dagger.hilt.android.qualifiers.ApplicationContext as App" + line +
+            "import javax.inject.Singleton as Single" + line
+        val aliased = module.replace("@ApplicationContext", "@App").replace("@Singleton", "@Single")
+        expectAllowed(allowed(MODULE, imports + aliased))
+        val packages = listOf(
+            "android.content", "{project_package}.graphics", "dagger.hilt.android.qualifiers",
+            "javax.inject",
+        )
+        for (wrong in packages) {
+            assertFalse(allowed(MODULE, imports.replace(wrong, "other") + aliased), wrong)
+        }
+        val replacements = listOf(
+            "Alternate.create(context)", "GraphicsRuntime.create(other)",
+            "GraphicsRuntime.create(context, other)", "GraphicsRuntime.build(context)",
+            "DefaultGraphicsRuntime(context)", "$SDK.agent",
+        )
+        for (replacement in replacements) {
+            assertFalse(allowed(MODULE, module.replace("GraphicsRuntime.create(context)", replacement)))
+        }
+        assertFalse(allowed(MODULE, module.replace("@ApplicationContext ", "")))
+        assertFalse(allowed(MODULE, module.replace(": GraphicsRuntime", ": Circulation")))
+        assertFalse(allowed(MODULE, module.replace("providesGraphicsRuntime", "providesAgent")))
+        assertFalse(allowed(MODULE, module.replace("{ ", "{ val GraphicsRuntime = Alternate; ")))
+    }
+
+    @Test
+    fun `given module bindings then getters and nested replacements cannot supply surfaces`() {
+        val line = Char(10)
+        val imports = "import dagger.Provides as Supply" + line
+        fun module(body: String) = imports + "@Module abstract class SdkModule { $body }"
+        val replacements = listOf(
+            "@get:Provides @get:Singleton val stream: StateFlow<SdkState> get() = Alternate.state",
+            "@get:Supply val stream get() = Alternate.circulation",
+            "@Provides val stream = Alternate.state",
+            "val stream" + line + "@dagger.Provides get() = Alternate.state",
+            "@dagger.Binds abstract fun bind(value: Alternate): Circulation",
+            "companion object { @Provides fun stream() = Alternate.state }",
+            "object Nested { object Inner { @Supply fun stream() = Alternate.state } }",
+            "companion object { @get:Supply val stream = Alternate.state }",
+        )
+        for (binding in replacements) assertFalse(allowed(MODULE, module(binding)), binding)
+        expectAllowed(allowed(MODULE, module("@get:other.Provides val stream = Alternate.state")))
+        val provider = "@Supply fun stream() = $SDK.state"
+        expectAllowed(allowed(MODULE, module("companion object { $provider }")))
+        assertFalse(allowed(MODULE, module("companion object { $provider; val leak = ::stream }")))
+    }
+
+    @Test
+    fun `given a nested factory then only the assisted factory annotation permits create`() {
+        val file = "feature/notices/src/main/kotlin/presentation/viewmodels/NoticesViewModel.kt"
+        val line = Char(10)
+        val model = "@HiltViewModel class NoticesViewModel @AssistedInject constructor(" +
+            "@Assisted id: String) : ViewModel() { @AssistedFactory interface Factory { " +
+            "fun create(id: String): NoticesViewModel } }"
+        val factory = "dagger.assisted.AssistedFactory"
+        expectAllowed(allowed(file, "import $factory as Maker" + line +
+            model.replace("@AssistedFactory", "@Maker")))
+        expectAllowed(allowed(file, model.replace("@AssistedFactory", "@$factory")))
+        assertFalse(allowed(file, model.replace("@AssistedFactory", "@other.AssistedFactory")))
+        assertFalse(allowed(file, "annotation class AssistedFactory" + line + model))
+    }
+
+    @Test
+    fun `given a mapper parameter then assisted inputs cannot stand in for injection`() {
+        val file = "feature/lending/src/main/kotlin/presentation/viewmodels/PlanViewModel.kt"
+        val line = Char(10)
+        fun model(annotation: String) = listOf(
+            "import {project_package}.sdk.kernel.models.types.identifiers.LoanId",
+            "import {project_package}.sdk.lending.api.surface.Circulation",
+            "import kotlinx.coroutines.flow.StateFlow",
+            "@HiltViewModel class PlanViewModel @AssistedInject constructor(",
+            "    @dagger.assisted.Assisted rawId: String, private val agent: Circulation,",
+            "    @$annotation private val mapper: PlanUiMapper,",
+            ") : ViewModel() {",
+            "    private val loanId: LoanId = LoanId(rawId)",
+            "    val uiState: StateFlow<PlanUiState> = agent.planUpdates(loanId)",
+            "        .map { value -> mapper.toState(value, loanId) }",
+            "        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PlanUiState.Loading)",
+            "}",
+        ).joinToString(line.toString())
+        val assisted = "dagger.assisted.Assisted"
+        assertFalse(allowed(file, "import $assisted as Input" + line + model("Input")))
+        assertFalse(allowed(file, model(assisted)))
+        expectAllowed(allowed(file, model("other.Assisted")))
+        expectAllowed(allowed(file, model("Assisted") + line + "annotation class Assisted"))
+    }
+
+    @Test
+    fun `given a navigation key then serialization uses the imported annotation identity`() {
+        val file = "feature/help/src/main/kotlin/presentation/navigation/Help.kt"
+        val header = "package help.presentation.navigation" + Char(10)
+        val key = "data object HelpKey : NavKey"
+        expectAllowed(allowed(file, header + "import kotlinx.serialization.Serializable as Wire" +
+            Char(10) + "@Wire $key"))
+        assertFalse(allowed(file, header + "@other.Serializable $key"))
+        assertFalse(allowed(file, header + "annotation class Serializable" + Char(10) +
+            "@Serializable $key"))
+    }
+
+    @Test
+    fun `given literal app properties then only direct immutable storage establishes a value`() {
+        val file = "$MAIN/Labels.kt"
+        for (name in listOf("account", "agent", "diagnostics")) {
+            val declaration = "val $name = \\\"Ada\\\""
+            val read = "$name.uppercase()"
+            for (prefix in listOf("", "this.", "this@Label.")) {
+                expectAllowed(allowed(file, "class Label { $declaration; fun label() = $prefix$read }"))
+            }
+            for (prefix in listOf("", "private const ")) {
+                expectAllowed(allowed(file, "$prefix$declaration; fun label() = $read"))
+            }
+            val unsafe = listOf(
+                "var $name = 1", "val $name by lazy { 1 }", "val $name get() = 1",
+                "val $name = 1" + Char(10) + "get() = field", "val $name = load()",
+                "val $name: Account = source", "val $name = null",
+            )
+            for (property in unsafe) {
+                assertFalse(allowed(file, "$property; fun label() = $name"), property)
+                assertFalse(allowed(file, "class Label { $property; fun label() = this.$name }"), property)
+            }
         }
     }
 
