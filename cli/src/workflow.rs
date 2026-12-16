@@ -599,6 +599,23 @@ impl Session {
 
 impl McpServer {
     pub(super) fn dispatch_guided(&mut self, name: &str, args: &Args) -> Call<ToolBody> {
+        let preview = compiler::keys(name).is_some();
+        if preview && !args.contains_key("repo_dir") {
+            let mut args = args.clone();
+            let dir = if let Some(token) = string(&args, "token")? {
+                let handle = self.workflows.lookup(token)?;
+                handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .spec
+                    .repo
+                    .clone()
+            } else {
+                std::env::current_dir().map_err(|_| invalid("working directory unavailable"))?
+            };
+            args.insert("repo_dir".into(), json!(dir));
+            return self.dispatch_guided(name, &args);
+        }
         if name.starts_with("hachi_workflow_")
             || (!args.contains_key("token") && !args.contains_key("guide"))
         {
@@ -612,11 +629,15 @@ impl McpServer {
             return self.dispatch_tool(name, args);
         }
         let graph = graph_fields(name).is_some();
-        let key = if graph { "repo_dir" } else { "repo_path" };
+        let key = if graph || preview {
+            "repo_dir"
+        } else {
+            "repo_path"
+        };
         let repo = string(args, key)?
             .filter(|s| Path::new(s).is_absolute())
             .ok_or_else(|| invalid("absolute repository path required"))?;
-        let repo = if !graph || name == "hachi_task_pack" {
+        let repo = if (!graph && !preview) || name == "hachi_task_pack" {
             graph::guidance_root(Path::new(repo), name != "hachi_run_gates")
                 .map_err(ToolCallError::ToolError)?
         } else {
@@ -637,6 +658,16 @@ impl McpServer {
                 return Err(invalid("workflow token belongs to another repository"));
             }
         }
+        if preview && let Some(handle) = &handle {
+            let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
+            let spec = session.spec.clone();
+            session.update(&self.graphs, spec, "status", None)?;
+            if session.state == State::Stale {
+                return Err(ToolCallError::ToolError(HachiError::InvalidArgument(
+                    "STALE_CONTRACT: refresh the workflow token".into(),
+                )));
+            }
+        }
         // Never hold the session lock while a requested gate runs.
         let mut body = self.dispatch_tool(name, args)?;
         let mut value: Value = serde_json::from_str(&body.text)
@@ -645,6 +676,13 @@ impl McpServer {
             let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
             let spec = session.spec.clone();
             session.update(&self.graphs, spec, "status", None)?;
+            if preview
+                && (session.state == State::Stale || value["snapshot_id"] != session.live.snapshot)
+            {
+                return Err(ToolCallError::ToolError(HachiError::InvalidArgument(
+                    "STALE_CONTRACT: refresh the workflow token".into(),
+                )));
+            }
             session.tools.insert(name.into());
             let state = session.state;
             json!({"schema_version":VERSION,"token":token,"status":state.status(),"stale":state==State::Stale,"next_step":state.next(token)})
@@ -654,7 +692,11 @@ impl McpServer {
                 | "hachi_review_diff"
                 | "hachi_get_compliance_checklist"
                 | "hachi_run_gates" => "review",
-                "hachi_get_folder_structure" | "hachi_task_pack" => "scaffold",
+                "hachi_docs" | "hachi_inspect_artifacts" => "documentation",
+                "hachi_scaffold"
+                | "hachi_render_artifact"
+                | "hachi_get_folder_structure"
+                | "hachi_task_pack" => "scaffold",
                 "hachi_get_template"
                     if args
                         .get("path")
@@ -686,6 +728,9 @@ impl McpServer {
             graph::with_guidance(value, guidance)
         } else {
             value["guidance"] = guidance;
+            if preview {
+                return compiler::body(&value);
+            }
             to_pretty_json(&value)?
         };
         Ok(body)

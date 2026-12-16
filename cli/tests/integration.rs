@@ -969,14 +969,14 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
     );
     assert!(ping.get("result").is_some());
 
-    // 2. tools/list exposes all 13 tools.
+    // 2. tools/list exposes all 19 tools.
     let listed = send_rpc(
         &mut stdin,
         &mut reader,
         json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
     );
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 19);
 
     let repo_str = app_repo.display().to_string();
 
@@ -2626,7 +2626,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         assert_eq!(init["result"]["protocolVersion"], supported);
     }
 
-    // 2. Tool annotations are emitted on all 13 tools (their values are checked further below).
+    // 2. Tool annotations are emitted on all 19 tools (their values are checked further below).
     let mut server = initialized_server(true);
     let tools_resp = server
         .handle_message(
@@ -2635,7 +2635,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         .expect("tools/list");
     assert_eq!(tools_resp["id"], "tools-req");
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 19);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         for hint in [
@@ -4917,7 +4917,7 @@ fn tool_annotations_match_what_the_tools_can_do() {
 
     for offline in [false, true] {
         let tools = annotations(offline);
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 19);
         for (name, ann) in &tools {
             if name == "hachi_run_gates" {
                 // A gate runs stack and consumer scripts with the server's permissions.
@@ -4944,7 +4944,7 @@ fn tool_annotations_match_what_the_tools_can_do() {
                         "readOnlyHint": true,
                         "destructiveHint": false,
                         "idempotentHint": true,
-                        "openWorldHint": !offline && !matches!(name.as_str(), "hachi_task_pack" | "hachi_check_file" | "hachi_review_diff" | "hachi_impact")
+                        "openWorldHint": !offline && !matches!(name.as_str(), "hachi_task_pack" | "hachi_check_file" | "hachi_review_diff" | "hachi_impact" | "hachi_resolve_contract" | "hachi_inspect_artifacts" | "hachi_docs" | "hachi_finalize_product" | "hachi_scaffold" | "hachi_render_artifact")
                     }),
                     "{name} annotations (offline={offline})"
                 );
@@ -5545,7 +5545,7 @@ fn batches_are_served_only_on_the_revision_that_requires_them() {
         "initialize must not be batched"
     );
     assert_eq!(entries[1]["id"], 8);
-    assert_eq!(entries[2]["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(entries[2]["result"]["tools"].as_array().unwrap().len(), 19);
 
     // An empty or oversized batch is one invalid request.
     for invalid in [json!([]), Value::Array(vec![ping(json!(1)); 101])] {
@@ -7310,7 +7310,7 @@ fn relative_repo_paths_and_unissued_cursors_are_invalid_params() {
         json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
     ] {
         let resp = server.handle_message(&frame).expect("response");
-        assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 13);
+        assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 19);
     }
 }
 
@@ -7346,7 +7346,7 @@ fn explicit_null_params_are_invalid_params() {
     let listed = session.request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        13
+        19
     );
     session.finish();
 }
@@ -7427,7 +7427,7 @@ fn the_session_lifecycle_is_enforced() {
     let listed = session.request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        13
+        19
     );
     session.finish();
 }
@@ -13062,13 +13062,13 @@ fn graph_review_protocol_revisions_and_strict_validation() {
         );
         let list = session.request(json!({"jsonrpc":"2.0","id":"list","method":"tools/list"}));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 19);
         assert_eq!(
             tools
                 .iter()
                 .filter(|t| t.get("outputSchema").is_some())
                 .count(),
-            if structured { 6 } else { 0 }
+            if structured { 12 } else { 0 }
         );
         let invalid = |session: &mut McpSession, name: &str, args: Value| {
             let resp = session.call(name, args.clone());
@@ -16795,3 +16795,5 @@ fn workflow_status_preserves_fresh_completion_until_evidence_changes() {
     );
     session.finish();
 }
+
+mod compiler;

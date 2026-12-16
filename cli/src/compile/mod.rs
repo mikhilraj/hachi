@@ -1,0 +1,322 @@
+//! Local compilation shares the graph's held stack and product roots. The only
+//! representation of an edit is a preconditioned file operation returned to the caller.
+use super::*;
+use serde_json::{Map, Value, json};
+use toml::Value as Toml;
+
+mod contracts;
+mod docs;
+mod render;
+mod scaffold;
+mod symbols;
+
+type Args = Map<String, Value>;
+
+fn arg<'a>(args: &'a Args, key: &str) -> &'a str {
+    args.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn invalid(reason: &str) -> HachiError {
+    HachiError::InvalidArgument(reason.into())
+}
+
+pub(crate) fn path(raw: &str) -> Result<String> {
+    let path = relative(raw)?;
+    if path.contains(char::is_control) || path.split('/').any(|p| p.eq_ignore_ascii_case(".git")) {
+        return Err(invalid("invalid repository path"));
+    }
+    Ok(path)
+}
+
+fn hash(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text))
+}
+
+fn parse(text: &str, source: &str) -> Result<Toml> {
+    text.parse()
+        .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {source}")))
+}
+
+#[derive(Serialize)]
+struct PlannedFileOp {
+    path: String,
+    action: &'static str,
+    owner_target: String,
+    pre_sha256: Option<String>,
+    post_sha256: String,
+    content: String,
+    diff: String,
+    provenance: BTreeSet<String>,
+}
+
+#[derive(Default, Serialize)]
+struct Summary {
+    create: usize,
+    update: usize,
+    noop: usize,
+    warnings: usize,
+    unresolved_questions: usize,
+}
+
+#[derive(Serialize)]
+struct ChangePlan {
+    schema_version: &'static str,
+    snapshot_id: String,
+    scope: Value,
+    idempotent: bool,
+    summary: Summary,
+    operations: Vec<PlannedFileOp>,
+    next_questions: Vec<Value>,
+    warnings: Vec<Value>,
+}
+
+impl ChangePlan {
+    fn question(&mut self, kind: &str, source: &str, prompt: &str) {
+        self.next_questions
+            .push(json!({"kind":kind,"source":source,"prompt":prompt,"value_type":"string"}));
+    }
+
+    fn warn(&mut self, code: &str, source: &str, message: &str) {
+        self.warnings
+            .push(json!({"code":code,"source":source,"message":message}));
+    }
+
+    fn finish(mut self) -> Result<Value> {
+        self.operations.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut seen = BTreeSet::new();
+        for op in &self.operations {
+            if !seen.insert(case_fold(&op.path)) {
+                return Err(invalid("multiple operations for the same path"));
+            }
+            match op.action {
+                "create" => self.summary.create += 1,
+                "update" => self.summary.update += 1,
+                _ => self.summary.noop += 1,
+            }
+        }
+        self.summary.warnings = self.warnings.len();
+        self.summary.unresolved_questions = self.next_questions.len();
+        Ok(json!(self))
+    }
+}
+
+// A single contiguous hunk, trimming the common prefix and suffix except
+// for three context lines. Linear even for large entirely different files.
+fn diff(path: &str, old: Option<&str>, new: &str) -> String {
+    if old == Some(new) {
+        return String::new();
+    }
+    let before: Vec<_> = old.unwrap_or_default().split_inclusive('\n').collect();
+    let after: Vec<_> = new.split_inclusive('\n').collect();
+    let common = before
+        .iter()
+        .zip(&after)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let tail = before[common..]
+        .iter()
+        .rev()
+        .zip(after[common..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let start = common.saturating_sub(3);
+    let skip = tail.saturating_sub(3);
+    let range = |len: usize| {
+        let count = len - skip - start;
+        format!("{},{count}", start + usize::from(count > 0))
+    };
+    let from = old.map_or_else(|| "/dev/null".into(), |_| format!("a/{path}"));
+    let mut result = format!(
+        "--- {from}\n+++ b/{path}\n@@ -{} +{} @@\n",
+        range(before.len()),
+        range(after.len())
+    );
+    for (prefix, lines) in [
+        (' ', &before[start..common]),
+        ('-', &before[common..before.len() - tail]),
+        ('+', &after[common..after.len() - tail]),
+        (' ', &after[after.len() - tail..after.len() - skip]),
+    ] {
+        for line in lines {
+            result.push(prefix);
+            result.push_str(line);
+            if !line.ends_with('\n') {
+                result.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    result
+}
+
+struct Compiler {
+    graph: Arc<ArchGraph>,
+    ctx: QueryContext,
+    repo: QueryRoot,
+    budget: ResponseBudget,
+    plan: ChangePlan,
+}
+
+impl Compiler {
+    fn source(&mut self, source: &str) -> Result<String> {
+        check_cancelled()?;
+        let root = if source.starts_with("product/") || source.starts_with("config/") {
+            self.ctx
+                .app
+                .as_ref()
+                .ok_or_else(|| invalid("missing product root"))?
+        } else {
+            &self.ctx.stack
+        };
+        let text = root.read(source)?;
+        self.budget.charge(text.len())?;
+        Ok(text)
+    }
+
+    fn metadata(&mut self, source: &str) -> Result<Toml> {
+        parse(&self.source(source)?, source)
+    }
+
+    fn existing(&mut self, raw: &str) -> Result<Option<String>> {
+        check_cancelled()?;
+        let path = path(raw)?;
+        let parts = path_components(&path);
+        let (file, dirs) = parts.split_last().unwrap();
+        let mut parent = self.repo.dir.try_clone()?;
+        for part in dirs {
+            match parent.kind(part)? {
+                None => return Ok(None),
+                Some(EntryKind::Dir) => {
+                    parent = parent
+                        .open_dir(part)?
+                        .ok_or_else(|| invalid("directory changed"))?
+                }
+                _ => return Err(HachiError::PathEscape(path)),
+            }
+        }
+        match parent.kind(file)? {
+            None => return Ok(None),
+            Some(EntryKind::File) => (),
+            _ => return Err(HachiError::PathEscape(path)),
+        }
+        let text = self.repo.read(&path)?;
+        self.budget.charge(text.len())?;
+        if text.contains('\0') {
+            return Err(invalid("expected text without NUL"));
+        }
+        Ok(Some(text))
+    }
+
+    fn propose(
+        &mut self,
+        raw: &str,
+        target: &str,
+        old: Option<&str>,
+        content: String,
+        sources: impl IntoIterator<Item = String>,
+    ) -> Result<()> {
+        check_cancelled()?;
+        let path = path(raw)?;
+        if content.len() as u64 > MAX_QUERY_FILE_BYTES || content.contains('\0') {
+            return Err(invalid("invalid or oversized proposed file"));
+        }
+        self.budget.charge(content.len() + path.len())?;
+        let action = match old {
+            None => "create",
+            Some(s) if s == content => "noop",
+            _ => "update",
+        };
+        let diff = diff(&path, old, &content);
+        self.budget.charge(diff.len())?;
+        self.plan.operations.push(PlannedFileOp {
+            path,
+            action,
+            owner_target: target.into(),
+            pre_sha256: old.map(hash),
+            post_sha256: hash(&content),
+            content,
+            diff,
+            provenance: sources.into_iter().collect(),
+        });
+        Ok(())
+    }
+
+    fn roots(&self, target: &str) -> Vec<String> {
+        let mut roots = BTreeSet::new();
+        let idx = self.graph.index[&key(Kind::Target, target, "")];
+        for edge in self.graph.graph.edges(idx) {
+            if let Relation::OwnsPath { root, .. } = &edge.weight().relation
+                && edge.weight().provenance == Declared
+                && root.ends_with('/')
+            {
+                roots.insert(root.trim_end_matches('/').to_owned());
+            }
+        }
+        if roots.is_empty() {
+            roots.insert(target.to_owned());
+        }
+        roots.into_iter().collect()
+    }
+}
+
+impl GraphCache {
+    pub(crate) fn compile_tool(&self, repo: &Path, name: &str, args: &Args) -> Result<Value> {
+        let resolved = Self::resolve(repo)?;
+        let graph = self.load(&resolved)?.0;
+        let target = arg(args, "target");
+        if !target.is_empty() {
+            ensure_active_target(target, &graph.scope)?;
+        }
+        let scope = if !arg(args, "feature").is_empty() {
+            "feature"
+        } else if target.is_empty() {
+            "repository"
+        } else {
+            "target"
+        };
+        let plan = ChangePlan {
+            schema_version: "hachi.change_plan/v1",
+            snapshot_id: graph.snapshot_id.clone(),
+            scope: json!({"kind":scope,"target":args.get("target"),"feature":args.get("feature"),"contract":args.get("contract")}),
+            idempotent: true,
+            summary: Summary::default(),
+            operations: vec![],
+            next_questions: vec![],
+            warnings: vec![],
+        };
+        let compiler = Compiler {
+            graph,
+            ctx: query_context(resolved)?,
+            repo: QueryRoot {
+                dir: Dir::open(repo)?,
+            },
+            budget: ResponseBudget::new(),
+            plan,
+        };
+        match name {
+            "hachi_resolve_contract" | "hachi_finalize_product" => {
+                compiler.contracts(args, name == "hachi_finalize_product")
+            }
+            "hachi_inspect_artifacts" | "hachi_docs" => compiler.docs(args),
+            "hachi_scaffold" => compiler.scaffold(args),
+            "hachi_render_artifact" => compiler.render(args),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unified_hunks_cover_empty_and_unterminated_files() {
+        assert_eq!(
+            diff("a", None, "x\n"),
+            "--- /dev/null\n+++ b/a\n@@ -0,0 +1,1 @@\n+x\n"
+        );
+        assert_eq!(diff("x", Some("a"), "a"), "");
+        assert_eq!(
+            diff("x", Some("a\nb"), "a\nc\n"),
+            "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n"
+        );
+    }
+}

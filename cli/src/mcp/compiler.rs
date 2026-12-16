@@ -1,0 +1,259 @@
+//! One inventory drives discovery, argument checks and protocol negotiation.
+use super::*;
+use crate::graph::compile::path;
+
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    keys: &'static [&'static str],
+    required: &'static [&'static str],
+}
+
+const CONTRACT: &[&str] = &["repo_dir", "target", "feature", "contract"];
+const TOOLS: &[Tool] = &[
+    Tool {
+        name: "hachi_resolve_contract",
+        description: "Trace contract ownership, producers, consumers and missing bindings.",
+        keys: CONTRACT,
+        required: &[],
+    },
+    Tool {
+        name: "hachi_inspect_artifacts",
+        description: "Inspect source declarations, signatures and documentation coverage. Scope is repository, target or a relative directory or file.",
+        keys: &[
+            "repo_dir",
+            "target",
+            "paths",
+            "scope",
+            "include_symbols",
+            "include_comments",
+        ],
+        required: &[],
+    },
+    Tool {
+        name: "hachi_finalize_product",
+        description: "Preview mechanical contract repairs and list unresolved domain decisions.",
+        keys: CONTRACT,
+        required: &[],
+    },
+    Tool {
+        name: "hachi_scaffold",
+        description: "Preview target layouts, module skeletons and workspace membership.",
+        keys: &[
+            "repo_dir",
+            "target",
+            "kind",
+            "name",
+            "feature",
+            "output_dir",
+        ],
+        required: &["target", "kind", "name"],
+    },
+    Tool {
+        name: "hachi_render_artifact",
+        description: "Preview a code template with literal substitutions. Unfilled fields remain questions.",
+        keys: &[
+            "repo_dir",
+            "target",
+            "template_path",
+            "mode",
+            "output_path",
+            "substitutions",
+        ],
+        required: &["target", "template_path", "mode", "output_path"],
+    },
+    Tool {
+        name: "hachi_docs",
+        description: "Compile comment schemas, render documentation, audit drift or preview comment repairs.",
+        keys: &["repo_dir", "target", "action", "paths", "symbol_kind"],
+        required: &["target", "action"],
+    },
+];
+
+pub(super) fn keys(name: &str) -> Option<&'static [&'static str]> {
+    TOOLS.iter().find(|t| t.name == name).map(|t| t.keys)
+}
+
+fn choices(key: &str) -> Option<&'static [&'static str]> {
+    match key {
+        "action" => Some(&["schema", "render", "audit", "repair-preview"]),
+        "kind" => Some(&[
+            "repo",
+            "target",
+            "workspace",
+            "module",
+            "feature",
+            "layer",
+            "artifact",
+        ]),
+        "mode" => Some(&["skeleton", "stub", "complete"]),
+        _ => None,
+    }
+}
+
+pub(super) fn validate(name: &str, args: &Map<String, Value>) -> std::result::Result<(), String> {
+    let tool = TOOLS.iter().find(|t| t.name == name).unwrap();
+    for key in tool.required {
+        if !args.contains_key(*key) {
+            return Err(format!("missing argument '{key}'"));
+        }
+    }
+    let string = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0') && s.len() <= 4096)
+    };
+    let relative = |v: &Value| string(v) && path(v.as_str().unwrap()).is_ok();
+    for (key, v) in args {
+        let valid = match key.as_str() {
+            "guide" | "include_symbols" | "include_comments" => v.is_boolean(),
+            "repo_dir" => string(v) && Path::new(v.as_str().unwrap()).is_absolute(),
+            "output_path" | "output_dir" | "template_path" | "scope" => relative(v),
+            "paths" => v
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a.len() <= 512 && a.iter().all(relative)),
+            "substitutions" => v.as_object().is_some_and(|map| {
+                map.iter()
+                    .all(|(k, v)| !k.is_empty() && v.as_str().is_some_and(|s| !s.contains('\0')))
+            }),
+            "name" => {
+                string(v)
+                    && v.as_str()
+                        .unwrap()
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            }
+            "target" => string(v) && v.as_str().is_some_and(|t| t == t.trim()),
+            _ => string(v) && choices(key).is_none_or(|list| list.contains(&v.as_str().unwrap())),
+        };
+        if !valid {
+            return Err(format!("invalid argument '{key}'"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<Value> {
+    TOOLS.iter().map(|t| {
+        let mut props=json!({});
+        for &key in t.keys {
+            props[key]=match key {
+                "repo_dir" => repo.clone(),
+                "paths" => json!({"type":"array","items":relative,"minItems":1,"maxItems":512}),
+                "substitutions"=>json!({"type":"object","additionalProperties":{"type":"string"}}),
+                "include_symbols"|"include_comments"=>json!({"type":"boolean","default":true}),
+                "template_path"|"output_dir"|"output_path"=>relative.clone(),
+                "name"=>json!({"type":"string","pattern":"^[a-zA-Z0-9_-]+$"}),
+                _ if choices(key).is_some()=>json!({"type":"string","enum":choices(key)}),
+                _=>json!({"type":"string","minLength":1,"maxLength":4096}),
+            };
+        }
+        json!({"name":t.name,"description":t.description,"annotations":local,
+            "inputSchema":{"type":"object","properties":props,"required":t.required,"additionalProperties":false}})
+    }).collect()
+}
+
+fn record(properties: Value) -> Value {
+    let required: Vec<_> = properties.as_object().unwrap().keys().collect();
+    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+
+pub(super) fn schema(name: &str) -> Value {
+    let s = json!({"type":"string"});
+    let n = json!({"type":"integer","minimum":0});
+    let strings = json!({"type":"array","items":s});
+    let list = |item: Value| json!({"type":"array","items":item});
+    let mut binding = record(
+        json!({"target":s,"role":s,"source":s,"provenance":{"type":"string","enum":["Declared","Derived","Inferred","Unresolved"]}}),
+    );
+    binding["properties"]["module"] = s.clone();
+    let mut props =
+        json!({"snapshot_id":s,"warnings":list(record(json!({"code":s,"message":s,"source":s})))});
+    if !matches!(name, "hachi_resolve_contract" | "hachi_inspect_artifacts") {
+        props["schema_version"] = json!({"type":"string","const":"hachi.change_plan/v1"});
+        let nullable = json!({"type":["string","null"]});
+        props["scope"] = json!({"type":"object","required":["kind"],"additionalProperties":false,"properties":{
+            "kind":{"type":"string","enum":["repository","target","feature","module","artifact"]},
+            "target":nullable,"feature":nullable,"contract":nullable,"name":s,"path":s}});
+        props["idempotent"] = json!({"type":"boolean"});
+        props["summary"] =
+            record(json!({"create":n,"update":n,"noop":n,"warnings":n,"unresolved_questions":n}));
+        props["next_questions"] = list(record(
+            json!({"kind":s,"source":s,"prompt":s,"value_type":s}),
+        ));
+        props["operations"] = list(record(
+            json!({"path":s,"action":{"type":"string","enum":["create","update","noop"]},"owner_target":s,
+            "pre_sha256":{"type":["string","null"]},"post_sha256":s,"content":s,"diff":s,"provenance":strings}),
+        ));
+    }
+    if name == "hachi_resolve_contract" {
+        props["contracts"] = list(record(
+            json!({"id":s,"path":s,"owners":strings,"producers":strings,"consumers":strings,"bindings":list(binding.clone())}),
+        ));
+        props["bindings"] = list(binding);
+        for field in ["producers", "consumers", "owners"] {
+            props[field] = strings.clone();
+        }
+        props["conflicts"] = props["warnings"].clone();
+    }
+    if matches!(name, "hachi_docs" | "hachi_inspect_artifacts") {
+        let coverage = record(json!({"files":n,"symbols":n,"documented":n,"matched":n,"drift":n}));
+        let section =
+            record(json!({"name":s,"required":{"type":"boolean"},"type":s,"validation":s}));
+        props["schemas"] = list(record(
+            json!({"path":s,"kind":s,"format":s,"sections":list(section),"required":strings,"sources":strings}),
+        ));
+        let nullable = json!({"type":["string","null"]});
+        let mut symbol = record(
+            json!({"kind":s,"name":s,"parameters":strings,"return_type":nullable,"throws":{"type":"boolean"},"line":n,"schema":nullable}),
+        );
+        symbol["properties"]["comment"] = s.clone();
+        let comment = record(json!({"line":n,"text":s}));
+        props["files"] = list(record(
+            json!({"path":s,"owner_target":s,"language":s,"symbols":list(symbol),"comments":list(comment),"coverage":coverage}),
+        ));
+        props["findings"] = list(record(
+            json!({"path":s,"line":n,"symbol":s,"code":s,"detail":s}),
+        ));
+        props["renderings"] = list(record(json!({"path":s,"line":n,"symbol":s,"comment":s})));
+        props["coverage"] = coverage;
+    }
+    let mut out = record(props);
+    out["properties"]["guidance"] = workflow::guidance_schema();
+    out
+}
+
+pub(super) fn body(value: &Value) -> std::result::Result<ToolBody, ToolCallError> {
+    let mut output = BoundedBuffer::new((MAX_RESPONSE_BYTES - 4096) / 3);
+    serde_json::to_writer(&mut output, value).map_err(|_| {
+        ToolCallError::ToolError(HachiError::InvalidArgument(
+            "preview exceeds response budget, narrow the request".into(),
+        ))
+    })?;
+    Ok(ToolBody::ok(String::from_utf8(output.bytes).unwrap()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancellation_suppresses_every_compiler_reply() {
+        let mut server = McpServer::new(true);
+        server.protocol_version = Some(DEFAULT_PROTOCOL_VERSION);
+        let hub = InFlight::default();
+        for tool in TOOLS {
+            let mut args = json!({});
+            for &key in tool.required {
+                args[key] = json!(choices(key).map_or("example", |choices| choices[0]));
+            }
+            let msg = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":tool.name,"arguments":args}});
+            let guard = server.admit(&msg, &hub).unwrap().unwrap();
+            let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}});
+            server.admit(&cancel, &hub).unwrap();
+            assert!(
+                server
+                    .handle_single(&msg, false, guard.flags.get(&json!(7)))
+                    .is_none()
+            );
+        }
+    }
+}

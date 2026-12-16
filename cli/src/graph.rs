@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "graph/checks.rs"]
 mod checks;
+#[path = "compile/mod.rs"]
+pub(crate) mod compile;
 pub(crate) use checks::Inspection;
 #[path = "graph/comments.rs"]
 mod comments;
@@ -569,6 +571,28 @@ impl ArchGraph {
                     "hachi.toml" => manifest = doc,
                     _ => product = doc,
                 }
+            }
+        }
+        // Domain and layout inputs participate in the same stale-token check
+        // as the contracts they qualify, including creation of a missing file.
+        for (root, path, key) in [
+            (Some(&ctx.stack), "stack.toml", "stack/stack.toml"),
+            (ctx.app.as_ref(), "stack.toml", "stack.toml"),
+            (
+                ctx.app.as_ref(),
+                "product/features/feature-scope.toml",
+                "product/features/feature-scope.toml",
+            ),
+            (
+                ctx.app.as_ref(),
+                "config/project.toml",
+                "config/project.toml",
+            ),
+        ] {
+            if let Some(root) = root
+                && let Some(text) = watch.read(root, path)?
+            {
+                fingerprints.insert(key.into(), Sha256::digest(text).into());
             }
         }
         // An existing product scope always wins, including when malformed.

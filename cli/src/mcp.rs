@@ -14,6 +14,7 @@ use crate::graph::{DEFAULT_BYTES, GraphCache, ImpactFilter, MAX_BYTES, MIN_BYTES
 use crate::proc::CancelScope;
 use crate::query;
 
+mod compiler;
 mod prompts;
 mod resources;
 #[path = "workflow.rs"]
@@ -424,7 +425,7 @@ impl McpServer {
                             "name": "hachi",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. The ten query tools are read-only. Workflow tools keep session state in memory. hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
+                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. Queries and preview tools are read-only. Workflow tools keep session state in memory. hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
                     }),
                 ))
             }
@@ -531,6 +532,13 @@ impl McpServer {
                 continue;
             }
             if !allowed_keys.contains(&key.as_str()) {
+                if compiler::keys(name).is_some() {
+                    return Err(jsonrpc_error(
+                        id.clone(),
+                        -32602,
+                        "unknown compiler argument",
+                    ));
+                }
                 if name.starts_with("hachi_workflow_") {
                     return Err(jsonrpc_error(
                         id.clone(),
@@ -543,6 +551,10 @@ impl McpServer {
                     format!("tool '{name}' does not accept argument '{key}'"),
                 ));
             }
+        }
+        if compiler::keys(name).is_some() {
+            compiler::validate(name, args_obj)
+                .map_err(|msg| jsonrpc_error(id.clone(), -32602, &msg))?;
         }
         Ok((name, args_obj))
     }
@@ -587,7 +599,9 @@ impl McpServer {
                 });
                 if self.structured_output()
                     && !body.is_error
-                    && (graph_fields(name).is_some() || name.starts_with("hachi_workflow_"))
+                    && (graph_fields(name).is_some()
+                        || compiler::keys(name).is_some()
+                        || name.starts_with("hachi_workflow_"))
                 {
                     // Parse the exact budgeted text so truncation and counters agree.
                     let Ok(value @ Value::Object(_)) = serde_json::from_str(&body.text) else {
@@ -634,6 +648,14 @@ impl McpServer {
         name: &str,
         args: &Map<String, Value>,
     ) -> std::result::Result<ToolBody, ToolCallError> {
+        if compiler::keys(name).is_some() {
+            let repo = Path::new(args.get("repo_dir").and_then(Value::as_str).unwrap_or("."));
+            let result = self
+                .graphs
+                .compile_tool(repo, name, args)
+                .map_err(ToolCallError::ToolError)?;
+            return compiler::body(&result);
+        }
         // `repo_path` selects the repository, so it is used byte-for-byte as given: trimming
         // would silently redirect `consumer ` to its sibling `consumer`. It must be absolute, as
         // advertised: a relative path would resolve against this server's working directory.
@@ -1961,7 +1983,7 @@ fn allowed_keys_for_tool(name: &str) -> Option<&'static [&'static str]> {
         "hachi_get_template" => Some(&["repo_path", "target", "path"]),
         "hachi_get_compliance_checklist" => Some(&["repo_path", "target", "category", "query"]),
         "hachi_run_gates" => Some(&["repo_path", "gate"]),
-        _ => None,
+        _ => compiler::keys(name),
     }
 }
 
@@ -2038,6 +2060,9 @@ fn output_schema(name: &str) -> Option<Value> {
     if name.starts_with("hachi_workflow_") {
         return Some(workflow::schema());
     }
+    if compiler::keys(name).is_some() {
+        return Some(compiler::schema(name));
+    }
     let fields = graph_fields(name)?;
     let mut properties = json!({
         "snapshot_id":{"type":"string","description":"Content identifier for session snapshot resources."},
@@ -2058,7 +2083,7 @@ fn output_schema(name: &str) -> Option<Value> {
     Some(json!({"type":"object","properties":properties,"required":required}))
 }
 
-/// JSON Schema definitions for all thirteen MCP tools exposed by `hachi mcp`.
+/// JSON Schema definitions for all MCP tools exposed by `hachi mcp`.
 ///
 /// `offline` is the server's cache mode: an offline server never contacts a git remote.
 pub fn tool_definitions(offline: bool) -> Value {
@@ -2319,6 +2344,7 @@ pub fn tool_definitions(offline: bool) -> Value {
         }
     ]);
     let tools = definitions.as_array_mut().unwrap();
+    tools.extend(compiler::definitions(&local, &repo, &path));
     for tool in tools.iter_mut() {
         let properties = &mut tool["inputSchema"]["properties"];
         properties["token"] = json!({"type":"string","minLength":1,"description":"Workflow token for this repository."});
