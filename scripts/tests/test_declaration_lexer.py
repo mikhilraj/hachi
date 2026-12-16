@@ -991,6 +991,20 @@ FirstMissing.make(); \
                 self.assertEqual([(f["name"], f["line"]) for f in findings],
                                  [("FirstMissing", 2), ("SecondMissing", 3)])
 
+    def test_quoted_python_types_keep_physical_lines_across_folds_and_newlines(self):
+        folded = r'''code = """
+é: "tuple[FirstMissing, \
+    SecondMissing]"
+"""'''
+        multiline = ("code = '''\n"
+                     'field: """tuple[FirstMissing,\n    SecondMissing]"""\n'
+                     "'''")
+        for content in (folded, multiline):
+            with self.subTest(content=content):
+                findings, _ = self.scan_targets("python", "source", (), (content,), "", key=None)
+                self.assertEqual([(f["name"], f["line"]) for f in findings],
+                                 [("FirstMissing", 2), ("SecondMissing", 3)])
+
     def test_folded_toml_fence_handles_escapes_placeholders_and_repeated_names(self):
         content = r'''description = """
 ~~~python\r\nprint('é {placeholder_before_fold}'); MissingType.make(); \
@@ -3601,6 +3615,42 @@ print(settings.Config["Value"])"""
                         findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "", allow)
                         self.assertEqual(findings, [])
 
+    def test_python_type_parameters_export_from_module_suites_only(self):
+        consumer = "from schema import WidgetItem\ndef identity(value: WidgetItem) -> WidgetItem: return value"
+        for member in ("TypeVar", "ParamSpec", "TypeVarTuple"):
+            for suite in ("with warnings.catch_warnings():", "if enabled:", "try:", "for item in items:",
+                          "class Holder:", "def local():"):
+                with self.subTest(member=member, suite=suite):
+                    provider = (f"import warnings\nfrom typing import {member}\n{suite}\n"
+                                f'    WidgetItem = {member}("WidgetItem")')
+                    if suite == "try:":
+                        provider += "\nfinally: pass"
+                    findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")
+                    expected = [("WidgetItem", "import")] if suite.startswith(("class", "def")) else []
+                    self.assertEqual([(f["name"], f["context"]) for f in findings], expected)
+
+    def test_python_unpacked_typing_replacements_follow_the_active_suite(self):
+        for module in ("typing", "typing_extensions"):
+            for member in ("TypeVar", "ParamSpec", "TypeVarTuple"):
+                for suite in ("", "class Holder:", "def replace():"):
+                    for assignment in ("t.{0}, other = dict, dict", "[other, t.{0}] = [dict, dict]",
+                                       "other, [t.{0}] = dict, [dict]"):
+                        with self.subTest(module=module, member=member, suite=suite, assignment=assignment):
+                            prefix = f"{suite}\n    " if suite else ""
+                            indent = "    " if suite else ""
+                            code = (f"import {module} as t\n{prefix}{assignment.format(member)}\n"
+                                    f'{indent}Item = t.{member}(name="Item", default="NotAType")')
+                            uses = check_config._decl_type_uses(code, "python", allowed={"typing_extensions"})
+                            self.assertEqual(uses, [])
+
+    def test_python_unpacked_typing_factory_is_captured_before_rebinding(self):
+        code = '''import typing as t
+from typing import TypeVar as restore
+t.TypeVar = dict
+restore, [t.TypeVar] = dict, [restore]
+Item = t.TypeVar("Item", default="MissingType")'''
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [("MissingType", 4, "type")])
+
     def test_python_nested_typing_replacements_follow_the_active_suite(self):
         for module in ("typing", "typing_extensions"):
             for member in ("TypeVar", "ParamSpec", "TypeVarTuple"):
@@ -5024,6 +5074,17 @@ class Base { func read() {} }""",
                 findings, _ = self.scan_targets(lang, lang + "-sdk", (lang + "-app",), (sdk,), good + "\n" + bad)
                 self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                       [("K2", name, "Bad conforms to Reader") for name in ("size", "read")])
+
+    def test_missing_members_are_reported_at_each_conformer_declaration(self):
+        for lang, contract, method in (("swift", "protocol", "func"), ("kotlin", "interface", "fun")):
+            with self.subTest(lang=lang):
+                code = f"""{contract} Reader {{ {method} read() }}
+class First : Reader
+{{ {method} other() {{}} }}
+class Second : Reader {{ {method} other() {{}} }}"""
+                findings, _ = self.scan_targets(lang, "source", (), (code,), "")
+                self.assertEqual([(f["kind"], f["name"], f["line"]) for f in findings],
+                                 [("K2", "read", 3), ("K2", "read", 5)])
 
     def test_structured_properties_and_metadata_are_not_methods(self):
         ctx = mock.Mock()
@@ -7002,7 +7063,7 @@ class ManifestCoverageTests(unittest.TestCase):
     def test_ledger_and_markers_scan_product_and_template_text_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             app, stack = self.confirmation_fixture(Path(tmp))
-            (app / "product/DECISIONS.md").write_text("", encoding="utf-8")
+            (app / "product/DECISIONS.md").write_text("| P-id | Answer |\n|---|---|\n", encoding="utf-8")
             marker, unknown = "confirm", "L-" + "99999"
             expected = []
             for root, directory in ((app, "product"), (stack, "templates/product")):
@@ -7029,7 +7090,8 @@ class ManifestCoverageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             app, stack = self.confirmation_fixture(Path(tmp))
             product_id = "P-" + "1"
-            (app / "product/DECISIONS.md").write_text(f"| {product_id} | decision |\n", encoding="utf-8")
+            (app / "product/DECISIONS.md").write_text(
+                f"| P-id | Answer |\n|---|---|\n| {product_id} | decision |\n", encoding="utf-8")
             readme = stack / "README.md"
             readme.write_text(f"See {product_id}.", encoding="utf-8")
             ctx = check_config.Context(app, stack_root=stack)
@@ -7047,7 +7109,9 @@ class ManifestCoverageTests(unittest.TestCase):
                 with self.subTest(directory=directory, has_rows=has_rows), tempfile.TemporaryDirectory() as tmp:
                     app, stack = self.confirmation_fixture(Path(tmp))
                     ledger = "".join(f"| {rid} | x | x | x | confirm-later |\n" for rid in (product, moved))
-                    (app / "product/DECISIONS.md").write_text(ledger if has_rows else "", encoding="utf-8")
+                    header = "| P-id | Original ids | Title | Owner | Status |\n|---|---|---|---|---|\n"
+                    (app / "product/DECISIONS.md").write_text(
+                        header + (ledger if has_rows else ""), encoding="utf-8")
                     template = stack / directory / "nested/notes.md"
                     template.parent.mkdir(parents=True)
                     text = f"Policy per {product}\n[{marker}] ({moved})\n[{marker}] {product}\n[{marker}] L-125"

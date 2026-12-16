@@ -60,7 +60,9 @@ under `stack/examples/<name>/`, which `--app-root` reads):
 A registry row with `status = "active"` means the stack can generate that target; it does not
 mean every app must use it. The product's own `product/product.toml [targets] active` is the
 authoritative list for one app. `stack/` never names *this* app's modules, routes, words,
-domain error codes or provider names. Check 11 fails the build when a stack file names one of the
+domain error codes or provider names. Check 11 requires `product/vocabulary.toml` for every app.
+It checks module names and error codes even if that file is missing or malformed.
+Check 11 fails the build when a stack file names one of the
 app's current `product/contracts/error-codes.toml [[registry]]` codes, in the bare, `ERR_<code>`,
 `{C_PREFIX}_<code>`, `{C_PREFIX}_NATIVE_STATUS_<code>` or expanded upper-case C-prefix form; when a
 code-shaped literal there (`ERR_<CODE>`, `ErrorCodes.<CODE>`, a JSON or TOML `code` value in
@@ -271,11 +273,11 @@ owes no product data, module, exemption or companion.
 |---|---|---|
 | `product.toml` | `[targets] active` (only active registry ids, always `_cross_target`); at least one `[[modules]]` row with `name`, `target` (a listed target), `phase`, `features` and `layers`; for every listed target a module row or a `[[targets.exemptions]]` row with a reason; boolean `exports` (required on `rust-sdk` rows, matching `"presentation"` in `layers`; optional on other targets) and optional `roles` | 12 |
 | `vocabulary.toml` | `[words] list` and `[patterns] list`, both arrays | 11 |
-| `DECISIONS.md` | a Markdown table whose rows start with `P-n`; no row may repeat an id | 13 |
-| `features/feature-scope.toml` | `[[features]]` rows with `id`; `[phases] phase_1`; `module_ownership`; `platform_constraints` | 12, 14 |
+| `DECISIONS.md` | a Markdown table with a header and separator. Each decision starts with a unique `P-n` or a moved `L-n`. The table may be empty before the first decision. | 13 |
+| `features/feature-scope.toml` | Each `[[features]]` row needs an `id`. The file also requires `phases.phase_1`, `phases.phase_2_task_kinds`, `module_ownership` and `platform_constraints`. | 12, 14 |
 | `contracts/wire-routes.toml` | one `[paths.PATH_*]` table per client route | 14 |
-| `contracts/vocabularies.toml` | the `[data] values` path; `vocabulary.enums`, `vocabulary.value_objects`, `vocabulary.task_transitions`, `vocabulary.pii_class_groups`; `dto_enums`. The `[values.*]` vocabulary tables are optional app data: the app fills the ones it has, writes `"not used"` in every cell, or deletes a table (S-59) | 14 |
-| `contracts/contract-inventory.toml` | `holds.shared_kernel_domain`, `holds.kernel_ids`, `holds.shared_serialization_presentation`, `holds.shared_serialization_infrastructure`, `holds.shared_api_domain`, `holds.shared_api_application`, `holds.shared_api_infrastructure`, `holds.shared_api_presentation`; `api_domain.{enums,primitives,value_objects,specifications,constants,errors}.files`; `api_application.{dtos,mappers,validators,errors,constants}.files`; `action_fields.Tap`, `action_fields.Done`; `api_infrastructure.{requests,responses,websocket,constants,dtos,errors}.files`; `api_presentation.{requests,responses,websocket,dtos,errors}.files`; `api_presentation.constants.files`, `.path_constant_names`, `.feature_constant_values`; `api_presentation.handoff.{rail_field,invariant}`. The kernel id roster matches `contracts/kotlin-sdk-kernel.toml` and `vocabulary.value_objects` | 14 |
+| `contracts/vocabularies.toml` | the `[data] values` path; `vocabulary.enums`, `vocabulary.enums.PiiClass`, `vocabulary.value_objects`, `vocabulary.task_transitions`, `vocabulary.pii_class_groups`, `vocabulary.pii_class_groups.is_secret`, `vocabulary.pii_class_groups.is_task_identifier`; `dto_enums`. The `[values.*]` vocabulary tables are optional app data: the app fills the ones it has, writes `"not used"` in every cell, or deletes a table (S-59) | 14 |
+| `contracts/contract-inventory.toml` | `holds.shared_kernel_domain`, `holds.kernel_ids`, `holds.shared_serialization_presentation`, `holds.shared_serialization_infrastructure`, `holds.shared_api_domain`, `holds.shared_api_application`, `holds.shared_api_infrastructure`, `holds.shared_api_presentation`; `api_domain.{enums,primitives,value_objects,specifications,constants,errors}.files`; `api_application.{dtos,mappers,validators,errors,constants}.files`; `action_fields.Tap`, `action_fields.Done`; `api_infrastructure.{requests,responses,websocket,constants,dtos,errors}.files`; `api_presentation.{requests,responses,websocket,dtos,errors}.files`; `api_presentation.constants.files`, `.path_constant_names`, `.feature_constant_values`; `api_presentation.handoff.rail_field`, `api_presentation.handoff.rail_scheme`, `api_presentation.handoff.invariant`. The kernel id roster matches `contracts/kotlin-sdk-kernel.toml` and `vocabulary.value_objects` | 14 |
 | `contracts/error-codes.toml` | the app's own `[[registry]]` rows (`code`, `http_status`, `c_status`, `origin`, `retired`, `since`, `meaning`); the stack's generic codes are not repeated here (X-3), and the stack names a domain code by role (S-59) | 14 |
 | `contracts/privacy.toml` | `data_protection`, `data_protection.rights`, `breach_notification`, `residency`, `retention`, `play_policy`, `pii_patterns`, `speech_to_text`, `passive_inbox`, `pii_allowlist.per_task_kind` | 14 |
 | `contracts/market.toml` | `market.locales`, `market.default_locale`, `market.time_zone`, `market.currency_variants`, `market.currency_iso_code`, `market.example_amount_minor_units`, `market.formatting_locale`, `market.currency_minor_unit_name`, `market.data_protection_law`, `market.payment_rail`, `market.payment_handoff_field`, `market.payment_handoff_scheme`; `login.channel`. With no payment rail the documented neutral trio is `payment_rail = "none"`, `payment_handoff_field = "handoff_uri"`, `payment_handoff_scheme = "none://"` | 14 |
@@ -547,9 +549,9 @@ In legacy `git subtree` mode, pull the newer release into the subtree (see "Dist
 `check_config.py --todo`. `config/` and `product/` are not touched in either mode. A new template
 file or a new required product key appears in its step, and the checks report the rest. A new
 required product key fails check 14 with its file and key named, and a new manifest rule fails
-check 12. The ledgers never collide: stack rows are `S-n` and product rows are `P-n`, while the
-moved rows keep their `L-n` in exactly one ledger. A file under `stack/` cites only stack rows;
-check 13 fails a citation of a product row, so the stack never depends on one app's ledger.
+check 12. New stack rows use `S-n` and new product rows use `P-n`. Moved rows keep their `L-n`
+in exactly one ledger. Check 13 allows reusable stack files, including `_blueprints/DECISIONS.md`
+and the templates, to cite only stack rows. An app may cite either ledger in its product files.
 
 ## Upgrading from 0.1.0
 

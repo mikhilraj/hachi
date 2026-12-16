@@ -5,7 +5,7 @@ import io
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from functools import cache
 from pathlib import Path
 from unittest import mock
@@ -51,6 +51,100 @@ class ProductConfigurationTests(unittest.TestCase):
             readme.write_text("Use the domain error code.\n", encoding="utf-8")
             self.assertEqual(check_config.check_product_words(ctx).failures, [])
 
+    def test_module_names_are_checked_even_without_a_valid_vocabulary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = Path(tmp) / "app", Path(tmp) / "stack"
+            (app / "product").mkdir(parents=True)
+            (app / check_config.MANIFEST_FILE).write_text(
+                '[[modules]]\nname = "brightlake"\n', encoding="utf-8")
+            (stack / "scripts").mkdir(parents=True)
+            (stack / check_config.CLEAN_TARGETS_FILE).write_text("rust-backend\n", encoding="utf-8")
+            (stack / "rust-backend").mkdir()
+            target = stack / "rust-backend/guide.md"
+            target.write_text("backend/crates/brightlake/domain\n", encoding="utf-8")
+            for vocabulary in (None, "[broken", "[words]\nlist = []\n[patterns]\nlist = []\n"):
+                with self.subTest(vocabulary=vocabulary):
+                    if vocabulary is not None:
+                        (app / check_config.VOCABULARY_FILE).write_text(vocabulary, encoding="utf-8")
+                    ctx = check_config.Context(app, stack_root=stack)
+                    failures = check_config.check_product_words(ctx).failures
+                    self.assertEqual(sum("module-name" in f for f in failures), 2, failures)
+                    self.assertEqual(sum(check_config.VOCABULARY_FILE in f for f in failures),
+                                     int(vocabulary is None or vocabulary == "[broken"), failures)
+            target.write_text("brightlake\n", encoding="utf-8")
+            self.assertEqual(check_config.check_product_words(ctx).failures, [])
+
+    def test_code_fields_use_decoded_values_and_scan_embedded_snippets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = Path(tmp) / "app", Path(tmp) / "stack"
+            app.mkdir()
+            stack.mkdir()
+            unknown = "NO_SUCH_DOMAIN_CODE"
+            (stack / "sample.toml").write_text(
+                f'[[rows]]\n"code" = "{unknown}"\n[[rows]]\n\'code\' = \'{unknown}\'\n'
+                '[[rows]]\n"co\\u0064e" = "ESCAPED_\\u0041"\n', encoding="utf-8")
+            (stack / "sample.json").write_text(
+                f'[{{"code":\n "{unknown}"}}, {{"co\\u0064e": "ESCAPED_\\u0042"}}]', encoding="utf-8")
+            (stack / "guide.md").write_text(f'"code":\n "{unknown}"\n', encoding="utf-8")
+            ctx = check_config.Context(app, stack_root=stack)
+            failures = check_config.check_product_words(ctx).failures
+            self.assertEqual(len(failures), 6, failures)
+            self.assertCountEqual([f.split(": ")[0] for f in failures if unknown in f],
+                                  ["sample.toml:2", "sample.toml:4", "sample.json:2", "guide.md:2"])
+            for decoded in ("ESCAPED_A", "ESCAPED_B"):
+                self.assertTrue(any(decoded in f for f in failures), failures)
+            result = check_config.Result("product-words")
+            check_config.check_code_literals(ctx, result, {unknown, "ESCAPED_A", "ESCAPED_B"})
+            self.assertEqual(result.failures, [])
+
+    def test_stack_ledger_may_only_cite_its_own_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = Path(tmp) / "app", Path(tmp) / "stack"
+            (app / "product").mkdir(parents=True)
+            (stack / "_blueprints").mkdir(parents=True)
+            product, moved = "P-" + "1", "L-" + "77"
+            (app / "product/DECISIONS.md").write_text(
+                f"P-id | Answer\n---|---\n{product} | fills L-01\n{moved} | Earlier answer\n",
+                encoding="utf-8")
+            ledger = stack / "_blueprints/DECISIONS.md"
+            for citation in (product, moved, "P-" + "99", "L-01"):
+                with self.subTest(citation=citation):
+                    ledger.write_text(f"| L-id | Answer |\n|---|---|\n| L-01 | See {citation} |\n",
+                                      encoding="utf-8")
+                    failures = check_config.check_ledger(check_config.Context(app, stack_root=stack)).failures
+                    if citation == "L-01":
+                        self.assertEqual(failures, [])
+                    else:
+                        self.assertEqual(len(failures), 1, failures)
+                        self.assertIn(citation, failures[0])
+
+    def test_product_ledger_validates_table_and_ids_before_counting_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = Path(tmp) / "app", Path(tmp) / "stack"
+            (app / "product").mkdir(parents=True)
+            (stack / "_blueprints").mkdir(parents=True)
+            (stack / "_blueprints/DECISIONS.md").write_text("| L-01 | Answer |\n", encoding="utf-8")
+            ledger = app / "product/DECISIONS.md"
+            ledger.touch()
+            ctx = check_config.Context(app, stack_root=stack)
+            header = "| P-id | Answer |\n|:---|---:|\n"
+            rid = "P-" + "1"
+            row = f"| {rid} | One |\n"
+            for body, expected in (
+                ("No decisions yet.", "missing Markdown"),
+                (header + row + "| P-bad | Invalid |", "invalid decision id"),
+                (header + row + "  " + row, "lines 3, 4"),
+                (header + row + f"{rid} | Two", "lines 3, 4"),
+            ):
+                with self.subTest(body=body):
+                    ledger.write_text(body, encoding="utf-8")
+                    failures = check_config.check_ledger(ctx).failures
+                    self.assertEqual(len(failures), 1, failures)
+                    self.assertIn(expected, failures[0])
+            for body in (header, header + row):
+                ledger.write_text(body, encoding="utf-8")
+                self.assertEqual(check_config.check_ledger(ctx).failures, [])
+
     def test_each_feature_row_needs_an_id(self):
         ctx = library_context()
         features = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]["features"]
@@ -79,6 +173,27 @@ class ProductConfigurationTests(unittest.TestCase):
                 module["exports"] = False
         self.assertEqual(check_config.check_manifest(ctx).failures, [])
 
+    def test_linked_marker_uses_only_visible_citations(self):
+        marker = "confirm"
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = Path(tmp) / "app", Path(tmp) / "stack"
+            (app / "product").mkdir(parents=True)
+            (stack / "_blueprints").mkdir(parents=True)
+            (stack / "_blueprints/DECISIONS.md").write_text(
+                "| L-125 | x | x | x | confirm-later |\n| L-38 | x | x | x | deferred |\n",
+                encoding="utf-8")
+            (app / "product/notes.md").write_text(
+                f"[[{marker}]](docs/L-125) L-38\n"
+                f"[[{marker}]](docs/L-38) L-125\n"
+                f"[[{marker}]][L-125]\n"
+                f"[L-125](docs/L-38) [**[{marker}]**](docs/L-38)\n"
+                f'[[{marker}]](docs/L-38 "see [{marker} L-38]") L-125\n', encoding="utf-8")
+            ctx = check_config.Context(app, stack_root=stack)
+            failures = check_config.check_confirm_markers(ctx).failures
+            self.assertEqual([line.split(":")[1] for line in failures], ["1", "3"])
+            self.assertIn("L-38, a deferred row", failures[0])
+            self.assertIn("no ledger row", failures[1])
+
     def test_plan_paths_must_already_be_canonical(self):
         for path in ("config//a", "config/a/", "config/a ", " product/a", "product/a//b"):
             with self.subTest(path=path):
@@ -87,6 +202,41 @@ class ProductConfigurationTests(unittest.TestCase):
                 self.assertIsNotNone(problem)
         for path in ("config/a", "product/a/b"):
             self.assertEqual(check_config.canonical_plan_path(path), (path, None))
+
+    def test_onboarding_path_with_nul_is_a_plan_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = Path(tmp) / "app", Path(tmp) / "stack"
+            (app / "config").mkdir(parents=True)
+            (app / "config/project.toml").touch()
+            (stack / "templates").mkdir(parents=True)
+            (stack / check_config.ONBOARDING_FILE).write_text(
+                '[[steps]]\nstep = 1\ntitle = "Project"\nwhy = "Identity"\n'
+                'files = ["config/pro\\u0000ject.toml"]\nneeds_targets = []\nafter = []\n',
+                encoding="utf-8")
+            ctx = check_config.Context(app, stack_root=stack)
+            failures = check_config.check_fill_markers(ctx).failures
+            self.assertEqual(len(failures), 1, failures)
+            self.assertIn("NUL", failures[0])
+            errors = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                status = check_config.main(["--stack-root", str(stack), "--app-root", str(app), "--todo"])
+            self.assertEqual(status, 2)
+            self.assertIn(failures[0], errors.getvalue())
+            self.assertNotIn("\x00", errors.getvalue())
+
+    def test_todo_matches_whole_paths_including_scaffolds(self):
+        ctx = library_context()
+        scaffolds = ("product/compliance/.gitkeep", "product/overrides/.gitkeep")
+        backup = "product/contracts/market.toml.bak"
+        ctx.app_errors = {path: "unreadable" for path in (*scaffolds, backup)}
+        output = io.StringIO()
+        with mock.patch.object(check_config, "CHECKS", (check_config.check_fill_markers,)), redirect_stdout(output):
+            self.assertEqual(check_config.todo_report(ctx), 1)
+        lines = output.getvalue().splitlines()
+        other = lines.index("other checks:")
+        self.assertTrue(lines[other - 3].startswith("step 19  "), lines)
+        self.assertEqual(lines[other - 2:other], [f"  fill-markers: {path}: unreadable" for path in scaffolds])
+        self.assertEqual(lines[other + 1], f"  fill-markers: {backup}: unreadable")
 
     def test_todo_assigns_root_anchored_market_failure_to_its_step(self):
         ctx = library_context()
@@ -620,11 +770,70 @@ class ContractInventoryTests(unittest.TestCase):
         for fragment in fragments:
             self.assertIn(fragment, failures[0])
 
+    def test_required_keys_cannot_come_from_rule_tables_or_prose(self):
+        del self.contract("privacy")["play_policy"]
+        del self.contract("observability")["log_field_allowlist"]["fields"]
+        failures = check_config.check_data_refs(self.ctx).failures
+        self.assertEqual(len(failures), 2, failures)
+        for file, key in (("privacy", "play_policy"), ("observability", "log_field_allowlist.fields")):
+            self.assertTrue(any(f"{file}.toml" in line and key in line for line in failures), failures)
+
+    def test_required_key_is_relative_to_the_product_file_root(self):
+        data = self.contract("market")
+        rail = data["market"].pop("payment_rail")
+        data["market"]["market"] = {"payment_rail": rail}
+        self.assert_problem("market.toml", "market.payment_rail")
+        del data["market"]["market"]
+        data["items"] = [{"name": "market.payment_rail"}]
+        self.assert_problem("market.toml", "market.payment_rail")
+
+    def test_required_phase_pii_and_handoff_keys_are_documented_and_checked(self):
+        required = (
+            ("features/feature-scope.toml", "phases.phase_2_task_kinds"),
+            ("contracts/vocabularies.toml", "vocabulary.enums.PiiClass"),
+            ("contracts/vocabularies.toml", "vocabulary.pii_class_groups.is_secret"),
+            ("contracts/vocabularies.toml", "vocabulary.pii_class_groups.is_task_identifier"),
+            ("contracts/contract-inventory.toml", "api_presentation.handoff.rail_scheme"),
+        )
+        lines = self.ctx.path("STACK.md").read_text(encoding="utf-8").splitlines()
+        for file, key in required:
+            row = next(line for line in lines if line.startswith(f"| `{file}` |"))
+            self.assertIn(f"`{key}`", row)
+            table, field = key.rsplit(".", 1)
+            data = self.ctx.toml[self.ctx.path("product/" + file)]
+            del check_config.dig(data, table)[field]
+        failures = check_config.check_data_refs(self.ctx).failures
+        self.assertEqual(len(failures), len(required), failures)
+        for file, key in required:
+            self.assertTrue(any(file in line and key in line for line in failures), failures)
+
     def test_registry_overlap_is_independent_of_required_codes(self):
         rule = self.ctx.toml[self.ctx.path(check_config.STACK_ERROR_CODES_FILE)]
         self.assertNotIn("required_registry", rule["data"])
         self.contract("error-codes")["registry"].append(rule["registry"][0].copy())
         self.assert_problem("error-codes.toml", rule["registry"][0]["code"], "repeats")
+
+    def test_product_registry_codes_are_unique_even_when_status_differs(self):
+        rows = self.contract("error-codes")["registry"]
+        rows.append(dict(rows[0], http_status=409))
+        self.assert_problem("error-codes.toml", rows[0]["code"], "duplicate")
+
+    def test_registry_code_spelling_and_reserved_names(self):
+        row = self.contract("error-codes")["registry"][0]
+        for code in ("bad code!", "MiXeD", "BAD__NAME", "BAD_", "MODEL_PRIVATE",
+                     check_config.unknown_code_fixture(self.ctx)):
+            with self.subTest(code=code):
+                row["code"] = code
+                self.assert_problem("error-codes.toml", "row 1", "code")
+
+    def test_registry_accepts_only_c_abi_status_names_or_none(self):
+        row = self.contract("error-codes")["registry"][0]
+        for status in ("NULL_POINTER", "None"):
+            row["c_status"] = status
+            self.assertEqual(check_config.check_data_refs(self.ctx).failures, [])
+        for status in ("UNKNOWN_STATUS", ["NOT_FOUND"]):
+            row["c_status"] = status
+            self.assert_problem("error-codes.toml", "row 1", "c_status")
 
     def test_registry_requires_every_field_on_each_product_row(self):
         rows = self.contract("error-codes")["registry"]
@@ -647,7 +856,8 @@ class ContractInventoryTests(unittest.TestCase):
     def test_registry_status_depends_on_the_code_origin(self):
         rows = self.contract("error-codes")["registry"]
         original = rows[0]
-        for origin, status in (("server", "None"), ("both", 999), ("device", 409), ("plan", 403)):
+        for origin, status in (("server", "None"), ("server", 200), ("server", 416),
+                               ("both", 302), ("both", 999), ("device", 409), ("plan", 403)):
             with self.subTest(origin=origin, status=status):
                 rows[0] = dict(original, origin=origin, http_status=status)
                 self.assert_problem("error-codes.toml", "row 1", "http_status")
@@ -659,6 +869,26 @@ class ContractInventoryTests(unittest.TestCase):
         self.assert_problem("wire-routes.toml", "PATH_LOANS")
         paths["PATH_LOANS"] = "/api/v1/loans"
         self.assert_problem("wire-routes.toml", "PATH_LOANS")
+
+    def test_path_constant_names_in_inventory_and_route_tables(self):
+        routes = self.contract("contract-inventory")["api_presentation"]["constants"]["path_constant_names"]
+        paths = self.contract("wire-routes")["paths"]
+        routes[0] = "LOANS"
+        paths["LOANS"] = paths.pop("PATH_LOANS")
+        failures = check_config.check_data_refs(self.ctx).failures
+        for file in ("contract-inventory", "wire-routes"):
+            self.assertTrue(any(f"{file}.toml" in line and "PATH_*" in line and "LOANS" in line
+                                for line in failures), failures)
+        routes.clear()
+        paths["PATH_lower"] = paths.pop("LOANS")
+        self.assert_problem("wire-routes.toml", "PATH_lower", "PATH_*")
+
+    def test_active_kotlin_feature_modules_must_be_unique(self):
+        modules = self.contract("kotlin-app-modules")["feature_modules"]
+        modules.append(dict(modules[0], surfaces=["MemberSurface"]))
+        self.assert_problem("kotlin-app-modules.toml", ":feature:shelving", "duplicate")
+        modules[1]["generated"] = False
+        self.assertEqual(check_config.check_data_refs(self.ctx).failures, [])
 
     def test_active_kotlin_features_need_matching_gradle_paths(self):
         contract = self.contract("kotlin-app-modules")

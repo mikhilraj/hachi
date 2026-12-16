@@ -46,8 +46,8 @@ The checks are the ones `stack/_blueprints/GENERATION.md` section 7 defines:
                    outside stack/examples/<name>/ (the _blueprints/ history included): an app
                    registry code the stack rule does not own (S-59), and a code-shaped literal
                    that no stack rule, worked example or [local_codes] table owns, with
-                   [unknown_code_fixture] the one exception; a stack with no product vocabulary
-                   reports "no product vocabulary: skipped"
+                   [unknown_code_fixture] the one exception. Apps must supply a vocabulary.
+                   The manifest and code guards run independently of that file.
   manifest         product/product.toml parses; every module row names a target in [targets]
                    active, a phase (1 or 2), at least one known feature id and layers that exist
                    in that target's folder-structures. Phase-1 modules implement only phase-1
@@ -63,7 +63,7 @@ The checks are the ones `stack/_blueprints/GENERATION.md` section 7 defines:
                    may cite only stack rows.
   data-refs        every [data] path of a generated target rule (the _cross_target arbiter
                    included) resolves under product/, and every key the rule lists as required is
-                   present in the data file or in the rule (split record §2.4)
+                   present at its dotted path in the referenced product file
   overrides        every product/overrides/<target>/<path> file mirrors a valid stack path shape
                    of an active target, carries a rule_id unique within that target, and has a
                    row in product/compliance/<target>.md (split record §2.4, check 15)
@@ -157,6 +157,7 @@ import argparse  # noqa: E402  (imported after the version guard on purpose)
 import ast  # noqa: E402
 import builtins  # noqa: E402
 import io  # noqa: E402
+import json  # noqa: E402
 import operator  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
@@ -305,7 +306,6 @@ COVERAGE_FORMS = ("rows", "keyed")
 # Citations a reason may carry: a ledger row (L-n in the stack ledger, S-n or P-n once the ledgers
 # split), a decision of _cross_target.md, one of its sections.
 LEDGER_CITE = re.compile(r"(?<![A-Za-z0-9])((?:L|S|P)-\d+)(?![0-9])")
-LEDGER_ROW = re.compile(r"^\|\s*((?:L|S|P)-\d+)\s*\|.*$", re.M)
 # A product row that holds a mixed row's value says "fills L-n" (split record §2.7).
 FILLS_CITE = re.compile(r"\bfills?\s+((?:L|S)-\d+)\b", re.I)
 DECISION_CITE = re.compile(r"(?<![A-Za-z0-9])D(\d+)(?![0-9])")
@@ -546,12 +546,15 @@ EXAMPLE_ERROR_CODES = PRODUCT_DIR + "/contracts/error-codes.toml"
 # The C form is scanned in the one shape that carries a registry code (`{C_PREFIX}_NATIVE_STATUS_<code>`,
 # the old c-lib form); every other `{C_PREFIX}_*` name is an ABI constant (STATUS_*, LOAN_STATUS_*,
 # ASSERT_*, ...), not a code, so the generic prefix form would only produce false hits.
+TOML_CODE_KEY = r"""(?<![A-Za-z0-9_])(?:code|"code"|'code')\s*=\s*"""
+CODE_FIELD_FORMS = (
+    ('"code": "<CODE>"', re.compile(r'"code"\s*:\s*"([A-Z][A-Z0-9_]*)"')),
+    ('code = "<CODE>"', re.compile(TOML_CODE_KEY + r'"([A-Z][A-Z0-9_]*)"')),
+    ("code = '<CODE>'", re.compile(TOML_CODE_KEY + r"'([A-Z][A-Z0-9_]*)'")),
+)
 CODE_LITERAL_FORMS = (
     ("ERR_<CODE>", re.compile(r"(?<![A-Za-z0-9_])ERR_(?!CODE_)([A-Z][A-Z0-9_]*[A-Z0-9])(?![A-Za-z0-9_])")),
     ("ErrorCodes.<CODE>", re.compile(r"(?<![A-Za-z0-9_])ErrorCodes\.([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])")),
-    ('"code": "<CODE>"', re.compile(r'"code"\s*:\s*"([A-Z][A-Z0-9_]*)"')),
-    ('code = "<CODE>"', re.compile(r'(?<![A-Za-z0-9_])code\s*=\s*"([A-Z][A-Z0-9_]*)"')),
-    ("code = '<CODE>'", re.compile(r"(?<![A-Za-z0-9_])code\s*=\s*'([A-Z][A-Z0-9_]*)'")),
     ('ErrorCode::new("<CODE>")', re.compile(r'ErrorCode::new\("([A-Z][A-Z0-9_]*)"\)')),
     ('ErrorCode("<CODE>")', re.compile(r'(?<![A-Za-z0-9_])ErrorCode\("([A-Z][A-Z0-9_]*)"\)')),
     # A message id is a quoted catalog key (`"error.<CODE>"`); a dotted `error.CODE` is a code
@@ -566,8 +569,7 @@ CODE_LITERAL_FORMS = (
 # forms (TOML, JSON, TS), `ErrorCodes.<CODE>` and `ERR_<CODE>`. The message id is checked against
 # those declarations, never treated as a second code.
 CODE_DECLARATION_FORMS = (
-    re.compile(r'"code"\s*:\s*"([A-Z][A-Z0-9_]*)"'),
-    re.compile(r'(?<![A-Za-z0-9_])code\s*[=:]\s*"([A-Z][A-Z0-9_]*)"'),
+    re.compile(r'(?<![A-Za-z0-9_])code\s*:\s*"([A-Z][A-Z0-9_]*)"'),
     re.compile(r"(?<![A-Za-z0-9_])ErrorCodes\.([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])"),
     re.compile(r"(?<![A-Za-z0-9_])ERR_([A-Z][A-Z0-9_]*[A-Z0-9])(?![A-Za-z0-9_])"),
 )
@@ -3074,6 +3076,41 @@ def unknown_code_fixture(ctx):
     return code.strip() if isinstance(code, str) and code.strip() else ""
 
 
+def code_literals(ctx, path, text):
+    """Scan embedded snippets too. Prefer the source span when a decoded field also matches."""
+    declared = set()
+    for label, pattern in CODE_FIELD_FORMS:
+        for match in pattern.finditer(text):
+            declared.add(match[1])
+            yield match[1], label, match
+
+    # Escaped keys and values and multiline TOML strings can have no literal
+    # spelling in the source. The parsers still expose their decoded values.
+    data = ctx.toml.get(path)
+    if path.suffix == ".json":
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError):
+            pass  # Keep scanning textual examples even in an incomplete document.
+    for location, code in find_key(data, "code"):
+        if isinstance(code, str) and code not in declared and re.fullmatch(r"[A-Z][A-Z0-9_]*", code):
+            declared.add(code)
+            yield code, location, None
+
+    for form in CODE_DECLARATION_FORMS:
+        declared.update(form.findall(text))
+    for label, pattern in CODE_LITERAL_FORMS:
+        for match in pattern.finditer(text):
+            code = match[1]
+            if label == "error.<CODE>" and code in declared:
+                continue
+            if label.startswith("{C_PREFIX}_NATIVE_STATUS_") and (
+                code in C_NATIVE_STATUSES or code == "H"
+            ):
+                continue
+            yield code, label, match
+
+
 def check_code_literals(ctx, result, known_codes):
     """Fail a code-shaped literal in a stack file outside stack/examples/ that the stack does not own.
 
@@ -3097,32 +3134,21 @@ def check_code_literals(ctx, result, known_codes):
         if text is None:
             continue
         scanned += 1
-        declared = set()
-        for form in CODE_DECLARATION_FORMS:
-            for match in form.finditer(text):
-                declared.add(match.group(1))
         file_hits = 0
-        for number, line in enumerate(text.splitlines(), 1):
-            for label, pattern in CODE_LITERAL_FORMS:
-                for match in pattern.finditer(line):
-                    code = match.group(1)
-                    if label == "error.<CODE>" and code in declared:
-                        # A message id derived from a code the same file declares.
-                        continue
-                    if label.startswith("{C_PREFIX}_NATIVE_STATUS_") and (
-                        code in C_NATIVE_STATUSES or code == "H"
-                    ):
-                        continue
-                    checked += 1
-                    if code in known or (fixture and code == fixture):
-                        continue
-                    file_hits += 1
-                    hits += 1
-                    result.failures.append(
-                        '%s:%d: "%s" (%s) is not a stack rule, worked-example or stack-local error '
-                        "code; name the code by role (S-59)"
-                        % (ctx.rel(path), number, match.group(0), label)
-                    )
+        for code, label, match in code_literals(ctx, path, text):
+            checked += 1
+            if code in known or (fixture and code == fixture):
+                continue
+            file_hits += 1
+            hits += 1
+            location, spelling = ctx.rel(path), code
+            if match:
+                location += ":%d" % (text.count("\n", 0, match.start(1)) + 1)
+                spelling = " ".join(match[0].splitlines())
+            result.failures.append(
+                '%s: "%s" (%s) is not a stack rule, worked-example or stack-local error '
+                "code; name the code by role (S-59)" % (location, spelling, label)
+            )
         if file_hits:
             hit_files += 1
     result.notes.append(
@@ -3233,22 +3259,17 @@ def product_word_regex(ctx, result):
     matchers too: they are case-insensitive and separator-insensitive, which a combined
     case-sensitive alternation cannot express.
 
-    A missing product vocabulary is not a failure: the stack is a published repository of its own,
-    and an app that has not answered the vocabulary yet must still be able to run the checker. It
-    reports "no product vocabulary: skipped". Returns (matchers, hard_phrases, weak_phrases), or
-    (None, None, None) when there is no vocabulary."""
-    data = ctx.toml.get(ctx.path(VOCABULARY_FILE))
-    if data is None:
-        if ctx.path(VOCABULARY_FILE) in ctx.toml_errors:
-            result.failures.append(
-                "%s: does not parse: %s"
-                % (VOCABULARY_FILE, ctx.toml_errors[ctx.path(VOCABULARY_FILE)])
-            )
-            return [], [], []
-        result.notes.append("%s: no product vocabulary: skipped" % VOCABULARY_FILE)
-        return None, None, None
+    Only the vocabulary matchers depend on the vocabulary file."""
+    path = ctx.path(VOCABULARY_FILE)
+    data = ctx.toml.get(path)
+    if path in ctx.toml_errors:
+        result.failures.append("%s: does not parse: %s" % (VOCABULARY_FILE, ctx.toml_errors[path]))
+        return [], [], []
     if not isinstance(data, dict):
-        result.failures.append("%s: missing or does not parse" % VOCABULARY_FILE)
+        # A standalone registry can be checked without an app. The CLI requires
+        # config/project.toml, and a product manifest also identifies an app.
+        if any(ctx.path(name) in ctx.app_files for name in ("config/project.toml", MANIFEST_FILE)):
+            result.failures.append("%s: missing required product vocabulary" % VOCABULARY_FILE)
         return [], [], []
     values = {}
     for table_name in ("words", "patterns", "forms"):
@@ -3309,28 +3330,6 @@ def product_word_regex(ctx, result):
             )
             continue
         matchers.append((compiled, pattern))
-    # A manifest module name matches only in a module-name position, never as free text: that is
-    # how a generic name (account, task, device, call, store, audio) stays out of [words].
-    names = manifest_module_names(ctx)
-    if names:
-        alternation = "|".join(
-            re.escape(name) for name in sorted(names, key=len, reverse=True)
-        )
-        for expression in (
-            r"(?<![A-Za-z0-9_])crates/(?:%s)/" % alternation,
-            r"(?<![A-Za-z0-9_])backend/crates/(?:%s)(?![A-Za-z0-9_])" % alternation,
-            r"(?<![A-Za-z0-9_])sdk/crates/(?:%s)(?![A-Za-z0-9_])" % alternation,
-            r":sdk:(?:%s):" % alternation,
-            r":feature:(?:%s)(?![A-Za-z0-9_-])" % alternation,
-            r"(?<![A-Za-z0-9_])feature/(?:%s)/" % alternation,
-            r'^[ \t]*\{?module\}?[ \t]*=[ \t]*["\'](?:%s)["\']' % alternation,
-        ):
-            try:
-                matchers.append((re.compile(expression), "module-name"))
-            except re.error as exc:
-                result.failures.append(
-                    "%s: a module-name expression does not compile: %s" % (VOCABULARY_FILE, exc)
-                )
     hard_phrases = phrase_matchers(phrase_values["hard"], result)
     weak_phrases = phrase_matchers(phrase_values["weak"], result)
     if not hard_phrases:
@@ -3341,6 +3340,24 @@ def product_word_regex(ctx, result):
             "%s: phrase scan had no hard phrases (an app may have none)" % VOCABULARY_FILE
         )
     return matchers, hard_phrases, weak_phrases
+
+
+def manifest_module_matchers(ctx):
+    """Match manifest names only in module positions, never as free text."""
+    names = manifest_module_names(ctx)
+    if not names:
+        return
+    alternation = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    for expression in (
+        r"(?<![A-Za-z0-9_])crates/(?:%s)/",
+        r"(?<![A-Za-z0-9_])backend/crates/(?:%s)(?![A-Za-z0-9_])",
+        r"(?<![A-Za-z0-9_])sdk/crates/(?:%s)(?![A-Za-z0-9_])",
+        r":sdk:(?:%s):",
+        r":feature:(?:%s)(?![A-Za-z0-9_-])",
+        r"(?<![A-Za-z0-9_])feature/(?:%s)/",
+        r'^[ \t]*\{?module\}?[ \t]*=[ \t]*["\'](?:%s)["\']',
+    ):
+        yield re.compile(expression % alternation), "module-name"
 
 
 def clean_targets(ctx, result):
@@ -3429,6 +3446,7 @@ def product_word_exempt(relative, term, start, end, line):
 def check_product_words(ctx):
     result = Result("product-words")
     matchers, hard_phrases, weak_phrases = product_word_regex(ctx, result)
+    matchers.extend(manifest_module_matchers(ctx))
     config_problems = len(result.failures)
     # Both code guards apply even before the app supplies a vocabulary.
     registry_hits, registry_scanned, stack_codes, example_codes = check_app_registry_codes(
@@ -3441,9 +3459,6 @@ def check_product_words(ctx):
         plural(code_hits, "code-literal hit"),
         plural(code_scanned, "stack file"),
     )
-    if matchers is None:
-        result.summary = "no product vocabulary: skipped; " + code_summary
-        return result
     enforce = clean_targets(ctx, result)
     targets = ctx.generated_targets()
     # stack/examples/ is a different product by design: its own vocabulary is the input check 18
@@ -4086,10 +4101,11 @@ def check_manifest(ctx):
 # ---------------------------------------------------------------------------
 
 
-def ledger_rows(ctx, relative):
+def ledger_rows(ctx, relative, result=None):
     """One ledger's table rows (id -> [(line number, line)]), or None when it is unreadable."""
     path = ctx.path(relative)
-    if relative.startswith(PRODUCT_DIR + "/"):
+    product = relative.startswith(PRODUCT_DIR + "/")
+    if product:
         if path not in ctx.app_files:
             return None
     elif not contained_file(path, ctx.stack_root):
@@ -4098,16 +4114,32 @@ def ledger_rows(ctx, relative):
     if text is None:
         return None
     found = {}
+    # A new app can start with just the template's header and separator.
+    # Check the body before filtering on id so malformed rows cannot disappear.
+    previous = []
+    in_table = has_table = False
     for number, line in enumerate(text.splitlines(), 1):
-        match = LEDGER_ROW.match(line)
-        if match:
-            found.setdefault(match.group(1), []).append((number, line))
+        cells = split_row(line)
+        if len(cells) < 2:
+            in_table = False
+        elif len(previous) == len(cells) and all(SEPARATOR_CELL.fullmatch(c) for c in cells):
+            in_table = has_table = True
+        elif LEDGER_CITE.fullmatch(cells[0]):
+            found.setdefault(cells[0], []).append((number, line))
+        elif in_table and product and result is not None:
+            result.failures.append(
+                "%s:%d: invalid decision id %r (expected P-n or a moved L-n)"
+                % (relative, number, cells[0])
+            )
+        previous = cells
+    if product and result is not None and not has_table:
+        result.failures.append("%s: missing Markdown decision table" % relative)
     return found
 
 
 def check_ledger(ctx):
     result = Result("ledger")
-    ledgers = [(relative, ledger_rows(ctx, relative)) for relative in DECISIONS_FILES]
+    ledgers = [(relative, ledger_rows(ctx, relative, result)) for relative in DECISIONS_FILES]
     for relative, rows in ledgers:
         if rows is None:
             result.failures.append("%s: missing or not readable as UTF-8 text" % relative)
@@ -4181,7 +4213,7 @@ def check_ledger(ctx):
         if in_example_app_layer(path, ctx.stack_root_str):
             continue
         relative = ctx.rel(path)
-        if relative == stack_relative or relative.startswith(PRODUCT_DIR + "/"):
+        if relative.startswith(PRODUCT_DIR + "/"):
             continue
         if relative.startswith(CONFIG_DIR + "/"):
             continue
@@ -4271,39 +4303,12 @@ def check_ledger(ctx):
 # ---------------------------------------------------------------------------
 
 
-def data_key_present(parsed, rule_data, entry, key):
-    """True when a dotted key (or an array row's code/id/name) is in the data or the rule.
-
-    A required key may name a table of the data file (["data_protection"]), a key inside the table the
-    [data] entry names (["PATH_HANDSHAKE"] under `paths`), or a stack-owned value the rule
-    keeps (split record §2.4: stack-owned values stay in the stack rule). An array of
-    tables is matched by the `code`, `id` or `name` field of one of its rows, which is how a
-    [[registry]] or [[features]] key is named."""
-    for source in (parsed, rule_data):
-        if not isinstance(source, dict):
-            continue
-        if dig(source, key) is not None:
-            return True
-        if dig(source, entry + "." + key) is not None:
-            return True
-    return array_row_named(parsed, key)
+UPPER_SNAKE_CASE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*")
+C_ABI_CONTRACT_FILE = ARBITER + "/design-rules/contracts/c-abi-contract.toml"
 
 
-def array_row_named(obj, key):
-    """True when an array of tables below obj holds a row whose code, id or name is key."""
-    if isinstance(obj, dict):
-        return any(array_row_named(value, key) for value in obj.values())
-    if isinstance(obj, list):
-        for item in obj:
-            if isinstance(item, dict) and any(item.get(field) == key for field in ("code", "id", "name")):
-                return True
-            if array_row_named(item, key):
-                return True
-    return False
-
-
-def check_product_registry(rule, parsed, path, result):
-    """Check that product rows are complete and disjoint from the stack's codes."""
+def check_product_registry(ctx, rule, parsed, path, result):
+    """Check the product's codes against the registry, C ABI and wire rules."""
     overlap = set(app_registry_codes(rule)) & set(app_registry_codes(parsed))
     if overlap:
         result.failures.append(
@@ -4316,15 +4321,28 @@ def check_product_registry(rule, parsed, path, result):
     if not isinstance(rows, list):
         result.failures.append("%s: expected [[registry]] rows" % path)
         return
+    c_statuses = dig(ctx.toml.get(ctx.path(C_ABI_CONTRACT_FILE)), "status_table.codes")
+    fixture = unknown_code_fixture(ctx)
+    seen = set()
     for index, row in enumerate(rows, 1):
         where = "%s: [[registry]] row %d" % (path, index)
         if not isinstance(row, dict):
             result.failures.append("%s is not a table" % where)
             continue
-        invalid = [
-            field for field in ("code", "c_status", "meaning")
-            if not isinstance(row.get(field), str) or not row[field].strip()
-        ]
+        invalid = []
+        code = row.get("code")
+        if (not isinstance(code, str) or not UPPER_SNAKE_CASE.fullmatch(code)
+                or code.startswith("MODEL_") or code == fixture):
+            invalid.append("code")
+        elif code in seen:
+            result.failures.append("%s: duplicate code %s" % (where, code))
+        else:
+            seen.add(code)
+        c_status = row.get("c_status")
+        if c_status != "None" and (not isinstance(c_status, str) or row_field(c_statuses, c_status) is None):
+            invalid.append("c_status")
+        if not isinstance(row.get("meaning"), str) or not row["meaning"].strip():
+            invalid.append("meaning")
         origin = row.get("origin")
         if origin not in ("server", "both", "device", "plan"):
             invalid.append("origin")
@@ -4333,7 +4351,8 @@ def check_product_registry(rule, parsed, path, result):
         if origin in ("device", "plan"):
             valid_status = status == "None"
         else:
-            valid_status = type(status) is int and 100 <= status <= 599
+            # wire-contract.toml [status_mapping] rules out byte-range errors.
+            valid_status = type(status) is int and 400 <= status <= 599 and status != 416
         if not valid_status:
             invalid.append("http_status")
         if not isinstance(row.get("retired"), bool):
@@ -4379,6 +4398,13 @@ def check_contract_inventories(ctx, active, result):
     route_key = "api_presentation.constants.path_constant_names"
     routes = str_list(contract("contract-inventory", route_key))
     paths = contract("wire-routes", "paths")
+    for file, names in (("contract-inventory", routes or ()),
+                        ("wire-routes", paths if isinstance(paths, dict) else ())):
+        for name in names:
+            if not name.startswith("PATH_") or not UPPER_SNAKE_CASE.fullmatch(name):
+                result.failures.append(
+                    "product/contracts/%s.toml: expected a PATH_* route constant, got %r" % (file, name)
+                )
     if routes is None:
         result.failures.append(
             "product/contracts/contract-inventory.toml: %s must be a list of names" % route_key
@@ -4402,11 +4428,18 @@ def check_contract_inventories(ctx, active, result):
     if not isinstance(modules, list):
         result.failures.append("product/contracts/kotlin-app-modules.toml: expected [[feature_modules]]")
         return
-    generated = {
-        module["gradle_path"] for module in modules
-        if isinstance(row_field(module, "gradle_path"), str) and module.get("phase", 1) == 1
-        and module.get("generated", True) is True and module.get("included_in_settings", True) is True
-    }
+    generated = set()
+    for module in modules:
+        path = row_field(module, "gradle_path")
+        if (not isinstance(path, str) or module.get("phase", 1) != 1
+                or module.get("generated", True) is not True or module.get("included_in_settings", True) is not True):
+            continue
+        if path in generated:
+            result.failures.append(
+                "product/contracts/kotlin-app-modules.toml: duplicate active [[feature_modules]] row for %s"
+                % path
+            )
+        generated.add(path)
     for row in manifest_rows(ctx):
         if row.get("target") == "kotlin-app" and row.get("phase") == 1:
             path = ":feature:%s" % row.get("name")
@@ -4481,7 +4514,7 @@ def check_data_refs(ctx):
                     continue
                 parsed = ctx.toml.get(data_path)
                 if entry == "registry":
-                    check_product_registry(data, parsed, target_relative, result)
+                    check_product_registry(ctx, data, parsed, target_relative, result)
                 required = refs.get("required_" + entry, [])
                 if str_list(required) is None:
                     result.failures.append(
@@ -4491,7 +4524,7 @@ def check_data_refs(ctx):
                 for key in required:
                     keys += 1
                     per_target[target][2] += 1
-                    if not data_key_present(parsed, data, entry, key):
+                    if dig(parsed, key) is None:
                         result.failures.append(
                             '%s: [data] %s = "%s" lacks the required key "%s"'
                             % (relative, entry, value, key)
@@ -4652,14 +4685,15 @@ def ledger_statuses(ctx, relative):
     statuses = {}
     for rid, entries in (ledger_rows(ctx, relative) or {}).items():
         line = entries[0][1]
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        cells = split_row(line)
         statuses[rid] = cells[4] if len(cells) > 4 else ""
     return statuses
 
 
-def _citation_text(text):
-    """Omit link destinations and reference labels from both matching and distance calculations."""
+def _citation_text(text, marker):
+    """Remove link destinations from the whole line, keeping the marker's visible offset."""
     pos = brackets = start = 0
+    offset = marker.start()
     parts = []
     while pos < len(text):
         char = text[pos]
@@ -4672,6 +4706,7 @@ def _citation_text(text):
             brackets -= 1
             if pos < len(text) and text[pos] in "([":
                 parts.append(text[start:pos])
+                hidden = pos
                 opener = text[pos]
                 closer = ")" if opener == "(" else "]"
                 pos += 1
@@ -4693,9 +4728,13 @@ def _citation_text(text):
                     elif c == closer:
                         nested -= 1
                     first = first and c.isspace()
+                if hidden <= marker.start() < pos:
+                    return None
+                if pos <= marker.start():
+                    offset -= pos - hidden
                 start = pos
     parts.append(text[start:])
-    return "".join(parts)
+    return "".join(parts), offset
 
 
 def _citation_tokens(text, *, prefix=False):
@@ -4762,24 +4801,28 @@ def _following_citations(text):
 
 
 def marker_citations(line, match):
-    """The ledger ids one marker cites, in order, without duplicates.
+    """The ledger ids one marker cites, in order, without duplicates, or None for a hidden marker.
 
     Forms a generator writes (GENERATION.md section 5): the id inside the marker
     (`[confirm with X2]`), in the parentheses that follow it (`[confirm] (S-34)`,
     `[confirm] (L-151, S-35)`), or straight after it (`[confirm] L-134`). When a parenthesised
     group follows the marker, include explicitly connected groups and direct ids."""
+    visible = _citation_text(line, match)
+    if visible is None:
+        return None
+    line, start = visible
+    end = start + len(match.group(0))
     ids = LEDGER_CITE.findall(match.group(0))
     if ids:
         return list(dict.fromkeys(ids))
-    following = CONFIRM_MARKER.search(line, match.end())
-    suffix = line[match.end():following.start() if following else len(line)]
-    ids, _ = _following_citations(_citation_text(suffix))
+    following = CONFIRM_MARKER.search(line, end)
+    suffix = line[end:following.start() if following else len(line)]
+    ids, _ = _following_citations(suffix)
     if ids:
         return list(dict.fromkeys(ids))
     # Use one visible prefix for both markers so the previous one keeps its citations.
-    previous = list(CONFIRM_MARKER.finditer(line, 0, match.start()))
-    start = previous[-1].end() if previous else 0
-    prefix = _citation_text(line[start:match.start()])
+    previous = list(CONFIRM_MARKER.finditer(line, 0, start))
+    prefix = line[previous[-1].end() if previous else 0:start]
     consumed = 0
     if previous and not LEDGER_CITE.search(previous[-1].group()):
         _, consumed = _following_citations(prefix)
@@ -4825,9 +4868,11 @@ def check_confirm_markers(ctx):
         file_markers = 0
         for number, line in enumerate(text.splitlines(), 1):
             for match in CONFIRM_MARKER.finditer(line):
+                cited = marker_citations(line, match)
+                if cited is None:
+                    continue
                 file_markers += 1
                 markers += 1
-                cited = marker_citations(line, match)
                 if not cited:
                     result.failures.append(
                         '%s:%d: marker %r cites no ledger row'
@@ -4891,6 +4936,8 @@ def canonical_plan_path(value):
     """Validate the plan's spelling before duplicate detection, check 17 and --todo use it."""
     if not isinstance(value, str) or not value.strip():
         return None, "file entry %r is not a non-empty string" % (value,)
+    if "\x00" in value:
+        return None, "%r contains a NUL character" % value
     if value != value.strip():
         return None, "%r has leading or trailing whitespace" % value
     if value.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", value):
@@ -5688,7 +5735,7 @@ class _DeclSnippet:
                     declaration.complete = not self.excerpt
                     declaration.excerpt = self.excerpt
             return self.ts.declarations()
-        return _decl_parse(self.text, self.lang, file=self.file, python=self.python)
+        return _decl_parse(self.text, self.lang, file=self.file, python=self.python, source=self)
 
     def source_line(self, offset, column=0):
         for start, line in reversed(self.folds.get(offset, ())):
@@ -8525,7 +8572,7 @@ _DECL_PYTHON_IMPLICIT_ALIASES = (
 )
 
 
-def _decl_parse(code, lang, *, file="", python=None):
+def _decl_parse(code, lang, *, file="", python=None, source=None):
     """Parse the type declarations and members of one code snippet."""
     if lang == "typescript":
         return _DeclTsBindings(code, file).declarations()
@@ -8600,6 +8647,8 @@ def _decl_parse(code, lang, *, file="", python=None):
             if not name or ("Placeholder" in name and lang != "kotlin"):
                 continue
             declaration = _DeclType(name, kind, lang, "")
+            if source is not None:
+                declaration.line = source.line_at(match.start())
             if lang == "kotlin" and kind == "class":
                 declaration.abstract = bool(re.search(
                     r"\b(?:abstract|sealed)\s+(?:(?:public|private|internal|protected|inner)\s+)*$",
@@ -10117,12 +10166,12 @@ class _DeclPythonUses(ast.NodeVisitor):
     @classmethod
     def parse(cls, code, allowed=()):
         tree = cls.syntax_tree(code)
-        return cls.from_tree(tree, allowed) if tree is not None else None
+        return cls.from_tree(tree, code, allowed) if tree is not None else None
 
     @classmethod
-    def from_tree(cls, tree, allowed, template_classes=()):
+    def from_tree(cls, tree, code, allowed, template_classes=()):
         visitor = cls(allowed, template_classes)
-        visitor.module_assignments = {node for node in tree.body if isinstance(node, ast.Assign)}
+        visitor.code = code
         # A later import can identify an earlier imported member as a module.
         # Index paths up front, but bind local names only at their statements.
         for node in ast.walk(tree):
@@ -10496,12 +10545,27 @@ class _DeclPythonUses(ast.NodeVisitor):
     def unquote_type(self, node):
         if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
             return node
-        ref = self.syntax_tree(node.value.strip(), mode="eval")
+        expression = node.value.strip()
+        ref = self.syntax_tree(expression, mode="eval")
         if not ref:
             return None
-        # Decoded escapes can introduce lines absent from the source snippet.
+        # Rebase the expression to the literal's contents. Only its first
+        # line needs a column shift, measured in UTF-8 bytes like the AST.
+        prefix, exact, _ = ast.get_source_segment(self.code, node).partition(expression)
+        if not exact:
+            # Decoded escapes can introduce lines absent from the snippet.
+            for part in ast.walk(ref.body):
+                ast.copy_location(part, node)
+            return ref.body
+        column = len(prefix.rpartition("\n")[2].encode("utf-8"))
+        if "\n" not in prefix:
+            column += node.col_offset
         for part in ast.walk(ref.body):
-            ast.copy_location(part, node)
+            if getattr(part, "lineno", None) == 1:
+                part.col_offset += column
+            if getattr(part, "end_lineno", None) == 1:
+                part.end_col_offset += column
+        ast.increment_lineno(ref, node.lineno - 1 + prefix.count("\n"))
         return ref.body
 
     def visit_Constant(self, node):
@@ -10538,7 +10602,28 @@ class _DeclPythonUses(ast.NodeVisitor):
                 scope = scope.parent
         alias = self.named_alias(value)
         origin = specialized or type_alias or (self.non_list_origin(value) if not result else None)
+        # Resolve literal elements before any target can rebind a source name.
+        unpacked = {target: list(self.unpack_targets(target, value)) for target in targets
+                    if isinstance(target, (ast.Tuple, ast.List))}
         for target in targets:
+            if target in unpacked:
+                yield from self.consume(result, target)
+                yield from self.assign_targets(scope, unpacked[target])
+            else:
+                yield from self.assign_targets(scope, [(target, origin)], result, alias)
+        return result
+
+    def unpack_targets(self, target, value):
+        if isinstance(target, (ast.Tuple, ast.List)):
+            paired = (isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts)
+                      and not any(isinstance(x, ast.Starred) for x in (*target.elts, *value.elts)))
+            for index, part in enumerate(target.elts):
+                yield from self.unpack_targets(part, value.elts[index] if paired else None)
+        else:
+            yield target, self.non_list_origin(value) if value else None
+
+    def assign_targets(self, scope, targets, result=None, alias=None):
+        for target, origin in targets:
             if isinstance(target, ast.Name):
                 name = target.id
                 scope.bind(name, target, origin)
@@ -10556,15 +10641,12 @@ class _DeclPythonUses(ast.NodeVisitor):
                 yield from self.visit_Subscript(target, result)
                 continue
             else:
-                if isinstance(target, (ast.List, ast.Tuple)):
-                    yield from self.consume(result, target)
                 yield from self.visit(target)
                 continue
             if result:
                 owner.iterables[name] = result
             if alias:
                 owner.type_aliases[name] = alias
-        return result
 
     def member_overrides(self, owner, name, origin, *, create=False):
         # Imported members share writes by qualified origin even when there
@@ -10687,7 +10769,7 @@ class _DeclPythonUses(ast.NodeVisitor):
 
     def visit_Assign(self, node):
         type_alias = None
-        if node in self.module_assignments and self.implicit_alias(node.value):
+        if self.scope is self.module and self.implicit_alias(node.value):
             for target in node.targets:
                 if isinstance(target, ast.Name) and self.declare(target.id, "type"):
                     type_alias = node
@@ -12088,7 +12170,7 @@ def _decl_resolve_python(snippets, edges, rule_binds, allow_sources):
         target = snippet.target
         visible = _decl_visible_targets(target, snippets, edges, rule_binds.get(snippet.file))
         names = set().union(*(classes.get(dep, ()) for dep in visible))
-        snippet.python = _DeclPythonUses.from_tree(tree, allow_sources.get(target, {}), names)
+        snippet.python = _DeclPythonUses.from_tree(tree, snippet.text, allow_sources.get(target, {}), names)
 
 
 def _decl_scan(ctx):
@@ -12225,7 +12307,7 @@ def _decl_scan(ctx):
                 if current is None:
                     declaration.target = target
                     declaration.file = snippet.file
-                    declaration.line = snippet.line
+                    declaration.line = declaration.line or snippet.line
                     declaration.excerpt = snippet.excerpt
                     bucket[declaration.name] = declaration
                     current = declaration
@@ -12516,7 +12598,7 @@ def _decl_scan(ctx):
                         methods = set(_decl_ts_referenced_methods(protocol))
                         required = {(name, "method" if name in methods else kind) for name, kind in required}
                     missing = sorted(required - implemented)
-                    line = snippet.line
+                    line = declaration.line or snippet.line
                     if snippet.lang == "typescript" and declaration.start is not None:
                         line = snippet.line_at(declaration.start)
                     if not conformer.members and missing:
@@ -13182,7 +13264,8 @@ def inventory(ctx, target):
 # An app path starts with config/ or product/, optionally after the config root anchor.
 # The same folders under examples/library/ or templates/ belong to the stack.
 APP_FILE_NAME = re.compile(
-    r"(?<![A-Za-z0-9_./-])(?:%s)?((?:%s|%s)/[A-Za-z0-9_./-]+\.(?:toml|json|md|txt|ya?ml|kts?|rs|swift|py|sh))"
+    r"(?<![A-Za-z0-9_./-])(?:%s)?((?:%s|%s)/[A-Za-z0-9_./-]+"
+    r"\.(?:toml|json|md|txt|ya?ml|kts?|rs|swift|py|sh|gitkeep))(?=$|[\s:;,'\"`)\]])"
     % (re.escape(ROOT_ANCHOR), CONFIG_DIR, PRODUCT_DIR)
 )
 
