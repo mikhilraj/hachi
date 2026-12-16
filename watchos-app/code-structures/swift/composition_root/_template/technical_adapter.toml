@@ -246,7 +246,8 @@ Stores the task and queues a drain check behind every delivery already handed to
 stream. A check that finds the session drained only arms a confirmation queued behind the
 deliveries yielded so far; the task completes exactly once when that confirmation runs with no
 new delivery or task registration in between. The result is `true` only when the shell applied a
-delivery while the task waited. A refused older snapshot or event leaves it false. Observing
+delivery and the completion clock is still strictly before its deadline.
+A refused older snapshot or event leaves it false. Observing
 `hasContentPending` queues the check when the flag drops after the last application. `deadline`
 (by default `backgroundTaskBudget` from now; the delegate passes the original deadline of a task
 it retained before the client attached) completes it with false rather than holding it open
@@ -348,7 +349,11 @@ error_handling = "a framework error becomes RelayError or a logged code; it neve
 test_double = "FakeRelaySession, FakeComplicationReloader and RecordingLogger in {Project}WatchTesting"
 
 [testing]
-unit = "{Project}WatchShellTests drives the protocol seam; the adapter itself is a thin translation"
+unit = """
+With @testable import {Project}WatchShell, inject now and sessionDrained into WatchSessionClient.
+Use register(deadline:complete:) and enqueue(_:) on the same main-actor turn. Record application
+and completion order. Advance now to the deadline on the final drain read and expect false once,
+even if the timeout task has not run. No WatchKit task or live session is needed."""
 snapshot = "none"
 architecture = "FirewallTests asserts the framework import sites; RelayAccessTests allows the four reads"
 review = "a second framework import or a product value in an adapter is a finding"
@@ -364,7 +369,7 @@ review = "the adapters stay translation-only; a rule added here belongs in the l
 
 [edge_cases]
 cases = [
-    "activation on a watch with no paired phone leaves isSupported false and the noPhone gate applies",
+    "isSupported() is always true on watchOS. No snapshot and an unreachable phone give noPhone",
     "a snapshot request while unreachable queues one transferUserInfo and never throws; a phone-owned kind throws unsupportedKind",
     "cancelling an activation waiter resumes only that caller before the delegate callback",
     "a request sent before activation completes waits for the activation callback, then picks sendMessage or transferUserInfo",
@@ -376,9 +381,8 @@ cases = [
     "a log call with no fields writes the event name only; a free-text value is never logged",
 ]
 notes = """
-The timeout and the unreachable send are the two cases the protocol seam cannot simulate fully;
-the fakes record the call and the shell tests assert the intent, while the device checklist covers
-the real pairing. The completion rule is D17's whole point.
+The shell tests drive the client queue directly to check application order and expiry. Use a
+paired watch for session activation, delegate attachment and delivery of queued transfers.
 """
 
 [examples]
@@ -392,8 +396,8 @@ output_example = """
 // no product state: the shell's state supplies the latest applied snapshot.
 //
 // ## Provides
-// - `WatchSessionClient`: the relay's session implementation
-// - `handle(_:deadline:)`: the one background-task hand-off
+// - `WatchSessionClient` sends watch requests and orders inbound deliveries
+// - `handle(_:deadline:)` registers a background task with its original deadline
 //
 // ## Related Files
 // - `WidgetCenterReloader.swift`: the other Platform adapter
@@ -466,7 +470,8 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
 
     private struct PendingBackgroundTask {
         let id: UUID
-        let task: WKWatchConnectivityRefreshBackgroundTask
+        let deadline: ContinuousClock.Instant
+        let complete: (Bool) -> Void
         let timeout: Task<Void, Never>
         var applied: Bool
     }
@@ -495,11 +500,27 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
     private var isActivating = false
     private var lastCorrelationId: CorrelationId?
     private nonisolated let pendingDeliveries = DispatchGroup()
+    private let sessionDrained: () -> Bool
+    private let now: () -> ContinuousClock.Instant
     private var drainEpoch = 0
     private var drainObservation: NSObject?
 
     /// Builds the client and starts the one consumer of the ordered inbound stream.
-    public init(codec: RelayCodec = RelayCodec()) {
+    public convenience init(codec: RelayCodec = RelayCodec()) {
+        self.init(codec: codec) {
+            let session = WCSession.default
+            return session.activationState == .activated && !session.hasContentPending
+        }
+    }
+
+    /// Shell tests drive the real queue with a controlled session and completion clock.
+    init(
+        codec: RelayCodec = RelayCodec(),
+        now: @escaping () -> ContinuousClock.Instant = { .now },
+        sessionDrained: @escaping () -> Bool,
+    ) {
+        self.now = now
+        self.sessionDrained = sessionDrained
         let (stream, continuation) = AsyncStream.makeStream(of: Inbound.self)
         self.codec = codec
         inbound = continuation
@@ -597,15 +618,26 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         _ task: WKWatchConnectivityRefreshBackgroundTask,
         deadline: ContinuousClock.Instant? = nil,
     ) {
+        let limit = deadline ?? now().advanced(by: Self.backgroundTaskBudget)
+        register(deadline: limit) { task.setTaskCompletedWithSnapshot($0) }
+    }
+
+    /// Retain the original deadline even if the delegate attached late.
+    func register(deadline: ContinuousClock.Instant, complete: @escaping (Bool) -> Void) {
         let id = UUID()
-        let limit = deadline ?? ContinuousClock.now.advanced(by: Self.backgroundTaskBudget)
         let timeout = Task { [weak self] in
-            try? await Task.sleep(until: limit, clock: .continuous)
+            try? await Task.sleep(until: deadline, clock: .continuous)
             self?.completeTask(id: id, applied: false)
         }
         drainEpoch += 1
         pendingTasks.append(
-            PendingBackgroundTask(id: id, task: task, timeout: timeout, applied: false),
+            PendingBackgroundTask(
+                id: id,
+                deadline: deadline,
+                complete: complete,
+                timeout: timeout,
+                applied: false,
+            ),
         )
         inbound.yield(.drainCheck)
     }
@@ -616,7 +648,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         didReceiveApplicationContext applicationContext: [String: Any],
     ) {
         guard let data = applicationContext["body"] as? Data else { return }
-        enqueue(decode(data, allowing: [.snapshot]))
+        enqueue(decode(data, allowing: [.snapshot, .unknown]))
     }
 
     /// Receives one user-info transfer (an event or a reply) and queues it for the state.
@@ -625,7 +657,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         didReceiveUserInfo userInfo: [String: Any],
     ) {
         guard let data = userInfo["body"] as? Data else { return }
-        enqueue(decode(data, allowing: [.event, .reply]))
+        enqueue(decode(data, allowing: [.event, .reply, .unknown]))
     }
 
     /// Forwards reachability changes from WatchConnectivity to the app state.
@@ -681,7 +713,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         }
     }
 
-    private nonisolated func enqueue(_ result: Result<RelayEnvelope, RelayError>) {
+    nonisolated func enqueue(_ result: Result<RelayEnvelope, RelayError>) {
         pendingDeliveries.enter()
         inbound.yield(.delivery(result))
     }
@@ -763,11 +795,11 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
             pendingDeliveries.leave()
             scheduleDrainCheck()
         case .drainCheck:
-            guard isDrained, !pendingTasks.isEmpty else { return }
+            guard sessionDrained(), !pendingTasks.isEmpty else { return }
             inbound.yield(.confirmDrainCheck(epoch: drainEpoch))
         case .confirmDrainCheck(let epoch):
             // Poll without blocking, even for a delivery behind this confirmation.
-            guard epoch == drainEpoch, isDrained,
+            guard epoch == drainEpoch, sessionDrained(),
                 pendingDeliveries.wait(timeout: .now()) == .success
             else { return }
             for entry in pendingTasks {
@@ -776,13 +808,8 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         }
     }
 
-    private var isDrained: Bool {
-        let session = WCSession.default
-        return session.activationState == .activated && !session.hasContentPending
-    }
-
     private func scheduleDrainCheck() {
-        guard !pendingTasks.isEmpty, isDrained else { return }
+        guard !pendingTasks.isEmpty, sessionDrained() else { return }
         inbound.yield(.drainCheck)
     }
 
@@ -803,7 +830,8 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         guard let index = pendingTasks.firstIndex(where: { $0.id == id }) else { return }
         let entry = pendingTasks.remove(at: index)
         entry.timeout.cancel()
-        entry.task.setTaskCompletedWithSnapshot(applied)
+        // A delayed timeout task cannot extend the budget.
+        entry.complete(applied && now() < entry.deadline)
     }
 }
 """
