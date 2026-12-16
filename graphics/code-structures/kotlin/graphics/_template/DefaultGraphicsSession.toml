@@ -140,7 +140,7 @@ internal class DefaultGraphicsSession(
     // Commits a terminal failure: the process answer, then the shared availability (this
     // session's too), then the live siblings' fallback.
     private val onTerminal: (DefaultGraphicsSession, GraphicsAvailability.Reason) -> Unit,
-    // Checks live membership under the process lock before initial and replacement creation.
+    // Checks live membership under the process lock before ordinary render-thread work.
     private val mayStart: (DefaultGraphicsSession) -> Boolean,
     private val onClosed: (DefaultGraphicsSession) -> Unit,
 ) : GraphicsSession {
@@ -279,6 +279,7 @@ internal class DefaultGraphicsSession(
         if (!submitted && (result and GraphicsAbi.PRESENTED_BIT) != 0) surfaceRebuilt = false
         // The stats call is a native like the others: a failure or a PANIC stops this frame before
         // the stats are published and before the loop is re-armed.
+        if (!canRun()) return@FrameCallback
         if (!handleStatus(NativeGraphics.nativeFrameStats(handle, statsBuf))) return@FrameCallback
         _stats.value = FrameStats(
             cpuNs = statsBuf[0],
@@ -312,12 +313,11 @@ internal class DefaultGraphicsSession(
 
     // Fallback removes membership before notifying siblings. An explicit close sets closed
     // before teardown removes membership, possibly while mayStart waits for the process lock.
-    private fun canCreateNative(): Boolean = mayStart(this) && !closed.get()
+    private fun canRun(): Boolean = mayStart(this) && !closed.get()
 
     // The runtime schedules the initial start after admitting this session to the live set.
     internal fun createNative() {
         post {
-            if (!canCreateNative()) return@post
             val created = NativeGraphics.nativeCreate(cacheDir, debug)
             if (created == 0L) {
                 giveUp(GraphicsAvailability.Reason.MissingVulkan, GraphicsStatus.UNSUPPORTED)
@@ -516,7 +516,7 @@ internal class DefaultGraphicsSession(
         close()
     }
 
-    private fun canRender(): Boolean = started && !closed.get() && handle != 0L &&
+    private fun canRender(): Boolean = started && canRun() && handle != 0L &&
         surfaceAttached && attachedGeneration == liveSurface && renderReady
 
     private fun armFrameCallback() {
@@ -534,6 +534,7 @@ internal class DefaultGraphicsSession(
             Choreographer.getInstance().removeFrameCallback(frameCallback)
         }
         if (handle == 0L || !surfaceAttached || surfaceWidth <= 0 || surfaceHeight <= 0) return
+        if (!canRun()) return
         val resized = NativeGraphics.nativeSurfaceChanged(handle, surfaceWidth, surfaceHeight)
         if (!handleStatus(resized and GraphicsAbi.PARKED_BIT.inv())) return
         if ((resized and GraphicsAbi.PARKED_BIT) != 0) return
@@ -590,7 +591,7 @@ internal class DefaultGraphicsSession(
     // the second, terminal loss, so no second recreation is ever queued.
     private fun recoverDevice(generation: Int) {
         deviceRecoveryQueued = false
-        if (!canCreateNative()) return
+        if (!canRun()) return
         recreated = true
         // The new handle can lose the same surface and must be able to queue its own recovery.
         queuedSurfaceGeneration = 0
@@ -602,10 +603,10 @@ internal class DefaultGraphicsSession(
             handle = 0L
         }
         // Retirement can block while the owner closes this session or a sibling falls back.
-        if (!canCreateNative()) return
+        if (!canRun()) return
         val nextHandle = NativeGraphics.nativeCreate(cacheDir, debug)
         // If cancelled in flight, retire the result before queued scene replays can use it.
-        if (!canCreateNative()) {
+        if (!canRun()) {
             if (nextHandle != 0L) NativeGraphics.nativeDestroy(nextHandle)
             return
         }
@@ -667,6 +668,7 @@ internal class DefaultGraphicsSession(
     private fun acquireSurface(holder: SurfaceHolder, generation: Int): Int? {
         synchronized(surfaceLock) {
             if (generation == 0 || generation != liveSurface || !holder.surface.isValid) return null
+            if (!canRun()) return null
             return NativeGraphics.nativeSurfaceCreated(handle, holder.surface)
         }
     }
@@ -675,7 +677,7 @@ internal class DefaultGraphicsSession(
         if (!closed.get()) {
             // A scene replay can be queued behind cancelled recovery but ahead of teardown.
             // Retirement and teardown post directly to the handler so they always run.
-            handler.post { if (!closed.get()) block() }
+            handler.post { if (canRun()) block() }
         }
     }
 

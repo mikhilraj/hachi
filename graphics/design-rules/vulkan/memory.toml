@@ -20,7 +20,7 @@ name = """\
 description = """
 The in-crate memory.rs allocator owns device-local blocks by resource class and memory type,
 one host-visible coherent ring of MAX_FRAME_UPLOAD_BYTES per frame slot for uploads and uniforms,
-and host-visible cached memory for readbacks. pipeline.rs creates one
+and host-visible memory for readbacks, preferably cached. pipeline.rs creates one
 VkPipeline per PipelineKind from the committed SPIR-V through a device-specific VkPipelineCache.
 On Android, vk/pipeline.rs alone persists the cache in the app's cacheDir.
 """
@@ -45,9 +45,12 @@ including repeated writes, in checked arithmetic against the same limit. Validat
 payload against its declared range, nonzero texture edges against max_texture_size and exact
 RGBA8 row and payload lengths.
 """
-readback = """\
-  host-visible cached memory, one allocation per outstanding readback, released when its result is \
-  polled"""
+readback = """
+Choose a compatible memory type from memoryTypeBits. Prefer HOST_VISIBLE | HOST_CACHED.
+If none is available, allow uncached HOST_VISIBLE | HOST_COHERENT (including Mesa V3DV).
+After fence completion invalidate non-coherent mapped ranges before CPU access, respecting
+nonCoherentAtomSize. Release each dedicated allocation when its result is polled.
+"""
 no_third_party = """\
   no third-party allocator at launch; a switch needs a ledger row and a size measurement"""
 limits = """\
@@ -83,6 +86,10 @@ Keep the same slot across unsubmitted attempts. Reserve draw.frame_data_bytes(wo
 of the ring for uniform slots, then all vertices, then all indices. Stage resource changes down
 from the ring end. Check each subtraction against that reserved prefix, including when the slot
 already holds earlier changes. Preserve previous staging, copies and prefixes on any failure.
+Initialise FrameBuffers.staging_start to MAX_FRAME_UPLOAD_BYTES for an empty slot. Track the
+actual lowest buffer or texture staging offset in the private clone, including padding. Begin
+each retry at that offset. Recheck the current prefix before any uniform fill or recording,
+including headless work. Reset the offset only on submission, with the pending copies.
 Publish a batch atomically after all binds and staging succeed. Clear delivery on queue submit
 before present, even without readbacks. A failed present still consumes those changes once.
 """
@@ -152,7 +159,7 @@ let mut next = buffers.clone();
 // begin_upload reserves exactly frame_bytes below the slot's existing staged changes.
 // stage_bytes and bind_and_stage_texture reject any overlap with this private prefix.
 let blocks = &plan.table.blocks[self.table.blocks.len()..];
-let mut batch = self.begin_upload(blocks, plan.frame_bytes)?;
+let mut batch = self.begin_upload(blocks, plan.frame_bytes, next.staging_start)?;
 for (capacity, (allocation, resource)) in plan.growth {
     let slot = match resource.class {
         ResourceClass::Vertex => &mut next.vertices,
@@ -179,7 +186,8 @@ for (change, reservation) in plan.buffers {
 }
 for (change, (allocation, image)) in plan.textures {
     let binding = plan.table.binding(allocation)?;
-    let view = batch.bind_and_stage_texture(image, allocation, binding, change)?;
+    let (view, offset) = batch.bind_and_stage_texture(image, allocation, binding, change)?;
+    next.note_staging(offset, change.rgba.len())?;
     if let Some(index) = next.textures.iter().position(|held| held.id == change.id) {
         next.retired.push(next.textures.swap_remove(index).allocation);
     }

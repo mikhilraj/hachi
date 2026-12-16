@@ -1053,7 +1053,7 @@ impl Allocator {
         draw: &'a DrawList,
     ) -> Result<UploadPlan<'a>, VulkanError> {
         let frame_bytes = draw.frame_data_bytes(work).map_err(|_| VulkanError::Work)?;
-        if frame_bytes > MAX_FRAME_UPLOAD_BYTES {
+        if frame_bytes > buffers.staging_start {
             return Err(VulkanError::Work);
         }
         let replacements = buffers.check_prospective(delta, work, draw)?;
@@ -1152,6 +1152,7 @@ impl Allocator {
         // Retire delivery even with no readbacks. Actual handles stay live through the fence.
         buffers.delivered.buffers.clear();
         buffers.delivered.textures.clear();
+        buffers.staging_start = MAX_FRAME_UPLOAD_BYTES;
         buffers.transfers.clear();
         buffers.draw_transfers.clear();
         let retired = std::mem::take(&mut buffers.retired);
@@ -1209,6 +1210,57 @@ impl Allocator {
 mod buffer_tests {
     use super::*;
 
+    fn empty_buffers() -> FrameBuffers {
+        FrameBuffers {
+            delivered: Default::default(), staging_start: MAX_FRAME_UPLOAD_BYTES,
+            transfers: vec![], draw_transfers: vec![],
+            retired: vec![], by_id: vec![], vertices: None, indices: None,
+            uniforms: vk::Buffer::null(), textures: vec![], sampler: vk::Sampler::null(),
+        }
+    }
+
+    #[test]
+    fn headless_uniforms_must_fit_below_all_staged_writes() {
+        let draw = DrawList { vertices: vec![], indices: vec![], commands: vec![] };
+        let id = BufferId::new(0);
+        let ring_end = MAX_FRAME_UPLOAD_BYTES.min(1 << 20);
+        let middle = ring_end / 2;
+        let desc = BufferDesc { id, size: middle, usage: BufferUsage::STORAGE };
+        let bins = BufferDesc { id: BufferId::new(1), size: WORD_BYTES, ..desc };
+        let job = ComputeJob {
+            kind: ComputeKind::Bin2d, reads: vec![id], writes: vec![bins.id],
+            clears: vec![], workgroups: [1, 1, 1], params: UniformBlock::bin_2d(1, 1, 0, 1),
+        };
+        let work = WorkList {
+            buffers: vec![desc, bins], uploads: vec![(id, 0..middle)],
+            jobs: vec![job], readbacks: vec![],
+        };
+        let slot = u64::from(UNIFORM_BLOCK_BYTES);
+        for start in [slot, slot - 4, 0] {
+            let mut buffers = empty_buffers();
+            buffers.staging_start = ring_end;
+            for held in &work.buffers {
+                buffers.by_id.push(HeldBuffer {
+                    id: held.id, buffer: vk::Buffer::null(),
+                    allocation: ResourceId { slot: held.id.index(), generation: 1 },
+                    size: held.size, usage: held.usage,
+                });
+            }
+            buffers.check_declared(&work).unwrap();
+            for (offset, end) in [(middle, ring_end), (start, middle)] {
+                let bytes = vec![0; usize::try_from(end - offset).unwrap()];
+                let change = BufferChange { desc, offset: 0, bytes };
+                buffers.stage_buffer(&change, None, offset).unwrap();
+            }
+            assert_eq!(buffers.check_ring(&work, &draw).is_ok(), start == slot);
+            let retry = WorkList { jobs: vec![], buffers: vec![desc], uploads: vec![],
+                readbacks: vec![] };
+            buffers.check_ring(&retry, &draw).expect("retry without uniforms");
+            assert_eq!(buffers.staging_start, start);
+            assert_eq!(buffers.transfers.len(), 2);
+        }
+    }
+
     #[test]
     fn only_an_explicit_shrink_can_clear_a_live_buffer_for_an_empty_readback() {
         let id = BufferId::new(0);
@@ -1218,11 +1270,7 @@ mod buffer_tests {
             buffers: vec![empty], uploads: vec![], jobs: vec![], readbacks: vec![id],
         };
         let draw = DrawList { vertices: vec![], indices: vec![], commands: vec![] };
-        let mut buffers = FrameBuffers {
-            delivered: Default::default(), transfers: vec![], draw_transfers: vec![],
-            retired: vec![], by_id: vec![], vertices: None, indices: None,
-            uniforms: vk::Buffer::null(), textures: vec![], sampler: vk::Sampler::null(),
-        };
+        let mut buffers = empty_buffers();
         let project = |buffers: &FrameBuffers, desc| {
             let changes = [BufferChange { desc, offset: 0, bytes: vec![] }];
             let delta = ResourceDelta { buffers: &changes, ..ResourceDelta::empty() };

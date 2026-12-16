@@ -651,7 +651,8 @@ impl PathData {
     /// and an opposite hole, a partial one a single outline, a zero sweep no contour; the arc
     /// steps follow the outer radius and ARC_TOLERANCE. A partial sweep closes along the
     /// radial edge from the inner arc's last point to the outer arc's first. Sampling in f32
-    /// can collapse a positive sweep, so the layout checks the resulting path with tessellate_path.
+    /// can collapse or pinch a positive sweep. Layout checks the sampled path with
+    /// tessellate_path before accepting the ring.
     pub fn ring(
         centre: [f32; 2],
         inner: f32,
@@ -740,25 +741,54 @@ impl PathData {
     }
 }
 
-/// The arc segments of a full turn at `radius`: the fewest whose chord sagitta,
-/// r * (1 - cos(half step)), stays within ARC_TOLERANCE, and at least MIN_ARC_STEPS, so the count
-/// is fixed for a radius. The largest half step is found in f64 through the stable form
-/// 2 * asin(sqrt(tolerance / (2 * r))), which no radius cancels to zero; a radius that needs
-/// more than MAX_ARC_STEPS is CoreError::LimitExceeded, never a coarser arc.
-fn arc_steps(radius: f32) -> Result<u32, CoreError> {
-    let share = f64::from(ARC_TOLERANCE) / (2.0 * f64::from(radius));
-    if share >= 1.0 {
-        return Ok(MIN_ARC_STEPS);
+/// Sine and cosine for arc angles in [-pi/2, 3pi/2]. Reduce to the nearest quarter turn,
+/// then sum through degrees 17 and 16 in a fixed order. On [-pi/4, pi/4] the first omitted
+/// term is below 3e-18. Only basic IEEE arithmetic is shared by sampling and step selection.
+fn arc_sin_cos(angle: f64) -> (f64, f64) {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+
+    let mut x = angle.abs();
+    let mut turns = 0;
+    while x > FRAC_PI_4 {
+        x -= FRAC_PI_2;
+        turns += 1;
     }
-    let half_step = 2.0 * share.sqrt().asin();
-    let wanted = (std::f64::consts::PI / half_step).ceil();
-    if !wanted.is_finite() || wanted > f64::from(MAX_ARC_STEPS) {
+    let square = -x * x;
+    let (mut sin, mut cos) = (x, 1.0);
+    let (mut odd, mut even) = (x, 1.0);
+    for n in 1..=8 {
+        let k = f64::from(2 * n);
+        odd *= square / (k * (k + 1.0));
+        even *= square / (k * (k - 1.0));
+        sin += odd;
+        cos += even;
+    }
+    for _ in 0..turns {
+        (sin, cos) = (cos, -sin);
+    }
+    (if angle.is_sign_negative() { -sin } else { sin }, cos)
+}
+
+/// Find the fewest allowed segments by monotone search. The half-angle form of the
+/// sagitta avoids both cancellation and platform-dependent inverse trigonometry.
+fn arc_steps(radius: f32) -> Result<u32, CoreError> {
+    let fits = |steps| {
+        let (sin, _) = arc_sin_cos(std::f64::consts::FRAC_PI_2 / f64::from(steps));
+        2.0 * f64::from(radius) * sin * sin <= f64::from(ARC_TOLERANCE)
+    };
+    let (mut low, mut high) = (MIN_ARC_STEPS, MAX_ARC_STEPS);
+    if !fits(high) {
         return Err(CoreError::LimitExceeded { cap: "MAX_ARC_STEPS" });
     }
-    // Checked above: `wanted` is a whole number in 1..=MAX_ARC_STEPS, so the cast is exact.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let wanted = wanted as u32;
-    Ok(wanted.max(MIN_ARC_STEPS))
+    while low < high {
+        let mid = low.midpoint(high);
+        if fits(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    Ok(low)
 }
 
 /// The share of `full` steps a sweep of `fraction` of a turn takes, at least one.
@@ -780,7 +810,11 @@ fn arc_open(centre: [f32; 2], radius: f32, start: f32, sweep: f32, steps: u32) -
             } else {
                 start + sweep * step as f32 / steps as f32
             };
-            [centre[0] + radius * angle.cos(), centre[1] + radius * angle.sin()]
+            let (sin, cos) = arc_sin_cos(f64::from(angle));
+            // Both components are bounded by one. Round each once before scaling in f32.
+            #[allow(clippy::cast_possible_truncation)]
+            let direction = [cos as f32, sin as f32];
+            [centre[0] + radius * direction[0], centre[1] + radius * direction[1]]
         })
         .collect()
 }

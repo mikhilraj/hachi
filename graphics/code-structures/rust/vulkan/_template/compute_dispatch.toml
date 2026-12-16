@@ -401,6 +401,8 @@ fn buffer_info(buffer: vk::Buffer, range: u64) -> [vk::DescriptorBufferInfo; 1] 
 #[derive(Clone)]
 pub(crate) struct FrameBuffers {
     pub(crate) delivered: ResourceChanges,
+    // Lowest occupied resource offset, including texture staging and alignment padding.
+    pub(super) staging_start: u64,
     pub(super) transfers: Vec<BufferTransfer>,
     pub(super) draw_transfers: Vec<BufferTransfer>,
     pub(super) retired: Vec<ResourceId>,
@@ -451,6 +453,34 @@ pub(super) struct BufferTransfer {
 }
 
 impl FrameBuffers {
+    /// Resource writes descend from the ring end. Keep the actual offset, including gaps,
+    /// across retries even when a later change supersedes an earlier write to the same id.
+    pub(super) fn note_staging(&mut self, offset: u64, bytes: usize) -> Result<(), VulkanError> {
+        let size = u64::try_from(bytes).map_err(|_| VulkanError::Work)?;
+        if size != 0 {
+            let end = offset.checked_add(size).ok_or(VulkanError::Work)?;
+            if end > self.staging_start {
+                return Err(VulkanError::Work);
+            }
+            self.staging_start = offset;
+        }
+        Ok(())
+    }
+
+    /// Upload replaces geometry. Until then its pending copies also own ring bytes, even
+    /// when the new work is headless. Check before writing uniforms and before recording.
+    pub(super) fn check_ring(&self, work: &WorkList, draw: &DrawList) -> Result<(), VulkanError> {
+        let prefix = draw.frame_data_bytes(work).map_err(|_| VulkanError::Work)?;
+        let slots = work.jobs.len().checked_add(draw.commands.len()).ok_or(VulkanError::Work)?;
+        let uniforms = u64::from(uniform_slot(slots)?);
+        if prefix > self.staging_start || self.draw_transfers.iter().any(|copy| {
+            copy.source.is_none_or(|(ring, offset)| ring != self.uniforms || offset < uniforms)
+        }) {
+            return Err(VulkanError::Work);
+        }
+        Ok(())
+    }
+
     /// Fill the end of the private ring prefix with indices and then vertices below them.
     /// Uniform slots occupy the beginning. Retries replace only these two draw copies.
     pub(super) fn stage_geometry(
@@ -513,6 +543,7 @@ impl FrameBuffers {
         }
         if !change.bytes.is_empty() {
             let target = self.buffer(id)?;
+            self.note_staging(ring_offset, change.bytes.len())?;
             let size = u64::try_from(change.bytes.len()).map_err(|_| VulkanError::OutOfMemory)?;
             self.transfers.push(BufferTransfer {
                 source: Some((self.uniforms, ring_offset)), target, offset: change.offset, size,
@@ -732,6 +763,7 @@ impl CommandRecorder {
         work: &'a WorkList,
         draw: &DrawList,
     ) -> Result<PreparedWork<'a>, VulkanError> {
+        buffers.check_ring(work, draw)?;
         buffers.check_declared(work)?;
         self.pipelines.check(work, draw, &self.layouts)?;
         sets.prepare(&self.device, &self.layouts, buffers, work, draw)?;
@@ -840,6 +872,7 @@ impl CommandRecorder {
         draw: &DrawList,
     ) -> Result<(), VulkanError> {
         let work = prepared.work;
+        buffers.check_ring(work, draw)?;
         // Before the frame's first zero-fill, dispatch, readback copy or vertex read of a job's
         // buffer: a retained buffer may still be in use by the previous submission, in a slot
         // whose fence this one never waited, or written by a job that had no reader there.

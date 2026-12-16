@@ -95,8 +95,8 @@ Returns: Unit once every output is written.
 Errors:
 - Shader: naga fails to parse, validate or translate a source, or a uniform stride is incompatible
   with Vulkan 1.1. Nothing is written.
-- Layout: entry points or vertex inputs differ from the kind, or normalisation changes a buffer
-  layout. Nothing is written.
+- Layout: entry points, vertex inputs or inter-stage values disagree, or normalisation changes
+  a buffer layout. Nothing is written.
 - MissingShader or ExtraShader: a kind without its source, or a file no kind owns.
 - Io: publication stops and attempts to remove its own temporary file. Earlier renames stand.
 
@@ -314,6 +314,7 @@ fn check_normalised(
     }
 
     let (output, _) = validate_text(path, text)?;
+    check_entry_points(kind, &output)?;
     let expected = buffers(source);
     let actual = buffers(&output);
     if expected.len() != actual.len() || !expected.iter().zip(actual).all(|(a, b)| {
@@ -393,22 +394,61 @@ fn check_entry_points(kind: PipelineKind, module: &naga::Module) -> Result<(), X
     if declared != reflected {
         return Err(XtaskError::Layout { kind, detail: "entry points" });
     }
+    check_inter_stage(kind, module)
+}
+
+/// Flatten direct bindings and struct members alike. Built-ins come from the API.
+fn user_locations<'a>(
+    module: &'a naga::Module,
+    fields: impl IntoIterator<Item = (naga::Handle<naga::Type>, &'a Option<naga::Binding>)>,
+) -> Vec<(&'a naga::Binding, &'a TypeInner)> {
+    let mut values = Vec::new();
+    let mut add = |ty: naga::Handle<naga::Type>, binding: &'a Option<naga::Binding>| {
+        if let Some(location @ naga::Binding::Location { .. }) = binding {
+            values.push((location, &module.types[ty].inner));
+        }
+    };
+    for (ty, binding) in fields {
+        if let TypeInner::Struct { members, .. } = &module.types[ty].inner {
+            for member in members {
+                add(member.ty, &member.binding);
+            }
+        } else {
+            add(ty, binding);
+        }
+    }
+    values
+}
+
+/// Naga applies WGSL defaults. Binding equality includes location, interpolation and sampling.
+/// Each fragment input needs a matching output, independent of argument order and names.
+fn check_inter_stage(kind: PipelineKind, module: &naga::Module) -> Result<(), XtaskError> {
+    let PipelineKind::Render(_) = kind else { return Ok(()) };
+    let mismatch = || XtaskError::Layout { kind, detail: "inter-stage interface" };
+    let stage = |stage| module.entry_points.iter().find(|entry| entry.stage == stage);
+    let vertex = stage(ShaderStage::Vertex).ok_or_else(mismatch)?;
+    let fragment = stage(ShaderStage::Fragment).ok_or_else(mismatch)?;
+    let result = vertex.function.result.as_ref().ok_or_else(mismatch)?;
+    let outputs = user_locations(module, [(result.ty, &result.binding)]);
+    let args = fragment.function.arguments.iter().map(|arg| (arg.ty, &arg.binding));
+    if user_locations(module, args).iter().any(|input| !outputs.contains(input)) {
+        return Err(mismatch());
+    }
     Ok(())
 }
 
 /// Match the exact locations Vulkan supplies and their formats in the interleaved host Vertex.
-/// Built-ins such as vertex_index come from the API, outside the vertex buffer.
 fn check_vertex_inputs(kind: PipelineKind, module: &naga::Module) -> Result<(), XtaskError> {
     let PipelineKind::Render(render) = kind else { return Ok(()) };
     let mut locations = Vec::new();
     let mismatch = || XtaskError::Layout { kind, detail: "vertex inputs" };
-    let mut check = |binding: Option<&naga::Binding>, ty: naga::Handle<naga::Type>| {
-        let location = match binding {
-            Some(naga::Binding::BuiltIn(_)) => return Ok(()),
-            Some(naga::Binding::Location { location, .. }) => *location,
-            None => return Err(mismatch()),
-        };
-        let TypeInner::Vector { size, scalar: Scalar::F32 } = module.types[ty].inner else {
+    let args = module.entry_points.iter()
+        .filter(|entry| entry.stage == ShaderStage::Vertex)
+        .flat_map(|entry| &entry.function.arguments)
+        .map(|arg| (arg.ty, &arg.binding));
+    for (binding, ty) in user_locations(module, args) {
+        let naga::Binding::Location { location, .. } = *binding else { return Err(mismatch()) };
+        let TypeInner::Vector { size, scalar: Scalar::F32 } = *ty else {
             return Err(mismatch());
         };
         let compatible = Vertex::ATTRIBUTES.into_iter()
@@ -417,18 +457,6 @@ fn check_vertex_inputs(kind: PipelineKind, module: &naga::Module) -> Result<(), 
             return Err(mismatch());
         }
         locations.push(location);
-        Ok(())
-    };
-    for entry in module.entry_points.iter().filter(|entry| entry.stage == ShaderStage::Vertex) {
-        for arg in &entry.function.arguments {
-            if let TypeInner::Struct { members, .. } = &module.types[arg.ty].inner {
-                for member in members {
-                    check(member.binding.as_ref(), member.ty)?;
-                }
-            } else {
-                check(arg.binding.as_ref(), arg.ty)?;
-            }
-        }
     }
     locations.sort_unstable();
     if locations != render.vertex_locations() {
@@ -718,6 +746,33 @@ mod tests {
     }
 
     #[test]
+    fn fragment_uv_must_match_the_vertex_output() {
+        let kind = PipelineKind::Render(RenderKind::Gradient);
+        let source = "
+            struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+            @vertex fn vs_main() -> Out { return Out(vec4f(1), vec2f(0)); }
+            @fragment fn fs_main(@location(0) input_uv: vec2f) -> @location(0) vec4f {
+                return vec4f(input_uv.xy, 0, 1);
+            }
+        ";
+        let check = |text: &str| {
+            let (module, _) = validate_text(Path::new("gradient.wgsl"), text).expect("valid WGSL");
+            check_entry_points(kind, &module)
+        };
+        check(source).expect("compatible UV");
+        for bad in [
+            "@location(1) input_uv: vec2f",
+            "@location(0) input_uv: vec3f",
+            "@location(0) @interpolate(flat) input_uv: vec2f",
+            "@location(0) @interpolate(perspective, centroid) input_uv: vec2f",
+        ] {
+            let text = source.replace("@location(0) input_uv: vec2f", bad);
+            assert!(matches!(check(&text),
+                Err(XtaskError::Layout { detail: "inter-stage interface", .. })));
+        }
+    }
+
+    #[test]
     fn uniform_strides_must_also_work_on_vulkan_1_1() {
         let path = Path::new("uniform.wgsl");
         let check = |ty: &str, space: &str| {
@@ -755,6 +810,10 @@ mod tests {
         ";
         // The storage element retains its 32-byte stride even when the second word moves.
         for (text, annotation) in [(uniform, "@size(64)"), (storage, "@size(8)")] {
+            let text = &format!("{text}
+                @vertex fn vs_main() -> @builtin(position) vec4f {{ return vec4f(1); }}
+                @fragment fn fs_main() -> @location(0) vec4f {{ return vec4f(1); }}
+            ");
             let (source, _) = validate_text(path, text).expect("valid source layout");
             check_normalised(kind, &source, path, text).expect("unchanged layout");
             let stripped = text.replace(annotation, "");

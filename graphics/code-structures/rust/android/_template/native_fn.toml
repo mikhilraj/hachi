@@ -53,13 +53,26 @@ cross_target = [
 [examples]
 output_example = '''
 // graphics/crates/android/presentation/src/panic/contain.rs
-fn catch<T>(body: impl FnOnce() -> T) -> Option<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).ok()
+/// Establish the failure result before running a potentially hostile payload destructor.
+fn catch<T>(body: impl FnOnce() -> T, on_panic: impl FnOnce() -> T) -> T {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(value) => value,
+        Err(payload) => {
+            let result = on_panic();
+            if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                // Dropping this payload could panic again. Never recurse across JNI.
+                std::mem::forget(secondary);
+            }
+            result
+        }
+    }
 }
 
 /// Only the seven status calls can report PANIC. Poison only the matching live generation.
 pub(crate) fn status(handle: jlong, body: impl FnOnce() -> jint) -> jint {
-    catch(body).unwrap_or_else(|| {
+    catch(body, || {
         session::poison(handle);
         GraphicsStatus::PANIC.code()
     })
@@ -67,7 +80,7 @@ pub(crate) fn status(handle: jlong, body: impl FnOnce() -> jint) -> jint {
 
 /// Zero is never a valid API or JNI version.
 pub(crate) fn version(body: impl FnOnce() -> jint) -> jint {
-    catch(body).unwrap_or(0)
+    catch(body, || 0)
 }
 
 /// The separate load hook reports ordinary registration failures as JNI_ERR.
@@ -77,12 +90,12 @@ pub(crate) fn load(body: impl FnOnce() -> Result<jint, ()>) -> jint {
 
 /// Preserve all handle bits. Either a creation error or a panic returns the invalid handle.
 pub(crate) fn create(body: impl FnOnce() -> Result<jlong, GraphicsStatus>) -> jlong {
-    catch(body).and_then(Result::ok).unwrap_or(0)
+    catch(|| body().unwrap_or(0), || 0)
 }
 
 /// Remove the slot before the thread assertion or teardown can panic. JNI returns void.
 pub(crate) fn destroy(handle: jlong) {
-    let _ = catch(|| session::destroy(handle));
+    catch(|| session::destroy(handle), || ());
 }
 
 #[cfg(test)]
@@ -100,6 +113,24 @@ mod tests {
         assert_eq!(create(|| Ok(handle)), handle);
         assert_eq!(create(|| Err(GraphicsStatus::UNSUPPORTED)), 0);
         assert_eq!(create(|| panic!("create")), 0);
+    }
+
+    struct PanickingDrop;
+
+    impl Drop for PanickingDrop {
+        fn drop(&mut self) {
+            std::panic::panic_any(Self);
+        }
+    }
+
+    #[test]
+    fn a_second_panicking_payload_cannot_change_the_return_class() {
+        let fail = || -> ! { std::panic::panic_any(PanickingDrop) };
+        assert_eq!(load(|| fail()), 0);
+        assert_eq!(version(|| fail()), 0);
+        assert_eq!(create(|| fail()), 0);
+        assert_eq!(status(0, || fail()), GraphicsStatus::PANIC.code());
+        let _: () = catch(|| fail(), || ());
     }
 
     #[test]

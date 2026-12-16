@@ -63,6 +63,8 @@ pub fn tessellate_path(path: &PathData) -> Result<Mesh, CoreError> {
     let mut holes: Vec<Vec<[f32; 2]>> = Vec::new();
     for contour in path.contours() {
         let points = simplify(contour)?;
+        // Validate original contours before bridges intentionally duplicate endpoints.
+        check_edges(&points, &outlines, &holes)?;
         if signed_area(&points) > 0.0 {
             outlines.push(points);
         } else {
@@ -93,8 +95,8 @@ pub fn tessellate_path(path: &PathData) -> Result<Mesh, CoreError> {
     Mesh::indexed(vertices, indices).check(MAX_VERTICES_PER_FRAME)
 }
 
-/// Rejects non-finite points and drops exact repeats and collinear corners. A contour needs at
-/// least three corners. Its implicit last-to-first edge can be as short as any other edge, so
+/// Rejects non-finite points and reversals. Drop adjacent duplicates and straight joins. At
+/// least three corners must remain. The closing edge can be as short as any other edge, so
 /// rotating the list of points must never turn a distinct corner into a closing repeat.
 fn simplify(contour: &[f32]) -> Result<Vec<[f32; 2]>, CoreError> {
     if !contour.len().is_multiple_of(2) {
@@ -107,6 +109,7 @@ fn simplify(contour: &[f32]) -> Result<Vec<[f32; 2]>, CoreError> {
     }
     let mut points: Vec<[f32; 2]> =
         contour.chunks_exact(2).map(|pair| [pair[0], pair[1]]).collect();
+    points.dedup();
     if points.len() > 1 && points.last() == points.first() {
         points.pop();
     }
@@ -117,8 +120,11 @@ fn simplify(contour: &[f32]) -> Result<Vec<[f32; 2]>, CoreError> {
         for index in 0..count {
             let previous = points[(index + count - 1) % count];
             let next = points[(index + 1) % count];
-            let repeated = previous == points[index];
-            if repeated || cross(previous, points[index], next) == 0.0 {
+            if cross(previous, points[index], next) == 0.0 {
+                // A reversal doubles back over an edge. Removing it would hide a pinch.
+                if !strictly_between(points[index], previous, next) {
+                    return Err(degenerate("tessellate_path"));
+                }
                 points.remove(index);
                 changed = true;
                 break;
@@ -129,6 +135,37 @@ fn simplify(contour: &[f32]) -> Result<Vec<[f32; 2]>, CoreError> {
         return Err(degenerate("tessellate_path"));
     }
     Ok(points)
+}
+
+/// After simplification adjacent edges share only their joint. All other edges must be
+/// disjoint, including an outline and its holes. A shared endpoint also counts as contact.
+fn check_edges(
+    points: &[[f32; 2]],
+    outlines: &[Vec<[f32; 2]>],
+    holes: &[Vec<[f32; 2]>],
+) -> Result<(), CoreError> {
+    fn edges(ring: &[[f32; 2]]) -> impl Iterator<Item = ([f32; 2], [f32; 2])> {
+        (0..ring.len()).map(move |i| (ring[i], ring[(i + 1) % ring.len()]))
+    }
+    let count = points.len();
+    for (i, (a, b)) in edges(points).enumerate() {
+        let touches = |(c, d): ([f32; 2], [f32; 2])| {
+            for axis in 0..2 {
+                if a[axis].max(b[axis]) < c[axis].min(d[axis])
+                    || c[axis].max(d[axis]) < a[axis].min(b[axis])
+                {
+                    return false;
+                }
+            }
+            cross(a, b, c) * cross(a, b, d) <= 0.0 && cross(c, d, a) * cross(c, d, b) <= 0.0
+        };
+        let others = edges(points).take(if i == 0 { count - 1 } else { count }).skip(i + 2);
+        let earlier = outlines.iter().chain(holes).flat_map(|ring| edges(ring));
+        if others.chain(earlier).any(touches) {
+            return Err(degenerate("tessellate_path"));
+        }
+    }
+    Ok(())
 }
 
 /// Whether two samples of a known shared arc endpoint agree within COINCIDENT_EPSILON on
@@ -412,8 +449,14 @@ fn ear_clip(polygon: &[[f32; 2]]) -> Result<Vec<[usize; 3]>, CoreError> {
             return Err(degenerate("ear_clip"));
         }
     }
-    if let [a, b, c] = ring[..] && cross(polygon[a], polygon[b], polygon[c]) > 0.0 {
-        triangles.push([a, b, c]);
+    if let [a, b, c] = ring[..] {
+        let turn = cross(polygon[a], polygon[b], polygon[c]);
+        if turn < 0.0 {
+            return Err(degenerate("ear_clip"));
+        }
+        if turn > 0.0 {
+            triangles.push([a, b, c]);
+        }
     }
     Ok(triangles)
 }
@@ -431,6 +474,70 @@ mod orientation_tests {
         [0.0, 0.0],
         [1.0, 0.999_999_94],
     ];
+
+    #[test]
+    fn rounded_rect_samples_have_fixed_bytes() {
+        let size = Size { width: 800.0, height: 800.0 };
+        let mesh = tessellate_path(&PathData::rounded_rect(size, 8.0).unwrap()).unwrap();
+        let bytes: Vec<_> = mesh.vertices.iter()
+            .flat_map(|v| v.position.into_iter().flat_map(f32::to_le_bytes))
+            .collect();
+        let expected = [
+            0x4446_0000_u32, 0, 0x4446_c3ef, 0x3f1b_e510, 0x4447_6a0a, 0x4015_f61a,
+            0x4447_d907, 0x409e_0875, 0x4448_0000, 0x4100_0000, 0x4448_0000, 0x4446_0000,
+            0x4447_d907, 0x4446_c3ef, 0x4447_6a0a, 0x4447_6a0a, 0x4446_c3ef, 0x4447_d907,
+            0x4446_0000, 0x4448_0000, 0x40ff_ffff, 0x4448_0000, 0x409e_0874, 0x4447_d907,
+            0x4015_f61a, 0x4447_6a0a, 0x3f1b_e500, 0x4446_c3ef, 0, 0x4446_0000,
+            0, 0x40ff_ffff, 0x3f1b_e510, 0x409e_0876, 0x4015_f61e, 0x4015_f616,
+            0x409e_0873, 0x3f1b_e510, 0x4100_0000, 0,
+        ];
+        assert_eq!(bytes, expected.map(u32::to_le_bytes).as_flattened());
+    }
+
+    fn reject_rotations(mut path: PathData) {
+        for _ in 0..path.contours[0].len() / 2 {
+            assert!(matches!(tessellate_path(&path),
+                Err(CoreError::Geometry { kind: GeometryError::Degenerate, .. })));
+            path.contours[0].rotate_left(2);
+        }
+    }
+
+    #[test]
+    fn pinched_contours_are_degenerate_at_every_start() {
+        reject_rotations(PathData::ring([500.0, 500.0], 2.9999695, 3.0, 0.25).unwrap());
+        let pinch = [
+            [0.0, 0.0], [1.0, 0.0], [0.0, 0.5],
+            [0.0, 0.0], [-1.0, 0.0], [0.0, -0.5],
+        ];
+        assert_eq!(signed_area(&pinch), 1.0);
+        reject_rotations(PathData { contours: vec![pinch.as_flattened().to_vec()] });
+        // Contact inside an edge needs no repeated vertex.
+        reject_rotations(PathData { contours: vec![vec![0., 0., 4., 0., 4., 2., 2., 0., 0., 2.]] });
+        assert!(ear_clip(&[[0., 0.], [0., 1.], [1., 0.]]).is_err());
+    }
+
+    #[test]
+    fn thin_rings_preserve_area_or_fail_consistently() {
+        let sector = |inner| PathData::ring([100.0, 100.0], inner, 8.0, 0.55).unwrap();
+        reject_rotations(sector(7.999999));
+        reject_rotations(sector(7.9999995));
+        let mut path = sector(7.99999);
+        let points = simplify(&path.contours[0]).unwrap();
+        let area = signed_area(&points);
+        assert!(area > 0.0);
+        for _ in 0..points.len() {
+            let mesh = tessellate_path(&path).expect("simple thin sector");
+            assert_eq!((mesh.vertices.len(), mesh.indices.len()), (18, 48));
+            let point = |i: u32| mesh.vertices[i as usize].position;
+            let filled: f64 = mesh.indices.chunks_exact(3).map(|t| {
+                let turn = cross(point(t[0]), point(t[1]), point(t[2]));
+                assert!(turn > 0.0);
+                turn
+            }).sum();
+            assert_eq!(filled, area);
+            path.contours[0].rotate_left(2);
+        }
+    }
 
     #[test]
     fn mesh_checks_keep_a_small_nonzero_area_in_every_rotation() {
