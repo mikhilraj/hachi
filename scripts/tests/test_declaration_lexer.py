@@ -980,6 +980,29 @@ Known();\nSecondMissing();
         self.assertEqual([(f["name"], f["line"]) for f in findings],
                          [("FirstMissing", 2), ("SecondMissing", 3)])
 
+    def test_folded_toml_receivers_keep_their_physical_lines(self):
+        content = r'''code = """
+FirstMissing.make(); \
+    SecondMissing.make()
+"""'''
+        for lang in ("typescript", "python", "swift", "kotlin"):
+            with self.subTest(lang=lang):
+                findings, _ = self.scan_targets(lang, "source", (), (content,), "", key=None)
+                self.assertEqual([(f["name"], f["line"]) for f in findings],
+                                 [("FirstMissing", 2), ("SecondMissing", 3)])
+
+    def test_folded_toml_fence_handles_escapes_placeholders_and_repeated_names(self):
+        content = r'''description = """
+~~~python\r\nprint('é {placeholder_before_fold}'); MissingType.make(); \
+    MissingType.make(); print('{placeholder_across_a_long_\
+    fold}'); ThirdMissing.make(); \
+
+    Fourth\u004Dissing.make()\n~~~"""
+'''
+        findings, _ = self.scan_targets("python", "source", (), (content,), "", key=None)
+        self.assertEqual([(f["name"], f["line"]) for f in findings],
+                         [("MissingType", 2), ("MissingType", 3), ("ThirdMissing", 4), ("FourthMissing", 6)])
+
     def test_toml_nested_strings_retain_keys_and_physical_lines(self):
         literal = r'''"~~~ts\nimport {MissingType} from './thing';\n~~~"'''
         keys = ("section.description", "section . description", '"section".description',
@@ -3562,6 +3585,65 @@ print(settings.Config["Value"])"""
                 self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                  [("K1", "Record", "ctor")])
 
+    def test_python_type_parameter_factories_export_template_declarations(self):
+        allow = '[language.python.stdlib]\nreason = "Typing module"\nnames = ["typing_extensions"]'
+        consumer = "from schema import WidgetItem\ndef identity(value: WidgetItem) -> WidgetItem: return value"
+        for module in ("typing", "typing_extensions"):
+            for member in ("TypeVar", "ParamSpec", "TypeVarTuple"):
+                for setup, factory in (
+                    (f"from {module} import {member}", member),
+                    (f"from {module} import {member} as make", "make"),
+                    (f"import {module}", f"{module}.{member}"),
+                    (f"import {module} as t", f"t.{member}"),
+                ):
+                    with self.subTest(setup=setup, factory=factory):
+                        provider = f'{setup}\nWidgetItem = {factory}("WidgetItem")'
+                        findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "", allow)
+                        self.assertEqual(findings, [])
+
+    def test_python_nested_typing_replacements_follow_the_active_suite(self):
+        for module in ("typing", "typing_extensions"):
+            for member in ("TypeVar", "ParamSpec", "TypeVarTuple"):
+                for suite in ("class Holder:", "def replace():"):
+                    with self.subTest(module=module, member=member, suite=suite):
+                        code = f'''import {module} as t
+import {module} as other
+{suite}
+    Before = t.{member}("Before", default="MissingBefore")
+    t.{member} = dict
+    Item = other.{member}(name="Item", default="NotAType")
+    from {module} import {member} as make
+    More = make(name="More", default="NotAType")
+After = t.{member}("After", default="MissingAfter")'''
+                        expected = [("MissingBefore", 3, "type")]
+                        if suite == "def replace():":
+                            expected.append(("MissingAfter", 8, "type"))
+                            code += f'\nreplace()\nLater = t.{member}(name="Later", default="NotAType")'
+                        self.assertEqual(check_config._decl_type_uses(code, "python", allowed={"typing_extensions"}),
+                                         expected)
+
+    def test_python_uncalled_factory_replacement_stays_private(self):
+        code = '''import typing as t
+def use():
+    Item = t.TypeVar("Item", default="MissingType")
+def unused():
+    t.TypeVar = dict
+    Other = t.TypeVar(name="Other", default="NotAType")'''
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [("MissingType", 2, "type")])
+
+    def test_python_calls_observe_restored_typing_factory(self):
+        code = '''import typing as t
+from typing import TypeVar
+t.TypeVar = dict
+def use():
+    Item = t.TypeVar(name="Item", default="MissingType")
+def restore():
+    t.TypeVar = TypeVar
+use()
+restore()
+use()'''
+        self.assertEqual(check_config._decl_type_uses(code, "python"), [("MissingType", 4, "type")])
+
     def test_python_typevar_checks_constraints_bounds_and_defaults(self):
         for module in ("typing", "typing_extensions"):
             for setup, factory in (
@@ -3616,6 +3698,7 @@ More = t.TypeVarTuple("MoreName", default="tuple[Known, ...]")'''
             with self.subTest(setup=setup):
                 code = f'{setup}\nItem = {factory}("ItemName", Key, "Choice", bound=Limit, default="Value")'
                 self.assertEqual(check_config._decl_type_uses(code, "python"), [])
+                self.assertNotIn("Item", [decl.name for decl in check_config._decl_parse(code, "python")])
 
     def test_python_type_alias_marker_follows_typing_imports(self):
         allow = '[target.source.stdlib]\nreason = "Typing marker"\nnames = ["TypeAlias"]'
@@ -6942,6 +7025,20 @@ class ManifestCoverageTests(unittest.TestCase):
             self.assertCountEqual([line.split(":")[0] for line in failures], expected)
             self.assertTrue(all("L-38, a deferred row" in line for line in failures))
 
+    def test_stack_readme_can_only_cite_stack_decisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = self.confirmation_fixture(Path(tmp))
+            product_id = "P-" + "1"
+            (app / "product/DECISIONS.md").write_text(f"| {product_id} | decision |\n", encoding="utf-8")
+            readme = stack / "README.md"
+            readme.write_text(f"See {product_id}.", encoding="utf-8")
+            ctx = check_config.Context(app, stack_root=stack)
+            failures = check_config.check_ledger(ctx).failures
+            self.assertEqual(len(failures), 1, failures)
+            self.assertIn("product-ledger row", failures[0])
+            readme.write_text("See L-125.", encoding="utf-8")
+            self.assertEqual(check_config.check_ledger(ctx).failures, [])
+
     def test_reusable_templates_only_cite_stack_rows(self):
         marker = "confirm"
         product, moved = "P-" + "1", "L-" + "77"
@@ -7113,6 +7210,15 @@ class ManifestCoverageTests(unittest.TestCase):
             failures = check_config.check_confirm_markers(check_config.Context(app, stack_root=stack)).failures
             self.assertEqual([(int(line.split(":")[1]), line.split("cites ")[1]) for line in failures],
                              [(line, "L-38, a deferred row") for line in range(1, 8)])
+
+    def test_preceding_citation_distance_ignores_link_destinations(self):
+        marker = "confirm"
+        for destination in ("(x)", "(docs/" + "x" * 60 + "/L-38)", "[" + "x" * 60 + "]"):
+            for gap, expected in ((" ", ["L-125"]), (" unrelated" * 6, [])):
+                with self.subTest(destination=destination, gap=gap):
+                    line = f"[L-125]{destination}{gap}[{marker}]"
+                    match = check_config.CONFIRM_MARKER.search(line)
+                    self.assertEqual(check_config.marker_citations(line, match), expected)
 
     def test_confirmation_preceding_lists_keep_every_visible_row(self):
         marker = "confirm"

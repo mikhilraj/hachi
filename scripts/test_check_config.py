@@ -1,7 +1,13 @@
-"""Regression tests for declaration evaluation order and collection effects."""
+"""Regression tests for configuration checks and declaration evaluation."""
 
+import copy
+import io
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from functools import cache
+from pathlib import Path
 from unittest import mock
 
 if __package__:
@@ -10,6 +16,88 @@ else:
     from tests import test_declaration_lexer as lexer
 
 check_config = lexer.check_config
+
+
+@cache
+def _library_stack():
+    stack = Path(check_config.__file__).resolve().parent.parent
+    return check_config.Context(stack / "examples/library", stack_root=stack)
+
+
+def library_context():
+    """Parse the shared stack once and isolate each test's changes to the app."""
+    ctx = copy.copy(_library_stack())
+    ctx.toml = {path: copy.deepcopy(data) if path in ctx.app_files else data
+                for path, data in ctx.toml.items()}
+    return ctx
+
+
+class ProductConfigurationTests(unittest.TestCase):
+    def test_code_guards_run_without_vocabulary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = Path(tmp) / "app", Path(tmp) / "stack"
+            registry = app / check_config.APP_ERROR_CODES_FILE
+            registry.parent.mkdir(parents=True)
+            domain_code = "FIELD_" + "REJECTED_BY_STORE"
+            registry.write_text(f'[[registry]]\ncode = "{domain_code}"\n', encoding="utf-8")
+            stack.mkdir()
+            readme = stack / "README.md"
+            readme.write_text(f"ERR_{domain_code}\n", encoding="utf-8")
+            ctx = check_config.Context(app, stack_root=stack)
+            result = check_config.check_product_words(ctx)
+            self.assertEqual(len(result.failures), 2, result.failures)
+            self.assertTrue(any("is an app registry code" in line for line in result.failures))
+            self.assertTrue(any("is not a stack rule" in line for line in result.failures))
+            readme.write_text("Use the domain error code.\n", encoding="utf-8")
+            self.assertEqual(check_config.check_product_words(ctx).failures, [])
+
+    def test_each_feature_row_needs_an_id(self):
+        ctx = library_context()
+        features = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]["features"]
+        start = len(features) + 1
+        features.extend(({"phase": 1, "name": "Unidentified feature"}, {"id": ""},
+                         {"id": "  "}, {"id": 123}, "invalid"))
+        for check in (check_config.check_manifest, check_config.check_data_refs):
+            with self.subTest(check=check.__name__):
+                failures = check(ctx).failures
+                self.assertEqual(len(failures), 5, failures)
+                for index, failure in enumerate(failures, start):
+                    self.assertIn(f"[[features]] row {index}", failure)
+                    self.assertIn("id", failure)
+
+    def test_optional_exports_must_be_boolean(self):
+        ctx = library_context()
+        modules = check_config.manifest_rows(ctx)
+        for target in ("rust-backend", "kotlin-app"):
+            module = next(row for row in modules if row["target"] == target)
+            module["exports"] = "false"
+        failures = check_config.check_manifest(ctx).failures
+        self.assertEqual(len(failures), 2, failures)
+        self.assertTrue(all("boolean" in line and "exports" in line for line in failures))
+        for module in modules:
+            if module["target"] != "rust-sdk" and "exports" in module:
+                module["exports"] = False
+        self.assertEqual(check_config.check_manifest(ctx).failures, [])
+
+    def test_plan_paths_must_already_be_canonical(self):
+        for path in ("config//a", "config/a/", "config/a ", " product/a", "product/a//b"):
+            with self.subTest(path=path):
+                canonical, problem = check_config.canonical_plan_path(path)
+                self.assertIsNone(canonical)
+                self.assertIsNotNone(problem)
+        for path in ("config/a", "product/a/b"):
+            self.assertEqual(check_config.canonical_plan_path(path), (path, None))
+
+    def test_todo_assigns_root_anchored_market_failure_to_its_step(self):
+        ctx = library_context()
+        del ctx.toml[ctx.path("product/contracts/market.toml")]["market"]["payment_rail"]
+        output = io.StringIO()
+        with mock.patch.object(check_config, "CHECKS", (check_config.check_data_refs,)), redirect_stdout(output):
+            self.assertEqual(check_config.todo_report(ctx), 1)
+        lines = output.getvalue().splitlines()
+        error = next(line for line in lines if "market.payment_rail" in line)
+        self.assertTrue(lines[lines.index(error) - 1].startswith("step 3  "), lines)
+        self.assertNotIn("other checks:", lines)
 
 
 class DeclarationEffectsTests(unittest.TestCase):
@@ -517,3 +605,76 @@ sink = Sink()
                                                               'names = ["Infinity", "NaN"]')
                         self.assertEqual([(f["kind"], f["name"]) for f in findings],
                                          [] if "=>" in binding else [("K2", "read")])
+
+
+class ContractInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.ctx = library_context()
+
+    def contract(self, name):
+        return self.ctx.toml[self.ctx.path(f"product/contracts/{name}.toml")]
+
+    def assert_problem(self, *fragments):
+        failures = check_config.check_data_refs(self.ctx).failures
+        self.assertEqual(len(failures), 1, failures)
+        for fragment in fragments:
+            self.assertIn(fragment, failures[0])
+
+    def test_registry_overlap_is_independent_of_required_codes(self):
+        rule = self.ctx.toml[self.ctx.path(check_config.STACK_ERROR_CODES_FILE)]
+        self.assertNotIn("required_registry", rule["data"])
+        self.contract("error-codes")["registry"].append(rule["registry"][0].copy())
+        self.assert_problem("error-codes.toml", rule["registry"][0]["code"], "repeats")
+
+    def test_registry_requires_every_field_on_each_product_row(self):
+        rows = self.contract("error-codes")["registry"]
+        original = rows[-1]
+        for field in ("code", "http_status", "c_status", "origin", "retired", "since", "meaning"):
+            with self.subTest(field=field):
+                rows[-1] = original.copy()
+                del rows[-1][field]
+                self.assert_problem("error-codes.toml", f"row {len(rows)}", field)
+
+    def test_registry_distinguishes_an_empty_file_from_malformed_rows(self):
+        registry = self.contract("error-codes")
+        row = registry.pop("registry")[0]
+        self.assertEqual(check_config.check_data_refs(self.ctx).failures, [])
+        registry["registry"] = ["invalid"]
+        self.assert_problem("error-codes.toml", "row 1", "table")
+        registry["registry"] = [dict(row, http_status=True, retired=0, since=False, meaning=" ")]
+        self.assert_problem("error-codes.toml", "row 1", "http_status", "retired", "since", "meaning")
+
+    def test_registry_status_depends_on_the_code_origin(self):
+        rows = self.contract("error-codes")["registry"]
+        original = rows[0]
+        for origin, status in (("server", "None"), ("both", 999), ("device", 409), ("plan", 403)):
+            with self.subTest(origin=origin, status=status):
+                rows[0] = dict(original, origin=origin, http_status=status)
+                self.assert_problem("error-codes.toml", "row 1", "http_status")
+
+    def test_inventory_requires_a_table_for_each_client_route(self):
+        paths = self.contract("wire-routes")["paths"]
+        self.assertEqual(check_config.check_data_refs(self.ctx).failures, [])
+        del paths["PATH_LOANS"]
+        self.assert_problem("wire-routes.toml", "PATH_LOANS")
+        paths["PATH_LOANS"] = "/api/v1/loans"
+        self.assert_problem("wire-routes.toml", "PATH_LOANS")
+
+    def test_active_kotlin_features_need_matching_gradle_paths(self):
+        contract = self.contract("kotlin-app-modules")
+        module = contract["feature_modules"][0]
+        for changes in (None, {"gradle_path": ":feature:unrelated"}, {"phase": 2},
+                        {"generated": False}, {"included_in_settings": False}):
+            with self.subTest(changes=changes):
+                contract["feature_modules"] = [] if changes is None else [dict(module, **changes)]
+                self.assert_problem("kotlin-app-modules.toml", ":feature:shelving")
+
+    def test_kotlin_feature_coverage_without_sdk_skips_only_surfaces_and_deferred_modules(self):
+        manifest = self.ctx.toml[self.ctx.path(check_config.MANIFEST_FILE)]
+        manifest["targets"]["active"].remove("kotlin-sdk")
+        manifest["modules"].append({"name": "later", "target": "kotlin-app", "phase": 2})
+        modules = self.contract("kotlin-app-modules")["feature_modules"]
+        del modules[0]["surfaces"]
+        self.assertEqual(check_config.check_data_refs(self.ctx).failures, [])
+        modules.clear()
+        self.assert_problem("kotlin-app-modules.toml", ":feature:shelving")
