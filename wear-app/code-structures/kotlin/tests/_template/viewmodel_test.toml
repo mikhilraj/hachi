@@ -87,9 +87,17 @@ internal class {Screen}ViewModelTest {
     @Test
     fun `given a new screen when approvals load then content follows loading`() = runTest {
         agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-        val viewModel = viewModel()
+        val release = CompletableDeferred<Unit>()
+        val delayed = object : Circulation by agent {
+            override suspend fun listApprovals() = run {
+                release.await()
+                agent.listApprovals()
+            }
+        }
+        val viewModel = viewModel(surface = delayed)
         viewModel.uiState.test {
             assertEquals({Screen}UiState.Loading, awaitItem())
+            release.complete(Unit)
             assertFalse(awaitContent { awaitItem() }.reviewed)
             cancelAndIgnoreRemainingEvents()
         }
@@ -805,7 +813,8 @@ internal class {Screen}ViewModelTest {
                 assertTrue(next != started)
                 runCurrent()
                 assertEquals({Screen}UiState.Loading, awaitItem())
-                val changed = listOf(approvals.single().copy(kind = ApprovalKind.WAIVE_FINE))
+                val update = approvals.single().copy(kind = ApprovalKind.WAIVE_FINE)
+                val changed = listOf(update)
                 agent.emitApprovals(changed)
                 nextRead.complete(Unit)
                 runCurrent()
@@ -1188,6 +1197,11 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
 import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.models.types.enums.ApprovalKind
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
@@ -1207,11 +1221,6 @@ import {project_package}.wear.feature.renewals.presentation.navigation.ARG_RENEW
 import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailUiEffect
 import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailUiEvent
 import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailUiState
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Rule
-import org.junit.Test
 
 // Proves the orchestration over the SDK and watch fakes: the review gate guards every sign-off,
 // review survives only unchanged fields in one session. Each refusal follows its error policy.
@@ -1234,15 +1243,14 @@ internal class RenewalDetailViewModelTest {
     private fun viewModel(
         session: FakeWearSession = FakeWearSession(),
         surface: Circulation = agent,
-    ) =
-        RenewalDetailViewModel(
-            agent = surface,
-            session = session,
-            mapper = mapper,
-            errorMessages = errorMessages,
-            logger = logger,
-            savedStateHandle = savedState,
-        )
+    ) = RenewalDetailViewModel(
+        agent = surface,
+        session = session,
+        mapper = mapper,
+        errorMessages = errorMessages,
+        logger = logger,
+        savedStateHandle = savedState,
+    )
 
     // An approval the screen does not show, so its arrival must not touch the shown review.
     private fun unrelatedApproval() =
@@ -1264,167 +1272,198 @@ internal class RenewalDetailViewModelTest {
     }
 
     @Test
-    fun `given a new screen when approvals load then content follows loading`() = runTest {
-        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-        val viewModel = viewModel()
-        viewModel.uiState.test {
-            assertEquals(RenewalDetailUiState.Loading, awaitItem())
-            assertFalse(awaitContent { awaitItem() }.reviewed)
-            cancelAndIgnoreRemainingEvents()
-        }
-    }
-
-    @Test
-    fun `given reviewed content when confirmed then approve once and navigate back`() = runTest {
-        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-        val viewModel = viewModel()
-        viewModel.uiState.test {
-            val displayed = awaitContent { awaitItem() }
-            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
-            val reviewed = awaitContent { awaitItem() }
-            assertTrue(reviewed.reviewed)
-            viewModel.effects.test {
-                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(reviewed))
-                assertEquals(
-                    RenewalDetailUiEffect.NavigateBack(reviewed.sessionEpoch),
-                    awaitItem(),
-                )
-                expectNoEvents()
-            }
-            cancelAndIgnoreRemainingEvents()
-        }
-        assertEquals(listOf(WearFixtures.APPROVAL_ID), agent.approveCalls)
-    }
-
-    @Test
-    fun `given unreviewed content when confirmed then make no SDK call`() = runTest {
-        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-        val viewModel = viewModel()
-        viewModel.uiState.test {
-            val current = awaitContent { awaitItem() }
-            assertFalse(current.reviewed)
-            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(current))
-            runCurrent()
-            assertTrue(agent.approveCalls.isEmpty())
-            cancelAndIgnoreRemainingEvents()
-        }
-    }
-
-    @Test
-    fun `given changed fields when an old review arrives then reject sign-off`() = runTest {
-        val original = WearFixtures.pendingApproval()
-        agent.emitApprovals(listOf(original))
-        val viewModel = viewModel()
-        viewModel.uiState.test {
-            val displayed = awaitContent { awaitItem() }
-            val late = RenewalDetailUiEvent.ReviewCompleted(displayed)
-            agent.emitApprovals(listOf(original.copy(kind = ApprovalKind.WAIVE_FINE)))
-            val changed = awaitContent { awaitItem() }
-            assertFalse(changed.reviewed)
-            viewModel.onEvent(late)
-            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(changed))
-            runCurrent()
-            assertEquals(changed, viewModel.uiState.value)
-            assertTrue(agent.approveCalls.isEmpty())
-            cancelAndIgnoreRemainingEvents()
-        }
-    }
-
-    @Test
-    fun `given a review when another approval arrives then keep the review`() = runTest {
-        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-        val viewModel = viewModel()
-        viewModel.uiState.test {
-            val displayed = awaitContent { awaitItem() }
-            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
-            assertTrue(awaitContent { awaitItem() }.reviewed)
-            agent.emitApprovals(listOf(WearFixtures.pendingApproval(), unrelatedApproval()))
-            runCurrent()
-            assertTrue((viewModel.uiState.value as RenewalDetailUiState.Content).reviewed)
-            cancelAndIgnoreRemainingEvents()
-        }
-    }
-
-    @Test
-    fun `given a review when a displayed field changes then require review again`() = runTest {
-        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-        val viewModel = viewModel()
-        viewModel.uiState.test {
-            val displayed = awaitContent { awaitItem() }
-            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
-            assertTrue(awaitContent { awaitItem() }.reviewed)
-            val changed = WearFixtures.pendingApproval().copy(kind = ApprovalKind.WAIVE_FINE)
-            agent.emitApprovals(listOf(changed))
-            val current = awaitContent { awaitItem() }
-            assertFalse(current.reviewed)
-            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(current))
-            runCurrent()
-            assertTrue(agent.approveCalls.isEmpty())
-            cancelAndIgnoreRemainingEvents()
-        }
-    }
-
-    @Test
-    fun `given a pending read when signed out then cancel it and clear the detail`() = runTest {
-        val session = FakeWearSession()
-        val blocked = CompletableDeferred<Unit>()
-        var reads = 0
-        val surface = object : Circulation by agent {
-            override suspend fun listApprovals() = run {
-                if (++reads > 1) blocked.await()
-                agent.listApprovals()
-            }
-        }
-        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-        val viewModel = viewModel(session, surface)
-        viewModel.uiState.test {
-            val displayed = awaitContent { awaitItem() }
-            agent.emitApprovals(emptyList())
-            runCurrent()
-            assertEquals(1, session.activeGuards)
-            assertEquals(displayed.copy(revalidating = true), awaitItem())
-            session.signedOut()
-            runCurrent()
-            assertEquals(RenewalDetailUiState.Loading, awaitItem())
-            assertEquals(0, session.activeGuards)
-            blocked.complete(Unit)
+    fun `given a new screen when approvals load then content follows loading`() =
+        runTest {
             agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked(displayed))
-            runCurrent()
-            assertEquals(2, reads)
-            assertEquals(RenewalDetailUiState.Loading, viewModel.uiState.value)
-            assertTrue(agent.denyCalls.isEmpty())
-            expectNoEvents()
-            cancelAndIgnoreRemainingEvents()
+            val release = CompletableDeferred<Unit>()
+            val delayed =
+                object : Circulation by agent {
+                    override suspend fun listApprovals() =
+                        run {
+                            release.await()
+                            agent.listApprovals()
+                        }
+                }
+            val viewModel = viewModel(surface = delayed)
+            viewModel.uiState.test {
+                assertEquals(RenewalDetailUiState.Loading, awaitItem())
+                release.complete(Unit)
+                assertFalse(awaitContent { awaitItem() }.reviewed)
+                cancelAndIgnoreRemainingEvents()
+            }
         }
-    }
+
+    @Test
+    fun `given reviewed content when confirmed then approve once and navigate back`() =
+        runTest {
+            agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+            val viewModel = viewModel()
+            viewModel.uiState.test {
+                val displayed = awaitContent { awaitItem() }
+                viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
+                val reviewed = awaitContent { awaitItem() }
+                assertTrue(reviewed.reviewed)
+                viewModel.effects.test {
+                    viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(reviewed))
+                    assertEquals(
+                        RenewalDetailUiEffect.NavigateBack(reviewed.sessionEpoch),
+                        awaitItem(),
+                    )
+                    expectNoEvents()
+                }
+                cancelAndIgnoreRemainingEvents()
+            }
+            assertEquals(listOf(WearFixtures.APPROVAL_ID), agent.approveCalls)
+        }
+
+    @Test
+    fun `given unreviewed content when confirmed then make no SDK call`() =
+        runTest {
+            agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+            val viewModel = viewModel()
+            viewModel.uiState.test {
+                val current = awaitContent { awaitItem() }
+                assertFalse(current.reviewed)
+                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(current))
+                runCurrent()
+                assertTrue(agent.approveCalls.isEmpty())
+                cancelAndIgnoreRemainingEvents()
+            }
+        }
+
+    @Test
+    fun `given changed fields when an old review arrives then reject sign-off`() =
+        runTest {
+            val original = WearFixtures.pendingApproval()
+            agent.emitApprovals(listOf(original))
+            val viewModel = viewModel()
+            viewModel.uiState.test {
+                val displayed = awaitContent { awaitItem() }
+                val late = RenewalDetailUiEvent.ReviewCompleted(displayed)
+                agent.emitApprovals(listOf(original.copy(kind = ApprovalKind.WAIVE_FINE)))
+                val changed = awaitContent { awaitItem() }
+                assertFalse(changed.reviewed)
+                viewModel.onEvent(late)
+                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(changed))
+                runCurrent()
+                assertEquals(changed, viewModel.uiState.value)
+                assertTrue(agent.approveCalls.isEmpty())
+                cancelAndIgnoreRemainingEvents()
+            }
+        }
+
+    @Test
+    fun `given a review when another approval arrives then keep the review`() =
+        runTest {
+            agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+            val viewModel = viewModel()
+            viewModel.uiState.test {
+                val displayed = awaitContent { awaitItem() }
+                viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
+                assertTrue(awaitContent { awaitItem() }.reviewed)
+                agent.emitApprovals(listOf(WearFixtures.pendingApproval(), unrelatedApproval()))
+                runCurrent()
+                assertTrue((viewModel.uiState.value as RenewalDetailUiState.Content).reviewed)
+                cancelAndIgnoreRemainingEvents()
+            }
+        }
+
+    @Test
+    fun `given a review when a displayed field changes then require review again`() =
+        runTest {
+            agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+            val viewModel = viewModel()
+            viewModel.uiState.test {
+                val displayed = awaitContent { awaitItem() }
+                viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
+                assertTrue(awaitContent { awaitItem() }.reviewed)
+                val changed = WearFixtures.pendingApproval().copy(kind = ApprovalKind.WAIVE_FINE)
+                agent.emitApprovals(listOf(changed))
+                val current = awaitContent { awaitItem() }
+                assertFalse(current.reviewed)
+                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(current))
+                runCurrent()
+                assertTrue(agent.approveCalls.isEmpty())
+                cancelAndIgnoreRemainingEvents()
+            }
+        }
+
+    @Test
+    fun `given a pending read when signed out then cancel it and clear the detail`() =
+        runTest {
+            val session = FakeWearSession()
+            val blocked = CompletableDeferred<Unit>()
+            var reads = 0
+            val surface =
+                object : Circulation by agent {
+                    override suspend fun listApprovals() =
+                        run {
+                            if (++reads > 1) blocked.await()
+                            agent.listApprovals()
+                        }
+                }
+            agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+            val viewModel = viewModel(session, surface)
+            viewModel.uiState.test {
+                val displayed = awaitContent { awaitItem() }
+                agent.emitApprovals(emptyList())
+                runCurrent()
+                assertEquals(1, session.activeGuards)
+                assertEquals(displayed.copy(revalidating = true), awaitItem())
+                session.signedOut()
+                runCurrent()
+                assertEquals(RenewalDetailUiState.Loading, awaitItem())
+                assertEquals(0, session.activeGuards)
+                blocked.complete(Unit)
+                agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+                viewModel.onEvent(RenewalDetailUiEvent.DenyClicked(displayed))
+                runCurrent()
+                assertEquals(2, reads)
+                assertEquals(RenewalDetailUiState.Loading, viewModel.uiState.value)
+                assertTrue(agent.denyCalls.isEmpty())
+                expectNoEvents()
+                cancelAndIgnoreRemainingEvents()
+            }
+        }
 
     private enum class Refresh {
-        CHANGED, REMOVED, IDENTICAL, UNRELATED, FAILED, PAUSED, ADMISSION_FAILED
+        CHANGED,
+        REMOVED,
+        IDENTICAL,
+        UNRELATED,
+        FAILED,
+        PAUSED,
+        ADMISSION_FAILED,
     }
 
-    private fun checkPendingRefresh(refresh: Refresh, approve: Boolean) = runTest {
+    private fun checkPendingRefresh(
+        refresh: Refresh,
+        approve: Boolean,
+    ) = runTest {
         val paused = refresh == Refresh.PAUSED || refresh == Refresh.ADMISSION_FAILED
         val admit = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         var admissions = 0
         var reads = 0
-        val session = FakeWearSession {
-            admissions++
-            // Only the decision between the initial read and the refresh waits here.
-            if (paused && admissions == 2) admit.await()
-        }
+        val session =
+            FakeWearSession {
+                admissions++
+                // Only the decision between the initial read and the refresh waits here.
+                if (paused && admissions == 2) admit.await()
+            }
         val original = WearFixtures.pendingApproval()
         agent.emitApprovals(listOf(original))
         // Start the signal flow at Loading so even an identical answer gets a new signal.
         val signals = FakeCirculation()
-        val surface = object : Circulation by agent {
-            override val pendingApprovals = signals.pendingApprovals
+        val surface =
+            object : Circulation by agent {
+                override val pendingApprovals = signals.pendingApprovals
 
-            override suspend fun listApprovals() = agent.listApprovals().also {
-                if (++reads > 1) release.await()
+                override suspend fun listApprovals() =
+                    agent.listApprovals().also {
+                        if (++reads > 1) release.await()
+                    }
             }
-        }
         val viewModel = viewModel(session, surface)
         viewModel.uiState.test {
             val first = awaitContent { awaitItem() }
@@ -1434,11 +1473,12 @@ internal class RenewalDetailViewModelTest {
             assertFalse(first.submitting)
             assertFalse(first.revalidating)
             assertEquals(first.copy(reviewed = true), reviewed)
-            val decision = if (approve) {
-                RenewalDetailUiEvent.HoldConfirmed(reviewed)
-            } else {
-                RenewalDetailUiEvent.DenyClicked(reviewed)
-            }
+            val decision =
+                if (approve) {
+                    RenewalDetailUiEvent.HoldConfirmed(reviewed)
+                } else {
+                    RenewalDetailUiEvent.DenyClicked(reviewed)
+                }
 
             if (paused) {
                 viewModel.onEvent(decision)
@@ -1455,13 +1495,14 @@ internal class RenewalDetailViewModelTest {
                 assertEquals(2, reads)
                 assertEquals(1, session.activeGuards)
             }
-            val records = when (refresh) {
-                Refresh.CHANGED, Refresh.PAUSED, Refresh.ADMISSION_FAILED ->
-                    listOf(original.copy(kind = ApprovalKind.WAIVE_FINE))
-                Refresh.REMOVED -> emptyList()
-                Refresh.UNRELATED -> listOf(original, unrelatedApproval())
-                Refresh.IDENTICAL, Refresh.FAILED -> listOf(original)
-            }
+            val records =
+                when (refresh) {
+                    Refresh.CHANGED, Refresh.PAUSED, Refresh.ADMISSION_FAILED ->
+                        listOf(original.copy(kind = ApprovalKind.WAIVE_FINE))
+                    Refresh.REMOVED -> emptyList()
+                    Refresh.UNRELATED -> listOf(original, unrelatedApproval())
+                    Refresh.IDENTICAL, Refresh.FAILED -> listOf(original)
+                }
             agent.emitApprovals(records)
             if (refresh == Refresh.FAILED) agent.failNextWithUnavailable(ErrorCodes.OFFLINE)
             signals.emitApprovals(records)
@@ -1601,29 +1642,30 @@ internal class RenewalDetailViewModelTest {
         checkPendingRefresh(Refresh.ADMISSION_FAILED, approve = false)
 
     @Test
-    fun `given current content when admission fails then show one message`() = runTest {
-        val session = FakeWearSession()
-        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-        val viewModel = viewModel(session)
-        viewModel.uiState.test {
-            val current = awaitContent { awaitItem() }
-            viewModel.effects.test {
-                session.failNextAdmission = true
-                viewModel.onEvent(RenewalDetailUiEvent.DenyClicked(current))
-                runCurrent()
-                val message = errorMessages.map(ErrorCodes.INTERNAL)
-                assertEquals(
-                    RenewalDetailUiEffect.ShowMessage(message, current.sessionEpoch),
-                    awaitItem(),
-                )
-                expectNoEvents()
+    fun `given current content when admission fails then show one message`() =
+        runTest {
+            val session = FakeWearSession()
+            agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+            val viewModel = viewModel(session)
+            viewModel.uiState.test {
+                val current = awaitContent { awaitItem() }
+                viewModel.effects.test {
+                    session.failNextAdmission = true
+                    viewModel.onEvent(RenewalDetailUiEvent.DenyClicked(current))
+                    runCurrent()
+                    val message = errorMessages.map(ErrorCodes.INTERNAL)
+                    assertEquals(
+                        RenewalDetailUiEffect.ShowMessage(message, current.sessionEpoch),
+                        awaitItem(),
+                    )
+                    expectNoEvents()
+                }
+                assertEquals(current, viewModel.uiState.value)
+                assertTrue(agent.denyCalls.isEmpty())
+                assertEquals(0, session.activeGuards)
+                cancelAndIgnoreRemainingEvents()
             }
-            assertEquals(current, viewModel.uiState.value)
-            assertTrue(agent.denyCalls.isEmpty())
-            assertEquals(0, session.activeGuards)
-            cancelAndIgnoreRemainingEvents()
         }
-    }
 
     private enum class Replacement { ABSENT, IDENTICAL, CHANGED }
 
@@ -1643,16 +1685,18 @@ internal class RenewalDetailViewModelTest {
         val signals = FakeCirculation()
         signals.emitApprovals(listOf(original))
         agent.emitApprovals(listOf(original))
-        val surface = object : Circulation by agent {
-            override val pendingApprovals = signals.pendingApprovals
+        val surface =
+            object : Circulation by agent {
+                override val pendingApprovals = signals.pendingApprovals
 
-            override suspend fun listApprovals() = run {
-                reads++
-                if (session.featureEpoch() != started) release.await()
-                if (reads == 3) lateRead.await()
-                agent.listApprovals()
+                override suspend fun listApprovals() =
+                    run {
+                        reads++
+                        if (session.featureEpoch() != started) release.await()
+                        if (reads == 3) lateRead.await()
+                        agent.listApprovals()
+                    }
             }
-        }
         val viewModel = viewModel(session, surface)
         viewModel.uiState.test {
             val first = awaitContent { awaitItem() }
@@ -1688,11 +1732,12 @@ internal class RenewalDetailViewModelTest {
 
             rejectOldEvents()
             assertEquals(RenewalDetailUiState.Loading, viewModel.uiState.value)
-            val records = when (replacement) {
-                Replacement.ABSENT -> emptyList()
-                Replacement.IDENTICAL -> listOf(original)
-                Replacement.CHANGED -> listOf(original.copy(kind = ApprovalKind.WAIVE_FINE))
-            }
+            val records =
+                when (replacement) {
+                    Replacement.ABSENT -> emptyList()
+                    Replacement.IDENTICAL -> listOf(original)
+                    Replacement.CHANGED -> listOf(original.copy(kind = ApprovalKind.WAIVE_FINE))
+                }
             agent.emitApprovals(records)
             release.complete(Unit)
             runCurrent()
@@ -1738,17 +1783,18 @@ internal class RenewalDetailViewModelTest {
             assertEquals(reads, admissions)
             assertTrue(agent.approveCalls.isEmpty())
 
-            val fresh = if (approve) {
-                viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(current))
-                val ready = awaitContent { awaitItem() }
-                assertEquals(current.copy(reviewed = true), ready)
-                deliverLateEmission(ready)
-                rejectOldEvents()
-                RenewalDetailUiEvent.HoldConfirmed(ready)
-            } else {
-                deliverLateEmission(current)
-                RenewalDetailUiEvent.DenyClicked(current)
-            }
+            val fresh =
+                if (approve) {
+                    viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(current))
+                    val ready = awaitContent { awaitItem() }
+                    assertEquals(current.copy(reviewed = true), ready)
+                    deliverLateEmission(ready)
+                    rejectOldEvents()
+                    RenewalDetailUiEvent.HoldConfirmed(ready)
+                } else {
+                    deliverLateEmission(current)
+                    RenewalDetailUiEvent.DenyClicked(current)
+                }
             viewModel.effects.test {
                 expectNoEvents()
                 viewModel.onEvent(fresh)
@@ -1781,69 +1827,71 @@ internal class RenewalDetailViewModelTest {
     fun `given changed fields when the session changes then review only the new fields`() =
         checkReplacementReview(Replacement.CHANGED)
 
-    private fun checkStaleDecision(approve: Boolean) = runTest {
-        var admissions = 0
-        val session = FakeWearSession { admissions++ }
-        val original = WearFixtures.pendingApproval()
-        agent.emitApprovals(listOf(original))
-        val viewModel = viewModel(session)
-        viewModel.uiState.test {
-            suspend fun awaitDisplayed(): RenewalDetailUiState.Content {
-                val content = awaitContent { awaitItem() }
-                assertFalse(content.reviewed)
-                if (!approve) return content
-                viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(content))
-                val reviewed = awaitContent { awaitItem() }
-                assertTrue(reviewed.reviewed)
-                assertTrue(reviewed.hasSameReviewTarget(content))
-                return reviewed
-            }
-
-            val first = awaitDisplayed()
-            val stale = if (approve) {
-                RenewalDetailUiEvent.HoldConfirmed(first)
-            } else {
-                RenewalDetailUiEvent.DenyClicked(first)
-            }
-            agent.emitApprovals(listOf(original.copy(kind = ApprovalKind.WAIVE_FINE)))
-            val changed = awaitDisplayed()
-            val readAdmissions = admissions
-            assertEquals(first.approvalId, changed.approvalId)
-            assertFalse(first.lines == changed.lines)
-            assertEquals(changed, viewModel.uiState.value)
-
-            viewModel.effects.test {
-                viewModel.onEvent(stale)
-                runCurrent()
-                expectNoEvents()
-                assertEquals(readAdmissions, admissions)
-                assertTrue(agent.approveCalls.isEmpty())
-                assertTrue(agent.denyCalls.isEmpty())
-                assertTrue(logger.lines.none { it.event == LogEvents.APPROVAL_DECISION_FAILED })
-                assertEquals(changed, viewModel.uiState.value)
-                assertFalse(changed.submitting)
-
-                if (approve) {
-                    viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(changed))
-                } else {
-                    viewModel.onEvent(RenewalDetailUiEvent.DenyClicked(changed))
+    private fun checkStaleDecision(approve: Boolean) =
+        runTest {
+            var admissions = 0
+            val session = FakeWearSession { admissions++ }
+            val original = WearFixtures.pendingApproval()
+            agent.emitApprovals(listOf(original))
+            val viewModel = viewModel(session)
+            viewModel.uiState.test {
+                suspend fun awaitDisplayed(): RenewalDetailUiState.Content {
+                    val content = awaitContent { awaitItem() }
+                    assertFalse(content.reviewed)
+                    if (!approve) return content
+                    viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(content))
+                    val reviewed = awaitContent { awaitItem() }
+                    assertTrue(reviewed.reviewed)
+                    assertTrue(reviewed.hasSameReviewTarget(content))
+                    return reviewed
                 }
-                assertEquals(
-                    RenewalDetailUiEffect.NavigateBack(changed.sessionEpoch),
-                    awaitItem(),
-                )
-                runCurrent()
-                expectNoEvents()
+
+                val first = awaitDisplayed()
+                val stale =
+                    if (approve) {
+                        RenewalDetailUiEvent.HoldConfirmed(first)
+                    } else {
+                        RenewalDetailUiEvent.DenyClicked(first)
+                    }
+                agent.emitApprovals(listOf(original.copy(kind = ApprovalKind.WAIVE_FINE)))
+                val changed = awaitDisplayed()
+                val readAdmissions = admissions
+                assertEquals(first.approvalId, changed.approvalId)
+                assertFalse(first.lines == changed.lines)
+                assertEquals(changed, viewModel.uiState.value)
+
+                viewModel.effects.test {
+                    viewModel.onEvent(stale)
+                    runCurrent()
+                    expectNoEvents()
+                    assertEquals(readAdmissions, admissions)
+                    assertTrue(agent.approveCalls.isEmpty())
+                    assertTrue(agent.denyCalls.isEmpty())
+                    assertTrue(logger.lines.none { it.event == LogEvents.APPROVAL_DECISION_FAILED })
+                    assertEquals(changed, viewModel.uiState.value)
+                    assertFalse(changed.submitting)
+
+                    if (approve) {
+                        viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(changed))
+                    } else {
+                        viewModel.onEvent(RenewalDetailUiEvent.DenyClicked(changed))
+                    }
+                    assertEquals(
+                        RenewalDetailUiEffect.NavigateBack(changed.sessionEpoch),
+                        awaitItem(),
+                    )
+                    runCurrent()
+                    expectNoEvents()
+                }
+                val expected = listOf(WearFixtures.APPROVAL_ID)
+                assertEquals(if (approve) expected else emptyList(), agent.approveCalls)
+                assertEquals(if (approve) emptyList() else expected, agent.denyCalls)
+                // One decision and the guarded read triggered by its removal.
+                assertEquals(readAdmissions + 2, admissions)
+                assertEquals(0, session.activeGuards)
+                cancelAndIgnoreRemainingEvents()
             }
-            val expected = listOf(WearFixtures.APPROVAL_ID)
-            assertEquals(if (approve) expected else emptyList(), agent.approveCalls)
-            assertEquals(if (approve) emptyList() else expected, agent.denyCalls)
-            // One decision and the guarded read triggered by its removal.
-            assertEquals(readAdmissions + 2, admissions)
-            assertEquals(0, session.activeGuards)
-            cancelAndIgnoreRemainingEvents()
         }
-    }
 
     @Test
     fun `given changed fields when an old denial arrives then only a fresh denial runs`() =
@@ -1855,17 +1903,21 @@ internal class RenewalDetailViewModelTest {
 
     private enum class Update { CHANGED, REVIEWED_AGAIN, REMOVED, RESTORED, UNCHANGED }
 
-    private fun checkAdmission(update: Update, approve: Boolean = true) = runTest {
+    private fun checkAdmission(
+        update: Update,
+        approve: Boolean = true,
+    ) = runTest {
         val waiting = CompletableDeferred<Unit>()
         val admit = CompletableDeferred<Unit>()
         var pauseNext = false
-        val session = FakeWearSession {
-            if (pauseNext) {
-                pauseNext = false
-                waiting.complete(Unit)
-                admit.await()
+        val session =
+            FakeWearSession {
+                if (pauseNext) {
+                    pauseNext = false
+                    waiting.complete(Unit)
+                    admit.await()
+                }
             }
-        }
         val original = WearFixtures.pendingApproval()
         agent.emitApprovals(listOf(original))
         val viewModel = viewModel(session)
@@ -1971,7 +2023,11 @@ internal class RenewalDetailViewModelTest {
 
     private enum class Reply { SUCCESS, RETRYABLE, PERMANENT }
 
-    private fun checkDecisionResult(approve: Boolean, reply: Reply, replace: Boolean) = runTest {
+    private fun checkDecisionResult(
+        approve: Boolean,
+        reply: Reply,
+        replace: Boolean,
+    ) = runTest {
         val session = FakeWearSession()
         val started = checkNotNull(session.featureEpoch())
         val release = CompletableDeferred<Unit>()
@@ -1986,27 +2042,30 @@ internal class RenewalDetailViewModelTest {
             Reply.PERMANENT -> decisions.failNextWithNotFound(ErrorCodes.RENEWAL_REQUEST_NOT_FOUND)
         }
         val nextRead = CompletableDeferred<Unit>()
-        val surface = object : Circulation by agent {
-            override suspend fun listApprovals() = run {
-                if (session.featureEpoch() != started) nextRead.await()
-                agent.listApprovals()
+        val surface =
+            object : Circulation by agent {
+                override suspend fun listApprovals() =
+                    run {
+                        if (session.featureEpoch() != started) nextRead.await()
+                        agent.listApprovals()
+                    }
+
+                override suspend fun approveStep(approvalId: ApprovalId) =
+                    decisions.approveStep(approvalId).also { release.await() }
+
+                override suspend fun denyStep(approvalId: ApprovalId) =
+                    decisions.denyStep(approvalId).also { release.await() }
             }
-
-            override suspend fun approveStep(approvalId: ApprovalId) =
-                decisions.approveStep(approvalId).also { release.await() }
-
-            override suspend fun denyStep(approvalId: ApprovalId) =
-                decisions.denyStep(approvalId).also { release.await() }
-        }
         val viewModel = viewModel(session, surface)
         viewModel.uiState.test {
             val displayed = awaitContent { awaitItem() }
-            val ready = if (approve) {
-                viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
-                awaitContent { awaitItem() }
-            } else {
-                displayed
-            }
+            val ready =
+                if (approve) {
+                    viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
+                    awaitContent { awaitItem() }
+                } else {
+                    displayed
+                }
             assertEquals(approve, ready.reviewed)
             assertFalse(ready.submitting)
             if (approve) {
@@ -2020,26 +2079,33 @@ internal class RenewalDetailViewModelTest {
             assertEquals(if (approve) expected else emptyList(), decisions.approveCalls)
             assertEquals(if (approve) emptyList() else expected, decisions.denyCalls)
             assertEquals(1, session.activeGuards)
-            val settled = if (replace) {
-                session.signedOut()
-                session.signedIn()
-                val next = checkNotNull(session.featureEpoch())
-                assertTrue(next != started)
-                runCurrent()
-                assertEquals(RenewalDetailUiState.Loading, awaitItem())
-                val changed = listOf(approvals.single().copy(kind = ApprovalKind.WAIVE_FINE))
-                agent.emitApprovals(changed)
-                nextRead.complete(Unit)
-                runCurrent()
-                val replacement = awaitContent { awaitItem() }
-                val fresh = mapper.toState(Loadable.Loaded(changed), WearFixtures.APPROVAL_ID, next)
-                assertEquals(fresh, replacement.copy(submitting = false))
-                assertTrue(replacement.submitting)
-                assertFalse(replacement.reviewed)
-                replacement.copy(submitting = false)
-            } else {
-                ready
-            }
+            val settled =
+                if (replace) {
+                    session.signedOut()
+                    session.signedIn()
+                    val next = checkNotNull(session.featureEpoch())
+                    assertTrue(next != started)
+                    runCurrent()
+                    assertEquals(RenewalDetailUiState.Loading, awaitItem())
+                    val update = approvals.single().copy(kind = ApprovalKind.WAIVE_FINE)
+                    val changed = listOf(update)
+                    agent.emitApprovals(changed)
+                    nextRead.complete(Unit)
+                    runCurrent()
+                    val replacement = awaitContent { awaitItem() }
+                    val fresh =
+                        mapper.toState(
+                            Loadable.Loaded(changed),
+                            WearFixtures.APPROVAL_ID,
+                            next,
+                        )
+                    assertEquals(fresh, replacement.copy(submitting = false))
+                    assertTrue(replacement.submitting)
+                    assertFalse(replacement.reviewed)
+                    replacement.copy(submitting = false)
+                } else {
+                    ready
+                }
             viewModel.effects.test {
                 expectNoEvents()
                 release.complete(Unit)
@@ -2132,69 +2198,72 @@ internal class RenewalDetailViewModelTest {
         checkDecisionResult(approve = false, reply = Reply.PERMANENT, replace = false)
 
     @Test
-    fun `given a review when offline then keep content and show one message`() = runTest {
-        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-        val viewModel = viewModel()
-        viewModel.uiState.test {
-            val displayed = awaitContent { awaitItem() }
-            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
-            val reviewed = awaitContent { awaitItem() }
-            assertTrue(reviewed.reviewed)
-            agent.failNextWithUnavailable(ErrorCodes.OFFLINE)
-            viewModel.effects.test {
-                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(reviewed))
-                assertEquals(
-                    RenewalDetailUiEffect.ShowMessage(
-                        errorMessages.map(ErrorCodes.OFFLINE),
-                        reviewed.sessionEpoch,
-                    ),
-                    awaitItem(),
-                )
-                runCurrent()
-                expectNoEvents()
+    fun `given a review when offline then keep content and show one message`() =
+        runTest {
+            agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+            val viewModel = viewModel()
+            viewModel.uiState.test {
+                val displayed = awaitContent { awaitItem() }
+                viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
+                val reviewed = awaitContent { awaitItem() }
+                assertTrue(reviewed.reviewed)
+                agent.failNextWithUnavailable(ErrorCodes.OFFLINE)
+                viewModel.effects.test {
+                    viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(reviewed))
+                    assertEquals(
+                        RenewalDetailUiEffect.ShowMessage(
+                            errorMessages.map(ErrorCodes.OFFLINE),
+                            reviewed.sessionEpoch,
+                        ),
+                        awaitItem(),
+                    )
+                    runCurrent()
+                    expectNoEvents()
+                }
+                assertEquals(reviewed, viewModel.uiState.value)
+                cancelAndIgnoreRemainingEvents()
             }
-            assertEquals(reviewed, viewModel.uiState.value)
-            cancelAndIgnoreRemainingEvents()
+            assertEquals(listOf(WearFixtures.APPROVAL_ID), agent.approveCalls)
+            assertEquals(1, logger.lines.count { it.event == LogEvents.APPROVAL_DECISION_FAILED })
         }
-        assertEquals(listOf(WearFixtures.APPROVAL_ID), agent.approveCalls)
-        assertEquals(1, logger.lines.count { it.event == LogEvents.APPROVAL_DECISION_FAILED })
-    }
 
     @Test
-    fun `given a review when refused permanently then fail without retry`() = runTest {
-        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-        val viewModel = viewModel()
-        viewModel.uiState.test {
-            val displayed = awaitContent { awaitItem() }
-            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
-            val reviewed = awaitContent { awaitItem() }
-            assertTrue(reviewed.reviewed)
-            agent.failNextWithNotFound(ErrorCodes.RENEWAL_REQUEST_NOT_FOUND)
-            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(reviewed))
-            var state = awaitItem()
-            while (state is RenewalDetailUiState.Content) state = awaitItem()
-            assertFalse((state as RenewalDetailUiState.Failed).retryable)
-            cancelAndIgnoreRemainingEvents()
+    fun `given a review when refused permanently then fail without retry`() =
+        runTest {
+            agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+            val viewModel = viewModel()
+            viewModel.uiState.test {
+                val displayed = awaitContent { awaitItem() }
+                viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
+                val reviewed = awaitContent { awaitItem() }
+                assertTrue(reviewed.reviewed)
+                agent.failNextWithNotFound(ErrorCodes.RENEWAL_REQUEST_NOT_FOUND)
+                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed(reviewed))
+                var state = awaitItem()
+                while (state is RenewalDetailUiState.Content) state = awaitItem()
+                assertFalse((state as RenewalDetailUiState.Failed).retryable)
+                cancelAndIgnoreRemainingEvents()
+            }
         }
-    }
 
     @Test
-    fun `given no subscribers when sharing stops then discard the old review`() = runTest {
-        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-        val viewModel = viewModel()
-        viewModel.uiState.test {
-            val displayed = awaitContent { awaitItem() }
-            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
-            assertTrue(awaitContent { awaitItem() }.reviewed)
-            cancelAndIgnoreRemainingEvents()
+    fun `given no subscribers when sharing stops then discard the old review`() =
+        runTest {
+            agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+            val viewModel = viewModel()
+            viewModel.uiState.test {
+                val displayed = awaitContent { awaitItem() }
+                viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted(displayed))
+                assertTrue(awaitContent { awaitItem() }.reviewed)
+                cancelAndIgnoreRemainingEvents()
+            }
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertEquals(RenewalDetailUiState.Loading, viewModel.uiState.value)
+            viewModel.uiState.test {
+                assertFalse(awaitContent { awaitItem() }.reviewed)
+                cancelAndIgnoreRemainingEvents()
+            }
         }
-        advanceTimeBy(5_000)
-        runCurrent()
-        assertEquals(RenewalDetailUiState.Loading, viewModel.uiState.value)
-        viewModel.uiState.test {
-            assertFalse(awaitContent { awaitItem() }.reviewed)
-            cancelAndIgnoreRemainingEvents()
-        }
-    }
 }
 """

@@ -84,8 +84,9 @@ internal class WearSnapshotWriter @Inject constructor(
     /** Highest committed sequence, protected by writeLock. */
     private var committedRead = 0L
 
-    /** Session checks, feature calls, status, Stop and flushes share one withdrawn grant per epoch. */
+    /** All guarded calls in one epoch share a withdrawn grant. */
     private var guardedEpoch = -1L
+    /** Number of calls still holding the guard in this epoch. */
     private var outstanding = 0
 
     suspend fun flush(deferred: Boolean = false): FlushResult =
@@ -144,6 +145,7 @@ internal class WearSnapshotWriter @Inject constructor(
         }
     }
 
+    /** Retry an unavailable guard only while the same epoch owns this read. */
     private suspend fun flush(started: Long, deferred: Boolean): FlushResult =
         withSnapshotGuard(started) { flushGuarded(started, deferred) }
             ?: if (epoch.get() == started) FlushResult.RETRY else FlushResult.DONE
@@ -287,7 +289,7 @@ internal class WearSnapshotWriter @Inject constructor(
             false
         }
 
-    /** Recover directly from a missing grant or either clear file, without recreating intent. */
+    /** Recover from a missing grant or either clear file without recreating intent. */
     private suspend fun recoverLocked() {
         if (!store.beginRecovery()) return
         // Pending reads already yield EMPTY. Recovery must preserve any live guard.
@@ -353,8 +355,61 @@ internal class WearSnapshotFlushWorker(
     }
 }
 
-/** Production shares the activity start. Tests read only the fake state. */
+/**
+ * Purpose: Separates local snapshot recovery from SDK readiness. A clear-only worker needs
+ * storage alone and can finish without opening the account. An ordinary worker requests
+ * readiness through this port only after recovery succeeds. Keeping startup behind one
+ * suspending function lets the activity and worker share their initialization attempt and
+ * allows tests to publish a readiness result without creating a real SDK session.
+ *
+ * Contract:
+ * - `awaitReady` suspends until ordinary work can proceed or startup fails.
+ *
+ * Implementations:
+ * - SdkModule delegates to WearSdkStarter, while TestSdkModule supplies a scripted result.
+ *
+ * Threading: The worker calls this from its coroutine without blocking the main thread.
+ *
+ * Generics: None
+ *
+ * Created_on: 17th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
 internal fun interface WearWorkerStartup {
+    /**
+     * Purpose: Waits for the first conclusive startup result before a worker reads approvals.
+     * The worker performs pending cleanup first, so an unsuccessful start cannot leave an
+     * old snapshot visible. Production joins the activity’s existing attempt when one is in
+     * progress. A test may delay this boundary to verify that no surface call starts early.
+     *
+     * Parameters:
+     * - None. The implementation owns the process startup state.
+     *
+     * Returns: True when the SDK is ready for an approvals read.
+     *
+     * State Changes: May start the SDK once without modifying the snapshot.
+     *
+     * Threading: Suspends in the calling worker coroutine during startup.
+     *
+     * Errors: A failed start returns false and worker cancellation propagates.
+     *
+     * Generics: None
+     *
+     * Created_on: 17th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
     suspend fun awaitReady(): Boolean
 }
 
@@ -690,20 +745,21 @@ Related_tickets: N/A
 package {project_package}.wear.app.snapshot
 
 import android.content.Context
-import androidx.work.await
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.await
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -722,7 +778,6 @@ import {project_package}.wear.core.data.snapshot.WearSnapshot
 import {project_package}.wear.core.data.snapshot.WearSnapshotStore
 import {project_package}.wear.tile.service.requestWearTileUpdate
 import java.io.IOException
-import kotlin.time.Duration.Companion.seconds
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
@@ -881,8 +936,10 @@ internal class WearSnapshotWriter
         /** Highest committed sequence, protected by writeLock. */
         private var committedRead = 0L
 
-        /** Session checks, feature calls, status, Stop and flushes share one withdrawn grant per epoch. */
+        /** All guarded calls in one epoch share a withdrawn grant. */
         private var guardedEpoch = -1L
+
+        /** Number of calls still holding the guard in this epoch. */
         private var outstanding = 0
 
         /**
@@ -920,10 +977,40 @@ internal class WearSnapshotWriter
          * Related_tickets: N/A
          */
 
-        suspend fun flush(deferred: Boolean = false): FlushResult =
-            flush(epoch.get(), deferred)
+        suspend fun flush(deferred: Boolean = false): FlushResult = flush(epoch.get(), deferred)
 
-        /** No SDK dispatch until the cache is safe across process loss. */
+        /**
+         * Purpose: Protects a suspending SDK call that might discover lost authentication.
+         * Admission recovers pending cleanup and withdraws the durable grant before dispatch.
+         * Concurrent calls from one epoch share that withdrawal. The final caller may restore
+         * the grant only for the same epoch, so an old return cannot reopen a signed-out
+         * snapshot or release a newer guard.
+         *
+         * Parameters:
+         * - `started`: expected snapshot epoch, defaulting to the current epoch
+         * - `call`: work that handles any expiry before returning its value
+         *
+         * Returns: The result on successful release, otherwise null.
+         *
+         * State Changes: Updates the outstanding count and manages cold access for this epoch.
+         *
+         * Threading: The writer mutex covers admission and release, leaving the call free to
+         * suspend.
+         *
+         * Errors: Admission failures are logged. Cancellation still runs the release path.
+         *
+         * Generics: T is the non-null result of the guarded operation.
+         *
+         * Created_on: 17th-Dec-2026
+         * Created_by: Rusty
+         * Updated_on: N/A
+         * Updated_by: N/A
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Android Platform Lead
+         * Related_tickets: N/A
+         */
+
         internal suspend fun <T : Any> withSnapshotGuard(
             started: Long = epoch.get(),
             call: suspend () -> T,
@@ -947,16 +1034,18 @@ internal class WearSnapshotWriter
                 return null
             }
             val released: Boolean
-            val result = try {
-                currentCoroutineContext().ensureActive()
-                if (epoch.get() != started) return null
-                // Handle expiry inside the call, before finally can restore cold access.
-                call()
-            } finally {
-                released = withContext(NonCancellable) {
-                    writeLock.withLock { releaseLocked(started) }
+            val result =
+                try {
+                    currentCoroutineContext().ensureActive()
+                    if (epoch.get() != started) return null
+                    // Handle expiry inside the call, before finally can restore cold access.
+                    call()
+                } finally {
+                    released =
+                        withContext(NonCancellable) {
+                            writeLock.withLock { releaseLocked(started) }
+                        }
                 }
-            }
             return result.takeIf { released }
         }
 
@@ -976,54 +1065,65 @@ internal class WearSnapshotWriter
             }
         }
 
-        private suspend fun flush(started: Long, deferred: Boolean): FlushResult =
+        /** Retry an unavailable guard only while the same epoch owns this read. */
+        private suspend fun flush(
+            started: Long,
+            deferred: Boolean,
+        ): FlushResult =
             withSnapshotGuard(started) { flushGuarded(started, deferred) }
                 ?: if (epoch.get() == started) FlushResult.RETRY else FlushResult.DONE
 
         /** Only a newer successful commit can supersede a read in the same epoch. */
-        private suspend fun flushGuarded(started: Long, deferred: Boolean): FlushResult {
+        private suspend fun flushGuarded(
+            started: Long,
+            deferred: Boolean,
+        ): FlushResult {
             val sequence = readSequence.incrementAndGet()
-            val approvals = when (val read = circulation.get().listApprovals()) {
-                is Outcome.Ok -> read.value
-                is Outcome.Err -> {
-                    logger.warn(
-                        LogEvents.SNAPSHOT_WRITE_FAILED,
-                        WearLogField.ErrorCode(read.error.code),
-                    )
-                    if (read.error is SdkError.Unauthenticated) {
-                        val reset = session.get().expireSnapshot(started, deferred)
-                            ?: return FlushResult.DONE
-                        if (deferred && !withContext(NonCancellable) { reset.await() }) {
-                            return FlushResult.RETRY
+            val approvals =
+                when (val read = circulation.get().listApprovals()) {
+                    is Outcome.Ok -> read.value
+                    is Outcome.Err -> {
+                        logger.warn(
+                            LogEvents.SNAPSHOT_WRITE_FAILED,
+                            WearLogField.ErrorCode(read.error.code),
+                        )
+                        if (read.error is SdkError.Unauthenticated) {
+                            val reset =
+                                session.get().expireSnapshot(started, deferred)
+                                    ?: return FlushResult.DONE
+                            if (deferred && !withContext(NonCancellable) { reset.await() }) {
+                                return FlushResult.RETRY
+                            }
+                            return FlushResult.FAILED
                         }
-                        return FlushResult.FAILED
+                        return if (read.error.retryable) FlushResult.RETRY else FlushResult.FAILED
                     }
-                    return if (read.error.retryable) FlushResult.RETRY else FlushResult.FAILED
                 }
-            }
-            val snapshot = WearSnapshot(
-                generatedAt = clock.now(),
-                signedIn = true,
-                needsYou = approvals.size,
-                waiting = 0,
-                nextDueAt = null,
-                topLoanId = null,
-                topStatus = null,
-            )
+            val snapshot =
+                WearSnapshot(
+                    generatedAt = clock.now(),
+                    signedIn = true,
+                    needsYou = approvals.size,
+                    waiting = 0,
+                    nextDueAt = null,
+                    topLoanId = null,
+                    topStatus = null,
+                )
             return try {
-                val written = writeLock.withLock {
-                    if (epoch.get() != started || sequence <= committedRead) {
-                        return@withLock false
+                val written =
+                    writeLock.withLock {
+                        if (epoch.get() != started || sequence <= committedRead) {
+                            return@withLock false
+                        }
+                        withContext(NonCancellable) {
+                            recoverLocked()
+                            if (epoch.get() != started) return@withContext false
+                            store.write(snapshot)
+                            writtenEpoch = started
+                            committedRead = sequence
+                            true
+                        }
                     }
-                    withContext(NonCancellable) {
-                        recoverLocked()
-                        if (epoch.get() != started) return@withContext false
-                        store.write(snapshot)
-                        writtenEpoch = started
-                        committedRead = sequence
-                        true
-                    }
-                }
                 if (written) requestWearTileUpdate(context)
                 FlushResult.DONE
             } catch (failure: IOException) {
@@ -1117,6 +1217,7 @@ internal class WearSnapshotWriter
          * names use charging, unmetered network and exponential backoff. Ordinary work uses
          * KEEP under wear-snapshot-flush, independent of wear-snapshot-clear (REPLACE), so
          * the watch never holds two flushes and never schedules periodic work or an alarm.
+         * A pending clear must finish before any new approvals read begins.
          *
          * Parameters:
          * - None: the request's constraints and name are the writer's own constants
@@ -1148,26 +1249,27 @@ internal class WearSnapshotWriter
 
         /** Same worker and constraints. Clear-only work cannot displace a new SDK flush. */
         private fun enqueueFlush(recovery: Boolean): androidx.work.Operation {
-            val request = OneTimeWorkRequestBuilder<WearSnapshotFlushWorker>()
-                .setConstraints(
-                    androidx.work.Constraints.Builder()
-                        .setRequiresCharging(true)
-                        .setRequiredNetworkType(NetworkType.UNMETERED)
-                        .build(),
-                )
-                .setBackoffCriteria(
-                    androidx.work.BackoffPolicy.EXPONENTIAL,
-                    FLUSH_BACKOFF_MINUTES,
-                    TimeUnit.MINUTES,
-                )
-                .apply { if (recovery) addTag(CLEAR_WORK_NAME) }
-                .build()
+            val request =
+                OneTimeWorkRequestBuilder<WearSnapshotFlushWorker>()
+                    .setConstraints(
+                        androidx.work.Constraints
+                            .Builder()
+                            .setRequiresCharging(true)
+                            .setRequiredNetworkType(NetworkType.UNMETERED)
+                            .build(),
+                    ).setBackoffCriteria(
+                        androidx.work.BackoffPolicy.EXPONENTIAL,
+                        FLUSH_BACKOFF_MINUTES,
+                        TimeUnit.MINUTES,
+                    ).apply { if (recovery) addTag(CLEAR_WORK_NAME) }
+                    .build()
             val name = if (recovery) CLEAR_WORK_NAME else FLUSH_WORK_NAME
-            val policy = if (recovery) {
-                androidx.work.ExistingWorkPolicy.REPLACE
-            } else {
-                androidx.work.ExistingWorkPolicy.KEEP
-            }
+            val policy =
+                if (recovery) {
+                    androidx.work.ExistingWorkPolicy.REPLACE
+                } else {
+                    androidx.work.ExistingWorkPolicy.KEEP
+                }
             return WorkManager.getInstance(context).enqueueUniqueWork(name, policy, request)
         }
 
@@ -1178,6 +1280,7 @@ internal class WearSnapshotWriter
          * sign-out, signed-out check or current-epoch unauthenticated read. Invalidate old
          * reads immediately. Cancel ordinary flushes except the expiring worker.
          * Service and worker await completion outside the session monitor.
+         * A late completion from an older epoch cannot authorize a read for the next member.
          *
          * Parameters:
          * - `deferred`: let the expiring worker retry instead of enqueuing recovery
@@ -1221,23 +1324,84 @@ internal class WearSnapshotWriter
             }
         }
 
-        /** Capture the epoch under the session publication monitor. */
+        /**
+         * Purpose: Reads the generation that identifies the current snapshot session. The
+         * publisher captures this value while it also checks the signed-in state. Keeping the
+         * two observations together prevents an action queued on one screen from dispatching
+         * against a later sign-in. Callers retain the value only for the lifetime of the
+         * operation or its effects.
+         *
+         * Parameters:
+         * - None. The operation uses only the receiver’s existing state.
+         *
+         * Returns: The current atomic snapshot generation.
+         *
+         * State Changes: The operation reads existing state without changing the session or the
+         * snapshot.
+         *
+         * Threading: The session monitor serializes this check with sign-in and sign-out.
+         *
+         * Errors: No failure is thrown for a superseded session or stale callback.
+         *
+         * Generics: None
+         *
+         * Created_on: 17th-Dec-2026
+         * Created_by: Rusty
+         * Updated_on: N/A
+         * Updated_by: N/A
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Android Platform Lead
+         * Related_tickets: N/A
+         */
+
         internal fun currentEpoch(): Long = epoch.get()
 
-        /** Only the session publisher can advance the epoch or act on this comparison. */
+        /**
+         * Purpose: Checks whether a delayed result still belongs to the writer generation that
+         * started its read. The session publisher performs this comparison immediately before
+         * applying an expiry report. Holding the publication monitor through both steps
+         * prevents a stale worker from clearing a later sign-in, including when the same member
+         * signed in again.
+         *
+         * Parameters:
+         * - `started`: generation captured before the worker dispatched its read
+         *
+         * Returns: True only while the generations match.
+         *
+         * State Changes: The operation reads existing state without changing the session or the
+         * snapshot.
+         *
+         * Threading: The session monitor serializes this check with sign-in and sign-out.
+         *
+         * Errors: No failure is thrown for a superseded session or stale callback.
+         *
+         * Generics: None
+         *
+         * Created_on: 17th-Dec-2026
+         * Created_by: Rusty
+         * Updated_on: N/A
+         * Updated_by: N/A
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Android Platform Lead
+         * Related_tickets: N/A
+         */
+
         internal fun isCurrentEpoch(started: Long): Boolean = epoch.get() == started
 
         /** A missing grant survives failure to create the intent, including process death. */
-        private suspend fun clearBefore(reset: Long): Boolean = writeLock.withLock {
-            if (writtenEpoch >= reset) return@withLock true
-            try {
-                store.beginClear()
-                finishClearLocked()
-            } catch (failure: IOException) {
-                logStoreFailure()
-                false
+        private suspend fun clearBefore(reset: Long): Boolean =
+            writeLock.withLock {
+                if (writtenEpoch >= reset) return@withLock true
+                try {
+                    store.beginClear()
+                    finishClearLocked()
+                } catch (failure: IOException) {
+                    logStoreFailure()
+                    false
+                }
             }
-        }
 
         /** The marker stays in place until the post-commit refresh has been requested. */
         private suspend fun finishClearLocked(): Boolean =
@@ -1251,7 +1415,7 @@ internal class WearSnapshotWriter
                 false
             }
 
-        /** Recover directly from a missing grant or either clear file, without recreating intent. */
+        /** Recover from a missing grant or either clear file without recreating intent. */
         private suspend fun recoverLocked() {
             if (!store.beginRecovery()) return
             // Pending reads already yield EMPTY. Recovery must preserve any live guard.
@@ -1259,7 +1423,37 @@ internal class WearSnapshotWriter
             if (!finishClearLocked()) throw IOException("Snapshot recovery pending")
         }
 
-        /** Resolve local invalidation before the activity or worker requests startup. */
+        /**
+         * Purpose: Finishes interrupted local cleanup before either startup path asks the SDK
+         * for readiness. Recovery checks durable state even when no intent file was
+         * successfully written. If cleanup is necessary, readers stay masked through the empty
+         * commit and the refresh request. A clear-only worker can then finish without opening
+         * the SDK or reading approvals.
+         *
+         * Parameters:
+         * - None. The operation uses only the receiver’s existing state.
+         *
+         * Returns: True after successful recovery or when no cleanup was pending.
+         *
+         * State Changes: May commit an empty snapshot, refresh the tile and remove markers.
+         *
+         * Threading: Runs under the writer mutex with cancellation deferred until recovery
+         * completes.
+         *
+         * Errors: An IO error is logged and returns false for a later retry.
+         *
+         * Generics: None
+         *
+         * Created_on: 17th-Dec-2026
+         * Created_by: Rusty
+         * Updated_on: N/A
+         * Updated_by: N/A
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Android Platform Lead
+         * Related_tickets: N/A
+         */
+
         internal suspend fun recoverPendingClear(): Boolean =
             try {
                 withContext(NonCancellable) { writeLock.withLock { recoverLocked() } }
@@ -1436,8 +1630,61 @@ internal class WearSnapshotFlushWorker(
     }
 }
 
-/** Production shares the activity start. Tests read only the fake state. */
+/**
+ * Purpose: Separates local snapshot recovery from SDK readiness. A clear-only worker needs
+ * storage alone and can finish without opening the account. An ordinary worker requests
+ * readiness through this port only after recovery succeeds. Keeping startup behind one
+ * suspending function lets the activity and worker share their initialization attempt and
+ * allows tests to publish a readiness result without creating a real SDK session.
+ *
+ * Contract:
+ * - `awaitReady` suspends until ordinary work can proceed or startup fails.
+ *
+ * Implementations:
+ * - SdkModule delegates to WearSdkStarter, while TestSdkModule supplies a scripted result.
+ *
+ * Threading: The worker calls this from its coroutine without blocking the main thread.
+ *
+ * Generics: None
+ *
+ * Created_on: 17th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
 internal fun interface WearWorkerStartup {
+    /**
+     * Purpose: Waits for the first conclusive startup result before a worker reads approvals.
+     * The worker performs pending cleanup first, so an unsuccessful start cannot leave an
+     * old snapshot visible. Production joins the activity’s existing attempt when one is in
+     * progress. A test may delay this boundary to verify that no surface call starts early.
+     *
+     * Parameters:
+     * - None. The implementation owns the process startup state.
+     *
+     * Returns: True when the SDK is ready for an approvals read.
+     *
+     * State Changes: May start the SDK once without modifying the snapshot.
+     *
+     * Threading: Suspends in the calling worker coroutine during startup.
+     *
+     * Errors: A failed start returns false and worker cancellation propagates.
+     *
+     * Generics: None
+     *
+     * Created_on: 17th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
     suspend fun awaitReady(): Boolean
 }
 

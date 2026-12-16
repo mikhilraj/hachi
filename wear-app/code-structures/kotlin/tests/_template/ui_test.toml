@@ -266,6 +266,43 @@ internal class {Screen}ScreenTest {
     @Test
     fun `a stopped route drops an old denial failure and delivers the new one`() =
         checkBufferedDecision(approve = false, retryable = true)
+
+    @Test
+    fun `the route delivers one ShowMessage to the shell`() {
+        val agent = FakeCirculation()
+        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+        val viewModel =
+            {Screen}ViewModel(
+                agent = agent,
+                session = FakeWearSession(),
+                mapper = {Name}UiMapper(RelativeTimeFormatter(FakeClock(WearFixtures.NOW))),
+                errorMessages = ErrorMessageMapper(),
+                logger = RecordingLogger(),
+                savedStateHandle =
+                    SavedStateHandle(mapOf(ARG_{ID} to WearFixtures.APPROVAL_ID.value)),
+            )
+        val messages = mutableListOf<Pair<UiText, Long>>()
+        compose.setContent {
+            {Project}WearTheme {
+                {Screen}Route(
+                    onNavigateBack = {},
+                    onNavigateToLoan = {},
+                    onShowMessage = { text, epoch -> messages += text to epoch },
+                    viewModel = viewModel,
+                )
+            }
+        }
+        // Auto-centering leaves scroll range even when the last item is visible.
+        repeat(4) { compose.onRoot().performTouchInput { swipeUp() } }
+        compose.onNodeWithText("Sign off").assertIsEnabled()
+        compose.runOnIdle { agent.failNextWithUnavailable(ErrorCodes.OFFLINE) }
+        compose.onNodeWithText("Sign off").performTouchInput {
+            longClick(durationMillis = HOLD_TO_CONFIRM_MILLIS + HOLD_MARGIN_MILLIS)
+        }
+        compose.waitForIdle()
+        val epoch = checkNotNull(viewModel.currentSessionEpoch)
+        assertEquals(ErrorMessageMapper().map(ErrorCodes.OFFLINE) to epoch, messages.single())
+    }
 }
 
 @RunWith(RobolectricTestRunner::class)
@@ -332,7 +369,7 @@ internal object TestSdkModule {
 
     @Provides
     @Singleton
-    fun startup(state: StateFlow<SdkState>): Startup = Startup(state)
+    fun startup(state: StateFlow<@JvmSuppressWildcards SdkState>): Startup = Startup(state)
 
     @Provides
     @Singleton
@@ -484,7 +521,7 @@ description = "Renders the Screen inside the production WearScaffold under the w
 name = "one message reaches the shell"
 visibility = "internal"
 signature = "@Test fun `the route delivers one ShowMessage to the shell`()"
-description = "Renders the Route over the real ViewModel and SDK fake and checks the retryable message and its epoch once"
+description = "Renders the Route over the real ViewModel and SDK fake, swipes the auto-centred list to the end, asserts Sign off is enabled, holds it and checks the retryable message and its epoch once"
 
 [[methods.common]]
 name = "buffered decisions respect session ownership"
@@ -532,6 +569,8 @@ compose = [
     "androidx.compose.runtime.CompositionLocalProvider",
     "androidx.compose.foundation.layout.PaddingValues",
     "androidx.compose.ui.test.assertIsDisplayed",
+    "androidx.compose.ui.test.assertIsEnabled",
+    "androidx.compose.ui.test.swipeUp",
     "androidx.compose.ui.test.assertIsNotEnabled",
     "androidx.compose.ui.test.getUnclippedBoundsInRoot",
     "androidx.compose.ui.test.junit4.createAndroidComposeRule",
@@ -671,6 +710,7 @@ output_example = """
 package {project_package}.wear.feature.renewals.presentation.screens
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -679,14 +719,24 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlin.math.sqrt
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.lending.api.surface.Circulation
@@ -706,15 +756,6 @@ import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailU
 import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailUiState
 import {project_package}.wear.feature.renewals.presentation.uimodels.RenewalLineUiModel
 import {project_package}.wear.feature.renewals.presentation.viewmodels.RenewalDetailViewModel
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
-import org.junit.Rule
-import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
-import kotlin.math.sqrt
 
 // The round test device's diameter in dp, matching the w192dp-h192dp-round qualifier.
 private const val ROUND_DIAMETER_DP: Float = 192f
@@ -874,18 +915,22 @@ internal class RenewalDetailScreenTest {
         assertTrue(signOff.top >= root.top && signOff.bottom <= root.bottom)
     }
 
-    private fun checkBufferedDecision(approve: Boolean, retryable: Boolean) {
+    private fun checkBufferedDecision(
+        approve: Boolean,
+        retryable: Boolean,
+    ) {
         val session = FakeWearSession()
         val first = checkNotNull(session.featureEpoch())
         val agent = FakeCirculation()
         val release = CompletableDeferred<Unit>()
-        val surface = object : Circulation by agent {
-            override suspend fun approveStep(approvalId: ApprovalId) =
-                agent.approveStep(approvalId).also { release.await() }
+        val surface =
+            object : Circulation by agent {
+                override suspend fun approveStep(approvalId: ApprovalId) =
+                    agent.approveStep(approvalId).also { release.await() }
 
-            override suspend fun denyStep(approvalId: ApprovalId) =
-                agent.denyStep(approvalId).also { release.await() }
-        }
+                override suspend fun denyStep(approvalId: ApprovalId) =
+                    agent.denyStep(approvalId).also { release.await() }
+            }
         val errors = ErrorMessageMapper()
         val viewModel =
             RenewalDetailViewModel(
@@ -897,12 +942,15 @@ internal class RenewalDetailScreenTest {
                 savedStateHandle =
                     SavedStateHandle(mapOf(ARG_RENEWAL_ID to WearFixtures.APPROVAL_ID.value)),
             )
-        val owner = object : LifecycleOwner {
-            override val lifecycle = LifecycleRegistry(this)
-        }
+        val owner =
+            object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this)
+            }
         val backs = mutableListOf<Long>()
         val messages = mutableListOf<Pair<UiText, Long>>()
+
         fun calls() = if (approve) agent.approveCalls else agent.denyCalls
+
         fun decide(epoch: Long) {
             compose.runOnIdle {
                 val displayed = viewModel.uiState.value as RenewalDetailUiState.Content
@@ -1010,6 +1058,9 @@ internal class RenewalDetailScreenTest {
                 )
             }
         }
+        // Auto-centering leaves scroll range even when the last item is visible.
+        repeat(4) { compose.onRoot().performTouchInput { swipeUp() } }
+        compose.onNodeWithText("Sign off").assertIsEnabled()
         compose.runOnIdle { agent.failNextWithUnavailable(ErrorCodes.OFFLINE) }
         compose.onNodeWithText("Sign off").performTouchInput {
             longClick(durationMillis = HOLD_TO_CONFIRM_MILLIS + HOLD_MARGIN_MILLIS)
@@ -1036,6 +1087,13 @@ import androidx.compose.ui.test.onNodeWithText
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.GraphicsMode
 import {project_package}.sdk.NotificationExtras
 import {project_package}.sdk.lending.api.surface.Circulation
 import {project_package}.sdk.testing.surfaces.FakeCirculation
@@ -1054,13 +1112,6 @@ import {project_package}.wear.feature.loans.presentation.navigation.LoanDetailKe
 import {project_package}.wear.feature.loans.presentation.navigation.LoanListKey
 import {project_package}.wear.feature.renewals.presentation.navigation.RenewalDetailKey
 import {project_package}.wear.feature.renewals.presentation.navigation.RenewalListKey
-import org.junit.Assert.assertEquals
-import org.junit.Before
-import org.junit.Rule
-import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.GraphicsMode
 import javax.inject.Inject
 
 // Composes the shell's one nav host in HiltTestActivity over the Hilt test graph, where
@@ -1199,7 +1250,9 @@ internal object TestSdkModule {
     fun sdk(): {Project}Sdk = error("Unexpected SDK access in a test")
 
     /** Install the script before launching an activity. Default worker tests read only state. */
-    class Startup(state: StateFlow<SdkState>) : WearWorkerStartup {
+    class Startup(
+        state: StateFlow<SdkState>,
+    ) : WearWorkerStartup {
         var await: suspend () -> Boolean = { state.value == SdkState.Ready }
 
         override suspend fun awaitReady(): Boolean = await()
@@ -1207,7 +1260,7 @@ internal object TestSdkModule {
 
     @Provides
     @Singleton
-    fun startup(state: StateFlow<SdkState>): Startup = Startup(state)
+    fun startup(state: StateFlow<@JvmSuppressWildcards SdkState>): Startup = Startup(state)
 
     @Provides
     @Singleton

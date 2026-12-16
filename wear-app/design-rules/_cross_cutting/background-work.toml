@@ -33,6 +33,7 @@ session_reset = "StartedHereStore.clear() changes its session StateFlow. Observe
 no_retro = "An in-flight run from before process death is not adopted as watch-started; the record is gone and the run is treated as phone-started"
 
 [foreground_service]
+rejection = "A delivered start with a stale or missing generation, invalid id or no registration leaves any active run untouched. When idle, promote immediately on CHANNEL_ONGOING with the app name and icon only, then stopForeground(STOP_FOREGROUND_REMOVE) and stopSelf(startId). On platform refusal stop the idle service without retry. Never create a run, actions or a status watch."
 count = 1
 file = "android/wear/app/.../ongoing/WearOngoingService.kt"
 type = "dataSync"
@@ -120,6 +121,31 @@ internal suspend fun startWatchRun(
     return result
 }
 
+/** Promote even a rejected foreground start before stopping an idle service on Android 15. */
+private fun rejectStart(startId: Int) {
+    if (activeRun != null) return
+    val promoted = promote {
+        NotificationCompat.Builder(this, CHANNEL_ONGOING)
+            .setSmallIcon(R.drawable.ic_wear_ongoing)
+            .setContentTitle(getString(R.string.app_name))
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+    if (promoted) stopForeground(STOP_FOREGROUND_REMOVE)
+    stopSelf(startId)
+}
+
+/** Report a platform refusal without changing the current run or its registration. */
+private inline fun promote(build: () -> Notification): Boolean =
+    try {
+        startForeground(NOTIFICATION_ID, build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        true
+    } catch (_: IllegalStateException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+
 // WearOngoingService.onStartCommand, after handling Stop and parsing the id.
 val owner = intent?.getLongExtra(EXTRA_RUN_GENERATION, -1L) ?: -1L
 val identifier = intent?.identifier
@@ -129,24 +155,12 @@ val run = synchronized(session) {
         runId == null || identifier == null || owner != session.runGeneration() ||
         !runStore.takeStart(runId, owner, identifier)
     ) {
-        if (activeRun == null) stopSelf(startId)
+        rejectStart(startId)
         return START_NOT_STICKY
     }
     val next = ActiveRun(runId, owner, CoroutineScope(SupervisorJob() + mainDispatcher))
     val previous = activeRun
-    val promoted = try {
-        startForeground(
-            NOTIFICATION_ID,
-            notification.build(runId, next.stopId).build(),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-        )
-        true
-    } catch (_: IllegalStateException) {
-        // Includes ForegroundServiceStartNotAllowedException on API 31+.
-        false
-    } catch (_: SecurityException) {
-        false
-    }
+    val promoted = promote { notification.build(runId, next.stopId).build() }
     if (!promoted) {
         next.scope.cancel()
         if (previous == null) stopSelf(startId)

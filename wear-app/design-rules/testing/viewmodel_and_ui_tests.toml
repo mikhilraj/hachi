@@ -41,6 +41,8 @@ dispatchers = "MainDispatcherRule installs the TestDispatcher; the ViewModel's i
 turbine = "A Flow assertion uses Turbine's test { } so an emission is awaited, not slept for"
 state = "Assert the whole UiState value where it is small, or its distinguishing fields; never assert a Kotlin object's toString"
 effects = "Assert each UiEffect once and in order; a Channel's buffered effect is collected before the assertion"
+loading = "Suspend listApprovals with a CompletableDeferred until Turbine receives Loading. The first read must stay pending even with an eager Main dispatcher and a synchronous fake."
+review_scroll = "Swipe the real ScalingLazyColumn to its auto-centred end and assert Sign off is enabled before the long press. Check exactly one message and its original session epoch."
 errors = "Collect uiState and await content before review and confirmation. Deliver a stale review after a displayed field changes for the same id and assert the gate stays closed with no approval call. A retryable refusal keeps reviewed content and emits one ShowMessage. A permanent refusal sets Failed without retry. Use the fake helpers, never an internal SDK opt-in."
 pending_refresh = "Suspend the next same-session read for approval and denial separately. Keep reviewed content visible with revalidating=true and both controls disabled. Reject both decisions during the read and after changed fields, removal or failure. Fresh Content clears revalidating. Changed fields require fresh review. Identical fields and unrelated updates keep review and allow one decision only after revalidation. Supersede a suspended read and verify its guard releases. Pause decision admission before the signal and resume it during the read with both successful and failed admission. Require no stale calls, effects or decision-failure logs, no leaked guards and submitting=false."
 stale_decisions = "Capture DenyClicked or HoldConfirmed for A, publish changed fields B under the same id and await B in uiState. For confirmation review A before capture and B before delivery. Deliver the stale event and require no guard admission, SDK calls, effects or failure logs and submitting=false. A fresh event for B must dispatch once and navigate once."
@@ -122,9 +124,17 @@ internal class RenewalDetailViewModelTest {
     @Test
     fun `given a new screen when approvals load then content follows loading`() = runTest {
         agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
-        val viewModel = viewModel()
+        val release = CompletableDeferred<Unit>()
+        val delayed = object : Circulation by agent {
+            override suspend fun listApprovals() = run {
+                release.await()
+                agent.listApprovals()
+            }
+        }
+        val viewModel = viewModel(surface = delayed)
         viewModel.uiState.test {
             assertEquals(RenewalDetailUiState.Loading, awaitItem())
+            release.complete(Unit)
             assertFalse(awaitContent { awaitItem() }.reviewed)
             cancelAndIgnoreRemainingEvents()
         }
@@ -849,7 +859,8 @@ internal class RenewalDetailViewModelTest {
                 assertTrue(next != started)
                 runCurrent()
                 assertEquals(RenewalDetailUiState.Loading, awaitItem())
-                val changed = listOf(approvals.single().copy(kind = ApprovalKind.WAIVE_FINE))
+                val update = approvals.single().copy(kind = ApprovalKind.WAIVE_FINE)
+                val changed = listOf(update)
                 agent.emitApprovals(changed)
                 nextRead.complete(Unit)
                 runCurrent()

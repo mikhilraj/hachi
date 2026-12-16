@@ -136,7 +136,7 @@ internal class {Screen}ViewModel @Inject constructor(
             try {
                 val result = session.withFeatureGuard(started) {
                     if (!isCurrent()) {
-                        throw CancellationException("Decision is no longer current")
+                        throw CancellationException("Stale decision")
                     }
                     if (approve) agent.approveStep({id}) else agent.denyStep({id})
                 }
@@ -206,7 +206,11 @@ internal class {Screen}ViewModel @Inject constructor(
             if (epoch != session.featureEpoch()) return@collect
             val mapped = when (result) {
                 is Outcome.Ok ->
-                    mapper.toState(Loadable.Loaded(result.value), {id}, epoch)
+                    mapper.toState(
+                        Loadable.Loaded(result.value),
+                        {id},
+                        epoch,
+                    )
                 is Outcome.Err -> {
                     val error = result.error
                     logger.warn(
@@ -687,10 +691,11 @@ internal class RenewalDetailViewModel
                 contentState.value = RenewalDetailUiState.Loading
             }.stateIn(
                 scope = viewModelScope,
-                started = SharingStarted.WhileSubscribed(
-                    stopTimeoutMillis = STOP_TIMEOUT_MILLIS,
-                    replayExpirationMillis = 0,
-                ),
+                started =
+                    SharingStarted.WhileSubscribed(
+                        stopTimeoutMillis = STOP_TIMEOUT_MILLIS,
+                        replayExpirationMillis = 0,
+                    ),
                 initialValue = RenewalDetailUiState.Loading,
             )
 
@@ -757,7 +762,10 @@ internal class RenewalDetailViewModel
         }
 
         /** Both decisions require confirmed, matching content. Approval also requires review. */
-        private fun submit(displayed: RenewalDetailUiState.Content, approve: Boolean) {
+        private fun submit(
+            displayed: RenewalDetailUiState.Content,
+            approve: Boolean,
+        ) {
             if (displayed.approvalId != approvalId || (approve && !displayed.reviewed)) return
 
             fun matches(state: RenewalDetailUiState): Boolean =
@@ -767,6 +775,7 @@ internal class RenewalDetailViewModel
 
             // The shared UI flow can trail its source. Check both against the event.
             val started = displayed.sessionEpoch
+
             fun isCurrent() =
                 started == session.featureEpoch() &&
                     pendingRefresh.get() == confirmedRefresh.get() &&
@@ -777,12 +786,19 @@ internal class RenewalDetailViewModel
             if (!submitting.compareAndSet(expect = false, update = true)) return
             viewModelScope.launch {
                 try {
-                    val result = session.withFeatureGuard(started) {
-                        if (!isCurrent()) {
-                            throw CancellationException("Decision is no longer current")
+                    val result =
+                        session.withFeatureGuard(started) {
+                            if (!isCurrent()) {
+                                throw CancellationException("Stale decision")
+                            }
+                            if (approve) {
+                                agent.approveStep(
+                                    approvalId,
+                                )
+                            } else {
+                                agent.denyStep(approvalId)
+                            }
                         }
-                        if (approve) agent.approveStep(approvalId) else agent.denyStep(approvalId)
-                    }
                     if (result == null) {
                         if (!isCurrent()) return@launch
                         val message = errorMessages.map(ErrorCodes.INTERNAL)
@@ -802,7 +818,10 @@ internal class RenewalDetailViewModel
         }
 
         /** Logs the refusal. The guard has already handled any authentication loss. */
-        private suspend fun onDecisionFailed(error: SdkError, started: Long) {
+        private suspend fun onDecisionFailed(
+            error: SdkError,
+            started: Long,
+        ) {
             logger.warn(
                 event = LogEvents.APPROVAL_DECISION_FAILED,
                 WearLogField.ErrorCode(error.code),
@@ -822,60 +841,70 @@ internal class RenewalDetailViewModel
         /** Collects approvals in the subscription scope until retry, failure or cancellation. */
         @OptIn(ExperimentalCoroutinesApi::class)
         private suspend fun observe() {
-            session.featureEpochs.onEach {
-                // Clear before flatMapLatest waits for the previous guard to release.
-                pendingRefresh.incrementAndGet()
-                contentState.value = RenewalDetailUiState.Loading
-            }.flatMapLatest { epoch ->
-                if (epoch == null) return@flatMapLatest emptyFlow()
+            session.featureEpochs
+                .onEach {
+                    // Clear before flatMapLatest waits for the previous guard to release.
+                    pendingRefresh.incrementAndGet()
+                    contentState.value = RenewalDetailUiState.Loading
+                }.flatMapLatest { epoch ->
+                    if (epoch == null) return@flatMapLatest emptyFlow()
 
-                // Invalidate on receipt, before mapLatest waits for a superseded read.
-                agent.pendingApprovals.map {
-                    val ticket = pendingRefresh.incrementAndGet()
-                    contentState.update { state ->
-                        if (state is RenewalDetailUiState.Content) {
-                            state.copy(revalidating = true)
-                        } else {
-                            state
+                    // Invalidate on receipt, before mapLatest waits for a superseded read.
+                    agent.pendingApprovals
+                        .map {
+                            val ticket = pendingRefresh.incrementAndGet()
+                            contentState.update { state ->
+                                if (state is RenewalDetailUiState.Content) {
+                                    state.copy(revalidating = true)
+                                } else {
+                                    state
+                                }
+                            }
+                            ticket
+                        }.mapLatest { ticket ->
+                            val result = session.withFeatureGuard(epoch) { agent.listApprovals() }
+                            Triple(epoch, ticket, result)
+                        }.catch { failure ->
+                            if (failure is CancellationException) throw failure
+                            emit(Triple(epoch, pendingRefresh.incrementAndGet(), null))
                         }
-                    }
-                    ticket
-                }.mapLatest { ticket ->
-                    val result = session.withFeatureGuard(epoch) { agent.listApprovals() }
-                    Triple(epoch, ticket, result)
-                }.catch { failure ->
-                    if (failure is CancellationException) throw failure
-                    emit(Triple(epoch, pendingRefresh.incrementAndGet(), null))
+                }.collect { (epoch, ticket, result) ->
+                    // A newer signal or session can supersede an already buffered result.
+                    if (ticket != pendingRefresh.get()) return@collect
+                    if (epoch != session.featureEpoch()) return@collect
+                    val mapped =
+                        when (result) {
+                            is Outcome.Ok ->
+                                mapper.toState(
+                                    Loadable.Loaded(result.value),
+                                    approvalId,
+                                    epoch,
+                                )
+                            is Outcome.Err -> {
+                                val error = result.error
+                                logger.warn(
+                                    event = LogEvents.APPROVAL_STREAM_FAILED,
+                                    WearLogField.ErrorCode(error.code),
+                                )
+                                RenewalDetailUiState.Failed(
+                                    errorMessages.map(error),
+                                    error.retryable,
+                                )
+                            }
+                            null -> {
+                                logger.warn(
+                                    event = LogEvents.APPROVAL_STREAM_FAILED,
+                                    WearLogField.ErrorCode(ErrorCodes.INTERNAL),
+                                )
+                                RenewalDetailUiState.Failed(
+                                    message = errorMessages.map(ErrorCodes.INTERNAL),
+                                    retryable = true,
+                                )
+                            }
+                        }
+                    contentState.update { previous -> mapped.keepingReviewFrom(previous) }
+                    if (result is Outcome.Ok) confirmedRefresh.set(ticket)
                 }
-            }.collect { (epoch, ticket, result) ->
-                // A newer signal or session can supersede an already buffered result.
-                if (ticket != pendingRefresh.get()) return@collect
-                if (epoch != session.featureEpoch()) return@collect
-                val mapped = when (result) {
-                    is Outcome.Ok ->
-                        mapper.toState(Loadable.Loaded(result.value), approvalId, epoch)
-                    is Outcome.Err -> {
-                        val error = result.error
-                        logger.warn(
-                            event = LogEvents.APPROVAL_STREAM_FAILED,
-                            WearLogField.ErrorCode(error.code),
-                        )
-                        RenewalDetailUiState.Failed(errorMessages.map(error), error.retryable)
-                    }
-                    null -> {
-                        logger.warn(
-                            event = LogEvents.APPROVAL_STREAM_FAILED,
-                            WearLogField.ErrorCode(ErrorCodes.INTERNAL),
-                        )
-                        RenewalDetailUiState.Failed(
-                            message = errorMessages.map(ErrorCodes.INTERNAL),
-                            retryable = true,
-                        )
-                    }
-                }
-                contentState.update { previous -> mapped.keepingReviewFrom(previous) }
-                if (result is Outcome.Ok) confirmedRefresh.set(ticket)
-            }
         }
     }
 """

@@ -299,7 +299,7 @@ description = "AuthGateTest: Seed authenticated DataStore with a cold grant in a
 name = "late run start cannot change owner"
 visibility = "internal"
 signature = "@Test fun lateStartCannotChangeOwner()"
-description = "WearOngoingServiceTest: Suspend the SDK run start after admission in session A. Sign out, once remaining signed out and once reauthenticating as B. Release A’s successful result and await callback completion. Assert no record, start command, foreground service, notification, status dispatch or replacement-session expiry. Separately delay delivery of an accepted command across reset, reuse its RunId in B and reject the old or missing generation without affecting B."
+description = "WearOngoingServiceTest: Suspend the SDK run start after admission in session A. Sign out, once remaining signed out and once reauthenticating as B. Release A’s successful result and await callback completion. Assert no record, start command, foreground service, notification, status dispatch or replacement-session expiry. Separately delay delivery of an accepted command across reset, reuse its RunId in B and reject the old or missing generation without affecting B. On API 35 test idle rejection too. Observe startForeground with only the app name and icon, stopForeground(STOP_FOREGROUND_REMOVE), then stopSelf(startId), with no run record, action, status call, crash or lingering notification. An active B keeps its notification and monitor."
 
 [[methods.common]]
 name = "service expiry awaits durable invalidation"
@@ -431,7 +431,7 @@ description = "AuthGateTest: Use RecordingLogger with the pairing listener. For 
 name = "the ongoing service stops for a phone-started run"
 visibility = "internal"
 signature = "@Test fun `a phone-started run posts no second notification`()"
-description = "WearOngoingServiceTest: Send a valid unrecorded RunId, current signed-in generation and a syntactically valid, unregistered UUID identifier with startService. Test a missing identifier separately. Observe the started service on MAIN before command dispatch, then await its removal with a deadline. Assert both service termination and no ongoing notification."
+description = "WearOngoingServiceTest: Send a valid unrecorded RunId, current signed-in generation and a syntactically valid, unregistered UUID identifier with startForegroundService. Test a missing identifier separately. Observe the started service on MAIN before command dispatch, then await its removal with a deadline. Assert both service termination and no ongoing notification."
 
 [[methods.common]]
 name = "missing start identifier"
@@ -751,18 +751,18 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
-import {project_package}.sdk.NotificationExtras
-import {project_package}.wear.R
-import {project_package}.wear.app.auth.SdkWearSession
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import {project_package}.sdk.NotificationExtras
+import {project_package}.wear.R
+import {project_package}.wear.app.auth.SdkWearSession
 import javax.inject.Inject
 
 // The JVM lane cannot start a foreground service or read the notification shade, so this test
-// runs on the Wear AVD: a run with no started-here record posts nothing and the service stops. The
+// runs on the Wear AVD: an idle rejection removes its brief neutral notification and stops. The
 // Hilt rule builds the test component WearHiltTestRunner's HiltTestApplication needs before the
 // @AndroidEntryPoint service is injected, with TestSdkModule's fakes in place of the SDK module.
 @HiltAndroidTest
@@ -779,14 +779,15 @@ internal class WearOngoingServiceTest {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val manager = context.getSystemService(NotificationManager::class.java)
-        val channel = NotificationChannel(
-            CHANNEL_ONGOING,
-            context.getString(R.string.wear_ongoing_channel_name),
-            NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-            description = context.getString(R.string.wear_ongoing_channel_description)
-            setShowBadge(false)
-        }
+        val channel =
+            NotificationChannel(
+                CHANNEL_ONGOING,
+                context.getString(R.string.wear_ongoing_channel_name),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = context.getString(R.string.wear_ongoing_channel_description)
+                setShowBadge(false)
+            }
         manager.createNotificationChannel(channel)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             instrumentation.uiAutomation.grantRuntimePermission(
@@ -819,20 +820,23 @@ internal class WearOngoingServiceTest {
         val services =
             context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
         session.signedIn()
-        val intent = Intent(context, WearOngoingService::class.java)
-            .setIdentifier(identifier)
-            .putExtra(NotificationExtras.EXTRA_RUN_ID, "00000000-0000-4000-8000-000000000099")
-            .putExtra(EXTRA_RUN_GENERATION, requireNotNull(session.runGeneration()))
+        val intent =
+            Intent(context, WearOngoingService::class.java)
+                .setIdentifier(identifier)
+                .putExtra(NotificationExtras.EXTRA_RUN_ID, "00000000-0000-4000-8000-000000000099")
+                .putExtra(EXTRA_RUN_GENERATION, requireNotNull(session.runGeneration()))
 
-        fun running() = services.getRunningServices(Int.MAX_VALUE)
-            .firstOrNull { it.service == intent.component }
+        fun running() =
+            services
+                .getRunningServices(Int.MAX_VALUE)
+                .firstOrNull { it.service == intent.component }
 
         assertTrue(running() == null)
         // MAIN cannot deliver the command until this block returns. Observe the accepted
         // start first so an absent service before dispatch cannot satisfy the test.
         var accepted = false
         instrumentation.runOnMainSync {
-            val component = context.startService(intent)
+            val component = context.startForegroundService(intent)
             accepted = component == intent.component && running()?.started == true
         }
         assertTrue(accepted)
@@ -910,7 +914,9 @@ internal object TestSdkModule {
     fun sdk(): {Project}Sdk = error("Unexpected SDK access in a test")
 
     /** Install the script before launching an activity. Default worker tests read only state. */
-    class Startup(state: StateFlow<SdkState>) : WearWorkerStartup {
+    class Startup(
+        state: StateFlow<SdkState>,
+    ) : WearWorkerStartup {
         var await: suspend () -> Boolean = { state.value == SdkState.Ready }
 
         override suspend fun awaitReady(): Boolean = await()
@@ -918,7 +924,7 @@ internal object TestSdkModule {
 
     @Provides
     @Singleton
-    fun startup(state: StateFlow<SdkState>): Startup = Startup(state)
+    fun startup(state: StateFlow<@JvmSuppressWildcards SdkState>): Startup = Startup(state)
 
     @Provides
     @Singleton

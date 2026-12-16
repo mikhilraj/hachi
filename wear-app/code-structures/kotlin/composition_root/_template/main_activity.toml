@@ -986,6 +986,7 @@ private const val KEY_PENDING_LAUNCH: String = "wear_pending_launch"
  * Threading: Only fast local work is synchronized. The SDK finishes startup asynchronously.
  *
  * Implements: None. SdkModule delegates WearWorkerStartup to this singleton.
+ * The activity and worker therefore share one initialization attempt for this process.
  *
  * Generics: None
  *
@@ -1020,27 +1021,30 @@ internal class WearSdkStarter(
     /** Share the synchronous result, including refusal, before waiting for readiness. */
     private val started: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED, initialize)
 
+    /** Return the one cached SDK start result shared by the activity and flush worker. */
+    private fun start(): Boolean = started
+
     /**
-     * Shares the synchronous SDK start result across all callers.
-     *
-     * Purpose: The activity and the flush worker may race to start a cold process. Both
-     * receive the same result once the SDK accepts or refuses initialization. A caller that
-     * needs a surface must also wait for asynchronous startup through `awaitReady()`.
+     * Purpose: Shares one guarded start between the activity and any worker that needs fresh
+     * account data. A synchronous refusal ends the wait immediately. After successful
+     * initialization the caller observes the lifecycle flow outside the start lock, allowing
+     * another caller to join the same attempt without repeating initialization or blocking the
+     * thread that publishes readiness.
      *
      * Parameters:
-     * - None: the context, the entry object and the logger are the starter's own
+     * - None. The operation uses only the receiver’s existing state.
      *
-     * Returns: True if already initialized or accepted, false on a synchronous refusal.
+     * Returns: True only when the SDK reaches Ready.
      *
-     * State Changes: Caches the first result for the process.
+     * State Changes: May initiate the process startup once and then observes its state.
      *
-     * Threading: Only the fast local initialize call runs under the lazy initializer lock.
+     * Threading: Waits by suspension outside the lock that protects the initial start.
      *
-     * Errors: Logs a synchronous refusal once by code.
+     * Errors: A refused start or failed lifecycle state returns false. Cancellation propagates.
      *
      * Generics: None
      *
-     * Created_on: 11th-Dec-2026
+     * Created_on: 17th-Dec-2026
      * Created_by: Rusty
      * Updated_on: N/A
      * Updated_by: N/A
@@ -1050,9 +1054,6 @@ internal class WearSdkStarter(
      * Related_tickets: N/A
      */
 
-    private fun start(): Boolean = started
-
-    /** Waits for Ready or Failed after a successful start, outside the start lock. */
     suspend fun awaitReady(): Boolean =
         start() && state().first { it != SdkState.Starting } == SdkState.Ready
 
@@ -1062,8 +1063,8 @@ internal class WearSdkStarter(
             context: Context,
             sdk: {Project}Sdk,
             logger: Logger,
-        ): Boolean {
-            return when (
+        ): Boolean =
+            when (
                 val result =
                     sdk.initialize(
                         context,
@@ -1090,7 +1091,6 @@ internal class WearSdkStarter(
                     false
                 }
             }
-        }
     }
 }
 

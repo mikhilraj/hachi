@@ -1377,6 +1377,7 @@ import com.google.android.gms.tasks.Task
 import com.google.android.gms.wearable.CapabilityClient
 import com.google.android.gms.wearable.Wearable
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.wear.core.common.logging.LogEvents
@@ -1389,7 +1390,6 @@ import {project_package}.wear.core.data.companion.CompanionTransport
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlin.coroutines.resume
 
 /**
  * The Data Layer transport, pairing and settings only.
@@ -1605,6 +1605,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.wear.compose.material3.CircularProgressIndicator
 import androidx.wear.compose.material3.Text
+import kotlin.math.sqrt
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -1624,10 +1628,6 @@ import {project_package}.wear.core.ui.mappers.ErrorMessageMapper
 import {project_package}.wear.core.ui.uimodels.UiText
 import {project_package}.wear.core.ui.validation.DeviceCodeValidator
 import {project_package}.wear.core.ui.validation.ValidationResult
-import kotlin.math.sqrt
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
 
 /** The poll interval in seconds while the gate waits for the phone's pairing token to arrive. */
 private const val PAIRING_POLL_INTERVAL_SECONDS: Int = 5
@@ -1682,6 +1682,7 @@ private const val MIN_POLL_INTERVAL_SECONDS: Int = 1
  *
  * Ambient: The gate renders without animation. Only a STARTED gate can poll. Stop and expiry
  * both hide the QR code.
+ * A stopped gate hides any pending device challenge.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -1712,7 +1713,11 @@ public fun WearAuthGate(
                 state = AuthState.SignedOut()
                 var initial: AuthState = AuthState.SignedOut()
                 var expiry: Job? = null
-                fun reject(message: UiText, allowRetry: Boolean = true) {
+
+                fun reject(
+                    message: UiText,
+                    allowRetry: Boolean = true,
+                ) {
                     state = AuthState.SignedOut()
                     failure = message
                     retryable = allowRetry
@@ -1728,6 +1733,7 @@ public fun WearAuthGate(
                     }
                     ensureActive()
                     val polling = coroutineContext.job
+
                     fun watchDeadline(issued: AuthState): Job? {
                         val code = issued as? AuthState.DeviceCode ?: return null
                         return launch {
@@ -1752,11 +1758,12 @@ public fun WearAuthGate(
                             reject(it)
                             return@attemptLoop
                         }
-                        val polled = auth.poll(initial) {
-                            expiry?.cancel()
-                            current = AuthState.SignedOut()
-                            state = current
-                        }
+                        val polled =
+                            auth.poll(initial) {
+                                expiry?.cancel()
+                                current = AuthState.SignedOut()
+                                state = current
+                            }
                         if (polled is Outcome.Ok) {
                             val next = polled.value
                             if (next is AuthState.DeviceCode && next !== initial) {
@@ -1774,20 +1781,21 @@ public fun WearAuthGate(
                             reject(it)
                             return@attemptLoop
                         }
-                        current = when (polled) {
-                            is Outcome.Ok -> polled.value
-                            is Outcome.Err -> {
-                                val error = polled.error
-                                if (error.failedStart || !error.retryable) {
-                                    reject(
-                                        errorMessages.map(error.code),
-                                        allowRetry = !error.failedStart || error.retryable,
-                                    )
-                                    return@attemptLoop
+                        current =
+                            when (polled) {
+                                is Outcome.Ok -> polled.value
+                                is Outcome.Err -> {
+                                    val error = polled.error
+                                    if (error.failedStart || !error.retryable) {
+                                        reject(
+                                            errorMessages.map(error.code),
+                                            allowRetry = !error.failedStart || error.retryable,
+                                        )
+                                        return@attemptLoop
+                                    }
+                                    current
                                 }
-                                current
                             }
-                        }
                     }
                     state = current
                 } finally {
@@ -1830,6 +1838,7 @@ public fun WearAuthGate(
  * - `modifier: Modifier = Modifier`: the caller's modifier, applied to the centred column
  *
  * State: The caller supplies all auth state. Only the device-code scroll position is local.
+ * The content never polls the account or persists a code.
  *
  * Recomposition: Recomposes only when the state, the failure text or its retry flag changes; the
  * parameters are stable values and lambdas, so an unchanged frame is skipped.
@@ -1886,9 +1895,10 @@ public fun WearAuthGateContent(
                 state is AuthState.DeviceCode -> {
                     // Inscribe the viewport in the round face and keep the QR square.
                     Column(
-                        modifier = Modifier
-                            .fillMaxSize(1f / sqrt(2f))
-                            .verticalScroll(rememberScrollState()),
+                        modifier =
+                            Modifier
+                                .fillMaxSize(1f / sqrt(2f))
+                                .verticalScroll(rememberScrollState()),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         WearQrCode(
@@ -2069,21 +2079,23 @@ internal class SdkWearSession
         /** Keeps only a conclusive SDK answer, resetting on signed-out; else Err for a retry. */
         override suspend fun check(): Outcome<AuthState, WearAuthError> {
             current.value?.let { return Outcome.Ok(it) }
-            val probe = snapshotWriter.withSnapshotGuard {
-                circulation.listApprovals().also { result ->
-                    if (result is Outcome.Err && result.error is SdkError.Unauthenticated) {
-                        publish(AuthState.SignedOut(), fromCheck = true)
+            val probe =
+                snapshotWriter.withSnapshotGuard {
+                    circulation.listApprovals().also { result ->
+                        if (result is Outcome.Err && result.error is SdkError.Unauthenticated) {
+                            publish(AuthState.SignedOut(), fromCheck = true)
+                        }
                     }
                 }
-            }
             // On success release the probe before sign-in advances the epoch.
             if (probe is Outcome.Ok) publish(AuthState.SignedIn, fromCheck = true)
             current.value?.let { return Outcome.Ok(it) }
-            val failure = if (probe is Outcome.Err) {
-                WearAuthError(probe.error.code, probe.error.retryable)
-            } else {
-                WearAuthError(ErrorCodes.INTERNAL, retryable = true)
-            }
+            val failure =
+                if (probe is Outcome.Err) {
+                    WearAuthError(probe.error.code, probe.error.retryable)
+                } else {
+                    WearAuthError(ErrorCodes.INTERNAL, retryable = true)
+                }
             return Outcome.Err(failure)
         }
 
@@ -2122,16 +2134,105 @@ internal class SdkWearSession
             publish(AuthState.SignedOut())
         }
 
-        /** Read the completion installed before the reset signal. Await outside this monitor. */
+        /**
+         * Purpose: Returns the completion installed when the session publishes authentication
+         * loss. A service ending its watch must wait for durable cleanup or the scheduling of
+         * recovery before stopping. Reading this handle under the publication monitor ensures a
+         * reset observer sees the same operation that produced its signal. The observer then
+         * awaits it outside the monitor.
+         *
+         * Parameters:
+         * - None. The operation uses only the receiver’s existing state.
+         *
+         * Returns: The shared completion for the published reset.
+         *
+         * State Changes: The operation reads existing state without changing the session or the
+         * snapshot.
+         *
+         * Threading: The session monitor serializes this check with sign-in and sign-out.
+         *
+         * Errors: Calling before a reset has been published fails the state check.
+         *
+         * Generics: None
+         *
+         * Created_on: 17th-Dec-2026
+         * Created_by: Rusty
+         * Updated_on: N/A
+         * Updated_by: N/A
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Android Platform Lead
+         * Related_tickets: N/A
+         */
+
         @Synchronized
         internal fun snapshotReset(): Deferred<Boolean> = checkNotNull(resetCompletion)
 
-        /** Capture ownership at feature admission, before the SDK can suspend. */
+        /**
+         * Purpose: Captures the generation used to register a watch-started run. Both the
+         * action and the service need this value because Android may deliver the start after a
+         * change of session. Reading the store while checking authentication prevents a delayed
+         * successful SDK response from assigning its run to a different member who has since
+         * signed in.
+         *
+         * Parameters:
+         * - None. The operation uses only the receiver’s existing state.
+         *
+         * Returns: The active run generation, or null when signed out.
+         *
+         * State Changes: The operation reads existing state without changing the session or the
+         * snapshot.
+         *
+         * Threading: The session monitor serializes this check with sign-in and sign-out.
+         *
+         * Errors: No failure is thrown for a superseded session or stale callback.
+         *
+         * Generics: None
+         *
+         * Created_on: 17th-Dec-2026
+         * Created_by: Rusty
+         * Updated_on: N/A
+         * Updated_by: N/A
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Android Platform Lead
+         * Related_tickets: N/A
+         */
+
         @Synchronized
         internal fun runGeneration(): Long? =
             startedHere.session.value.takeIf { current.value == AuthState.SignedIn }
 
-        /** The service checks exact start identity on MAIN immediately before this call. */
+        /**
+         * Purpose: Applies an authentication failure observed while checking or cancelling a
+         * run. The service first verifies that the same start still owns the operation. The
+         * session then checks the generation again before publishing sign-out. This second
+         * check protects the new member if the account changed while the status or cancellation
+         * request was suspended.
+         *
+         * Parameters:
+         * - `owner`: generation of the foreground run that received the failure
+         *
+         * Returns: Unit after checking the current run generation.
+         *
+         * State Changes: Signs out only the authenticated owner of the failing call.
+         *
+         * Threading: The session monitor serializes this check with sign-in and sign-out.
+         *
+         * Errors: No failure is thrown for a superseded session or stale callback.
+         *
+         * Generics: None
+         *
+         * Created_on: 17th-Dec-2026
+         * Created_by: Rusty
+         * Updated_on: N/A
+         * Updated_by: N/A
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Android Platform Lead
+         * Related_tickets: N/A
+         */
+
         @Synchronized
         internal fun expireRun(owner: Long) {
             if (startedHere.session.value == owner && current.value == AuthState.SignedIn) {
@@ -2139,7 +2240,36 @@ internal class SdkWearSession
             }
         }
 
-        /** Give the worker the completion for its own guarded reset. */
+        /**
+         * Purpose: Handles authentication loss while a guarded snapshot read still owns the
+         * withdrawn grant. A matching epoch authorizes sign-out and gives a deferred worker the
+         * completion it needs to decide whether to retry. A stale response must leave the
+         * current member signed in and cannot acquire a handle to another session’s cleanup.
+         *
+         * Parameters:
+         * - `started`: epoch captured when the guarded read was admitted
+         * - `deferred`: true when WorkManager already owns the retry decision
+         *
+         * Returns: The reset completion, or null for a stale read.
+         *
+         * State Changes: Publishes sign-out and initiates cleanup for the matching epoch only.
+         *
+         * Threading: The session monitor serializes this check with sign-in and sign-out.
+         *
+         * Errors: A failed clear is reported through the completion for guarded retry.
+         *
+         * Generics: None
+         *
+         * Created_on: 17th-Dec-2026
+         * Created_by: Rusty
+         * Updated_on: N/A
+         * Updated_by: N/A
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Android Platform Lead
+         * Related_tickets: N/A
+         */
+
         @Synchronized
         internal fun expireSnapshot(
             started: Long,
