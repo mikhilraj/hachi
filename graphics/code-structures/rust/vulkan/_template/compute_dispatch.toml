@@ -440,6 +440,15 @@ pub(crate) struct HeldTexture {
     pub(crate) id: TextureId,
     pub(crate) view: vk::ImageView,
     pub(crate) allocation: ResourceId,
+    pub(super) pending: Option<ImageTransfer>,
+}
+
+/// A fresh image needs exactly one complete upload before its view can be sampled.
+#[derive(Clone, Copy)]
+pub(super) struct ImageTransfer {
+    pub(super) source: vk::Buffer,
+    pub(super) image: vk::Image,
+    pub(super) region: vk::BufferImageCopy,
 }
 
 /// Queue order is significant. A replacement copies the previous version, zeroes any
@@ -508,6 +517,36 @@ impl FrameBuffers {
             });
             end = start;
         }
+        Ok(())
+    }
+
+    /// A checked texture change supplies the whole image. Replacing a pending version
+    /// supersedes its copy, but its allocation and ring bytes stay reserved until submission.
+    pub(super) fn stage_texture(
+        &mut self,
+        change: &TextureChange,
+        allocation: ResourceId,
+        image: vk::Image,
+        view: vk::ImageView,
+        offset: u64,
+    ) -> Result<(), VulkanError> {
+        if !offset.is_multiple_of(WORD_BYTES) {
+            return Err(VulkanError::Work);
+        }
+        self.note_staging(offset, change.rgba.len())?;
+        let layers: vk::ImageSubresourceLayers = Default::default();
+        let region: vk::BufferImageCopy = Default::default();
+        let region = region
+            .buffer_offset(offset)
+            .image_subresource(layers.aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_extent(vk::Extent3D { width: change.width, height: change.height, depth: 1 });
+        if let Some(index) = self.textures.iter().position(|held| held.id == change.id) {
+            self.retired.push(self.textures.swap_remove(index).allocation);
+        }
+        self.textures.push(HeldTexture {
+            id: change.id, view, allocation,
+            pending: Some(ImageTransfer { source: self.uniforms, image, region }),
+        });
         Ok(())
     }
 
@@ -878,7 +917,9 @@ impl CommandRecorder {
         // whose fence this one never waited, or written by a job that had no reader there.
         let draws_buffer =
             draw.commands.iter().any(|drawn| matches!(drawn.source, VertexSource::Buffer { .. }));
+        let mut images = buffers.textures.iter().filter_map(|held| held.pending).peekable();
         if !buffers.transfers.is_empty() || !buffers.draw_transfers.is_empty()
+            || images.peek().is_some()
             || !work.jobs.is_empty()
             || !work.readbacks.is_empty() || draws_buffer
         {
@@ -886,6 +927,9 @@ impl CommandRecorder {
         }
         self.record_transfers(command, &buffers.transfers);
         self.record_transfers(command, &buffers.draw_transfers);
+        for transfer in images {
+            self.record_image_transfer(command, transfer);
+        }
         for (job_index, job) in work.jobs.iter().enumerate() {
             self.record_clears(command, buffers, work, job)?;
             // A job of no workgroups (an empty Bin2d split, [0, 1, 1]) runs no invocation: it
@@ -924,6 +968,39 @@ impl CommandRecorder {
                 ..frame_entry()
             };
             record_barrier(&self.device, command, after, &[target]);
+        }
+    }
+
+    /// Both headless and presenting submissions consume pending uploads before any draw.
+    fn record_image_transfer(&self, command: vk::CommandBuffer, transfer: ImageTransfer) {
+        use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
+        let ImageTransfer { source, image, region } = transfer;
+        let range: vk::ImageSubresourceRange = Default::default();
+        let barrier: vk::ImageMemoryBarrier<'_> = Default::default();
+        let barrier = barrier
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(range.aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1).layer_count(1));
+        let dst = ImageLayout::TRANSFER_DST_OPTIMAL;
+        let before = barrier.old_layout(ImageLayout::UNDEFINED).new_layout(dst)
+            .dst_access_mask(Access::TRANSFER_WRITE);
+        let after = barrier.old_layout(dst).new_layout(ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .src_access_mask(Access::TRANSFER_WRITE).dst_access_mask(Access::SHADER_READ);
+        // SAFETY: outside the pass on the same queue, the slot retains the coherent ring and
+        // this fresh TRANSFER_DST | SAMPLED image through the fence. The checked packed RGBA8
+        // region covers its only mip and layer. Both render stages may sample the view.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                command, Stage::TOP_OF_PIPE, Stage::TRANSFER,
+                Default::default(), &[], &[], &[before],
+            );
+            self.device.cmd_copy_buffer_to_image(command, source, image, dst, &[region]);
+            self.device.cmd_pipeline_barrier(
+                command, Stage::TRANSFER, Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER,
+                Default::default(), &[], &[], &[after],
+            );
         }
     }
 

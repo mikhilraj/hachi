@@ -41,18 +41,22 @@ no_compiler = """\
   not a second source language"""
 validation = """\
   naga parses, validates and translates every source in memory. Reparse and validate each \
-  normalised WGSL output and compare its buffer layouts with the source (wgsl-source.toml \
+  normalised WGSL output. Run the same entry point, vertex input, binding type and use, \
+  uniform and storage member, workgroup size and storage checks on both texts in both commands. \
+  Compare the normalised buffer layouts with the source (wgsl-source.toml \
   [bindings] normalisation). Any failure before publication leaves all outputs unchanged"""
 inter_stage = """
 Before publication and during check, link the reflected render entry points in the source
 and normalised WGSL. Each user fragment input requires a vertex output at the same location
 with the same type, interpolation and sampling after canonical WGSL defaults: an omitted sampling
-is center for perspective and linear and first for flat, and an omitted interpolation is
-perspective for floating-point values and flat for integers. Include direct arguments and struct
-members. Ignore built-ins and allow unconsumed vertex outputs only within WebGPU's default
+is center for perspective and linear and first for flat. Only floats default to perspective.
+Integer vertex outputs and fragment inputs require explicit @interpolate(flat) with optional
+sampling (WGSL §13.3.1.4). Check both texts before accepting naga's inferred flat qualifier.
+Include direct arguments and struct members. Allow unconsumed outputs within WebGPU's default
 maxInterStageShaderVariables = 16: user locations run 0..=15, each stage counts at most 16
-variables, and fragment inputs also count the front_facing, sample_index and sample_mask
-built-ins. Move Gradient's fragment UV alone from location 0 to 1 and require both commands to
+variables, and fragment inputs also count front_facing and sample_index. Reject sample_mask
+in either direction. The pinned writer emits a scalar where Vulkan requires an integer array
+(VUID-SampleMask-SampleMask-04359). Move Gradient's UV input alone to 1 and require both commands to
 fail without writing; also reject location 16, an unconsumed location 31, 17 user variables and
 16 user inputs with front_facing.
 """
@@ -60,9 +64,9 @@ fragment_output = """
 Before publication and during check, reflect the fragment result in the source and normalised
 WGSL, including direct bindings and struct members. The WebGPU renderer declares one colour
 attachment at location 0 with an RGBA8/BGRA8 sRGB format and OneMinusSrcAlpha blending, which
-requires @location(0) vec4<f32> and no other user-defined output; built-in frag_depth and
-sample_mask outputs remain allowed. Reject location 1, vec3<f32>, vec4<u32> and a missing
-location 0.
+requires @location(0) vec4<f32> as the only output. Reject frag_depth because the pipeline
+has no depthStencil attachment. Reject sample_mask under the pinned writer, even alongside
+a valid colour. Reject location 1, vec3<f32>, vec4<u32> and a missing location 0.
 """
 uniforms = """
 Both build-shaders and check validate every uniform against Vulkan 1.1 std140. After naga checks
@@ -72,6 +76,12 @@ the SPIR-V writer's column alignment. A two-row f32 matrix has stride 8 even whe
 the host's offsets. For a member containing a matrix under any number of array layers the
 writer must emit ColMajor and MatrixStride on that member. The std140 stride restriction applies
 only to uniforms.
+
+Match group 0 binding 0 to the draw's host packing. Every render block starts with transform
+(mat3x3<f32> at byte 0). UniformBlock::solid_fill then writes colour (vec4<f32> at 48).
+Gradient::uniform_block instead writes offsets and colours (arrays of two and eight vec4<f32>
+at 48 and 80 with stride 16), then count and shape (u32 at 208 and 212). Check the exact
+member names, order, types and offsets for both packers, even when the total size is unchanged.
 """
 publication = """\
   Create a unique sibling in the destination directory with a PID, a process-wide counter and \
@@ -136,14 +146,16 @@ inter_stage = """\
   interpolation and sampling pairs (direct arguments and struct members) and 15 user inputs
   plus front_facing pass; location 16, unconsumed location 31, 17 user variables, 16 user
   inputs plus front_facing, and a mismatched type or interpolation fail without writing.
+  Remove explicit flat from either integer declaration or both and require failure.
   Repeat against the normalised WGSL"""
 fragment_output = """\
-  Test build-shaders and check on SolidFill: @location(0) vec4<f32> and a struct with
-  frag_depth plus location 0 pass; location 1, vec3<f32>, vec4<u32>, a missing location 0
-  and a second user location fail without writing. Normalised WGSL keeps the same rejection"""
+  Test build-shaders and check on SolidFill. Accept @location(0) vec4<f32> alone, direct or
+  in a struct. Reject frag_depth, sample_mask inputs and outputs, location 1, vec3<f32>,
+  vec4<u32>, a missing location 0 and a second user location without writing. Repeat with
+  normalised WGSL"""
 xtask = """\
   cargo xtask check fails naga outside xtask, a shader compiler, a missing or extra output, an \
-  unregistered source, and a source whose reflected bindings or workgroup size differ from the \
+  unregistered source, and either WGSL tree whose bindings or workgroup size differ from the \
   kind's declaration in graphics-domain (PipelineKind::bindings and workgroup_size): every bound \
   global must be used by an entry point (naga's ModuleInfo), as WebGPU's automatic layout holds \
   only those, so a bound binding no entry point uses fails, declared or surplus, and so does a \
@@ -178,8 +190,7 @@ code = '''
 let mut staged = Vec::new();
 for kind in PipelineKind::ALL {
     let source = tree.source(kind);
-    let (module, info) = validate(&source)?; // WGSL and Vulkan 1.1 uniform strides
-    check_vertex_inputs(kind, &module)?;
+    let (module, info) = validate(kind, &source)?; // WGSL and the full host contract
     staged.extend(spirv_stages(&module, &info, kind)?); // SPIR-V 1.3 with fixed writer flags
     let (path, wgsl) = banner_and_wgsl(&module, &info, kind)?;
     check_normalised(kind, &module, &path, &wgsl)?;

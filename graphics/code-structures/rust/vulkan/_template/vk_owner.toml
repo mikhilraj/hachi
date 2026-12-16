@@ -1151,6 +1151,9 @@ impl Allocator {
     ) {
         // Retire delivery even with no readbacks. Actual handles stay live through the fence.
         buffers.delivered.buffers.clear();
+        for held in &mut buffers.textures {
+            held.pending = None;
+        }
         buffers.delivered.textures.clear();
         buffers.staging_start = MAX_FRAME_UPLOAD_BYTES;
         buffers.transfers.clear();
@@ -1217,6 +1220,31 @@ mod buffer_tests {
             retired: vec![], by_id: vec![], vertices: None, indices: None,
             uniforms: vk::Buffer::null(), textures: vec![], sampler: vk::Sampler::null(),
         }
+    }
+
+    #[test]
+    fn texture_retries_keep_only_the_latest_complete_copy() {
+        let mut buffers = empty_buffers();
+        buffers.uniforms = <vk::Buffer as vk::Handle>::from_raw(1);
+        let change = TextureChange { id: TextureId(0), width: 2, height: 1, rgba: vec![1; 8] };
+        let first = ResourceId { slot: 0, generation: 1 };
+        let second = ResourceId { slot: 1, generation: 1 };
+        for (allocation, offset) in [(first, 16), (second, 8)] {
+            let image = <vk::Image as vk::Handle>::from_raw(offset);
+            let view = <vk::ImageView as vk::Handle>::from_raw(offset + 1);
+            buffers.stage_texture(&change, allocation, image, view, offset).unwrap();
+            assert_eq!(buffers.textures.len(), 1);
+            assert_eq!(buffers.textures[0].allocation, allocation);
+            assert_eq!(buffers.texture(change.id).unwrap(), view);
+            let copy = buffers.textures[0].pending.unwrap();
+            assert_eq!((copy.source, copy.image), (buffers.uniforms, image));
+            assert_eq!(copy.region.buffer_offset, offset);
+            let extent = copy.region.image_extent;
+            assert_eq!((extent.width, extent.height, extent.depth), (2, 1, 1));
+            assert_eq!(copy.region.image_subresource.layer_count, 1);
+        }
+        assert_eq!(buffers.retired, [first]);
+        assert_eq!(buffers.staging_start, 8);
     }
 
     #[test]
