@@ -147,6 +147,13 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    /// Resource and compute errors leave the target intact unless the device was lost.
+    fn latch_device_loss(&mut self, error: &VulkanError) {
+        if matches!(error, VulkanError::DeviceLost) {
+            self.lose_target(error);
+        }
+    }
+
     /// A failed target needs recovery even if the current call returns a more specific error.
     fn lose_target(&mut self, error: &VulkanError) {
         self.swapchain = None;
@@ -233,10 +240,13 @@ impl Renderer for VulkanRenderer {
                 .unwrap_or(delta.textures),
             pipelines: delta.pipelines,
         };
-        let plan = self.allocator.check_prospective(&self.buffers, &pending, work, draw)?;
-        let ready = self.recorder.prospective_pipelines(&self.cache, &self.shaders, frame)?;
+        let plan = self.allocator.check_prospective(&self.buffers, &pending, work, draw)
+            .inspect_err(|error| self.latch_device_loss(error))?;
+        let ready = self.recorder.prospective_pipelines(&self.cache, &self.shaders, frame)
+            .inspect_err(|error| self.latch_device_loss(error))?;
         // Publish only a fully bound batch. A failed attempt leaves both prefixes intact.
-        self.allocator.upload(&mut self.buffers, plan)?;
+        self.allocator.upload(&mut self.buffers, plan)
+            .inspect_err(|error| self.latch_device_loss(error))?;
         self.recorder.pipelines = ready;
         let delivered = &mut self.buffers.delivered;
         delivered.buffers.truncate(delta.buffers.len() - pending.buffers.len());
@@ -252,9 +262,13 @@ impl Renderer for VulkanRenderer {
         if self.swapchain.is_none() {
             return Ok(FrameStatus::Skipped);
         }
-        let status = self.render_frame(frame)?;
+        let status = match self.render_frame(frame) {
+            Ok(status) => status,
+            Err(VulkanError::DeviceLost) => FrameStatus::DeviceLost,
+            Err(error) => return Err(error),
+        };
         if matches!(status, FrameStatus::DeviceLost | FrameStatus::SurfaceLost) {
-            // Direct acquire losses invalidate the target just like recreation failures.
+            // A loss before submission is visible on this render and subsequent renders.
             self.swapchain = None;
             self.deferred_loss = Some(status);
         }
@@ -263,10 +277,12 @@ impl Renderer for VulkanRenderer {
     fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error> {
         self.check_device()?;
         self.dispatch_headless(work)
+            .inspect_err(|error| self.latch_device_loss(error))
     }
     fn poll_readback(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, Self::Error> {
         self.check_device()?;
         self.allocator.poll(id)
+            .inspect_err(|error| self.latch_device_loss(error))
     }
     fn frame_stats(&self) -> FrameStats { self.frame_stats }
 }
@@ -386,6 +402,8 @@ Is the public API only VulkanRenderer, VulkanConfig and NativeWindowHandle?
 Is from_raw the one pub unsafe fn with a # Safety section?
 Do rejected plans leave both delivery prefixes and the published pipelines untouched?
 Does a deferred device loss block resize, dispatch and polling without hiding its status?
+Can upload, compute or polling first detect device loss and preserve it for render without a target?
+Do other errors from those calls leave the target and any pending surface loss unchanged?
 Does failed recreation on acquire report loss or error immediately without retiring any work?
 Does only ERROR_DEVICE_LOST latch DeviceLost?
 Does SurfaceLost survive until a successful resize, including one with a zero effective extent?

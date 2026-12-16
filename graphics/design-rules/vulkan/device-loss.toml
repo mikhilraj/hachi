@@ -17,7 +17,7 @@ version = "1.0.0"
 [rule]
 name = "One recreation, then Unsupported; the session never loops on a lost device"
 description = """
-A lost surface or device is a FrameStatus, not an error. On DEVICE_LOST the Kotlin
+Render reports a lost surface or device through FrameStatus. On DEVICE_LOST the Kotlin
 DefaultGraphicsSession calls nativeDestroy then nativeCreate once and resumes; a second loss reports
 GraphicsAvailability.Unsupported(DeviceLost) and the feature keeps its Compose fallback for the rest
 of the process. A lost surface recreates the swapchain without destroying the device. Every native
@@ -26,14 +26,25 @@ model.
 """
 
 [renderer]
+first_loss = """
+Latch VulkanError::DeviceLost wherever it first occurs and drop the target. During render before
+submission, report FrameStatus::DeviceLost immediately. Resize, upload (including allocation and
+pipeline preparation), headless compute and poll_readback return the original error after latching
+it. This includes both fence queries and mapped-memory reads. Other errors from upload, compute
+or polling leave the target and any pending surface loss unchanged. Failed swapchain recreation
+still requires target recovery under the swapchain rule.
+"""
 after_submit = """
 A loss on present or subsequent recreation returns Submitted first so the engine retires the work
 and the published readbacks stay registered. Drop the failed target and report the deferred loss
 on the next render, before any new upload, acquisition or submission touches the device.
-A pending loss keeps the reporting callback enabled even without a swapchain. DeviceLost stays
-latched until teardown. Resize, headless compute and polling fail with VulkanError::DeviceLost
-without touching the device or consuming the status. Upload does nothing, render reports DeviceLost
-and caps and timings are cached. SurfaceLost remains visible until a successful resize.
+"""
+pending_loss = """
+A pending loss keeps the reporting callback enabled even without a swapchain. Render reports it
+before checking for a missing target. Upload does nothing and caps and timings are cached.
+DeviceLost supersedes SurfaceLost and stays latched until teardown. Resize, headless compute and
+polling then fail with VulkanError::DeviceLost without touching the device or consuming the status.
+SurfaceLost alone remains visible until a successful resize.
 """
 surface_lost = """\
   VK_ERROR_SURFACE_LOST_KHR or a surface that no longer presents returns FrameStatus::SurfaceLost; \
@@ -113,7 +124,9 @@ review = """\
 
 [quick_check]
 check = """
-- Is a lost surface or device returned as FrameStatus, never thrown?
+- Does render report a lost surface or device through FrameStatus?
+- If polling first detects device loss, does a second poll skip the fence query and preserve the
+  loss for render even without a swapchain?
 - Does a deferred device loss guard resize, compute and poll while remaining visible to render?
 - Can a Submitted frame followed by another surface loss trigger a second rebuild before present?
 - Is DEVICE_LOST kept distinct from PANIC, with only PANIC poisoning the session?
