@@ -1,15 +1,98 @@
 use super::super::bindings::{Binding, Bindings};
 use super::*;
-use toml_edit::Item;
+use toml_edit::{ImDocument, Item};
 
 pub(super) const FEATURES: &str = "product/features/feature-scope.toml";
 pub(super) const PRODUCT: &str = "product/product.toml";
 
-pub(super) fn owner_target(alias: &str) -> String {
-    if alias == "backend" {
-        "rust-backend".into()
-    } else {
-        alias.replace('_', "-")
+pub(super) struct FeatureScope<'a> {
+    active: Option<BTreeSet<&'a str>>,
+    deferred: BTreeSet<&'a str>,
+    pub(super) deferred_backend: BTreeSet<&'a str>,
+    pub(super) rows: Vec<&'a Item>,
+    pub(super) owners: BTreeMap<String, Vec<&'a str>>,
+}
+
+fn items(item: &Item) -> impl Iterator<Item = &Item> {
+    // A single table/value, an array of tables or an inline array.
+    std::iter::once(item)
+        .filter(|i| !i.is_array() && !i.is_array_of_tables())
+        .chain((0..).map_while(|i| item.get(i)))
+}
+
+impl<'a> FeatureScope<'a> {
+    pub(super) fn new(lock: Option<&'a ImDocument<String>>, feature: &str) -> Self {
+        let list = |key: &str| {
+            lock?.get("phases")?.get(key)?.as_array().map(|values| {
+                values
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<BTreeSet<_>>()
+            })
+        };
+        let mut deferred = list("phase_2").unwrap_or_default();
+        for id in list("split").unwrap_or_default() {
+            deferred.remove(id);
+        }
+        let mut rows = vec![];
+        let mut owners = BTreeMap::<String, Vec<&str>>::new();
+        for row in lock
+            .and_then(|doc| doc.get("features"))
+            .into_iter()
+            .flat_map(items)
+        {
+            let Some(id) = row.get("id").and_then(Item::as_str).map(str::trim) else {
+                continue;
+            };
+            if row.get("phase").is_some_and(|p| {
+                p.as_integer() != Some(1) && p.as_str().is_none_or(|s| s.trim() != "1")
+            }) {
+                deferred.insert(id);
+            }
+            if !feature.is_empty() && id == feature {
+                rows.push(row);
+                if let Some(table) = row.get("owners").and_then(Item::as_table_like) {
+                    for (alias, value) in table.iter() {
+                        let target = if alias == "backend" {
+                            "rust-backend".into()
+                        } else {
+                            alias.replace('_', "-")
+                        };
+                        owners
+                            .entry(target)
+                            .or_default()
+                            .push(value.as_str().unwrap_or_default());
+                    }
+                }
+            }
+        }
+        Self {
+            active: list("phase_1"),
+            deferred,
+            deferred_backend: list("phase_2_backend_modules").unwrap_or_default(),
+            rows,
+            owners,
+        }
+    }
+
+    pub(super) fn declares(&self, feature: &str) -> bool {
+        !self.rows.is_empty()
+            || self.deferred.contains(feature)
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|ids| ids.contains(feature))
+    }
+
+    pub(super) fn eligible(&self, feature: &str) -> bool {
+        !self.deferred.contains(feature)
+            && self.active.as_ref().is_none_or(|ids| ids.contains(feature))
+    }
+
+    pub(super) fn module_eligible(&self, m: &ModuleSummary) -> bool {
+        matches!(m.phase.trim(), "" | "1")
+            && !(m.target == "rust-backend" && self.deferred_backend.contains(m.name.as_str()))
+            && (m.features.is_empty() || m.features.iter().any(|f| self.eligible(f)))
     }
 }
 
@@ -24,11 +107,29 @@ fn unanswered(value: &str) -> bool {
     matches!(value.trim(), "" | "?" | "TBD" | "TODO") || has_fill(value)
 }
 
-fn table_marker(item: &Item) -> bool {
-    item.as_table()
-        .and_then(|table| table.decor().suffix())
-        .and_then(toml_edit::RawString::as_str)
-        .is_some_and(has_fill)
+// After an inline row's comma TOML attaches the comment to the *next*
+// element (or the array). Read only the remainder of the answer's own line.
+fn trailing_marker(item: &Item, text: &str) -> bool {
+    if let Some(table) = item.as_table() {
+        return table
+            .decor()
+            .suffix()
+            .and_then(|s| s.span())
+            .is_some_and(|span| has_fill(&text[span]));
+    }
+    item.span().is_some_and(|span| {
+        let tail = text[span.end..].trim_start_matches([' ', '\t', ',']);
+        tail.starts_with('#') && has_fill(tail.lines().next().unwrap_or_default())
+    })
+}
+
+fn marked(item: &Item, text: &str) -> bool {
+    trailing_marker(item, text)
+        || item.as_str().is_some_and(has_fill)
+        || item.span().is_some_and(|span| has_fill(&text[span]))
+        || item
+            .as_table()
+            .is_some_and(|t| t.iter().any(|(_, v)| marked(v, text)))
 }
 
 impl Bindings {
@@ -45,6 +146,15 @@ impl Bindings {
 }
 
 impl Compiler {
+    pub(super) fn feature_lock(&mut self) -> Result<Option<ImDocument<String>>> {
+        self.optional_source(FEATURES)?
+            .map(|text| {
+                ImDocument::parse(text)
+                    .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {FEATURES}")))
+            })
+            .transpose()
+    }
+
     fn feature(&mut self, id: &str) -> Result<Bindings> {
         let mut result = Bindings::default();
         if id.is_empty() {
@@ -55,12 +165,9 @@ impl Compiler {
                 .issue("feature_scope", FEATURES, "Supply a feature ID");
             return Ok(result);
         }
-        // Preserve trailing comments on numeric, boolean and array answers.
-        let doc = self
-            .optional_source(FEATURES)?
-            .unwrap_or_default()
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {FEATURES}")))?;
+        let doc = self.feature_lock()?;
+        let scope = FeatureScope::new(doc.as_ref(), id);
+        let text = doc.as_ref().map_or("", ImDocument::raw);
         let modules: Vec<_> = self
             .graph
             .scope
@@ -73,22 +180,15 @@ impl Compiler {
             targets.insert(m.target.as_str());
             result.add(&m.target, "binding", PRODUCT, "Declared");
         }
-        let rows: Vec<_> = doc
-            .get("features")
-            .into_iter()
-            // A single table, an array of tables and an inline array all retain their decor.
-            .flat_map(|item| std::iter::once(item).chain((0..).map_while(|i| item.get(i))))
-            .filter(|r| r.get("id").and_then(Item::as_str).map(str::trim) == Some(id))
-            .collect();
-        if rows.len() != 1 {
+        if scope.rows.len() != 1 {
             self.plan.issue(
                 "feature_scope",
                 FEATURES,
                 &format!("Provide one feature definition for {id}"),
             );
         }
-        for row in rows {
-            if table_marker(row) {
+        for row in &scope.rows {
+            if trailing_marker(row, text) {
                 self.plan.issue(
                     "feature_scope",
                     FEATURES,
@@ -105,50 +205,53 @@ impl Compiler {
                     .issue("missing_domain", FEATURES, "Supply a feature name");
             }
             for (key, value) in row.iter() {
-                if !(key == "name" && missing_name)
-                    && (table_marker(value)
-                        || value.as_str().is_some_and(has_fill)
-                        || has_fill(&value.to_string()))
-                {
+                if !(key == "name" && missing_name) && marked(value, text) {
                     self.plan
                         .issue("feature_scope", FEATURES, &format!("Supply {key} for {id}"));
                 }
             }
-            if let Some(owners) = row.get("owners").and_then(Item::as_table_like) {
-                for (alias, module) in owners.iter() {
-                    let t = owner_target(alias);
-                    if module.as_str() == Some("none") && !targets.contains(t.as_str()) {
-                        continue;
-                    }
-                    if !modules
-                        .iter()
-                        .any(|m| m.target == t && Some(m.name.as_str()) == module.as_str())
-                    {
-                        self.plan.issue(
-                            "missing_binding",
-                            FEATURES,
-                            &format!("Identify the active {t} module for {id}"),
-                        );
-                        result.add(&t, "owner", FEATURES, "Unresolved");
-                    } else {
-                        result.0.insert(Binding {
-                            target: t,
-                            role: "owner",
-                            source: FEATURES.into(),
-                            module: module.as_str().map(str::to_owned),
-                            provenance: "Declared",
-                        });
-                    }
-                }
+        }
+        for (target, owners) in &scope.owners {
+            let [module] = owners.as_slice() else {
+                self.plan.issue(
+                    "conflicting_owners",
+                    FEATURES,
+                    &format!("Choose one {target} owner for {id}"),
+                );
+                result.add(target, "owner", FEATURES, "Unresolved");
+                continue;
+            };
+            if *module == "none" && !targets.contains(target.as_str()) {
+                continue;
             }
-            for t in &targets {
-                if !result.names("owner").contains(*t) {
-                    self.plan.issue(
-                        "missing_owner",
-                        FEATURES,
-                        &format!("Choose the {t} owner of {id}"),
-                    );
-                }
+            if !scope.eligible(id)
+                || !modules
+                    .iter()
+                    .any(|m| m.target == *target && m.name == *module && scope.module_eligible(m))
+            {
+                self.plan.issue(
+                    "missing_binding",
+                    FEATURES,
+                    &format!("Identify the active {target} module for {id}"),
+                );
+                result.add(target, "owner", FEATURES, "Unresolved");
+            } else {
+                result.0.insert(Binding {
+                    target: target.clone(),
+                    role: "owner",
+                    source: FEATURES.into(),
+                    module: Some((*module).into()),
+                    provenance: "Declared",
+                });
+            }
+        }
+        for target in targets {
+            if !scope.owners.contains_key(target) {
+                self.plan.issue(
+                    "missing_owner",
+                    FEATURES,
+                    &format!("Choose the {target} owner of {id}"),
+                );
             }
         }
         Ok(result)
@@ -202,15 +305,18 @@ impl Compiler {
             let id = &graph.graph[idx].id;
             let mut bindings = declared.resolved.get(&idx).cloned().unwrap_or_default();
             let text = self.source(&path)?;
-            let doc = parse(&text, &path)?;
-            let row = doc.get("contract").unwrap_or(&doc);
-            let refs: Vec<_> = ["feature", "feature_id", "features", "feature_ids"]
-                .iter()
-                .filter_map(|k| row.get(*k))
-                .flat_map(entries)
-                .filter_map(Toml::as_str)
+            let doc = ImDocument::parse(text.as_str())
+                .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {path}")))?;
+            let row = doc.get("contract").unwrap_or(doc.as_item());
+            let feature_keys = ["feature", "feature_id", "features", "feature_ids"];
+            let mut references = feature_keys.iter().filter_map(|k| row.get(*k));
+            let refs: Vec<_> = references
+                .clone()
+                .flat_map(items)
+                .filter_map(Item::as_str)
                 .collect();
-            let missing_feature = refs.iter().any(|reference| unanswered(reference));
+            let missing_feature = refs.iter().any(|reference| unanswered(reference))
+                || references.any(|v| marked(v, &text));
             if !feature.is_empty()
                 && !refs.is_empty()
                 && !missing_feature
@@ -322,14 +428,30 @@ impl Compiler {
             }
             let domain = row.get("domain").or_else(|| doc.get("domain"));
             if (explicit && domain.is_none())
-                || domain.and_then(Toml::as_str).is_some_and(unanswered)
-                || doc.as_table().is_some_and(|t| t.is_empty())
+                || domain.and_then(Item::as_str).is_some_and(unanswered)
+                || domain.is_some_and(|v| marked(v, &text))
+                || doc.is_empty()
             {
                 self.plan
                     .issue("missing_domain", &path, "Supply the domain definition");
             }
+            for (key, value) in doc.iter().filter(|(k, _)| *k != "contract").chain(
+                doc.get("contract")
+                    .and_then(Item::as_table_like)
+                    .into_iter()
+                    .flat_map(|r| r.iter()),
+            ) {
+                if key != "domain" && !feature_keys.contains(&key) && marked(value, &text) {
+                    self.plan.issue(
+                        "incomplete_contract",
+                        &path,
+                        &format!("Supply {key} for {id}"),
+                    );
+                }
+            }
             if finalize
                 && explicit
+                && !graph.unresolved(idx)
                 && !duplicate
                 && owners.len() == 1
                 && !self.plan.warnings[before..].iter().any(|w| {
@@ -339,9 +461,7 @@ impl Compiler {
                     )
                 })
             {
-                let mut edit = text
-                    .parse::<toml_edit::DocumentMut>()
-                    .map_err(|_| invalid("cannot edit contract"))?;
+                let mut edit = doc.into_mut();
                 let table = if edit.contains_key("contract") {
                     edit["contract"].as_table_like_mut()
                 } else {
@@ -415,10 +535,13 @@ impl Compiler {
             }
         }
         for (source, location) in &declared.invalid_tables {
-            if !target.is_empty()
-                && location
-                    .strip_prefix("targets.")
-                    .is_some_and(|t| t != target)
+            if !filter.is_empty()
+                && source.starts_with("product/contracts/")
+                && graph.document_at(source) != selected
+                || !target.is_empty()
+                    && location
+                        .strip_prefix("targets.")
+                        .is_some_and(|t| t != target)
                 || !filter.is_empty()
                     && location.strip_prefix("contracts.").is_some_and(|id| {
                         id != filter && (selected.is_none() || graph.contract_index(id) != selected)

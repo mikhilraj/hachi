@@ -1,5 +1,5 @@
 use super::*;
-use contracts::{FEATURES, PRODUCT};
+use contracts::{FEATURES, FeatureScope, PRODUCT};
 use regex::Regex;
 use std::sync::LazyLock;
 use toml_edit::{DocumentMut, Table, value};
@@ -79,65 +79,14 @@ fn active_phase(row: &Toml) -> bool {
     })
 }
 
-struct FeatureScope<'a> {
-    active: Option<BTreeSet<&'a str>>,
-    deferred: BTreeSet<&'a str>,
-    deferred_backend: BTreeSet<&'a str>,
-    rows: Vec<&'a Toml>,
-}
-
-impl<'a> FeatureScope<'a> {
-    fn new(lock: Option<&'a Toml>, feature: &str) -> Self {
-        let list = |key| {
-            lock?.get("phases")?.get(key)?.as_array().map(|values| {
-                values
-                    .iter()
-                    .filter_map(Toml::as_str)
-                    .collect::<BTreeSet<_>>()
-            })
-        };
-        let mut deferred = list("phase_2").unwrap_or_default();
-        let mut rows = vec![];
-        for row in lock
-            .and_then(|doc| doc.get("features"))
-            .into_iter()
-            .flat_map(entries)
-        {
-            let id = field(row, "id");
-            if !active_phase(row) {
-                deferred.insert(id);
-            }
-            if !feature.is_empty() && id == feature {
-                rows.push(row);
-            }
-        }
-        Self {
-            active: list("phase_1"),
-            deferred,
-            deferred_backend: list("phase_2_backend_modules").unwrap_or_default(),
-            rows,
-        }
-    }
-
-    fn eligible(&self, feature: &str) -> bool {
-        !self.deferred.contains(feature)
-            && self.active.as_ref().is_none_or(|ids| ids.contains(feature))
-    }
-
-    fn module_eligible(&self, m: &ModuleSummary) -> bool {
-        matches!(m.phase.trim(), "" | "1")
-            && !(m.target == "rust-backend" && self.deferred_backend.contains(m.name.as_str()))
-            && (m.features.is_empty() || m.features.iter().any(|f| self.eligible(f)))
-    }
-}
-
 // Only declarations at the crate or file module's own level can satisfy the
 // path. Mask comments and literals before skipping attributes and nested items.
 fn module_index(text: &str, component: &str) -> Result<Option<String>> {
     static TOKENS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\bmod\s+(?:r#)?(\w+)\s*([;{])|[;{}()\[\]]").unwrap());
-    static REDIRECT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"#\s*\[\s*(?:cfg_attr\s*\([^\]]*\b)?path\s*=").unwrap());
+    static CONDITIONAL_OR_REDIRECTED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"#\s*\[\s*(?:r#)?(?:cfg_attr\s*\([^\]]*\b)?(?:path\s*=|cfg\s*\()").unwrap()
+    });
     if !identifier(component, false) {
         return Err(invalid("invalid Rust module identifier"));
     }
@@ -148,7 +97,10 @@ fn module_index(text: &str, component: &str) -> Result<Option<String>> {
     for token in TOKENS.captures_iter(&masked) {
         let span = token.get(0).unwrap();
         if depth == 0 && token.get(1).is_some_and(|name| name.as_str() == component) {
-            if found || &token[2] == "{" || REDIRECT.is_match(&masked[item_start..span.start()]) {
+            if found
+                || &token[2] == "{"
+                || CONDITIONAL_OR_REDIRECTED.is_match(&masked[item_start..span.start()])
+            {
                 return Ok(None);
             }
             found = true;
@@ -488,15 +440,12 @@ impl Compiler {
             return vec![];
         }
         if matches!(kind, "artifact" | "layer") {
-            let owners: Vec<_> = scope
-                .rows
-                .iter()
-                .filter_map(|row| row.get("owners")?.as_table())
-                .flatten()
-                .filter(|(alias, _)| contracts::owner_target(alias) == target)
-                .map(|(_, value)| value.as_str().unwrap_or_default())
-                .collect();
-            if let [owner] = owners.as_slice() {
+            let owners = scope
+                .owners
+                .get(target)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if let [owner] = owners {
                 modules.retain(|m| m.name == *owner);
             }
             if owners.len() > 1
@@ -549,9 +498,11 @@ impl Compiler {
             .collect()
     }
 
-    fn seed(&mut self, path: &str, target: &str, text: String, sources: &[String]) -> Result<()> {
+    // Return whether the proposed file still has the generated contents.
+    fn seed(&mut self, path: &str, target: &str, text: String, sources: &[String]) -> Result<bool> {
         let old = self.existing(path)?;
-        if old.as_ref().is_some_and(|s| s != &text) {
+        let generated = old.as_ref().is_none_or(|s| s == &text);
+        if !generated {
             self.plan
                 .warn("existing_file", path, "Preserving existing implementation");
         }
@@ -561,7 +512,8 @@ impl Compiler {
             old.as_deref(),
             old.clone().unwrap_or(text),
             sources.iter().cloned(),
-        )
+        )?;
+        Ok(generated)
     }
 
     fn build_logic(&mut self, prefix: &str, plugins: BTreeMap<String, String>) -> Result<bool> {
@@ -609,12 +561,30 @@ impl Compiler {
             } else {
                 ("sdk", SDK_SETUP)
             };
-            self.seed(
-                &format!("{logic}/convention/src/main/kotlin/{package}/{id}.gradle.kts"),
+            let path = format!("{logic}/convention/src/main/kotlin/{package}/{id}.gradle.kts");
+            if self.seed(
+                &path,
                 &owner,
                 "plugins {\n    base\n}\n".into(),
                 &[REGISTRY.into(), PROJECT.into(), source.into()],
-            )?;
+            )? {
+                let action = if owner == "kotlin-app" {
+                    "apply the Android library, Kotlin and Compose plugins"
+                } else if id.ends_with(".jvm") {
+                    "apply the Kotlin/JVM plugin and configure the toolchain"
+                } else if id.ends_with(".android") {
+                    "configure the Android library plugin and Kotlin compilation"
+                } else if id.ends_with(".publishing") {
+                    "configure maven-publish and public ABI validation"
+                } else {
+                    "register the firewall checks checkDependencyOwners and checkLayerEdges"
+                };
+                self.plan.warn(
+                    "incomplete_plugin",
+                    &path,
+                    &format!("{id} only applies Gradle base. To finish the convention, {action}."),
+                );
+            }
         }
         Ok(true)
     }
@@ -694,18 +664,19 @@ impl Compiler {
         } else {
             vec![target.into()]
         };
-        let lock = self.optional_metadata(FEATURES)?;
+        let lock = self.feature_lock()?;
         // A declared ID passed as the name selects the same feature as an
         // explicit argument. Keep free-form names available for new features.
         let by_name = kind == "feature" && feature.is_empty();
         let features = FeatureScope::new(lock.as_ref(), if by_name { name } else { feature });
         let feature = if by_name
-            && (!features.rows.is_empty()
-                || features.deferred.contains(name)
-                || features
-                    .active
-                    .as_ref()
-                    .is_some_and(|ids| ids.contains(name)))
+            && (features.declares(name)
+                || self
+                    .graph
+                    .scope
+                    .modules
+                    .iter()
+                    .any(|m| m.features.iter().any(|f| f == name)))
         {
             name
         } else {
@@ -860,7 +831,7 @@ impl Compiler {
                                     module_index(old.as_deref().unwrap_or_default(), component)?
                                 else {
                                     let reason = format!(
-                                        "Resolve duplicate, inline or #[path]-redirected declarations for module {component}"
+                                        "Resolve duplicate, inline, conditional or #[path]-redirected declarations for module {component}"
                                     );
                                     self.plan.issue("conflicting_module", &dest, &reason);
                                     continue 'layers;
@@ -953,7 +924,7 @@ mod tests {
             "#[doc(hidden)] pub(super) mod models;",
             "#[path = \"legacy.rs\"] mod other; pub mod models;",
             "// #[path = \"legacy.rs\"]\nmod models;",
-            "#[cfg(test)]\npub(in crate::domain) mod\n models /* types */;",
+            "#[doc(hidden)]\npub(in crate::domain) mod\n models /* types */;",
             "mod r#models;",
             "mod other; pub mod models;",
         ] {
@@ -961,6 +932,9 @@ mod tests {
         }
         for text in [
             "mod models {}",
+            "#[cfg(test)]\npub(in crate::domain) mod\n models /* types */;",
+            "#[r#path = \"legacy.rs\"] pub(crate) mod models;",
+            "#[cfg_attr(unix, cfg(test))] pub mod models;",
             "pub mod models;\npub(crate) mod models;\n",
             "#[path = \"legacy.rs\"] pub(crate) mod models;",
             "#[path=\"legacy.rs\"]\n#[doc(hidden)]\npub mod models;",

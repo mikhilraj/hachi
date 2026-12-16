@@ -2,6 +2,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 mod contracts;
+mod render;
 mod scaffold;
 mod symbols;
 
@@ -645,22 +646,24 @@ fn render_compilable_newtype_and_entry_point_and_resolve_elisions() {
         );
     }
 
-    let mut args = json!({"target":"kotlin-sdk","template_path":"kotlin/modules/_template/application/orchestration/handlers.toml","mode":"complete","output_path":"out/Handler.kt",
+    for mode in ["complete", "stub"] {
+        let mut args = json!({"target":"kotlin-sdk","template_path":"kotlin/modules/_template/application/orchestration/handlers.toml","mode":mode,"output_path":format!("out/{mode}/Handler.kt"),
         "substitutions":{"Verb":"Get","Noun":"Loan","module":"dueback","call":"get","core":"core","CoreContract":"Core","gate":"gate","GateContract":"Gate","mapper":"mapper","Dto":"LoanDto"}});
-    let plan = tool_payload(&session.call("hachi_render_artifact", args.clone()));
-    for (i, answer) in ["command", "command.id"].iter().enumerate() {
-        let key = format!("expression_{}", i + 1);
-        assert_eq!(plan["next_questions"][i]["prompt"], key);
-        args["substitutions"][&key] = json!(answer);
+        let plan = tool_payload(&session.call("hachi_render_artifact", args.clone()));
+        for (i, answer) in ["command", "command.id"].iter().enumerate() {
+            let key = format!("expression_{}", i + 1);
+            assert_eq!(plan["next_questions"][i]["prompt"], key);
+            args["substitutions"][&key] = json!(answer);
+        }
+        let plan = preview(&mut session, &repo, "hachi_render_artifact", args);
+        assert_eq!(plan["next_questions"], json!([]));
+        let output = plan["operations"][0]["content"].as_str().unwrap();
+        assert!(
+            output.contains("gate.check(command)")
+                && output.contains("core.get(command.id)")
+                && !output.contains("...")
+        );
     }
-    let plan = preview(&mut session, &repo, "hachi_render_artifact", args);
-    assert_eq!(plan["next_questions"], json!([]));
-    let output = plan["operations"][0]["content"].as_str().unwrap();
-    assert!(
-        output.contains("gate.check(command)")
-            && output.contains("core.get(command.id)")
-            && !output.contains("...")
-    );
     session.finish();
 }
 
@@ -888,7 +891,7 @@ fn python_exception_list_and_handling_policy_are_independent() {
         write_file(
             &repo.join(file),
             &format!(
-                "class Loans:\n    def start(self):\n        \"\"\"Starts the selected loan.\n        Raises: {raises}{handling}\n        \"\"\"\n        pass\n"
+                "class Loans:\n    def start(self):\n        \"\"\"Starts the selected loan.\n        Raises: {raises}{handling}\n        Visibility:\n            Public: the router's start endpoint calls it as part of the service's use-case surface.\n        \"\"\"\n        pass\n"
             ),
         );
         let report = tool_payload(&session.call("hachi_docs", args.clone()));
@@ -902,6 +905,7 @@ fn python_exception_list_and_handling_policy_are_independent() {
                 f["code"] == "error_drift"
                     || label.starts_with("Raises")
                     || label.starts_with("Error Handling")
+                    || label.starts_with("Visibility")
             })
             .collect();
         if let Some((code, label)) = expected {
@@ -969,6 +973,9 @@ fn composable_audit_groups_wrapped_entries_and_flags_metadata_tokens() {
  * - `onEvent: (RenewalDetailUiEvent) -> Unit`: the single intent channel, stable because the Route
  *   remembers it
  * - `modifier: Modifier`: the caller's layout modifier, applied to the root surface last
+ * Recomposition:
+ * Skippable: the state is @Immutable with ImmutableList fields and the callback is stable.
+ * The hold progress is a deferred read, so the indicator redraws without recomposing the screen.
  * Created_by: {developer.name}
  * Created_on: {DD-MMM-YYYY}
  */
@@ -994,21 +1001,143 @@ internal @Composable fun BorrowScreen(onEvent: (RenewalDetailUiEvent) -> Unit, m
             && f["code"] != "missing_parameter"),
         "{findings:?}"
     );
+    for marker in ["-", "*", "+"] {
+        write_file(
+            &repo.join(file),
+            &text.replace(
+                "- `modifier: Modifier`: the caller's layout modifier, applied to the root surface last",
+                &format!("{marker} `modifier`: the actual item to be removed from storage today"),
+            ),
+        );
+        let report = tool_payload(&session.call("hachi_docs", args.clone()));
+        assert!(
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "invalid_section"
+                    && f["detail"].as_str().unwrap().starts_with("Parameters"))
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn parameter_repair_removes_obsolete_blocks_and_keeps_flush_left_notes() {
+    let tmp = schema_repo(
+        "rust-backend",
+        "rust-backend/comment-structures/modules/_template/application/transformation/mappers/function.toml",
+    );
+    let repo = tmp.path();
+    let file = "backend/crates/loans/application/src/transformation/mappers/items.rs";
+    let current = "/// - `item`: Loan ID.\n/// `None` means the loan was closed.\n/// note: keep the receipt.\n";
+    let obsolete = "/// - `old`: Loan reference.\n///   note: this was populated by old clients.\n///   A second line.\n";
     write_file(
         &repo.join(file),
-        &text.replace(
-            "the caller's layout modifier, applied to the root surface last",
-            "too short",
-        ),
+        &format!("/// Parameters:\n{obsolete}{current}pub fn count(item: u8) -> u8 {{ item }}\n"),
     );
-    let report = tool_payload(&session.call("hachi_docs", args));
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"rust-backend","action":"repair-preview","paths":[file]}),
+    );
+    let output = plan["operations"][0]["content"].as_str().unwrap();
     assert!(
-        report["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["code"] == "invalid_section"
-                && f["detail"].as_str().unwrap().starts_with("Parameters"))
+        output.starts_with(&format!("/// Parameters:\n{current}")),
+        "{output}"
     );
+    assert!(!output.contains("old") && !output.contains("second line"));
+
+    let plain = "/// Parameters:\n/// item: Loan ID.\n/// count: Loan count.\n/// note: keep the receipt.\n";
+    write_file(
+        &repo.join(file),
+        &format!("{plain}pub fn count(item: u8, count: u8) -> u8 {{ item + count }}\n"),
+    );
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"rust-backend","action":"repair-preview","paths":[file]}),
+    );
+    let output = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        output.starts_with(plain) && !output.contains("`count`:"),
+        "{output}"
+    );
+    session.finish();
+}
+
+#[test]
+fn doxygen_directions_and_callback_sections_survive_repair() {
+    let schema = "c-lib/comment-structures/modules/_template/abi/callbacks/typedef.toml";
+    let tmp = schema_repo("c-lib", schema);
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let args = json!({"target":"c-lib","action":"repair-preview","paths":["loans.h"]});
+    let params = " * @param [in] name Borrower name used for the printed receipt.\n * @param [out] count Number of active loans.\n * @param [in,out] total Running total.\n * @param[in] id Library ID.\n";
+    write_file(
+        &repo.join("loans.h"),
+        &format!("/**\n{params} */\nint run(const char*name, int*count, int*total, int id);\n"),
+    );
+    let plan = preview(&mut session, repo, "hachi_docs", args.clone());
+    let output = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        output.contains(params) && !output.contains("[description]"),
+        "{output}"
+    );
+
+    let schema: toml::Value = fs::read_to_string(real_stack_root().join(schema))
+        .unwrap()
+        .parse()
+        .unwrap();
+    for example in ["report_only", "request_response"] {
+        let source = schema["examples"][example]
+            .as_str()
+            .unwrap()
+            .replace("{c_prefix}", "loans")
+            .replace("{C_PREFIX}", "LOANS")
+            .replace("{sdk_version}", "1.0");
+        write_file(&repo.join("loans.h"), &source);
+        let plan = preview(&mut session, repo, "hachi_docs", args.clone());
+        assert_eq!(plan["coverage"]["matched"], 1);
+        assert_eq!(plan["findings"], json!([]), "{example}");
+        assert_eq!(plan["operations"][0]["action"], "noop");
+    }
+    session.finish();
+}
+
+#[test]
+fn audit_distinguishes_route_parameters_from_template_fields() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let args = json!({"target":"rust-backend","action":"audit","paths":["loans.rs"]});
+    for (purpose, expected) in [
+        ("Handles requests to `GET /loans/{id}`.", false),
+        ("See `https://example.test/loans/{id}?page={page}`.", false),
+        ("Handles `/loans/{id}` for {developer.name}.", true),
+    ] {
+        write_file(
+            &repo.join("loans.rs"),
+            &format!("/// Purpose: {purpose}\npub fn show() {{}}\n"),
+        );
+        let report = tool_payload(&session.call("hachi_docs", args.clone()));
+        assert_eq!(
+            report["findings"].as_array().unwrap().len(),
+            usize::from(expected),
+            "{report}"
+        );
+        if expected {
+            assert_eq!(report["findings"][0]["code"], "placeholder");
+        }
+    }
     session.finish();
 }

@@ -157,17 +157,81 @@ impl Builder {
         Ok(())
     }
 
-    pub(super) fn contract(&mut self, idx: NodeIndex, path: &str, doc: &Toml) -> Result<()> {
-        for row in std::iter::once(doc)
-            .chain(doc.get("contract"))
-            .chain(doc.get("metadata"))
-        {
-            self.binding_table(ContractRef::Resolved(idx), path, row)?;
+    pub(super) fn contract(
+        &mut self,
+        idx: NodeIndex,
+        path: &str,
+        doc: &Toml,
+        text: &str,
+    ) -> Result<()> {
+        // Value erases the distinction between an inline list of bindings
+        // and repeated [[bindings]] containers. Check syntax only for lists.
+        let syntax = std::cell::LazyCell::new(|| toml_edit::ImDocument::parse(text));
+        for (key, row) in [
+            ("", Some(doc)),
+            ("contract", doc.get("contract")),
+            ("metadata", doc.get("metadata")),
+        ] {
+            let Some(row) = row else { continue };
+            if !row.is_table() {
+                self.invalid_table(path, key.into(), Some(idx))?;
+                continue;
+            }
+            let reference = ContractRef::Resolved(idx);
+            self.binding_fields(reference, path, row)?;
+            for container in ["targets", "bindings"] {
+                let Some(value) = row.get(container) else {
+                    continue;
+                };
+                let inline_list = value.is_array()
+                    && syntax.as_ref().is_ok_and(|parsed| {
+                        let row = if key.is_empty() {
+                            Some(parsed.as_item())
+                        } else {
+                            parsed.get(key)
+                        };
+                        row.and_then(|r| r.get(container))
+                            .is_some_and(toml_edit::Item::is_array)
+                    });
+                if !value.is_table() && !inline_list {
+                    let location = if key.is_empty() {
+                        container.into()
+                    } else {
+                        format!("{key}.{container}")
+                    };
+                    self.invalid_table(path, location, Some(idx))?;
+                    continue;
+                }
+                self.binding_rows(reference, path, container, value)?;
+            }
         }
         Ok(())
     }
 
     fn binding_table(
+        &mut self,
+        reference: ContractRef<'_>,
+        source: &str,
+        row: &Toml,
+    ) -> Result<()> {
+        self.binding_fields(reference, source, row)?;
+        if let Some(value) = row.get("targets") {
+            for name in string_entries("targets", value) {
+                self.bind(
+                    reference,
+                    source,
+                    "binding",
+                    name.as_deref().map_err(String::as_str),
+                )?;
+            }
+        }
+        if let Some(rows) = row.get("bindings") {
+            self.binding_rows(reference, source, "bindings", rows)?;
+        }
+        Ok(())
+    }
+
+    fn binding_fields(
         &mut self,
         reference: ContractRef<'_>,
         source: &str,
@@ -184,7 +248,6 @@ impl Builder {
             ("consumers", "consumer"),
             ("consumed_by", "consumer"),
             ("binds", "binding"),
-            ("targets", "binding"),
         ] {
             if let Some(value) = row.get(key) {
                 for name in string_entries(key, value) {
@@ -197,14 +260,21 @@ impl Builder {
                 }
             }
         }
-        let Some(rows) = row.get("bindings") else {
-            return Ok(());
-        };
+        Ok(())
+    }
+
+    fn binding_rows(
+        &mut self,
+        reference: ContractRef<'_>,
+        source: &str,
+        container: &str,
+        rows: &Toml,
+    ) -> Result<()> {
         for (i, row) in entries(rows).iter().enumerate() {
             let location = if rows.is_array() {
-                format!("bindings[{i}]")
+                format!("{container}[{i}]")
             } else {
-                "bindings".into()
+                container.into()
             };
             if let Some(t) = row.as_str().filter(|t| !t.trim().is_empty()) {
                 self.bind(reference, source, "binding", Ok(t))?;

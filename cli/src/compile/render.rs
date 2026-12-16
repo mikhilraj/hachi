@@ -4,6 +4,9 @@ use std::sync::LazyLock;
 
 static SLOT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{\s*([A-Za-z_]\w*)\s*\}\}|\{([A-Za-z_]\w*)\}").unwrap());
+static TS_BINDING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:\b(?:const|let|var|import|export)\s*|\(\s*)\{([A-Za-z_]\w*)\}\s*(?:[=:;]|from\b|\)\s*=>)").unwrap()
+});
 
 pub(super) fn substitute(
     input: &str,
@@ -19,18 +22,56 @@ fn substitute_in(
     values: &Map<String, Value>,
     missing: &mut BTreeSet<String>,
 ) -> Result<String> {
+    // A single-braced expression can refer to a local binding. Collect the
+    // names used outside slots, excluding strings and comments. Double braces
+    // and slots embedded in a larger name remain explicit substitutions.
+    let code = (language == "typescript")
+        .then(|| symbols::mask(input, language))
+        .transpose()?;
+    let ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let mut names: BTreeSet<_> = code
+        .iter()
+        .flat_map(|s| SLOT.split(s))
+        .flat_map(|s| s.split(|c| !ident(c)))
+        .filter(|s| !s.is_empty())
+        .collect();
+    // A single destructured binding can itself look exactly like a slot.
+    if let Some(code) = &code {
+        for capture in TS_BINDING.captures_iter(code) {
+            names.insert(capture.get(1).unwrap().as_str());
+        }
+    }
     let mut output = String::new();
     let mut pos = 0;
+    let mut in_tag = false;
     for capture in SLOT.captures_iter(input) {
         check_cancelled()?;
         let slot = capture.get(0).unwrap();
-        // Keep ${name} intact for source-language interpolation, even if the
-        // caller supplied a substitution with the same name.
-        if language == "typescript" && input[..slot.start()].ends_with('$') {
-            continue;
-        }
-        output.push_str(&input[pos..slot.start()]);
         let key = capture.get(1).or_else(|| capture.get(2)).unwrap().as_str();
+        output.push_str(&input[pos..slot.start()]);
+        let preceding = pos..slot.start();
+        pos = slot.end();
+        if let Some(code) = &code {
+            if let Some(delimiter) = code[preceding].matches(['<', '>', ';']).next_back() {
+                in_tag = delimiter == "<";
+            }
+            let before = &input[..slot.start()];
+            let after = &input[slot.end()..];
+            let left = before.trim_end();
+            let jsx = in_tag && left.ends_with('=')
+                || left.ends_with('>') && !left.ends_with("=>")
+                || after.trim_start().starts_with("</");
+            if before.ends_with('$')
+                || capture.get(2).is_some()
+                    && code.as_bytes()[slot.start()] == b'{'
+                    && !before.ends_with(ident)
+                    && !after.starts_with(ident)
+                    && (names.contains(key) || jsx)
+            {
+                output.push_str(slot.as_str());
+                continue;
+            }
+        }
         if let Some(s) = values.get(key).and_then(Value::as_str) {
             output.push_str(s);
         } else {
@@ -40,10 +81,75 @@ fn substitute_in(
         if output.len() as u64 > MAX_QUERY_FILE_BYTES || missing.len() > 256 {
             return Err(invalid("template expansion too large"));
         }
-        pos = slot.end();
     }
     output.push_str(&input[pos..]);
     Ok(output)
+}
+
+// Parse only short declaration fragments. Even a small source file could
+// otherwise ask the recursive Rust parser to descend thousands of levels.
+fn rust_syntax<T: syn::parse::Parse>(text: &str, part: &str) -> Result<T> {
+    let unsupported = || {
+        invalid(&format!(
+            "unsupported Rust template: invalid or oversized {part}"
+        ))
+    };
+    if text.len() > 4096
+        || text.split_whitespace().count() > 64
+        || text
+            .matches(|c: char| c.is_ascii_punctuation() && c != '_')
+            .count()
+            > 64
+    {
+        return Err(unsupported());
+    }
+    syn::parse_str(text).map_err(|_| unsupported())
+}
+
+// Validate the declaration's shape even before the caller supplies every
+// slot. The original spelling stays in the preview for the question pass.
+fn rust_slot(text: &str, values: &Map<String, Value>) -> Result<String> {
+    let mut missing = BTreeSet::new();
+    let expanded = substitute(text, values, &mut missing)?;
+    if missing.is_empty() {
+        Ok(expanded)
+    } else {
+        Ok(SLOT.replace_all(&expanded, "Slot").into_owned())
+    }
+}
+
+fn rust_ident(name: &str, values: &Map<String, Value>) -> Result<()> {
+    let expanded = rust_slot(name, values)?;
+    let id: syn::Ident = rust_syntax(&expanded, "identifier")?;
+    if id == "gen" || id != expanded {
+        return Err(invalid("unsupported Rust template: invalid identifier"));
+    }
+    Ok(())
+}
+
+fn stub_body(sig: &syn::Signature) -> String {
+    if let syn::ReturnType::Type(_, ty) = &sig.output
+        && let syn::Type::ImplTrait(opaque) = &**ty
+    {
+        if opaque.bounds.len() == 1
+            && let Some(syn::TypeParamBound::Trait(bound)) = opaque.bounds.first()
+            && let Some(segment) = bound.path.segments.last()
+            && segment.ident == "Iterator"
+            && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+            && args
+                .args
+                .iter()
+                .any(|arg| matches!(arg, syn::GenericArgument::AssocType(a) if a.ident == "Item"))
+        {
+            return "std::iter::empty()".into();
+        }
+        // A diverging expression need not implement the promised trait.
+        return format!(
+            "{{{}_body}}",
+            sig.ident.to_string().trim_start_matches("r#")
+        );
+    }
+    "todo!()".into()
 }
 
 fn rust(
@@ -63,6 +169,9 @@ fn rust(
             .and_then(Toml::as_array)
     {
         let list: Vec<_> = derives.iter().filter_map(Toml::as_str).collect();
+        for item in &list {
+            rust_syntax::<syn::Path>(&rust_slot(item, values)?, "derive path")?;
+        }
         if !list.is_empty() {
             result.push_str(&format!("#[derive({})]\n", list.join(", ")));
         }
@@ -84,15 +193,23 @@ fn rust(
         "enum" => "enum",
         "const" => "const",
         "fn" | "function" => "fn",
-        _ => "struct",
+        "struct" => "struct",
+        _ => {
+            return Err(invalid(
+                "unsupported Rust template: expected a declaration or literal body",
+            ));
+        }
     };
+    rust_ident(name, values)?;
     let vis = if matches!(visibility, "private" | "") || keyword == "impl" {
         String::new()
     } else {
+        rust_syntax::<syn::Visibility>(&rust_slot(visibility, values)?, "visibility")?;
         format!("{visibility} ")
     };
     result.push_str(&format!("{vis}{keyword} {name}"));
     if keyword == "const" {
+        rust_syntax::<syn::Type>(&rust_slot("{Type}", values)?, "constant type")?;
         result.push_str(": {Type} = {Value};\n");
         return Ok(result);
     }
@@ -114,15 +231,28 @@ fn rust(
         f.get("name").is_some_and(Toml::is_integer)
             || field(f, "name").starts_with(|c: char| c.is_ascii_digit())
     });
+    if tuple || mode != "skeleton" {
+        for f in fields {
+            if !tuple {
+                rust_ident(field(f, "name"), values)?;
+            }
+            let ty: syn::Type = rust_syntax(&rust_slot(field(f, "type"), values)?, "field type")?;
+            if matches!(ty, syn::Type::ImplTrait(_) | syn::Type::Infer(_)) {
+                return Err(invalid(
+                    "unsupported Rust template: expected a concrete field type",
+                ));
+            }
+        }
+    }
     if tuple {
         result.push('(');
         for (i, f) in fields.iter().enumerate() {
             let ty = field(f, "type");
             let positional = field(f, "name") == i.to_string()
                 || f.get("name").and_then(Toml::as_integer) == Some(i as i64);
-            if !positional || ty.is_empty() {
+            if !positional {
                 return Err(invalid(
-                    "tuple fields must be typed and numbered consecutively from zero",
+                    "unsupported Rust template: tuple fields must be numbered consecutively from zero",
                 ));
             }
             if i > 0 {
@@ -136,9 +266,7 @@ fn rust(
         if mode != "skeleton" {
             for f in fields {
                 let (key, ty) = (field(f, "name"), field(f, "type"));
-                if !key.is_empty() && !ty.is_empty() {
-                    result.push_str(&format!("    {key}: {ty},\n"));
-                }
+                result.push_str(&format!("    {key}: {ty},\n"));
             }
         }
     }
@@ -163,6 +291,16 @@ fn rust(
         if sig.is_empty() {
             continue;
         }
+        let mut missing = BTreeSet::new();
+        let expanded = substitute(sig, values, &mut missing)?;
+        let method = if missing.is_empty() {
+            Some(rust_syntax::<syn::ImplItemFn>(
+                &format!("{expanded} {{}}"),
+                "method signature",
+            )?)
+        } else {
+            None
+        };
         if keyword == "trait" {
             result.push_str(&format!("    {};\n", sig.trim_start_matches("pub ")));
             continue;
@@ -171,16 +309,19 @@ fn rust(
         let body = if mode == "stub" {
             // A slot may supply several parameters. Inspect the expanded
             // signature but leave the source for the single rendering pass.
-            let expanded = substitute(sig, values, &mut BTreeSet::new())?;
-            for method in symbols::scan(&expanded, "rust")? {
-                for param in method.parameters {
-                    let id = param.strip_prefix("r#").unwrap_or(&param);
-                    if id.chars().all(|c| c == '_' || c.is_alphanumeric()) {
+            if let Some(method) = method {
+                for arg in &method.sig.inputs {
+                    if let syn::FnArg::Typed(arg) = arg
+                        && let syn::Pat::Ident(id) = &*arg.pat
+                    {
+                        let param = &id.ident;
                         result.push_str(&format!("        let _ = {param};\n"));
                     }
                 }
+                stub_body(&method.sig)
+            } else {
+                "todo!()".into()
             }
-            "todo!()".into()
         } else if !field(m, "body").is_empty() {
             field(m, "body").to_owned()
         } else {
@@ -357,7 +498,7 @@ impl Compiler {
         let language =
             symbols::language(&output).unwrap_or_else(|| rel.split('/').next().unwrap_or(target));
         let mut raw = template(&doc, mode, 0, &values)?;
-        if mode == "complete" && raw.contains("...") {
+        if (mode == "complete" || mode == "stub" && language == "kotlin") && raw.contains("...") {
             raw = expression_slots(&raw, language)?;
         }
         let proposed = substitute_in(&raw, language, &values, &mut missing)?;
@@ -388,6 +529,30 @@ mod tests {
                 assert!(result.is_err());
             }
         }
+    }
+
+    #[test]
+    fn rust_fields_validate_supplied_values_and_leave_open_slots() {
+        let doc = "rust_type='struct'\nname_pattern='{Name}'\n[[fields.common]]\nname='{key}'\ntype='Vec<{Item}>'".parse().unwrap();
+        let raw = template(&doc, "stub", 0, &Map::new()).unwrap();
+        assert!(raw.contains("{key}: Vec<{Item}>"));
+        for bad in [
+            json!({"Name":"Record | Entity"}),
+            json!({"key":"type"}),
+            json!({"Item":"Loan (borrowed or due)"}),
+            json!({"Item":"&".repeat(4096)}),
+        ] {
+            assert!(template(&doc, "stub", 0, bad.as_object().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn opaque_return_without_a_known_stub_requests_a_body() {
+        let doc = "rust_type='struct'\nname_pattern='Loan'\n[[methods.common]]\nsignature='pub fn status(&self) -> impl std::fmt::Display'".parse().unwrap();
+        let raw = template(&doc, "stub", 0, &Map::new()).unwrap();
+        let mut missing = BTreeSet::new();
+        substitute(&raw, &Map::new(), &mut missing).unwrap();
+        assert_eq!(missing, BTreeSet::from(["status_body".into()]));
     }
 
     #[test]
@@ -430,6 +595,24 @@ mod tests {
             "`${locale}:${timeZone}` en"
         );
         assert!(blanks.is_empty());
+    }
+
+    #[test]
+    fn typescript_bindings_and_jsx_coexist_with_explicit_slots() {
+        let input = "const {label} = props; const local = 1; const obj = {local}; const n = {count};\n<{Project}Card hidden={false}>{label}</{Project}Card> {{ label }}";
+        let values = json!({"local":"x","label":"Loans","count":"2","Project":"Library"});
+        let mut missing = BTreeSet::new();
+        assert_eq!(
+            substitute_in(
+                input,
+                "typescript",
+                values.as_object().unwrap(),
+                &mut missing
+            )
+            .unwrap(),
+            "const {label} = props; const local = 1; const obj = {local}; const n = 2;\n<LibraryCard hidden={false}>{label}</LibraryCard> Loans"
+        );
+        assert!(missing.is_empty());
     }
 
     #[test]

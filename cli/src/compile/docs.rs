@@ -256,7 +256,7 @@ impl Compiler {
                     if !doc.trim().is_empty() {
                         local.documented += 1;
                     }
-                    let parsed = Comment::read(doc, lang);
+                    let parsed = Comment::read(doc, lang, schema, &symbol);
                     let mut issues = parsed.audit(&symbol, schema);
                     local.drift += issues.len();
                     for (code, detail) in &issues {
@@ -294,8 +294,9 @@ impl Compiler {
                             parsed.render(&symbol, schema, lang, indent, raw)?
                         };
                         if rendered != raw {
-                            issues = Comment::read(comment_body(&rendered, lang), lang)
-                                .audit(&symbol, schema);
+                            issues =
+                                Comment::read(comment_body(&rendered, lang), lang, schema, &symbol)
+                                    .audit(&symbol, schema);
                         }
                         self.budget.charge(rendered.len() + path.len())?;
                         renderings.push(json!({"path":path,"symbol":symbol.name,"line":symbol.line,"comment":rendered}));
@@ -410,10 +411,18 @@ fn callable(s: &Symbol) -> bool {
     matches!(s.kind.as_str(), "function" | "method" | "composable")
 }
 
+// Callback typedefs have named arguments, but their status codes and void
+// return descriptions are governed by the Doxygen schema.
+fn accepts_parameters(s: &Symbol) -> bool {
+    callable(s) || s.kind == "typedef"
+}
+
 fn section_key(label: &str) -> String {
     let label = label.trim().to_ascii_lowercase();
     match label.as_str() {
-        "params" | "arguments" | "args" | "parameter" | "param" => "parameters".into(),
+        "params" | "arguments" | "args" | "parameter" | "param" | "input parameters" => {
+            "parameters".into()
+        }
         "return value" | "return" | "return type" | "result" => "returns".into(),
         "throws" | "exceptions" | "error" | "domain errors" => "errors".into(),
         _ => label,
@@ -439,7 +448,9 @@ fn placeholder(value: &str) -> bool {
     static BLANK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?im)(?:^|:\s*|-\s*|^\w+\s+)\[[^\[\]\n]*\][.!]?\s*$|\[\s*(?:description|error conditions|fill)\s*\]|\{[\w.-]+(?: [\w.-]+)*\}").unwrap()
     });
-    BLANK.is_match(value.trim())
+    static ROUTE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)`(?:[a-z]+[ \t]+)?(?:https?://|/)[^\s`]*`").unwrap());
+    ROUTE.split(value.trim()).any(|text| BLANK.is_match(text))
 }
 
 impl Section {
@@ -492,9 +503,20 @@ impl Section {
         let min: usize = count.trim().parse().ok()?;
         let lines = value.lines().filter(|l| !l.trim().is_empty());
         let invalid = match rule {
-            "min_length" if self.kind.contains("list") => lines
-                .clone()
-                .any(|line| line.split_whitespace().count() < min),
+            "min_length" if self.kind.contains("list") => {
+                let params = matches!(
+                    section_key(&self.name).as_str(),
+                    "parameters" | "output parameters"
+                );
+                lines.clone().any(|line| {
+                    let description = if params {
+                        parameter_entry(line, true).map_or(line, |(_, description)| description)
+                    } else {
+                        list_item(line).unwrap_or(line)
+                    };
+                    description.split_whitespace().count() < min
+                })
+            }
             "min_length" => words < min,
             "min_length_per_line" => lines.clone().any(|line| line.chars().count() < min),
             "min_items" => lines.count() < min,
@@ -542,32 +564,111 @@ impl Part {
 struct Comment<'a> {
     lines: Vec<&'a str>,
     parts: BTreeMap<String, Part>,
-    params: BTreeMap<String, usize>,
+    params: BTreeMap<String, Vec<usize>>,
 }
 
-// A bare name can introduce a Google-style argument, with an optional type.
-// A colon elsewhere in a sentence is not a parameter delimiter.
-fn parameter_entry(value: &str, tagged: bool) -> Option<&str> {
+fn list_item(value: &str) -> Option<&str> {
+    value
+        .strip_prefix(['-', '*', '+'])?
+        .strip_prefix(char::is_whitespace)
+        .map(str::trim_start)
+}
+
+// Keep the name separate from its description, including when a backticked
+// parameter contains a type or a Google-style argument has a type in parentheses.
+fn parameter_entry(value: &str, tagged: bool) -> Option<(&str, &str)> {
     if absent(value) {
         return None;
     }
-    let bare = value.trim_start_matches(['-', '*', ' ', '`']);
-    let name = bare.split([':', ' ', '`']).next()?;
-    let rest = bare[name.len()..].trim_start();
-    (!name.is_empty()
-        && (tagged
-            || bare != value
-            || rest.starts_with(':')
-            || rest.starts_with('(') && rest.contains("):")))
-    .then_some(name)
+    let bare = list_item(value).unwrap_or(value);
+    let (name, rest) = if let Some(quoted) = bare.strip_prefix('`') {
+        let (signature, rest) = quoted.split_once('`')?;
+        (signature.split([':', ' ']).next()?, rest.trim_start())
+    } else {
+        let name = bare.split([':', ' ', '\t']).next()?;
+        (name, bare[name.len()..].trim_start())
+    };
+    let description = if let Some(text) = rest.strip_prefix(':') {
+        text
+    } else if rest.starts_with('(')
+        && let Some((_, text)) = rest.split_once("):")
+    {
+        text
+    } else if tagged || bare != value {
+        rest
+    } else {
+        return None;
+    };
+    (!name.is_empty()).then_some((name, description.trim_start()))
+}
+
+// Doxygen allows a space between @param and its direction. Other tags
+// can include a heading, e.g. "@note Thread-safety:".
+fn tagged_section<'a>(line: &'a str, schema: Option<&'a Schema>) -> (&'a str, &'a str) {
+    if let Some(rest) = line.strip_prefix("@param")
+        && rest.starts_with(['[', ' ', '\t'])
+    {
+        let rest = rest.trim_start();
+        if let Some((direction, text)) = rest.strip_prefix('[').and_then(|s| s.split_once(']'))
+            && matches!(direction, "in" | "out" | "in,out" | "in, out")
+        {
+            if direction == "out"
+                && let Some(section) = schema.and_then(|s| {
+                    s.sections
+                        .iter()
+                        .find(|s| field(&s.rules, "tag") == "@param[out]")
+                })
+            {
+                return (&section.name, text);
+            }
+            return ("param", text);
+        }
+        return ("param", rest);
+    }
+    if let Some((section, _, text)) = schema
+        .into_iter()
+        .flat_map(|s| &s.sections)
+        .filter_map(|section| {
+            let tag = field(&section.rules, "tag");
+            let text = line.strip_prefix(tag)?;
+            (!tag.is_empty() && (text.is_empty() || text.starts_with(char::is_whitespace)))
+                .then_some((section, tag, text))
+        })
+        .max_by_key(|(_, tag, _)| tag.len())
+    {
+        return (&section.name, text);
+    }
+    let tag = &line[1..];
+    tag.split_once(char::is_whitespace).unwrap_or((tag, ""))
+}
+
+fn section_heading(label: &str, schema: Option<&Schema>, top_level: bool) -> bool {
+    if label.starts_with(['-', '`', '*', '+']) || label.len() >= 100 {
+        return false;
+    }
+    // Repair can add these headings even when a symbol has no schema.
+    matches!(
+        section_key(label).as_str(),
+        "parameters" | "returns" | "errors" | "error handling" | "raises" | "purpose"
+    ) || schema.map_or(top_level, |schema| {
+        schema
+            .sections
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(label))
+            || schema
+                .required
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(label))
+    })
 }
 
 impl<'a> Comment<'a> {
-    fn read(doc: &'a str, lang: &str) -> Self {
+    fn read(doc: &'a str, lang: &str, schema: Option<&Schema>, symbol: &Symbol) -> Self {
         let mut result = Self::default();
         let mut current = String::new();
         let mut section_indent = 0;
         let mut entry_indent = None;
+        let mut active_param = None;
         let mut fenced = false;
         let block = lang != "python" && doc.trim_start().starts_with("/*");
         let content = if block {
@@ -607,24 +708,22 @@ impl<'a> Comment<'a> {
             }
             let indent = body.len() - body.trim_start().len();
             let continuation = entry_indent.is_some_and(|col| indent > col);
-            let tag = line.strip_prefix('@');
+            let tagged = line.starts_with('@');
             let heading = if fenced || continuation {
                 None
-            } else if let Some(tag) = tag {
-                Some(tag.split_once(' ').unwrap_or((tag, "")))
+            } else if tagged {
+                Some(tagged_section(line, schema))
             } else if let Some(label) = line.strip_prefix('#') {
                 Some((label.trim_start_matches('#').trim(), ""))
             } else {
-                line.split_once(':').filter(|(key, _)| {
-                    !key.starts_with(['-', '`', '*'])
-                        && key.len() < 100
-                        && !(matches!(current.as_str(), "parameters" | "raises")
-                            && indent > section_indent)
-                        && !(current == "parameters" && key.starts_with(char::is_lowercase))
+                let top_level =
+                    current.is_empty() || current == "summary" || indent <= section_indent;
+                line.split_once(':').filter(|(label, _)| {
+                    !(current == "parameters" && label.starts_with(char::is_lowercase))
+                        && section_heading(label, schema, top_level)
                 })
             };
             let value = if let Some((label, value)) = heading {
-                let label = label.split('[').next().unwrap();
                 section_indent = indent;
                 entry_indent = None;
                 current = section_key(label);
@@ -650,15 +749,29 @@ impl<'a> Comment<'a> {
             };
             let part = result.parts.get_mut(&current).unwrap();
             part.last = index;
-            if !fenced && !continuation {
-                if current == "parameters"
-                    && let Some(name) = parameter_entry(value, tag.is_some())
+            if !continuation {
+                // Within a list, disambiguate a bare flush-left "name:" from
+                // continuation prose such as "note:" using the declaration.
+                let marked = list_item(value).is_some();
+                active_param = None;
+                if !fenced
+                    && matches!(current.as_str(), "parameters" | "output parameters")
+                    && let Some((name, _)) = parameter_entry(value, tagged)
+                    && (tagged
+                        || marked
+                        || value.starts_with('`')
+                        || indent > section_indent
+                        || entry_indent.is_none()
+                        || symbol.parameters.iter().any(|p| p == name))
                 {
-                    result.params.insert(name.into(), index);
+                    active_param = Some(result.params.entry(name.into()).or_default());
                     entry_indent = Some(indent);
-                } else if value.starts_with("- ") || value.starts_with("* ") {
+                } else if !fenced && marked {
                     entry_indent = Some(indent);
                 }
+            }
+            if let Some(indices) = &mut active_param {
+                indices.push(index);
             }
             if !value.is_empty() {
                 if !part.text.is_empty() {
@@ -709,7 +822,7 @@ impl<'a> Comment<'a> {
                 }
             }
         }
-        if callable(s) {
+        if accepts_parameters(s) {
             for p in &s.parameters {
                 if !self.params.contains_key(p) {
                     issues.push(("missing_parameter", p.clone()));
@@ -720,6 +833,8 @@ impl<'a> Comment<'a> {
                     issues.push(("unknown_parameter", p.clone()));
                 }
             }
+        }
+        if callable(s) {
             let (ret, errors) = signature(s);
             let returns = self.value("returns");
             if ret.is_some() == absent(returns)
@@ -753,7 +868,7 @@ impl<'a> Comment<'a> {
             labels.push("Purpose".into());
         }
         let (ret, errors) = signature(s);
-        if callable(s) {
+        if accepts_parameters(s) {
             for (name, needed) in [
                 (
                     "Parameters",
@@ -761,11 +876,12 @@ impl<'a> Comment<'a> {
                 ),
                 (
                     "Returns",
-                    ret.is_some() || self.parts.contains_key("returns"),
+                    callable(s) && (ret.is_some() || self.parts.contains_key("returns")),
                 ),
                 (
                     "Errors",
-                    errors
+                    callable(s)
+                        && errors
                         && !self.parts.contains_key("error handling")
                         && !labels.iter().any(|n| section_key(n) == "error handling"),
                 ),
@@ -793,13 +909,15 @@ impl<'a> Comment<'a> {
             let key = section_key(&label);
             let existing = self.parts.get(&key);
             match key.as_str() {
-                "parameters" if callable(s) => {
+                "parameters" if accepts_parameters(s) => {
                     let tagged = existing.is_some_and(|part| {
-                        self.lines[part.first].trim_start().starts_with("@param ")
+                        self.lines[part.first].trim_start().starts_with("@param")
                     });
-                    for (name, &i) in &self.params {
+                    for (name, indices) in &self.params {
                         if !s.parameters.contains(name) {
-                            lines[i] = None;
+                            for &i in indices {
+                                lines[i] = None;
+                            }
                         }
                     }
                     let missing = s
@@ -996,7 +1114,7 @@ mod tests {
             ("`u64`", "`u32`"),
         ] {
             let raw = format!("/// Returns:\n///     {before}\n");
-            let comment = Comment::read(&raw, "rust");
+            let comment = Comment::read(&raw, "rust", None, &s);
             let output = comment.render(&s, None, "rust", "", &raw).unwrap();
             assert!(output.starts_with(&format!("/// Returns:\n///     {after}\n")));
             assert!(output.contains("`id`: [description]"));

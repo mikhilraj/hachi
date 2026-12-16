@@ -2,6 +2,7 @@
 //! byte offsets, then balance signatures independently of language keywords.
 use super::*;
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 #[derive(Serialize, Debug)]
@@ -45,13 +46,14 @@ static C_FN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:template\s*<[^>]+>\s*)?(?:static\s+|inline\s+|virtual\s+|extern\s+)*(?P<ret>[\w:<>]+(?:\s+[\w:<>]+)*[\s*&]+)(?P<name>[\w:]+)\s*\(").unwrap()
 });
 static TS_FN: LazyLock<Regex> = LazyLock::new(|| {
-    // An arrow in the binding's declared type is not the assignment.
+    // Keep the annotation on its line so a property without a semicolon
+    // cannot consume the next assignment. The value may start on a new line.
     Regex::new(
         r"(?x)^
         (?:(?:export|abstract|static|async|public|private|protected|readonly)\s+)*
         (?:(?:const|let|var)\s+)?(?P<name>[\w$]+)\s*
         (?:
-            (?::\s*(?P<ty>[^;=]+(?:=>[^;=]+)*))? =\s*(?:async\s+)?
+            (?::\s*(?P<ty>[^;=\n]+(?:=>[^;=\n]+)*))? \s*=\s*(?:async\s+)?
             (?P<arrow>[(<]|[\w$]+\s*=>)
           | (?P<method>[(<])
         )",
@@ -80,6 +82,18 @@ fn literal_len(s: &[u8]) -> Option<usize> {
 }
 
 pub(super) fn mask(text: &str, lang: &str) -> Result<String> {
+    mask_source(text, lang, true)
+}
+
+fn without_comments<'a>(text: &'a str, lang: &str) -> Result<Cow<'a, str>> {
+    if text.contains(if lang == "python" { '#' } else { '/' }) {
+        Ok(Cow::Owned(mask_source(text, lang, false)?))
+    } else {
+        Ok(Cow::Borrowed(text))
+    }
+}
+
+fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
     let mut i = 0;
@@ -140,6 +154,9 @@ pub(super) fn mask(text: &str, lang: &str) -> Result<String> {
             i += literal_len(rest).unwrap_or(rest.len());
         } else {
             i += 1;
+            continue;
+        }
+        if !mask_literals && !matches!(bytes[start], b'#' | b'/') {
             continue;
         }
         for b in &mut out[start..i] {
@@ -275,7 +292,7 @@ fn python_body(
     // Function return annotations have already been consumed. Class bases
     // and type parameters can also span lines and contain nested colons.
     let sig = signature(&masked[after..]);
-    let (_, tail) = return_type(sig, "python");
+    let tail = return_tail(sig.trim_start(), "python");
     let mut pos = after + sig.len() - tail.strip_prefix(':')?.len();
     let mut inline = true;
     for line in text[pos..].split_inclusive('\n') {
@@ -347,44 +364,48 @@ fn attribute(text: &str) -> Option<(&str, usize)> {
     Some((name, end))
 }
 
-fn return_type<'a>(ty: &'a str, lang: &str) -> (&'a str, &'a str) {
+fn return_tail<'a>(ty: &'a str, lang: &str) -> &'a str {
     static MARKER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[\(\[<{;=\n:]|\bwhere\b").unwrap());
-    let ty = ty.trim_start();
     let mut end = 0;
     while let Some(marker) = MARKER.find_at(ty, end) {
         end = marker.start();
         match marker.as_str() {
-            "where" if lang != "rust" || ty[..end].ends_with("r#") => end = marker.end(),
+            "where" if !matches!(lang, "rust" | "swift") || ty[..end].ends_with("r#") => {
+                end = marker.end()
+            }
             ":" if lang != "python" => end = marker.end(),
             "(" | "[" | "<" => end += group_len(&ty[end..]).unwrap_or(ty.len() - end),
             "{" if lang == "python" || (lang == "typescript" && end == 0) => {
                 end += group_len(&ty[end..]).unwrap_or(ty.len() - end)
             }
-            _ => return (ty[..end].trim(), &ty[end..]),
+            _ => return &ty[end..],
         }
     }
-    (ty.trim(), "")
+    ""
 }
 
 // Return types are also embedded in single lines of generated documentation.
 // Keep the trailing comma of a singleton tuple, where it changes the type.
-fn type_text(ty: &str) -> String {
+fn type_text(ty: &str, lang: &str) -> Result<String> {
+    let ty = without_comments(ty, lang)?;
+    let ty = ty.trim();
     if !ty.contains(['\r', '\n']) {
-        return ty.into();
+        return Ok(ty.into());
     }
     let mut out = String::with_capacity(ty.len());
-    for word in ty.split_whitespace() {
-        if word.starts_with(['>', ']']) && out.ends_with(',') {
+    // Preserve whitespace inside literals, even in a wrapped annotation.
+    for line in ty.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if line.starts_with(['>', ']']) && out.ends_with(',') {
             out.pop();
         }
-        if !out.is_empty() && !out.ends_with(['<', '[', '(']) && !word.starts_with(['>', ']', ')'])
+        if !out.is_empty() && !out.ends_with(['<', '[', '(']) && !line.starts_with(['>', ']', ')'])
         {
             out.push(' ');
         }
-        out.push_str(word);
+        out.push_str(line);
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
@@ -467,22 +488,23 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         let mut ret = None;
         let mut arrow = false;
         let (mut kind, name, after) = if lang == "c"
-            && let Some(decl) = code.strip_prefix("typedef")
+            && let Some(decl) = signature(&masked[at..]).strip_prefix("typedef")
             && decl.starts_with(char::is_whitespace)
         {
+            let decl = decl.split(';').next().unwrap();
             let Some(c) = C_CALLBACK.captures(decl) else {
                 continue;
             };
             let callback = c.get(0).unwrap();
             let ty = decl[..callback.start()].trim();
-            if ty.contains(['(', '{', ';']) {
+            if ty.contains(['(', '{']) {
                 continue;
             }
-            ret = Some(ty.into());
+            ret = Some(type_text(ty, lang)?);
             (
                 "typedef",
                 c.get(1).unwrap().as_str(),
-                code.len() - decl.len() + callback.end() - 1,
+                "typedef".len() + callback.end() - 1,
             )
         } else if lang == "c"
             && let Some(c) = C_FN.captures(code)
@@ -522,7 +544,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             };
             (kind, name, c.get(0).unwrap().end())
         } else if lang == "typescript"
-            && let Some(c) = TS_FN.captures(code)
+            && let Some(c) = TS_FN.captures(signature(&masked[at..]))
             && !matches!(&c["name"], "if" | "while" | "switch" | "for" | "catch")
         {
             arrow = c.name("arrow").is_some();
@@ -533,15 +555,16 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             {
                 continue;
             }
-            if let Some(ty) = c.name("ty").map(|m| m.as_str())
-                && let Some(end) = group_len(ty)
-                && let Some(result) = ty[end..].trim_start().strip_prefix("=>")
+            if let Some(ty) = c.name("ty")
+                && let Some(end) = group_len(ty.as_str())
+                && let Some(result) = ty.as_str()[end..].trim_start().strip_prefix("=>")
             {
-                ret = Some(result.trim().into());
+                let end = at + ty.end();
+                ret = Some(type_text(&text[end - result.len()..end], lang)?);
             }
             (
                 "function",
-                &code[c.name("name").unwrap().range()],
+                c.name("name").unwrap().as_str(),
                 c.name("arrow")
                     .or_else(|| c.name("method"))
                     .unwrap()
@@ -576,12 +599,13 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             ));
         }
         let parameters = if matches!(kind, "function" | "method" | "typedef") {
-            let sig = signature(&masked[at + after..]);
-            let Some((names, end)) = parameters(sig, lang) else {
+            let end = at + after + signature(&text[at + after..]).len();
+            let sig = &masked[at + after..end];
+            let Some((names, param_end)) = parameters(sig, lang) else {
                 continue;
             };
-            skip = at + after + end;
-            let mut tail = sig[end..].trim_start();
+            skip = at + after + param_end;
+            let mut tail = sig[param_end..].trim_start();
             if lang == "swift" {
                 tail = tail.strip_prefix("async").unwrap_or(tail).trim_start();
             }
@@ -602,11 +626,16 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 _ => tail.strip_prefix(':'),
             };
             if let Some(t) = ty {
-                let (ty, rest) = return_type(t, lang);
-                tail = rest;
-                skip = at + after + sig.len() - rest.len();
+                // Leading blanks in the mask may include the whole literal type.
+                // Skip only comments and real whitespace before locating the body.
+                let start = end - t.len();
+                let prefix = without_comments(&text[start..end - t.trim_start().len()], lang)?;
+                let spaces = prefix.len() - prefix.trim_start().len();
+                tail = return_tail(&t[spaces..], lang);
+                skip = end - tail.len();
+                let ty = type_text(&text[start + spaces..skip], lang)?;
                 if !ty.is_empty() {
-                    ret = Some(type_text(ty));
+                    ret = Some(ty);
                 }
             }
             if arrow && !tail.starts_with("=>") {

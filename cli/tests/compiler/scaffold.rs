@@ -121,6 +121,8 @@ fn artifact_owners_and_phase_selection() {
     for declaration in [
         "pub mod models {}\n",
         "#[path = \"legacy.rs\"] pub(crate) mod models;\n",
+        "#[r#path = \"legacy.rs\"] pub(crate) mod models;\n",
+        "#[cfg(test)] pub(crate) mod models;\n",
     ] {
         write_file(&repo.join(lib), declaration);
         let plan = tool_payload(&session.call("hachi_scaffold", artifact("rust-backend")));
@@ -247,6 +249,42 @@ fn shared_android_build_resolves_the_declared_conventions() {
         }
     }
 
+    for (plugin, detail) in [
+        ("app.feature", "Compose"),
+        ("sdk.jvm", "Kotlin/JVM"),
+        ("sdk.android", "Android"),
+        ("sdk.publishing", "maven-publish"),
+        ("sdk.firewall", "checkLayerEdges"),
+    ] {
+        let suffix = format!("samplelib.{plugin}.gradle.kts");
+        assert!(
+            plan["warnings"].as_array().unwrap().iter().any(|w| {
+                w["code"] == "incomplete_plugin"
+                    && w["source"].as_str().unwrap().ends_with(&suffix)
+                    && w["message"].as_str().unwrap().contains(detail)
+            }),
+            "{plugin} {}",
+            plan["warnings"]
+        );
+    }
+    let repeated = tool_payload(&session.call("hachi_scaffold", args.clone()));
+    assert_eq!(repeated["warnings"], plan["warnings"]);
+    let implemented =
+        "android/build-logic/convention/src/main/kotlin/sdk/samplelib.sdk.jvm.gradle.kts";
+    write_file(&repo.join(implemented), "plugins { kotlin(\"jvm\") }\n");
+    let custom = tool_payload(&session.call("hachi_scaffold", args.clone()));
+    assert!(
+        custom["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["source"] != implemented || w["code"] != "incomplete_plugin")
+    );
+    assert_eq!(
+        operation(&custom, implemented),
+        "plugins { kotlin(\"jvm\") }\n"
+    );
+
     write_file(&repo.join(convention), "// Existing build logic\n");
     let plan = tool_payload(&session.call("hachi_scaffold", args));
     assert_eq!(plan["next_questions"][0]["kind"], "plugin");
@@ -283,6 +321,51 @@ fn invalid_scaffold_identifiers_are_protocol_errors() {
             response["error"]["code"], -32602,
             "{target} {name} {response}"
         );
+    }
+    session.finish();
+}
+
+#[test]
+fn implicit_feature_ids_follow_split_and_module_phase_declarations() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let lock = repo.join("product/features/feature-scope.toml");
+    let manifest = repo.join("product/product.toml");
+    let features = fs::read_to_string(&lock).unwrap();
+    let product = fs::read_to_string(&manifest).unwrap();
+    write_file(
+        &manifest,
+        &(product
+            + "\n[[modules]]\nname='renewals'\ntarget='rust-backend'\nphase=2\nfeatures=['LF-04']\nlayers=['domain']\n"),
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let request = |id: &str| json!({"target":"rust-backend","kind":"feature","name":id});
+    for has_lock in [true, false] {
+        if !has_lock {
+            fs::remove_file(&lock).unwrap();
+        }
+        let plan = tool_payload(&session.call("hachi_scaffold", request("LF-04")));
+        assert_eq!(plan["operations"], json!([]));
+        assert_eq!(plan["warnings"][0]["code"], "out_of_phase");
+        let plan = tool_payload(&session.call("hachi_scaffold", request("LF-02")));
+        assert!(operation(&plan, "backend/Cargo.toml").contains("dueback"));
+    }
+    write_file(
+        &lock,
+        &features
+            .replace("phase_2 = []", "phase_2 = ['LF-02']")
+            .replace("split = []", "split = ['LF-02']"),
+    );
+    let mut args = request("LF-02");
+    for explicit in [false, true] {
+        if explicit {
+            args["feature"] = json!("LF-02");
+        }
+        let plan = tool_payload(&session.call("hachi_scaffold", args.clone()));
+        assert_eq!(plan["warnings"], json!([]));
+        assert!(operation(&plan, "backend/Cargo.toml").contains("dueback"));
     }
     session.finish();
 }

@@ -62,6 +62,124 @@ fn generic_bounds_scopes_and_annotated_declarations() {
 }
 
 #[test]
+fn literal_annotations_survive_inspection_and_doc_repairs() {
+    let tmp = schema_repo("python-worker", SERVICE_METHOD);
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let file = "workers/library/application/services/loans.py";
+    write_file(
+        &repo.join(file),
+        r#"class Loans:
+    def get(self) -> "Loan":
+        pass
+    def pair(self) -> tuple[
+        "Loan",  # current
+        "Loan",
+    ]:
+        pass
+    def state(self) -> Literal["borrowed", "overdue"]:
+        pass
+    def label(self) -> Literal[
+        "loan:  open",
+        "loan:  closed",
+    ]:
+        pass
+"#,
+    );
+    let symbols = inspect(&mut session, file);
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"python-worker","action":"repair-preview","paths":[file]}),
+    );
+    let code = plan["operations"][0]["content"].as_str().unwrap();
+    for (i, ty) in [
+        r#""Loan""#,
+        r#"tuple["Loan", "Loan"]"#,
+        r#"Literal["borrowed", "overdue"]"#,
+        r#"Literal["loan:  open", "loan:  closed"]"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(symbols[i + 1]["return_type"], *ty);
+        assert!(code.contains(&format!("Returns: `{ty}`")), "{code}");
+    }
+
+    write_file(
+        &repo.join("loan.ts"),
+        r#"export function state(): "open" | "closed" { return "open"; }
+const current: () => "open" | "closed" = () => "closed";
+const next = (): "open" => "open";
+function status(): "open" { return "open"; }
+function info(): /* shape */ { id: number } { return { id: 1 }; }
+"#,
+    );
+    let symbols = inspect(&mut session, "loan.ts");
+    assert_eq!(symbols[0]["return_type"], r#""open" | "closed""#);
+    assert_eq!(symbols[1]["return_type"], r#""open" | "closed""#);
+    assert_eq!(symbols[2]["return_type"], r#""open""#);
+    assert_eq!(symbols[3]["return_type"], r#""open""#);
+    assert_eq!(symbols[4]["return_type"], "{ id: number }");
+    session.finish();
+}
+
+#[test]
+fn wrapped_declarations_keep_their_names_and_parameters() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    write_file(
+        &repo.join("loan.h"),
+        "typedef int loan_id;\ntypedef void (*loan_callback_t)\n    (int id, void *ctx);\n",
+    );
+    let symbols = inspect(&mut session, "loan.h");
+    assert_eq!(symbols.as_array().unwrap().len(), 1, "{symbols}");
+    assert_eq!(symbols[0]["name"], "loan_callback_t");
+    assert_eq!(symbols[0]["kind"], "typedef");
+    assert_eq!(symbols[0]["line"], 2);
+    assert_eq!(symbols[0]["parameters"], json!(["id", "ctx"]));
+    assert_eq!(symbols[0]["return_type"], "void");
+
+    write_file(
+        &repo.join("loan.ts"),
+        "const loan = {\n    id: 1\n}\nexport const wrapped: (n: number) => number =\n    n => n * 2;\n",
+    );
+    let symbols = inspect(&mut session, "loan.ts");
+    assert_eq!(symbols.as_array().unwrap().len(), 1, "{symbols}");
+    assert_eq!(symbols[0]["name"], "wrapped");
+    assert_eq!(symbols[0]["parameters"], json!(["n"]));
+    assert_eq!(symbols[0]["return_type"], "number");
+    session.finish();
+}
+
+#[test]
+fn swift_constraints_are_excluded_from_typed_throws_results() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    write_file(
+        &repo.join("loan.swift"),
+        "func borrow<T>(_ item: T) async throws(LoanError) -> Bool where T: Equatable { true }\n\
+         func renew<T>(_ item: T) async throws(LoanError) -> Bool\n    where T: Equatable { true }\n",
+    );
+    let symbols = inspect(&mut session, "loan.swift");
+    assert_eq!(symbols.as_array().unwrap().len(), 2, "{symbols}");
+    for symbol in symbols.as_array().unwrap() {
+        assert_eq!(symbol["throws"], true);
+        assert_eq!(symbol["return_type"], "Bool");
+    }
+    session.finish();
+}
+
+#[test]
 fn callbacks_do_not_mask_or_invent_declarations() {
     let tmp = workflow_repo();
     let repo = tmp.path();

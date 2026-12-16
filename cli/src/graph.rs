@@ -987,12 +987,19 @@ impl Builder {
                     continue;
                 }
             };
-            self.document(kind, target, &path, &parsed)?;
+            self.document(kind, target, &path, &parsed, &text)?;
         }
         Ok(())
     }
 
-    fn document(&mut self, kind: Kind, target: &str, path: &str, doc: &toml::Value) -> Result<()> {
+    fn document(
+        &mut self,
+        kind: Kind,
+        target: &str,
+        path: &str,
+        doc: &toml::Value,
+        text: &str,
+    ) -> Result<()> {
         let meta = doc.get("metadata").unwrap_or(doc);
         // Overrides with an explicit rule ID also govern checklist rows.
         let is_override = path.starts_with("product/overrides/");
@@ -1155,7 +1162,7 @@ impl Builder {
                     self.arch.contract_ids.insert(id.into(), idx);
                 }
             }
-            self.contract(idx, path, doc)?;
+            self.contract(idx, path, doc, text)?;
         }
         Ok(())
     }
