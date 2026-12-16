@@ -1670,11 +1670,18 @@ internal class SdkAccessTest {
             ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
             explicit: String? = null,
             implicit: List<String>? = null,
+            directCall: org.jetbrains.kotlin.psi.KtCallExpression? = null,
         ): ResolvedValue {
+            // Only a direct call can skip an incompatible value. In (name)() and
+            // name.invoke() the value itself is read before invocation.
+            fun applicable(value: org.jetbrains.kotlin.psi.KtNamedDeclaration) =
+                directCall == null || value !is org.jetbrains.kotlin.psi.KtCallableDeclaration ||
+                    !passiveBinding(value, directCall)
+
             val bindings = bindingsOf(ref, allScopes = true, types = this)
             val value = bindings.firstOrNull {
                 it !is org.jetbrains.kotlin.psi.KtNamedFunction &&
-                    (it !is org.jetbrains.kotlin.psi.KtProperty || stored(it))
+                    (it !is org.jetbrains.kotlin.psi.KtProperty || stored(it)) && applicable(it)
             }?.takeIf { explicit == null }
             if (value != null && value.parent !is org.jetbrains.kotlin.psi.KtFile &&
                 value.parent !is org.jetbrains.kotlin.psi.KtClassBody &&
@@ -1689,7 +1696,7 @@ internal class SdkAccessTest {
                 .filterIsInstance<org.jetbrains.kotlin.psi.KtProperty>().distinct()
                 .mapNotNull { property ->
                     val type = userType(property.receiverTypeReference)?.let(::resolve)
-                    type?.let { it to property }
+                    type?.takeIf { applicable(property) }?.let { it to property }
                 }
             val receivers = if (explicit == null) implicit?.asSequence() ?: implicitReceivers(ref)
                 else sequenceOf(explicit)
@@ -1698,8 +1705,9 @@ internal class SdkAccessTest {
                 if (implicit != null && receiver == "<unbound>") {
                     return ResolvedValue(null, receiver, value)
                 }
-                val property = memberCallables(ref, receiver).singleOrNull(::stored)
-                    ?: candidates.firstOrNull { canonical(it.first) == canonical(receiver) }?.second
+                val property = memberCallables(ref, receiver).singleOrNull {
+                    stored(it) && applicable(it)
+                } ?: candidates.firstOrNull { canonical(it.first) == canonical(receiver) }?.second
                     ?: candidates.firstOrNull { acceptsReceiver(receiver, it.first) }?.second
                 // Consumers may be indexed without the ViewModel source.
                 if (property != null || name in modelFlows && receiver.endsWith("ViewModel") &&
@@ -6542,6 +6550,7 @@ internal class SdkAccessTest {
                 if (reference != null && localBinding(binding)) return false
                 val callback = functionType(binding, types)
                 if (callback != null) return call == null || acceptsArity(callback, call)
+                if (binding.typeReference != null) return false
                 val lambda = (binding as? org.jetbrains.kotlin.psi.KtProperty)
                     ?.initializer?.unwrapped() as? org.jetbrains.kotlin.psi.KtLambdaExpression
                     ?: return false
@@ -6553,17 +6562,21 @@ internal class SdkAccessTest {
             var found = nearest.isNotEmpty()
             for (type in receivers) {
                 if (type == "<unbound>") return true
-                for (member in types.memberCallables(ref, type)) {
-                    if (member.receiverTypeReference != null || !callable(member)) continue
-                    if (member in moduleProviders || types.declaration(type)?.name == "SdkModule") {
-                        return true
-                    }
-                    // lookupScopes already orders visible instances and their companions.
-                    if (member is org.jetbrains.kotlin.psi.KtNamedFunction && member in nearest) {
-                        return false
-                    }
-                    found = true
+                val members = types.memberCallables(ref, type).filter {
+                    it.receiverTypeReference == null && callable(it)
                 }
+                if (members.isEmpty()) continue
+                // Check the entire receiver for providers before stopping at a
+                // nearer method or stored callback, regardless of declaration order.
+                if (types.declaration(type)?.name == "SdkModule" ||
+                    members.any { it in moduleProviders }
+                ) return true
+                if (members.any {
+                        it in nearest && (it is org.jetbrains.kotlin.psi.KtNamedFunction ||
+                            call != null && stored(it))
+                    }
+                ) return false
+                found = true
             }
             return !found
         }
@@ -6785,10 +6798,11 @@ internal class SdkAccessTest {
         val callable = ref.parent as? org.jetbrains.kotlin.psi.KtCallableReferenceExpression
         if (callable?.callableReference == ref) return false
         val call = ref.withParentheses().invocation()
+        val directCall = call?.takeIf { it.calleeExpression == ref }
         val receivers = if (ref.receiver == null) types.appReceivers(ref) else null
         val binding = if (receivers != null) {
             // Resolve the lexical value and any shadowing receiver in the same scope walk.
-            val value = types.resolveValue(ref, implicit = receivers)
+            val value = types.resolveValue(ref, implicit = receivers, directCall = directCall)
             if (value.declaration != value.lexical) return false
             value.declaration as? org.jetbrains.kotlin.psi.KtCallableDeclaration
         } else appMember(ref, types)
@@ -6796,8 +6810,8 @@ internal class SdkAccessTest {
         if (call != null) {
             val callback = functionType(binding, types) ?: return false
             if (!acceptsArity(callback, call)) return false
-            if (receivers != null && call.calleeExpression == ref &&
-                types.functionPrecedesCallback(ref, call, binding, receivers)
+            if (receivers != null && directCall != null &&
+                types.functionPrecedesCallback(ref, directCall, binding, receivers)
             ) return false
         }
         if (binding is org.jetbrains.kotlin.psi.KtProperty && binding.typeReference == null) {
@@ -6963,6 +6977,39 @@ internal class SdkAccessTest {
             assertFalse(allowed(MODULE, local + "$use } }"), use)
             val inferred = header + "fun read() { val $name = { id: Int -> id }; "
             assertFalse(allowed(MODULE, inferred + "$use } }"), use)
+        }
+    }
+
+    @Test
+    fun `given a lambda stored as Any then a provider call is still guarded`() {
+        for (name in listOf("provideCirculation", "providesAgent")) {
+            val header = "@Module abstract class SdkModule { companion object Factory { " +
+                "@Provides @Singleton fun $name() = $SDK.agent }" + Char(10) + "fun read() { "
+            for (use in listOf("$name()") + scopeBlocks("Factory", "$name()")) {
+                fun read(type: String) = header + "val $name$type = { 2 }; $use } }"
+                expectAllowed(allowed(MODULE, read("")), use)
+                expectAllowed(allowed(MODULE, read(": () -> Int")), use)
+                assertFalse(allowed(MODULE, read(": Any")), use)
+                assertFalse(allowed(MODULE, read(": kotlin.Any")), use)
+            }
+        }
+    }
+
+    @Test
+    fun `given a stored host callback then only a same or nearer provider wins`() {
+        for (name in listOf("provideCirculation", "providesAgent")) {
+            val provider = "@Provides @Singleton fun $name() = $SDK.agent"
+            val header = "@Module abstract class SdkModule { companion object Factory { "
+            fun host(use: String, type: String = "() -> Int") = header + "$provider }" +
+                Char(10) + "class Host(val $name: $type) { fun read() = $use } }"
+            expectAllowed(allowed(MODULE, host("$name()")), name)
+            expectAllowed(allowed(MODULE, host("this.$name()")), name)
+            assertFalse(allowed(MODULE, host("$name()", "(String) -> Int")), name)
+            for (use in scopeBlocks("Factory", "$name()")) {
+                assertFalse(allowed(MODULE, host(use)), use)
+            }
+            val same = header + "val $name: () -> Int = { 2 }; $provider; fun read() = $name() } }"
+            assertFalse(allowed(MODULE, same), name)
         }
     }
 
@@ -7771,6 +7818,32 @@ internal class SdkAccessTest {
             "fun read(account: (Int) -> Int) = with(X) { account(1) }"
         expectAllowed(allowed(file, unary))
         assertFalse(allowed(file, unary.replace("(Int) ->", "() ->")))
+    }
+
+    @Test
+    fun `given an incompatible callback then lookup continues to the next applicable callable`() {
+        val file = "$MAIN/Labels.kt"
+        val read = "fun read(account: (String) -> Int) = "
+        val host = "class Host(val account: () -> Int) { "
+        val outer = "class Outer(val account: () -> Int) { " +
+            "inner class Host(val account: (String) -> Int) { fun read() = "
+        val empty = "object X" + Char(10)
+        val method = "object X { fun account() = 1 }" + Char(10)
+        for (use in listOf("account()") + scopeBlocks("X", "account()")) {
+            expectAllowed(allowed(file, empty + host + read + "$use }"), use)
+            expectAllowed(allowed(file, empty + outer + "$use } }"), use)
+            val lexical = "fun outer(account: () -> Int) { $read$use }"
+            expectAllowed(allowed(file, method + lexical), use)
+            assertFalse(allowed(file, empty + read + use), use)
+        }
+        val scoped = "with(X) { account() }"
+        val incompatible = "object X { val account: (String) -> Int = { 1 } }" + Char(10)
+        expectAllowed(allowed(file, incompatible + host + read + "$scoped }"))
+        assertFalse(allowed(file, method + host + read + "$scoped }"))
+        assertFalse(allowed(file, method + outer + "$scoped } }"))
+        expectAllowed(allowed(file, host + "fun read(account: Any) = account() }"))
+        assertFalse(allowed(file, host + read + "(account)() }"))
+        assertFalse(allowed(file, host + read + "account.invoke() }"))
     }
 
     @Test
