@@ -103,9 +103,8 @@ pub struct WebGpuRenderer {
 
 impl WebGpuRenderer {
     /// Watches device.lost and uncapturederror before configuring the transferred canvas. Headless
-    /// compute passes None and needs no OffscreenCanvas. Each pipeline is created when a
-    /// ResourceDelta first names its kind. The device uses default limits, including
-    /// maxInterStageShaderVariables 16, which xtask enforces on every render shader pair.
+    /// compute passes None and needs no OffscreenCanvas. Resolve each applicable pipeline
+    /// before exposing the synchronous Renderer. A rejected promise fails initialisation.
     pub async fn new(
         canvas: Option<web_sys::OffscreenCanvas>,
         on_device_lost: Option<js_sys::Function>,
@@ -124,14 +123,21 @@ impl WebGpuRenderer {
         let lost = DeviceLoss::watch(&device, on_device_lost);
         let caps = device_caps(&device);
         let canvas = match canvas {
-            Some(canvas) => Some(Canvas::configure(&gpu, &device, canvas, caps)?),
+            Some(canvas) => Some(Canvas::configure(&gpu, &device, canvas, caps).await?),
             None => None,
         };
+        let format = canvas.as_ref().map(Canvas::format);
+        let mut pipelines = Pipelines::default();
+        for kind in PipelineKind::ALL {
+            if format.is_some() || matches!(kind, PipelineKind::Compute(_)) {
+                pipelines.create(&device, kind, format).await?;
+            }
+        }
         Ok(Self {
             device,
             canvas,
             caps,
-            pipelines: Pipelines::default(),
+            pipelines,
             buffers: FrameBuffers::default(),
             readbacks: Readbacks::default(),
             stats: std::cell::Cell::default(),
@@ -203,7 +209,7 @@ impl WebGpuRenderer {
         self.buffers.pending_delta().check(work, draws, self.caps)
             .map_err(|_| WebGpuError::Work)?;
         self.buffers.check_write_budget(work, draws, &[], &[])?;
-        // Only upload can supply missing resources or pipelines.
+        // Only upload can supply missing resources.
         let live = self.buffers.check_declared(work, list)?;
         self.pipelines.check(work, list, &[])?;
         self.check_session(live, work, list)?;
@@ -271,15 +277,6 @@ impl Renderer for WebGpuRenderer {
         self.pipelines.check(frame.work, draw, delta.pipelines)?;
         self.check_session(live, frame.work, draw)?;
 
-        // Publish new pipelines together only after all of them were created successfully.
-        if !delta.pipelines.is_empty() {
-            let format = self.canvas.as_ref().map(Canvas::format);
-            let mut ready = self.pipelines.clone();
-            for kind in delta.pipelines {
-                ready.create(&self.device, *kind, format)?;
-            }
-            self.pipelines = ready;
-        }
         self.buffers.upload(&self.device, delta, [buffers, textures])
     }
 
@@ -318,7 +315,7 @@ enum. They stay in the webgpu crate; no web-sys handle appears outside it.
 Properties:
 - `Canvas`: the canvas, its context, the sRGB MSAA texture and the presentation pipeline
 - `RenderTarget`: one frame's MSAA texture, canvas texture, resolve pipeline and size
-- `Pipelines`: one render or compute pipeline per PipelineKind, created from a delta
+- `Pipelines`: one render or compute pipeline per applicable PipelineKind, validated at startup
 - `FrameBuffers`: every BufferId's buffer with its size and logical usage, the texture table with
   each texture's view, the Composite sampler, the frame's draw and uniform data, the copies staged
   for the next encoder, the retry prefixes and the total bytes written since the last submit
@@ -410,7 +407,7 @@ pub struct RenderTarget {
 impl Canvas {
     /// The default canvas view is unorm. The presentation shader supplies the sRGB encoding
     /// and premultiplies in that space. Goldens resolve the scene separately before this step.
-    pub fn configure(
+    pub async fn configure(
         gpu: &web_sys::Gpu,
         device: &web_sys::GpuDevice,
         canvas: web_sys::OffscreenCanvas,
@@ -428,12 +425,10 @@ impl Canvas {
             .map_err(|_| WebGpuError::Canvas)?;
         let preferred = gpu.get_preferred_canvas_format();
         let format = scene_format(preferred).ok_or(WebGpuError::Canvas)?;
-        let present = presentation_pipeline(device, preferred)?;
+        let present = presentation_pipeline(device, preferred).await?;
         let config = web_sys::GpuCanvasConfiguration::new(device, preferred);
         config.set_alpha_mode(CANVAS_ALPHA_MODE);
-        let usage = web_sys::gpu_texture_usage::RENDER_ATTACHMENT
-            | web_sys::gpu_texture_usage::COPY_SRC;
-        config.set_usage(usage);
+        config.set_usage(web_sys::gpu_texture_usage::RENDER_ATTACHMENT);
         context.configure(&config).map_err(|_| WebGpuError::Canvas)?;
         let mut configured = Self { canvas, context, format, msaa: None, present };
         configured.apply_size(device, size)?;
@@ -496,7 +491,7 @@ impl Canvas {
     /// Substitute a single-sample sRGB texture for the display target in golden tests.
     /// Use the same scene pass and copy the resulting target.canvas with copyTextureToBuffer.
     #[cfg(test)]
-    pub(crate) fn golden_target(
+    pub(crate) async fn golden_target(
         &self,
         device: &web_sys::GpuDevice,
     ) -> Result<RenderTarget, WebGpuError> {
@@ -508,7 +503,7 @@ impl Canvas {
         let format = web_sys::GpuTextureFormat::Rgba8unormSrgb;
         let descriptor = GpuTextureDescriptor::new(format, &extent, usage);
         let canvas = device.create_texture(&descriptor).map_err(|_| WebGpuError::Canvas)?;
-        let present = presentation_pipeline(device, format)?;
+        let present = presentation_pipeline(device, format).await?;
         Ok(RenderTarget { samples: samples.clone(), canvas, present, width, height })
     }
 
@@ -558,7 +553,7 @@ type JsNullable<T> = js_sys::JsNullable<T>;
 const PRESENT_TRIANGLE_VERTICES: u32 = 3;
 
 /// Resolve without blending. Only the golden target performs automatic sRGB encoding.
-pub(super) fn presentation_pipeline(
+pub(super) async fn presentation_pipeline(
     device: &web_sys::GpuDevice,
     preferred: web_sys::GpuTextureFormat,
 ) -> Result<web_sys::GpuRenderPipeline, WebGpuError> {
@@ -581,22 +576,23 @@ pub(super) fn presentation_pipeline(
     );
     descriptor.set_primitive(&primitive);
     descriptor.set_fragment(&fragment);
-    device.create_render_pipeline(&descriptor).map_err(|_| WebGpuError::Pipeline)
+    Into::<wasm_bindgen_futures::JsFuture<_>>::into(device.create_render_pipeline_async(&descriptor))
+        .await
+        .map_err(|_| WebGpuError::Pipeline)
 }
 
 /// One render or compute pipeline per PipelineKind, created from the kind's naga-normalised WGSL
 /// with WebGPU's automatic layout, which holds only the bindings its entry points use: cargo xtask
 /// check proved those equal the kind's declared bindings (an unused declared binding fails it) and
 /// every uniform fits the UNIFORM_BLOCK_BYTES slot uniform_slot binds.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Pipelines {
     render: Vec<(RenderKind, web_sys::GpuRenderPipeline)>,
     compute: Vec<(ComputeKind, web_sys::GpuComputePipeline)>,
 }
 
 impl Pipelines {
-    /// Before upload the incoming kinds complete the cache. At encode the cache alone
-    /// must resolve every lookup, including the lookup before a zero-workgroup job's clears.
+    /// Every announced or used kind must have finished validation, even for a clear-only job.
     pub(crate) fn check(
         &self,
         work: &WorkList,
@@ -605,12 +601,12 @@ impl Pipelines {
     ) -> Result<(), WebGpuError> {
         let jobs = work.jobs.iter().map(|job| PipelineKind::Compute(job.kind));
         let draws = draw.into_iter().flat_map(|list| list.commands.iter().map(|c| c.pipeline));
-        for kind in jobs.chain(draws) {
+        for kind in jobs.chain(draws).chain(incoming.iter().copied()) {
             let held = match kind {
                 PipelineKind::Compute(k) => self.compute.iter().any(|(entry, _)| *entry == k),
                 PipelineKind::Render(k) => self.render.iter().any(|(entry, _)| *entry == k),
             };
-            if !held && !incoming.contains(&kind) {
+            if !held {
                 return Err(WebGpuError::Pipeline);
             }
         }
@@ -619,7 +615,7 @@ impl Pipelines {
 
     /// Creates the kind's pipeline once; a kind already created is left as it is. A render kind
     /// needs the canvas's `format`, so a headless renderer (no canvas) creates compute kinds only.
-    pub fn create(
+    pub async fn create(
         &mut self,
         device: &web_sys::GpuDevice,
         kind: PipelineKind,
@@ -666,8 +662,10 @@ impl Pipelines {
                 descriptor.set_primitive(&primitive);
                 descriptor.set_fragment(&fragment);
                 descriptor.set_multisample(&multisample);
-                let pipeline =
-                    device.create_render_pipeline(&descriptor).map_err(|_| WebGpuError::Pipeline)?;
+                let promise = device.create_render_pipeline_async(&descriptor);
+                let pipeline = Into::<wasm_bindgen_futures::JsFuture<_>>::into(promise)
+                    .await
+                    .map_err(|_| WebGpuError::Pipeline)?;
                 self.render.push((render, pipeline));
             }
             PipelineKind::Compute(compute) => {
@@ -682,7 +680,11 @@ impl Pipelines {
                     GpuAutoLayoutMode::Auto,
                     &stage,
                 );
-                self.compute.push((compute, device.create_compute_pipeline(&descriptor)));
+                let promise = device.create_compute_pipeline_async(&descriptor);
+                let pipeline = Into::<wasm_bindgen_futures::JsFuture<_>>::into(promise)
+                    .await
+                    .map_err(|_| WebGpuError::Pipeline)?;
+                self.compute.push((compute, pipeline));
             }
         }
         Ok(())

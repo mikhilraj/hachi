@@ -93,35 +93,25 @@ Related_tickets: N/A
  * - GraphicsSession: the feature-facing surface, frame and session operations.
  *
  * Properties:
- * - `availability`: the capability state observed by the surface.
- * - `stats`: the last FrameStats.
- * - `failures`: every non-OK GraphicsStatus, in order, queued until the owning view model collects.
+ * - `availability`: StateFlow<GraphicsAvailability> shared by admitted sessions.
+ * - `stats`: StateFlow<FrameStats> with the latest measurements.
+ * - `failures`: Flow<GraphicsStatus> queuing non-OK results in order for one collector.
  *
  * Lifecycle:
- * A non-admitted session starts closed and never calls native code; an admitted one joins the live
- * set before its native start is scheduled, and the start runs only while no terminal failure has
- * committed since. `surfaceCreated` drives nativeSurfaceCreated, and a frame runs only on an
- * attached, usable surface. Parking suspends frames until a usable resize, even with pending work.
- * One holder is attached at a time. Attaching it again is a no-op, another before detach() is an
- * IllegalStateException, and each attach() registers a callback bound to that registration.
- * Surface loss gets one rebuild until presentation or a new platform surface. Device loss gets
- * one recreation. Both run in their own render-thread messages, only on the platform surface live
- * when it was queued; every first-loss DEVICE_LOST is reported after its recreation is queued.
- * UNSUPPORTED (a missing Vulkan loader), a PANIC or a loss after the recreation (classified as it
- * arrives) is terminal: its status is reserved, then the process and every admitted session turn
- * Unsupported in one assignment of their shared availability, with the reason the process lock
- * selected, before any collector hears of it or any teardown starts; whichever teardown runs (this
- * session's own, or a close() an availability collector makes) reports it once, after nativeDestroy
- * and before the failure queue's close. `ON_STOP` removes the frame callback, `trimMemory` drives
- * nativeTrimMemory and `close()`, idempotent and refusing a later attach, drives nativeDestroy.
+ * Only admitted sessions start native work. Attach registers one holder and acquires an
+ * already valid surface. Attaching the same holder again does nothing. Detach before
+ * switching holders. A usable resize enables frames and ON_STOP pauses them.
+ * Surface and device recovery share one rebuild per generation until presentation.
+ * The first device loss queues one recreation before reporting. Another loss after
+ * recreation, a missing loader or a panic makes every admitted session Unsupported
+ * before teardown. The origin reports the reserved status once after nativeDestroy.
+ * Close is idempotent and prevents further attachments.
  *
  * Threading:
- * Each session owns one HandlerThread. surfaceDestroyed invalidates its generation under the
- * acquisition lock, then waits outside it for native retirement (release or safe retention of the
- * surface and window), even if detach() or close() removed the registration. close() waits for
- * teardown off the render thread and runs it inline on that thread. Every close(), including a
- * re-entrant call, returns after nativeDestroy. An interrupted caller waits through retirement
- * and then regains its interrupt status.
+ * The HandlerThread owns native work. Detach and surfaceDestroyed invalidate the
+ * generation under the acquisition lock and wait outside it for native retirement.
+ * Close waits for teardown or runs it inline on the render thread. Interrupted callers
+ * regain their interrupt status after retirement.
  *
  * Created_on: 28th-Oct-2026
  * Created_by: Rusty
@@ -208,12 +198,12 @@ internal class DefaultGraphicsSession(
 
         // Called under surfaceLock: this registration is the attached one, and for its holder.
         private fun current(holder: SurfaceHolder): Boolean =
-            holder === owner && surface === owner && registration == number
+            !closed.get() && holder === owner && surface === owner && registration == number
 
         override fun surfaceCreated(holder: SurfaceHolder) {
             // Recovery must see both the new generation and its queued acquisition together.
             synchronized(surfaceLock) {
-                if (!current(holder)) return
+                if (!current(holder) || created != 0) return
                 val generation = surfaceGenerations.incrementAndGet()
                 liveSurface = generation
                 created = generation
@@ -376,20 +366,27 @@ internal class DefaultGraphicsSession(
             surface = holder
             registered = callback
             holder.addCallback(callback)
+            // SurfaceView does not replay creation or the initial size to a late listener.
+            if (liveSurface == 0 && holder.surface?.isValid == true) {
+                callback.surfaceCreated(holder)
+                val frame = holder.surfaceFrame
+                callback.surfaceChanged(holder, 0, frame.width(), frame.height())
+            }
         }
     }
 
-    // Retire only the detached holder's generation. If a new holder acquires its surface first,
-    // releaseSurface leaves it alone. A holder that never created a surface posts nothing.
+    // Invalidate this registration now, but leave its destruction barrier installed until
+    // the render thread retires its generation. A reattachment has a different callback.
     override fun detach(holder: SurfaceHolder) {
-        val releasedGeneration = synchronized(surfaceLock) {
-            if (surface !== holder) return
-            registered?.let { holder.removeCallback(it) }
+        val (callback, generation) = synchronized(surfaceLock) {
+            if (surface !== holder || closed.get()) return
+            val outgoing = checkNotNull(registered)
             surface = null
             registered = null
-            liveSurface.also { liveSurface = 0 }
+            outgoing to liveSurface.also { liveSurface = 0 }
         }
-        if (releasedGeneration != 0) postAndWait { releaseSurface(releasedGeneration) }
+        if (generation != 0) postAndWait { releaseSurface(generation) }
+        holder.removeCallback(callback)
     }
 
     override fun start() {
@@ -426,14 +423,11 @@ internal class DefaultGraphicsSession(
         beginClose()
     }
 
-    // Starts the one teardown and returns: the holder callback is removed under the attach lock,
-    // then the native teardown runs on the render thread, inline when already there.
+    // Reject acquisitions immediately. Destruction can still wait on this registration
+    // until the render thread finishes nativeDestroy, including during sibling fallback.
     private fun beginClose() {
         synchronized(surfaceLock) {
             if (!closed.compareAndSet(false, true)) return
-            registered?.let { callback -> surface?.removeCallback(callback) }
-            surface = null
-            registered = null
             liveSurface = 0
         }
         if (Thread.currentThread() === thread) {
@@ -461,6 +455,11 @@ internal class DefaultGraphicsSession(
             if (handle != 0L) {
                 NativeGraphics.nativeDestroy(handle)
                 handle = 0L
+            }
+            synchronized(surfaceLock) {
+                registered?.let { callback -> surface?.removeCallback(callback) }
+                surface = null
+                registered = null
             }
             // The status giveUp reserved, once, with the queue still open: its fallback is
             // already committed, as giveUp reserves it on this thread just before the commit and
@@ -728,16 +727,16 @@ supporting_types_example = '''
  * and exposes the session calls and the three flows `stats`, `failures` and `availability`.
  *
  * Properties:
- * - `availability`: the cached capability answer the surface reads
- * - `applyScene`: posts a codec update to the render thread
+ * - `availability`: StateFlow<GraphicsAvailability> with the cached capability answer
+ * - `applyScene`: posts the ByteBuffer returned by public SceneEncoder.encode to the render thread
  * - `play`: re-arms the render loop after a PlayTimeline scene update
  * - `trimMemory`: the holder calls it from its onTrimMemory(level), as it calls start and stop
  *   from the lifecycle; it posts nativeTrimMemory to the render thread
  * - `attach` and `detach`: hand the SurfaceView's holder to the render thread, one holder at a
  *   time (attaching it again is a no-op; another before detach() is an IllegalStateException)
  * - `start`, `stop`, `close`: arm, pause and destroy the frame loop
- * - `stats`: the last FrameStats, and `failures`: every non-OK GraphicsStatus, queued for one
- *   collector (the owning view model) and completed after close()
+ * - `stats`: StateFlow<FrameStats> with the latest measurements
+ * - `failures`: Flow<GraphicsStatus> queued for one collector and completed after close()
  *
  * Errors:
  * - `GraphicsStatus.DEVICE_LOST`: a first loss is reported after its recreation is queued; a
@@ -765,6 +764,7 @@ supporting_types_example = '''
 public interface GraphicsSession {
     public val availability: StateFlow<GraphicsAvailability>
 
+    /** Accepts the remaining bytes of SceneEncoder.encode(operations). */
     public fun applyScene(update: ByteBuffer)
 
     public fun play()
@@ -908,8 +908,9 @@ sessions' shared availability, before its status is reported and before any tear
 Is that status reserved first and reported once by whichever teardown runs, a close() from an
 availability collector included, after nativeDestroy and before the failure queue closes?
 Does every close(), even from a collector on the render thread, return after nativeDestroy?
-Does surfaceDestroyed wait for native retirement of its generation (release or safe retention),
-even when detach() or close() removed its registration first?
+Does attach seed the current generation and size of a valid holder without a callback replay?
+Do detach and close keep the callback registered until native retirement, so surfaceDestroyed
+waits for release or safe retention even during sibling fallback?
 Do close(), detach() and surfaceDestroyed wait through interrupts and restore the caller's flag?
 Is an admitted session live before its native start, and does a fallback cancel a start not run?
 Does recovery recheck live membership and close after nativeDestroy, before nativeCreate?

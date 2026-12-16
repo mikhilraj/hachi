@@ -42,10 +42,13 @@ waits. The timeout does not bound the entire render call. Recovery, swapchain re
 teardown can wait longer in vkDeviceWaitIdle, even when triggered from render().
 """
 wait = """
-Before staging uploads, wait on the slot's fence (ACQUIRE_TIMEOUT_NS) without resetting it.
-Run WorkList::check with the device's caps and DrawList::check. Resolve all required pipelines
-and layouts during upload preflight. Retire the slot's descriptor sets and run
-CommandRecorder::prepare before acquisition. Both preflight and preparation require exact size
+Run WorkList::check with the device caps, DrawList::check and ResourceDelta::check. Wait on
+the slot fence (ACQUIRE_TIMEOUT_NS) without resetting it. On timeout or failure propagate
+the error without staging or advancing the slot. On success
+latch readback completion, reclaim that fence's replaced allocations and retire descriptor sets
+before cloning the allocation table or writing the ring. Resolve all required pipelines
+and layouts during upload preflight. Run CommandRecorder::prepare before acquisition.
+Both preflight and preparation require exact size
 and all declared usages for each nonempty buffer. For a zero-byte declaration neither the
 projected nor the held table may map that id to a nonempty buffer.
 Resolve the slot's descriptor sets for every bound BufferId, TextureId and layout, then each
@@ -146,8 +149,10 @@ Wait for device idle before retiring an old target for recreation or parking, an
 teardown. After a successful wait, pass oldSwapchain only for the same DeviceOwner and
 SurfaceOwner (Arc::ptr_eq for both). Keep that target alive through creation and drop it
 even on failure. Drop a foreign target before creation and pass VK_NULL_HANDLE.
-Check the wait during active retirement and pipeline rollback. Propagate device loss even
-on cleanup, deferring it after submission.
+Check the wait during active retirement, pipeline rollback and graphics format eviction.
+Wait before evicting the batch, destroy idle pipelines without another wait in Drop and
+publish the new format only on success. On failure detach the new target and keep the old
+index for retry. Propagate device loss even on cleanup, deferring it after submission.
 On a non-loss wait failure, keep the detached target for recovery or a final wait in Drop.
 Drop also waits for targets detached during polling. Never repeat a wait that established
 completion or device loss for that owner.
@@ -193,10 +198,10 @@ layout = """\
 [worked_examples]
 usage_rings_frame = """
 The renewals screen's usage-rings frame, in the order the renderer records it:
-1. wait `in_flight[slot]` (fence, ACQUIRE_TIMEOUT_NS) without resetting it;
-2. check and resolve the frame before anything is acquired: WorkList::check with the device's caps,
-   DrawList::check, then resolve pipelines and layouts before committing the upload plan.
-   Retire the slot's descriptor sets and run CommandRecorder::prepare, which
+1. validate work and draws, then wait `in_flight[slot]` without resetting it. Complete that
+   fence's readbacks, reclaim its retired allocations and retire the slot's descriptor sets.
+2. plan allocations and resolve pipelines and layouts before staging uploads.
+   Run CommandRecorder::prepare, which
    checks every declared buffer's held size and usage and resolves every bound buffer, texture,
    pipeline and vertex buffer; a rejected frame returns its error here, nothing acquired and
    `in_flight[slot]` still signalled;

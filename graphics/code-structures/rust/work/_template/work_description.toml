@@ -248,9 +248,41 @@ impl WorkList {
                 return Err(work_error(WorkError::Bindings));
             }
         }
+        Self::check_bin_2d_splits(&self.jobs)?;
         for id in &self.readbacks {
             if !self.buffer(*id)?.usage.contains(BufferUsage::READBACK) {
                 return Err(work_error(WorkError::Usage));
+            }
+        }
+        Ok(())
+    }
+
+    /// Each clear starts a new accumulation for its output. Interleaved outputs have
+    /// independent splits. Within one accumulation each input record may contribute once.
+    pub fn check_bin_2d_splits(jobs: &[ComputeJob]) -> Result<(), CoreError> {
+        let mut active = std::collections::BTreeMap::new();
+        for job in jobs.iter().filter(|job| job.kind == ComputeKind::Bin2d) {
+            let ([records], [bins]) = (job.reads.as_slice(), job.writes.as_slice()) else {
+                return Err(work_error(WorkError::Bindings));
+            };
+            if job.clears.contains(bins) {
+                active.remove(bins);
+            }
+            let [rows, columns, base, count, ..] = job.params.data;
+            let end = base.checked_add(count).ok_or(CoreError::Overflow)?;
+            let input = (*records, rows, columns);
+            let (source, ranges) = active.entry(*bins)
+                .or_insert_with(|| (input, std::collections::BTreeMap::new()));
+            if *source != input {
+                return Err(work_error(WorkError::Bindings));
+            }
+            // Earlier intervals are disjoint. Only the last one starting before end
+            // can extend past base. Empty intervals contribute nothing.
+            if count != 0 {
+                if ranges.range(..end).next_back().is_some_and(|(_, &last)| last > base) {
+                    return Err(work_error(WorkError::Range));
+                }
+                ranges.insert(base, end);
             }
         }
         Ok(())

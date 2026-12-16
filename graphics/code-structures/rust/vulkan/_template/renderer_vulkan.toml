@@ -179,8 +179,13 @@ impl VulkanRenderer {
         let old = self.retire_target()?;
         self.swapchain = self.device.create_swapchain(self.wanted_size, old)
             .inspect_err(|error| self.latch_device_loss(error))?;
-        if let Some(target) = &self.swapchain {
-            self.recorder.select_target(target);
+        if let Some(target) = &self.swapchain
+            && let Err(error) = self.recorder.select_target(target)
+        {
+            // The new target cannot be used with the old format. Keep it for retry.
+            self.detach_target();
+            self.latch_device_loss(&error);
+            return Err(error);
         }
         self.deferred_loss = None;
         Ok(())
@@ -271,7 +276,11 @@ impl Renderer for VulkanRenderer {
         draw.check(work).map_err(|_| VulkanError::Work)?;
         delta.check(work, draw, caps).map_err(|_| VulkanError::Work)?;
 
-        // Validate the complete frame, then plan and stage only the two unseen suffixes.
+        // No plan may snapshot allocations still awaiting this slot's completion.
+        self.sync.retire_slot(&mut self.allocator)
+            .inspect_err(|error| self.latch_device_loss(error))?;
+
+        // Plan and stage only the two unseen suffixes.
         let delivered = &self.buffers.delivered;
         let pending = ResourceDelta {
             buffers: delta.buffers.strip_prefix(delivered.buffers.as_slice())
@@ -299,8 +308,10 @@ impl Renderer for VulkanRenderer {
         Ok(())
     }
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
+        // A latched loss only reports the previous attempt. No new presentation was missed.
+        let attempted = !frame.idle && self.deferred_loss.is_none();
         let result = self.try_render(frame);
-        if !frame.idle && !matches!(result, Ok(FrameStatus::Presented | FrameStatus::Submitted)) {
+        if attempted && !matches!(result, Ok(FrameStatus::Presented | FrameStatus::Submitted)) {
             self.frame_stats.get_mut().record_drop();
         }
         result

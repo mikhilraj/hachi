@@ -654,7 +654,7 @@ pub(super) fn resource(device: &ash::Device, handle: &super::memory::ResourceHan
 }
 
 pub(super) fn pipeline(device: &ash::Device, handle: vk::Pipeline) {
-    // SAFETY: retire consumes an unpublished owner. Drop checks for idle or device loss.
+    // SAFETY: the pipeline is unpublished, idle after format eviction or safe after teardown.
     unsafe { device.destroy_pipeline(handle, None) };
 }
 
@@ -1034,6 +1034,20 @@ pub(crate) struct UploadPlan<'a> {
     growth: Vec<(u64, Reservation)>,
     buffers: Vec<(&'a BufferChange, Option<Reservation>)>,
     textures: Vec<(&'a TextureChange, Reservation)>,
+}
+
+// vk/sync.rs
+impl Sync {
+    /// Upload and submission use the same slot. Only a successful submit advances it.
+    /// Leave its fence signalled through preflight, staging, preparation and acquisition.
+    pub(crate) fn retire_slot(&mut self, allocator: &mut Allocator) -> Result<(), VulkanError> {
+        let fence = self.in_flight[self.slot];
+        // SAFETY: this slot owns the live fence and the render thread serialises its reuse.
+        unsafe { self.device.wait_for_fences(&[fence], true, ACQUIRE_TIMEOUT_NS) }
+            .map_err(VulkanError::from_vk)?;
+        allocator.complete_readbacks(fence);
+        self.sets[self.slot].retire(&self.device)
+    }
 }
 
 // vk/memory.rs: the allocator's pending queue holds ReadbackBatch in submission order.
@@ -1489,6 +1503,12 @@ impl Pipeline {
         // No submission could reference this pipeline, even if the wait failed.
         teardown::pipeline(&self.device, std::mem::take(&mut self.handle));
         result
+    }
+
+    /// The recorder has waited for all submissions using the outgoing format.
+    /// Disarm Drop so eviction cannot run another, unreported final wait.
+    pub(super) fn destroy_idle(&mut self) {
+        teardown::pipeline(&self.device, std::mem::take(&mut self.handle));
     }
 
     /// The VkPipeline a command buffer binds.

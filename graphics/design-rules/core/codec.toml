@@ -20,7 +20,7 @@ description = """
 Android sends each scene update over JNI as a byte stream. A u16 header holds SCENE_CODEC_VERSION.
 Tagged operations follow (add node, set paint, set transform, set points, remove, play timeline).
 graphics-application's codec module is the decoder and the reference encoder; :graphics SceneEncoder
-is the Kotlin encoder. Parity is mechanical: cargo xtask export-kotlin writes the codec version,
+is the public Kotlin encoder. Parity is mechanical: cargo xtask export-kotlin writes the codec version,
 operation tags, GraphicsStatus codes, JNI flags and MAX_SCENE_UPDATE_BYTES into GraphicsAbi.kt and
 writes fixtures encoded by the Rust encoder, and the Kotlin JVM test encodes the same scenes and
 compares bytes. The web worker bypasses the binary codec and calls WebSceneBuilder directly.
@@ -53,7 +53,8 @@ allocation = """\
   The decoder pre-checks a count or a length against the caps before allocating; an over-limit \
   count is LimitExceeded"""
 apply = """\
-  decode_scene_update decodes wire OperationTag payloads into pure-domain \
+  Use decode_scene_update_with_caps(bytes, engine.scene().caps()) for a live session.
+  The default decoder uses global limits. Both decode wire OperationTag payloads into pure-domain \
   graphics_domain::scene::SceneUpdate (SceneOperation values, no raw wire bytes), which \
   graphics-domain's Engine::apply consumes; a decode error leaves the scene unchanged and \
   graphics-domain never depends on graphics-application"""
@@ -62,9 +63,14 @@ apply = """\
 rust = """\
   encode_scene_update is the reference encoder the fixtures come from; it mirrors every operation \
   and the header"""
-kotlin = """\
-  SceneEncoder.kt encodes the same operations in the same order; the JVM test compares its bytes \
-  with the committed fixture"""
+kotlin = """
+SceneEncoder.kt declares public object SceneEncoder with
+public fun encode(operations: List<Operation>): ByteBuffer. Its public nested Operation types
+cover every wire operation using public data only. Features pass SceneEncoder.encode(operations)
+to GraphicsSession.applyScene. Return the versioned little-endian bytes ready for reading.
+Keep GraphicsAbi internal. Compare encoded bytes with each Rust fixture and compile an
+encoder call from a separate feature module.
+"""
 generated = """\
   GraphicsAbi.kt holds API_VERSION, SCENE_CODEC_VERSION, the operation tags, the status codes, \
   IDLE_BIT, PRESENTED_BIT, SUBMITTED_BIT, PARKED_BIT (jni-boundary.toml [status_codes]) and \
@@ -101,7 +107,16 @@ code = '''
 /// Decodes one versioned scene update; a wrong version, an unknown tag or a short body is an
 /// error and decodes nothing.
 pub fn decode_scene_update(bytes: &[u8]) -> Result<SceneUpdate, GraphicsApplicationError> {
-    let mut reader = Reader::new(bytes, MAX_SCENE_UPDATE_BYTES)?;
+    decode_scene_update_with_caps(bytes, Caps::default())
+}
+
+/// Decode for Engine::scene().caps() before allocating any operation payload.
+pub fn decode_scene_update_with_caps(
+    bytes: &[u8],
+    caps: Caps,
+) -> Result<SceneUpdate, GraphicsApplicationError> {
+    let limit = caps.max_scene_update_bytes.min(MAX_SCENE_UPDATE_BYTES);
+    let mut reader = Reader::new(bytes, limit)?;
     let version = reader.u16()?;
     if version != SCENE_CODEC_VERSION {
         return Err(GraphicsApplicationError::CodecVersion {
@@ -109,7 +124,7 @@ pub fn decode_scene_update(bytes: &[u8]) -> Result<SceneUpdate, GraphicsApplicat
             expected: SCENE_CODEC_VERSION,
         });
     }
-    let mut update = SceneUpdate::default();
+    let mut update = SceneUpdate::decoded(bytes.len());
     while reader.remaining() > 0 {
         let tag = OperationTag::try_from(reader.u8()?)?;
         let length = reader.u32()? as usize;

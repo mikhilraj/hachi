@@ -128,8 +128,8 @@ pub trait Renderer {
     /// A readback's bytes once its copy has landed, None before. Never wait, even on loss.
     /// Latch device loss and detach the target without running blocking teardown.
     fn poll_readback(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, Self::Error>;
-    /// Preserve the latest timings and drain the count of non-idle render attempts that
-    /// skipped or failed presentation. A successful suboptimal present still displayed a frame.
+    /// Preserve timings and drain missed non-idle presentations once per attempt. A successful
+    /// suboptimal present and a call reporting an already latched loss add no drop.
     fn frame_stats(&self) -> FrameStats;
 }
 
@@ -311,7 +311,7 @@ impl ResourceDelta<'_> {
         caps: RendererCaps,
     ) -> Result<(), CoreError> {
         let error = |kind| CoreError::Work { at: "ResourceDelta::check", kind };
-        let mut total = draw.frame_data_bytes(work)?;
+        self.check_frame_bytes(work, draw, MAX_FRAME_UPLOAD_BYTES)?;
         for change in self.buffers {
             let bytes = u64::try_from(change.bytes.len()).map_err(|_| error(WorkError::Range))?;
             let end = change.offset.checked_add(bytes).ok_or_else(|| error(WorkError::Range))?;
@@ -325,9 +325,6 @@ impl ResourceDelta<'_> {
             if !whole || end > change.desc.size || !declared {
                 return Err(error(WorkError::Range));
             }
-            total = total
-                .checked_add(bytes)
-                .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })?;
         }
         for change in self.textures {
             if change.width == 0 || change.height == 0 {
@@ -342,12 +339,28 @@ impl ResourceDelta<'_> {
             if expected != Some(rgba) {
                 return Err(error(WorkError::Range));
             }
-            total = total
-                .checked_add(rgba)
-                .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })?;
         }
-        if total > MAX_FRAME_UPLOAD_BYTES {
-            return Err(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" });
+        Ok(())
+    }
+
+    /// Both the declared ring and actual writes must fit, including repeated patches.
+    pub(crate) fn check_frame_bytes(
+        &self,
+        work: &WorkList,
+        draw: &DrawList,
+        limit: u64,
+    ) -> Result<(), CoreError> {
+        let exceeded = || CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" };
+        let remaining = limit.checked_sub(draw.frame_data_bytes(work)?).ok_or_else(exceeded)?;
+        if WorkList::upload_ring_bytes(&work.uploads, 0)? > remaining {
+            return Err(exceeded());
+        }
+        let buffers = self.buffers.iter().map(|change| change.bytes.len());
+        let textures = self.textures.iter().map(|change| change.rgba.len());
+        let mut left = remaining;
+        for length in buffers.chain(textures) {
+            let bytes = u64::try_from(length).map_err(|_| exceeded())?;
+            left = left.checked_sub(bytes).ok_or_else(exceeded)?;
         }
         Ok(())
     }

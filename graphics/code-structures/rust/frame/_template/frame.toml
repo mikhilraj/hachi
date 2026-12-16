@@ -218,6 +218,9 @@ impl Engine {
             self.pending = DirtyRegion::full();
         }
         self.scene.layout_into(surface, &mut self.draw_list);
+        self.changes.delta().check_frame_bytes(
+            &self.work, &self.draw_list, self.scene.caps().max_frame_upload_bytes,
+        )?;
         // First use is a session hint. The renderer rechecks every draw against its current
         // attachment format even when this step announces no new kind.
         let used = self.draw_list.commands.iter().map(|command| command.pipeline);
@@ -299,6 +302,7 @@ impl Engine {
     /// by an intermediate state; only then does the staged scene replace the live one, so a failed
     /// update changes nothing. A PlayTimeline starts at the next step's FrameTime.
     pub fn apply(&mut self, update: SceneUpdate) -> Result<(), CoreError> {
+        update.check_size(self.scene.caps())?;
         let mut staged = self.scene.clone();
         let mut timeline = None;
         for operation in update.operations {
@@ -328,6 +332,20 @@ impl Engine {
 /// Drops the first `count` entries a submitted frame delivered, keeping any queued after them.
 fn drain_front<T>(queue: &mut Vec<T>, count: usize) {
     queue.drain(..count.min(queue.len()));
+}
+
+#[test]
+fn narrow_scene_limits_reject_wire_bytes_and_frame_payloads() {
+    let caps = Caps { max_scene_update_bytes: 1, max_frame_upload_bytes: 1, ..Caps::default() };
+    let mut engine = Engine::new(Scene::new(caps), MotionPreference::Full);
+    assert!(matches!(engine.apply(SceneUpdate::decoded(2)),
+        Err(CoreError::LimitExceeded { cap: "MAX_SCENE_UPDATE_BYTES" })));
+    let desc = BufferDesc { id: BufferId::new(0), size: 4, usage: BufferUsage::STORAGE };
+    engine.work.buffers.push(desc);
+    engine.work.uploads.push((desc.id, 0..4));
+    engine.changes.buffers.push(BufferChange { desc, offset: 0, bytes: vec![0; 4] });
+    assert!(matches!(engine.step(FrameTime::ZERO, surface()),
+        Err(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })));
 }
 
 #[test]

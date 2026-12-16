@@ -770,16 +770,31 @@ impl CommandRecorder {
 
     /// Called after retirement, including on the first usable resize. Keep the last format
     /// while parked so a later replacement cannot inherit incompatible graphics pipelines.
-    pub(crate) fn select_target(&mut self, target: &Swapchain) {
-        self.select_format(target.format);
+    pub(crate) fn select_target(&mut self, target: &Swapchain) -> Result<(), VulkanError> {
+        self.select_format(target.format)
     }
 
     /// Offscreen render passes select their colour format here too.
-    pub(super) fn select_format(&mut self, format: vk::Format) {
-        if self.attachment_format != Some(format) {
-            self.pipelines.0.retain(|entry| matches!(entry.kind(), PipelineKind::Compute(_)));
-            self.attachment_format = Some(format);
+    pub(super) fn select_format(&mut self, format: vk::Format) -> Result<(), VulkanError> {
+        if self.attachment_format == Some(format) {
+            return Ok(());
         }
+        // No prospective upload may share a graphics owner during a format switch.
+        // Resolve ownership and wait once before changing the published index. A failed
+        // active wait leaves every handle live for retry, without final teardown retention.
+        let graphics = self.pipelines.0.iter_mut()
+            .filter(|entry| matches!(entry.kind(), PipelineKind::Render(_)))
+            .map(|entry| Arc::get_mut(entry).ok_or(VulkanError::Pipeline))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !graphics.is_empty() {
+            teardown::wait_idle(&self.device)?;
+            for entry in graphics {
+                entry.destroy_idle();
+            }
+            self.pipelines.0.retain(|entry| matches!(entry.kind(), PipelineKind::Compute(_)));
+        }
+        self.attachment_format = Some(format);
+        Ok(())
     }
 
     /// Rebuild evicted kinds from actual draws even after their first-use delta was submitted.
