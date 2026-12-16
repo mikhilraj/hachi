@@ -16,8 +16,8 @@
 //! an entry before opening it, opens it without blocking and without letting it become the
 //! controlling terminal (`O_NONBLOCK | O_NOCTTY`), and checks the type again on the opened
 //! descriptor: an entry swapped for a FIFO or device in between can be opened, but it is refused
-//! before anything is read from it. On Windows a reparse point (symlink or junction) is refused
-//! wherever it is met.
+//! before anything is read from it. On Windows a reparse point (symlink or junction) is never
+//! followed.
 //!
 //! Platforms other than Unix and Windows offer no such calls in the standard library. There the
 //! same operations walk path names and check every component with `symlink_metadata` first, so a
@@ -112,6 +112,12 @@ impl Dir {
     pub(crate) fn kind(&self, name: &str) -> Result<Option<EntryKind>> {
         check_component(name, &self.path)?;
         imp::kind(self, name)
+    }
+
+    /// Read the target stored in a symlink without resolving it.
+    pub(crate) fn read_link(&self, name: &str) -> Result<OsString> {
+        check_component(name, &self.path)?;
+        imp::read_link(self, name)
     }
 
     /// The subdirectory `name`; `Ok(None)` when nothing, or something other than a directory, is
@@ -692,6 +698,35 @@ mod imp {
     pub(super) fn kind(dir: &Dir, name: &str) -> Result<Option<EntryKind>> {
         kind_at(dir.fd.as_raw_fd(), &c_name(dir, name)?)
             .map_err(|e| HachiError::io(dir.path.join(name), e))
+    }
+
+    pub(super) fn read_link(dir: &Dir, name: &str) -> Result<OsString> {
+        let link = c_name(dir, name)?;
+        let mut bytes = vec![0u8; 256];
+        loop {
+            // SAFETY: the parent is open, the name is NUL-terminated and the buffer is writable.
+            let n = unsafe {
+                libc::readlinkat(
+                    dir.fd.as_raw_fd(),
+                    link.as_ptr(),
+                    bytes.as_mut_ptr().cast(),
+                    bytes.len(),
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(HachiError::io(dir.path.join(name), err));
+            }
+            if (n as usize) < bytes.len() {
+                bytes.truncate(n as usize);
+                return Ok(OsString::from_vec(bytes));
+            }
+            // A full buffer may contain only a prefix of the target.
+            bytes.resize(bytes.len() * 2, 0);
+        }
     }
 
     /// How often an open is retried when the entry changed between the failed open and the
@@ -1426,9 +1461,28 @@ fn next_read_only_attributes(current: u32, read_only: bool) -> u32 {
     }
 }
 
+/// Extract the substitute name from a Windows REPARSE_DATA_BUFFER. Offsets and lengths
+/// are in bytes relative to PathBuffer, which follows an extra flags field for symlinks.
+#[cfg(any(windows, test))]
+fn reparse_target(data: &[u16]) -> Option<&[u16]> {
+    let &[tag_lo, tag_hi, _, _, offset, len, ..] = data else {
+        return None;
+    };
+    let header = match u32::from(tag_lo) | (u32::from(tag_hi) << 16) {
+        0xa000_000c => 10, // IO_REPARSE_TAG_SYMLINK
+        0xa000_0003 => 8,  // IO_REPARSE_TAG_MOUNT_POINT
+        _ => return None,
+    };
+    if (offset | len) & 1 != 0 || len == 0 {
+        return None;
+    }
+    let start = header + usize::from(offset / 2);
+    data.get(start..start + usize::from(len / 2))
+}
+
 /// Windows: directory handles, and children opened, created, renamed and removed relative to
 /// them with `NtCreateFile` and `SetFileInformationByHandle`. A reparse point (symlink, junction
-/// or any other) is opened itself, never followed, and refused wherever it is met.
+/// or any other) is opened itself, never followed.
 #[cfg(windows)]
 mod imp {
     use std::ffi::{OsString, c_void};
@@ -1605,6 +1659,16 @@ mod imp {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn DeviceIoControl(
+            file: Handle,
+            code: u32,
+            input: *const c_void,
+            input_size: u32,
+            output: *mut c_void,
+            output_size: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
         fn GetFileInformationByHandle(file: Handle, info: *mut u32) -> i32;
         fn GetFileInformationByHandleEx(
             file: Handle,
@@ -1915,6 +1979,48 @@ mod imp {
             Err(err) if absent(&err) => Ok(None),
             Err(err) => Err(HachiError::io(&path, err)),
         }
+    }
+
+    pub(super) fn read_link(dir: &Dir, name: &str) -> Result<OsString> {
+        const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00a8;
+        let io_err = |e| HachiError::io(dir.path.join(name), e);
+        let link = nt_open(
+            &dir.handle,
+            name,
+            FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            0,
+            0,
+            null(),
+        )
+        .map_err(io_err)?;
+        let mut data = [0u16; 8192]; // Maximum reparse buffer size is 16 KiB.
+        let mut returned = 0;
+        // SAFETY: the synchronous handle stays open and both outputs are valid for the call.
+        let ok = unsafe {
+            DeviceIoControl(
+                link.as_raw_handle(),
+                FSCTL_GET_REPARSE_POINT,
+                null(),
+                0,
+                data.as_mut_ptr().cast(),
+                size_of_val(&data) as u32,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io_err(io::Error::last_os_error()));
+        }
+        data.get(..returned as usize / 2)
+            .and_then(super::reparse_target)
+            .map(OsString::from_wide)
+            .ok_or_else(|| {
+                io_err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid link target",
+                ))
+            })
     }
 
     pub(super) fn open_dir(dir: &Dir, name: &str) -> Result<Option<Dir>> {
@@ -2799,6 +2905,13 @@ mod imp {
         kind_of_path(&dir.path.join(name))
     }
 
+    pub(super) fn read_link(dir: &Dir, name: &str) -> Result<OsString> {
+        let path = dir.path.join(name);
+        fs::read_link(&path)
+            .map(|target| target.into_os_string())
+            .map_err(|e| HachiError::io(path, e))
+    }
+
     pub(super) fn open_dir(dir: &Dir, name: &str) -> Result<Option<Dir>> {
         let path = dir.path.join(name);
         match kind_of_path(&path)? {
@@ -2950,6 +3063,17 @@ mod component_tests {
     }
 }
 
+#[test]
+fn windows_link_targets_use_byte_offsets_within_the_returned_buffer() {
+    let mut link = [0xc, 0xa000, 18, 0, 2, 4, 0, 0, 1, 0, 0, 97, 98];
+    assert_eq!(reparse_target(&link), Some(&[97, 98][..]));
+    assert_eq!(reparse_target(&link[..12]), None);
+    link[4] = 1;
+    assert_eq!(reparse_target(&link), None);
+    let junction = [3, 0xa000, 12, 0, 0, 4, 0, 0, 97, 98];
+    assert_eq!(reparse_target(&junction), Some(&[97, 98][..]));
+}
+
 #[cfg(test)]
 mod read_only_attribute_tests {
     use super::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, next_read_only_attributes};
@@ -3088,6 +3212,24 @@ mod tests {
     }
 
     #[test]
+    fn read_link_keeps_the_parent_handle_and_the_full_target() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = scratch("link-target");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let mut target = b"dir/".repeat(80);
+        target.push(0xff);
+        symlink(std::ffi::OsStr::from_bytes(&target), root.join("link")).unwrap();
+        let dir = Dir::open(&root).unwrap();
+        fs::rename(&root, base.join("moved")).unwrap();
+        fs::create_dir(&root).unwrap();
+        symlink("other", root.join("link")).unwrap();
+        assert_eq!(dir.read_link("link").unwrap().as_bytes(), target);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn symlinks_and_odd_components_are_refused() {
         let base = scratch("links");
         let root = base.join("root");
@@ -3116,6 +3258,7 @@ mod tests {
         ] {
             assert!(dir.open_file(bad).is_err(), "{bad:?}");
             assert!(dir.open_dir(bad).is_err(), "{bad:?}");
+            assert!(dir.read_link(bad).is_err(), "{bad:?}");
             assert!(dir.kind(bad).is_err(), "{bad:?}");
             assert!(dir.create_file(bad, false).is_err(), "{bad:?}");
         }

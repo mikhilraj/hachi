@@ -16089,6 +16089,47 @@ fn workflow_diff_tracks_successive_commits_and_moving_base_with_identical_paths(
 
 #[cfg(unix)]
 #[test]
+fn workflow_diff_detects_retargeting_a_modified_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    let link = repo.join("rust-backend/src/link.rs");
+    symlink("a.rs", &link).unwrap();
+    review_revision(repo, None);
+    fs::remove_file(&link).unwrap();
+    symlink("b.rs", &link).unwrap();
+    let mut session = McpSession::spawn(|_| {});
+    let token = completed_diff(&mut session, repo, None);
+    fs::remove_file(&link).unwrap();
+    symlink("c.rs", &link).unwrap();
+    check_diff_refresh(&mut session, repo, &token);
+    session.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn workflow_diff_detects_executable_mode_on_a_modified_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    run_git(repo, &["config", "core.filemode", "true"]);
+    let path = repo.join("rust-backend/src/lib.rs");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    review_revision(repo, None);
+    write_file(&path, "modified");
+    let mut session = McpSession::spawn(|_| {});
+    let token = completed_diff(&mut session, repo, None);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    check_diff_refresh(&mut session, repo, &token);
+    session.finish();
+}
+
+#[cfg(unix)]
+#[test]
 fn workflow_diff_does_not_read_through_symlinks() {
     let tmp = workflow_repo();
     let repo = tmp.path();
@@ -16142,6 +16183,35 @@ fn workflow_start_rejects_incompatible_scope_arguments() {
         json!({"repo_dir":tmp.path(),"workflow":"review","scope":"diff","target":"rust-backend"}),
     ));
     assert_eq!(diff["status"], "input_required");
+    session.finish();
+}
+
+#[test]
+fn workflow_step_rejects_base_ref_outside_diff_scope() {
+    let tmp = workflow_repo();
+    let mut session = McpSession::spawn(|_| {});
+    for mut args in [
+        json!({"scope":"repository"}),
+        json!({"scope":"target","target":"rust-backend"}),
+        json!({"scope":"module","target":"rust-backend","module":"loans"}),
+        json!({"scope":"artifact","artifact_path":"rust-backend/src/lib.rs"}),
+    ] {
+        args["workflow"] = json!("review");
+        let done = verify_workflow(&mut session, tmp.path(), args, json!({"public_api":false}));
+        assert_eq!(done["status"], "complete", "{done}");
+        let token = &done["token"];
+        for event in ["inspect", "submit", "verify", "refresh", "status"] {
+            let response = session.call(
+                "hachi_workflow_step",
+                json!({"token":token,"event":event,"base_ref":"missing"}),
+            );
+            assert_eq!(response["error"]["code"], -32602, "{event} {response}");
+        }
+        assert_eq!(
+            workflow_event(&mut session, token, "status")["status"],
+            "complete"
+        );
+    }
     session.finish();
 }
 
@@ -16221,9 +16291,21 @@ fn workflow_prompt_request_metadata_across_protocol_revisions() {
         ] {
             let plain = session.request(frame(method, params.clone()));
             assert!(plain["result"].is_object());
-            params["_meta"] = json!({"progressToken":"p1"});
-            let response = session.request(frame(method, params.clone()));
-            assert_eq!(response["result"], plain["result"]);
+            for meta in [
+                json!({"progressToken":"p1"}),
+                json!({"progressToken":-1,"extra":{"values":[false,null]}}),
+                json!({"progressToken":u64::MAX}),
+                json!({"extra":true}),
+            ] {
+                params["_meta"] = meta;
+                let response = session.request(frame(method, params.clone()));
+                assert_eq!(response["result"], plain["result"]);
+            }
+            for token in [Value::Null, json!(false), json!([]), json!({}), json!(1.5)] {
+                params["_meta"] = json!({"progressToken":token});
+                let response = session.request(frame(method, params.clone()));
+                assert_eq!(response["error"]["code"], -32602, "{method} {params}");
+            }
             for invalid in [Value::Null, json!("p1"), json!([])] {
                 params["_meta"] = invalid;
                 assert_eq!(

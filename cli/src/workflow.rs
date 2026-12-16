@@ -48,8 +48,11 @@ fn choice(args: &Args, key: &str, options: &'static [&str]) -> Call<&'static str
         .ok_or_else(|| invalid(&format!("missing or unknown {key}")))
 }
 
-fn base_ref(args: &Args) -> Call<Option<&str>> {
+fn base_ref<'a>(args: &'a Args, scope: &str) -> Call<Option<&'a str>> {
     let base = string(args, "base_ref")?;
+    if scope != "diff" && base.is_some() {
+        return Err(invalid("base_ref is only allowed for diff scope"));
+    }
     graph::validate_base(base).map_err(|_| invalid("invalid base_ref"))?;
     Ok(base)
 }
@@ -84,7 +87,7 @@ impl Store {
         let target = string(args, "target")?.map(str::trim);
         let module = string(args, "module")?;
         let artifact = string(args, "artifact_path")?;
-        let base = base_ref(args)?;
+        let base = base_ref(args, scope)?;
         let goal = string(args, "goal")?;
         if goal.is_some_and(|g| g.len() > 1024) {
             return Err(invalid("goal exceeds 1024 bytes"));
@@ -94,9 +97,6 @@ impl Store {
         }
         if matches!(scope, "repository" | "artifact") && target.is_some() {
             return Err(invalid("target is not allowed for this scope"));
-        }
-        if scope != "diff" && base.is_some() {
-            return Err(invalid("base_ref is only allowed for diff scope"));
         }
         if (scope == "module") != module.is_some() {
             return Err(invalid("module is required only for module scope"));
@@ -154,18 +154,16 @@ impl Store {
     pub(super) fn step(&self, graphs: &GraphCache, args: &Args, max: usize) -> Call<ToolBody> {
         let event = choice(args, "event", EVENTS)?;
         let token = string(args, "token")?.ok_or_else(|| invalid("missing workflow token"))?;
-        let base = base_ref(args)?;
         let handle = self.lookup(token)?;
         let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let base = base_ref(args, session.spec.scope)?;
         let answer = match args.get("inputs") {
             Some(Value::Object(inputs)) if event == "submit" => session.blank().validate(inputs)?,
             None => None,
             _ => return Err(invalid("inputs must be an object on submit")),
         };
         let mut spec = session.spec.clone();
-        if let Some(base) = base
-            && spec.scope == "diff"
-        {
+        if let Some(base) = base {
             spec.base = Some(base.into());
         }
         session.update(graphs, spec, event, answer)?;

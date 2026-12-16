@@ -102,8 +102,14 @@ impl Prompt {
 }
 
 pub(super) fn answer(id: Value, method: &str, params: &Map<String, Value>) -> Value {
-    if params.get("_meta").is_some_and(|meta| !meta.is_object()) {
+    let Ok(meta) = extract_object_params(params.get("_meta")) else {
         return jsonrpc_error(id, -32602, "request _meta must be an object");
+    };
+    if meta
+        .get("progressToken")
+        .is_some_and(|token| !is_valid_request_id(token))
+    {
+        return jsonrpc_error(id, -32602, "progressToken must be a string or integer");
     }
     if method == "prompts/list" && params.keys().all(|k| k == "_meta") {
         let prompts: Vec<_> = PROMPTS.iter().map(Prompt::definition).collect();

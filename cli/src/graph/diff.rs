@@ -279,10 +279,28 @@ fn hash_live_path(root: &Dir, path: &str, digest: &mut Sha256) -> Result<()> {
                 let (file, len) = dir
                     .open_file(name)?
                     .ok_or_else(|| HachiError::Git("file changed during inspection".into()))?;
+                let path = dir.path().join(name);
                 digest.update(b"file");
-                digest.update(checks::file_digest(file, len, &dir.path().join(name))?);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let meta = file.metadata().map_err(|e| HachiError::io(&path, e))?;
+                    // Git uses the owner's execute bit to distinguish 100755 from 100644.
+                    digest.update([u8::from(meta.mode() & 0o100 != 0)]);
+                }
+                digest.update(checks::file_digest(file, len, &path)?);
             }
-            Some(EntryKind::Symlink) => digest.update(b"symlink"),
+            Some(EntryKind::Symlink) => {
+                let target = dir.read_link(name)?;
+                digest.update(b"symlink");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    digest.update(Sha256::digest(target.as_bytes()));
+                }
+                #[cfg(not(unix))]
+                digest.update(Sha256::digest(target.to_string_lossy().as_bytes()));
+            }
             Some(EntryKind::Dir) => digest.update(b"directory"),
             Some(EntryKind::Other) => digest.update(b"special"),
             _ => digest.update(b"missing"),
