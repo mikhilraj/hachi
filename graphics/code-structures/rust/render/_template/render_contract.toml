@@ -70,19 +70,20 @@ Contract:
   the scissor turn by the rotation the target was created with
 - normal image acquisition waits at most one acquire timeout. Fence waits have their own bounds.
   Recovery, swapchain recreation and teardown may wait for device idle beyond that timeout.
-  Report a new pre-submit loss through FrameStatus.
-- before submission, successful recreation skips the frame. Report a loss during recreation
-  immediately and keep device loss latched until teardown.
-- after submission, recreation (even at the same size) reports Submitted so the binding retires
-  the work and redraws the new target. Return any loss on the next render.
+- before submission, successful recreation skips the frame. Report newly discovered loss,
+  including during recreation, as FrameStatus::SurfaceLost or FrameStatus::DeviceLost.
+- after submission, a failed present or any recreation attempt (even at the same size) reports
+  FrameStatus::Submitted so the binding retires the work once. Defer loss to the next render.
+  A pending surface loss returns FrameStatus::SurfaceLost until successful resize.
 - upload receives every resource change queued since the last submitted frame: a frame the
   renderer did not submit is delivered again with the same changes first
 
 Errors:
 - Latch device loss even when first detected during active retirement or rollback.
 - On Vulkan, render entered with device loss latched returns Err(VulkanError::DeviceLost)
-  even without a target. The binding handles it like FrameStatus::DeviceLost. Polling then
-  returns the same error without querying a fence.
+  until teardown, even after a submitted frame or without a target. Device loss takes priority
+  over surface loss. The binding handles it like FrameStatus::DeviceLost. Polling returns
+  the same error without querying a fence.
 - For other errors the caller can retry or fall back.
 
 Thread Safety:
@@ -115,12 +116,12 @@ pub trait Renderer {
     /// peak session budget before writing. After an unsubmitted frame the same changes arrive
     /// first. Skip the buffer and texture prefixes already written and upload only new changes.
     fn upload(&mut self, frame: &FrameOutput<'_>) -> Result<(), Self::Error>;
-    /// Encodes the frame's compute jobs, then its draws, submits once, and reports the state
-    /// the frame reached. After a successful submission the only outcomes are statuses: a
-    /// target recreated internally before returning (at the same size included) is Submitted,
-    /// never Presented, and a later failure (a failed recreation included) is absorbed into a
-    /// status with the target detached for the next call, never an error that would leave the
-    /// submitted one-shot work unretired and replayed.
+    /// Encodes compute before draws and submits once. Report new pre-submit loss as
+    /// FrameStatus::SurfaceLost or FrameStatus::DeviceLost. After submission, a failed
+    /// present or any recreation attempt returns FrameStatus::Submitted. Defer loss to
+    /// the next render. A pending surface loss returns FrameStatus::SurfaceLost. On entry
+    /// with Vulkan device loss latched, return Err(VulkanError::DeviceLost). An error
+    /// implies no submission.
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error>;
     /// Runs compute jobs with no surface, for headless jobs and tests.
     fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error>;
@@ -131,7 +132,7 @@ pub trait Renderer {
     fn frame_stats(&self) -> FrameStats;
 }
 
-/// The state a frame reached; a lost surface or device is a state the binding acts on.
+/// The state a frame reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameStatus {
     /// The current target presented this frame and remains valid.
@@ -149,7 +150,7 @@ pub enum FrameStatus {
     Skipped,
     /// The surface is gone; the binding rebuilds it and keeps the device.
     SurfaceLost,
-    /// The device is gone; the binding recreates it once.
+    /// Render discovered device loss before submission. The binding recreates it once.
     DeviceLost,
 }
 '''
@@ -944,7 +945,9 @@ mod surface_tests {
 [quick_check]
 check = """
 Does the trait name no GPU handle, format, queue, buffer object or shader type?
-Are SurfaceLost and DeviceLost FrameStatus states?
+Does render report a new pre-submit surface or device loss through FrameStatus?
+Does post-submit loss return FrameStatus::Submitted and defer the loss to the next render?
+Does render return Err(VulkanError::DeviceLost) when Vulkan device loss is latched on entry?
 Does poll_readback never block?
 Do the clip transform and every scissor turn by the rotation surface_size reports for the target?
 """

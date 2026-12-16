@@ -81,9 +81,10 @@ Thread Safety:
 The swapchain is used only on the renderer's one render thread.
 
 Lifetime & Teardown:
-After vkDeviceWaitIdle, vk/teardown.rs destroys the views and semaphores before the swapchain,
-then the surface. The acquire timeout bounds normal image acquisition only. Device-idle waits
-for recovery, recreation or teardown may take longer.
+After vkDeviceWaitIdle succeeds or reports ERROR_DEVICE_LOST, vk/teardown.rs destroys the views
+and semaphores before the swapchain, then the surface. On any other final wait failure, leak the
+potentially in-flight handles. The acquire timeout bounds normal image acquisition only.
+Device-idle waits for recovery, recreation or teardown may take longer.
 
 GPU Synchronisation:
 - the per-image render_finished semaphores, waited by present
@@ -228,7 +229,7 @@ impl Swapchain {
     pub(crate) fn wait_for_retirement(&mut self) -> Result<(), VulkanError> {
         let result = teardown::wait_idle(&self.device);
         // Other failures leave completion unknown. Keep the owner for recovery or teardown.
-        self.waited = matches!(result, Ok(()) | Err(VulkanError::DeviceLost));
+        self.waited = teardown::can_destroy(&result);
         result
     }
 
@@ -292,9 +293,10 @@ fn pre_rotation(
 
 impl Drop for Swapchain {
     fn drop(&mut self) {
-        // Final teardown includes targets detached by a nonblocking readback poll.
-        if !self.waited {
-            let _ = self.wait_for_retirement();
+        // Retry an unresolved retirement or wait for a target detached by polling.
+        if !self.waited && !teardown::wait_for_teardown(&self.device) {
+            // Completion is still unknown. Leak the swapchain and all its children together.
+            return;
         }
         teardown::swapchain(
             &self.device,
@@ -400,6 +402,16 @@ pub(super) fn wait_idle(device: &ash::Device) -> Result<(), VulkanError> {
     unsafe { device.device_wait_idle() }.map_err(VulkanError::from)
 }
 
+pub(super) fn can_destroy(wait: &Result<(), VulkanError>) -> bool {
+    matches!(wait, Ok(()) | Err(VulkanError::DeviceLost))
+}
+
+/// A final non-loss error leaves completion unknown. Leak any potentially in-flight handles.
+pub(super) fn wait_for_teardown(device: &ash::Device) -> bool {
+    can_destroy(&wait_idle(device))
+}
+
+/// The owner is unpublished, idle or on a confirmed lost device.
 pub(crate) fn swapchain(
     device: &ash::Device,
     loader: &swapchain::Device,
@@ -408,14 +420,14 @@ pub(crate) fn swapchain(
     semaphores: &[vk::Semaphore],
 ) {
     for &view in views {
-        // SAFETY: the retiring owner waited before releasing its views.
+        // SAFETY: the owner's retirement check excludes outstanding use of this view.
         unsafe { device.destroy_image_view(view, None) };
     }
     for &semaphore in semaphores {
-        // SAFETY: the retiring owner waited before releasing its semaphores.
+        // SAFETY: the same check covers pending signals and waits on this semaphore.
         unsafe { device.destroy_semaphore(semaphore, None) };
     }
-    // SAFETY: the owner waited and destroyed every child before the swapchain.
+    // SAFETY: the target is safe to release and every child was destroyed above.
     unsafe { loader.destroy_swapchain(handle, None) };
 }
 
@@ -429,11 +441,9 @@ pub(super) fn resource(device: &ash::Device, handle: &super::memory::ResourceHan
     }
 }
 
-pub(super) fn pipeline(device: &ash::Device, handle: vk::Pipeline) -> Result<(), VulkanError> {
-    let result = wait_idle(device);
-    // SAFETY: rollback pipelines were never submitted. Published owners wait at teardown.
+pub(super) fn pipeline(device: &ash::Device, handle: vk::Pipeline) {
+    // SAFETY: retire consumes an unpublished owner. Drop checks for idle or device loss.
     unsafe { device.destroy_pipeline(handle, None) };
-    result
 }
 
 pub(crate) fn shader_module(device: &ash::Device, handle: vk::ShaderModule) {
@@ -447,10 +457,8 @@ pub(crate) fn layouts(
     pipeline_layouts: &[vk::PipelineLayout],
     set_layouts: &[vk::DescriptorSetLayout],
 ) {
-    // SAFETY: device is live; waiting idle ensures no submission still uses a layout.
-    let _ = unsafe { device.device_wait_idle() };
     for &layout in pipeline_layouts {
-        // SAFETY: the pipeline layout was created on this device and nothing in flight uses it.
+        // SAFETY: Layouts releases only unpublished layouts or those cleared by the final wait.
         unsafe { device.destroy_pipeline_layout(layout, None) };
     }
     for &layout in set_layouts {
@@ -499,8 +507,9 @@ Send (required by AndroidSessionPort: SessionPort + Send for SessionTable), not 
 is called exclusively from the binding's one render thread.
 
 Lifetime & Teardown:
-Every resource is accounted until release; Pipeline is created lazily and destroyed by its
-owner after the device idles; DebugMessenger lives for the instance's lifetime.
+Every resource is accounted until release. A published Pipeline is destroyed only after idle
+or confirmed device loss. Its owner deliberately leaks the handle on any other final wait
+failure. DebugMessenger lives for the instance's lifetime.
 
 GPU Synchronisation:
 - no barrier is recorded here; vk/commands.rs derives every barrier from the frame's work
@@ -1067,7 +1076,10 @@ impl Pipeline {
 
     /// Consume an unpublished owner and report the wait exactly once.
     pub(super) fn retire(mut self) -> Result<(), VulkanError> {
-        teardown::pipeline(&self.device, std::mem::take(&mut self.handle))
+        let result = teardown::wait_idle(&self.device);
+        // No submission could reference this pipeline, even if the wait failed.
+        teardown::pipeline(&self.device, std::mem::take(&mut self.handle));
+        result
     }
 
     /// The VkPipeline a command buffer binds.
@@ -1078,8 +1090,11 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        if self.handle != vk::Pipeline::null() {
-            let _ = teardown::pipeline(&self.device, self.handle);
+        if self.handle == vk::Pipeline::null() {
+            return;
+        }
+        if teardown::wait_for_teardown(&self.device) {
+            teardown::pipeline(&self.device, self.handle);
         }
     }
 }
@@ -1403,10 +1418,10 @@ unsafe extern "system" fn debug_callback(
 
 [quick_check]
 check = """
-Is every Vulkan object an RAII owner destroyed in vk/teardown.rs after vkDeviceWaitIdle?
+Does each RAII owner route destruction through vk/teardown.rs?
 Does every unsafe block have one SAFETY line?
 Is the destruction order written once?
-Do active retirements report idle failures without repeating the wait in Drop?
+Does Drop retry only unresolved waits and leak potentially in-flight handles on non-loss failure?
 Does the plan charge full backing capacities and concurrent growth through the last use fence?
 Do only unbound blocks grow, with each planned binding committed at its checked offset?
 Does a fence or readback failure reach the renderer with its original VulkanError?

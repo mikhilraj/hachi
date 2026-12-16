@@ -96,13 +96,16 @@ device_lost = """\
   the device is gone; the Android session recreates once and then falls back; the web worker \
   recreates once and then degrades"""
 not_errors = """
-Report a new pre-submit loss through FrameStatus, including during acquisition-time recreation.
-After submission report Submitted first, then the pending loss on the next render.
-If resize, upload, compute or poll_readback discovers device loss, including during retirement
-or rollback, latch it before returning the backend error. On Vulkan, render entered with device
-loss latched returns Err(VulkanError::DeviceLost) even without a target. The binding handles
-this as the same recovery state as FrameStatus::DeviceLost. Subsequent calls skip device work,
-including readback fence queries, until teardown.
+When render discovers loss before submission, including during acquisition-time recreation,
+return FrameStatus::SurfaceLost or FrameStatus::DeviceLost immediately. If loss occurs after
+submission, return FrameStatus::Submitted and defer reporting the loss to the next render.
+A pending surface loss returns FrameStatus::SurfaceLost until successful resize.
+
+Latch Vulkan device loss on discovery, even during retirement or rollback. Resize, upload,
+compute and poll_readback return the backend error on discovery. A render entered with device
+loss latched, including after a submitted frame, returns Err(VulkanError::DeviceLost) even
+without a target. Device loss takes priority over surface loss. The binding handles the error
+like FrameStatus::DeviceLost. Skip further device work, including fence queries, until teardown.
 """
 
 [plain_data]
@@ -168,8 +171,11 @@ goldens = """\
 [quick_check]
 check = """
 - Does the trait name no GPU handle, format, queue, buffer object, bind group or shader type?
-- Does render return losses as FrameStatus and a submitted frame whose present failed as Submitted?
-- Does device loss detected outside render stay visible to render even without a target?
+- Does render report new pre-submit loss as FrameStatus::SurfaceLost or FrameStatus::DeviceLost?
+- Does a failed present or post-submit recreation return FrameStatus::Submitted and defer
+  any loss to the next render?
+- Does render return Err(VulkanError::DeviceLost) for already-latched Vulkan device loss,
+  including after submission or discovery outside render, even without a target?
 - Does upload validate the frame before it writes a retained buffer, and does render run the
   frame's compute jobs before its draws?
 - Does a binding that recreates its target at the same size call Engine::invalidate_surface?
@@ -193,7 +199,7 @@ renders from the same DrawList on both.
 */
 /// The one boundary between the frame model and a GPU API; it names no GPU type.
 pub trait Renderer {
-    /// The backend's own failure. Render reports a lost surface or device through FrameStatus.
+    /// The backend's own failure, including an already latched device loss on Vulkan.
     type Error: std::error::Error + 'static;
     /// The limits the core splits work against.
     fn capabilities(&self) -> RendererCaps;
@@ -208,8 +214,12 @@ pub trait Renderer {
     /// peak session budget before writing. After an unsubmitted frame the same changes arrive
     /// first. Skip the buffer and texture prefixes already written and upload only new changes.
     fn upload(&mut self, frame: &FrameOutput<'_>) -> Result<(), Self::Error>;
-    /// Encodes compute before draws. After submission, report Submitted for a failed present
-    /// or a recreated target, including a failed recreation. An error implies no submission.
+    /// Encodes compute before draws and submits once. Report new pre-submit loss as
+    /// FrameStatus::SurfaceLost or FrameStatus::DeviceLost. After submission, a failed
+    /// present or any recreation attempt returns FrameStatus::Submitted. Defer loss to
+    /// the next render. A pending surface loss returns FrameStatus::SurfaceLost. On entry
+    /// with Vulkan device loss latched, return Err(VulkanError::DeviceLost). An error
+    /// implies no submission.
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error>;
     /// Runs compute jobs with no surface, for headless jobs and tests.
     fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error>;
