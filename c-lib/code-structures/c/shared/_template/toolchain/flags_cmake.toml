@@ -25,7 +25,7 @@ included_by = "c/CMakeLists.txt, once, before any target is defined"
 reader = "{c_prefix}_read_flags(<out-var> <file>) reads the UTF-8 text with file(READ), splits at LF and skips blank and # lines before adding flags to the CMake list. It registers the file with set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS) so the next cmake --build reconfigures after a flag file changes."
 appliers = ["{c_prefix}_apply_c_flags(target): cflags.txt + conditional cflags_werror.txt on GCC/Clang, or cflags_msvc.txt + conditional cflags_msvc_werror.txt + ldflags_msvc.txt (via target_link_options) on MSVC, through $<$<COMPILE_LANGUAGE:C>:...>", "{c_prefix}_apply_cxx_flags(target): cxxflags.txt (or cxxflags_msvc.txt on MSVC) only, through $<$<COMPILE_LANGUAGE:CXX>:...>", "{c_prefix}_apply_sanitizers(target): cflags_sanitize.txt (compile and link on GCC/Clang) or cflags_msvc_sanitize.txt (compile on MSVC), through $<$<COMPILE_LANGUAGE:C,CXX>:...> so the C and C++ sources of a target are instrumented alike (test_header_cpp.cpp included), when {C_PREFIX}_SANITIZE holds the preset; nothing when it is empty"]
 sanitize_values = "{C_PREFIX}_SANITIZE is a switch between the whole list and no list, not a list of sanitizers: c/CMakeLists.txt accepts exactly the preset \"address,undefined\" and the empty string and fails configuration for anything else, so this reader never sees a value it would have to ignore. On MSVC the preset applies the address-only list, because MSVC has no UBSan."
-file_format = "Every UTF-8 line ends in LF without trailing spaces or tabs. Skip blank lines and lines whose first non-space character is #. Reject flags with unequal counts of [ and ] or a final backslash. Keep the flags in order without quoting or variable expansion."
+file_format = "Every UTF-8 line ends in LF without trailing spaces or tabs. Skip blank lines and lines whose first non-space character is #. Reject flags containing a semicolon (;), unequal counts of [ and ] or a final backslash. Reject duplicate flags within each file and across lists used in the same compiler invocation. Keep the flags in order without quoting or variable expansion."
 never_applied_to = "the imported {project}_core target: c-lib only compiles its own tests and examples"
 parity = "the same [file_format] is implemented by sdk/crates/shared/native/infrastructure/build.rs at first admission; the cflags-parity check compares both readers"
 
@@ -42,6 +42,7 @@ not_applicable = "A CMake include has no fields."
 
 [functions]
 read_toolchain_text = "Checks UTF-8, control characters and line endings for flag lists and version pins, including in the standalone tool runner."
+check_unique_flags = "Rejects repeated entries in one file or in the lists selected for a single compilation."
 read_flags = "Reads one list with the [file_format] protocol into a parent-scope variable and registers the file as a configure dependency."
 apply_c_flags = "Applies the C list and the conditional -Werror list to a target, C only."
 apply_cxx_flags = "Applies the C++ list to a target, C++ only."
@@ -146,6 +147,18 @@ endfunction()
 ]=])
 cmake_language(EVAL CODE "${{C_PREFIX}_TEXT_READER}")
 
+# CMake drops duplicate options, which can change the effect of intervening flags.
+function({c_prefix}_check_unique_flags context)
+    set(seen "")
+    foreach(flag IN LISTS ${ARGN})
+        list(FIND seen "${flag}" index)
+        if(NOT index EQUAL -1)
+            message(FATAL_ERROR "${context}: duplicate flag '${flag}'")
+        endif()
+        list(APPEND seen "${flag}")
+    endforeach()
+endfunction()
+
 # [file_format]: one flag per line, blank and # lines skipped, no quoting, no $ expansion.
 # Every list read here is a configure dependency, so an edited list reconfigures the next build.
 function({c_prefix}_read_flags out_var file_path)
@@ -165,7 +178,11 @@ function({c_prefix}_read_flags out_var file_path)
         if(line STREQUAL "" OR line MATCHES "^#")
             continue()
         endif()
-        # CMake only splits at a semicolon outside brackets and after a non-backslash.
+        # Target options split on semicolons even if the reader escapes them.
+        if(line MATCHES ";")
+            message(FATAL_ERROR "${file_path}: semicolon in flag '${line}'")
+        endif()
+        # Unbalanced brackets and a final backslash can merge adjacent list elements.
         string(REPLACE "[" "" without_open "${line}")
         string(REPLACE "]" "" without_close "${line}")
         string(LENGTH "${without_open}" open_length)
@@ -174,12 +191,12 @@ function({c_prefix}_read_flags out_var file_path)
             message(FATAL_ERROR
                 "${file_path}: unequal bracket counts or final backslash in flag '${line}'")
         endif()
-        string(REPLACE ";" "\\;" flag "${line}")
-        list(APPEND flags "${flag}")
+        list(APPEND flags "${line}")
     endwhile()
     if(NOT contents STREQUAL "")
         message(FATAL_ERROR "invalid text in flag list: ${file_path}")
     endif()
+    {c_prefix}_check_unique_flags("${file_path}" flags)
     set(${out_var} "${flags}" PARENT_SCOPE)
 endfunction()
 
@@ -201,15 +218,23 @@ else()
     set({C_PREFIX}_LDFLAGS_MSVC "")
 endif()
 
+# Keep the list names so validation and application use the same selection.
+set({C_PREFIX}_C_FLAG_LISTS {C_PREFIX}_CFLAGS)
+if(NOT "$ENV{{PROJECT}_C_WERROR}" STREQUAL "")
+    list(APPEND {C_PREFIX}_C_FLAG_LISTS {C_PREFIX}_CFLAGS_WERROR)
+    {c_prefix}_check_unique_flags("C" ${{C_PREFIX}_C_FLAG_LISTS})
+endif()
+if(NOT "${{C_PREFIX}_SANITIZE}" STREQUAL "")
+    {c_prefix}_check_unique_flags("sanitized C"
+        ${{C_PREFIX}_C_FLAG_LISTS} {C_PREFIX}_CFLAGS_SANITIZE)
+    {c_prefix}_check_unique_flags("sanitized C++"
+        {C_PREFIX}_CXXFLAGS {C_PREFIX}_CFLAGS_SANITIZE)
+endif()
+
 function({c_prefix}_apply_c_flags target)
-    foreach(flag IN LISTS {C_PREFIX}_CFLAGS)
+    foreach(flag IN LISTS ${{C_PREFIX}_C_FLAG_LISTS})
         target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:C>:${flag}>")
     endforeach()
-    if(NOT "$ENV{{PROJECT}_C_WERROR}" STREQUAL "")
-        foreach(flag IN LISTS {C_PREFIX}_CFLAGS_WERROR)
-            target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:C>:${flag}>")
-        endforeach()
-    endif()
     if(MSVC)
         foreach(flag IN LISTS {C_PREFIX}_LDFLAGS_MSVC)
             target_link_options(${target} PRIVATE "${flag}")
@@ -243,7 +268,8 @@ endfunction()'''
 check = """
 ✅ Reads the GCC/Clang and MSVC flag lists (including cflags_msvc_werror.txt, ldflags_msvc.txt via target_link_options and cflags_msvc_sanitize.txt) with [file_format], no flag spelled in this reader?
 ✅ Does a cmake -P check with an unmatched bracket, a final backslash and non-ASCII text in separate comments return the exact same flags in the same order?
-✅ Does the reader reject unequal bracket counts and a final backslash in flags before building the list?
+✅ Does the reader reject semicolons, unequal bracket counts and a final backslash in flags while accepting them in comments?
+✅ Does it reject duplicate flags within a file and across lists used for the same compilation?
 ✅ Does it reject invalid UTF-8, CRLF, trailing whitespace and a missing final LF?
 ✅ cflags_werror.txt / cflags_msvc_werror.txt is applied only when {PROJECT}_C_WERROR is set and non-empty?
 ✅ Every list read is registered with set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS), so an edited cflags.txt reaches the next cmake --build without a manual configure?
