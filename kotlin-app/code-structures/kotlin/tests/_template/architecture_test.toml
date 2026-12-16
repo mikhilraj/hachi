@@ -2394,6 +2394,7 @@ internal class SdkAccessTest {
     ): List<org.jetbrains.kotlin.psi.KtCallableDeclaration> {
         val value = receiver.unwrapped()
         val owner = when (value) {
+            is org.jetbrains.kotlin.psi.KtThisExpression -> thisType(value, types)?.name
             is org.jetbrains.kotlin.psi.KtNameReferenceExpression -> {
                 val binding = bindingOf(value)
                 if (binding == null) types.resolve(value, value.getReferencedName())
@@ -7360,6 +7361,73 @@ internal class SdkAccessTest {
                     expectAllowed(allowed(MODULE, helper), helper)
                 }
             }
+        }
+    }
+
+    private fun checkThisVisit(
+        path: String,
+        owner: String,
+        competingType: String,
+        expected: Boolean,
+        source: (String, String) -> String,
+    ) {
+        val header = if (path == MODULE) "package {project_package}.app.di" + Char(10) else ""
+        for (prefix in listOf("", "vararg ")) {
+            val other = "class Unrelated { fun visit(${prefix}blocks: $competingType) = Unit }"
+            val unrelated = parser.createFile("Unrelated.kt", header + other)
+            for (receiver in listOf("this", "this@$owner", "(this)")) {
+                val caller = header + source(prefix, receiver)
+                val together = caller + Char(10) + other
+                expectAllowed(allowed(path, together) == expected, together)
+                val tree = parser.createFile(path.substringAfterLast('/'), caller)
+                val types = FeatureTypes(listOf(tree, unrelated))
+                expectAllowed(allowed(path, tree, false, types) == expected, caller)
+            }
+        }
+    }
+
+    @Test
+    fun `given a call on this then unrelated methods cannot hide a guarded receiver method`() {
+        checkThisVisit("$MAIN/Labels.kt", "Host", "() -> Int", expected = false) { prefix, self ->
+            "object Scope { fun agent() = 91 }" + Char(10) +
+                "class Host(val agent: () -> Int) { " +
+                "fun visit(${prefix}blocks: Scope.() -> Int) = Unit; " +
+                "fun read() = $self.visit({ agent() }) }"
+        }
+    }
+
+    @Test
+    fun `given a call on this then unrelated methods cannot hide a companion provider`() {
+        for (use in listOf("provideCirculation()", "::provideCirculation")) {
+            checkThisVisit(MODULE, "SdkModule", "() -> Any", expected = false) { prefix, self ->
+                "@Module class SdkModule { companion object Factory { " +
+                    "@Provides @Singleton fun provideCirculation() = $SDK.agent }" + Char(10) +
+                    "fun provideCirculation() = 3; " +
+                    "fun visit(${prefix}blocks: Factory.() -> Any) = Unit; " +
+                    "fun read() = $self.visit({ $use }) }"
+            }
+        }
+    }
+
+    @Test
+    fun `given a call on this then unrelated methods cannot change inherited this`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        checkThisVisit(file, "Owner", "Scope.() -> Unit", expected = false) { prefix, self ->
+            "class Scope(val model: Other)" + Char(10) +
+                "class Owner(val model: NoticesViewModel) { " +
+                "fun visit(${prefix}blocks: () -> Unit) = Unit; " +
+                "fun show() = $self.visit({ render(this.model.uiState.value.items[0]) }) }"
+        }
+    }
+
+    @Test
+    fun `given a call on this then unrelated methods cannot change the unary binding of it`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        checkThisVisit(file, "Owner", "() -> Unit", expected = true) { prefix, self ->
+            "class Owner(val model: NoticesViewModel) { " +
+                "fun visit(${prefix}blocks: (Other) -> Unit) = Unit; " +
+                "suspend fun show() { model.effects.collect { " +
+                "$self.visit({ render(it.labels[key]) }) } } }"
         }
     }
 
