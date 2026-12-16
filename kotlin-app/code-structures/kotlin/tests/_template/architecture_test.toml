@@ -614,7 +614,7 @@ internal class SdkAccessTest {
             val receiver = ref.receiver ?: return null
             val path = receiver.namePath() ?: return null
             if (path !in knownPackages || path in declarations ||
-                resolvePath(receiver) != path || !typePath(receiver)
+                resolvePath(receiver) != path || !typePath(receiver, standardScopes = true)
             ) return null
             return callables["$path.$name"].orEmpty().filter {
                 it.parent is org.jetbrains.kotlin.psi.KtFile &&
@@ -6470,6 +6470,11 @@ internal class SdkAccessTest {
         return providerReceiverType(receiver.unwrapped(), ref, types) ?: "<unbound>"
     }
 
+    private fun localBinding(binding: org.jetbrains.kotlin.psi.KtNamedDeclaration) =
+        binding is org.jetbrains.kotlin.psi.KtNamedFunction && binding.isLocal ||
+            binding is org.jetbrains.kotlin.psi.KtProperty && binding.isLocal ||
+            binding is org.jetbrains.kotlin.psi.KtParameter && !binding.hasValOrVar()
+
     private fun providerUse(
         ref: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
         moduleProviders: List<org.jetbrains.kotlin.psi.KtNamedFunction>,
@@ -6482,10 +6487,6 @@ internal class SdkAccessTest {
         val receiver = reference?.receiverExpression?.unwrapped() ?: ref.receiver
         if (receiver == null) {
             val receivers = types.appReceivers(ref)
-            fun local(binding: org.jetbrains.kotlin.psi.KtNamedDeclaration) =
-                binding is org.jetbrains.kotlin.psi.KtNamedFunction && binding.isLocal ||
-                    binding is org.jetbrains.kotlin.psi.KtProperty && binding.isLocal ||
-                    binding is org.jetbrains.kotlin.psi.KtParameter && !binding.hasValOrVar()
 
             // Local functions and callbacks can shadow a provider. A plain property
             // cannot rule out a method on an enclosing extension or lambda receiver.
@@ -6502,14 +6503,14 @@ internal class SdkAccessTest {
                     return call == null || applicableFunction(binding, call, types)
                 }
                 // Local values support invoke(), but ::name cannot refer to a local variable.
-                if (reference != null && local(binding)) return false
+                if (reference != null && localBinding(binding)) return false
                 return functionType(binding, types) != null ||
                     binding is org.jetbrains.kotlin.psi.KtProperty &&
                     binding.initializer?.unwrapped() is org.jetbrains.kotlin.psi.KtLambdaExpression
             }
             val nearest = bindingsOf(ref, accepts = ::callable)
             if (nearest.any { it in moduleProviders }) return true
-            if (nearest.any(::local)) return false
+            if (nearest.any(::localBinding)) return false
             var found = nearest.isNotEmpty()
             for (type in receivers) {
                 if (type == "<unbound>") return true
@@ -6745,17 +6746,19 @@ internal class SdkAccessTest {
         val callable = ref.parent as? org.jetbrains.kotlin.psi.KtCallableReferenceExpression
         if (callable?.callableReference == ref) return false
         val call = ref.withParentheses().invocation()
-        val binding = if (ref.receiver == null) {
-            val receivers = types.appReceivers(ref)
-            if (call?.calleeExpression == ref && types.bareFunction(call, receivers) != null) {
-                return false
-            }
+        val receivers = if (ref.receiver == null) types.appReceivers(ref) else null
+        val binding = if (receivers != null) {
             // Resolve the lexical value and any shadowing receiver in the same scope walk.
             val value = types.resolveValue(ref, implicit = receivers)
             if (value.declaration != value.lexical) return false
             value.declaration as? org.jetbrains.kotlin.psi.KtCallableDeclaration
         } else appMember(ref, types)
         if (binding == null || call != null && functionType(binding, types) == null) return false
+        if (receivers != null && call?.calleeExpression == ref) {
+            // A local callback precedes implicit methods, but a local function can still win.
+            val function = types.bareFunction(call, receivers)
+            if (function != null && (function.isLocal || !localBinding(binding))) return false
+        }
         if (binding is org.jetbrains.kotlin.psi.KtProperty && binding.typeReference == null) {
             if ((!binding.isLocal && binding.isVar) || binding.hasDelegate() ||
                 binding.getter != null
@@ -7143,6 +7146,26 @@ internal class SdkAccessTest {
             expectAllowed(allowed(MODULE, header + use + " } }"), use)
             for (body in scopeBlocks("Bridge", use)) {
                 assertFalse(allowed(MODULE, header + body + " } }"), body)
+            }
+        }
+    }
+
+    @Test
+    fun `given a shadowed package root then a provider receiver follows the scope property`() {
+        val pkg = SDK_MODULE.substringBeforeLast('.')
+        val path = pkg.split('.').joinToString(" ") { "val $it: X = this;" }
+        val name = "provideCirculation"
+        val header = "object Other { fun $name() = 42 }" + Char(10) +
+            "val source: Other = Other" + Char(10) +
+            "@Module abstract class SdkModule { companion object Factory { " +
+            "@Provides @Singleton fun $name() = $SDK.agent }" + Char(10) +
+            "object X { $path val source: Factory = Factory }" + Char(10)
+        for (use in listOf("$pkg.source.$name()", "$pkg.source::$name")) {
+            expectAllowed(allowed(MODULE, header + "fun read() = $use }"), use)
+            val parameter = "${pkg.substringBefore('.')}: X"
+            assertFalse(allowed(MODULE, header + "fun read($parameter) = $use }"), use)
+            for (body in scopeBlocks("X", use)) {
+                assertFalse(allowed(MODULE, header + "fun read() = $body }"), body)
             }
         }
     }
@@ -7661,6 +7684,23 @@ internal class SdkAccessTest {
     }
 
     @Test
+    fun `given a lexical callback then it takes precedence over a scope method`() {
+        val file = "$MAIN/Labels.kt"
+        for (name in listOf("agent", "account", "diagnostics")) {
+            val header = "object X { fun $name() = title }" + Char(10)
+            val parameter = header + "fun label($name: () -> String) = "
+            val local = header + "fun label() { val $name: () -> String = { title }; "
+            for (body in scopeBlocks("X", "$name()")) {
+                expectAllowed(allowed(file, parameter + body), body)
+                expectAllowed(allowed(file, local + body + " }"), body)
+            }
+            assertFalse(allowed(file, parameter + "with(X) { X.$name() }"), name)
+            val nested = "with(X) { fun $name() = title" + Char(10) + "$name() }"
+            assertFalse(allowed(file, parameter + nested), name)
+        }
+    }
+
+    @Test
     fun `given a scope method then a host callback cannot exempt its invocation`() {
         val file = "$MAIN/Labels.kt"
         for (name in listOf("agent", "account", "diagnostics")) {
@@ -7840,6 +7880,23 @@ internal class SdkAccessTest {
                 "val $name: String by lazy { title }",
             )) {
                 expectAllowed(allowed(file, "class Label { $property }" + line + page), property)
+            }
+        }
+    }
+
+    @Test
+    fun `given a shadowed package root then a guarded read follows the scope property`() {
+        val file = "$MAIN/Labels.kt"
+        for (name in listOf("agent", "account", "diagnostics")) {
+            val header = "package demo" + Char(10) +
+                "val $name: String = title" + Char(10) +
+                "class Label { val $name = load() }" + Char(10) +
+                "object X { val demo: Label = Label() }" + Char(10)
+            val read = "demo.$name"
+            expectAllowed(allowed(file, header + "fun read() = $read"), name)
+            assertFalse(allowed(file, header + "fun read(demo: Label) = $read"), name)
+            for (body in scopeBlocks("X", read)) {
+                assertFalse(allowed(file, header + "fun read() = $body"), body)
             }
         }
     }
