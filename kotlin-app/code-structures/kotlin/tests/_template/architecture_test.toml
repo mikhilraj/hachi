@@ -6527,6 +6527,25 @@ internal class SdkAccessTest {
         val reference = ref.parent as? org.jetbrains.kotlin.psi.KtCallableReferenceExpression
         val call = ref.withParentheses().invocation()
         if (reference?.callableReference != ref && call == null) return false
+
+        // A same-scope function wins name(), but (name)() and name.invoke() read
+        // the property first. Require a declared non-null callback of matching arity.
+        fun storedCallback(candidates: List<org.jetbrains.kotlin.psi.KtNamedDeclaration>):
+            org.jetbrains.kotlin.psi.KtCallableDeclaration? {
+            if (call == null) return null
+            val field = candidates.singleOrNull(::stored)
+                as? org.jetbrains.kotlin.psi.KtCallableDeclaration ?: return null
+            val callback = field.typeReference?.typeElement
+                as? org.jetbrains.kotlin.psi.KtFunctionType ?: return null
+            if (!acceptsArity(callback, call)) return null
+            if (call.calleeExpression == ref && candidates.any {
+                    it is org.jetbrains.kotlin.psi.KtNamedFunction &&
+                        applicableFunction(it, call, types)
+                }
+            ) return null
+            return field
+        }
+
         // Imports and explicit SdkModule names are checked independently.
         val receiver = reference?.receiverExpression?.unwrapped() ?: ref.receiver
         if (receiver == null) {
@@ -6557,7 +6576,8 @@ internal class SdkAccessTest {
                 return call == null || lambda.valueParameters.size == call.valueArguments.size
             }
             val nearest = bindingsOf(ref, accepts = ::callable)
-            if (nearest.any { it in moduleProviders }) return true
+            val callback = storedCallback(nearest)
+            if (callback == null && nearest.any { it in moduleProviders }) return true
             if (nearest.any(::localBinding)) return false
             var found = nearest.isNotEmpty()
             for (type in receivers) {
@@ -6566,8 +6586,8 @@ internal class SdkAccessTest {
                     it.receiverTypeReference == null && callable(it)
                 }
                 if (members.isEmpty()) continue
-                // Check the entire receiver for providers before stopping at a
-                // nearer method or stored callback, regardless of declaration order.
+                // Only the receiver that owns the selected field can end the search.
+                if (callback in members) return false
                 if (types.declaration(type)?.name == "SdkModule" ||
                     members.any { it in moduleProviders }
                 ) return true
@@ -6582,6 +6602,9 @@ internal class SdkAccessTest {
         }
         val type = providerReceiverType(receiver, ref, types) ?: return true
         val owner = types.declaration(type) ?: return false
+        if (receiver is org.jetbrains.kotlin.psi.KtThisExpression &&
+            storedCallback(types.memberCallables(ref, type)) != null
+        ) return false
         return owner.name == "SdkModule" || moduleProviders.any {
             it.parent == owner.body && it.name == ref.getReferencedName()
         }
@@ -7010,6 +7033,44 @@ internal class SdkAccessTest {
             }
             val same = header + "val $name: () -> Int = { 2 }; $provider; fun read() = $name() } }"
             assertFalse(allowed(MODULE, same), name)
+        }
+    }
+
+    @Test
+    fun `given a module instance callback then it precedes the companion provider`() {
+        for (name in listOf("provideCirculation", "providesAgent")) {
+            val field = "val $name: () -> Int"
+            val provider = "@Provides @Singleton fun $name() = $SDK.agent"
+            for (declaration in listOf("($field) {", " { $field = { 3 };")) {
+                fun module(use: String) = "@Module abstract class SdkModule$declaration " +
+                    "companion object Factory { $provider }" + Char(10) + "fun read() = $use }"
+                for (use in listOf("$name()", "this.$name()", "($name)()", "$name.invoke()")) {
+                    expectAllowed(allowed(MODULE, module(use)), use)
+                }
+                for (use in listOf(
+                    "with(Factory) { $name() }", "Factory.$name()", "SdkModule.$name()",
+                    "with(unknown) { $name() }", "unknown.$name()",
+                )) assertFalse(allowed(MODULE, module(use)), use)
+                for (type in listOf("(Int) -> Int", "(() -> Int)?")) {
+                    assertFalse(allowed(MODULE, module("$name()").replace("() -> Int", type)), type)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `given a provider and callback on one receiver then only direct calls use the provider`() {
+        for (name in listOf("provideCirculation", "providesAgent")) {
+            val provider = "@Provides @Singleton fun $name() = $SDK.agent"
+            val callback = "val $name: () -> Int = { 3 }"
+            for (members in listOf("$provider; $callback", "$callback; $provider")) {
+                fun module(use: String) = "@Module abstract class SdkModule { " +
+                    "companion object Factory { $members; fun read() = $use } }"
+                assertFalse(allowed(MODULE, module("$name()")), members)
+                assertFalse(allowed(MODULE, module("this.$name()")), members)
+                expectAllowed(allowed(MODULE, module("($name)()")), members)
+                expectAllowed(allowed(MODULE, module("$name.invoke()")), members)
+            }
         }
     }
 
