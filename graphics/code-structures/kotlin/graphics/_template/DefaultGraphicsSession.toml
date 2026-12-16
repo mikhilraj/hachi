@@ -140,8 +140,7 @@ internal class DefaultGraphicsSession(
     // Commits a terminal failure: the process answer, then the shared availability (this
     // session's too), then the live siblings' fallback.
     private val onTerminal: (DefaultGraphicsSession, GraphicsAvailability.Reason) -> Unit,
-    // Whether the admitted session may still create its native session, read under the process
-    // lock just before nativeCreate, so a terminal failure committed first cancels the start.
+    // Checks live membership under the process lock before initial and replacement creation.
     private val mayStart: (DefaultGraphicsSession) -> Boolean,
     private val onClosed: (DefaultGraphicsSession) -> Unit,
 ) : GraphicsSession {
@@ -311,13 +310,14 @@ internal class DefaultGraphicsSession(
         }
     }
 
-    // Schedules the one native start of a session the runtime admitted, after it joined the live
-    // set: the start runs on the render thread only while no terminal failure has committed since
-    // (mayStart, under the process lock), so a fallback cancels a start that has not run rather
-    // than creating a native handle after it.
+    // Fallback removes membership before notifying siblings. An explicit close sets closed
+    // before teardown removes membership, possibly while mayStart waits for the process lock.
+    private fun canCreateNative(): Boolean = mayStart(this) && !closed.get()
+
+    // The runtime schedules the initial start after admitting this session to the live set.
     internal fun createNative() {
         post {
-            if (closed.get() || !mayStart(this)) return@post
+            if (!canCreateNative()) return@post
             val created = NativeGraphics.nativeCreate(cacheDir, debug)
             if (created == 0L) {
                 giveUp(GraphicsAvailability.Reason.MissingVulkan, GraphicsStatus.UNSUPPORTED)
@@ -590,7 +590,7 @@ internal class DefaultGraphicsSession(
     // the second, terminal loss, so no second recreation is ever queued.
     private fun recoverDevice(generation: Int) {
         deviceRecoveryQueued = false
-        if (closed.get()) return
+        if (!canCreateNative()) return
         recreated = true
         // The new handle can lose the same surface and must be able to queue its own recovery.
         queuedSurfaceGeneration = 0
@@ -601,7 +601,14 @@ internal class DefaultGraphicsSession(
             NativeGraphics.nativeDestroy(handle)
             handle = 0L
         }
+        // Retirement can block while the owner closes this session or a sibling falls back.
+        if (!canCreateNative()) return
         val nextHandle = NativeGraphics.nativeCreate(cacheDir, debug)
+        // If cancelled in flight, retire the result before queued scene replays can use it.
+        if (!canCreateNative()) {
+            if (nextHandle != 0L) NativeGraphics.nativeDestroy(nextHandle)
+            return
+        }
         if (nextHandle == 0L) {
             giveUp(GraphicsAvailability.Reason.DeviceLost)
             return
@@ -666,7 +673,9 @@ internal class DefaultGraphicsSession(
 
     private fun post(block: () -> Unit) {
         if (!closed.get()) {
-            handler.post(block)
+            // A scene replay can be queued behind cancelled recovery but ahead of teardown.
+            // Retirement and teardown post directly to the handler so they always run.
+            handler.post { if (!closed.get()) block() }
         }
     }
 
@@ -904,6 +913,8 @@ Does surfaceDestroyed wait for native retirement of its generation (release or s
 even when detach() or close() removed its registration first?
 Do close(), detach() and surfaceDestroyed wait through interrupts and restore the caller's flag?
 Is an admitted session live before its native start, and does a fallback cancel a start not run?
+Does recovery recheck live membership and close after nativeDestroy, before nativeCreate?
+Does closing one session during recovery leave its siblings available?
 Is one holder attached at a time, with a callback per attach(), and is a callback of an earlier
 registration (a detached holder's, or the same holder's before a reattach) ignored?
 Is every native failure queued for the view model, each DEVICE_LOST after its one recreation was

@@ -62,7 +62,7 @@ owns = """\
   SessionFactory hook and the recorded API version, called by \
   graphics/android-cdylib/src/jni_onload.rs's exported JNI_OnLoad exposed via pub mod jni_onload \
   in src/lib.rs per L-148) and one file per registered native, each naming its JNI signature, \
-  calling thread, panic rule and status codes"""
+  calling thread, panic rule and return class. Only the seven status calls list status codes"""
 doc_file = "design-rules/android/jni-boundary.toml"
 
 [[categories]]
@@ -108,8 +108,9 @@ name = "panic"
 path = "src/panic/"
 files = ["mod.rs", "contain.rs"]
 owns = """\
-  contain: std::panic::catch_unwind around every native body; it returns GraphicsStatus::PANIC and \
-  poisons the session, so the next call is INVALID_HANDLE (D12)"""
+  panic::contain wraps std::panic::catch_unwind. On panic, status poisons the session and \
+  returns PANIC, version and load return 0, create returns 0L and destroy returns void after \
+  invalidating the handle (D12)"""
 doc_file = "design-rules/android/jni-boundary.toml"
 
 # ============================================================
@@ -118,10 +119,10 @@ doc_file = "design-rules/android/jni-boundary.toml"
 
 [natives]
 table = [
-  "nativeApiVersion(): Int — any thread; returns GRAPHICS_API_VERSION",
+  "nativeApiVersion(): Int — any thread; returns GRAPHICS_API_VERSION or 0 on panic",
   """\
     nativeCreate(cacheDir: String, debug: Boolean): Long — render thread; builds instance and \
-    device lazily on first surface and returns a handle""",
+    device lazily on first surface and returns a handle or 0L on failure""",
   """\
     nativeSurfaceCreated(h: Long, surface: Surface): Int — render; acquires the ANativeWindow and \
     creates the surface and a swapchain when the extent is usable""",
@@ -141,7 +142,7 @@ table = [
   """\
     nativeTrimMemory(h: Long, level: Int): Int — render; frees staging memory and the pipeline \
     cache's in-memory copy""",
-  "nativeDestroy(h: Long) — render; drops the session and invalidates the handle",
+  "nativeDestroy(h: Long) — render; invalidates the handle before dropping the session",
 ]
 signatures = """\
   each RegisterNatives entry spells its JNI descriptor in jni_onload.rs and repeats it in the \
@@ -164,8 +165,8 @@ handle = """\
   A jlong handle is an index plus generation; a stale, forged, destroyed or poisoned handle \
   returns INVALID_HANDLE, never dereferences freed memory (D5)"""
 panic = """\
-  Every native body runs inside panic::contain; the release profile keeps panic = \"unwind\" so \
-  catch_unwind works (D12)"""
+  Use the panic::contain helper for the return class (status, version, create or destroy) and \
+  load for JNI_OnLoad. The release profile keeps panic = \"unwind\" so catch_unwind works (D12)"""
 status = """\
   Four return classes: the seven session calls return a GraphicsStatus Int, which the Kotlin side \
   maps and falls back on for DEVICE_LOST twice or any PANIC; nativeApiVersion returns \
@@ -202,7 +203,7 @@ check = """
 - Is JNI_OnLoad the only exported symbol?
 - Does RegisterNatives register exactly the ten natives with their signatures?
 - Is a handle an index plus generation, with INVALID_HANDLE on a stale or poisoned one?
-- Does every native body run inside panic::contain?
+- Does each native use the panic::contain helper for its return class?
 - Is unsafe confined to android-presentation src/exports/ and src/window/, plus \
   android-cdylib/src/{jni_onload,factory}.rs?
 - Is the release profile panic = "unwind"?
@@ -220,7 +221,7 @@ pub extern "system" fn native_frame(
     handle: jlong,
     frame_time_nanos: jlong,
 ) -> jint {
-    panic::contain(Some(handle), || match session::frame(handle, frame_time_nanos) {
+    panic::contain::status(handle, || match session::frame(handle, frame_time_nanos) {
         Ok(outcome) => i32::try_from(outcome.jni_status())
             .unwrap_or(GraphicsStatus::PANIC.code()),
         Err(status) => status.code(),
@@ -263,22 +264,16 @@ const CLASS: &str = "{project_package_path}/graphics/internal/NativeGraphics";
 /// # Safety
 /// `vm` must be a valid non-null `JavaVM*` provided by ART for the duration of `JNI_OnLoad`.
 pub unsafe fn on_load(vm: *mut std::ffi::c_void, factory: SessionFactory) -> i32 {
-    let loaded: Result<Result<i32, ()>, Box<dyn std::any::Any + Send>> =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: caller upholds that `vm` is a valid non-null JavaVM* from ART for this call.
-            let vm = unsafe { jni::JavaVM::from_raw(vm.cast::<jni::sys::JavaVM>()) }
-                .map_err(|_| ())?;
-            install_factory(factory);
-            let mut env = vm.get_env().map_err(|_| ())?;
-            // The one ten-entry table (nativeApiVersion ... nativeDestroy) with exact descriptors.
-            register_natives(&mut env, CLASS).map_err(|_| ())?;
-            API_VERSION.store(GRAPHICS_API_VERSION, Ordering::Relaxed);
-            Ok(JNI_VERSION_1_6)
-        }));
-    match loaded {
-        Ok(Ok(version)) => version,
-        Ok(Err(())) | Err(_) => JNI_ERR,
-    }
+    panic::contain::load(|| {
+        // SAFETY: caller upholds that `vm` is a valid non-null JavaVM* from ART for this call.
+        let vm = unsafe { jni::JavaVM::from_raw(vm.cast::<jni::sys::JavaVM>()) }
+            .map_err(|_| ())?;
+        install_factory(factory);
+        let mut env = vm.get_env().map_err(|_| ())?;
+        register_natives(&mut env, CLASS).map_err(|_| ())?;
+        API_VERSION.store(GRAPHICS_API_VERSION, Ordering::Relaxed);
+        Ok(JNI_VERSION_1_6)
+    })
 }
 '''
 

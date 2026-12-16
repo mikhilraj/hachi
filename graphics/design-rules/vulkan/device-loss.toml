@@ -92,6 +92,12 @@ first = """\
   the new handle), and only then queues GraphicsStatus.DEVICE_LOST on failures (signalling \
   telemetry and scene re-application), so a replayed applyScene reaches the new handle; every \
   native DEVICE_LOST is queued, and only the recreation is coalesced"""
+cancellation = """
+Check process admission and local closure when recovery starts and again after nativeDestroy,
+immediately before nativeCreate. On cancellation, leave any remaining old handle to teardown.
+If cancellation races a replacement already in progress, destroy any new handle on the render
+thread without publishing it. A cancelled recovery never calls giveUp or reattaches a surface.
+"""
 surface_order = """
 Capture liveSurface and post recreation under surfaceLock, which surfaceCreated holds through
 posting acquisition. Reattach only the captured generation if still live and restore its last
@@ -135,6 +141,17 @@ android_test = """\
 status_test = """\
   a JVM test drives the lifecycle state machine with a fake native layer, the two-loss path \
   included"""
+cancellation_test = """
+In JVM tests queue recovery, then commit a sibling's terminal failure before recovery runs or
+while nativeDestroy is blocked. Delay sibling notification until recovery returns to exercise
+the live-set check independently of close. Repeat both schedules with explicit close instead.
+Configure replacement creation to fail if called. Require zero replacement calls, exactly one
+old-handle destruction and no reattachment. Process fallback preserves its original reason.
+Before explicit close, queue a scene replay behind recovery. It must never reach the old handle,
+even if it would return PANIC. Explicit close leaves the process Available and a sibling usable.
+Also cancel during a blocked replacement call. A zero result must leave siblings alone and a
+new handle must be retired once.
+"""
 replacement_test = """
 Race surface replacement against both posts and against nativeCreate, starting with either an
 attached surface or a detached holder. Check that the live replacement attaches and resizes
@@ -156,8 +173,8 @@ check = """
 - Does a deferred device loss guard resize, compute and poll while remaining visible to render?
 - Can a Submitted frame followed by another surface loss trigger a second rebuild before present?
 - Is DEVICE_LOST kept distinct from PANIC, with only PANIC poisoning the session?
-- Does the session recreate exactly once via nativeDestroy then nativeCreate and then fall back \
-  permanently?
+- Does a live session recreate once via nativeDestroy then nativeCreate and fall back on new loss?
+- Can close or process fallback during nativeDestroy still allow a replacement nativeCreate?
 - Is a failed nativeCreate reported as 0L (mapped to Unsupported in Kotlin), not a \
   half-initialised session?
 - Does the feature's view model see every failure through the flow?
@@ -193,9 +210,11 @@ private fun queueDeviceRecovery() {
     report(GraphicsStatus.DEVICE_LOST) // every native DEVICE_LOST reaches the collector
 }
 
+private fun canCreateNative(): Boolean = mayStart(this) && !closed.get()
+
 private fun recoverDevice(generation: Int) {
     deviceRecoveryQueued = false
-    if (closed.get()) return
+    if (!canCreateNative()) return
     recreated = true // from here on onDeviceLost classifies a loss as the terminal second one
     queuedSurfaceGeneration = 0 // recoverSurface checks its captured handle before clearing this
     surfaceAttached = false
@@ -205,7 +224,12 @@ private fun recoverDevice(generation: Int) {
         NativeGraphics.nativeDestroy(handle)
         handle = 0L
     }
+    if (!canCreateNative()) return
     val nextHandle = NativeGraphics.nativeCreate(cacheDir, debug)
+    if (!canCreateNative()) {
+        if (nextHandle != 0L) NativeGraphics.nativeDestroy(nextHandle)
+        return
+    }
     if (nextHandle == 0L) {
         giveUp(GraphicsAvailability.Reason.DeviceLost)
         return

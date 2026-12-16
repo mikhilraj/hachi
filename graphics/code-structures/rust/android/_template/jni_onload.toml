@@ -118,27 +118,18 @@ const CLASS: &str = "{project_package_path}/graphics/internal/NativeGraphics";
 /// # Safety
 /// `vm` must be a valid non-null `JavaVM*` provided by ART for the duration of `JNI_OnLoad`.
 pub unsafe fn on_load(vm: *mut std::ffi::c_void, factory: SessionFactory) -> i32 {
-    // JNI_OnLoad is the load hook, not a registered native: the same std::panic::catch_unwind
-    // containment that panic::contain wraps keeps a panic from unwinding across the JNI boundary.
-    let loaded: Result<Result<i32, ()>, Box<dyn std::any::Any + Send>> =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: caller upholds that `vm` is a valid non-null JavaVM* from ART for this call.
-            let vm = unsafe { jni::JavaVM::from_raw(vm.cast::<jni::sys::JavaVM>()) }
-                .map_err(|_| ())?;
-            install_factory(factory);
-            let mut env = vm.get_env().map_err(|_| ())?;
-            // A name or signature NativeGraphics does not declare fails the registration and
-            // leaves its NoSuchMethodError pending: JNI_ERR returns with it, System.loadLibrary
-            // throws it (or, on a VM that does not rethrow, an UnsatisfiedLinkError), and
-            // NativeGraphics.load() maps either LinkageError to Unsupported(MissingLibrary).
-            register_natives(&mut env, CLASS).map_err(|_| ())?;
-            API_VERSION.store(GRAPHICS_API_VERSION, Ordering::Relaxed);
-            Ok(JNI_VERSION_1_6)
-        }));
-    match loaded {
-        Ok(Ok(version)) => version,
-        Ok(Err(())) | Err(_) => JNI_ERR,
-    }
+    panic::contain::load(|| {
+        // SAFETY: caller upholds that `vm` is a valid non-null JavaVM* from ART for this call.
+        let vm = unsafe { jni::JavaVM::from_raw(vm.cast::<jni::sys::JavaVM>()) }
+            .map_err(|_| ())?;
+        install_factory(factory);
+        let mut env = vm.get_env().map_err(|_| ())?;
+        // Failed registration leaves NoSuchMethodError pending and returns JNI_ERR.
+        // NativeGraphics.load() maps either that error or UnsatisfiedLinkError to MissingLibrary.
+        register_natives(&mut env, CLASS).map_err(|_| ())?;
+        API_VERSION.store(GRAPHICS_API_VERSION, Ordering::Relaxed);
+        Ok(JNI_VERSION_1_6)
+    })
 }
 
 pub(crate) fn register_natives(
@@ -433,7 +424,7 @@ pub fn with_session_mut<R>(
 check = """
 Is JNI_OnLoad the only exported symbol?
 Does register_natives build ten jni::NativeMethod entries with exact descriptors?
-Does a load failure return JNI_ERR before the first call?
+Does registration failure return JNI_ERR and a contained load panic return version 0?
 """
 
 [agent_instructions]
@@ -444,7 +435,7 @@ read_first = [
 ]
 do = [
   "keep the primary export and the file pattern",
-  "take every section from the referenced comment structure",
+  "take every applicable section from the referenced comment structure",
   "cite the design rule instead of restating it",
 ]
 never = [

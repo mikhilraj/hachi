@@ -1112,7 +1112,8 @@ impl Allocator {
 
     /// Validate all staging together, both before upload and at preparation (including
     /// headless compute). Dedicated blocks use exactly requirements.size at offset zero.
-    /// A zero-byte request needs no Vulkan buffer.
+    /// check_prospective or check_declared has already excluded nonempty bindings for each
+    /// zero-byte request, so no staging buffer or copy is needed for it.
     pub(super) fn plan_readbacks(
         &self,
         work: &WorkList,
@@ -1201,6 +1202,48 @@ impl Allocator {
             Some((_, staging)) => staging.bytes().map(Some),
             None => Ok(Some(Vec::new())),
         }
+    }
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_shrink_can_clear_a_live_buffer_for_an_empty_readback() {
+        let id = BufferId::new(0);
+        let empty = BufferDesc { id, size: 0, usage: BufferUsage::READBACK };
+        let storage = BufferDesc { id, size: 4, usage: BufferUsage::STORAGE };
+        let work = WorkList {
+            buffers: vec![empty], uploads: vec![], jobs: vec![], readbacks: vec![id],
+        };
+        let draw = DrawList { vertices: vec![], indices: vec![], commands: vec![] };
+        let mut buffers = FrameBuffers {
+            delivered: Default::default(), transfers: vec![], draw_transfers: vec![],
+            retired: vec![], by_id: vec![], vertices: None, indices: None,
+            uniforms: vk::Buffer::null(), textures: vec![], sampler: vk::Sampler::null(),
+        };
+        let project = |buffers: &FrameBuffers, desc| {
+            let changes = [BufferChange { desc, offset: 0, bytes: vec![] }];
+            let delta = ResourceDelta { buffers: &changes, ..ResourceDelta::empty() };
+            buffers.check_prospective(&delta, &work, &draw)
+        };
+        assert!(buffers.check_declared(&work).is_ok());
+        assert!(buffers.check_prospective(&ResourceDelta::empty(), &work, &draw).is_ok());
+        assert!(matches!(project(&buffers, storage), Err(VulkanError::StaleResource)));
+
+        let allocation = ResourceId { slot: 0, generation: 1 };
+        buffers.by_id.push(HeldBuffer {
+            id, buffer: vk::Buffer::null(), allocation, size: storage.size, usage: storage.usage,
+        });
+        assert!(matches!(buffers.check_declared(&work), Err(VulkanError::StaleResource)));
+        assert!(buffers.check_prospective(&ResourceDelta::empty(), &work, &draw).is_err());
+        assert!(project(&buffers, empty).is_ok());
+        let shrink = BufferChange { desc: empty, offset: 0, bytes: vec![] };
+        buffers.stage_buffer(&shrink, None, 0).expect("shrink");
+        assert_eq!(buffers.retired, [allocation]);
+        assert!(buffers.by_id.is_empty());
+        assert!(buffers.check_declared(&work).is_ok());
     }
 }
 

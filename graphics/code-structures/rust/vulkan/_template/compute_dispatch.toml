@@ -521,21 +521,28 @@ impl FrameBuffers {
         Ok(())
     }
 
-    /// Checks every buffer the work declares against the one held for it, before any descriptor
-    /// is prepared or command recorded (CommandRecorder::prepare): a declaration that holds bytes
-    /// must be held at exactly its size and with every declared usage, or the held buffer is
-    /// stale for it and nothing is recorded. A zero-byte declaration (an empty Bin2d input) is
-    /// held by no buffer, as Vulkan creates none, and nothing reaches it: a job that runs binds no
-    /// zero-byte buffer (WorkList::check), one that does not binds nothing, and a zero-byte clear
-    /// fills nothing.
-    pub(crate) fn check_declared(&self, work: &WorkList) -> Result<(), VulkanError> {
-        for desc in work.buffers.iter().filter(|desc| desc.size > 0) {
-            let held = self.held(desc.id)?;
-            if held.size != desc.size || !held.usage.contains(desc.usage) {
-                return Err(VulkanError::StaleResource);
+    /// Both tables must match every declaration. An empty Bin2d input can be absent, and a
+    /// projected shrink to zero leaves only a logical entry until stage_buffer retires the
+    /// old allocation. Neither case permits a nonempty buffer under that id.
+    fn check_declarations(
+        work: &WorkList,
+        lookup: impl Fn(BufferId) -> Option<(u64, BufferUsage)>,
+    ) -> Result<(), VulkanError> {
+        for desc in &work.buffers {
+            match (desc.size, lookup(desc.id)) {
+                (0, None | Some((0, _))) => {}
+                (size, Some((held, usage))) if held == size && usage.contains(desc.usage) => {}
+                _ => return Err(VulkanError::StaleResource),
             }
         }
         Ok(())
+    }
+
+    /// Validate the held table before preparing descriptors or recording commands.
+    pub(crate) fn check_declared(&self, work: &WorkList) -> Result<(), VulkanError> {
+        Self::check_declarations(work, |id| {
+            self.by_id.iter().find(|entry| entry.id == id).map(|entry| (entry.size, entry.usage))
+        })
     }
 
     /// Validates the complete prospective held state a frame's delta produces, before the
@@ -582,13 +589,9 @@ impl FrameBuffers {
                 }
             }
         }
-        for desc in work.buffers.iter().filter(|desc| desc.size > 0) {
-            let entry = held.iter().find(|entry| entry.id == desc.id)
-                .ok_or(VulkanError::StaleResource)?;
-            if entry.size != desc.size || !entry.usage.contains(desc.usage) {
-                return Err(VulkanError::StaleResource);
-            }
-        }
+        Self::check_declarations(work, |id| {
+            held.iter().find(|entry| entry.id == id).map(|entry| (entry.size, entry.usage))
+        })?;
         for command in &draw.commands {
             // A draw of one vertex or more reads its buffer; one of none never looks it up.
             if let VertexSource::Buffer { id, count: 1.. } = command.source

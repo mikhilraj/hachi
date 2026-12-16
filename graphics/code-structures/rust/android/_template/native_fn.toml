@@ -52,17 +52,85 @@ cross_target = [
 
 [examples]
 output_example = '''
-// graphics/crates/android/presentation/src/panic/contain.rs: safe panic containment helper.
-pub(crate) fn contain(handle: Option<jlong>, body: impl FnOnce() -> jint) -> jint {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
-        Ok(code) => code,
-        Err(_) => {
-            if let Some(id) = handle {
-                session::poison(id);
-            }
-            GraphicsStatus::PANIC.code()
-        }
+// graphics/crates/android/presentation/src/panic/contain.rs
+fn catch<T>(body: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).ok()
+}
+
+/// Only the seven status calls can report PANIC. Poison only the matching live generation.
+pub(crate) fn status(handle: jlong, body: impl FnOnce() -> jint) -> jint {
+    catch(body).unwrap_or_else(|| {
+        session::poison(handle);
+        GraphicsStatus::PANIC.code()
+    })
+}
+
+/// Zero is never a valid API or JNI version.
+pub(crate) fn version(body: impl FnOnce() -> jint) -> jint {
+    catch(body).unwrap_or(0)
+}
+
+/// The separate load hook reports ordinary registration failures as JNI_ERR.
+pub(crate) fn load(body: impl FnOnce() -> Result<jint, ()>) -> jint {
+    version(|| body().unwrap_or(JNI_ERR))
+}
+
+/// Preserve all handle bits. Either a creation error or a panic returns the invalid handle.
+pub(crate) fn create(body: impl FnOnce() -> Result<jlong, GraphicsStatus>) -> jlong {
+    catch(body).and_then(Result::ok).unwrap_or(0)
+}
+
+/// Remove the slot before the thread assertion or teardown can panic. JNI returns void.
+pub(crate) fn destroy(handle: jlong) {
+    let _ = catch(|| session::destroy(handle));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jni::sys::JNI_VERSION_1_6;
+
+    #[test]
+    fn version_and_handle_failures_never_return_a_status() {
+        assert_eq!(load(|| Ok(JNI_VERSION_1_6)), JNI_VERSION_1_6);
+        assert_eq!(load(|| Err(())), JNI_ERR);
+        assert_eq!(load(|| panic!("load")), 0);
+        assert_eq!(version(|| panic!("version")), 0);
+        let handle = (1_i64 << 32) | 3;
+        assert_eq!(create(|| Ok(handle)), handle);
+        assert_eq!(create(|| Err(GraphicsStatus::UNSUPPORTED)), 0);
+        assert_eq!(create(|| panic!("create")), 0);
     }
+
+    #[test]
+    fn only_status_calls_return_panic() {
+        // A zero handle cannot name a live session in the process table.
+        assert_eq!(status(0, || panic!("status")), GraphicsStatus::PANIC.code());
+        let _: () = destroy(0);
+    }
+}
+
+// graphics/crates/android/presentation/src/exports/api_version.rs
+/// JNI Signature: nativeApiVersion ()I. Any thread. Zero signals version failure.
+pub extern "system" fn native_api_version(_env: JNIEnv, _class: JClass) -> jint {
+    panic::contain::version(|| jint::try_from(API_VERSION.load(Ordering::Relaxed)).unwrap_or(0))
+}
+
+// graphics/crates/android/presentation/src/exports/create.rs
+/// JNI Signature: nativeCreate (Ljava/lang/String;Z)J. Render thread. Zero on failure.
+pub extern "system" fn native_create(
+    mut env: JNIEnv,
+    _class: JClass,
+    cache_dir: JString,
+    debug: jboolean,
+) -> jlong {
+    panic::contain::create(|| session::create(&mut env, cache_dir, debug != JNI_FALSE))
+}
+
+// graphics/crates/android/presentation/src/exports/destroy.rs
+/// JNI Signature: nativeDestroy (J)V. Render thread. Invalidate even on a teardown panic.
+pub extern "system" fn native_destroy(_env: JNIEnv, _class: JClass, handle: jlong) {
+    panic::contain::destroy(handle);
 }
 
 // graphics/crates/android/presentation/src/exports/frame.rs
@@ -90,7 +158,7 @@ JNI Signature:
 Calling Thread: The session's render thread only; a debug build asserts it.
 
 Panic Safety:
-The body runs inside the safe `panic::contain` helper: a panic poisons the session handle in
+The body runs inside `panic::contain::status`. A panic poisons the session handle in
 `SessionTable`, returns `GraphicsStatus::PANIC`, and the next call returns `INVALID_HANDLE`.
 
 Status Codes:
@@ -117,7 +185,7 @@ pub extern "system" fn native_frame(
     handle: jlong,
     frame_time_nanos: jlong,
 ) -> jint {
-    panic::contain(Some(handle), || match session::frame(handle, frame_time_nanos) {
+    panic::contain::status(handle, || match session::frame(handle, frame_time_nanos) {
         Ok(outcome) => i32::try_from(outcome.jni_status())
             .unwrap_or(GraphicsStatus::PANIC.code()),
         Err(status) => status.code(),
@@ -135,7 +203,7 @@ pub extern "system" fn native_surface_changed(
     width: jint,
     height: jint,
 ) -> jint {
-    panic::contain(Some(handle), || match session::resize(handle, width, height) {
+    panic::contain::status(handle, || match session::resize(handle, width, height) {
         Ok(true) => i32::try_from(STATUS_OK | PARKED_BIT)
             .unwrap_or(GraphicsStatus::PANIC.code()),
         Ok(false) => GraphicsStatus::OK.code(),
@@ -174,7 +242,9 @@ pub(crate) fn destroy(handle: jlong) {
 [quick_check]
 check = """
 Is unsafe confined to src/exports/ and src/window/?
-Does every body run inside panic::contain and return a status?
+Does each body use its return class's panic::contain helper?
+Do only the seven status calls list status codes and poison their session on panic?
+Do version and creation panics return zero, and does destroy invalidate before teardown?
 Is the JNI signature repeated in the comment?
 Does only JNI send progress and parking, including a parked resize with positive dimensions?
 Does a stale or poisoned handle return INVALID_HANDLE even for a negative size?
@@ -189,7 +259,7 @@ read_first = [
 ]
 do = [
   "keep the primary export and the file pattern",
-  "take every section from the referenced comment structure",
+  "take every applicable section from the referenced comment structure",
   "cite the design rule instead of restating it",
 ]
 never = [
