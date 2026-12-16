@@ -738,6 +738,13 @@ internal class SdkAccessTest {
             name to (alias.getTypeReference() ?: return@mapNotNull null)
         }.toMap()
 
+        private fun visibleAlias(key: String, ref: org.jetbrains.kotlin.psi.KtElement) =
+            (aliases[key]?.parent as? org.jetbrains.kotlin.psi.KtTypeAlias)
+                ?.takeIf { it.visibleFrom(ref) }
+
+        private fun visibleClassifier(key: String, ref: org.jetbrains.kotlin.psi.KtElement) =
+            declarations[key]?.visibleFrom(ref) == true || visibleAlias(key, ref) != null
+
         private fun path(type: org.jetbrains.kotlin.psi.KtUserType) =
             generateSequence(type) { it.qualifier }
                 .mapNotNull { it.referencedName }.toList().asReversed().joinToString(".")
@@ -751,9 +758,7 @@ internal class SdkAccessTest {
         ): Sequence<String> = sequence {
             val file = context.containingKtFile
             val first = name.substringBefore('.')
-            fun known(key: String) = key in candidates ||
-                (key in declarations || key in aliases) &&
-                (key !in topLevel || visibleTopLevel(key, context))
+            fun known(key: String) = key in candidates || visibleClassifier(key, context)
             val owners = context.parents
                 .filterIsInstance<org.jetbrains.kotlin.psi.KtClassOrObject>()
             for (owner in owners) {
@@ -795,25 +800,48 @@ internal class SdkAccessTest {
                     else -> null
                 }
                 if (ref != null && ref.getReferencedName() == name) {
-                    val owner = bindingOf(ref) as? org.jetbrains.kotlin.psi.KtClass
+                    val owner = if (context is org.jetbrains.kotlin.psi.KtUserType) {
+                        bindingsOf(ref, allScopes = true)
+                            .filterIsInstance<org.jetbrains.kotlin.psi.KtClass>().firstOrNull()
+                    } else bindingOf(ref) as? org.jetbrains.kotlin.psi.KtClass
                     localKeys[owner]?.let { return it }
                 }
             }
-            return lookupPaths(context, name, emptySet()).first()
+            val key = lookupPaths(context, name, emptySet()).first()
+            if (context !is org.jetbrains.kotlin.psi.KtUserType ||
+                visibleClassifier(key, context)
+            ) return key
+            // The fallback spelling can also be the index key of a private root
+            // declaration. Resolve external types before reusing that key.
+            val target = coroutineClassifiers[key]
+            val ref = context.referenceExpression
+            if (target != null && ref != null && context.qualifier == null &&
+                context.referencedName == key &&
+                standardCoroutineImport(ref, target, typeOnly = true)
+            ) return target
+            if (key in declarations || key in aliases) return builtinType(key) ?: "<unbound>"
+            return key
         }
 
         fun resolve(context: org.jetbrains.kotlin.psi.KtElement, name: String) =
-            expandAliases(qualifiedName(context, name))
+            expandAliases(qualifiedName(context, name), context)
 
-        private fun expandAliases(qualified: String): String {
+        private fun expandAliases(
+            qualified: String,
+            context: org.jetbrains.kotlin.psi.KtElement,
+        ): String {
             var key = qualified
+            var site = context
             val seen = mutableSetOf<String>()
             while (seen.add(key)) {
-                val type = aliases[key]?.typeElement ?: break
+                val type = visibleAlias(key, site)?.getTypeReference()?.typeElement ?: break
                 val inner = (type as? org.jetbrains.kotlin.psi.KtNullableType)?.innerType
                 when (val base = inner ?: type) {
                     is org.jetbrains.kotlin.psi.KtFunctionType -> return "Function"
-                    is org.jetbrains.kotlin.psi.KtUserType -> key = qualifiedName(base, path(base))
+                    is org.jetbrains.kotlin.psi.KtUserType -> {
+                        site = base
+                        key = qualifiedName(base, path(base))
+                    }
                     else -> break
                 }
             }
@@ -831,7 +859,9 @@ internal class SdkAccessTest {
             var expression = receiver
             var prefix = path
             while (true) {
-                if (qualifiedName(expression, prefix) in aliases && typePath(expression)) {
+                if (visibleAlias(qualifiedName(expression, prefix), expression) != null &&
+                    typePath(expression)
+                ) {
                     return resolve(expression, prefix) + path.removePrefix(prefix)
                 }
                 expression = (expression as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression)
@@ -841,8 +871,7 @@ internal class SdkAccessTest {
         }
 
         fun alias(type: org.jetbrains.kotlin.psi.KtUserType) =
-            aliases[qualifiedName(type, path(type))]?.parent
-                as? org.jetbrains.kotlin.psi.KtTypeAlias
+            visibleAlias(qualifiedName(type, path(type)), type)
 
         // Use JVM mappings to recognize built-ins. Keep the Kotlin classifier because
         // List and MutableList have the same descriptor and distinct type identities.
@@ -976,9 +1005,11 @@ internal class SdkAccessTest {
                 typePath(receiver) && topLevelCallables(callee).isEmpty()
         }
 
-        fun standardCoroutineImport(
+        // Type positions share import precedence with calls, but only classifiers compete.
+        private fun standardCoroutineImport(
             ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
             target: String,
+            typeOnly: Boolean = false,
         ): Boolean {
             val pkg = target.substringBeforeLast('.')
             val expected = target.substringAfterLast('.')
@@ -990,10 +1021,37 @@ internal class SdkAccessTest {
             } else {
                 name == expected && imports.any {
                     it.isAllUnder && it.importedFqName?.asString() == pkg
-                } && (target !in coroutineStreams || !competingImport(ref, target))
+                } && (target !in coroutineStreams || !competingImport(ref, target, typeOnly))
             }
-            return imported && !visibleTopLevel(target, ref) && bindingOf(ref) == null &&
-                !competingCall(ref)
+            if (typeOnly) return imported && !visibleClassifier(target, ref)
+            return imported && !competingCoroutineCall(ref, target)
+        }
+
+        private fun competingCoroutineCall(
+            ref: org.jetbrains.kotlin.psi.KtSimpleNameExpression,
+            target: String,
+        ) = visibleTopLevel(target, ref) || bindingOf(ref) != null || competingCall(ref)
+
+        // A visible competitor can displace the subject's callable. An unindexed
+        // wildcard alone leaves the call unresolved without establishing a rival.
+        fun competingSubject(value: org.jetbrains.kotlin.psi.KtWhenExpression): Boolean {
+            val subject = (value.subjectVariable?.initializer ?: value.subjectExpression)
+                ?.unwrapped() ?: return false
+            val binding = (subject as? org.jetbrains.kotlin.psi.KtNameReferenceExpression)
+                ?.let { valueBinding(it) } as? org.jetbrains.kotlin.psi.KtProperty
+            val source = binding?.initializer?.unwrapped() ?: subject
+            fun competes(call: org.jetbrains.kotlin.psi.KtCallExpression): Boolean {
+                val ref = call.calleeRef ?: return false
+                if (ref.receiver != null) return false
+                val target = coroutineClassifiers[ref.getReferencedName()]
+                if (target == channelFactory || target == stateFactory) {
+                    return competingCoroutineCall(ref, target)
+                }
+                return bareFunction(call) != null &&
+                    competingBareCall(call, includeFunctions = false)
+            }
+            return source is org.jetbrains.kotlin.psi.KtCallExpression && competes(source) ||
+                source.anyDescendantOfType<org.jetbrains.kotlin.psi.KtCallExpression>(::competes)
         }
 
         fun standardCall(
@@ -1043,7 +1101,7 @@ internal class SdkAccessTest {
             val key = base.memberPath(name)?.let { resolve(this, it) } ?: return null
             if (call != null && key in declarations) {
                 // An unresolved simple name can still name a private class in the root package.
-                if (key in topLevel && !visibleTopLevel(key, this)) return null
+                if (declarations[key]?.visibleFrom(this) != true) return null
                 if (base != null && !typePath(base)) return null
                 if (base == null && !classifierBinding(this, call)) return null
             }
@@ -1413,7 +1471,7 @@ internal class SdkAccessTest {
             if (ref.receiver != null) return null
             val alias = ref.containingKtFile.findImportByAlias(ref.getReferencedName())
                 ?: return null
-            val key = expandAliases(alias.importedFqName?.asString() ?: return null)
+            val key = expandAliases(alias.importedFqName?.asString() ?: return null, ref)
             return key.takeIf { ref.callPath() == key && bareConstructor(call, key) }
         }
 
@@ -1577,6 +1635,7 @@ internal class SdkAccessTest {
         private fun competingImport(
             value: org.jetbrains.kotlin.psi.KtExpression,
             standard: String,
+            typeOnly: Boolean = false,
         ) = value.containingKtFile.importDirectives.any {
             if (!it.isAllUnder) return@any false
             val source = it.importedFqName?.asString() ?: return@any true
@@ -1585,6 +1644,8 @@ internal class SdkAccessTest {
             val candidate = "$source.$name"
             val owner = declarations[source]
             when {
+                typeOnly && (candidate in topLevel || candidate in declarations ||
+                    candidate in aliases || owner != null) -> visibleClassifier(candidate, value)
                 candidate in topLevel -> visibleTopLevel(candidate, value)
                 candidate in declarations || candidate in callables -> true
                 owner != null -> owner.declarations.any { member ->
@@ -1623,12 +1684,15 @@ internal class SdkAccessTest {
             }
         }
 
+        private fun standardType(type: String): String? {
+            if (type in declarations || type.substringBefore('.') in declarations) return null
+            return builtinType(type)
+        }
+
         // Use the compiler's JVM mappings for built-ins (including primitive arrays)
         // and class resources for ordinary stdlib types. Never load application classes.
-        private fun standardType(type: String): String? {
-            if (type in declarations || type.substringBefore('.') in declarations ||
-                !type.all { it == '.' || it.isJavaIdentifierPart() }
-            ) return null
+        private fun builtinType(type: String): String? {
+            if (!type.all { it == '.' || it.isJavaIdentifierPart() }) return null
             val prefix = type.substringBeforeLast('.', "").split('.')
                 .takeWhile { it.firstOrNull()?.isLowerCase() == true }
                 .joinToString(".")
@@ -2973,13 +3037,7 @@ internal class SdkAccessTest {
                 names.zip(arguments).toMap(), expanding + alias)
             return annotated(expanded)
         }
-        val resolved = types.resolve(type)
-        val ref = type.referenceExpression
-        val wildcard = coroutineClassifiers[resolved]?.takeIf {
-            ref != null && type.qualifier == null && type.referencedName == resolved &&
-                types.standardCoroutineImport(ref, it)
-        }
-        val name = wildcard ?: types.canonical(resolved)
+        val name = types.canonical(types.resolve(type))
         if (name == "<unbound>") return null
         if (types.declaration(name) != null) {
             return ProjectionType(name, arguments = arguments, nullable = nullable)
@@ -4398,6 +4456,7 @@ internal class SdkAccessTest {
         field: org.jetbrains.kotlin.psi.KtProperty,
         use: org.jetbrains.kotlin.psi.KtNameReferenceExpression,
         types: FeatureTypes,
+        forReceiver: Boolean = false,
     ): Pair<org.jetbrains.kotlin.psi.KtExpression, Set<AssignmentPath>>? {
         val block = field.parent as? org.jetbrains.kotlin.psi.KtBlockExpression ?: return null
         val parents = use.parents.takeWhile { it != block }
@@ -4435,6 +4494,16 @@ internal class SdkAccessTest {
                     ) advance(parent, loopPaths(parent, paths, types, field, use))
             }
         }
+        // Only receiver tracing can use partial evidence. An unmatched when has
+        // no receiver to contribute unless it carries a prior assignment.
+        if (forReceiver && paths.any { it.value == null }) {
+            paths = paths.filterNotTo(mutableSetOf()) { path ->
+                path.value == null && path.choices.any { (selection, branch) ->
+                    selection == branch && selection is org.jetbrains.kotlin.psi.KtWhenExpression &&
+                        !types.competingSubject(selection)
+                }
+            }
+        }
         if (paths.isEmpty() || paths.any { it.value == null }) return null
         return (source ?: return null) to paths
     }
@@ -4462,7 +4531,7 @@ internal class SdkAccessTest {
         val (initializer, values) = field.initializer?.takeUnless { mutableLocal }
             ?.let { it to setOf(AssignmentPath(it)) } ?: run {
             if (!field.isLocal || use == null || field.isVar && !mutableLocal) return direct
-            assignedValues(field, use, types) ?: return direct
+            assignedValues(field, use, types, forReceiver = true) ?: return direct
         }
         // A checked copy constrains the value produced at the assignment site.
         val required = directCheck && (!field.isVar || mutableLocal)
@@ -9476,6 +9545,90 @@ internal class SdkAccessTest {
             checkBooleanAssignment(flag, declarations = both + box)
             checkBooleanFallthrough(flag, header + "import other.*" + line + exact)
             checkBooleanFallthrough(flag, header + "fun $name() = Unit" + line + exact)
+        }
+    }
+
+    @Test
+    fun `given wildcard stream types then value names compete only at call sites`() {
+        val line = Char(10)
+        for ((target, args) in listOf(channelFactory to "<Int>()", stateFactory to "(0)")) {
+            val name = target.substringAfterLast('.')
+            val header = "import " + target.substringBeforeLast('.') + ".*" + line
+            val box = "class Box { infix fun matches(v: $name<Int>): Boolean = true }"
+            val match = "infix fun $target<Int>.matches(v: Boolean): Boolean = v"
+            val input = "val $name = 1; val input: $name<Int> = $target$args; "
+            val direct = "val flag = Box() matches $target$args"
+            val reset = "var h = a; when (flag) { true, false -> h = Holder(other) }; " +
+                "println(h.selected.items[0])"
+            for ((flag, signature) in listOf(
+                input + "val flag = Box() matches input" to box.replace(name, target),
+                input + "val flag = input matches c" to match,
+                direct to box.replace("v:", "$name:"),
+                direct to ("fun $name() = Unit" + line + box),
+            )) {
+                checkBooleanAssignment(flag, declarations = header + signature)
+                checkReceiverRead("a.selected = model.uiState.value; $flag; $reset",
+                    guarded = false, declarations = header + signature)
+            }
+            checkBooleanFallthrough(direct, header + "class $name<T>" + line + box)
+            checkBooleanFallthrough("val $name = 1; val flag = Box() matches $name$args",
+                header + box)
+        }
+    }
+
+    @Test
+    fun `given uncertain wildcard calls then assigned and unmatched receivers survive`() {
+        val line = Char(10)
+        for ((target, args) in listOf(channelFactory to "<Int>()", stateFactory to "(0)")) {
+            val call = target.substringAfterLast('.') + args
+            val header = "import " + target.substringBeforeLast('.') + ".*" + line
+            val box = "class Box { infix fun matches(v: $target<Int>): Boolean = true }"
+            val match = "infix fun $target<Int>.matches(v: Boolean): Boolean = v"
+            for (pkg in listOf("kotlinx.coroutines", "kotlinx.coroutines.sync", "java.util")) {
+                val imports = header + "import $pkg.*" + line
+                for ((flag, signature) in listOf(
+                    "val flag = Box() matches $call" to box,
+                    "val flag = $call matches c" to match,
+                )) {
+                    checkBooleanAssignment(flag, declarations = imports + signature)
+                    checkBooleanFallthrough(flag, imports + signature)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `given private root classifiers then only their file sees them in type positions`() {
+        val file = "feature/notices/src/main/kotlin/presentation/screens/Other.kt"
+        val line = Char(10)
+        val box = "import kotlinx.coroutines.channels.*" + line +
+            "class Box { infix fun matches(v: Channel<Int>): Boolean = true }" + line
+        for (pkg in listOf("", "package example" + line)) {
+            for (collision in listOf(
+                "class Boolean", "typealias Boolean = String",
+                "class Channel<T>", "typealias Channel<T> = List<T>",
+            )) {
+                val stream = "Channel" in collision
+                val flag = if (stream) "val flag = Box() matches $channelFactory<Int>()"
+                    else "val flag: Boolean = true"
+                val header = pkg + (if (stream) box else "")
+                val hidden = parser.createFile("Network.kt", "private $collision")
+                val start = header + "class Holder(var selected: NoticesUiState)" + line +
+                    "fun show(model: NoticesViewModel, other: NoticesUiState) { " +
+                    "val a = Holder(other); a.selected = model.uiState.value; $flag; "
+                fun accepts(body: String, index: String = "[0]"): Boolean {
+                    val tree = parser.createFile("Other.kt",
+                        "$start$body; println(h.selected.items$index) }")
+                    return allowed(file, tree, false, FeatureTypes(listOf(tree, hidden)))
+                }
+                val body = "val h: Holder; when (flag) { true -> h = a; false -> h = a }"
+                assertFalse(accepts(body), collision)
+                expectAllowed(accepts(body, ""), collision)
+                expectAllowed(accepts(body.replace("h = a", "h = Holder(other)")), collision)
+                val reset = "var h = a; when (flag) { true, false -> h = Holder(other) }"
+                expectAllowed(accepts(reset), collision)
+                checkBooleanFallthrough(flag, header + "private $collision")
+            }
         }
     }
 
