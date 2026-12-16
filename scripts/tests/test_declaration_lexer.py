@@ -2985,6 +2985,50 @@ Holder.build()"""
                 self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                  [("K1", "Missing", "type")])
 
+    def test_python_typing_io_aliases_and_eager_arguments(self):
+        consumer = "from schema import Record\ndef read(value: Record): pass"
+        for setup, expression in (
+            ("import typing", "typing.IO[str]"),
+            ("import typing", 'typing.IO["str"]'),
+            ("from typing import IO as seq", "seq[bytes]"),
+            ("from typing import IO, AnyStr", "IO[AnyStr]"),
+            ("from typing import BinaryIO, TextIO", "BinaryIO | TextIO"),
+        ):
+            with self.subTest(expression=expression):
+                provider = f"{setup}\nRecord = {expression}"
+                findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")
+                self.assertEqual(findings, [])
+        for setup, base in (("import typing", "typing.IO"), ("from typing import IO as seq", "seq")):
+            with self.subTest(base=base):
+                code = f"{setup}\nRecord = {base}[Missing]"
+                findings, _ = self.scan_targets("python", "source", (), (code, consumer), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "Missing", "type")])
+
+    def test_python_uppercase_class_imports_use_template_declarations(self):
+        for setup, base in (("from schema import API as seq", "seq"), ("import schema", "schema.API")):
+            with self.subTest(base=base):
+                provider = f'{setup}\nRecord = {base}[int]\nOther = {base}["str"]\n{base}[Missing]'
+                snippets = (provider, "class API(list): pass", "Record()\nOther()")
+                findings, _ = self.scan_targets("python", "source", (), snippets, "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "Missing", "type")])
+        for setup in ("from schema import FLAG as seq", "from subprocess import PIPE as seq"):
+            with self.subTest(setup=setup):
+                snippets = ("class PIPE(list): pass", f"{setup}\nRecord = seq[int]", "Record()")
+                findings, _ = self.scan_targets("python", "source", (), snippets, "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "Record", "ctor")])
+
+    def test_python_sibling_imports_preserve_module_paths(self):
+        for imports in ("import xml.etree.ElementTree\nimport xml.dom", "import xml.etree.ElementTree\nimport xml",
+                        "import xml.etree.ElementTree, xml.dom", "import xml.dom, xml.etree.ElementTree"):
+            with self.subTest(imports=imports):
+                code = f"{imports}\nRecord = xml.etree.ElementTree[int]\nxml.etree.ElementTree[Key]"
+                findings, _ = self.scan_targets("python", "source", (), (code, "Record()"), "")
+                self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                 [("K1", "Record", "ctor")])
+
     def test_python_imported_constants_and_modules_are_values(self):
         for setup, expression in (
             ("from subprocess import PIPE as flag", "flag | flag"),
@@ -3050,6 +3094,39 @@ Holder.build()"""
                     findings, _ = self.scan_targets("python", "source", (), (code, "Record()"), "")
                     self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                      [] if table == "list" else [("K1", "Record", "ctor")])
+
+    @unittest.skipUnless(sys.version_info >= (3, 12), "requires generic declaration syntax")
+    def test_python_explicit_specializations_preserve_table_bindings(self):
+        allow = '[target.source.stdlib]\nreason = "Typing marker"\nnames = ["TypeAlias"]'
+        for setup, marker in (("from typing import TypeAlias", "TypeAlias"), ("import typing as t", "t.TypeAlias")):
+            for table, arg in (("{int: 1}", "int"), ("list", '"Code"')):
+                with self.subTest(marker=marker, table=table):
+                    code = (f"{setup}\nclass Registry[T]: Table = {table}\nclass Code: pass\n"
+                            f"Specialized: {marker} = Registry[int]\nRecord = Specialized.Table[{arg}]")
+                    snippets = (code, "Specialized()\nRecord()")
+                    findings, _ = self.scan_targets("python", "source", (), snippets, "", allow)
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [] if table == "list" else [("K1", "Record", "ctor")])
+
+    @unittest.skipUnless(sys.version_info >= (3, 12), "requires generic declaration syntax")
+    def test_python_specializations_share_live_class_members(self):
+        for original, replacement in (("{int: 1}", "list"), ("list", "{int: 1}")):
+            update = f"Registry.Table = {replacement}"
+            specialize = "Specialized = Registry[int]"
+            for before in (True, False):
+                with self.subTest(original=original, before=before):
+                    first, second = (update, specialize) if before else (specialize, update)
+                    code = (f"class Registry[T]: Table = {original}\n{first}\n{second}\n"
+                            "other = Specialized\nRecord = Specialized.Table[int]\nMore = other.Table[int]")
+                    findings, _ = self.scan_targets("python", "source", (), (code, "Record()\nMore()"), "")
+                    missing = [("K1", "Record", "ctor"), ("K1", "More", "ctor")]
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [] if replacement == "list" else missing)
+            with self.subTest(original=original, scope="local"):
+                code = (f"class Registry[T]: Table = {original}\n{update}\n"
+                        f"def check():\n    {specialize}\n    Specialized.Table[Missing]\ncheck()")
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [("Missing", 4, "type")] if replacement == "list" else [])
 
     @unittest.skipUnless(sys.version_info >= (3, 12), "requires generic declaration syntax")
     def test_python_parameterized_classes_preserve_table_bindings(self):

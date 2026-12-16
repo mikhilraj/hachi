@@ -8428,7 +8428,7 @@ class _DeclTsBindings:
 # Share the recognised names with the lexical fallback for incomplete fragments.
 _DECL_PYTHON_ALIAS_FACTORIES = ("NewType", "Literal", "Annotated")
 _DECL_PYTHON_BUILTIN_GENERICS = "dict list set tuple frozenset type".split()
-_DECL_PYTHON_STDLIB_GENERICS = {"collections.deque", "collections.defaultdict", "weakref.ref"}
+_DECL_PYTHON_STDLIB_GENERICS = {"collections.deque", "collections.defaultdict", "typing.IO", "weakref.ref"}
 _DECL_PYTHON_GENERICS = _DECL_PYTHON_BUILTIN_GENERICS + (
     "Dict List Set Tuple FrozenSet Union Optional Callable Sequence Mapping Iterable Iterator "
     "ClassVar Final Awaitable Coroutine Generator AsyncIterator AsyncIterable Type Generic Protocol "
@@ -9942,6 +9942,14 @@ class _DeclPythonScope:
         return changed
 
 
+class _DeclPythonModule:
+    """The module bound by an import and the submodules imported through it."""
+
+    def __init__(self, name, paths):
+        self.name = name
+        self.paths = paths
+
+
 class _DeclPythonInstance:
     """An instance shares member lookup with its class, but is a value."""
 
@@ -9975,7 +9983,7 @@ class _DeclPythonIterable:
 # allowed HTTP package. Keep these scoped to their exact import paths.
 _DECL_PYTHON_EXPORTS = {
     "types": {"SimpleNamespace"},
-    "typing": {"SupportsIndex"},
+    "typing": {"BinaryIO", "SupportsIndex", "TextIO"},
     "httpcore._backends.anyio": {"AnyIOBackend", "AnyIOStream"},
 }
 
@@ -9983,19 +9991,28 @@ _DECL_PYTHON_EXPORTS = {
 class _DeclPythonUses(ast.NodeVisitor):
     """Collect lexical uses and module declarations in the same scope walk."""
 
-    @classmethod
-    def parse(cls, code, allowed=()):
+    @staticmethod
+    def syntax_tree(code):
         try:
-            tree = ast.parse(code)
+            return ast.parse(code)
         except (SyntaxError, ValueError, RecursionError):
             return None
-        visitor = cls(allowed)
+
+    @classmethod
+    def parse(cls, code, allowed=()):
+        tree = cls.syntax_tree(code)
+        return cls.from_tree(tree, allowed) if tree is not None else None
+
+    @classmethod
+    def from_tree(cls, tree, allowed, template_classes=()):
+        visitor = cls(allowed, template_classes)
         visitor.module_assignments = {node for node in tree.body if isinstance(node, ast.Assign)}
         visitor.resolve(tree.body)
         return visitor
 
-    def __init__(self, allowed):
+    def __init__(self, allowed, template_classes=()):
         self.allowed = allowed
+        self.template_classes = template_classes
         self.module = self.scope = _DeclPythonScope(0, 0, "module")
         self.pending = {}
         self.active = set()
@@ -10295,8 +10312,13 @@ class _DeclPythonUses(ast.NodeVisitor):
 
     def visit_Import(self, node):
         for item in node.names:
-            # Keep module imports distinct from the dotted names of imported members.
-            self.bind(item.asname or item.name.partition(".")[0], item, item)
+            prefix = item.name if item.asname else item.name.partition(".")[0]
+            name = item.asname or prefix
+            module = self.scope.target(name).origins.get(name)
+            if not isinstance(module, _DeclPythonModule) or module.name != prefix:
+                module = _DeclPythonModule(prefix, set())
+            module.paths.add(item.name)
+            self.bind(name, item, module)
 
     def visit_ImportFrom(self, node):
         module = node.module or ""
@@ -10355,7 +10377,7 @@ class _DeclPythonUses(ast.NodeVisitor):
                   and isinstance(target.value, ast.Name)):
                 yield from self.visit(target)
                 name = target.attr
-                owner = scope.members.setdefault(target.value.id, _DeclPythonScope(0, 0, "class"))
+                owner = self.member_overrides(scope, target.value.id, create=True)
                 owner.bind(name, target, origin)
             elif isinstance(target, ast.Subscript):
                 yield from self.visit_Subscript(target, result)
@@ -10371,6 +10393,16 @@ class _DeclPythonUses(ast.NodeVisitor):
                 owner.type_aliases[name] = alias
         return result
 
+    def member_overrides(self, owner, name, *, create=False):
+        # Module-level writes follow the class across aliases and specializations,
+        # even when the new name is local. Other receivers keep per-name overrides.
+        origin = owner.origins.get(name)
+        if isinstance(origin, _DeclPythonScope):
+            owner, name = self.module, origin
+        if create and name not in owner.members:
+            owner.members[name] = _DeclPythonScope(0, 0, "class")
+        return owner.members.get(name)
+
     def reference_binding(self, node):
         """Look up a name or a member of a class whose suite has run."""
         if isinstance(node, ast.Name):
@@ -10379,8 +10411,10 @@ class _DeclPythonUses(ast.NodeVisitor):
         if isinstance(node, ast.Attribute):
             # Specializing a class leaves its suite's member bindings intact.
             owner, name = self.reference_binding(self.generic_base(node.value))
-            if owner and name in owner.members and node.attr in owner.members[name].bindings:
-                return owner.members[name], node.attr
+            if owner:
+                members = self.member_overrides(owner, name)
+                if members and node.attr in members.bindings:
+                    return members, node.attr
             origin = owner.origins.get(name) if owner else None
             if isinstance(origin, _DeclPythonInstance):
                 return origin.suite, node.attr
@@ -10399,11 +10433,10 @@ class _DeclPythonUses(ast.NodeVisitor):
             node = node.value
         owner, name = self.reference_binding(node)
         module = owner.origins.get(name) if owner else None
-        if isinstance(module, ast.alias):
-            prefix = module.name if module.asname else module.name.partition(".")[0]
-            path = ".".join([prefix, *reversed(attrs)])
-            if path == module.name or module.name.startswith(path + "."):
-                return module
+        if isinstance(module, _DeclPythonModule):
+            path = ".".join([module.name, *reversed(attrs)])
+            if path in module.paths or any(p.startswith(path + ".") for p in module.paths):
+                return _DeclPythonModule(path, module.paths)
             return path
         if isinstance(module, str):
             return ".".join([module, *reversed(attrs)])
@@ -10418,7 +10451,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         if not key:
             return "", False
         origin = self.reference_origin(base, scope, key)
-        if (isinstance(origin, (ast.alias, _DeclPythonInstance, *_DECL_PYTHON_VALUE_ORIGINS))
+        if (isinstance(origin, (_DeclPythonModule, _DeclPythonInstance, *_DECL_PYTHON_VALUE_ORIGINS))
                 or (scope and key in scope.iterables)):
             return "", False
         if (isinstance(origin, (_DeclPythonScope, ast.Assign, ast.AnnAssign))
@@ -10427,10 +10460,11 @@ class _DeclPythonUses(ast.NodeVisitor):
         builtins_allowed = _DECL_PYTHON_BUILTIN_GENERICS if subscript else _DECL_PYTHON_TYPE_ARGS
         if isinstance(origin, str) and "." in origin:
             module, _, target = origin.rpartition(".")
-            if target.isupper():
-                return "", False
             if origin in _DECL_PYTHON_STDLIB_GENERICS:
                 return origin, True
+            if target.isupper() and (module.partition(".")[0] in sys.stdlib_module_names
+                                     or target not in self.template_classes):
+                return "", False
             if target[:1].isupper() or (module == "builtins" and target in builtins_allowed):
                 return target, True
             return "", False
@@ -10530,19 +10564,16 @@ class _DeclPythonUses(ast.NodeVisitor):
         scope, _ = self.owner(root.id, (root.lineno, root.col_offset))
         origin = scope.origins.get(root.id) if scope else root.id
         if root is not annotation:
-            return (isinstance(origin, ast.alias) and origin.name in ("typing", "typing_extensions")
+            return (isinstance(origin, _DeclPythonModule) and origin.name in ("typing", "typing_extensions")
                     and annotation.attr == "TypeAlias")
         return origin in ("TypeAlias", "typing.TypeAlias", "typing_extensions.TypeAlias")
 
     def visit_AnnAssign(self, node):
         if node.value:
             if self.type_alias_marker(node.annotation):
-                yield from self.annotation(node.value)
+                yield from self.assign((node.target,), node.value, type_alias=node)
                 if isinstance(node.target, ast.Name):
-                    self.bind(node.target.id, node.target, origin=node)
                     self.declare(node.target.id, "type")
-                else:
-                    yield from self.visit(node.target)
             else:
                 yield from self.assign((node.target,), node.value)
         elif not isinstance(node.target, ast.Name):
@@ -10645,7 +10676,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         origin = self.reference_origin(base, owner, key)
         if isinstance(value, ast.Call) and isinstance(origin, _DeclPythonScope):
             return _DeclPythonInstance(origin)
-        if isinstance(origin, (ast.AST, _DeclPythonScope, _DeclPythonInstance)):
+        if isinstance(origin, (ast.AST, _DeclPythonScope, _DeclPythonInstance, _DeclPythonModule)):
             return origin
         if isinstance(value, (ast.Name, ast.Attribute)):
             if isinstance(origin, str) and not origin.startswith("builtins."):
@@ -10668,7 +10699,7 @@ class _DeclPythonUses(ast.NodeVisitor):
         owner, at = self.owner(name, (root.lineno, root.col_offset))
         if isinstance(base, ast.Attribute):
             module = owner.origins.get(name) if owner and owner.bound(name, at) else None
-            if not isinstance(module, ast.alias) or module.name != "builtins":
+            if not isinstance(module, _DeclPythonModule) or module.name != "builtins":
                 return None, None
             name = base.attr
         elif owner and owner.bound(name, at):
@@ -11847,6 +11878,27 @@ def _decl_ts_instance_members(declaration):
     return common
 
 
+def _decl_resolve_python(snippets, edges, rule_binds, allow_sources):
+    """Index template classes before resolving imports, regardless of file order."""
+    trees = {}
+    classes = {target: set() for target in snippets}
+    for target, samples in snippets.items():
+        for snippet in samples:
+            if snippet.lang != "python":
+                continue
+            tree = _DeclPythonUses.syntax_tree(snippet.text)
+            if tree is None:
+                continue
+            trees[snippet] = tree
+            if "/code-structures/" in snippet.file:
+                classes[target].update(node.name for node in tree.body if isinstance(node, ast.ClassDef))
+    for snippet, tree in trees.items():
+        target = snippet.target
+        visible = _decl_visible_targets(target, snippets, edges, rule_binds.get(snippet.file))
+        names = set().union(*(classes.get(dep, ()) for dep in visible))
+        snippet.python = _DeclPythonUses.from_tree(tree, allow_sources.get(target, {}), names)
+
+
 def _decl_scan(ctx):
     """The whole check-19 scan: snippets, declarations, K1/K2/K3 findings and counts."""
     targets, languages, edges = _decl_registry(ctx)
@@ -11913,9 +11965,9 @@ def _decl_scan(ctx):
                         continue
                     stats["scanned"] += 1
                     stats["languages"][snippet.lang] = stats["languages"].get(snippet.lang, 0) + 1
-                    if snippet.lang == "python":
-                        snippet.python = _DeclPythonUses.parse(snippet.text, allow_sources.get(target, {}))
                     snippets[target].append(snippet)
+    rule_binds = _decl_rule_binds(ctx)
+    _decl_resolve_python(snippets, edges, rule_binds, allow_sources)
     # Only templates contribute declarations visible outside their snippet.
     declarations = {
         target: {lang: {} for lang in DECLARATIONS_LANGS} for target in targets
@@ -12067,7 +12119,6 @@ def _decl_scan(ctx):
         for name, alias in aliases.items():
             declaration = declarations[target]["rust"].setdefault(name, alias)
             declaration.exported = declaration.exported or alias.exported
-    rule_binds = _decl_rule_binds(ctx)
     visible_cache = {}
 
     def visible_declarations(current, binds, with_callables=False):

@@ -219,6 +219,17 @@ The scan checks declarations, imports, static receivers and direct template conf
 follows lexical bindings and the single-pass effects exercised by its tests. It does not
 interpret Python or compile TypeScript. The following cases fall outside its scope.
 
+- **Implicit Python type aliases.** For unannotated assignments such as `Record = Box[int]`,
+  the scan uses a lightweight lexical heuristic for directly declared or imported PascalCase
+  classes and core `builtins` and `typing` generics. It does not perform full type inference
+  or enumerate lowercase standard-library classes, constructors and mapping subclasses such as
+  `functools.partial`, `itertools.chain`, `contextlib.nullcontext`, `datetime.date`, `enumerate`,
+  `collections.UserDict`, `collections.defaultdict` and `collections.Counter`. It cannot reliably
+  classify arbitrary value expressions (`not`, `len()`, inline comprehensions or chained bitwise
+  and unary operations on imported constants), namespaces imported in class bodies or extracted static
+  generic members (`seq = Registry.make`). For reliable cross-file export outside this core,
+  declare `type Record = ...` or `Record: TypeAlias = ...` in the template and check the generated
+  code with `mypy` or `pyright`.
 - **Python execution and control flow.** Interleaved consumption of nested generators across
   statements, mutation of a collection during comprehension iteration, self-modifying global
   bindings over more than two iterations, constant comparisons and dead-code elimination
@@ -598,8 +609,8 @@ member access match the declaring template. Stack files are judged against the s
 only, never against an app's `product/`, so the result is the same in every app. In 0.5.x the findings
 known at release were recorded in a baseline file that only shrank; 0.6.0 cleared them and removed
 the record (see "Upgrading from 0.5.x"). Nothing in `config/` or `product/` changes.
-See [Static scope of check 19](#static-scope-of-check-19) for the limits of lexical checks
-and the runtime and type checks to run on generated code.
+See [Static scope of check 19](#static-scope-of-check-19) for the limits of implicit Python
+type-alias detection, when to declare aliases explicitly and which checks to run on generated code.
 
 0.5.0 also settles the rule snippets whose members disagreed with their templates (S-62). The rules now
 show the templates' current shapes, and six templates gain the members their rules named: the Rust
