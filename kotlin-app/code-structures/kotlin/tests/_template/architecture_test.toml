@@ -1770,6 +1770,9 @@ internal class SdkAccessTest {
             binding: org.jetbrains.kotlin.psi.KtCallableDeclaration,
             call: org.jetbrains.kotlin.psi.KtCallExpression,
         ): Boolean {
+            if (binding is org.jetbrains.kotlin.psi.KtParameter && binding.isVarArg) {
+                return passiveBinding("kotlin.Array", call)
+            }
             val callback = functionType(binding, this)
             if (callback != null) return !acceptsArity(callback, call)
             if (binding.typeReference != null) {
@@ -2894,6 +2897,8 @@ internal class SdkAccessTest {
         types: FeatureTypes?,
         allowNullable: Boolean = true,
     ): org.jetbrains.kotlin.psi.KtFunctionType? {
+        // A vararg declares the element type. The parameter itself holds an array.
+        if (declaration is org.jetbrains.kotlin.psi.KtParameter && declaration.isVarArg) return null
         var type = declaration?.typeReference?.typeElement
         val seen = mutableSetOf<org.jetbrains.kotlin.psi.KtTypeAlias>()
         while (true) {
@@ -6565,6 +6570,21 @@ internal class SdkAccessTest {
             return field
         }
 
+        // A module instance can declare a helper with the same name as a companion provider.
+        fun instanceHelper(
+            owner: org.jetbrains.kotlin.psi.KtClassOrObject,
+            members: List<org.jetbrains.kotlin.psi.KtCallableDeclaration>,
+        ): Boolean {
+            if (owner !is org.jetbrains.kotlin.psi.KtClass) return false
+            if (call != null && call.calleeExpression != ref) return false
+            val function = members.singleOrNull {
+                it is org.jetbrains.kotlin.psi.KtNamedFunction && it.parent == owner.body &&
+                    it.receiverTypeReference == null &&
+                    (call == null || applicableFunction(it, call, types))
+            } ?: return false
+            return !types.hasAnnotationNamed(function, "dagger.Provides")
+        }
+
         // Imports and explicit SdkModule names are checked independently.
         val receiver = reference?.receiverExpression?.unwrapped() ?: ref.receiver
         if (receiver == null) {
@@ -6609,9 +6629,9 @@ internal class SdkAccessTest {
                 if (members.isEmpty()) continue
                 // Only the receiver that owns the selected field can end the search.
                 if (callback in members) return false
-                if (types.declaration(type)?.name == "SdkModule" ||
-                    members.any { it in moduleProviders }
-                ) return true
+                if (members.any { it in moduleProviders }) return true
+                val owner = types.declaration(type)
+                if (owner?.name == "SdkModule") return !instanceHelper(owner, members)
                 if (members.any {
                         it in nearest && (it is org.jetbrains.kotlin.psi.KtNamedFunction ||
                             call != null && stored(it))
@@ -6623,10 +6643,12 @@ internal class SdkAccessTest {
         }
         val type = providerReceiverType(receiver, ref, types) ?: return true
         val owner = types.declaration(type) ?: return false
+        val members = types.memberCallables(ref, type)
         if (receiver is org.jetbrains.kotlin.psi.KtThisExpression &&
-            storedCallback(types.memberCallables(ref, type)) != null
+            storedCallback(members) != null
         ) return false
-        return owner.name == "SdkModule" || moduleProviders.any {
+        if (owner.name == "SdkModule") return !instanceHelper(owner, members)
+        return moduleProviders.any {
             it.parent == owner.body && it.name == ref.getReferencedName()
         }
     }
@@ -7080,6 +7102,33 @@ internal class SdkAccessTest {
     }
 
     @Test
+    fun `given a module instance helper then it precedes the companion provider`() {
+        for (name in listOf("provideCirculation", "providesAgent")) {
+            val provider = "@Provides @Singleton fun $name() = $SDK.agent"
+            val header = "@Module class SdkModule { companion object Factory { $provider }" +
+                Char(10)
+            val uses = listOf("$name()", "this.$name()", "::$name", "this::$name")
+            for (use in uses) {
+                val instance = "@Module class SdkModule { $provider; val result = $use }"
+                assertFalse(allowed(MODULE, instance), use)
+            }
+            for (visibility in listOf("", "private ")) {
+                fun module(use: String) =
+                    header + "${visibility}fun $name() = 3; val result = $use }"
+                for (use in uses) {
+                    expectAllowed(allowed(MODULE, module(use)), use)
+                }
+                for (use in listOf(
+                    "Factory.$name()", "Factory::$name", "with(Factory) { $name() }",
+                    "with(Factory) { ::$name }", "unknown.$name()", "with(unknown) { $name() }",
+                )) assertFalse(allowed(MODULE, module(use)), use)
+                val overload = module("$name()").replace("fun $name() = 3", "fun $name(n: Int) = n")
+                assertFalse(allowed(MODULE, overload), overload)
+            }
+        }
+    }
+
+    @Test
     fun `given a provider and callback on one receiver then only direct calls use the provider`() {
         for (name in listOf("provideCirculation", "providesAgent")) {
             val provider = "@Provides @Singleton fun $name() = $SDK.agent"
@@ -7235,6 +7284,48 @@ internal class SdkAccessTest {
                 assertFalse(allowed(MODULE, module("$name: (Int) -> Int")), site)
                 val explicit = site.replace(name, "this.$name")
                 assertFalse(allowed(MODULE, module(input, explicit)), explicit)
+            }
+        }
+    }
+
+    private fun checkVararg(
+        path: String,
+        parameter: String,
+        source: (String) -> String,
+    ) {
+        val ordinary = source(parameter)
+        expectAllowed(allowed(path, ordinary), ordinary)
+        val array = source("vararg $parameter")
+        assertFalse(allowed(path, array), array)
+    }
+
+    @Test
+    fun `given vararg callbacks then the array cannot hide a provider call`() {
+        val header = "typealias Callback = () -> Int" + Char(10) +
+            "open class Base(result: Int)" + Char(10) + "@Module class SdkModule"
+        for (name in listOf("provideCirculation", "providesAgent")) {
+            val provider = "@Provides @Singleton fun $name() = $SDK.agent"
+            val factory = "companion object Factory { $provider }" + Char(10)
+            val input = "$name: () -> Int"
+            for (site in listOf("val result = $name()", "init { $name() }")) {
+                checkVararg(MODULE, input) { "$header($it) { $provider; $site }" }
+            }
+            checkVararg(MODULE, input) { "$header { $provider; fun read($it) = $name() }" }
+            checkVararg(MODULE, input) {
+                "$header(n: Int) { ${factory}constructor($it) : this($name()) }"
+            }
+            checkVararg(MODULE, input) {
+                "$header : Base { ${factory}constructor($it) : super($name()) }"
+            }
+            for (prefix in listOf("", "val ", "var ")) {
+                val parameter = "$prefix$name: Callback"
+                checkVararg(MODULE, parameter) { "$header($it) : Base($name()) { $factory }" }
+                checkVararg(MODULE, parameter) { "$header($it, n: Int = $name()) { $factory }" }
+                if (prefix.isNotEmpty()) {
+                    checkVararg(MODULE, parameter) {
+                        "$header($it) { ${factory}fun read() = $name() }"
+                    }
+                }
             }
         }
     }
@@ -8027,6 +8118,25 @@ internal class SdkAccessTest {
             assertFalse(allowed(file, parameter + "with(X) { X.$name() }"), name)
             val nested = "with(X) { fun $name() = title" + Char(10) + "$name() }"
             assertFalse(allowed(file, parameter + nested), name)
+        }
+    }
+
+    @Test
+    fun `given vararg callbacks then the array cannot hide a guarded method`() {
+        val file = "$MAIN/Labels.kt"
+        for (name in listOf("agent", "account", "diagnostics")) {
+            val input = "$name: () -> Int"
+            val method = "fun $name() = 1"
+            checkVararg(file, input) { "class Host($it) { $method; init { $name() } }" }
+            checkVararg(file, input) { "class Host { $method; fun read($it) = $name() }" }
+            val outer = "class Host(val $input) { fun read(vararg $input) = $name() }"
+            expectAllowed(allowed(file, outer), outer)
+            for (prefix in listOf("val", "var")) {
+                checkVararg(file, "$prefix $input") {
+                    "class Host($it) { companion object { $method }" + Char(10) +
+                        "fun read() = $name() }"
+                }
+            }
         }
     }
 
