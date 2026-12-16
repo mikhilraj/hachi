@@ -1,0 +1,103 @@
+use super::*;
+
+fn inspect(session: &mut McpSession, file: &str) -> Value {
+    let result = tool_payload(&session.call("hachi_inspect_artifacts", json!({"paths":[file]})));
+    result["files"][0]["symbols"].clone()
+}
+
+#[test]
+fn generic_bounds_scopes_and_annotated_declarations() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|c| {
+        c.current_dir(repo);
+    });
+    write_file(
+        &repo.join("loan.rs"),
+        "pub fn apply<F: Fn(u32) -> u32>(f: F, x: u32) -> u32 { f(x) }\n\
+         impl<T> Loans<T>\nwhere\n    T: Clone,\n{\n    pub fn get(&self, key: u32) ->\n        Option<T> { None }\n}\n\
+         pub fn finish() {}\n",
+    );
+    let symbols = inspect(&mut session, "loan.rs");
+    assert_eq!(symbols[0]["parameters"], json!(["f", "x"]));
+    assert_eq!(symbols[0]["return_type"], "u32");
+    assert_eq!(symbols[1]["kind"], "method");
+    assert_eq!(symbols[1]["parameters"], json!(["key"]));
+    assert_eq!(symbols[1]["return_type"], "Option<T>");
+    assert_eq!(symbols[2]["kind"], "function");
+
+    write_file(
+        &repo.join("loan.swift"),
+        "@MainActor public func load(_ key: Int) async throws -> Bool { true }\n",
+    );
+    let symbols = inspect(&mut session, "loan.swift");
+    assert_eq!(symbols[0]["annotations"], json!(["MainActor"]));
+    assert_eq!(symbols[0]["parameters"], json!(["key"]));
+    assert_eq!(symbols[0]["throws"], true);
+    assert_eq!(symbols[0]["return_type"], "Bool");
+
+    write_file(
+        &repo.join("save.rs"),
+        "/// Save the current loan.\n#[inline] pub fn save() {}\npub fn next() {}\n",
+    );
+    let symbols = inspect(&mut session, "save.rs");
+    assert_eq!(symbols[0]["name"], "save");
+    assert_eq!(symbols[0]["annotations"], json!(["inline"]));
+    assert_eq!(symbols[0]["comment"], "/// Save the current loan.\n");
+    assert_eq!(symbols[1]["name"], "next");
+    assert_eq!(symbols[1]["comment"], "");
+    preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"rust-backend","action":"repair-preview","paths":["save.rs"]}),
+    );
+    let output = fs::read_to_string(repo.join("save.rs")).unwrap();
+    assert!(
+        output.starts_with("/// Save the current loan.\n#[inline] pub fn save() {}\n///"),
+        "{output}"
+    );
+    assert!(output.ends_with("pub fn next() {}\n"));
+    session.finish();
+}
+
+#[test]
+fn callbacks_do_not_mask_or_invent_declarations() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|c| {
+        c.current_dir(repo);
+    });
+    let calls = "setTimeout(() => tick(), 100);\nconst id = (setTimeout(() => tick(), 100));\n";
+    write_file(
+        &repo.join("loan.ts"),
+        &format!("{calls}export const lend = (n: number): number => n;\n"),
+    );
+    let symbols = inspect(&mut session, "loan.ts");
+    assert_eq!(symbols.as_array().unwrap().len(), 1, "{symbols}");
+    assert_eq!(symbols[0]["name"], "lend");
+    assert_eq!(symbols[0]["return_type"], "number");
+    preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"rust-backend","action":"repair-preview","paths":["loan.ts"]}),
+    );
+    let output = fs::read_to_string(repo.join("loan.ts")).unwrap();
+    assert!(output.starts_with(calls), "{output}");
+
+    write_file(
+        &repo.join("loan.h"),
+        "struct Loan;\nstruct Loan *find(int id);\nint run(void (*cb)(int), int i);\n",
+    );
+    let symbols = inspect(&mut session, "loan.h");
+    assert_eq!(symbols.as_array().unwrap().len(), 3, "{symbols}");
+    assert_eq!(symbols[0]["kind"], "struct");
+    assert_eq!(symbols[1]["kind"], "function");
+    assert_eq!(symbols[1]["name"], "find");
+    assert_eq!(symbols[1]["return_type"], "struct Loan *");
+    assert_eq!(symbols[1]["parameters"], json!(["id"]));
+    assert_eq!(symbols[2]["name"], "run");
+    assert_eq!(symbols[2]["parameters"], json!(["cb", "i"]));
+    session.finish();
+}

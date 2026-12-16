@@ -496,6 +496,7 @@ impl McpServer {
         id: &Value,
         params_obj: &'a Map<String, Value>,
     ) -> std::result::Result<(&'a str, &'a Map<String, Value>), Value> {
+        validate_request_meta(id, params_obj)?;
         let Some(name) = params_obj.get("name").and_then(|v| v.as_str()) else {
             return Err(jsonrpc_error(
                 id.clone(),
@@ -1073,6 +1074,25 @@ fn is_valid_request_id(id: &Value) -> bool {
         Value::Number(n) => n.is_i64() || n.is_u64(),
         _ => false,
     }
+}
+
+fn validate_request_meta(
+    id: &Value,
+    params: &Map<String, Value>,
+) -> std::result::Result<(), Value> {
+    let meta = extract_object_params(params.get("_meta"))
+        .map_err(|_| jsonrpc_error(id.clone(), -32602, "request _meta must be an object"))?;
+    if meta
+        .get("progressToken")
+        .is_some_and(|token| !is_valid_request_id(token))
+    {
+        return Err(jsonrpc_error(
+            id.clone(),
+            -32602,
+            "progressToken must be a string or integer",
+        ));
+    }
+    Ok(())
 }
 
 /// A request's `params`: omitted, or a JSON object.
@@ -2394,6 +2414,10 @@ mod tests {
     fn invalid_frames_cannot_cancel_or_take_worker_slots() {
         let mut server = batch_server();
         let hub = InFlight::default();
+        let mut invalid = tool(1);
+        invalid["params"]["_meta"] = json!({"progressToken":false});
+        assert!(server.admit(&invalid, &hub).unwrap().is_none());
+        assert!(server.admit(&json!([invalid]), &hub).unwrap().is_none());
         let guard = server.admit(&tool(1), &hub).unwrap().unwrap();
         let cancel =
             json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});

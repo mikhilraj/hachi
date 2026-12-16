@@ -1,6 +1,10 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+mod contracts;
+mod scaffold;
+mod symbols;
+
 const TARGETS: [&str; 5] = [
     "_cross_target",
     "rust-backend",
@@ -49,12 +53,17 @@ fn preview(session: &mut McpSession, repo: &Path, name: &str, args: Value) -> Va
     plan
 }
 
-#[test]
-fn library_lf_02() {
+fn library_repo() -> TempDir {
     let tmp = TempDir::new("library");
     for dir in TARGETS.into_iter().chain(["examples/library"]) {
         copy_dir_recursive(&real_stack_root().join(dir), &tmp.path().join(dir));
     }
+    tmp
+}
+
+#[test]
+fn library_lf_02() {
+    let tmp = library_repo();
     let repo = tmp.path().join("examples/library");
     let mut session = McpSession::spawn(|c| {
         c.current_dir(&repo);
@@ -116,6 +125,47 @@ fn library_lf_02() {
             json!({"target":target,"kind":"feature","name":"Borrow","feature":"LF-02"}),
         );
         assert!(plan["summary"]["create"].as_u64().unwrap() > 0, "{target}");
+        if target == "kotlin-app" {
+            for suffix in ["Route", "Screen"] {
+                let name = format!("Borrow{suffix}");
+                let package = "org.example.samplelib.feature.shelving.presentation.screens";
+                let file = format!(
+                    "android/feature/shelving/src/main/kotlin/{}/{name}.kt",
+                    package.replace('.', "/")
+                );
+                let text = fs::read_to_string(repo.join(&file)).unwrap();
+                assert_eq!(
+                    text,
+                    format!(
+                        "package {package}\n\nimport androidx.compose.runtime.Composable\n\n@Composable\ninternal fun {name}() {{\n\n}}\n"
+                    )
+                );
+                let inspection = tool_payload(&session.call(
+                    "hachi_inspect_artifacts",
+                    json!({"target":target,"paths":[file]}),
+                ));
+                assert_eq!(inspection["coverage"]["matched"], 2);
+                let symbols = inspection["files"][0]["symbols"].as_array().unwrap();
+                assert_eq!(symbols[0]["kind"], "file");
+                assert!(
+                    symbols[0]["schema"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("screens/file.toml")
+                );
+                assert_eq!(symbols[1]["annotations"], json!(["Composable"]));
+                let audit = tool_payload(&session.call("hachi_docs", json!({"action":"audit","target":target,"paths":[file],"symbol_kind":"composable"})));
+                assert_eq!(audit["coverage"]["symbols"], 1);
+                assert_eq!(audit["files"][0]["symbols"][0]["name"], name);
+                assert!(
+                    audit["schemas"][0]["path"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("screens/composable.toml")
+                );
+                assert!(audit["coverage"]["drift"].as_u64().unwrap() > 0);
+            }
+        }
         for mode in ["skeleton", "stub", "complete"] {
             let ext = if target.starts_with("kotlin") {
                 "kt"
@@ -185,9 +235,42 @@ fn library_lf_02() {
     assert_eq!(plan["summary"]["update"], 1);
     let repaired = fs::read_to_string(repo.join(file)).unwrap();
     assert!(repaired.ends_with(code) && repaired.contains("Lend an item."));
+    assert!(!repaired.contains("obsolete"));
+    assert!(
+        plan["next_questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["prompt"].as_str().unwrap().contains("Created_by"))
+    );
     args["action"] = json!("audit");
     let audit = tool_payload(&session.call("hachi_docs", args));
-    assert_eq!(audit["findings"], json!([]), "{repaired}");
+    assert!(
+        audit["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| matches!(f["code"].as_str(), Some("invalid_section" | "placeholder"))),
+        "{repaired} {audit}"
+    );
+    assert!(
+        audit["next_questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["kind"] == "invalid_section"
+                && q["prompt"].as_str().unwrap().contains("Purpose"))
+    );
+    for section in ["Parameters", "Error Handling", "Created_on", "Created_by"] {
+        assert!(
+            audit["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "placeholder" && f["detail"] == section),
+            "{section} {repaired}"
+        );
+    }
     session.finish();
 }
 
@@ -299,6 +382,14 @@ fn protocol_and_token_validation() {
             ),
         ];
         for (name, mut args) in cases.clone() {
+            for token in [json!(false), json!(1.5), json!([]), json!({}), Value::Null] {
+                let params = json!({"name":name,"arguments":args,"_meta":{"progressToken":token}});
+                let response = session.request(request("tools/call", params));
+                assert_eq!(
+                    response["error"]["code"], -32602,
+                    "{version} {name} {token}"
+                );
+            }
             let tool = tools.iter().find(|t| t["name"] == name).unwrap();
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
             assert_eq!(tool.get("outputSchema").is_some(), structured);
@@ -318,6 +409,10 @@ fn protocol_and_token_validation() {
                 session.call(name, json!({"unexpected":true}))["error"]["code"],
                 -32602
             );
+        }
+        for token in [json!("progress"), json!(0), json!(-3)] {
+            let params = json!({"name":"hachi_resolve_contract","_meta":{"progressToken":token}});
+            assert!(session.request(request("tools/call", params))["result"].is_object());
         }
         for (name, args) in [
             ("hachi_docs", json!({"target":target,"action":"write"})),
@@ -458,19 +553,230 @@ fn comment_repairs_preserve_signatures_attributes_and_literals() {
         let mut args = json!({"paths":[file],"target":"rust-backend","action":"repair-preview"});
         let plan = preview(&mut session, repo, "hachi_docs", args.clone());
         let output = plan["operations"][0]["content"].as_str().unwrap();
-        assert!(
-            output.contains(unchanged) && output.contains("Parameters:"),
-            "{output}"
-        );
+        assert!(output.contains(unchanged), "{output}");
         if file == "a.rs" {
-            assert!(output.starts_with("//! Module notes") && output.contains("keep this detail"));
+            assert!(output.starts_with(
+                "//! Module notes\n/// @param item keep this detail\n/// @param n [description]\n"
+            ));
+        } else if file == "a.kt" {
+            assert!(output.contains("@param item [description]") && !output.contains("@param old"));
+        } else {
+            assert!(output.contains("Parameters:"), "{output}");
         }
         if file == "a.py" {
             assert!(output.contains("Display the item."));
         }
         args["action"] = json!("audit");
         let report = tool_payload(&session.call("hachi_docs", args));
-        assert_eq!(report["findings"], json!([]), "{output}");
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            !findings.is_empty() && findings.iter().all(|v| v["code"] == "placeholder"),
+            "{output} {findings:?}"
+        );
     }
+    session.finish();
+}
+
+#[test]
+fn render_compilable_newtype_and_entry_point_and_resolve_elisions() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for (template, path, kind, expected, values) in [
+        (
+            "rust/modules/_template/domain/models/types/identifiers.toml",
+            "loan.rs",
+            "lib",
+            "pub struct LoanId([u8; 16]);",
+            json!({"Name":"Loan"}),
+        ),
+        (
+            "rust/composition_root/main.toml",
+            "main.rs",
+            "bin",
+            "fn main() {\n    todo!()\n}",
+            json!({}),
+        ),
+    ] {
+        let args = json!({"target":"rust-backend","template_path":template,"mode":"stub","output_path":path,"substitutions":values});
+        let plan = preview(&mut session, &repo, "hachi_render_artifact", args);
+        assert_eq!(plan["next_questions"], json!([]));
+        assert!(
+            plan["operations"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+        let result = Command::new("rustc")
+            .current_dir(&repo)
+            .args([
+                "--edition=2024",
+                "--emit=metadata",
+                "--crate-type",
+                kind,
+                path,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    let mut args = json!({"target":"kotlin-sdk","template_path":"kotlin/modules/_template/application/orchestration/handlers.toml","mode":"complete","output_path":"out/Handler.kt",
+        "substitutions":{"Verb":"Get","Noun":"Loan","module":"dueback","call":"get","core":"core","CoreContract":"Core","gate":"gate","GateContract":"Gate","mapper":"mapper","Dto":"LoanDto"}});
+    let plan = tool_payload(&session.call("hachi_render_artifact", args.clone()));
+    for (i, answer) in ["command", "command.id"].iter().enumerate() {
+        let key = format!("expression_{}", i + 1);
+        assert_eq!(plan["next_questions"][i]["prompt"], key);
+        args["substitutions"][&key] = json!(answer);
+    }
+    let plan = preview(&mut session, &repo, "hachi_render_artifact", args);
+    assert_eq!(plan["next_questions"], json!([]));
+    let output = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        output.contains("gate.check(command)")
+            && output.contains("core.get(command.id)")
+            && !output.contains("...")
+    );
+    session.finish();
+}
+
+#[test]
+fn discovery_honors_file_roots_and_nested_target_ownership() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let settings = "android/settings.gradle.kts";
+    let plugin = "android/build-logic/convention/src/main/kotlin/sdk/Plugin.kt";
+    write_file(&repo.join(settings), "fun settings() {}\n");
+    write_file(&repo.join(plugin), "class Plugin\n");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for (target, path) in [("_cross_target", settings), ("kotlin-sdk", plugin)] {
+        let report =
+            tool_payload(&session.call("hachi_inspect_artifacts", json!({"target":target})));
+        assert_eq!(report["coverage"]["files"], 1, "{report}");
+        assert_eq!(report["files"][0]["path"], path);
+    }
+    let wrong = session.call(
+        "hachi_inspect_artifacts",
+        json!({"target":"_cross_target","paths":[plugin]}),
+    );
+    assert_eq!(wrong["result"]["isError"], true, "{wrong}");
+    assert!(tool_text(&wrong).contains("path outside selected target"));
+    session.finish();
+}
+
+#[test]
+fn repair_only_changes_inconsistent_entries_and_audit_requires_real_answers() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let human =
+        "/// Returns: The number of live loans.\n/// Errors: Fails only when storage is offline.\n";
+    let function = "pub fn total(id: u64) -> Result<u32, E> { todo!() }\n";
+    let file = repo.join("loans.rs");
+    write_file(&file, &format!("{human}{function}"));
+    let mut args = json!({"target":"rust-backend","action":"repair-preview","paths":["loans.rs"]});
+    let plan = preview(&mut session, repo, "hachi_docs", args.clone());
+    let fixed = fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        fixed,
+        format!("{human}/// Parameters:\n/// - `id`: [description]\n{function}")
+    );
+    assert_eq!(plan["next_questions"][0]["kind"], "placeholder");
+    args["action"] = json!("audit");
+    for (description, unresolved) in [
+        ("[description]", true),
+        ("[borrow]", true),
+        ("The loan identifier.", false),
+    ] {
+        write_file(&file, &fixed.replace("[description]", description));
+        let report = tool_payload(&session.call("hachi_docs", args.clone()));
+        assert_eq!(
+            report["findings"].as_array().unwrap().len(),
+            usize::from(unresolved),
+            "{report}"
+        );
+        assert_eq!(
+            report["next_questions"].as_array().unwrap().len(),
+            usize::from(unresolved)
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn python_repairs_insert_real_docstrings_for_class_and_method() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let config = repo.join(".code-generation-config");
+    let registry = "_cross_target/folder-structures/repo.toml";
+    write_file(
+        &config.join("stack").join(registry),
+        &fs::read_to_string(real_stack_root().join(registry)).unwrap(),
+    );
+    write_file(
+        &config.join("product/product.toml"),
+        "[targets]\nactive=['python-worker']\n",
+    );
+    let schema = "python-worker/comment-structures/python/modules/_template/application/services/method.toml";
+    write_file(
+        &config.join("stack").join(schema),
+        &fs::read_to_string(real_stack_root().join(schema)).unwrap(),
+    );
+    let file = "workers/library/application/services/loans.py";
+    write_file(
+        &repo.join(file),
+        "# Class notes\nclass Loans:\n    # Method notes\n    async def start(self, n: int) -> int:\n        # Implementation notes\n        return n\n\ndef size(n): return n\n",
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let mut args = json!({"target":"python-worker","action":"audit","paths":[file]});
+    let before = tool_payload(&session.call("hachi_docs", args.clone()));
+    assert_eq!(before["coverage"]["documented"], 0);
+    assert_eq!(before["files"][0]["symbols"][1]["schema"], schema);
+    args["action"] = json!("repair-preview");
+    let plan = preview(&mut session, repo, "hachi_docs", args.clone());
+    let code = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        code.starts_with("# Class notes\nclass Loans:\n    # Method notes\n    \"\"\""),
+        "{code}"
+    );
+    assert!(
+        code.contains("# Implementation notes\n        \"\"\""),
+        "{code}"
+    );
+    assert!(code.contains("        return n\n\ndef size(n):\n    \"\"\""));
+    assert!(code.ends_with("    return n\n"));
+    let validate = "import ast, pathlib, sys\ncls, fn = ast.parse(pathlib.Path(sys.argv[1]).read_text()).body\nassert all(ast.get_docstring(node) for node in (cls, cls.body[1], fn))";
+    let check = Command::new("python3")
+        .current_dir(repo)
+        .args(["-B", "-c", validate, file])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{code}\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    args["action"] = json!("audit");
+    let after = tool_payload(&session.call("hachi_docs", args));
+    assert_eq!(after["coverage"]["documented"], 3);
+    assert!(
+        after["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["code"] != "missing_comment")
+    );
     session.finish();
 }

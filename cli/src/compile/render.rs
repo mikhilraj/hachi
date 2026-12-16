@@ -32,7 +32,7 @@ pub(super) fn substitute(
     Ok(output)
 }
 
-fn rust(doc: &Toml, mode: &str, name: &str, kind: &str, visibility: &str) -> String {
+fn rust(doc: &Toml, mode: &str, name: &str, kind: &str, visibility: &str) -> Result<String> {
     let mut result = String::new();
     if mode != "skeleton"
         && matches!(kind, "struct" | "enum")
@@ -63,23 +63,51 @@ fn rust(doc: &Toml, mode: &str, name: &str, kind: &str, visibility: &str) -> Str
     result.push_str(&format!("{vis}{keyword} {name}"));
     if keyword == "const" {
         result.push_str(": {Type} = {Value};\n");
-        return result;
+        return Ok(result);
     }
     if keyword == "fn" {
-        result.push_str("() {\n    {body}\n}\n");
-        return result;
+        result.push_str(match mode {
+            "stub" => "() {\n    todo!()\n}\n",
+            "skeleton" => "() {}\n",
+            _ => "() {\n    {body}\n}\n",
+        });
+        return Ok(result);
     }
-    result.push_str(" {\n");
-    if mode != "skeleton" && keyword == "struct" {
-        for f in doc
-            .get("fields")
-            .and_then(|f| f.get("common"))
-            .into_iter()
-            .flat_map(entries)
-        {
-            let (key, ty) = (field(f, "name"), field(f, "type"));
-            if !key.is_empty() && !ty.is_empty() {
-                result.push_str(&format!("    {key}: {ty},\n"));
+    let fields = doc
+        .get("fields")
+        .and_then(|f| f.get("common"))
+        .filter(|_| keyword == "struct")
+        .map(entries)
+        .unwrap_or_default();
+    let tuple = fields.iter().any(|f| {
+        f.get("name").is_some_and(Toml::is_integer)
+            || field(f, "name").starts_with(|c: char| c.is_ascii_digit())
+    });
+    if tuple {
+        result.push('(');
+        for (i, f) in fields.iter().enumerate() {
+            let ty = field(f, "type");
+            let positional = field(f, "name") == i.to_string()
+                || f.get("name").and_then(Toml::as_integer) == Some(i as i64);
+            if !positional || ty.is_empty() {
+                return Err(invalid(
+                    "tuple fields must be typed and numbered consecutively from zero",
+                ));
+            }
+            if i > 0 {
+                result.push_str(", ");
+            }
+            result.push_str(ty);
+        }
+        result.push_str(");\n");
+    } else {
+        result.push_str(" {\n");
+        if mode != "skeleton" {
+            for f in fields {
+                let (key, ty) = (field(f, "name"), field(f, "type"));
+                if !key.is_empty() && !ty.is_empty() {
+                    result.push_str(&format!("    {key}: {ty},\n"));
+                }
             }
         }
     }
@@ -90,8 +118,14 @@ fn rust(doc: &Toml, mode: &str, name: &str, kind: &str, visibility: &str) -> Str
         .flat_map(entries)
         .filter(|_| mode != "skeleton" && matches!(keyword, "struct" | "enum" | "impl" | "trait"))
         .collect();
-    if !methods.is_empty() && matches!(keyword, "struct" | "enum") {
-        result.push_str(&format!("}}\n\nimpl {name} {{\n"));
+    if matches!(keyword, "struct" | "enum") {
+        if !tuple {
+            result.push_str("}\n");
+        }
+        if methods.is_empty() {
+            return Ok(result);
+        }
+        result.push_str(&format!("\nimpl {name} {{\n"));
     }
     for m in methods {
         let sig = field(m, "signature").trim_end_matches(';');
@@ -112,10 +146,10 @@ fn rust(doc: &Toml, mode: &str, name: &str, kind: &str, visibility: &str) -> Str
         result.push_str(&format!("    {sig} {{\n        {body}\n    }}\n"));
     }
     result.push_str("}\n");
-    result
+    Ok(result)
 }
 
-pub(super) fn template(doc: &Toml, mode: &str) -> Result<String> {
+pub(super) fn template(doc: &Toml, mode: &str, index: usize) -> Result<String> {
     let meta = doc.get("metadata").unwrap_or(doc);
     let t = doc.get("template").unwrap_or(doc);
     let literal = |k: &str| {
@@ -128,7 +162,16 @@ pub(super) fn template(doc: &Toml, mode: &str) -> Result<String> {
     {
         return Ok(s.into());
     }
-    let name = match field(t, "name_pattern").split(',').next().unwrap().trim() {
+    let pattern = match field(t, "function_name") {
+        "" => field(t, "name_pattern"),
+        name => name,
+    };
+    let name = match pattern
+        .split(',')
+        .nth(index)
+        .ok_or_else(|| invalid("missing companion name pattern"))?
+        .trim()
+    {
         "" => "{Name}",
         n => n,
     };
@@ -150,12 +193,19 @@ pub(super) fn template(doc: &Toml, mode: &str) -> Result<String> {
     }
     let kind = field(meta, "rust_type");
     if !kind.is_empty() {
-        return Ok(rust(doc, mode, name, kind, visibility));
+        return rust(doc, mode, name, kind, visibility);
     }
     let kotlin = field(meta, "kotlin_type");
     if !kotlin.is_empty() {
         let visibility = visibility.split_whitespace().next().unwrap_or_default();
-        let decl = if kotlin.contains("composable") || kotlin.contains("function") {
+        let composable = kotlin.contains("composable")
+            || doc
+                .get("annotations")
+                .and_then(|a| a.get("compose"))
+                .into_iter()
+                .flat_map(entries)
+                .any(|a| a.as_str() == Some("@Composable"));
+        let decl = if composable || kotlin.contains("function") {
             "fun"
         } else if kotlin.contains("interface") {
             "interface"
@@ -172,11 +222,13 @@ pub(super) fn template(doc: &Toml, mode: &str) -> Result<String> {
             "complete" => "{body}",
             _ => "",
         };
-        return Ok(
-            format!("{visibility} {decl} {name}{params} {{\n{body}\n}}\n")
-                .trim_start()
-                .into(),
-        );
+        let annotation = if composable {
+            "import androidx.compose.runtime.Composable\n\n@Composable\n"
+        } else {
+            ""
+        };
+        let declaration = format!("{visibility} {decl} {name}{params} {{\n{body}\n}}\n");
+        return Ok(format!("{annotation}{}", declaration.trim_start()));
     }
     if let Some(s) = body {
         return Ok(s.into());
@@ -187,6 +239,24 @@ pub(super) fn template(doc: &Toml, mode: &str) -> Result<String> {
     Err(invalid(
         "template has no supported declaration or literal body",
     ))
+}
+
+// Give each omitted expression its own substitution, without treating prose or
+// string literals containing ellipses as code.
+fn expression_slots(text: &str, language: &str) -> Result<String> {
+    let masked = symbols::mask(text, language)?;
+    let mut out = String::new();
+    let mut pos = 0;
+    for (i, (start, _)) in masked.match_indices("...").enumerate() {
+        if i >= 256 {
+            return Err(invalid("too many template elisions"));
+        }
+        out.push_str(&text[pos..start]);
+        out.push_str(&format!("{{expression_{}}}", i + 1));
+        pos = start + 3;
+    }
+    out.push_str(&text[pos..]);
+    Ok(out)
 }
 
 impl Compiler {
@@ -222,7 +292,11 @@ impl Compiler {
             .cloned()
             .unwrap_or_default();
         let mut missing = BTreeSet::new();
-        let proposed = substitute(&template(&doc, mode)?, &values, &mut missing)?;
+        let mut raw = template(&doc, mode, 0)?;
+        if mode == "complete" && raw.contains("...") {
+            raw = expression_slots(&raw, symbols::language(&output).unwrap_or(target))?;
+        }
+        let proposed = substitute(&raw, &values, &mut missing)?;
         for key in missing {
             self.plan.question("placeholder", &source, &key);
         }
@@ -236,6 +310,29 @@ impl Compiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuple_fields_are_positional_and_contiguous() {
+        for (second, valid) in [("1", true), ("named", false), ("2", false)] {
+            let doc = format!(
+                "rust_type='struct'\nname_pattern='Pair'\n[fields]\ncommon=[{{name=0,type='u8'}},{{name='{second}',type='i32'}}]"
+            ).parse().unwrap();
+            let result = template(&doc, "stub", 0);
+            if valid {
+                assert_eq!(result.unwrap(), "struct Pair(u8, i32);\n");
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn only_expression_elisions_become_slots() {
+        assert_eq!(
+            expression_slots("call(..., \"...\") // ...\nnext(...)", "kotlin").unwrap(),
+            "call({expression_1}, \"...\") // ...\nnext({expression_2})"
+        );
+    }
     #[test]
     fn substitutions_are_literal_single_pass_and_ordered() {
         let mut blanks = BTreeSet::new();

@@ -1,5 +1,7 @@
 use super::*;
+use regex::Regex;
 use std::collections::btree_map::Entry;
+use std::sync::LazyLock;
 use symbols::Symbol;
 
 const STAKEHOLDERS: &str = "_cross_target/comment-structures/_stakeholder_metadata.toml";
@@ -18,9 +20,20 @@ struct Schema {
     path: String,
     kind: String,
     format: String,
-    sections: Vec<Value>,
+    sections: Vec<Section>,
     required: Vec<String>,
     sources: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Section {
+    name: String,
+    required: bool,
+    #[serde(rename = "type")]
+    kind: String,
+    validation: String,
+    #[serde(skip)]
+    rules: Toml,
 }
 
 impl Compiler {
@@ -67,7 +80,13 @@ impl Compiler {
             if required {
                 schema.required.push(name.into());
             }
-            schema.sections.push(json!({"name":name,"required":required,"type":field(&section,"type"),"validation":field(&section,"validation")}));
+            schema.sections.push(Section {
+                name: name.into(),
+                required,
+                kind: field(&section, "type").into(),
+                validation: field(&section, "validation").into(),
+                rules: section,
+            });
         }
         for name in doc
             .get("required_sections")
@@ -103,14 +122,22 @@ impl Compiler {
                     .iter()
                     .filter(|t| target.is_empty() || *t == target)
                 {
-                    paths.extend(self.roots(t));
+                    let before = paths.len();
+                    paths.extend(self.declared_roots(t).map(str::to_owned));
+                    if paths.len() == before {
+                        paths.push(format!("{t}/"));
+                    }
                 }
             }
         }
         let mut result = BTreeSet::new();
         for raw in paths {
             let path = path(&raw)?;
-            if self.repo.is_dir(&path)? {
+            if !explicit && !raw.ends_with('/') {
+                if symbols::language(&path).is_some() && self.repo.open_file(&path)?.is_some() {
+                    result.insert(path);
+                }
+            } else if self.repo.is_dir(&path)? {
                 for file in self.repo.list_files(&path, &mut self.budget)? {
                     if symbols::language(&file).is_some()
                         && !file
@@ -126,6 +153,18 @@ impl Compiler {
                 }
                 result.insert(path);
             }
+        }
+        if !explicit {
+            result.retain(|path| {
+                self.graph.ownership(path, true).is_some_and(|owner| {
+                    !owner.matched_declared_root
+                        || if target.is_empty() {
+                            !owner.targets.is_empty()
+                        } else {
+                            owner.targets.contains_key(target)
+                        }
+                })
+            });
         }
         Ok(result)
     }
@@ -182,6 +221,7 @@ impl Compiler {
                     .existing(&path)?
                     .ok_or_else(|| HachiError::NotFound(path.clone()))?;
                 let mut output = String::new();
+                let mut edits = vec![];
                 let mut offset = 0;
                 let mut symbols = vec![];
                 let mut comments = vec![];
@@ -190,12 +230,14 @@ impl Compiler {
                     files: 1,
                     ..Coverage::default()
                 };
-                for symbol in symbols::scan(&text, lang)? {
+                for mut symbol in symbols::scan(&text, lang)? {
                     check_cancelled()?;
+                    symbol.kind = element_kind(&symbol, lang).to_owned();
                     if !kind.is_empty() && symbol.kind != kind {
                         continue;
                     }
-                    let doc = &text[symbol.docs..symbol.doc_end];
+                    let raw = &text[symbol.docs..symbol.doc_end];
+                    let doc = comment_body(raw, lang);
                     let matched = candidates
                         .get(&(owner, symbol.kind.as_str()))
                         .and_then(|v| closest(v, &path));
@@ -211,11 +253,11 @@ impl Compiler {
                         None
                     };
                     local.symbols += 1;
-                    if !doc.is_empty() {
+                    if !doc.trim().is_empty() {
                         local.documented += 1;
                     }
-                    let parsed = Comment::read(doc);
-                    let issues = parsed.audit(&symbol, schema);
+                    let parsed = Comment::read(doc, lang);
+                    let mut issues = parsed.audit(&symbol, schema);
                     local.drift += issues.len();
                     for (code, detail) in &issues {
                         self.budget
@@ -235,46 +277,53 @@ impl Compiler {
                         comments.push(json!({"line":symbol.line,"text":doc}));
                     }
                     if write {
-                        let indent = &text[symbol.start..][..text[symbol.start..].len()
-                            - text[symbol.start..].trim_start().len()];
-                        let rendered = if issues.is_empty() {
-                            doc.to_owned()
+                        let declaration = &text[symbol.start..];
+                        let indent =
+                            &declaration[..declaration.len() - declaration.trim_start().len()];
+                        let inline_suite = lang == "python"
+                            && raw.trim().is_empty()
+                            && text[..symbol.docs].ends_with(':');
+                        let rendered = if issues.is_empty()
+                            || (lang == "python" && symbol.body_indent.is_none())
+                        {
+                            raw.to_owned()
+                        } else if inline_suite {
+                            let comment = parsed.render(&symbol, schema, lang, indent, "")?;
+                            format!("\n{comment}{}", symbol.body_indent.as_deref().unwrap())
                         } else {
-                            let rendered = parsed.render(&symbol, schema, lang, indent)?;
-                            if Comment::read(&rendered)
-                                .audit(&symbol, schema)
-                                .iter()
-                                .any(|(code, _)| *code != "missing_comment")
-                            {
-                                self.plan.idempotent = false;
-                                self.plan.warn(
-                                    "unresolved_documentation",
-                                    &path,
-                                    "Some sections require manual completion",
-                                );
-                            }
-                            rendered
+                            parsed.render(&symbol, schema, lang, indent, raw)?
                         };
+                        if rendered != raw {
+                            issues = Comment::read(comment_body(&rendered, lang), lang)
+                                .audit(&symbol, schema);
+                        }
                         self.budget.charge(rendered.len() + path.len())?;
                         renderings.push(json!({"path":path,"symbol":symbol.name,"line":symbol.line,"comment":rendered}));
                         output.push_str(&text[offset..symbol.docs]);
+                        if rendered != raw {
+                            edits.push((
+                                symbol.docs..symbol.doc_end,
+                                output.len()..output.len() + rendered.len(),
+                            ));
+                        }
                         output.push_str(&rendered);
                         offset = symbol.doc_end;
+                    }
+                    if write || action == "audit" {
+                        for (code, detail) in issues {
+                            self.budget
+                                .charge(path.len() + symbol.name.len() + detail.len() + 100)?;
+                            self.plan.question(
+                                code,
+                                &path,
+                                &format!("{} (line {}) — {detail}", symbol.name, symbol.line),
+                            );
+                        }
                     }
                 }
                 if write {
                     output.push_str(&text[offset..]);
-                    // Reject a repair if it changed any non-comment line. This also
-                    // catches accidental comment termination in generated metadata.
-                    let original = symbols::mask(&text, lang)?;
-                    let proposed = symbols::mask(&output, lang)?;
-                    if original
-                        .lines()
-                        .filter(|l| !l.trim().is_empty())
-                        .ne(proposed.lines().filter(|l| !l.trim().is_empty()))
-                    {
-                        return Err(invalid("documentation repair would alter source tokens"));
-                    }
+                    verify_edits(&text, &output, lang, edits)?;
                     self.propose(&path, owner, Some(&text), output, sources)?;
                 }
                 coverage.files += 1;
@@ -299,6 +348,33 @@ impl Compiler {
     }
 }
 
+// Both spans must be entirely comments, docstring literals or whitespace.
+// Compare the rest byte for byte after masking to catch changes to where a
+// comment ends, even for a docstring inserted in a one-line Python suite.
+fn verify_edits(
+    text: &str,
+    output: &str,
+    lang: &str,
+    edits: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+) -> Result<()> {
+    let original = symbols::mask(text, lang)?;
+    let proposed = symbols::mask(output, lang)?;
+    let (mut a, mut b) = (0, 0);
+    for (before, after) in edits.into_iter().chain(std::iter::once((
+        text.len()..text.len(),
+        output.len()..output.len(),
+    ))) {
+        if original[a..before.start] != proposed[b..after.start]
+            || !original[before.clone()].trim().is_empty()
+            || !proposed[after.clone()].trim().is_empty()
+        {
+            return Err(invalid("documentation repair would alter source tokens"));
+        }
+        (a, b) = (before.end, after.end);
+    }
+    Ok(())
+}
+
 fn closest<'a>(paths: &[&'a str], file: &str) -> Option<&'a str> {
     paths.iter().copied().max_by_key(|p| {
         let overlap = p
@@ -314,33 +390,36 @@ fn closest<'a>(paths: &[&'a str], file: &str) -> Option<&'a str> {
     })
 }
 
-fn field_kind(label: &str) -> &str {
-    match label.trim().to_ascii_lowercase().as_str() {
-        "params" | "parameters" | "arguments" | "args" | "parameter" | "param" => "parameters",
-        "return value" | "returns" | "return" | "return type" | "result" => "returns",
-        "error handling" | "errors" | "throws" | "exceptions" | "raises" | "error"
-        | "domain errors" => "errors",
-        _ => "other",
+// Map lexical declarations to the element names in _element_map.toml before
+// either the symbol filter or the schema lookup sees them.
+fn element_kind<'a>(s: &'a Symbol, lang: &str) -> &'a str {
+    match (lang, s.kind.as_str()) {
+        ("kotlin", "function" | "method") if s.annotations.iter().any(|a| a == "Composable") => {
+            "composable"
+        }
+        ("kotlin", "package") => "file",
+        ("kotlin", "object" | "typealias") => "class",
+        ("rust", "type") | ("swift", "typealias") => "struct",
+        ("typescript", "class" | "interface") => "type",
+        ("typescript", "enum") => "union",
+        (_, kind) => kind,
     }
 }
 
-#[derive(Default)]
-struct Comment {
-    headings: BTreeSet<String>,
-    params: BTreeSet<String>,
-    descriptions: BTreeMap<String, String>,
-    returns: Option<String>,
-    errors: Option<String>,
-    prose: Vec<String>,
+fn callable(s: &Symbol) -> bool {
+    matches!(s.kind.as_str(), "function" | "method" | "composable")
 }
 
-fn meaningful(value: Option<&String>) -> bool {
-    value.is_some_and(|s| {
-        !matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "" | "none" | "n/a" | "void" | "()" | "unit"
-        )
-    })
+fn section_key(label: &str) -> String {
+    let label = label.trim().to_ascii_lowercase();
+    match label.as_str() {
+        "params" | "arguments" | "args" | "parameter" | "param" => "parameters".into(),
+        "return value" | "return" | "return type" | "result" => "returns".into(),
+        "error handling" | "throws" | "exceptions" | "raises" | "error" | "domain errors" => {
+            "errors".into()
+        }
+        _ => label,
+    }
 }
 
 fn signature(s: &Symbol) -> (Option<&str>, bool) {
@@ -351,111 +430,287 @@ fn signature(s: &Symbol) -> (Option<&str>, bool) {
     (ret, s.throws || ret.is_some_and(|r| r.contains("Result<")))
 }
 
-impl Comment {
-    fn read(doc: &str) -> Self {
+fn absent(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "none" | "n/a" | "void" | "()" | "unit"
+    )
+}
+
+fn placeholder(value: &str) -> bool {
+    static BLANK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?im)(?:^|:\s*|-\s*|^\w+\s+)\[[^\[\]\n]*\][.!]?\s*$|\[\s*(?:description|error conditions|fill)\s*\]").unwrap()
+    });
+    BLANK.is_match(value.trim())
+}
+
+impl Section {
+    fn violation(&self, value: &str) -> Option<String> {
+        if value.is_empty() {
+            return Some("empty section".into());
+        }
+        if absent(value) {
+            if matches!(self.name.as_str(), "Created_on" | "Created_by") {
+                return Some("requires a value".into());
+            }
+            let allowed = self
+                .rules
+                .get("allow_none")
+                .and_then(Toml::as_bool)
+                .unwrap_or(
+                    self.kind.contains("metadata")
+                        || matches!(
+                            section_key(&self.name).as_str(),
+                            "parameters" | "errors" | "returns"
+                        ),
+                );
+            return (!allowed).then(|| "requires a value".into());
+        }
+        if field(&self.rules, "format") == "DD-MMM-YYYY" {
+            static DATE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"^(?:[23]?1st|2?2nd|2?3rd|(?:[12]?[4-9]|1[0-3]|20|30)th)-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-[0-9]{4}$").unwrap()
+            });
+            if !DATE.is_match(value) {
+                return Some("expected a date such as 22nd-Oct-2026".into());
+            }
+        }
+        let limit = |key| {
+            self.rules
+                .get(key)
+                .and_then(Toml::as_integer)
+                .and_then(|n| usize::try_from(n).ok())
+        };
+        let words = value.split_whitespace().count();
+        if let Some(min) = limit("min_words").filter(|n| words < *n) {
+            return Some(format!("requires at least {min} words"));
+        }
+        if let Some(max) = limit("max_words").filter(|n| words > *n) {
+            return Some(format!("requires at most {max} words"));
+        }
+        if let Some(min) = limit("min_length").filter(|n| value.chars().count() < *n) {
+            return Some(format!("requires at least {min} characters"));
+        }
+        let (rule, count) = self.validation.split_once(':')?;
+        let min: usize = count.trim().parse().ok()?;
+        let lines = value.lines().filter(|l| !l.trim().is_empty());
+        let invalid = match rule {
+            "min_length" if self.kind.contains("list") => lines
+                .clone()
+                .any(|line| line.split_whitespace().count() < min),
+            "min_length" => words < min,
+            "min_length_per_line" => lines.clone().any(|line| line.chars().count() < min),
+            "min_items" => lines.count() < min,
+            _ => false,
+        };
+        invalid.then(|| self.validation.clone())
+    }
+}
+
+// Python replacement spans include the literal delimiters. Only the literal's
+// contents belong to the documentation read by the schema and the caller.
+fn comment_body<'a>(raw: &'a str, lang: &str) -> &'a str {
+    if lang != "python" {
+        return raw;
+    }
+    let text = raw.trim().trim_start_matches(['u', 'U', 'r', 'R']);
+    for q in ["\"\"\"", "'''", "\"", "'"] {
+        if let Some(body) = text.strip_prefix(q).and_then(|s| s.strip_suffix(q)) {
+            return body;
+        }
+    }
+    text
+}
+
+#[derive(Default)]
+struct Part {
+    label: String,
+    text: String,
+    first: usize,
+    last: usize,
+}
+
+impl Part {
+    // Backticks in a sentence usually name a value. Only a standalone
+    // type annotation can be compared mechanically with the signature.
+    fn documented_type(&self) -> Option<&str> {
+        self.text
+            .strip_prefix('`')?
+            .strip_suffix('`')
+            .filter(|ty| !ty.contains('`'))
+    }
+}
+
+#[derive(Default)]
+struct Comment<'a> {
+    lines: Vec<&'a str>,
+    parts: BTreeMap<String, Part>,
+    params: BTreeMap<String, usize>,
+}
+
+impl<'a> Comment<'a> {
+    fn read(doc: &'a str, lang: &str) -> Self {
         let mut result = Self::default();
-        let mut current = "other";
-        for raw in doc.lines() {
-            let line = raw
-                .trim()
-                .trim_start_matches('/')
-                .trim_start_matches('*')
-                .trim_start_matches('!')
-                .trim_end_matches("*/")
-                .trim()
-                .trim_start_matches('#')
-                .trim();
-            if line.is_empty() || line == "/" {
+        let mut current = String::new();
+        let mut fenced = false;
+        let block = lang != "python" && doc.trim_start().starts_with("/*");
+        let content = if block {
+            let body = doc.trim().strip_suffix("*/").unwrap_or(doc.trim());
+            body.strip_prefix("/**")
+                .or_else(|| body.strip_prefix("/*"))
+                .unwrap_or(body)
+                .trim_matches(['\r', '\n'])
+        } else {
+            doc
+        };
+        let mut lines = content.lines().peekable();
+        while let Some(raw) = lines.next() {
+            let trimmed = raw.trim_start();
+            if block && trimmed.is_empty() && lines.peek().is_none() {
+                break;
+            }
+            let body = if lang == "python" {
+                raw
+            } else if block {
+                trimmed
+                    .strip_prefix('*')
+                    .map_or(raw, |s| s.strip_prefix(' ').unwrap_or(s))
+            } else {
+                trimmed
+                    .strip_prefix("///")
+                    .map_or(raw, |s| s.strip_prefix(' ').unwrap_or(s))
+            };
+            let index = result.lines.len();
+            result.lines.push(body);
+            let line = body.trim();
+            if line.is_empty() {
                 continue;
             }
+            if line.starts_with("```") {
+                fenced = !fenced;
+            }
             let tag = line.strip_prefix('@');
-            let heading = if let Some(tag) = tag {
+            let heading = if fenced {
+                None
+            } else if let Some(tag) = tag {
                 Some(tag.split_once(' ').unwrap_or((tag, "")))
-            } else if current == "parameters"
-                && line
-                    .split_once(':')
-                    .is_some_and(|(key, _)| key.starts_with(char::is_lowercase))
-            {
-                None
-            } else if let Some((name, value)) = line
-                .split_once(':')
-                .filter(|(n, _)| !n.starts_with(['-', '`']) && n.len() < 100)
-            {
-                Some((name, value))
-            } else if raw.contains('#') && !line.starts_with('-') {
-                Some((line, ""))
+            } else if let Some(label) = line.strip_prefix('#') {
+                Some((label.trim_start_matches('#').trim(), ""))
             } else {
-                None
+                line.split_once(':').filter(|(key, _)| {
+                    !key.starts_with(['-', '`', '*'])
+                        && key.len() < 100
+                        && !(current == "parameters" && key.starts_with(char::is_lowercase))
+                })
             };
             let value = if let Some((label, value)) = heading {
-                result.headings.insert(label.to_ascii_lowercase());
-                current = field_kind(label.split('[').next().unwrap());
+                let label = label.split('[').next().unwrap();
+                current = section_key(label);
+                result.parts.entry(current.clone()).or_insert_with(|| Part {
+                    label: label.into(),
+                    first: index,
+                    ..Part::default()
+                });
                 value.trim()
             } else {
+                if current.is_empty() {
+                    current = "summary".into();
+                    result.parts.insert(
+                        current.clone(),
+                        Part {
+                            label: "Summary".into(),
+                            first: index,
+                            ..Part::default()
+                        },
+                    );
+                }
                 line
             };
-            match current {
-                "parameters" => {
-                    let param = value
-                        .trim_start_matches(['-', '*', ' '])
-                        .trim_start_matches('`')
-                        .split([':', ' ', '`'])
-                        .next()
-                        .unwrap();
-                    if !matches!(param, "" | "None" | "N/A") {
-                        result.params.insert(param.into());
-                        if let Some((_, description)) = value.split_once(param) {
-                            let description = description.trim_start_matches([' ', ':', '-', '`']);
-                            if !description.is_empty() {
-                                result.descriptions.insert(param.into(), description.into());
-                            }
-                        }
-                    }
+            let part = result.parts.get_mut(&current).unwrap();
+            part.last = index;
+            if !value.is_empty() {
+                if !part.text.is_empty() {
+                    part.text.push('\n');
                 }
-                "returns" => {
-                    if !value.is_empty() {
-                        result.returns = Some(value.into());
-                    }
+                part.text.push_str(value);
+            }
+            if current == "parameters"
+                && !absent(value)
+                && (heading.is_some() || line.starts_with(['-', '*', '`']) || line.contains(':'))
+            {
+                let param = value
+                    .trim_start_matches(['-', '*', ' ', '`'])
+                    .split([':', ' ', '`'])
+                    .next()
+                    .unwrap();
+                if !param.is_empty() {
+                    result.params.insert(param.into(), index);
                 }
-                "errors" => {
-                    if !value.is_empty() {
-                        result.errors = Some(value.into());
-                    }
-                }
-                _ => result.prose.push(line.into()),
             }
         }
         result
     }
 
+    fn value(&self, key: &str) -> &str {
+        self.parts.get(key).map_or("", |p| p.text.as_str())
+    }
+
     fn audit(&self, s: &Symbol, schema: Option<&Schema>) -> Vec<(&'static str, String)> {
         let mut issues = vec![];
-        if s.doc_end == s.docs {
+        if self.parts.is_empty() {
             issues.push(("missing_comment", s.kind.clone()));
         }
-        for name in schema.into_iter().flat_map(|schema| &schema.required) {
-            if !self.headings.contains(&name.to_ascii_lowercase()) {
-                issues.push(("missing_section", name.clone()));
+        for (key, part) in &self.parts {
+            if placeholder(&part.text) {
+                let label = schema
+                    .and_then(|schema| {
+                        schema
+                            .sections
+                            .iter()
+                            .find(|s| section_key(&s.name) == *key)
+                    })
+                    .map_or(&part.label, |s| &s.name);
+                issues.push(("placeholder", label.clone()));
             }
         }
-        if matches!(s.kind.as_str(), "function" | "method") {
-            let actual: BTreeSet<_> = s.parameters.iter().cloned().collect();
-            for p in actual.difference(&self.params) {
-                issues.push(("missing_parameter", p.clone()));
+        if let Some(schema) = schema {
+            for name in &schema.required {
+                if !self.parts.contains_key(&section_key(name)) {
+                    issues.push(("missing_section", name.clone()));
+                }
             }
-            for p in self.params.difference(&actual) {
-                issues.push(("unknown_parameter", p.clone()));
+            for section in &schema.sections {
+                if let Some(part) = self.parts.get(&section_key(&section.name))
+                    && !placeholder(&part.text)
+                    && let Some(problem) = section.violation(&part.text)
+                {
+                    issues.push(("invalid_section", format!("{} — {problem}", section.name)));
+                }
+            }
+        }
+        if callable(s) {
+            for p in &s.parameters {
+                if !self.params.contains_key(p) {
+                    issues.push(("missing_parameter", p.clone()));
+                }
+            }
+            for p in self.params.keys() {
+                if !s.parameters.contains(p) {
+                    issues.push(("unknown_parameter", p.clone()));
+                }
             }
             let (ret, errors) = signature(s);
-            if ret.is_some() != meaningful(self.returns.as_ref())
-                || ret.zip(self.returns.as_deref()).is_some_and(|(ty, doc)| {
-                    doc.starts_with('`') && doc.split('`').nth(1) != Some(ty)
-                })
+            let returns = self.value("returns");
+            if ret.is_some() == absent(returns)
+                || self
+                    .parts
+                    .get("returns")
+                    .and_then(Part::documented_type)
+                    .is_some_and(|ty| ret != Some(ty))
             {
                 issues.push(("return_drift", ret.unwrap_or("None").into()));
             }
-            if errors != meaningful(self.errors.as_ref()) {
-                issues.push(("error_drift", errors.to_string()));
+            if errors == absent(self.value("errors")) {
+                issues.push(("error_drift", "error conditions".into()));
             }
         }
         issues
@@ -467,19 +722,31 @@ impl Comment {
         schema: Option<&Schema>,
         lang: &str,
         indent: &str,
+        raw: &str,
     ) -> Result<String> {
-        let mut lines = self.prose.clone();
+        let mut labels = schema.map(|v| v.required.clone()).unwrap_or_default();
+        if labels.is_empty() && self.parts.is_empty() {
+            labels.push("Purpose".into());
+        }
         let (ret, errors) = signature(s);
-        let mut labels = schema
-            .map(|v| v.required.clone())
-            .unwrap_or_else(|| vec!["Purpose".into()]);
-        if matches!(s.kind.as_str(), "function" | "method") {
-            for name in ["Parameters", "Returns", "Errors"] {
-                if !labels.iter().any(|n| field_kind(n) == field_kind(name)) {
+        if callable(s) {
+            for (name, needed) in [
+                (
+                    "Parameters",
+                    !s.parameters.is_empty() || !self.params.is_empty(),
+                ),
+                (
+                    "Returns",
+                    ret.is_some() || self.parts.contains_key("returns"),
+                ),
+                ("Errors", errors),
+            ] {
+                if needed && !labels.iter().any(|n| section_key(n) == section_key(name)) {
                     labels.push(name.into());
                 }
             }
         }
+        let indent = s.body_indent.as_deref().unwrap_or(indent);
         if labels.len() > 256
             || s.name.len() > 1024
             || s.parameters.len() > 512
@@ -487,55 +754,142 @@ impl Comment {
         {
             return Err(invalid("documentation template expansion too large"));
         }
+
+        // Keep the original lines in place. Remove only obsolete parameter
+        // entries and insert new entries within their existing section.
+        let mut lines: Vec<_> = self.lines.iter().map(|l| Some(l.to_string())).collect();
+        let mut append = vec![];
+        let mut insert = vec![];
         for label in labels {
-            match field_kind(&label) {
-                "parameters" if !s.parameters.is_empty() => {
-                    lines.push(format!("{label}:"));
-                    for name in &s.parameters {
-                        let description = self
-                            .descriptions
-                            .get(name)
-                            .map(String::as_str)
-                            .unwrap_or("[description]");
-                        lines.push(format!("- `{name}`: {description}"));
+            let key = section_key(&label);
+            let existing = self.parts.get(&key);
+            match key.as_str() {
+                "parameters" if callable(s) => {
+                    let tagged = existing.is_some_and(|part| {
+                        self.lines[part.first].trim_start().starts_with("@param ")
+                    });
+                    for (name, &i) in &self.params {
+                        if !s.parameters.contains(name) {
+                            lines[i] = None;
+                        }
+                    }
+                    let missing = s
+                        .parameters
+                        .iter()
+                        .filter(|n| !self.params.contains_key(*n))
+                        .map(|n| {
+                            if lang == "python" {
+                                format!("{indent}    {n}: [description]")
+                            } else if tagged {
+                                format!("@param {n} [description]")
+                            } else {
+                                format!("- `{n}`: [description]")
+                            }
+                        });
+                    if tagged {
+                        insert.extend(missing);
+                    } else if let Some(part) = existing
+                        && lines[part.first].is_some()
+                    {
+                        if absent(&part.text) && !s.parameters.is_empty() {
+                            lines[part.first] = Some(format!("{}:", part.label));
+                        }
+                        insert.extend(missing);
+                    } else if s.parameters.is_empty() {
+                        append.push(format!("{label}: None"));
+                    } else {
+                        append.push(format!("{label}:"));
+                        append.extend(missing);
                     }
                 }
-                "parameters" => lines.push(format!("{label}: None")),
-                "returns" => lines.push(format!(
-                    "{label}: {}",
-                    ret.map_or_else(|| "None".into(), |ty| format!("`{ty}`"))
-                )),
-                "errors" => lines.push(format!(
-                    "{label}: {}",
-                    if errors { "[error conditions]" } else { "None" }
-                )),
-                _ if !self.headings.contains(&label.to_ascii_lowercase()) => {
-                    lines.push(format!("{label}: [{}]", s.name))
+                "returns" | "errors" if callable(s) => {
+                    let value = if key == "returns" {
+                        ret.map_or_else(|| "None".into(), |ty| format!("`{ty}`"))
+                    } else if errors {
+                        "[error conditions]".into()
+                    } else {
+                        "None".into()
+                    };
+                    if let Some(part) = existing {
+                        if part.text.is_empty() && !absent(&value) {
+                            lines[part.first] = Some(format!("{}: {value}", part.label));
+                        } else if let Some(line) = &mut lines[part.last]
+                            && ((absent(&part.text) && !absent(&value))
+                                || (key == "returns"
+                                    && part.documented_type().is_some()
+                                    && part.text != value))
+                        {
+                            *line = line.replacen(&part.text, &value, 1);
+                        }
+                    } else {
+                        append.push(format!("{label}: {value}"));
+                    }
                 }
+                _ if existing.is_none() => append.push(format!("{label}: [description]")),
                 _ => {}
             }
         }
-        if lang == "python" && s.doc_end > s.start {
-            if lines
-                .iter()
-                .any(|l| l.contains("\"\"\"") || l.contains("\'\'\'") || l.contains(['\r', '\n']))
-            {
-                return Err(invalid("unsafe docstring content"));
-            }
-            let size = lines
-                .iter()
-                .map(|line| line.len() + indent.len() + 5)
-                .sum::<usize>();
-            if size as u64 > MAX_QUERY_FILE_BYTES {
-                return Err(invalid("docstring exceeds file limit"));
-            }
-            return Ok(lines.join(&format!("\n{indent}    ")));
+        if !insert.is_empty() {
+            let i = self.parts["parameters"].last + 1;
+            lines.splice(i..i, insert.into_iter().map(Some));
         }
-        let (open, prefix, close) = match lang {
-            "python" => ("", "# ", ""),
-            "swift" => ("", "/// ", ""),
-            "rust" if schema.is_none_or(|s| s.format != "multi_line_block") => ("", "/// ", ""),
-            "rust" => ("/*", "", "*/"),
+        let mut lines: Vec<_> = lines.into_iter().flatten().collect();
+        lines.extend(append);
+        if lines.iter().all(|l| l.trim().is_empty()) {
+            lines.push("Purpose: [description]".into());
+        }
+        if lines == self.lines {
+            return Ok(raw.into());
+        }
+        if lang == "python" {
+            let prefix = raw
+                .strip_prefix(['r', 'R', 'u', 'U'])
+                .map_or("", |_| &raw[..1]);
+            let quote = if raw
+                .trim_start_matches(['r', 'R', 'u', 'U'])
+                .starts_with('\'')
+            {
+                "'''"
+            } else {
+                "\"\"\""
+            };
+            let mut out = if raw.is_empty() {
+                indent.to_owned()
+            } else {
+                String::new()
+            };
+            out.push_str(prefix);
+            out.push_str(quote);
+            for (i, line) in lines.iter().enumerate() {
+                if line.contains(quote) || line.contains(['\r', '\n']) {
+                    return Err(invalid("unsafe docstring content"));
+                }
+                if i != 0 {
+                    out.push('\n');
+                    if !line.starts_with(indent) {
+                        out.push_str(indent);
+                    }
+                }
+                out.push_str(line);
+                if out.len() as u64 > MAX_QUERY_FILE_BYTES {
+                    return Err(invalid("docstring exceeds file limit"));
+                }
+            }
+            out.push_str(quote);
+            if raw.is_empty() {
+                out.push('\n');
+            }
+            return Ok(out);
+        }
+        let (open, prefix, close) = match raw.trim_start() {
+            text if text.starts_with("///") => ("", "/// ", ""),
+            text if text.starts_with("/**") => ("/**", " * ", " */"),
+            text if text.starts_with("/*") => ("/*", "", "*/"),
+            _ if lang == "swift" => ("", "/// ", ""),
+            _ if lang == "rust" && schema.is_none_or(|s| s.format != "multi_line_block") => {
+                ("", "/// ", "")
+            }
+            _ if lang == "rust" || s.kind == "file" => ("/*", "", "*/"),
             _ => ("/**", " * ", " */"),
         };
         let mut out = String::new();
@@ -557,5 +911,66 @@ impl Comment {
             out.push_str(&format!("{indent}{close}\n"));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_checks_declared_limits_and_missing_metadata() {
+        let mut section = Section {
+            name: "Purpose".into(),
+            required: true,
+            kind: "text".into(),
+            validation: "min_length:4".into(),
+            rules: "max_words = 5".parse().unwrap(),
+        };
+        assert!(section.violation("Too short.").is_some());
+        assert!(
+            section
+                .violation("Returns the outstanding loan count.")
+                .is_none()
+        );
+        assert!(
+            section
+                .violation("Returns the number of outstanding loans.")
+                .is_some()
+        );
+        section.validation = "min_items:2".into();
+        assert!(section.violation("- First").is_some());
+        assert!(section.violation("- First\n- Second").is_none());
+        section.name = "Created_on".into();
+        section.kind = "stakeholder_metadata".into();
+        section.validation.clear();
+        section.rules = "format='DD-MMM-YYYY'".parse().unwrap();
+        for date in ["N/A", "11st-Jul-2026", "2026-07-11"] {
+            assert!(section.violation(date).is_some());
+        }
+        for date in [
+            "1st-Jul-2026",
+            "11th-Jul-2026",
+            "22nd-Jul-2026",
+            "23rd-Jul-2026",
+        ] {
+            assert!(section.violation(date).is_none());
+        }
+    }
+
+    #[test]
+    fn repair_preserves_human_prose_and_updates_standalone_types() {
+        let text = "pub fn size(id: u8) -> u32 { 0 }";
+        let s = symbols::scan(text, "rust").unwrap().remove(0);
+        for (before, after) in [
+            ("`None` when unavailable.", "`None` when unavailable."),
+            ("`u64`", "`u32`"),
+        ] {
+            let raw = format!("/// Returns:\n///     {before}\n");
+            let comment = Comment::read(&raw, "rust");
+            let output = comment.render(&s, None, "rust", "", &raw).unwrap();
+            assert!(output.starts_with(&format!("/// Returns:\n///     {after}\n")));
+            assert!(output.contains("`id`: [description]"));
+        }
     }
 }

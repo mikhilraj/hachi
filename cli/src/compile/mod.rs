@@ -7,7 +7,7 @@ use toml::Value as Toml;
 mod contracts;
 mod docs;
 mod render;
-mod scaffold;
+pub(crate) mod scaffold;
 mod symbols;
 
 type Args = Map<String, Value>;
@@ -79,6 +79,11 @@ impl ChangePlan {
     fn warn(&mut self, code: &str, source: &str, message: &str) {
         self.warnings
             .push(json!({"code":code,"source":source,"message":message}));
+    }
+
+    fn issue(&mut self, code: &str, path: &str, message: &str) {
+        self.warn(code, path, message);
+        self.question(code, path, message);
     }
 
     fn finish(mut self) -> Result<Value> {
@@ -176,6 +181,18 @@ impl Compiler {
         parse(&self.source(source)?, source)
     }
 
+    fn optional_metadata(&mut self, source: &str) -> Result<Option<Toml>> {
+        check_cancelled()?;
+        let Some(app) = &self.ctx.app else {
+            return Ok(None);
+        };
+        let Some(text) = app.read_optional(source)? else {
+            return Ok(None);
+        };
+        self.budget.charge(text.len())?;
+        parse(&text, source).map(Some)
+    }
+
     fn existing(&mut self, raw: &str) -> Result<Option<String>> {
         check_cancelled()?;
         let path = path(raw)?;
@@ -240,17 +257,24 @@ impl Compiler {
         Ok(())
     }
 
-    fn roots(&self, target: &str) -> Vec<String> {
-        let mut roots = BTreeSet::new();
+    fn declared_roots(&self, target: &str) -> impl Iterator<Item = &str> {
         let idx = self.graph.index[&key(Kind::Target, target, "")];
-        for edge in self.graph.graph.edges(idx) {
-            if let Relation::OwnsPath { root, .. } = &edge.weight().relation
-                && edge.weight().provenance == Declared
-                && root.ends_with('/')
-            {
-                roots.insert(root.trim_end_matches('/').to_owned());
-            }
-        }
+        self.graph
+            .graph
+            .edges(idx)
+            .filter_map(|edge| match &edge.weight().relation {
+                Relation::OwnsPath { root, .. } if edge.weight().provenance == Declared => {
+                    Some(root.as_str())
+                }
+                _ => None,
+            })
+    }
+
+    fn roots(&self, target: &str) -> Vec<String> {
+        let mut roots: BTreeSet<_> = self
+            .declared_roots(target)
+            .filter_map(|root| root.strip_suffix('/').map(str::to_owned))
+            .collect();
         if roots.is_empty() {
             roots.insert(target.to_owned());
         }

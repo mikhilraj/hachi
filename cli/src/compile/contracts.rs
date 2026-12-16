@@ -1,31 +1,26 @@
+use super::super::bindings::{Binding, Bindings};
 use super::*;
 
-const FEATURES: &str = "product/features/feature-scope.toml";
-const PRODUCT: &str = "product/product.toml";
+pub(super) const FEATURES: &str = "product/features/feature-scope.toml";
+pub(super) const PRODUCT: &str = "product/product.toml";
 
-#[derive(Serialize, Clone, Ord, PartialOrd, Eq, PartialEq)]
-struct Binding {
-    target: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    module: Option<String>,
-    role: &'static str,
-    source: String,
-    provenance: &'static str,
+pub(super) fn owner_target(alias: &str) -> String {
+    if alias == "backend" {
+        "rust-backend".into()
+    } else {
+        alias.replace('_', "-")
+    }
 }
 
-#[derive(Default)]
-struct Bindings(BTreeSet<Binding>);
+fn unanswered(value: &str) -> bool {
+    matches!(value.trim(), "" | "?" | "TBD" | "TODO")
+        || value.split('[').skip(1).any(|part| {
+            part.split_once(']')
+                .is_some_and(|(marker, _)| marker.trim().eq_ignore_ascii_case("fill"))
+        })
+}
 
 impl Bindings {
-    fn add(&mut self, target: &str, role: &'static str, source: &str, provenance: &'static str) {
-        self.0.insert(Binding {
-            target: target.into(),
-            module: None,
-            role,
-            source: source.into(),
-            provenance,
-        });
-    }
     fn names(&self, role: &str) -> BTreeSet<String> {
         self.0
             .iter()
@@ -36,69 +31,6 @@ impl Bindings {
     fn report(&self) -> Value {
         json!({"owners":self.names("owner"),"producers":self.names("producer"),"consumers":self.names("consumer"),"bindings":self.0})
     }
-    fn declarations(&mut self, row: &Toml, source: &str) {
-        for (key, role) in [
-            ("owner", "owner"),
-            ("owners", "owner"),
-            ("canonical_owner", "owner"),
-            ("producer", "producer"),
-            ("producers", "producer"),
-            ("produced_by", "producer"),
-            ("consumer", "consumer"),
-            ("consumers", "consumer"),
-            ("consumed_by", "consumer"),
-            ("binds", "binding"),
-            ("targets", "binding"),
-        ] {
-            if let Some(value) = row.get(key) {
-                for name in string_entries(key, value) {
-                    match name {
-                        Ok(t) => self.add(t.trim(), role, source, "Declared"),
-                        Err(t) => self.add(&t, role, source, "Unresolved"),
-                    }
-                }
-            }
-        }
-        if let Some(rows) = row.get("bindings") {
-            for r in entries(rows) {
-                if let Some(t) = r.as_str() {
-                    self.add(t, "binding", source, "Declared");
-                } else if !field(r, "target").is_empty() {
-                    self.add(
-                        field(r, "target"),
-                        role(field(r, "role")),
-                        source,
-                        "Declared",
-                    );
-                } else if let Some(table) = r.as_table() {
-                    for (t, v) in table {
-                        self.add(
-                            t,
-                            role(v.as_str().unwrap_or_else(|| field(v, "role"))),
-                            source,
-                            "Declared",
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn role(s: &str) -> &'static str {
-    match s {
-        "producer" | "produces" => "producer",
-        "consumer" | "consumes" => "consumer",
-        "owner" => "owner",
-        _ => "binding",
-    }
-}
-
-impl ChangePlan {
-    fn issue(&mut self, code: &str, path: &str, message: &str) {
-        self.warn(code, path, message);
-        self.question(code, path, message);
-    }
 }
 
 impl Compiler {
@@ -107,6 +39,12 @@ impl Compiler {
         if id.is_empty() {
             return Ok(result);
         }
+        if unanswered(id) {
+            self.plan
+                .issue("feature_scope", FEATURES, "Supply a feature ID");
+            return Ok(result);
+        }
+        let doc = self.optional_metadata(FEATURES)?;
         let modules: Vec<_> = self
             .graph
             .scope
@@ -119,15 +57,6 @@ impl Compiler {
             targets.insert(m.target.as_str());
             result.add(&m.target, "binding", PRODUCT, "Declared");
         }
-        let text = self
-            .ctx
-            .app
-            .as_ref()
-            .map(|a| a.read_optional(FEATURES))
-            .transpose()?
-            .flatten();
-        self.budget.charge(text.as_ref().map_or(0, String::len))?;
-        let doc = text.as_deref().map(|s| parse(s, FEATURES)).transpose()?;
         let rows: Vec<_> = doc
             .as_ref()
             .and_then(|d| d.get("features"))
@@ -143,17 +72,16 @@ impl Compiler {
             );
         }
         for row in rows {
-            if field(row, "name").is_empty() {
+            if unanswered(field(row, "name")) {
                 self.plan
                     .issue("missing_domain", FEATURES, "Supply a feature name");
             }
             if let Some(owners) = row.get("owners").and_then(Toml::as_table) {
                 for (alias, module) in owners {
-                    let t = if alias == "backend" {
-                        "rust-backend".into()
-                    } else {
-                        alias.replace('_', "-")
-                    };
+                    let t = owner_target(alias);
+                    if module.as_str() == Some("none") && !targets.contains(t.as_str()) {
+                        continue;
+                    }
                     if !modules
                         .iter()
                         .any(|m| m.target == t && Some(m.name.as_str()) == module.as_str())
@@ -188,76 +116,31 @@ impl Compiler {
         Ok(result)
     }
 
-    fn declarations(&mut self) -> Result<BTreeMap<String, Bindings>> {
-        let mut result: BTreeMap<String, Bindings> = BTreeMap::new();
-        for (root, source) in [
-            (Some(&self.ctx.stack), "stack.toml"),
-            (Some(&self.ctx.stack), REGISTRY),
-            (self.ctx.app.as_ref(), "stack.toml"),
-            (self.ctx.app.as_ref(), "hachi.toml"),
-            (self.ctx.app.as_ref(), PRODUCT),
-        ] {
-            let Some(root) = root else { continue };
-            let Some(text) = root.read_optional(source)? else {
-                continue;
-            };
-            self.budget.charge(text.len())?;
-            let doc = parse(&text, source)?;
-            if let Some(contracts) = doc.get("contracts").and_then(Toml::as_table) {
-                for (id, row) in contracts {
-                    result
-                        .entry(id.clone())
-                        .or_default()
-                        .declarations(row, source);
-                }
-            }
-            if let Some(targets) = doc.get("targets").and_then(Toml::as_table) {
-                for (target, row) in targets {
-                    for key in ["produces", "consumes"] {
-                        if let Some(value) = row.get(key) {
-                            for reference in string_entries(key, value).flatten() {
-                                let id = self
-                                    .graph
-                                    .contract_index(reference)
-                                    .map(|i| self.graph.graph[i].id.as_str())
-                                    .unwrap_or(reference);
-                                result.entry(id.into()).or_default().add(
-                                    target,
-                                    role(key),
-                                    source,
-                                    "Declared",
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(result)
-    }
-
     pub(super) fn contracts(mut self, args: &Args, finalize: bool) -> Result<Value> {
         let (feature, target, filter) = (
             arg(args, "feature"),
             arg(args, "target"),
             arg(args, "contract"),
         );
+        if let Some(source) = self.graph.declarations.invalid_source {
+            return Err(HachiError::InvalidManifest(format!(
+                "invalid TOML in {source}"
+            )));
+        }
         let mut all = self.feature(feature)?;
         let feature_targets: BTreeSet<_> = all.0.iter().map(|b| b.target.clone()).collect();
-        let mut declared = self.declarations()?;
         let graph = self.graph.clone();
         let mut contracts = vec![];
-        let mut ids = BTreeSet::new();
-        let mut duplicates = BTreeSet::new();
-        for node in graph
-            .graph
-            .node_weights()
-            .filter(|n| n.kind == Kind::Contract)
-        {
-            if !ids.insert(&node.id) {
-                duplicates.insert(&node.id);
-            }
+        let selected = graph.contract_index(filter);
+        let ambiguous = selected.is_none() && graph.ambiguous_contract_stem(filter);
+        if ambiguous {
+            self.plan.issue(
+                "ambiguous_contract",
+                filter,
+                "Select a contract by its full path",
+            );
         }
+        let declared = &graph.declarations;
         let app = self
             .ctx
             .app
@@ -266,43 +149,36 @@ impl Compiler {
         let paths = app.list_files("product/contracts", &mut self.budget)?;
         for path in paths.into_iter().filter(|p| is_toml(p)) {
             check_cancelled()?;
-            let stem = file_stem_string(&path);
             let Some(idx) = graph.document_at(&path) else {
-                if filter.is_empty() || filter == path || filter == stem {
+                if filter.is_empty()
+                    || selected.is_none() && (filter == path || filter == file_stem_string(&path))
+                {
                     self.plan
                         .issue("invalid_contract", &path, "Correct malformed contract TOML");
                 }
                 continue;
             };
-            let id = &graph.graph[idx].id;
-            let mut bindings = declared.remove(id).unwrap_or_default();
-            if !filter.is_empty()
-                && filter != id
-                && filter != path
-                && filter != stem
-                && graph.contract_index(filter) != Some(idx)
-            {
+            if !filter.is_empty() && selected != Some(idx) {
                 continue;
             }
+            let id = &graph.graph[idx].id;
+            let mut bindings = declared.resolved.get(&idx).cloned().unwrap_or_default();
             let text = self.source(&path)?;
             let doc = parse(&text, &path)?;
             let row = doc.get("contract").unwrap_or(&doc);
-            if !feature.is_empty() {
-                let refs: Vec<_> = ["feature", "feature_id", "features", "feature_ids"]
-                    .iter()
-                    .filter_map(|k| row.get(*k))
-                    .flat_map(entries)
-                    .filter_map(Toml::as_str)
-                    .collect();
-                if !refs.is_empty() && !refs.contains(&feature) {
-                    continue;
-                }
-            }
-            for table in std::iter::once(&doc)
-                .chain(doc.get("contract"))
-                .chain(doc.get("metadata"))
+            let refs: Vec<_> = ["feature", "feature_id", "features", "feature_ids"]
+                .iter()
+                .filter_map(|k| row.get(*k))
+                .flat_map(entries)
+                .filter_map(Toml::as_str)
+                .collect();
+            let missing_feature = refs.iter().any(|reference| unanswered(reference));
+            if !feature.is_empty()
+                && !refs.is_empty()
+                && !missing_feature
+                && !refs.contains(&feature)
             {
-                bindings.declarations(table, &path);
+                continue;
             }
             let mut inferred = None;
             for edge in graph.graph.edges_directed(idx, petgraph::Incoming) {
@@ -357,7 +233,9 @@ impl Compiler {
                 continue;
             }
             let before = self.plan.warnings.len();
-            if duplicates.contains(id) {
+            let duplicate = declared.duplicates.contains(id)
+                || (explicit && row.get("id").is_none() && graph.contract_index(id) != Some(idx));
+            if duplicate {
                 self.plan.issue(
                     "duplicate_contract",
                     &path,
@@ -385,17 +263,14 @@ impl Compiler {
                     "Identify the canonical owner",
                 );
             }
-            for b in std::mem::take(&mut bindings.0) {
-                let mut b = b;
-                if !graph.active_targets().contains(&b.target) || b.provenance == "Unresolved" {
+            for b in &bindings.0 {
+                if b.provenance == "Unresolved" {
                     self.plan.issue(
                         "undeclared_target",
-                        &path,
+                        &b.source,
                         &format!("Resolve target {}", b.target),
                     );
-                    b.provenance = "Unresolved";
                 }
-                bindings.0.insert(b);
             }
             if (explicit || row.get("consumers").is_some() || row.get("bindings").is_some())
                 && bindings.names("consumer").is_empty()
@@ -403,11 +278,13 @@ impl Compiler {
                 self.plan
                     .issue("missing_binding", &path, "Identify consuming targets");
             }
-            if (explicit && row.get("domain").is_none() && doc.get("domain").is_none())
-                || row.get("domain").is_some_and(|v| {
-                    v.as_str()
-                        .is_some_and(|s| matches!(s.trim(), "" | "?" | "TBD" | "TODO"))
-                })
+            if missing_feature {
+                self.plan
+                    .issue("feature_scope", &path, "Supply the feature reference");
+            }
+            let domain = row.get("domain").or_else(|| doc.get("domain"));
+            if (explicit && domain.is_none())
+                || domain.and_then(Toml::as_str).is_some_and(unanswered)
                 || doc.as_table().is_some_and(|t| t.is_empty())
             {
                 self.plan
@@ -415,7 +292,7 @@ impl Compiler {
             }
             if finalize
                 && explicit
-                && !duplicates.contains(id)
+                && !duplicate
                 && owners.len() == 1
                 && !self.plan.warnings[before..].iter().any(|w| {
                     matches!(
@@ -440,10 +317,16 @@ impl Compiler {
                     }
                     for (k, role) in [("producers", "producer"), ("consumers", "consumer")] {
                         let names = bindings.names(role);
-                        let missing = table.get(k).is_none_or(|item| {
-                            item.as_array().is_some_and(toml_edit::Array::is_empty)
-                        });
-                        if !names.is_empty() && missing && !table.contains_key(role) {
+                        if names.is_empty() || table.contains_key(role) {
+                            continue;
+                        }
+                        if let Some(item) = table.get_mut(k) {
+                            if let Some(array) =
+                                item.as_array_mut().filter(|array| array.is_empty())
+                            {
+                                array.extend(names);
+                            }
+                        } else {
                             table.insert(
                                 k,
                                 toml_edit::value(names.into_iter().collect::<toml_edit::Array>()),
@@ -478,17 +361,37 @@ impl Compiler {
             contracts.push(item);
             all.0.extend(bindings.0);
         }
-        for (id, missing) in declared {
-            if filter.is_empty() || filter == id {
+        for (id, missing) in &declared.missing {
+            if (filter.is_empty() || filter == id)
+                && (target.is_empty() || missing.0.iter().any(|b| b.target == target))
+            {
                 self.plan
-                    .issue("missing_contract", &id, "Provide the referenced contract");
-                all.0.extend(missing.0.into_iter().map(|mut b| {
-                    b.provenance = "Unresolved";
-                    b
-                }));
+                    .issue("missing_contract", id, "Provide the referenced contract");
+                all.0.extend(
+                    missing
+                        .0
+                        .iter()
+                        .filter(|b| target.is_empty() || b.target == target)
+                        .cloned(),
+                );
             }
         }
-        if contracts.is_empty() {
+        for (location, malformed) in &declared.malformed {
+            for b in &malformed.0 {
+                if target.is_empty() || b.target == target {
+                    self.plan.issue(
+                        "invalid_binding",
+                        &b.source,
+                        &format!(
+                            "Supply a contract reference at targets.{}.{location}",
+                            b.target
+                        ),
+                    );
+                    all.0.insert(b.clone());
+                }
+            }
+        }
+        if contracts.is_empty() && !ambiguous {
             self.plan.issue(
                 "no_contracts",
                 "product/contracts",

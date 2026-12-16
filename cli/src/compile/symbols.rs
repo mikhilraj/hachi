@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 pub(super) struct Symbol {
     pub name: String,
     pub kind: String,
+    pub annotations: Vec<String>,
     pub parameters: Vec<String>,
     pub return_type: Option<String>,
     pub throws: bool,
@@ -18,6 +19,8 @@ pub(super) struct Symbol {
     pub docs: usize,
     #[serde(skip)]
     pub doc_end: usize,
+    #[serde(skip)]
+    pub body_indent: Option<String>,
 }
 
 pub(super) fn language(path: &str) -> Option<&'static str> {
@@ -33,14 +36,33 @@ pub(super) fn language(path: &str) -> Option<&'static str> {
 }
 
 static DECL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:pub(?:\([^)]*\))?|public|protected|private|internal|export|default|open|final|sealed|data|abstract|async|unsafe|static|inline|override|suspend|extern|const|mutating|readonly|virtual|fileprivate|nonisolated)\s+)*(?P<kind>package|namespace|mod|struct|class|enum(?: class)?|trait|interface|protocol|object|fn|fun|func|function|def)\s+(?:<[^>]*>\s*)?(?P<name>[\w.]+)").unwrap()
+    Regex::new(r"^(?:(?:pub(?:\([^)]*\))?|public|protected|private|internal|export|default|open|final|sealed|data|value|companion|abstract|async|unsafe|static|inline|override|suspend|extern|const|mutating|readonly|virtual|fileprivate|nonisolated)\s+)*(?P<kind>package|namespace|mod|struct|class|enum(?: class)?|trait|interface|protocol|object|actor|extension|typealias|type|fn|fun(?: interface)?|func|function|def)\b(?:\s+(?:<[^>]*>\s*)?(?P<name>[\w.]+))?").unwrap()
 });
 static C_FN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:template\s*<[^>]+>\s*)?(?:static\s+|inline\s+|virtual\s+|extern\s+)*(?P<ret>[\w:<>]+(?:\s+[\w:<>]+)*[\s*&]+)(?P<name>[\w:]+)\s*\(").unwrap()
 });
 static TS_FN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:export|abstract|static|async|public|private|protected|readonly)\s+)*(?:(?:const|let|var)\s+)?(?P<name>\w+)\s*(?:=\s*(?:async\s+)?)?(?:<[^>]*>)?\(").unwrap()
+    Regex::new(r"^(?:(?:export|abstract|static|async|public|private|protected|readonly)\s+)*(?:(?:const|let|var)\s+)?(?P<name>[\w$]+)\s*(?P<assignment>=\s*(?:async\s+)?)?[(<]").unwrap()
 });
+static C_CALLBACK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\(\s*[*&]+\s*(?:(?:const|volatile|restrict)\s+)*(\w+)\s*\)\s*\(").unwrap()
+});
+
+fn literal_len(s: &[u8]) -> Option<usize> {
+    let width = if s.starts_with(b"\"\"\"") || s.starts_with(b"'''") {
+        3
+    } else {
+        1
+    };
+    let mut i = width;
+    while i < s.len() {
+        if s[i..].starts_with(&s[..width]) {
+            return Some(i + width);
+        }
+        i += if s[i] == b'\\' { 2 } else { 1 };
+    }
+    None
+}
 
 pub(super) fn mask(text: &str, lang: &str) -> Result<String> {
     let bytes = text.as_bytes();
@@ -85,6 +107,12 @@ pub(super) fn mask(text: &str, lang: &str) -> Result<String> {
                     break;
                 }
             }
+        } else if lang == "python"
+            && matches!(bytes[i], b'r' | b'R' | b'u' | b'U')
+            && matches!(rest.get(1), Some(b'"' | b'\''))
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+        {
+            i += 1 + literal_len(&rest[1..]).unwrap_or(rest.len() - 1);
         } else if matches!(bytes[i], b'"' | b'\'' | 96) {
             if lang == "rust"
                 && bytes[i] == b'\''
@@ -94,19 +122,7 @@ pub(super) fn mask(text: &str, lang: &str) -> Result<String> {
                 i += 1;
                 continue;
             }
-            let len = if rest.starts_with(b"\"\"\"") || rest.starts_with(b"'''") {
-                3
-            } else {
-                1
-            };
-            i += len;
-            while i < bytes.len() {
-                if bytes[i..].starts_with(&rest[..len]) {
-                    i += len;
-                    break;
-                }
-                i = (i + if bytes[i] == b'\\' { 2 } else { 1 }).min(bytes.len());
-            }
+            i += literal_len(rest).unwrap_or(rest.len());
         } else {
             i += 1;
             continue;
@@ -120,59 +136,87 @@ pub(super) fn mask(text: &str, lang: &str) -> Result<String> {
     Ok(String::from_utf8(out).unwrap())
 }
 
-fn parameters(sig: &str, lang: &str) -> Option<(Vec<String>, usize)> {
-    let open = sig.find(['(', '{', ';'])?;
-    if sig.as_bytes()[open] != b'(' {
-        return None;
-    }
+// Count only the matching bracket. In a type bound, the '>' of a function
+// arrow doesn't close a generic argument list.
+fn group_len(s: &str) -> Option<usize> {
+    let open = *s.as_bytes().first()?;
+    let close = match open {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        b'<' => b'>',
+        _ => return None,
+    };
     let mut depth = 0usize;
-    let mut start = open + 1;
-    let mut names = vec![];
-    for (i, c) in sig.char_indices().skip_while(|(i, _)| *i <= open) {
-        match c {
-            ')' | ',' if depth == 0 => {
-                let param = sig[start..i].split('=').next()?.trim();
-                let name = if lang == "c" {
-                    param
-                        .split_whitespace()
-                        .next_back()
-                        .unwrap_or("")
-                        .trim_start_matches(['*', '&'])
-                        .split('[')
-                        .next()?
-                } else {
-                    param
-                        .split(':')
-                        .next()?
-                        .split_whitespace()
-                        .next_back()
-                        .unwrap_or("")
-                        .trim_matches(['&', '*', '?', '.'])
-                };
-                if !matches!(name, "" | "void" | "self" | "cls" | "_" | "/") {
-                    names.push(name.to_string());
-                }
-                if c == ')' {
-                    return Some((names, i + 1));
-                }
-                start = i + 1;
+    for (i, b) in s.bytes().enumerate() {
+        if b == open {
+            depth += 1;
+        } else if b == close && !(b == b'>' && matches!(s.as_bytes()[i - 1], b'-' | b'=')) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
             }
-            '(' | '[' | '{' | '<' => depth += 1,
-            ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
-            _ => {}
         }
     }
     None
 }
 
-fn preceding(text: &str, masked: &str, offset: usize, lang: &str) -> usize {
+fn parameter_name(param: &str, lang: &str) -> Option<String> {
+    let param = param.split('=').next()?.trim();
+    let name = if lang == "c" {
+        if let Some(c) = C_CALLBACK.captures(param) {
+            return Some(c[1].to_string());
+        }
+        param
+            .split_whitespace()
+            .next_back()?
+            .trim_start_matches(['*', '&'])
+            .split('[')
+            .next()?
+    } else {
+        param
+            .split(':')
+            .next()?
+            .split_whitespace()
+            .next_back()?
+            .trim_matches(['&', '*', '?', '.'])
+    };
+    (!matches!(name, "" | "void" | "self" | "cls" | "_" | "/")).then(|| name.to_string())
+}
+
+fn parameters(sig: &str, lang: &str) -> Option<(Vec<String>, usize)> {
+    let mut rest = sig.trim_start();
+    if rest.starts_with('<') {
+        rest = rest[group_len(rest)?..].trim_start();
+    }
+    rest = rest.strip_prefix('(')?;
+    let mut names = vec![];
+    let mut i = 0;
+    loop {
+        i += rest[i..].find(['(', '[', '{', '<', ',', ')'])?;
+        if matches!(rest.as_bytes()[i], b',' | b')') {
+            if let Some(name) = parameter_name(&rest[..i], lang) {
+                names.push(name);
+            }
+            if rest.as_bytes()[i] == b')' {
+                return Some((names, sig.len() - rest.len() + i + 1));
+            }
+            rest = &rest[i + 1..];
+            i = 0;
+        } else {
+            i += group_len(&rest[i..])?;
+        }
+    }
+}
+
+fn preceding(text: &str, masked: &str, offset: usize) -> usize {
     let before = &text[..offset];
     let end = before.trim_end().len();
     if end == 0 {
         return offset;
     }
     let mut start = offset;
-    if before[..end].ends_with("*/") && lang != "python" {
+    if before[..end].ends_with("*/") {
         if let Some(i) = before[..end - 2].rfind("/*") {
             let line = before[..i].rfind('\n').map_or(0, |p| p + 1);
             if before[line..i].trim().is_empty()
@@ -187,12 +231,7 @@ fn preceding(text: &str, masked: &str, offset: usize, lang: &str) -> usize {
         for line in before.split_inclusive('\n').rev() {
             pos -= line.len();
             let l = line.trim_start();
-            if l.starts_with("///")
-                || (lang == "python"
-                    && l.starts_with('#')
-                    && !l.starts_with("#!")
-                    && !l.contains("coding:"))
-            {
+            if l.starts_with("///") {
                 start = pos;
             } else if !l.is_empty() || start != offset {
                 break;
@@ -202,28 +241,103 @@ fn preceding(text: &str, masked: &str, offset: usize, lang: &str) -> usize {
     start
 }
 
-// Keep the delimiters of a Python docstring outside its replacement range.
-fn docstring(text: &str, after: usize) -> Option<(usize, usize)> {
-    let (signature, rest) = text[after..].split_once('\n')?;
-    if !signature.trim_end().ends_with(':') {
+// Replace only a literal in first-statement position. Otherwise insert before
+// the first body statement, keeping leading comments and the actual indent.
+fn python_body(
+    text: &str,
+    masked: &str,
+    after: usize,
+    indent: &str,
+) -> Option<(usize, usize, String)> {
+    let mut tail = masked[after..].trim_start_matches([' ', '\t']);
+    if tail.starts_with('(') {
+        tail = &tail[group_len(tail)?..]; // class bases
+    }
+    let colon = tail.lines().next()?.find(':')?;
+    let mut pos = text.len() - tail.len() + colon + 1;
+    let mut inline = true;
+    for line in text[pos..].split_inclusive('\n') {
+        let code = line.trim_start();
+        if code.is_empty() || code.starts_with('#') {
+            pos += line.len();
+            inline = false;
+            continue;
+        }
+        let prefix = &line[..line.len() - code.len()];
+        if !inline && prefix.len() <= indent.len() {
+            return None;
+        }
+        let body_indent = if inline {
+            format!(
+                "{indent}{}",
+                if indent.contains('\t') { "\t" } else { "    " }
+            )
+        } else {
+            prefix.into()
+        };
+        let start = pos + prefix.len();
+        let body = &text[start..];
+        let literal = body.strip_prefix(['r', 'R', 'u', 'U']).unwrap_or(body);
+        if literal.starts_with(['\'', '"']) {
+            let end = text.len() - literal.len() + literal_len(literal.as_bytes())?;
+            let tail = text[end..].lines().next().unwrap_or("").trim();
+            if tail.is_empty() || tail.starts_with(['#', ';']) {
+                return Some((start, end, body_indent));
+            }
+            return None;
+        }
+        return Some((pos, if inline { start } else { pos }, body_indent));
+    }
+    None
+}
+
+fn signature(text: &str) -> &str {
+    let mut end = text.len().min(16384);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn attribute(text: &str) -> Option<(&str, usize)> {
+    if text.starts_with("#[") {
+        let end = group_len(&text[1..])? + 1;
+        let name = text[2..end - 1]
+            .trim_start()
+            .split(['(', ' ', '='])
+            .next()?;
+        return Some((name, end));
+    }
+    let attr = text.strip_prefix('@')?;
+    let len = attr
+        .find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | ':'))
+        .unwrap_or(attr.len());
+    let name = attr[..len].rsplit(['.', ':']).next()?;
+    if name.is_empty() {
         return None;
     }
-    let body = rest.trim_start();
-    let quote = ["\"\"\"", "\'\'\'"]
-        .into_iter()
-        .find(|q| body.starts_with(q))?;
-    let start = text.len() - body.len() + quote.len();
-    let end = start + text[start..].find(quote)?;
-    if !text[end + quote.len()..]
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .is_empty()
-    {
-        return None;
+    let rest = attr[len..].trim_start_matches([' ', '\t']);
+    let end = if rest.starts_with('(') {
+        text.len() - rest.len() + group_len(rest)?
+    } else {
+        1 + len
+    };
+    Some((name, end))
+}
+
+fn return_type<'a>(ty: &'a str, lang: &str) -> (&'a str, &'a str) {
+    let ty = ty.trim_start();
+    let mut end = 0;
+    while let Some(i) = ty[end..].find(['(', '[', '<', '{', ';', '=', '\n', ':']) {
+        end += i;
+        match ty.as_bytes()[end] {
+            b':' if lang != "python" => end += 1,
+            b'(' | b'[' | b'<' => end += group_len(&ty[end..]).unwrap_or(ty.len() - end),
+            b'{' if lang == "typescript" && end == 0 => end += group_len(ty).unwrap_or(1),
+            _ => return (ty[..end].trim(), &ty[end..]),
+        }
     }
-    Some((start, end))
+    (ty.trim(), "")
 }
 
 pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
@@ -231,6 +345,8 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
     let mut out = vec![];
     let mut offset = 0;
     let mut attr = None;
+    let mut annotations = Vec::new();
+    let mut pending_impl = false;
     let mut depth = 0usize;
     let mut parents: Vec<(usize, String)> = vec![];
     let mut skip = 0;
@@ -238,9 +354,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         check_cancelled()?;
         let line_start = offset;
         offset += line.len();
-        let code = line.trim_start();
-        let indent = line.len() - code.len();
-        let at = line_start + indent;
+        let indent = line.len() - line.trim_start().len();
         let enclosing = depth;
         for b in line.bytes() {
             match b {
@@ -249,17 +363,26 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 _ => {}
             }
         }
+        if offset <= skip {
+            continue;
+        }
+        let mut code = masked[line_start.max(skip)..offset].trim_start();
+        while !code.is_empty() {
+            let at = offset - code.len();
+            let Some((name, len)) = attribute(signature(&masked[at..])) else {
+                break;
+            };
+            attr.get_or_insert(line_start);
+            annotations.push(name.to_owned());
+            skip = at + len;
+            code = masked[skip.min(offset)..offset].trim_start();
+        }
         if code.is_empty() {
             continue;
         }
-        if code.starts_with("#[") || code.starts_with('@') {
-            attr.get_or_insert(line_start);
-            continue;
-        }
+        let at = offset - code.len();
         let start = attr.take().unwrap_or(line_start);
-        if at < skip {
-            continue;
-        }
+        let attrs = std::mem::take(&mut annotations);
         parents.retain(|(level, _)| {
             if lang == "python" {
                 indent > *level
@@ -267,24 +390,23 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 enclosing > *level
             }
         });
-        if code.starts_with("impl ") || code.starts_with("impl<") {
-            parents.push((enclosing, "impl".into()));
+        if lang == "rust"
+            && (pending_impl
+                || code
+                    .strip_prefix("unsafe ")
+                    .unwrap_or(code)
+                    .strip_prefix("impl")
+                    .is_some_and(|s| s.starts_with('<') || s.starts_with(char::is_whitespace)))
+        {
+            pending_impl = !code.contains(['{', ';']);
+            if code.contains('{') {
+                parents.push((enclosing, "impl".into()));
+            }
             continue;
         }
         let mut ret = None;
-        let (mut kind, name, after) = if let Some(c) = DECL.captures(code) {
-            let kind = match c.name("kind").unwrap().as_str() {
-                "fn" | "fun" | "def" | "func" => "function",
-                "mod" | "namespace" => "module",
-                "enum class" => "enum",
-                s => s,
-            };
-            (
-                kind,
-                &code[c.name("name").unwrap().range()],
-                c.get(0).unwrap().end(),
-            )
-        } else if lang == "c"
+        let mut arrow = false;
+        let (mut kind, name, after) = if lang == "c"
             && let Some(c) = C_FN.captures(code)
         {
             if matches!(
@@ -299,14 +421,43 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 &code[c.name("name").unwrap().range()],
                 c.get(0).unwrap().end() - 1,
             )
+        } else if let Some(c) = DECL.captures(code) {
+            let token = c.name("kind").unwrap();
+            let modifier = |name| {
+                lang == "kotlin" && code[..token.start()].split_whitespace().any(|m| m == name)
+            };
+            let kind = match token.as_str() {
+                "actor" | "extension" if lang != "swift" => continue,
+                "typealias" if !matches!(lang, "kotlin" | "swift") => continue,
+                "type" if !matches!(lang, "rust" | "typescript") => continue,
+                "fn" | "fun" | "def" | "func" => "function",
+                "mod" | "namespace" => "module",
+                "enum class" => "enum",
+                "class" | "interface" if modifier("sealed") => "enum",
+                "object" if modifier("companion") => "companion",
+                "fun interface" => "interface",
+                s => s,
+            };
+            let name = if let Some(name) = c.name("name") {
+                name.as_str()
+            } else if kind == "companion" {
+                "Companion"
+            } else {
+                continue;
+            };
+            (kind, name, c.get(0).unwrap().end())
         } else if lang == "typescript"
             && let Some(c) = TS_FN.captures(code)
-            && (code.contains("=>")
-                || parents
-                    .last()
-                    .is_some_and(|(level, _)| enclosing == *level + 1))
             && !matches!(&c["name"], "if" | "while" | "switch" | "for" | "catch")
         {
+            arrow = c.name("assignment").is_some();
+            if !arrow
+                && !parents.last().is_some_and(|(level, kind)| {
+                    matches!(kind.as_str(), "class" | "interface") && enclosing == *level + 1
+                })
+            {
+                continue;
+            }
             (
                 "function",
                 &code[c.name("name").unwrap().range()],
@@ -322,7 +473,17 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             }
         } else if matches!(
             kind,
-            "struct" | "class" | "enum" | "trait" | "interface" | "protocol" | "object" | "module"
+            "struct"
+                | "class"
+                | "enum"
+                | "trait"
+                | "interface"
+                | "protocol"
+                | "object"
+                | "module"
+                | "companion"
+                | "actor"
+                | "extension"
         ) && (lang == "python" || code.contains('{'))
         {
             parents.push((
@@ -331,47 +492,53 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             ));
         }
         let parameters = if matches!(kind, "function" | "method") {
-            let sig = &masked[at + after..];
-            let end = (0..=sig.len().min(16384))
-                .rev()
-                .find(|&n| sig.is_char_boundary(n))
-                .unwrap();
-            let sig = &sig[..end];
+            let sig = signature(&masked[at + after..]);
             let Some((names, end)) = parameters(sig, lang) else {
                 continue;
             };
             skip = at + after + end;
-            let tail = sig[end..].trim_start();
+            let mut tail = sig[end..].trim_start();
+            if lang == "swift" {
+                tail = tail.strip_prefix("async").unwrap_or(tail).trim_start();
+            }
             throws = tail.starts_with("throws") || tail.starts_with("rethrows");
-            let tail = tail
+            tail = tail
                 .trim_start_matches("rethrows")
                 .trim_start_matches("throws")
                 .trim_start();
-            if let Some(t) = tail.strip_prefix("->").or_else(|| tail.strip_prefix(':')) {
-                let ty = t
-                    .split(['{', ';', '=', '\n'])
-                    .next()
-                    .unwrap()
-                    .trim()
-                    .trim_end_matches(':')
-                    .trim();
+            let ty = match lang {
+                "python" | "rust" | "swift" | "c" => tail.strip_prefix("->"),
+                _ => tail.strip_prefix(':'),
+            };
+            if let Some(t) = ty {
+                let (ty, rest) = return_type(t, lang);
+                tail = rest;
                 if !ty.is_empty() {
                     ret = Some(ty.into());
                 }
+            }
+            if arrow && !tail.starts_with("=>") {
+                continue;
             }
             names
         } else {
             vec![]
         };
-        let (docs, doc_end) = if lang == "python" {
-            docstring(text, skip.max(at + after))
+        let (docs, doc_end, body_indent) = if lang == "python" {
+            match python_body(text, &masked, skip.max(at + after), &line[..indent]) {
+                Some((start, end, prefix)) => {
+                    skip = end;
+                    (start, end, Some(prefix))
+                }
+                None => (start, start, None),
+            }
         } else {
-            None
-        }
-        .unwrap_or_else(|| (preceding(text, &masked, start, lang), start));
+            (preceding(text, &masked, start), start, None)
+        };
         out.push(Symbol {
             name: name.to_string(),
             kind: kind.to_string(),
+            annotations: attrs,
             parameters,
             return_type: ret,
             throws,
@@ -379,6 +546,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             start,
             docs,
             doc_end,
+            body_indent,
         });
         if out.len() > 4096 {
             return Err(invalid("too many declarations in one file"));
@@ -390,6 +558,77 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_function_types_keep_parameter_boundaries() {
+        let text = "pub fn apply<F: Fn(u32) -> u32>(f: F, x: u32, g: Map<A, fn(A, B) -> C>) ->\n    Result<u32, E> {}";
+        let symbols = scan(text, "rust").unwrap();
+        assert_eq!(symbols[0].parameters, ["f", "x", "g"]);
+        assert_eq!(symbols[0].return_type.as_deref(), Some("Result<u32, E>"));
+    }
+
+    #[test]
+    fn stacked_attributes_preserve_docs_and_declaration_line() {
+        let text = "/// A loan.\n@Preview(\n    name = labelFor(\")\")\n) @ui.Composable internal fun Loan() {}\nfun next() {}";
+        let symbols = scan(text, "kotlin").unwrap();
+        assert_eq!(symbols.len(), 2);
+        assert_eq!(symbols[0].annotations, ["Preview", "Composable"]);
+        assert_eq!(symbols[0].line, 4);
+        assert_eq!(&text[symbols[0].docs..symbols[0].doc_end], "/// A loan.\n");
+        assert_eq!(symbols[1].docs, text.find("fun next").unwrap());
+        assert!(symbols[1].annotations.is_empty());
+    }
+
+    #[test]
+    fn kotlin_hierarchies_and_companions_have_distinct_kinds() {
+        let text = "sealed interface State\nsealed class Loan {\n    companion object {\n        fun create() {}\n    }\n}";
+        let symbols = scan(text, "kotlin").unwrap();
+        assert_eq!(
+            symbols.iter().map(|s| s.kind.as_str()).collect::<Vec<_>>(),
+            ["enum", "enum", "companion", "method"]
+        );
+        assert_eq!(symbols[2].name, "Companion");
+    }
+
+    #[test]
+    fn declaration_keywords_are_language_specific() {
+        let aliases = "type Loan = Id\ntypealias Item = Id";
+        assert!(scan(aliases, "python").unwrap().is_empty());
+        for (lang, name) in [
+            ("rust", "Loan"),
+            ("typescript", "Loan"),
+            ("swift", "Item"),
+            ("kotlin", "Item"),
+        ] {
+            let symbols = scan(aliases, lang).unwrap();
+            assert_eq!(symbols.len(), 1);
+            assert_eq!(symbols[0].name, name);
+        }
+        let symbols = scan(
+            "actor Store {}\nextension Store {\n    func load() {}\n}",
+            "swift",
+        )
+        .unwrap();
+        assert_eq!(symbols[0].kind, "actor");
+        assert_eq!(symbols[1].kind, "extension");
+        assert_eq!(symbols[2].kind, "method");
+    }
+
+    #[test]
+    fn python_docstrings_are_first_statement_literals_only() {
+        let text = "# outer\nclass C(\n  Base,\n):\n  # class\n  @staticmethod\n  def f(n):  # signature\n    # inner\n    r'''Value.'''  # tail\n    return n\n  def g(self):\n    pass\n    \"Not documentation.\"";
+        let symbols = scan(text, "python").unwrap();
+        assert_eq!(symbols.len(), 3);
+        assert_eq!(symbols[0].docs, text.find("  @staticmethod").unwrap());
+        assert_eq!(symbols[0].docs, symbols[0].doc_end);
+        assert_eq!(symbols[0].body_indent.as_deref(), Some("  "));
+        assert_eq!(&text[symbols[1].docs..symbols[1].doc_end], "r'''Value.'''");
+        assert_eq!(symbols[1].kind, "method");
+        assert_eq!(symbols[1].return_type, None);
+        assert_eq!(symbols[2].docs, text.find("    pass").unwrap());
+        assert_eq!(symbols[2].docs, symbols[2].doc_end);
+    }
+
     #[test]
     fn signatures_and_literals() {
         for (lang, text, ty) in [

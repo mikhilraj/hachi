@@ -1,6 +1,6 @@
 //! One inventory drives discovery, argument checks and protocol negotiation.
 use super::*;
-use crate::graph::compile::path;
+use crate::graph::compile::{path, scaffold};
 
 struct Tool {
     name: &'static str,
@@ -116,11 +116,12 @@ pub(super) fn validate(name: &str, args: &Map<String, Value>) -> std::result::Re
                     .all(|(k, v)| !k.is_empty() && v.as_str().is_some_and(|s| !s.contains('\0')))
             }),
             "name" => {
+                let target = args.get("target").and_then(Value::as_str).unwrap_or("");
                 string(v)
-                    && v.as_str()
-                        .unwrap()
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    && scaffold::valid_name(v.as_str().unwrap(), target)
+                    && !(target.starts_with("kotlin-")
+                        && args.get("kind").and_then(Value::as_str) == Some("module")
+                        && v.as_str().unwrap().contains('-'))
             }
             "target" => string(v) && v.as_str().is_some_and(|t| t == t.trim()),
             _ => string(v) && choices(key).is_none_or(|list| list.contains(&v.as_str().unwrap())),
@@ -142,13 +143,20 @@ pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<
                 "substitutions"=>json!({"type":"object","additionalProperties":{"type":"string"}}),
                 "include_symbols"|"include_comments"=>json!({"type":"boolean","default":true}),
                 "template_path"|"output_dir"|"output_path"=>relative.clone(),
-                "name"=>json!({"type":"string","pattern":"^[a-zA-Z0-9_-]+$"}),
+                "name"=>json!({"type":"string","pattern":scaffold::NAME_PATTERN,"maxLength":4096}),
                 _ if choices(key).is_some()=>json!({"type":"string","enum":choices(key)}),
                 _=>json!({"type":"string","minLength":1,"maxLength":4096}),
             };
         }
-        json!({"name":t.name,"description":t.description,"annotations":local,
-            "inputSchema":{"type":"object","properties":props,"required":t.required,"additionalProperties":false}})
+        let mut schema=json!({"type":"object","properties":props,"required":t.required,"additionalProperties":false});
+        if t.name=="hachi_scaffold" {
+            schema["if"]=json!({"properties":{"target":{"pattern":"^kotlin-"}}});
+            schema["then"]=json!({"properties":{"name":{"not":{"pattern":scaffold::reserved_names(true).as_str()}}}});
+            schema["then"]["if"]=json!({"properties":{"kind":{"const":"module"}}});
+            schema["then"]["then"]=json!({"properties":{"name":{"not":{"pattern":"-"}}}});
+            schema["else"]=json!({"properties":{"name":{"not":{"pattern":scaffold::reserved_names(false).as_str()}}}});
+        }
+        json!({"name":t.name,"description":t.description,"annotations":local,"inputSchema":schema})
     }).collect()
 }
 
@@ -207,6 +215,7 @@ pub(super) fn schema(name: &str) -> Value {
             json!({"kind":s,"name":s,"parameters":strings,"return_type":nullable,"throws":{"type":"boolean"},"line":n,"schema":nullable}),
         );
         symbol["properties"]["comment"] = s.clone();
+        symbol["properties"]["annotations"] = strings.clone();
         let comment = record(json!({"line":n,"text":s}));
         props["files"] = list(record(
             json!({"path":s,"owner_target":s,"language":s,"symbols":list(symbol),"comments":list(comment),"coverage":coverage}),
@@ -235,6 +244,36 @@ pub(super) fn body(value: &Value) -> std::result::Result<ToolBody, ToolCallError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaffold_schema_matches_identifier_checks() {
+        let definitions = definitions(&Value::Null, &Value::Null, &Value::Null);
+        let schema = &definitions
+            .iter()
+            .find(|t| t["name"] == "hachi_scaffold")
+            .unwrap()["inputSchema"];
+        let pattern = |v: &Value| regex::Regex::new(v["pattern"].as_str().unwrap()).unwrap();
+        let name = pattern(&schema["properties"]["name"]);
+        let kotlin = pattern(&schema["if"]["properties"]["target"]);
+        for target in ["rust-backend", "kotlin-app"] {
+            let branch = if kotlin.is_match(target) {
+                "then"
+            } else {
+                "else"
+            };
+            let reserved = pattern(&schema[branch]["properties"]["name"]["not"]);
+            for candidate in [
+                "_", "_8", "123", "class", "type", "Mod", "Self_", "my-loan", "Borrow",
+            ] {
+                assert_eq!(
+                    name.is_match(candidate) && !reserved.is_match(candidate),
+                    scaffold::valid_name(candidate, target),
+                    "{target} {candidate}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn cancellation_suppresses_every_compiler_reply() {
         let mut server = McpServer::new(true);

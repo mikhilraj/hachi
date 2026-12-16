@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[path = "graph/bindings.rs"]
+mod bindings;
 #[path = "graph/checks.rs"]
 mod checks;
 #[path = "compile/mod.rs"]
@@ -323,6 +325,7 @@ pub(crate) struct ArchGraph {
     // A row whose rules are all out of scope is not standalone guidance.
     filtered_rows: BTreeSet<NodeIndex>,
     contract_ids: BTreeMap<String, NodeIndex>,
+    declarations: bindings::Declarations,
     // None marks a shared stem, which requires an explicit contract path.
     contract_stems: BTreeMap<String, Option<NodeIndex>>,
     contract_resources: OnceLock<BTreeMap<String, NodeIndex>>,
@@ -541,6 +544,14 @@ impl ArchGraph {
             .or_else(|| self.unique_contract_stem(name))
     }
 
+    fn ambiguous_contract_stem(&self, name: &str) -> bool {
+        !name.contains(['/', '\\'])
+            && self
+                .contract_stems
+                .get(name.strip_suffix(".toml").unwrap_or(name))
+                == Some(&None)
+    }
+
     fn unique_contract_stem(&self, stem: &str) -> Option<NodeIndex> {
         self.contract_stems.get(stem).copied().flatten()
     }
@@ -555,44 +566,43 @@ impl ArchGraph {
         let mut roots = None;
         let mut manifest = None;
         let mut product = None;
+        let mut stacks = Vec::new();
+        let mut declarations = bindings::Declarations::default();
         // Watch scope inputs before resolving bindings, including parents of
         // missing files so a newly created manifest also invalidates the graph.
-        for (root, path) in [
-            (Some(&ctx.stack), REGISTRY),
-            (ctx.app.as_ref(), "hachi.toml"),
-            (ctx.app.as_ref(), "product/product.toml"),
+        for (root, path, key) in [
+            (Some(&ctx.stack), REGISTRY, REGISTRY),
+            (ctx.app.as_ref(), "hachi.toml", "hachi.toml"),
+            (
+                ctx.app.as_ref(),
+                "product/product.toml",
+                "product/product.toml",
+            ),
+            (Some(&ctx.stack), "stack.toml", "stack/stack.toml"),
+            (ctx.app.as_ref(), "stack.toml", "stack.toml"),
         ] {
             let Some(root) = root else { continue };
             if let Some(text) = watch.read(root, path)? {
-                fingerprints.insert(path.to_owned(), Sha256::digest(&text).into());
-                let doc = toml::from_str::<toml::Value>(&text).ok();
+                fingerprints.insert(key.to_owned(), Sha256::digest(&text).into());
+                let Ok(doc) = toml::from_str::<toml::Value>(&text) else {
+                    declarations.invalid_source = Some(key);
+                    continue;
+                };
                 match path {
-                    REGISTRY => roots = doc,
-                    "hachi.toml" => manifest = doc,
-                    _ => product = doc,
+                    REGISTRY => roots = Some(doc),
+                    "hachi.toml" => manifest = Some(doc),
+                    "product/product.toml" => product = Some(doc),
+                    _ => stacks.push(doc),
                 }
             }
         }
         // Domain and layout inputs participate in the same stale-token check
         // as the contracts they qualify, including creation of a missing file.
-        for (root, path, key) in [
-            (Some(&ctx.stack), "stack.toml", "stack/stack.toml"),
-            (ctx.app.as_ref(), "stack.toml", "stack.toml"),
-            (
-                ctx.app.as_ref(),
-                "product/features/feature-scope.toml",
-                "product/features/feature-scope.toml",
-            ),
-            (
-                ctx.app.as_ref(),
-                "config/project.toml",
-                "config/project.toml",
-            ),
-        ] {
-            if let Some(root) = root
+        for path in ["product/features/feature-scope.toml", "config/project.toml"] {
+            if let Some(root) = ctx.app.as_ref()
                 && let Some(text) = watch.read(root, path)?
             {
-                fingerprints.insert(key.into(), Sha256::digest(text).into());
+                fingerprints.insert(path.into(), Sha256::digest(text).into());
             }
         }
         // An existing product scope always wins, including when malformed.
@@ -627,7 +637,7 @@ impl ArchGraph {
                 scope,
                 snapshot_id: String::new(),
                 contract_fingerprint: String::new(),
-                invalid_contracts: false,
+                invalid_contracts: declarations.invalid_source.is_some(),
                 repo_dir: ctx.resolved.repo_root.to_string_lossy().into_owned(),
                 app_prefix: repo_prefix(&ctx.resolved.repo_root, &ctx.resolved.app_root),
                 stack_prefix: repo_prefix(&repo, &stack),
@@ -638,6 +648,7 @@ impl ArchGraph {
                 checklists: BTreeMap::new(),
                 filtered_rows: BTreeSet::new(),
                 contract_ids: BTreeMap::new(),
+                declarations,
                 contract_stems: BTreeMap::new(),
                 contract_resources: OnceLock::new(),
                 inherit_cycles: 0,
@@ -733,8 +744,17 @@ impl ArchGraph {
                 }
             }
         }
-        for doc in [&manifest, &product].into_iter().flatten() {
-            builder.target_declarations(doc)?;
+        for (source, doc) in [("hachi.toml", manifest), ("product/product.toml", product)] {
+            if let Some(doc) = doc {
+                builder.target_roots(&doc)?;
+                builder.declarations(&doc, source)?;
+            }
+        }
+        if let Some(doc) = roots {
+            builder.declarations(&doc, REGISTRY)?;
+        }
+        for doc in stacks {
+            builder.declarations(&doc, "stack.toml")?;
         }
         // Infer ownership before connecting document reads to contracts.
         builder.infer_contract_owners()?;
@@ -903,7 +923,7 @@ impl Builder {
         Ok(())
     }
 
-    fn target_declarations(&mut self, doc: &toml::Value) -> Result<()> {
+    fn target_roots(&mut self, doc: &toml::Value) -> Result<()> {
         let Some(rows) = doc.get("targets").and_then(toml::Value::as_table) else {
             return Ok(());
         };
@@ -916,28 +936,6 @@ impl Builder {
             // Inactive roots still compete for ownership, but only active
             // targets can declare contract bindings.
             self.ownership(owner, name, row)?;
-            let Some(owner) = owner else { continue };
-            for field in ["produces", "consumes"] {
-                let Some(value) = row.get(field) else {
-                    continue;
-                };
-                for entry in string_entries(field, value) {
-                    let relation = if field == "produces" {
-                        Relation::Produces
-                    } else {
-                        Relation::Consumes
-                    };
-                    let contract = entry.and_then(|reference| {
-                        self.arch
-                            .contract_index(reference)
-                            .ok_or_else(|| reference.to_owned())
-                    });
-                    match contract {
-                        Ok(idx) => self.edge(owner, idx, relation, Declared)?,
-                        Err(reference) => self.unresolved(owner, name, relation, &reference)?,
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -1143,6 +1141,8 @@ impl Builder {
             if let Some(id) = declared_id {
                 if let Some(&first) = self.arch.contract_ids.get(id) {
                     self.arch.invalid_contracts = true;
+                    self.budget
+                        .insert(&mut self.arch.declarations.duplicates, id.to_owned())?;
                     self.warnings.push(
                         &mut self.budget,
                         format!(
@@ -1246,39 +1246,6 @@ impl Builder {
                 }
             }
             _ => {}
-        }
-        Ok(())
-    }
-
-    fn contract(&mut self, idx: NodeIndex, path: &str, doc: &toml::Value) -> Result<()> {
-        for row in std::iter::once(doc)
-            .chain(doc.get("contract"))
-            .chain(doc.get("metadata"))
-        {
-            for (name, producer) in [
-                ("producer", true),
-                ("producers", true),
-                ("produced_by", true),
-                ("consumer", false),
-                ("consumers", false),
-                ("consumed_by", false),
-            ] {
-                let Some(value) = row.get(name) else { continue };
-                for entry in string_entries(name, value) {
-                    let relation = if producer {
-                        Relation::Produces
-                    } else {
-                        Relation::Consumes
-                    };
-                    let owner = entry.and_then(|target| {
-                        self.target(target.trim()).ok_or_else(|| target.to_owned())
-                    });
-                    match owner {
-                        Ok(owner) => self.edge(owner, idx, relation, Declared)?,
-                        Err(target) => self.unresolved(idx, path, relation, &target)?,
-                    }
-                }
-            }
         }
         Ok(())
     }
