@@ -15988,3 +15988,328 @@ fn workflow_tiny_budget_cannot_hide_failing_checks() {
     }
     session.finish();
 }
+
+fn verify_workflow(session: &mut McpSession, repo: &Path, mut args: Value, inputs: Value) -> Value {
+    args["repo_dir"] = json!(repo);
+    let start = budgeted(&session.call("hachi_workflow_start", args));
+    let token = &start["token"];
+    let ready = budgeted(&session.call(
+        "hachi_workflow_step",
+        json!({"token":token,"event":"submit","inputs":inputs}),
+    ));
+    assert_eq!(ready["status"], "verification_required");
+    workflow_event(session, token, "verify")
+}
+
+fn completed_diff(session: &mut McpSession, repo: &Path, base: Option<&str>) -> Value {
+    let mut args = json!({"scope":"diff","workflow":"review"});
+    if let Some(base) = base {
+        args["base_ref"] = json!(base);
+    }
+    let done = verify_workflow(session, repo, args, json!({"public_api":false}));
+    assert_eq!(done["status"], "complete", "{done}");
+    done["token"].clone()
+}
+
+fn check_diff_refresh(session: &mut McpSession, repo: &Path, token: &Value) {
+    let guidance = |session: &mut McpSession| {
+        budgeted(&session.call(
+            "hachi_task_pack",
+            json!({"repo_dir":repo,"task":"routes","token":token}),
+        ))["guidance"]
+            .clone()
+    };
+    assert_eq!(guidance(session)["stale"], true);
+    let stale = workflow_event(session, token, "status");
+    assert_eq!(stale["status"], "blocked");
+    assert_eq!(stale["error_code"], "STALE_CONTRACT");
+    let fresh = workflow_event(session, token, "refresh");
+    assert_eq!(fresh["status"], "verification_required");
+    assert_eq!(fresh["blanks"][0]["value"], false);
+    assert_eq!(
+        workflow_event(session, token, "verify")["status"],
+        "complete"
+    );
+    assert_eq!(guidance(session)["stale"], false);
+}
+
+#[test]
+fn workflow_diff_detects_repeated_edits_and_index_only_changes() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    review_revision(repo, None);
+    let mut session = McpSession::spawn(|_| {});
+    let path = "rust-backend/src/lib.rs";
+    write_file(&repo.join(path), "one");
+    let token = completed_diff(&mut session, repo, None);
+    write_file(&repo.join(path), "two");
+    check_diff_refresh(&mut session, repo, &token);
+
+    run_git(repo, &["add", path]);
+    fs::remove_file(repo.join(path)).unwrap();
+    let token = completed_diff(&mut session, repo, None);
+    write_file(&repo.join(path), "new");
+    run_git(repo, &["add", path]);
+    fs::remove_file(repo.join(path)).unwrap();
+    check_diff_refresh(&mut session, repo, &token);
+
+    let untracked = repo.join("rust-backend/src/new.rs");
+    write_file(&untracked, "one");
+    let token = completed_diff(&mut session, repo, None);
+    write_file(&untracked, "two");
+    check_diff_refresh(&mut session, repo, &token);
+    session.finish();
+}
+
+#[test]
+fn workflow_diff_tracks_successive_commits_and_moving_base_with_identical_paths() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    init_review_repo(repo);
+    let base = review_revision(repo, None);
+    run_git(repo, &["branch", "baseline", &base]);
+    let path = repo.join("rust-backend/src/lib.rs");
+    write_file(&path, "one");
+    let first = review_revision(repo, Some(&base));
+    let mut session = McpSession::spawn(|_| {});
+    let token = completed_diff(&mut session, repo, Some("baseline"));
+    write_file(&path, "two");
+    let second = review_revision(repo, Some(&first));
+    check_diff_refresh(&mut session, repo, &token);
+    // A new commit can have exactly the same tree.
+    review_revision(repo, Some(&second));
+    check_diff_refresh(&mut session, repo, &token);
+    run_git(repo, &["branch", "-f", "baseline", &first]);
+    check_diff_refresh(&mut session, repo, &token);
+    write_file(&path, "new local edit");
+    check_diff_refresh(&mut session, repo, &token);
+    session.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn workflow_diff_does_not_read_through_symlinks() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let other = TempDir::new("outside");
+    let outside = other.path().join("lib.rs");
+    write_file(&outside, "one");
+    init_review_repo(repo);
+    review_revision(repo, None);
+    let dir = repo.join("rust-backend/src");
+    fs::remove_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(other.path(), &dir).unwrap();
+    let mut session = McpSession::spawn(|_| {});
+    let token = completed_diff(&mut session, repo, None);
+    write_file(&outside, "two");
+    assert_eq!(
+        workflow_event(&mut session, &token, "status")["status"],
+        "complete"
+    );
+    session.finish();
+}
+
+#[test]
+fn workflow_start_rejects_incompatible_scope_arguments() {
+    let tmp = workflow_repo();
+    let mut session = McpSession::spawn(|_| {});
+    let path = "rust-backend/src/lib.rs";
+    for mut args in [
+        json!({"scope":"repository","target":"rust-backend"}),
+        json!({"scope":"repository","module":"loans"}),
+        json!({"scope":"repository","artifact_path":path}),
+        json!({"scope":"repository","base_ref":"HEAD"}),
+        json!({"scope":"target"}),
+        json!({"scope":"target","target":"rust-backend","module":"loans"}),
+        json!({"scope":"target","target":"rust-backend","artifact_path":path}),
+        json!({"scope":"module","module":"loans"}),
+        json!({"scope":"module","target":"rust-backend"}),
+        json!({"scope":"module","target":"rust-backend","module":"loans","artifact_path":path}),
+        json!({"scope":"artifact"}),
+        json!({"scope":"artifact","artifact_path":path,"target":"rust-backend"}),
+        json!({"scope":"artifact","artifact_path":path,"module":"loans"}),
+        json!({"scope":"diff","module":"loans"}),
+        json!({"scope":"diff","artifact_path":path}),
+    ] {
+        args["workflow"] = json!("review");
+        args["repo_dir"] = json!(tmp.path());
+        let response = session.call("hachi_workflow_start", args.clone());
+        assert_eq!(response["error"]["code"], -32602, "{args} {response}");
+    }
+    let diff = budgeted(&session.call(
+        "hachi_workflow_start",
+        json!({"repo_dir":tmp.path(),"workflow":"review","scope":"diff","target":"rust-backend"}),
+    ));
+    assert_eq!(diff["status"], "input_required");
+    session.finish();
+}
+
+#[test]
+fn workflow_repository_checks_bindings_on_every_active_target() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let config = repo.join(".code-generation-config");
+    write_file(
+        &config.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.rust-backend]\nstatus='active'\n[targets.swift-app]\nstatus='active'",
+    );
+    write_file(
+        &config.join("product/product.toml"),
+        "[targets]\nactive=['rust-backend','swift-app']\n[targets.swift-app]\nconsumes=['missing']",
+    );
+    let mut session = McpSession::spawn(|_| {});
+    for (args, expected) in [
+        (
+            json!({"scope":"target","target":"rust-backend","workflow":"review"}),
+            "complete",
+        ),
+        (json!({"scope":"repository","workflow":"review"}), "failed"),
+    ] {
+        let result = verify_workflow(&mut session, repo, args, json!({"public_api":false}));
+        assert_eq!(result["status"], expected, "{result}");
+    }
+    session.finish();
+}
+
+#[test]
+fn workflow_module_checks_uniqueness_across_the_target() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut product = String::from("[targets]\nactive=['rust-backend']\n");
+    for name in ["loans", "payments", "payments"] {
+        product.push_str(&format!(
+            "[[modules]]\nname='{name}'\ntarget='rust-backend'\n"
+        ));
+    }
+    write_file(
+        &repo.join(".code-generation-config/product/product.toml"),
+        &product,
+    );
+    let mut session = McpSession::spawn(|_| {});
+    let result = verify_workflow(
+        &mut session,
+        repo,
+        json!({"scope":"module","target":"rust-backend","module":"loans","workflow":"scaffold"}),
+        json!({"layout":"stub"}),
+    );
+    assert_eq!(result["status"], "failed", "{result}");
+    for (id, expected) in [("scope", "satisfied"), ("architecture", "failed")] {
+        assert!(
+            result["obligations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["id"] == id && o["status"] == expected)
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn workflow_prompt_request_metadata_across_protocol_revisions() {
+    for version in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
+        let mut session = McpSession::spawn_uninitialized(|_| {});
+        let frame = |method: &str, params: Value| json!({"jsonrpc":"2.0","id":0,"method":method,"params":params});
+        session.request(frame("initialize", init_params(version)));
+        for (method, mut params) in [
+            ("prompts/list", json!({})),
+            (
+                "prompts/get",
+                json!({"name":"hachi_add_module","arguments":{"target":"rust-backend","module":"loans"}}),
+            ),
+        ] {
+            let plain = session.request(frame(method, params.clone()));
+            assert!(plain["result"].is_object());
+            params["_meta"] = json!({"progressToken":"p1"});
+            let response = session.request(frame(method, params.clone()));
+            assert_eq!(response["result"], plain["result"]);
+            for invalid in [Value::Null, json!("p1"), json!([])] {
+                params["_meta"] = invalid;
+                assert_eq!(
+                    session.request(frame(method, params.clone()))["error"]["code"],
+                    -32602
+                );
+            }
+        }
+        for (method, mut params) in [
+            ("prompts/list", json!({"cursor":"bad"})),
+            ("prompts/list", json!({"extra":true})),
+            ("prompts/get", json!({"name":"unknown"})),
+            (
+                "prompts/get",
+                json!({"name":"hachi_model_product","extra":true}),
+            ),
+            ("prompts/get", json!({"name":"hachi_add_module"})),
+            (
+                "prompts/get",
+                json!({"name":"hachi_model_product","arguments":{"_meta":"p1"}}),
+            ),
+        ] {
+            params["_meta"] = json!({"progressToken":"p1"});
+            assert_eq!(
+                session.request(frame(method, params))["error"]["code"],
+                -32602
+            );
+        }
+        session.finish();
+    }
+}
+
+#[test]
+fn workflow_nested_guidance_starts_at_the_discovered_root() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let nested = repo.join("rust-backend/src");
+    let mut session = McpSession::spawn(|_| {});
+    for (name, args) in [
+        (
+            "hachi_task_pack",
+            json!({"repo_dir":nested,"task":"routes","guide":true}),
+        ),
+        ("hachi_list_rules", json!({"repo_path":nested,"guide":true})),
+    ] {
+        let result = tool_payload(&session.call(name, args));
+        let next = &result["guidance"]["next_step"];
+        assert_eq!(
+            next["arguments"]["repo_dir"],
+            json!(fs::canonicalize(repo).unwrap())
+        );
+        let started =
+            budgeted(&session.call(next["tool"].as_str().unwrap(), next["arguments"].clone()));
+        assert_eq!(started["status"], "input_required");
+    }
+    session.finish();
+}
+
+#[test]
+fn workflow_status_preserves_fresh_completion_until_evidence_changes() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|_| {});
+    let done = verify_workflow(
+        &mut session,
+        repo,
+        json!({"scope":"artifact","workflow":"review","artifact_path":"rust-backend/src/lib.rs"}),
+        json!({"public_api":false}),
+    );
+    assert_eq!(done["status"], "complete");
+    let token = &done["token"];
+    for _ in 0..2 {
+        assert_eq!(workflow_event(&mut session, token, "status"), done);
+    }
+    write_file(&repo.join("rust-backend/src/lib.rs"), "changed");
+    assert_eq!(
+        workflow_event(&mut session, token, "status")["status"],
+        "blocked"
+    );
+    assert_eq!(
+        workflow_event(&mut session, token, "refresh")["status"],
+        "verification_required"
+    );
+    assert_eq!(
+        workflow_event(&mut session, token, "status")["status"],
+        "verification_required"
+    );
+    session.finish();
+}

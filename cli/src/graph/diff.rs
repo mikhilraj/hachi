@@ -4,6 +4,8 @@ use crate::proc;
 use serde_json::json;
 use std::process::Command;
 
+const RESOLVE_HEAD: &[&str] = &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
+
 fn git(repo: &Path, args: &[&str], filters: &BTreeSet<String>) -> Result<String> {
     let mut cmd = Command::new("git");
     proc::clear_git_repo_env(&mut cmd);
@@ -39,8 +41,8 @@ fn git(repo: &Path, args: &[&str], filters: &BTreeSet<String>) -> Result<String>
     if out.timed_out {
         return Err(HachiError::Git("diff review timed out".into()));
     }
-    if args[0] == "config" && out.status.code() == Some(1) {
-        return Ok(String::new()); // No matching filter names.
+    if out.status.code() == Some(1) && (args[0] == "config" || args == RESOLVE_HEAD) {
+        return Ok(String::new()); // No matching filter names or an unborn HEAD.
     }
     if !out.status.success() {
         return Err(HachiError::Git(
@@ -199,7 +201,7 @@ pub(crate) fn validate_base(base: Option<&str>) -> Result<()> {
 
 fn change_list(
     repo: &Path,
-    base: Option<&str>,
+    comparison: Option<(&str, &str)>,
     untracked: bool,
 ) -> Result<(String, String, BTreeSet<String>)> {
     let empty = BTreeSet::new();
@@ -221,7 +223,7 @@ fn change_list(
         .split_terminator('\0')
         .filter_map(|s| s.rsplit_once('.').map(|(name, _)| name.to_owned()))
         .collect::<BTreeSet<_>>();
-    let data = if let Some(name) = base {
+    let data = if let Some((base, head)) = comparison {
         git(
             repo,
             &[
@@ -233,7 +235,7 @@ fn change_list(
                 "--no-textconv",
                 "--find-renames",
                 "--ignore-submodules=dirty",
-                &format!("{name}...HEAD"),
+                &format!("{base}...{head}"),
                 "--",
                 ".",
             ],
@@ -258,28 +260,120 @@ fn change_list(
     Ok((prefix.into(), data, filters))
 }
 
+// Git paths are literal, slash-delimited names. Inspect each entry through
+// its parent handle, including when a deleted parent is now a symlink.
+fn hash_live_path(root: &Dir, path: &str, digest: &mut Sha256) -> Result<()> {
+    let mut dir = root.try_clone()?;
+    let mut parts = path.trim_end_matches('/').split('/').peekable();
+    while let Some(name) = parts.next() {
+        check_cancelled()?;
+        match dir.kind(name)? {
+            Some(EntryKind::Dir) if parts.peek().is_some() => {
+                if let Some(child) = dir.open_dir(name)? {
+                    dir = child;
+                    continue;
+                }
+                digest.update(b"missing");
+            }
+            Some(EntryKind::File) if parts.peek().is_none() => {
+                let (file, len) = dir
+                    .open_file(name)?
+                    .ok_or_else(|| HachiError::Git("file changed during inspection".into()))?;
+                digest.update(b"file");
+                digest.update(checks::file_digest(file, len, &dir.path().join(name))?);
+            }
+            Some(EntryKind::Symlink) => digest.update(b"symlink"),
+            Some(EntryKind::Dir) => digest.update(b"directory"),
+            Some(EntryKind::Other) => digest.update(b"special"),
+            _ => digest.update(b"missing"),
+        }
+        break;
+    }
+    Ok(())
+}
+
+// The index can change independently of both HEAD and the working file.
+// Request full object IDs for just the reviewed paths, in bounded batches.
+fn hash_index(
+    repo: &Path,
+    paths: &BTreeSet<&str>,
+    filters: &BTreeSet<String>,
+    digest: &mut Sha256,
+) -> Result<()> {
+    let command = ["--literal-pathspecs", "ls-files", "--stage", "-z", "--"];
+    let mut args = command.to_vec();
+    let mut bytes = 0;
+    for path in paths {
+        if bytes + path.len() > 16384 && bytes > 0 {
+            digest.update(git(repo, &args, filters)?);
+            args.truncate(command.len());
+            bytes = 0;
+        }
+        args.push(path);
+        bytes += path.len() + 1;
+    }
+    if bytes > 0 {
+        digest.update(git(repo, &args, filters)?);
+    }
+    Ok(())
+}
+
 // Check the entire change list before any wire limits or ranking are applied.
 pub(super) fn inspect(
     arch: &ArchGraph,
-    repo: &Path,
+    root: &Dir,
     base: Option<&str>,
 ) -> Result<(usize, bool, [u8; 32])> {
-    let (prefix, data, _) = change_list(repo, base, true)?;
+    let repo = root.path();
+    let empty = BTreeSet::new();
+    let head = git(repo, RESOLVE_HEAD, &empty)?;
+    if base.is_some() && head.is_empty() {
+        return Err(HachiError::Git("cannot compare an unborn HEAD".into()));
+    }
+    let base_oid = match base {
+        Some(name) => git(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{name}^{{commit}}"),
+            ],
+            &empty,
+        )?,
+        None => String::new(),
+    };
+    let comparison = base.map(|_| (base_oid.trim(), head.trim()));
+    let (prefix, data, filters) = change_list(repo, comparison, true)?;
     let changes = parse(&data, &prefix, base.is_some())?;
+    let mut digest = Sha256::new();
+    digest.update(head);
+    digest.update([0]);
+    digest.update(base_oid);
+    digest.update([0]);
+    digest.update(Sha256::digest(&data));
+    let mut tracked = BTreeSet::new();
     let mut review = review::Review::default();
     let mut clean = true;
     for change in &changes {
         check_cancelled()?;
         clean &= !matches!(change.status, "AA" | "DD") && !change.status.contains('U');
+        hash_live_path(root, change.path, &mut digest)?;
+        if change.status != "??" {
+            tracked.insert(change.path);
+        }
         review.add(arch, change.path, change.status.contains('D'));
         if let Some(old) = change.old_path {
+            hash_live_path(root, old, &mut digest)?;
+            tracked.insert(old);
             review.add(arch, old, change.status.contains('R'));
         }
     }
+    hash_index(repo, &tracked, &filters, &mut digest)?;
     Ok((
         changes.len(),
         clean && !review.has_errors(arch),
-        Sha256::digest(data).into(),
+        digest.finalize().into(),
     ))
 }
 
@@ -293,7 +387,8 @@ impl GraphCache {
     ) -> Result<String> {
         validate_base(base)?;
         let root = Dir::open(repo)?;
-        let (prefix, data, filters) = change_list(repo, base, untracked)?;
+        let (prefix, data, filters) =
+            change_list(repo, base.map(|name| (name, "HEAD")), untracked)?;
         let changes = parse(&data, &prefix, base.is_some())?;
         let resolved = Self::resolve(repo)?;
         let arch = self.load(&resolved)?.0;

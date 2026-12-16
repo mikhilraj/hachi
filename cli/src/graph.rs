@@ -67,6 +67,21 @@ pub(crate) struct GraphCache {
 
 const MAX_SNAPSHOTS: usize = 8;
 
+// Task packs and ordinary queries discover a root, while workflow starts
+// interpret repo_dir literally. Preserve the caller's spelling at the root.
+pub(crate) fn guidance_root(repo: &Path, allow_example: bool) -> Result<PathBuf> {
+    if allow_example && library_example(repo)?.is_some() {
+        return Ok(repo.to_owned());
+    }
+    let root = discover_repo_root(repo)?;
+    if let Ok(dir) = Dir::open(repo)
+        && dir.is_same_dir(&Dir::open(&root)?)?
+    {
+        return Ok(repo.to_owned());
+    }
+    Ok(root)
+}
+
 #[derive(Debug)]
 struct Cached {
     repo: PathBuf,

@@ -102,14 +102,17 @@ impl Prompt {
 }
 
 pub(super) fn answer(id: Value, method: &str, params: &Map<String, Value>) -> Value {
-    if method == "prompts/list" && params.is_empty() {
+    if params.get("_meta").is_some_and(|meta| !meta.is_object()) {
+        return jsonrpc_error(id, -32602, "request _meta must be an object");
+    }
+    if method == "prompts/list" && params.keys().all(|k| k == "_meta") {
         let prompts: Vec<_> = PROMPTS.iter().map(Prompt::definition).collect();
         return jsonrpc_ok(id, json!({"prompts":prompts}));
     }
     if method == "prompts/get"
         && params
             .keys()
-            .all(|k| matches!(k.as_str(), "name" | "arguments"))
+            .all(|k| matches!(k.as_str(), "name" | "arguments" | "_meta"))
         && let Some(name) = params.get("name").and_then(Value::as_str)
         && let Some(prompt) = PROMPTS.iter().find(|p| p.name == name)
         && let Ok(args) = extract_object_params(params.get("arguments"))

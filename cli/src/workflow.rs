@@ -92,15 +92,22 @@ impl Store {
         if matches!(scope, "target" | "module") && target.is_none() {
             return Err(invalid("target is required for this scope"));
         }
-        if (scope == "module") != module.is_some()
-            || module.is_some_and(|m| {
-                crate::dir::component_problem(m).is_some() || m.contains(char::is_control)
-            })
-        {
-            return Err(invalid("module scope requires a plain module name"));
+        if matches!(scope, "repository" | "artifact") && target.is_some() {
+            return Err(invalid("target is not allowed for this scope"));
+        }
+        if scope != "diff" && base.is_some() {
+            return Err(invalid("base_ref is only allowed for diff scope"));
+        }
+        if (scope == "module") != module.is_some() {
+            return Err(invalid("module is required only for module scope"));
+        }
+        if module.is_some_and(|m| {
+            crate::dir::component_problem(m).is_some() || m.contains(char::is_control)
+        }) {
+            return Err(invalid("module must be a plain module name"));
         }
         if (scope == "artifact") != artifact.is_some() {
-            return Err(invalid("artifact scope requires artifact_path"));
+            return Err(invalid("artifact_path is required only for artifact scope"));
         }
         let artifact = artifact
             .map(graph::relative)
@@ -192,7 +199,8 @@ struct Evidence {
 
 impl Spec {
     fn read(&self, graphs: &GraphCache) -> Result<Evidence> {
-        if Dir::open(&self.repo)?.identity()? != self.identity {
+        let root = Dir::open(&self.repo)?;
+        if root.identity()? != self.identity {
             return Err(HachiError::PathEscape("repository replaced".into()));
         }
         let arch = graphs.snapshot(&self.repo)?;
@@ -200,7 +208,11 @@ impl Spec {
             .target
             .as_ref()
             .is_none_or(|t| arch.active_targets().contains(t));
-        let report = arch.inspect_scope(self.target.as_deref(), self.module.as_deref())?;
+        let target = match self.scope {
+            "target" | "module" | "diff" => self.target.as_deref(),
+            _ => None,
+        };
+        let report = arch.inspect_scope(target, self.module.as_deref())?;
         let mut live = Evidence {
             snapshot: arch.snapshot_id.clone(),
             fingerprint: arch.contract_fingerprint.clone(),
@@ -216,7 +228,7 @@ impl Spec {
             live.scope_ok &= ok;
         }
         if self.scope == "diff" {
-            match arch.inspect_diff(&self.repo, self.base.as_deref()) {
+            match arch.inspect_diff(&root, self.base.as_deref()) {
                 Ok((count, ok, digest)) => {
                     live.changes = Some(count);
                     live.file_digest = Some(digest);
@@ -596,9 +608,15 @@ impl McpServer {
         let repo = string(args, key)?
             .filter(|s| Path::new(s).is_absolute())
             .ok_or_else(|| invalid("absolute repository path required"))?;
+        let repo = if !graph || name == "hachi_task_pack" {
+            graph::guidance_root(Path::new(repo), name != "hachi_run_gates")
+                .map_err(ToolCallError::ToolError)?
+        } else {
+            PathBuf::from(repo)
+        };
         let handle = token.map(|t| self.workflows.lookup(t)).transpose()?;
         if let Some(handle) = &handle {
-            let identity = Dir::open(Path::new(repo))
+            let identity = Dir::open(&repo)
                 .and_then(|d| d.identity())
                 .map_err(|_| invalid("invalid repository"))?;
             if handle
@@ -670,14 +688,16 @@ pub(super) fn definitions(repo: &Value, bytes: &Value, path: &Value) -> [Value; 
     let annotations = json!({"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false});
     let string = json!({"type":"string","minLength":1});
     [
-        json!({"name":"hachi_workflow_start","description":"Start a local, in-memory guided workflow. repo_dir defaults to the server working directory. Module scope needs target and module. Artifact scope needs artifact_path.",
+        json!({"name":"hachi_workflow_start","description":"Start a local, in-memory guided workflow. repo_dir defaults to the server working directory. Repository scope checks all active targets. Target and module scopes require target. Only module scope takes module. Artifact scope requires artifact_path and rejects target. Diff scope accepts an optional target.",
         "annotations":annotations,"inputSchema":{"type":"object","additionalProperties":false,"required":["workflow","scope"],
             "properties":{"workflow":{"type":"string","enum":WORKFLOWS},"scope":{"type":"string","enum":SCOPES},
             "target":string,"module":string,"artifact_path":path,"base_ref":string,"goal":{"type":"string","minLength":1,"maxLength":1024,"description":"Data only, up to 1024 UTF-8 bytes."},"repo_dir":repo,"max_bytes":bytes},
             "allOf":[
                 {"if":{"properties":{"scope":{"enum":["target","module"]}}},"then":{"required":["target"]}},
-                {"if":{"properties":{"scope":{"const":"module"}}},"then":{"required":["module"]}},
-                {"if":{"properties":{"scope":{"const":"artifact"}}},"then":{"required":["artifact_path"]}}
+                {"if":{"properties":{"scope":{"enum":["repository","artifact"]}}},"then":{"not":{"required":["target"]}}},
+                {"if":{"properties":{"scope":{"const":"diff"}}},"else":{"not":{"required":["base_ref"]}}},
+                {"if":{"properties":{"scope":{"const":"module"}}},"then":{"required":["module"]},"else":{"not":{"required":["module"]}}},
+                {"if":{"properties":{"scope":{"const":"artifact"}}},"then":{"required":["artifact_path"]},"else":{"not":{"required":["artifact_path"]}}}
             ]
         }}),
         json!({"name":"hachi_workflow_step","description":"Inspect, submit typed answers, verify live checks, refresh stale evidence or read status. Only verify can complete a workflow.",

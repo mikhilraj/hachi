@@ -189,9 +189,17 @@ The `hachi.agent/v1` envelope contains `token`, `workflow`, `scope`, `snapshot_i
 | `documentation` | `audience` string array | Applicable comment templates or checklist rows exist |
 | `review` | `public_api` boolean | Contract index and active target bindings resolve |
 
-Use `repository` for all active targets, `target` for one active target, or `module` for a declared module on that target. Verification of `artifact` checks a nonempty, contained `artifact_path`. Verification of `diff` checks Git changes for conflicts and mechanical review errors, optionally against `base_ref`. Omitted `repo_dir` defaults to the server working directory.
+Choose a scope and supply only its listed selection arguments. If omitted, `repo_dir` defaults to the server working directory.
 
-Use `inspect` to gather evidence and `status` to check progress. Only `verify` can return `complete`. Answer `UNRESOLVED_BLANKS` with `submit`, fix `VERIFICATION_FAILED` findings in the repository, and use `refresh` after `STALE_CONTRACT` to rebind the snapshot and keep applicable answers. Completion covers the listed checks. Run project gates and assess semantic correctness separately.
+| Scope | Selection arguments | Verification |
+|---|---|---|
+| `repository` | None | Checks all active targets |
+| `target` | Required `target` | Checks one active target |
+| `module` | Required `target` and `module` | Checks that the module exists on the target. Scaffold checks name uniqueness across that entire target. |
+| `artifact` | Required `artifact_path` only | Reviews a nonempty file inside the repository |
+| `diff` | Optional `target` and `base_ref` | Checks the full Git diff for conflicts and mechanical review errors. A target limits the architecture checks. |
+
+Use `inspect` to gather evidence and `status` to check progress. Only a successful `verify` can transition a workflow into `complete`. Subsequent `status` calls report `complete` while the session remains fresh. Answer `UNRESOLVED_BLANKS` with `submit`, fix `VERIFICATION_FAILED` findings in the repository, and use `refresh` after `STALE_CONTRACT` to rebind the snapshot and keep applicable answers. Completion covers the listed checks. Run project gates and assess semantic correctness separately.
 
 Discover four prompts with `prompts/list` and fetch one with `prompts/get`. Each accepts an optional `repo_dir`. Use `hachi_model_product` with an optional goal, `hachi_implement_feature` with a feature and optional target, `hachi_add_module` with a module and target, or `hachi_review_changes` with an optional base ref.
 

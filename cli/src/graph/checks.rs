@@ -45,12 +45,15 @@ impl ArchGraph {
         };
         let mut modules = BTreeSet::new();
         for row in &self.scope.modules {
-            if target.is_none_or(|t| t == row.target) && module.is_none_or(|m| m == row.name) {
-                report.module_found = true;
-                report.modules_ok &=
-                    !row.name.trim().is_empty() && modules.insert((&row.target, &row.name));
+            if target.is_none_or(|t| t == row.target) {
+                report.modules_ok &= !row.name.trim().is_empty()
+                    && modules.insert((row.target.as_str(), row.name.as_str()));
             }
         }
+        report.module_found = match (target, module) {
+            (Some(target), Some(name)) => modules.contains(&(target, name)),
+            _ => !modules.is_empty(),
+        };
         for i in self.graph.node_indices() {
             let node = &self.graph[i];
             match node.kind {
@@ -83,7 +86,7 @@ impl ArchGraph {
 
     pub(crate) fn inspect_diff(
         &self,
-        repo: &Path,
+        repo: &Dir,
         base: Option<&str>,
     ) -> Result<(usize, bool, [u8; 32])> {
         diff::inspect(self, repo, base)
@@ -103,7 +106,7 @@ impl ArchGraph {
         }
         let parts = path_components(&path);
         let (file, parents) = parts.split_last().unwrap();
-        let Some((mut file, len)) = root
+        let Some((file, len)) = root
             .walk(parents)?
             .map(|d| d.open_file(file))
             .transpose()?
@@ -111,31 +114,35 @@ impl ArchGraph {
         else {
             return Ok((None, false));
         };
-        let mut digest = Sha256::new();
-        let mut buffer = [0; 16384];
-        let mut size = 0;
-        loop {
-            check_cancelled()?;
-            let n = file
-                .read(&mut buffer)
-                .map_err(|e| HachiError::io(repo.join(&path), e))?;
-            if n == 0 {
-                break;
-            }
-            size += n as u64;
-            if size > len {
-                break;
-            }
-            digest.update(&buffer[..n]);
-        }
-        if size != len {
-            return Err(HachiError::InvalidArgument(
-                "artifact changed during inspection".into(),
-            ));
-        }
         Ok((
-            Some(digest.finalize().into()),
+            Some(file_digest(file, len, &repo.join(&path))?),
             len > 0 && !review.has_errors(self),
         ))
     }
+}
+
+pub(super) fn file_digest(mut file: File, len: u64, path: &Path) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 16384];
+    let mut size = 0;
+    loop {
+        check_cancelled()?;
+        let n = file
+            .read(&mut buffer)
+            .map_err(|e| HachiError::io(path, e))?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > len {
+            break;
+        }
+        digest.update(&buffer[..n]);
+    }
+    if size != len {
+        return Err(HachiError::InvalidArgument(
+            "file changed during inspection".into(),
+        ));
+    }
+    Ok(digest.finalize().into())
 }
