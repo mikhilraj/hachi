@@ -496,6 +496,10 @@ pub enum ShellError {
 
 /*
 Purpose: The core's availability and the shell's compiled ABI version, as core_status reports them.
+The diagnostics view can ask for this snapshot even when startup refused the linked library. The
+availability flag records whether the installed port accepts the compatibility check. The
+accompanying number tells the user which ABI the shell expects, so it remains useful when no live
+core can answer operations.
 
 Responsibilities:
 - Report availability
@@ -506,23 +510,29 @@ Collaborators:
 - AppState constructs the snapshot
 - CorePort supplies compatibility
 - CoreStatusPayload carries the result
+- The core_status command converts the snapshot for the diagnostics view
 
 Invariants:
 - Availability reflects compatibility
 - The version is the compiled expectation
 - No live handle leaves the application
+- A refused library still yields a status value
 
-Thread Safety: Each caller receives a copy of both scalar fields. Sharing the snapshot requires
-no lock or borrow of application state.
+Thread Safety: Each caller receives a copy of both scalar fields. Sharing the snapshot
+requires no lock or borrow of application state. A later command can query the port again
+without affecting an earlier result.
 
 Error Handling: A failed compatibility check yields available set to false. The expected version
-remains available to diagnostics.
+remains available to diagnostics. Callers can display that number without having to recover it from
+the error returned by a failed handshake.
 
-Performance Considerations: Two scalar values capture the result without allocating a message or
-calling an operational core verb.
+Performance Considerations: Two scalar values capture the result without allocating
+a message or calling an operational core verb. The check reads the installed port
+and needs no local database query.
 
-Platform Support: Windows and Linux report the same fields regardless of how the native library
-is packaged.
+Platform Support:
+- Windows reports the ABI expected by the packaged shell
+- Linux exposes the same status fields through the diagnostics command
 
 Examples:
 - A compatible port reports true
@@ -548,6 +558,9 @@ pub struct CoreStatus {
 
 /*
 Purpose: The shell-owned settings the settings page reads and saves; the OS is the source of truth.
+The launch_at_login flag describes the current user's autostart entry. The application asks its
+Startup port to enable or disable that entry and then reads the resulting state back. The settings
+page can use the returned value to display what the platform actually reports after the change.
 
 Responsibilities:
 - Represent the login preference
@@ -558,23 +571,29 @@ Collaborators:
 - AppState reads and saves settings
 - Startup manages the entry
 - SettingsResponse exposes the result
+- SetSettingsRequest supplies the requested launch preference
 
 Invariants:
 - False requests disablement
 - The OS owns the saved value
 - Saving reads the setting back
+- Reading settings never creates an autostart entry
 
 Thread Safety: Each command owns a copy of the preference. Concurrent requests observe the
-setting reported by the platform at read time.
+setting reported by the platform at read time. A returned copy remains unchanged if a
+later request disables the entry.
 
 Error Handling: Application methods propagate platform errors. A failed read cannot be
-interpreted as a disabled login entry.
+interpreted as a disabled login entry. The save operation also propagates a failed read after
+the platform has accepted a change.
 
-Performance Considerations: The value contains one flag. The platform calls to change and read
-the setting dominate the cost.
+Performance Considerations: The value contains one flag. The platform calls to
+change and read the setting dominate the cost. Copying the response requires no
+allocation or additional platform lookup.
 
-Platform Support: Windows and Linux select their own Startup implementations behind the shared
-application port.
+Platform Support:
+- Windows checks the packaged startup task or the user’s Startup shortcut
+- Linux checks the per-user autostart desktop file
 
 Examples:
 - Enabling requests a login entry
@@ -623,13 +642,15 @@ Invariants:
 - Constructed once in production by composition_root::run() via AppState::new(...)
 - Every field is private and Send + Sync; no lock is held across an await
 - Holds no CoreHandle, no SingleInstanceGuard, no tauri handle and no serde derive
+- A notice must pass validation before the notifier receives it
 
-Thread Safety: AppState is Send + Sync; every field is an Arc to a Send + Sync port, the
-immutable Paths value or the immutable app version.
+Thread Safety: Commands share AppState through the runtime. Each service sits behind an Arc to a
+Send + Sync port. The resolved paths and packaged version stay immutable while concurrent calls
+borrow the ports they need.
 
-Error Handling: Core, tray and platform failures reach commands through ShellError. A
-compatibility refusal prevents hello from succeeding while core_status still reports
-availability and the ABI version expected by the shell.
+Error Handling: Core, tray and platform failures reach commands through ShellError. A compatibility
+refusal prevents hello from succeeding while core_status still reports availability and the ABI
+version expected by the shell. Settings reads can still report the platform preference.
 
 Performance Considerations: The composition root injects shared ports once. Commands borrow the
 same state for each call without reopening the keyring, selecting platform adapters or

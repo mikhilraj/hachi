@@ -428,9 +428,8 @@ Business Implications:
 - A stale UI never misreads a changed payload: it sees the mismatch on hello and on every event
 - The contract test can assert one versioned envelope shape for hello and every event
 
-Serde Shape:
-{"v":1,"data":{"ipc_version":1,"app_version":"1.0.0","abi_version":2}}; an absent Option is null or
-omitted per type and tested.
+Serde Shape: The JSON object pairs a numeric v with a data field. Serde encodes the contained value
+directly, so a hello response exposes its three version fields inside data.
 
 Responsibilities:
 - Stamp the current IPC version
@@ -457,11 +456,13 @@ Performance Considerations: Construction moves the payload and adds one integer.
 needs no intermediate map or second encoded payload.
 
 IPC Contract:
-Envelope<T> { v, data } for every event and the hello handshake; bare {Command}Response for
-operational commands; the UI compares v on mount and on every event.
+- Every event and the hello response use the same outer fields
+- The UI checks v on mount and on each subsequent event
+- Operational commands return their response directly or return unit
 
 Examples:
-{"v":1,"data":{"operation-completed":{"correlation_id":"c-1","outcome":{"ok":true}}}}
+- {"v":1,"data":{"ipc_version":1,"app_version":"1.0.0","abi_version":2}}
+- {"v":1,"data":{"operation-completed":{"correlation_id":"c-1","outcome":{"ok":true}}}}
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -516,10 +517,10 @@ impl<T> Envelope<T> {
 }
 
 /*
-Purpose: LoanListRequest is the request of the list_loans command. validate() checks the declared
-version and the page bound only: a declared v other than DESKTOP_IPC_VERSION is
-IPC_VERSION_MISMATCH, and a zero limit and a limit above MAX_PAGE_SIZE are rejected with the field
-name, never with a policy decision.
+Purpose: LoanListRequest tells list_loans how many rows the UI wants to display. The handler
+checks the optional version before inspecting the page size. A version mismatch produces
+IPC_VERSION_MISMATCH. A zero limit or a value above MAX_PAGE_SIZE fails validation with the
+field name. The adapter passes the accepted limit to the local task listing.
 
 Fields:
 - limit: the page size the UI asks for, 1..=MAX_PAGE_SIZE
@@ -617,9 +618,10 @@ impl LoanListRequest {
 }
 
 /*
-Purpose: LoanListResponse is the response of the list_loans command. It carries one page of loan
-summaries and the correlation id the adapter minted for this read, so the UI can match a later event
-to the call that caused it.
+Purpose: LoanListResponse carries a page of summaries in the order returned by the local
+store. The adapter assigns a correlation id to this read before it asks the core for any
+rows. That id identifies the entire response, so diagnostics can still refer to the call when
+the member has no loans to display.
 
 Fields:
 - loans: the page of loan summaries, in the core's order
@@ -681,7 +683,10 @@ pub struct LoanListResponse {
 }
 
 /*
-Purpose: One row of the list; the id is a string on the wire and never a raw pointer.
+Purpose: LoanSummary represents one row in a loan list and the same loan when the user
+opens its detail view. The UI can pass the string id directly to get_loan. The kind, due
+date and status travel as supplied by the core so both views display a consistent
+description of the selected record.
 
 Fields:
 - id identifies the loan
@@ -751,9 +756,12 @@ pub struct LoanSummary {
 
 /*
 Purpose: The operation id the core mints and every completion event carries. Deserialization goes
-through new() (try_from), so an empty or blank id is refused on the wire as in code.
+through new() (try_from), so an empty or blank id is refused on the wire as in code. The check
+trims only to detect a blank value. A successful conversion keeps the original spelling for
+comparison with the identifier on a subsequent event.
 
-Fields: The private tuple field owns the validated string.
+Fields:
+- The private tuple field owns the validated string.
 
 Serde Shape: The newtype serializes as one JSON string. Deserialization first reads a String and
 then applies the fallible conversion to CorrelationId.
@@ -914,8 +922,10 @@ impl fmt::Display for CorrelationId {
 const REDACTED: &str = "[redacted]";
 
 /*
-Purpose: The sign-in request; the account is the member's phone number, never a challenge id.
-Its Debug output redacts the phone number.
+Purpose: LoginRequest starts sign in with the member's phone number. The handler checks the
+optional IPC version and rejects an empty number before asking the application to begin login.
+Debug output conceals the number. The UI supplies the same account identifier again when it submits
+the code in a separate verification request.
 
 Fields:
 - phone_number identifies the account
@@ -1036,7 +1046,10 @@ impl LoginRequest {
 }
 
 /*
-Purpose: The sign-in response, matching the core's LoginOutcome field for field.
+Purpose: LoginResponse gives the sign in view two distinct times and the id of the login operation.
+The expiry field records an absolute time in Unix milliseconds. The resend field specifies how long
+the UI must wait before requesting another code. Treating the delay as a timestamp would enable
+another request too early.
 
 Fields:
 - correlation_id identifies the call
@@ -1102,8 +1115,10 @@ pub struct LoginResponse {
 }
 
 /*
-Purpose: The verify_otp request, matching the core's method arguments field for field.
-Its Debug output redacts the phone number and the one-time code.
+Purpose: VerifyOtpRequest pairs the code the member entered with the phone number used to begin
+login. Both values travel as strings so that the first digit of a code can be zero. Validation
+rejects an empty number or code before dispatch. Debug output redacts both fields even when the
+request fails validation.
 
 Fields:
 - phone_number identifies the pending login
@@ -1232,9 +1247,13 @@ impl VerifyOtpRequest {
 }
 
 /*
-Purpose: The signed-in session's response; the token stays in the core.
+Purpose: SessionResponse identifies the successful verification operation while the core retains
+the session token. The UI receives the correlation id it can match to the completion event. It has
+no need to store a credential or send one back with subsequent commands. A failed verification
+takes the error path and produces no session response.
 
-Fields: correlation_id identifies the verification operation.
+Fields:
+- correlation_id identifies the verification operation.
 
 Serde Shape: The response is a JSON object with one required string field named correlation_id.
 The id is opaque even when it contains digits.
@@ -1289,7 +1308,10 @@ pub struct SessionResponse {
 }
 
 /*
-Purpose: The approval-decision request: the approval and the user's decision.
+Purpose: DecideApprovalRequest pairs an approval id with the choice the user made for that
+approval. The handler checks the optional version, rejects an empty id and accepts only the two
+supported decision strings. The adapter uses the choice to select the appropriate verb. The result
+of that decision comes back in the approval record.
 
 Fields:
 - approval_id selects the approval
@@ -1394,7 +1416,10 @@ impl DecideApprovalRequest {
 }
 
 /*
-Purpose: One amount in the approval record's JSON: minor units and the currency code.
+Purpose: MoneyAmount keeps a signed count of minor units together with the currency that gives the
+count its meaning. Fine summaries and priced approvals use this same representation. The wire value
+retains the exact integer so the UI can format the amount for the currency without losing precision
+in an intermediate decimal conversion.
 
 Fields:
 - minor_units gives the signed integer quantity
@@ -1458,7 +1483,8 @@ pub struct MoneyAmount {
 /*
 Purpose: The checkout hand-off on the approval record: exactly one of `url` or the app's
 payment-rail URI field (`payment_uri`), with the expected origin for a URL and the expected package
-for a payment-app intent.
+for a payment-app intent. The optional task id links the destination to the operation that produced
+it. The response preserves the supplied constraints without opening the destination.
 
 Fields:
 - url and payment_uri identify alternative destinations
@@ -1530,7 +1556,10 @@ pub struct ApprovalHandoff {
 }
 
 /*
-Purpose: The decide_approval response: the approval record's fields, as the core returned them.
+Purpose: DecideApprovalResponse carries the record returned after a decision, including the
+approval and task identifiers, kind, summary and expiry time. The UI can show a price when the
+amount is present and offer checkout when the core supplies a handoff. An absent recorded decision
+leaves the approval undecided even though the user submitted a choice.
 
 Fields:
 - approval_id and task_id identify the record
@@ -1611,7 +1640,10 @@ pub struct DecideApprovalResponse {
 }
 
 /*
-Purpose: The get_loan request: the one loan id.
+Purpose: GetLoanRequest selects one loan using the id from a displayed summary. The handler checks
+the optional version and rejects an empty identifier before asking the application for the row. The
+request leaves the due date and status to the local read so the detail view can reflect changes
+since the list was loaded.
 
 Fields:
 - loan_id identifies the selected loan
@@ -1709,9 +1741,13 @@ impl GetLoanRequest {
 }
 
 /*
-Purpose: The get_loan response: the one loan row.
+Purpose: GetLoanResponse holds the single summary returned by a successful lookup. Its loan
+field uses the same id, kind, due date and status as a row in the list view. The UI can
+therefore refresh the selected row directly. A failed lookup returns an error instead of an
+empty summary or a page of results.
 
-Fields: loan contains the selected LoanSummary.
+Fields:
+- loan contains the selected LoanSummary.
 
 Serde Shape: The loan key holds a single nested object. Its id, kind, due_on and status fields
 use the same spelling as a list row.
@@ -1766,7 +1802,10 @@ pub struct GetLoanResponse {
 }
 
 /*
-Purpose: The place_hold request: the loan to hold.
+Purpose: PlaceHoldRequest identifies the loan the member selected for a hold. After checking the
+version and the nonempty loan id, the command transfers only that id to the application. A hold
+would receive its own identity separately. The current SDK has no placement operation, so a valid
+request can still produce CAPABILITY_UNSUPPORTED.
 
 Fields:
 - loan_id names the loan to hold
@@ -1864,9 +1903,13 @@ impl PlaceHoldRequest {
 }
 
 /*
-Purpose: The place_hold response: the operation's correlation id.
+Purpose: PlaceHoldResponse defines the success value for a placement operation. Its correlation id
+would let the UI associate a completion with the submitted request. A hold id for later
+cancellation belongs to a hold summary. The current adapter returns an unsupported capability error
+and never manufactures either identifier to acknowledge a placement.
 
-Fields: correlation_id identifies the hold placement operation.
+Fields:
+- correlation_id identifies the hold placement operation.
 
 Serde Shape: The response is a JSON object with one required string field named correlation_id.
 The id is opaque even when it contains digits.
@@ -1921,7 +1964,10 @@ pub struct PlaceHoldResponse {
 }
 
 /*
-Purpose: The pay_fine request: the fine to pay.
+Purpose: PayFineRequest selects the outstanding fine by the id shown in the list. The payment input
+carries neither the displayed amount nor a client supplied currency. Validation checks the declared
+version and rejects an empty id before dispatch. The current adapter reports an unsupported
+operation because the SDK provides no payment verb.
 
 Fields:
 - fine_id selects the outstanding fine
@@ -2019,9 +2065,13 @@ impl PayFineRequest {
 }
 
 /*
-Purpose: The pay_fine response: the operation's correlation id.
+Purpose: PayFineResponse describes how a successful payment operation would identify itself to the
+UI. The correlation id belongs to that operation, while the original fine id continues to identify
+the debt. A failed call has no success value. The current SDK cannot take payments, so the adapter
+returns a capability error without queuing a charge.
 
-Fields: correlation_id identifies the payment operation.
+Fields:
+- correlation_id identifies the payment operation.
 
 Serde Shape: The response is a JSON object with one required string field named correlation_id.
 The id is opaque even when it contains digits.
@@ -2077,9 +2127,12 @@ pub struct PayFineResponse {
 
 /*
 Purpose: The sign_out request: the member ends the session. Its one field is the optional declared
-version, so the UI's bare invoke with no argument is the same request declaring none.
+version, so the UI's bare invoke with no argument is the same request declaring none. The core
+already owns the active session. The command needs no token, phone number or account identifier
+from the webview to end it.
 
-Fields: v optionally declares the UI’s IPC version.
+Fields:
+- v optionally declares the UI’s IPC version.
 
 Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
 Serialization omits v when it is None.
@@ -2166,9 +2219,13 @@ impl SignOutRequest {
 }
 
 /*
-Purpose: The sign_out response: the operation's correlation id; the session ends in the core.
+Purpose: SignOutResponse associates a successful end of the session with its operation id.
+The core returns an empty result for this verb. The adapter uses the correlation id it
+already has to identify the completion. Neither a session token nor a copy of the previous
+account details needs to cross back to the UI.
 
-Fields: correlation_id identifies the sign-out operation.
+Fields:
+- correlation_id identifies the sign-out operation.
 
 Serde Shape: The response is a JSON object with one required string field named correlation_id.
 The id is opaque even when it contains digits.
@@ -2223,7 +2280,10 @@ pub struct SignOutResponse {
 }
 
 /*
-Purpose: The list_holds request: the page bound.
+Purpose: HoldListRequest limits how many hold summaries the view asks to read. The same page bound
+applies to loans and holds, so validation rejects zero and any count above MAX_PAGE_SIZE. The
+application receives the accepted limit even though the current SDK has no hold listing operation
+and the adapter must report that limitation.
 
 Fields:
 - limit caps the number of holds requested
@@ -2321,7 +2381,10 @@ impl HoldListRequest {
 }
 
 /*
-Purpose: One hold row; every value is a string the core returned.
+Purpose: HoldSummary keeps the identity of a hold separate from that of the loan it concerns. A
+caller preparing a cancellation needs the hold id, while a link to the associated loan uses the
+loan id. The status string describes the hold itself and travels with the row without any
+interpretation by the conversion.
 
 Fields:
 - id identifies the hold
@@ -2387,7 +2450,10 @@ pub struct HoldSummary {
 }
 
 /*
-Purpose: The list_holds response: one page of holds and the read's correlation id.
+Purpose: HoldListResponse defines a page of hold summaries with one correlation id for the whole
+read. Each row has its own hold id and associated loan id. An empty page would indicate a
+successful read with no rows. The current adapter reports an unsupported capability separately so
+the UI cannot mistake it for an empty list.
 
 Fields:
 - holds contains the ordered HoldSummary values
@@ -2449,7 +2515,10 @@ pub struct HoldListResponse {
 }
 
 /*
-Purpose: The cancel_hold request: the hold to cancel.
+Purpose: CancelHoldRequest names the hold the member chose to cancel. Its identifier comes from the
+hold row and differs in purpose from the loan identifier on that same row. The command checks the
+version and refuses an empty hold id before calling the application. The current SDK offers no
+cancellation verb for this request.
 
 Fields:
 - hold_id names the hold to cancel
@@ -2547,9 +2616,13 @@ impl CancelHoldRequest {
 }
 
 /*
-Purpose: The cancel_hold response: the operation's correlation id.
+Purpose: CancelHoldResponse gives a successful cancellation its own correlation id. The request
+already named the hold, so the response has no need to repeat the loan or to predict the next
+status of the row. With the current adapter, cancellation returns CAPABILITY_UNSUPPORTED and the UI
+receives no successful acknowledgement that could justify removing the hold.
 
-Fields: correlation_id identifies the cancellation operation.
+Fields:
+- correlation_id identifies the cancellation operation.
 
 Serde Shape: The response is a JSON object with one required string field named correlation_id.
 The id is opaque even when it contains digits.
@@ -2604,7 +2677,10 @@ pub struct CancelHoldResponse {
 }
 
 /*
-Purpose: One outstanding fine: its id, the amount owed and when it is due.
+Purpose: FineSummary describes one outstanding fine with an identifier, an exact amount and a
+deadline in milliseconds. The amount combines minor units with the currency used to display them.
+When a member selects the row, the payment request takes only the fine id. The displayed price and
+due time stay in the summary.
 
 Fields:
 - fine_id identifies the fine
@@ -2672,9 +2748,11 @@ pub struct FineSummary {
 /*
 Purpose: The list_fines request: the member reads the outstanding fines. Its one field is the
 optional declared version, so the UI's bare invoke with no argument is the same request declaring
-none.
+none. The adapter reads the local fine alerts and assigns an id to that read. No fine id or payment
+instruction is needed to display the outstanding amounts.
 
-Fields: v optionally declares the UI’s IPC version.
+Fields:
+- v optionally declares the UI’s IPC version.
 
 Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
 Serialization omits v when it is None.
@@ -2761,7 +2839,10 @@ impl FineListRequest {
 }
 
 /*
-Purpose: The list_fines response: the outstanding fines and the read's correlation id.
+Purpose: FineListResponse groups the outstanding fines in the order the local read supplied them. A
+single correlation id identifies the read even when the list is empty. Each row preserves its own
+fine id, amount and deadline, so the UI can display the result and identify the selected fine
+independently of its position.
 
 Fields:
 - fines contains the ordered FineSummary values
@@ -2824,9 +2905,12 @@ pub struct FineListResponse {
 
 /*
 Purpose: The get_profile request: the member reads the profile. Its one field is the optional
-declared version, so the UI's bare invoke with no argument is the same request declaring none.
+declared version, so the UI's bare invoke with no argument is the same request declaring none. The
+active session identifies the account. This request accepts no selector for another member, and the
+current SDK exposes no profile read operation.
 
-Fields: v optionally declares the UI’s IPC version.
+Fields:
+- v optionally declares the UI’s IPC version.
 
 Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
 Serialization omits v when it is None.
@@ -2913,7 +2997,10 @@ impl GetProfileRequest {
 }
 
 /*
-Purpose: The member's profile, as get_profile and update_profile return it.
+Purpose: ProfileResponse is the common success shape for reading a profile and changing its display
+name. The member id identifies the account across edits, while the display name supplies the
+visible text. Neither operation is bound in the current adapter. A capability error therefore
+leaves the view without a replacement profile to display.
 
 Fields:
 - member_id identifies the account
@@ -2975,7 +3062,10 @@ pub struct ProfileResponse {
 }
 
 /*
-Purpose: The update_profile request: the new display name.
+Purpose: UpdateProfileRequest carries the proposed display name for the current member. Validation
+trims the string only to check that it contains visible text and counts characters in the original
+value against MAX_DISPLAY_NAME_CHARS. The command passes the accepted spelling through unchanged.
+The current adapter returns a capability error because the SDK has no profile update operation.
 
 Fields:
 - display_name supplies the proposed name
@@ -3077,9 +3167,12 @@ impl UpdateProfileRequest {
 
 /*
 Purpose: The get_settings request: the UI reads the shell settings. Its one field is the optional
-declared version, so the UI's bare invoke with no argument is the same request declaring none.
+declared version, so the UI's bare invoke with no argument is the same request declaring none. The
+read goes to the platform startup service and remains available when core initialization was
+refused. It never creates or removes the user's startup entry.
 
-Fields: v optionally declares the UI’s IPC version.
+Fields:
+- v optionally declares the UI’s IPC version.
 
 Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
 Serialization omits v when it is None.
@@ -3166,9 +3259,13 @@ impl GetSettingsRequest {
 }
 
 /*
-Purpose: The shell settings get_settings returns and set_settings echoes after the OS applied them.
+Purpose: SettingsResponse reports whether the operating system currently launches the application
+at login for this user. Reading preferences and saving them both produce this shape. After a change
+the application queries the startup service again, so the view receives the observed state even if
+that state differs from the preference it submitted.
 
-Fields: launch_at_login reports the state read from the OS.
+Fields:
+- launch_at_login reports the state read from the OS.
 
 Serde Shape: The object contains one required Boolean named launch_at_login. A false value
 serializes explicitly and cannot be replaced with an absent field.
@@ -3223,7 +3320,10 @@ pub struct SettingsResponse {
 }
 
 /*
-Purpose: The set_settings request: the settings the user saved.
+Purpose: SetSettingsRequest carries an explicit choice about launching the application at
+login. A true value asks the platform to enable the entry and a false value asks it to disable
+the entry. The handler checks the optional version first. A successful save returns the setting
+read back from the operating system.
 
 Fields:
 - launch_at_login selects the requested startup state
@@ -3250,8 +3350,9 @@ Invariants:
 Thread Safety: The set_settings handler owns each request. Validation reads its fields without
 locking or modifying shared application state.
 
-Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A missing or mistyped
-launch_at_login fails deserialization before the setting can change.
+Error Handling: A declared version mismatch yields IPC_VERSION_MISMATCH. A missing or
+mistyped launch_at_login fails deserialization before the setting can change. Both cases
+leave the startup entry untouched.
 
 Performance Considerations: The handler checks the version and request fields in place without
 serializing the request again or querying the core.
@@ -3318,7 +3419,10 @@ impl SetSettingsRequest {
 }
 
 /*
-Purpose: One allow-listed field of an exported log record.
+Purpose: ExportedLogField stores one key and its associated text from a redacted core log record.
+The conversion moves both strings together into the list of fields. Representing each pair as an
+entry preserves its position and allows repeated keys to survive the conversion without overwriting
+an earlier entry in a map.
 
 Fields:
 - key names the allowed field
@@ -3380,7 +3484,10 @@ pub struct ExportedLogField {
 }
 
 /*
-Purpose: One record of the core's redacted log ring.
+Purpose: ExportedLog represents one entry from the core's redacted log ring. The level names the
+severity and the ordered fields carry the key and value pairs that the core made available for
+export. Presentation preserves their order and spelling. It adds no details from the invoking
+command or the shell's separate rolling log.
 
 Fields:
 - level names the severity
@@ -3444,9 +3551,11 @@ pub struct ExportedLog {
 /*
 Purpose: The export_logs request: the member exports the redacted logs. Its one field is the
 optional declared version, so the UI's bare invoke with no argument is the same request declaring
-none.
+none. The core selects the records from its redacted ring. A caller cannot supply a filesystem path
+or use this request to read the shell's rolling log.
 
-Fields: v optionally declares the UI’s IPC version.
+Fields:
+- v optionally declares the UI’s IPC version.
 
 Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
 Serialization omits v when it is None.
@@ -3533,7 +3642,10 @@ impl ExportLogsRequest {
 }
 
 /*
-Purpose: The export_logs response: the core's redacted records and the read's correlation id.
+Purpose: ExportLogsResponse pairs the ordered records from the core's redacted ring with the
+id assigned to this local read. The correlation id applies to the export as a whole,
+including an export with no records. Each entry retains its own level and field order so the
+UI can present the original sequence.
 
 Fields:
 - records contains the ordered ExportedLog values
@@ -3595,7 +3707,10 @@ pub struct ExportLogsResponse {
 }
 
 /*
-Purpose: The one tray-label request the UI sends; the four ids never cross the boundary.
+Purpose: SetTrayLabelsRequest lets the UI supply translations for Show, Hide, Settings and
+Quit when the window mounts or the locale changes. Only the labels can change. The shell keeps
+the action identifiers and checks that all four strings are present before it schedules an
+update to the tray or window menu.
 
 Fields:
 - show and hide label the visibility actions
@@ -3712,10 +3827,13 @@ impl SetTrayLabelsRequest {
 }
 
 /*
-Purpose: The hello request: the UI's handshake. Its one field is the optional declared version,
-so the UI's bare invoke with no argument is the same request declaring none.
+Purpose: The hello request: the UI's handshake. Its one field is the optional declared version, so
+the UI's bare invoke with no argument is the same request declaring none. The command checks any
+declared version before asking the application about compatibility. The response supplies the
+packaged app version and ABI number as well as the IPC version.
 
-Fields: v optionally declares the UI’s IPC version.
+Fields:
+- v optionally declares the UI’s IPC version.
 
 Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
 Serialization omits v when it is None.
@@ -3804,9 +3922,11 @@ impl HelloRequest {
 /*
 Purpose: The core_status request: the diagnostics view reads the core status. Its one field is the
 optional declared version, so the UI's bare invoke with no argument is the same request declaring
-none.
+none. This query can report the expected ABI and a false availability flag even when the initial
+handshake could not proceed with a refused library.
 
-Fields: v optionally declares the UI’s IPC version.
+Fields:
+- v optionally declares the UI’s IPC version.
 
 Serde Shape: An empty JSON object declares no version. When present, v is an unsigned integer.
 Serialization omits v when it is None.

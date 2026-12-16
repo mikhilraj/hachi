@@ -591,8 +591,11 @@ impl Lane {
 }
 
 /*
-Purpose: Tracks one queued event by sequence number so an emit outside the lock can mark the same
-entry as sent.
+Purpose: Tracks one queued event by sequence number so an emit outside the lock can mark the
+same entry as sent. The lane determines which quota applies and when the channel can discard
+the entry. A notice or activation route also carries a delivery id that survives a listener
+restart. Stamping a copy for the current document lets the channel reject acknowledgements
+from a page that has since unloaded.
 
 Responsibilities:
 - Identify a queued event
@@ -610,15 +613,20 @@ Invariants:
 - Sending alone cannot acknowledge a delivery
 
 Thread Safety: UiChannel selects the entry under the pending lock and releases the lock for the
-emit. It looks up the sequence again before marking the entry sent.
+emit. It looks up the sequence again before marking the entry sent. Another producer can append
+entries during that call.
 
-Error Handling: A failed emit leaves the event eligible for retry. Eviction during an emit
-cannot mark a different entry as sent.
+Error Handling: A failed emit leaves the event eligible for retry. Eviction during an
+emit cannot mark a different entry as sent. The sequence check also protects a
+replacement at the same queue position.
 
-Performance Considerations: The queue keeps one event per entry. Stamping a retained event also
-collects the pending ids across lanes.
+Performance Considerations: The queue keeps one event per entry. Stamping a retained
+event also collects the pending ids across lanes. Transient events skip the work of
+collecting delivery identifiers.
 
-Platform Support: Windows and Linux use the same Tauri event channel and document identifiers.
+Platform Support:
+- Windows forwards the stamped event through the main Tauri window
+- Linux uses the same document stamp even when no tray host is available
 
 Examples:
 - A progress event has no delivery id
@@ -688,7 +696,10 @@ impl Outgoing {
 
 /*
 Purpose: Keeps the delivery order, acknowledgements and listener state for the current UI document
-together under one lock.
+together under one lock. The channel assigns each arrival a sequence and keeps the latest update
+requirement separately so ordinary queue pressure cannot displace it. A listener report starts
+replay. A new page load changes the document number, invalidating acknowledgements and scheduled
+retries from the previous page.
 
 Responsibilities:
 - Track the current document and listener reports
@@ -706,15 +717,20 @@ Invariants:
 - The update requirement has its own slot
 
 Thread Safety: The pending mutex protects sequence allocation and changes to the queue. A single
-emitter releases it around Tauri calls and checks the document again on return.
+emitter releases it around Tauri calls and checks the document again on return. The report counter
+detects an overlapping listener restart.
 
-Error Handling: A failed send stops ordered delivery. The retry belongs to that document and
-cannot resume the queue for a replacement page.
+Error Handling: A failed send stops ordered delivery. The retry belongs to that document and cannot
+resume the queue for a replacement page. Loading another page clears the retry so its listener can
+schedule a fresh attempt.
 
-Performance Considerations: Separate lane quotas limit retained events. Keeping the update
-outside those quotas prevents notice traffic from evicting it.
+Performance Considerations: Separate lane quotas limit retained events. Keeping the update outside
+those quotas prevents notice traffic from evicting it. The emitter compares arrival numbers to
+place the update in order.
 
-Platform Support: Windows and Linux use the same Tauri event channel and document identifiers.
+Platform Support:
+- Windows webview reloads invalidate acknowledgements from the previous document
+- Linux listener reports trigger replay through the same ordered queue
 
 Examples:
 - A reload advances the document number
@@ -889,7 +905,10 @@ enum Flushed {
 
 /*
 Purpose: Keeps native notifications in arrival order and tracks the worker through shutdown
-independently of UI delivery.
+independently of UI delivery. A queued copy contains the notice kind and a body suitable for
+the operating system. Once the worker takes that copy, the showing flag accounts for it
+until the call and its diagnostic finish. Shutdown can therefore distinguish an idle worker
+from one still using the notifier.
 
 Responsibilities:
 - Queue safe notification bodies
@@ -907,13 +926,15 @@ Invariants:
 - Closing stops admission
 
 Thread Safety: The worker waits on native_ready and releases the native mutex before calling the
-notifier. Producers can continue to enqueue while a notification is in progress.
+notifier. Producers can continue to enqueue while a notification is in progress. The worker
+reacquires the mutex to record completion.
 
 Error Handling: An eviction increments the loss count. A worker still busy at shutdown can
-finish the deferred log flush when it exits.
+finish the deferred log flush when it exits. An evicted native copy has no effect on the
+corresponding delivery to the webview.
 
 Performance Considerations: Deque operations avoid shifting the remaining notices. The worker
-sleeps when idle and wakes on a new notice or shutdown.
+sleeps when idle and wakes on a new notice or shutdown. Each queued body moves to the worker once.
 
 Platform Support:
 - Windows selects toast or tray delivery
@@ -958,8 +979,11 @@ struct NativeNotices {
 }
 
 /*
-Purpose: Reports earlier evictions separately from notifications still waiting or in progress at the
-drain deadline.
+Purpose: Reports earlier evictions separately from notifications still waiting or in progress
+at the drain deadline. Shutdown needs both observations to explain why a user might miss a
+notification. A worker can finish every retained copy after a burst has already displaced
+older entries. Conversely, a single slow system call can exhaust the wait even when every
+submitted copy fit in the queue.
 
 Responsibilities:
 - Report native losses
@@ -976,14 +1000,16 @@ Invariants:
 - Expiry reports unfinished work
 - Reading the report never drains the queue
 
-Thread Safety: The drain takes a snapshot under the native lock. Shutdown reads the two returned
-values without holding that lock or borrowing worker state.
+Thread Safety: The drain takes a snapshot under the native lock. Shutdown reads the two
+returned values without holding that lock or borrowing worker state. The worker can finish its
+current call after the snapshot.
 
-Error Handling: Expiry tells shutdown that the worker may still be busy. A nonzero eviction
-count remains meaningful even after all remaining deliveries finish.
+Error Handling: Expiry tells shutdown that the worker may still be busy. A nonzero eviction count
+remains meaningful even after all remaining deliveries finish. A zero count alone gives no
+assurance that the last notification finished.
 
-Performance Considerations: The report contains a counter and a flag. Returning it never copies
-the queued notification bodies.
+Performance Considerations: The report contains a counter and a flag. Returning it never copies the
+queued notification bodies. Computing the result needs only the queue state and worker flags.
 
 Platform Support:
 - Windows selects toast or tray delivery
@@ -1052,12 +1078,16 @@ acknowledgement never waits on a stalled emit. The AppHandle is cloned out of it
 emit and no lock is held across AppState::notify.
 
 Error Handling: Back off after a failed emit and retry while the same document listens. Track
-native overflow separately so it cannot hide a pending UI delivery.
+native overflow separately so it cannot hide a pending UI delivery. Detaching the channel ends any
+outstanding retry for the closing window.
 
 Performance Considerations: Separate locks keep notification latency off the UI queue. Condition
-variables wake the retry and notice workers only when their state changes.
+variables wake the retry and notice workers only when their state changes. A single emitter
+preserves event order across producers.
 
-Platform Support: Windows and Linux use the same Tauri event channel and document identifiers.
+Platform Support:
+- Windows routes native copies to the notifier selected for the package
+- Linux can deliver events to the webview even when the session lacks a tray host
 
 Examples:
 - A listener report replays a retained notice
@@ -1630,13 +1660,17 @@ Invariants:
 - The UI owns acknowledgement
 - Only the channel tracks document state
 
-Thread Safety: Called on the pump task and the dispatch workers; UiChannel orders its state.
+Thread Safety: The pump task and dispatch workers can call the sink concurrently.
+UiChannel serializes changes to the pending order under its mutex and releases that mutex
+before calling the Tauri emitter.
 
 Error Handling: The sink returns no status to the pump. UiChannel handles retries after a failed
-emit and counts evictions from the native queue.
+emit and counts evictions from the native queue. A lost native copy leaves the corresponding IPC
+notice eligible for delivery.
 
-Performance Considerations: Dispatch queues the native copy for a worker so a slow system
-notification cannot delay the next event from the pump.
+Performance Considerations: Dispatch queues the native copy for a worker so a
+slow system notification cannot delay the next event from the pump. The worker
+takes ownership of the queued body.
 
 Platform Support:
 - Windows selects toast or tray delivery
@@ -1745,17 +1779,21 @@ Invariants:
 - Only structured lines cross the port
 - try_log never waits for disk
 
-Thread Safety: Both sides are Send + Sync. Appends and rotation run only on the background
-writer thread, off the callback thread and off every calling thread.
+Thread Safety: Both sides are Send + Sync. Appends and rotation run only on the
+background writer thread, off the callback thread and off every calling thread. The pump
+and shutdown code share the same queue.
 
 Error Handling: The writer counts dropped submissions when the channel is full. The flush helper
-reports a failed explicit flush immediately.
+reports a failed explicit flush immediately. It records the failure and requests another flush so
+the diagnostic can reach the log.
 
-Performance Considerations: Cloning the shared writer reference keeps one queue for all
-producers. Only an explicit flush needs to wait for buffered lines.
+Performance Considerations: Cloning the shared writer reference keeps one queue for all producers.
+Only an explicit flush needs to wait for buffered lines. The shutdown diagnostic uses the
+nonblocking submission path.
 
-Platform Support: Windows and Linux both use the rolling writer in the resolved user log
-directory.
+Platform Support:
+- Windows writes under the log directory supplied by WindowsPaths
+- Linux uses the directory returned by the XDG path resolver
 
 Examples:
 - The pump forwards an accepted log line
@@ -1915,7 +1953,10 @@ fn listen<T>(
 /*
 Purpose: ProcessGuards holds the composition-root-only RAII lifecycle guards (CoreHandle,
 SingleInstanceGuard and the listeners' stop signal) outside shell_application::AppState so
-shell-application keeps zero infrastructure dependencies (S-66).
+shell-application keeps zero infrastructure dependencies (S-66). The first process retains its
+session lock even when the ABI check rules out creating a live core. Both listener loops borrow the
+same stop signal. Dropping the guards wakes those loops so neither needs to wait for its next poll
+to discover that the application is closing.
 
 Responsibilities:
 - Keep the core alive while process guards are in use (no handle while IncompatibleCore stands in)
@@ -1931,16 +1972,19 @@ Collaborators:
 Invariants:
 - Exactly one ProcessGuards per running desktop instance
 - Never passed into shell-application or shell-presentation
+- Both listeners observe the same stop flag and condition variable
 
 Thread Safety: Drop sets the stop flag under its mutex and wakes both listeners. The launch
 listener upgrades a weak guard reference only while polling, so it cannot keep ownership
-indefinitely.
+indefinitely. The activation listener needs no instance reference.
 
-Error Handling: An ABI refusal leaves the handle absent while the session lock remains held.
-Drop recovers the stop flag from a poisoned mutex so it can still wake the listeners.
+Error Handling: An ABI refusal leaves the handle absent while the session lock remains held. Drop
+recovers the stop flag from a poisoned mutex so it can still wake the listeners. The wakeup still
+reaches both polling loops.
 
 Performance Considerations: The listeners share one stop signal. Waking both on exit avoids
-waiting for their polling timeouts or spinning while the process shuts down.
+waiting for their polling timeouts or spinning while the process shuts down. An idle listener
+waits on the condition variable.
 
 Platform Support:
 - Windows retains the named mutex through the guard
@@ -2006,7 +2050,10 @@ impl Drop for ProcessGuards {
 
 /*
 Purpose: Pairs the port destined for AppState with the optional live handle retained by
-ProcessGuards.
+ProcessGuards. Startup chooses both values from the same compatibility check. A successful
+initialization gives commands access to the live adapter while the composition root keeps the
+corresponding handle alive. A refused library instead supplies an IncompatibleCore that reports the
+mismatch and leaves the process without a native handle to release.
 
 Responsibilities:
 - Pair a port with its lifetime guard
@@ -2023,17 +2070,21 @@ Invariants:
 - An incompatible adapter has no handle
 - The port always exists on success
 
-Thread Safety: Startup moves the two shared references to their respective owners before
-commands begin. The pair itself requires no synchronization once the references have been split.
+Thread Safety: Startup moves the two shared references to their respective owners before commands
+begin. The pair itself requires no synchronization once the references have been split. Commands
+then borrow the port through managed application state.
 
 Error Handling: An incompatible version produces a refusal port. Other initialization failures
-propagate out of start_core before the pair reaches application state.
+propagate out of start_core before the pair reaches application state. An ABI refusal still lets
+the window explain why operations are unavailable.
 
-Performance Considerations: Moving the pair transfers shared references without copying the core
-or creating a second callback pump.
+Performance Considerations: Moving the pair transfers shared references without copying
+the core or creating a second callback pump. The refusal path needs neither a handle
+allocation nor a worker for callbacks.
 
-Platform Support: Windows and Linux compare the linked library version with the same expected
-ABI number.
+Platform Support:
+- Windows checks the linked core before handing its port to application state
+- Linux also retains a handle only when the ABI check and initialization succeed
 
 Examples:
 - A compatible library yields CabiCore and a handle
@@ -2320,6 +2371,7 @@ Responsibilities:
 Collaborators:
 - shell_application::AppState, ProcessGuards, window.rs and tray.rs
 - The C ABI's {c_prefix}_abi_version() through CabiCore::new
+- The platform selectors provide the session lock, key store, notifier and startup service
 
 Invariants:
 - Paths and the single-instance role are settled before the log opens; ShellLog is ready before
@@ -2333,11 +2385,20 @@ local read) is dispatched by the adapter on spawn_blocking. The lifecycle calls 
 shutdown order on their documented threads as the bounded exception (port-and-adapter.toml
 [threading] lifecycle_exception).
 
-Error Handling: Returns Result<(), Box<dyn Error>> only at the Tauri boundary; every inner call
-keeps its own typed error.
+Error Handling: Startup propagates typed failures to the Tauri boundary as boxed errors. A
+keyring failure stops setup before the window opens. An incompatible ABI still permits the
+update view to explain the refusal.
 
-Performance Considerations: One-time startup work; the log opens before the keyring and the core
-so a later failure is recorded.
+Performance Considerations: The first process opens the log before initializing the keyring and
+core so later failures can be recorded. A second launch exits after forwarding its arguments.
+
+Platform Support:
+- Windows selects the startup adapter according to package mode
+- Linux installs the application menu when there is no tray host
+
+Examples:
+- A second launch forwards its arguments before opening shell.log
+- A compatible first launch registers managed state and enters the event loop
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -2508,7 +2569,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
 /*
 Purpose: Groups the inputs setup passes to the launch and activation listeners once the main window
-is ready.
+is ready. The launch loop upgrades a weak reference to check for forwarded arguments. The
+activation loop reads routes from the notifier. Both can request focus through the attached UI
+channel, report failed polls to the same log and wake promptly when the process guards signal that
+the application is exiting.
 
 Responsibilities:
 - Supply launch and activation sources
@@ -2525,14 +2589,17 @@ Invariants:
 - Both loops observe the same stop flag
 - Listener errors use the shared log
 
-Thread Safety: Setup hands the inputs to blocking workers. Each polls its own source and waits
-on the common condition variable between idle or unsuccessful polls.
+Thread Safety: Setup hands the inputs to blocking workers. Each polls its own source and waits on
+the common condition variable between idle or unsuccessful polls. Neither loop holds the stop mutex
+while polling its adapter.
 
-Error Handling: Setup propagates worker startup failures. A polling error produces one warning
-per failure run and a retry after the wait interval.
+Error Handling: Setup propagates worker startup failures. A polling error produces one warning per
+failure run and a retry after the wait interval. A successful poll clears the failure state so a
+later outage can produce another warning.
 
-Performance Considerations: Both workers reuse existing adapters and share the UI channel. The
-timed wait limits idle polling without delaying an explicit stop signal.
+Performance Considerations: Both workers reuse existing adapters and share the UI
+channel. The timed wait limits idle polling without delaying an explicit stop signal. One
+wakeup reaches both waiting loops.
 
 Platform Support:
 - Windows selects toast or tray delivery

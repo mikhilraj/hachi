@@ -449,11 +449,14 @@ pub struct PendingMap {
 
 /*
 Purpose: Binds the expected completion kind to the channel that returns the typed result to one
-caller.
+caller. The pending map selects this pair by the correlation id returned from dispatch. A
+completion can arrive before that id is registered, so the pump must preserve the record until it
+knows which decoder to use and which future should receive the result.
 
 Fields:
 - expected names the result shape
 - sender completes the operation’s one-shot channel
+- The sender carries either the matching CoreOutcome or a CoreError for that operation
 
 Responsibilities:
 - Remember the dispatched operation
@@ -537,7 +540,9 @@ enum Outbound {
 
 /*
 Purpose: Tracks admission, waiters, ordered delivery and bounded completion history under the
-pending map lock.
+pending map lock. An early completion keeps its position in the outbound queue while dispatch
+obtains the id needed to register a waiter. The state also counts local reads and active dispatches
+so shutdown can close admission and wait for work already inside the library.
 
 Fields:
 - waiters and outbound track in-flight work and delivery order
@@ -563,7 +568,8 @@ Invariants:
 - UI capacity includes in-flight batches
 
 Thread Safety: PendingMap mutates the state under one mutex. Workers remove a ready batch before
-calling the event sink, then reacquire the lock to release capacity and check for more work.
+calling the event sink, then reacquire the lock to release capacity and check for more work. The
+idle condition variable wakes shutdown waiters.
 
 Error Handling: Cancellation removes stale work and records the id. A closed admission gate
 refuses new calls while the remaining counters tell shutdown whether earlier calls have
@@ -778,11 +784,13 @@ pub enum Resolution {
 /*
 Purpose: RAII guard for one admitted FFI verb dispatch. Calling `register` hands the correlation id
 and waiter to `PendingMap`; dropping the guard on synchronous FFI error or panic ends the dispatch,
-so neither an early completion nor close_admission() waits for it.
+so neither an early completion nor close_admission() waits for it. The guard accounts for the
+interval before the library has returned a usable operation id.
 
 Fields:
 - pending shares the admission state
 - armed determines whether drop must abort the dispatch
+- Registration clears armed before transferring responsibility to the map
 
 Responsibilities:
 - Track an admitted call
@@ -840,10 +848,12 @@ pub struct DispatchGuard {
 Purpose: The owning registration of one verb's waiter, returned by `DispatchGuard::register`. The
 verb's future holds it while it awaits the completion; dropping it (after the completion, on
 timeout, or when the caller drops the future) removes the waiter, so no entry outlives its future.
+Other operations retain their own registrations and continue waiting independently.
 
 Fields:
 - pending identifies the shared map
 - id selects the operation to cancel
+- The id belongs to this registration and remains available to Drop after the await
 
 Responsibilities:
 - Retain the operation id
@@ -867,7 +877,8 @@ remove the waiter and records the id before handing any newly available delivery
 worker.
 
 Error Handling: Dropping a timed-out future cancels its registration. If a completion already
-removed the waiter, cleanup still discards any stale early entry for that id.
+removed the waiter, cleanup still discards any stale early entry for that id. Other
+correlation ids remain unaffected.
 
 Performance Considerations: Cancellation uses the correlation id for direct waiter lookup. A
 worker drains newly available events without making the dropping thread call the sink.
@@ -930,8 +941,13 @@ impl Drop for Registration {
 /*
 Purpose: RAII admission of one bounded local read, returned by PendingMap::begin_read. The read
 holds it across its blocking C call, so close_admission() waits until the read has left the C ABI.
+A local read returns its result directly through a buffer. It therefore contributes to the active
+read count without adding an operation waiter to the map.
 
-Fields: pending retains the shared map until the read exits.
+Fields:
+- pending shares the map that admitted the local read
+- The shared state behind pending counts this read until the guard drops
+- The map also provides the condition variable that wakes shutdown when work ends
 
 Responsibilities:
 - Represent an admitted read
@@ -954,8 +970,9 @@ Thread Safety: The blocking worker keeps the guard while using the native handle
 on the shared condition variable and observes the reader count under the same mutex that
 protects admission.
 
-Error Handling: An early return releases the admission count just as a successful read does. If
-a read outlasts the shutdown wait, close_admission reports DeadlineExpired.
+Error Handling: An early return releases the admission count just as a successful read does. If a
+read outlasts the shutdown wait, close_admission reports DeadlineExpired. The guard still releases
+its slot when that read finishes.
 
 Performance Considerations: The guard shares existing state and requires no per-read channel.
 The worker takes the state lock only for admission and release.
@@ -1669,6 +1686,9 @@ enum InboundEvent {
 
 /*
 Purpose: Shares the event and log queues between callback producers and the single pump consumer.
+Completions, terminal failures and update requirements use the priority queue so a full queue of
+ordinary UI traffic cannot displace them. The log queue has its own bound. Closing admission lets
+the consumer finish accepted work and signal when the final flush has completed.
 
 Fields:
 - priority holds terminal and update records
@@ -1799,17 +1819,18 @@ admission until delivery, one bounded log queue and one consumer; emit is synchr
 non-blocking, so a slow UI or a slow log file never stalls the callback thread.
 
 Fields:
-pending: the adapter's map and the one outbound order over the app's EventSink; log: the shell's
-LogSink; queues: priority completions/failures + bounded UI and log FIFOs; capacity:
-EVENT_QUEUE_CAPACITY.
+- pending matches waiters and orders delivery through the domain event sink
+- log accepts copied lines and diagnostics from the consumer
+- queues shares the priority, UI and log queues and their wake signal with the consumer
 
 IPC Contract:
-CoreEvent emitted to EventSink through the pending map; src-tauri/src/app/composition_root.rs maps
-it to Envelope<Event> on ipc::events::EVENT_NAME.
+- The pump hands domain events to EventSink in the pending map's order
+- The composition root converts each event to its versioned Envelope<Event>
+- The main window receives the envelope on ipc::events::EVENT_NAME
 
 Examples:
-// Invariant: terminal events take priority over bounded UI traffic
-pump.submit(record)?;
+- A completion reaches the priority queue even when all UI slots are occupied
+- A duplicate completion produces a diagnostic without another event
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -2056,7 +2077,9 @@ impl Drop for EventPump {
 
 /*
 Purpose: Owns the consumer loop for one core and connects its callback queues to pending operations
-and the log sink.
+and the log sink. The worker selects priority records before ordinary traffic and releases the
+queue mutex before decoding or invoking a sink. When admission closes, it finishes delivery and
+flushes the log before reporting that the queues have drained.
 
 Fields:
 - pending routes operations and ordered events

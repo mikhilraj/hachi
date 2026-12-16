@@ -296,9 +296,11 @@ Invariants:
 - Exactly one CallbackSink per core
 - Both fields are Send + Sync
 - No borrowed view outlives a trampoline call
+- The callback table borrows its target without taking ownership of the Arc
 
 Thread Safety: CallbackSink is Send + Sync. Trampolines enqueue owned data on the delivering
-thread. PumpTask uses the sinks on Tauri's Tokio blocking pool.
+thread. PumpTask uses the sinks on Tauri's Tokio blocking pool. The adapter retains the shared sink
+while a callback can still borrow it.
 
 Error Handling: EventPump::submit and submit_log are non-blocking and report drops via
 EventPumpError; LogSink handles its own failures on the pump task; a trampoline never returns an
@@ -308,18 +310,19 @@ Parameters:
 - `user_data`: the Arc<CallbackSink> pointer installed by _set_callbacks
 - `event`: a library-owned record valid only for this call
 
-Returns:
-Nothing for the two report-only members; {C_PREFIX}_STATUS_UNSUPPORTED for the three
-request/response members.
+Returns: The reporting callbacks return no status. The three request callbacks return the
+unsupported status without writing any output.
 
 Errors:
-A NULL pointer or a caught panic is swallowed; no callback returns a Rust error.
+- A null sink or payload stops the corresponding report before it reads either pointer
+- A caught panic triggers a best effort diagnostic and stays inside the callback boundary
+
+Performance Considerations: Both reporting callbacks submit owned values to existing queues. The
+consumer handles decoding and log writes so the delivering thread avoids those costs.
 
 Examples:
-// Invariant: all five callbacks share the live sink through user_data
-let table = sink.to_ffi();
-// SAFETY: core is live and `sink` stays alive inside CabiCore until _set_callbacks(NULL) drains it
-unsafe { {c_prefix}_core_set_callbacks(core.as_ptr(), &table) };
+- The adapter borrows the live sink address when constructing the callback table
+- An on_log call submits its copied line through the same sink's pump
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -354,7 +357,10 @@ Related_tickets: N/A
 */
 impl CallbackSink {
     /*
-    Purpose: Builds the one sink the composition root installs.
+    Purpose: Builds the one sink the composition root installs. The event pump already owns the
+    queues that receive event records and log lines. The separate log reference lets the adapter
+    report shutdown failures even after detaching the callback table. Keeping both in one
+    allocation gives the adapter a stable target to share when it wraps the sink in an Arc.
 
     Parameters:
     - pump owns the callback queues
@@ -384,7 +390,7 @@ impl CallbackSink {
 
     Thread Safety: Construction moves both values into a single owner before any pointer is
     published. The caller places the sink in an Arc so callbacks can borrow it safely across
-    threads.
+    threads. Registration follows construction on the startup path.
 
     Performance Considerations: The constructor moves the pump and the log reference into place. It
     starts no worker and allocates no additional queue.
@@ -407,13 +413,17 @@ impl CallbackSink {
     }
 
     /*
-    Purpose: to_ffi builds the one callback table. user_data is the Arc's raw pointer, which stays
-    valid while CabiCore's Mutex<Option<Arc<CallbackSink>>> holds the Arc; the five members are the
-    trampolines below.
+    Purpose: to_ffi builds the callback table that the adapter installs with the core. The
+    user_data pointer borrows the sink that CabiCore retains in an Arc. Two reporting callbacks
+    use this address to find their queues. The other three callbacks decline unsupported requests
+    without borrowing the sink or inspecting the supplied buffers.
 
-    Parameters: self borrows the Arc that keeps the installed CallbackSink alive.
+    Parameters:
+    - self borrows the Arc that owns the installed CallbackSink
+    - The receiver must remain alive for every callback that can use the returned user_data pointer
 
-    Returns: the {c_prefix}_core_callbacks_t the C ABI copies in _set_callbacks.
+    Returns: The returned {c_prefix}_core_callbacks_t contains five function pointers and the
+    shared sink address that the core copies during registration.
 
     Safety: The pointer must not outlive the Arc; CabiCore keeps the Arc alive across every
     _set_callbacks replacement and only drops it on a successful NULL clear. A failed clear leaves
@@ -442,7 +452,7 @@ impl CallbackSink {
 
     Thread Safety: The table contains a borrowed address and function pointers. The adapter retains
     the Arc during concurrent calls and waits for callbacks to drain before releasing the last
-    reference.
+    reference. The table itself owns no reference count.
 
     Performance Considerations: Building the fixed table takes no queue lock. Borrowing the pointer
     avoids an allocation or a reference count change for each entry.
@@ -487,10 +497,11 @@ fn log_callback_panic(sink: &CallbackSink, action_kind: &str) {
 }
 
 /*
-Purpose: on_event copies the borrowed {c_prefix}_agent_event_t into an owned AgentEventRecord
-and queues it with EventPump::submit on the delivering thread. PumpTask::run decodes
-records, resolves PendingMap entries and emits CoreEvent through EventSink on Tauri's Tokio
-blocking pool. The trampoline uses no blocking I/O, stores no borrowed view and calls no verb.
+Purpose: on_event copies the borrowed {c_prefix}_agent_event_t into an owned AgentEventRecord and
+queues it with EventPump::submit on the delivering thread. PumpTask::run decodes records, resolves
+PendingMap entries and emits CoreEvent through EventSink on Tauri's Tokio blocking pool. The
+trampoline uses no blocking I/O, stores no borrowed view and calls no verb. The core can reclaim
+the source record immediately after return.
 
 Parameters:
 - `user_data`: the Arc<CallbackSink> pointer installed by _set_callbacks; a NULL pointer does
@@ -659,7 +670,9 @@ fn unsupported() -> {c_prefix}_status_t {
 
 /*
 Purpose: read_screen answers UNSUPPORTED because a desktop shell cannot read another application's
-screen.
+screen. The callback table still needs a function for this slot so the library receives a definite
+answer. Returning the fixed status leaves the output buffer untouched and avoids representing an
+unavailable screen as a successful read of zero bytes.
 
 Parameters:
 - _user_data is ignored and remains owned by the adapter
@@ -721,7 +734,9 @@ pub unsafe extern "C" fn read_screen(
 
 /*
 Purpose: take_screenshot answers UNSUPPORTED because the desktop's own webview is not a device
-screen.
+screen. The caller may specify a maximum edge length, but there is no image to scale or encode. The
+function leaves the screenshot structure exactly as supplied and returns the same status for every
+size, including a zero bound.
 
 Parameters:
 - _user_data is ignored and remains owned by the adapter
@@ -784,7 +799,10 @@ pub unsafe extern "C" fn take_screenshot(
 }
 
 /*
-Purpose: perform answers UNSUPPORTED because a desktop shell acts in no other application.
+Purpose: perform answers UNSUPPORTED because a desktop shell acts in no other application. The
+callback fills the action slot required by the C table without interpreting a request or sending it
+to the window. The caller receives a status immediately and must ignore the outcome pointer because
+this function never writes an action result.
 
 Parameters:
 - _user_data is ignored and remains owned by the adapter

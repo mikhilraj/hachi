@@ -815,13 +815,24 @@ pub struct DecideApprovalOutcome {
 }
 
 /*
-Purpose: Pure domain tray menu labels (no serde; ipc converts from SetTrayLabelsRequest).
+Purpose: TrayLabels keeps the four action names together in a domain value that knows nothing
+about serialization or native menu handles. Presentation converts SetTrayLabelsRequest into this
+value so the adapter can validate the complete translation before changing any menu item. The
+shell supplies English labels during startup. The UI replaces all four strings together on mount
+and whenever the user changes locale.
 
 Fields:
 - `show` (`String`) names the action that restores the window
 - `hide` (`String`) names the action that puts it away
 - `settings` (`String`) names the settings action
 - `quit` (`String`) names the exit action
+
+Methods:
+- TrayLabels::new supplies Show, Hide, Settings and Quit
+- Default::default delegates to new so both startup paths agree
+- From<SetTrayLabelsRequest> moves the four translated strings into the domain value
+- Clone::clone gives the main thread an owned copy for the scheduled update
+- Clone::clone_from records the complete set after a successful menu update
 
 Responsibilities:
 - Keep the four action names together
@@ -839,14 +850,16 @@ Invariants:
 - Only text crosses this port
 - The domain holds no native menu handles
 
-Thread Safety: Commands own the label strings. The adapter clones them for the main thread
-before returning to the command worker.
+Thread Safety: Commands own the label strings. The adapter clones them for the main thread before
+returning to the command worker. The scheduled task can therefore finish after the request and its
+borrowed labels have gone out of scope.
 
-Error Handling: The handler rejects empty labels. The tray adapter checks length and
-availability before dispatch and reports native write failures on the main thread.
+Error Handling: The handler rejects empty labels. The tray adapter checks length and availability
+before dispatch and reports native write failures on the main thread. An incomplete rollback leaves
+the previous complete set available for another attempt.
 
 Performance Considerations: The UI sends one set on mount and on each locale change. The adapter
-updates existing menu items.
+updates existing menu items. The item identifiers and their actions stay in place.
 
 Platform Support: Windows uses the tray menu. Linux can show the same four actions in the
 application menu when no tray host is available.
@@ -858,6 +871,7 @@ Accessibility:
 Examples:
 - The initial menu uses English defaults
 - Changing locale replaces all four names together
+- A session without a tray host uses these labels in the window menu
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -969,9 +983,18 @@ pub enum TrayError {
 }
 
 /*
-Purpose: Outbound port for updating desktop tray labels; implemented in src-tauri/src/app/tray.rs.
+Purpose: TrayPort gives application code a way to replace the four menu labels without
+handling a native window or tray icon. The composition root supplies the Tauri implementation.
+It checks the complete translation and schedules the update on the main thread. The caller
+learns whether dispatch succeeded, while the UI receives a separate TrayLabelsApplied event
+after all four native menu writes take effect.
 
-Methods: set_labels borrows the four localized action names and returns a dispatch result.
+Methods:
+- set_labels borrows one complete TrayLabels value
+- The adapter checks all four strings before scheduling the update
+- The call reports InvalidLabel with the offending field for an invalid translation
+- An absent application handle or a scheduling failure returns Unavailable
+- Success confirms dispatch and leaves native writes to the main thread
 
 Responsibilities:
 - Accept a complete label set
@@ -1383,8 +1406,10 @@ pub enum CoreOutcome {
 
 /*
 Purpose: CorePort is the shell's contract with the in-process core. Its 14 operational methods
-return BoxFuture so callers can await a typed outcome or CoreError. The two handshake methods
-and shutdown are synchronous. The trait stays Tauri-free and testable.
+return BoxFuture so callers can await a typed outcome or CoreError. The two handshake methods and
+shutdown are synchronous. The trait stays Tauri-free and testable. This lets the application use
+the same methods with a live adapter, a port that reports an incompatible library or a test double
+that supplies typed outcomes.
 
 Responsibilities:
 - Declare one method per core-backed command, with typed input where needed and a typed outcome
@@ -1400,12 +1425,15 @@ Invariants:
 - Only 14 of the 19 IPC commands have operational methods. There is no generic execute(verb, json)
 - Every method is Send and every future is Send
 - Each operational method has a command, adapter implementation and fixture
+- The compatibility query remains available when operational calls are refused
 
 Thread Safety: CorePort is Send + Sync; implementations are called from the Tauri runtime and may
-dispatch blocking work internally.
+dispatch blocking work internally. The application awaits the returned future without holding a
+lock on the shared port or its pending operations.
 
-Error Handling: Every fallible method returns Result<_, CoreError>. The adapter maps a C status
-to one CoreError arm before it leaves core/.
+Error Handling: Every fallible method returns Result<_, CoreError>. The adapter maps a C status to
+one CoreError arm before it leaves core/. An unbound operation reports CAPABILITY_UNSUPPORTED while
+admission is open and SHUT_DOWN once admission closes.
 
 Performance Considerations: A bounded local read runs on a blocking worker without a timer.
 For a network-backed verb, the adapter registers the correlation id returned by the C ABI and
@@ -1413,14 +1441,21 @@ awaits the completion on a oneshot under COMMAND_TIMEOUT_MS. The pending map res
 waiter before emitting the same result through EventSink.
 
 Examples:
-let loans = state.list_loans(request.into()).await?;
+- list_loans returns a page with the local read id
+- compatibility reports a refused library before hello can succeed
+- shutdown returns the drain outcome to the composition root
 
 Methods:
-- expected_abi_version and compatibility: the handshake's version and the startup refusal
-- list_loans, get_loan, decide_approval, login, verify_otp, sign_out, list_holds, place_hold,
-  cancel_hold, list_fines, pay_fine, get_profile, update_profile and export_logs: 14 operations
-- shutdown: once, returning the DrainOutcome for admitted calls and the pump
-- Each async method returns BoxFuture<'_, Result<_, CoreError>> and is Send
+- expected_abi_version reports the ABI the shell was built against
+- compatibility exposes any startup refusal
+- list_loans and get_loan read a page or a single row
+- login, verify_otp and sign_out manage the session
+- decide_approval submits the user's choice
+- list_holds, place_hold and cancel_hold describe hold operations
+- list_fines and pay_fine expose the fine operations
+- get_profile and update_profile share a profile result
+- export_logs reads redacted records
+- shutdown returns the drain outcome
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1779,11 +1814,17 @@ pub enum CoreEvent {
 }
 
 /*
-Purpose: EventSink is the outbound event port. The app implements it over the Tauri AppHandle; the
-pump calls emit synchronously and never blocks. It is object-safe and Send + Sync so the pump can
-hold Arc<dyn EventSink>.
+Purpose: EventSink lets the pump hand a domain event to the host without depending on a window or
+an IPC type. The composition root maps each event and manages delivery through the UI channel. A
+synchronous call transfers ownership of the value. The pump receives no acknowledgement from the
+webview and never waits for the native notification worker to display a notice.
 
-Methods: emit takes ownership of one CoreEvent and returns no delivery status.
+Methods:
+- emit consumes one CoreEvent in delivery order
+- For progress the host forwards the step and label with the operation id
+- For a completion the host uses the result already selected for the waiter
+- For a notice the host separates the native copy from the in-app text
+- The call returns unit while the channel tracks acknowledgements for retained events
 
 Responsibilities:
 - Receive ordered domain events
@@ -1856,6 +1897,8 @@ Methods:
 - log accepts a structured line
 - try_log submits a diagnostic during shutdown
 - flush finishes accepted writes
+- The default try_log delegates to log for sinks that perform no I/O
+- The default flush does nothing for a sink with no buffered writes
 
 Responsibilities:
 - Receive allow-listed fields
@@ -1879,10 +1922,11 @@ thread, off the callback thread and off every calling thread.
 
 Error Handling: A failed shutdown can still submit a best-effort diagnostic. The desktop writer
 counts dropped lines on saturation and handles flush failures locally because this port has no
-error return.
+error return. The pump cannot retry a failed write through a return value.
 
-Performance Considerations: The pump handles ordinary writes outside callbacks. A bounded
-submission path keeps slow file operations off the shutdown thread.
+Performance Considerations: The pump handles ordinary writes outside callbacks. A
+bounded submission path keeps slow file operations off the shutdown thread. The final
+flush follows the last accepted line.
 
 Examples:
 - Record a copied log line

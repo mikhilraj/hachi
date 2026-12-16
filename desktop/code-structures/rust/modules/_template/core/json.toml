@@ -179,14 +179,15 @@ output_example = '''
 //! # Core Record Codec
 //!
 //! The codec copies borrowed callback data and decodes C ABI JSON through private wire types. It
-//! checks record shapes and completion kinds before passing outcomes and events to the domain.
-//! This keeps serialization details inside infrastructure and leaves IPC conversion to the
-//! presentation boundary.
+//! checks record shapes and completion kinds before passing outcomes and events to the domain. The
+//! pump can then resolve a waiter and publish its result from the same decoded value. IPC
+//! conversion stays in presentation.
 //!
 //! ## Responsibilities
 //! - Copy callback views while the core still owns their storage
 //! - Check the shape of a result against the operation awaiting it
 //! - Convert validated records to domain outcomes and allow-listed log lines
+//! - Reject malformed views before treating a missing result as an empty success
 //!
 //! ## Contains
 //! - `AgentEventRecord` owns the fields needed after a callback returns
@@ -205,6 +206,7 @@ output_example = '''
 //! - The pending operation determines the expected result type
 //! - Sign-out succeeds only with an empty result
 //! - Only the presentation layer defines the UI wire format
+//! - Each SDK record must be a JSON object, even when it appears inside a list
 //!
 //! ## Thread Safety
 //! Callback threads copy fields into owned records. The pump can decode a queued record after the
@@ -332,7 +334,10 @@ pub enum CompletionKind {
 }
 
 /*
-Purpose: The shell's local projection of the C event struct; only the fields the pump maps are kept.
+Purpose: AgentEventRecord owns the data that the pump will need after the library reclaims its
+callback buffers. The copy routine selects fields by event kind and supplies local defaults for the
+rest. A separate flag distinguishes an invalid result view from a legitimate empty result, which
+matters when the waiting operation expects no bytes.
 
 Fields:
 - kind, correlation_id, status and code identify the event and result
@@ -357,12 +362,13 @@ Invariants:
 - Malformed and absent results stay distinct
 - Only a waiter determines a completion shape
 
-Thread Safety: The callback constructs the record on the delivering thread. Moving it into the
-pump transfers all owned buffers so the consumer can decode after the original callback has
-returned.
+Thread Safety: The callback constructs the record on the delivering thread. Moving it into the pump
+transfers all owned buffers so the consumer can decode after the original callback has returned. No
+consumer needs to borrow the callback pointer.
 
-Error Handling: A malformed completion produces a correlated error. Unknown event kinds and
-invalid notice contents return diagnostics to the worker, which skips the affected event.
+Error Handling: A malformed completion produces a correlated error. Unknown event kinds and invalid
+notice contents return diagnostics to the worker, which skips the affected event. Other queued
+records remain available for processing.
 
 Performance Considerations: Copying only the views used by the current kind avoids allocating
 unrelated buffers. The pump performs expensive parsing outside the callback.
@@ -638,7 +644,9 @@ fn exact_name(names: &[&'static str], value: &str) -> Option<&'static str> {
 
 /*
 Purpose: Decodes the login result with its required string correlation id so a missing id fails at
-the ABI boundary.
+the ABI boundary. The expiry timestamp and resend delay pass through to the application. The string
+in the record establishes that the expected field was present, while the completion supplies the
+actual id that connects the result to its waiting command.
 
 Fields:
 - otp_expires_at_ms gives the expiry instant
@@ -663,7 +671,8 @@ Invariants:
 - The domain owns the converted values
 
 Thread Safety: Each decode owns a separate LoginWire value. The worker can move its fields into
-the result without a lock or a reference to the original input buffer.
+the result without a lock or a reference to the original input buffer. Concurrent logins use
+distinct completion identifiers.
 
 Error Handling: A missing correlation_id fails decoding. The enclosing decoder rejects the
 result as INTERNAL so callers never receive an outcome assembled from only the fields that
@@ -705,9 +714,15 @@ struct LoginWire {
 }
 
 /*
-Purpose: Extracts the opaque account id returned by session verification.
+Purpose: Extracts the opaque account id returned by session verification. The result must be a JSON
+object with a string account_id before the decoder can construct the domain session outcome. The
+shell retains that identifier internally. The verification response uses the completion id to
+identify the call and exposes no token or account details to the webview.
 
-Fields: account_id holds the opaque account identifier.
+Fields:
+- account_id is the required identifier of the verified account
+- The field must hold a JSON string in the session object
+- Its owned value moves into SessionOutcome independently of the operation id
 
 Responsibilities:
 - Decode the SessionWire fields
@@ -726,8 +741,9 @@ Invariants:
 - The decoder retains no borrowed C views
 - The domain owns the converted values
 
-Thread Safety: Each decode owns a separate SessionWire value. The worker can move its fields
-into the result without a lock or a reference to the original input buffer.
+Thread Safety: Each decode owns a separate SessionWire value. The worker can move its fields into
+the result without a lock or a reference to the original input buffer. The account string moves
+into the session outcome.
 
 Error Handling: A numeric account id fails decoding. The enclosing decoder rejects the result as
 INTERNAL so callers never receive an outcome assembled from only the fields that happened to
@@ -763,11 +779,15 @@ struct SessionWire {
 }
 
 /*
-Purpose: Decodes an integer amount together with the currency that determines its minor unit.
+Purpose: Decodes an integer amount together with the currency that determines its minor unit. An
+approval may omit its amount entirely, but a present amount must be an object with both fields. The
+conversion preserves the signed quantity and the original currency in CoreMoneyAmount without
+rounding, scaling or choosing a default denomination for the caller.
 
 Fields:
 - minor_units holds an integer quantity
 - currency identifies its denomination
+- Both fields are required whenever an approval includes the amount object
 
 Responsibilities:
 - Decode the MoneyAmountWire fields
@@ -787,7 +807,8 @@ Invariants:
 - The domain owns the converted values
 
 Thread Safety: Each decode owns a separate MoneyAmountWire value. The worker can move its fields
-into the result without a lock or a reference to the original input buffer.
+into the result without a lock or a reference to the original input buffer. The quantity and
+currency move together into the domain result.
 
 Error Handling: A fractional minor unit fails decoding. The enclosing decoder rejects the result
 as INTERNAL so callers never receive an outcome assembled from only the fields that happened to
@@ -826,7 +847,9 @@ struct MoneyAmountWire {
 
 /*
 Purpose: Collects optional browser and payment destinations with their expected origin, package and
-related task id.
+related task id. An approval can omit the handoff object. When present, the decoder carries the
+supplied strings into the domain record without launching a browser or payment application. This
+keeps the constraints available to the component that eventually handles the destination.
 
 Fields:
 - url and payment_uri describe optional destinations
@@ -851,7 +874,8 @@ Invariants:
 - The domain owns the converted values
 
 Thread Safety: Each decode owns a separate ApprovalHandoffWire value. The worker can move its
-fields into the result without a lock or a reference to the original input buffer.
+fields into the result without a lock or a reference to the original input buffer. No destination
+is stored in shared decoder state.
 
 Error Handling: A numeric task_id fails decoding. The enclosing decoder rejects the result as
 INTERNAL so callers never receive an outcome assembled from only the fields that happened to
@@ -895,8 +919,11 @@ struct ApprovalHandoffWire {
 }
 
 /*
-Purpose: Decodes the approval result with its optional amount and handoff, keeping the decision as
-text for validation.
+Purpose: Decodes the approval result with its optional amount and handoff, keeping the
+decision as text for validation. Both approval verbs use this shape. The decoder checks a
+supplied decision against the exact lowercase names approved and denied before building the
+outcome. The approval and task identifiers travel alongside the summary, kind and expiry
+regardless of whether a handoff is present.
 
 Fields:
 - approval_id and task_id identify the decision
@@ -920,8 +947,9 @@ Invariants:
 - The decoder retains no borrowed C views
 - The domain owns the converted values
 
-Thread Safety: Each decode owns a separate DecideApprovalWire value. The worker can move its
-fields into the result without a lock or a reference to the original input buffer.
+Thread Safety: Each decode owns a separate DecideApprovalWire value. The worker can move its fields
+into the result without a lock or a reference to the original input buffer. Each waiter receives
+the decision for its own approval.
 
 Error Handling: An unknown decision fails conversion. The enclosing decoder rejects the result
 as INTERNAL so callers never receive an outcome assembled from only the fields that happened to
@@ -1292,11 +1320,16 @@ fn map_level(level: i32) -> LogLevel {
 }
 
 /*
-Purpose: Isolates the loan record's JSON representation from the domain type used by callers.
+Purpose: Isolates the loan record's JSON representation from the domain type used by callers. The
+single loan lookup expects one object, while the list decoder expects an array of objects with the
+same fields. Both routes preserve the original id, category, date and status so the detail view can
+use the same values as the corresponding list row.
 
 Fields:
-- id and kind identify the loan
-- due_on and status retain the returned date and state
+- id identifies the loan for later lookups
+- kind names the category assigned by the core
+- due_on preserves the returned date string
+- status describes the current state of the loan
 
 Responsibilities:
 - Decode the LoanSummaryWire fields
@@ -1316,7 +1349,8 @@ Invariants:
 - The domain owns the converted values
 
 Thread Safety: Each decode owns a separate LoanSummaryWire value. The worker can move its fields
-into the result without a lock or a reference to the original input buffer.
+into the result without a lock or a reference to the original input buffer. The list and detail
+readers share no mutable row storage.
 
 Error Handling: A missing id invalidates the row. The enclosing decoder rejects the result as
 INTERNAL so callers never receive an outcome assembled from only the fields that happened to
@@ -1432,6 +1466,9 @@ pub fn decode_loan_summary(bytes: &[u8]) -> Result<LoanSummaryOutcome, CoreError
 
 /*
 Purpose: Decodes one outstanding fine with its amount and due instant from the core's alert record.
+The alert identifier becomes the fine identifier in the domain summary. The decoder combines the
+signed quantity with its currency and preserves the deadline in milliseconds. A row with missing or
+mistyped fields fails the read before a partial list can reach the caller.
 
 Fields:
 - alert_id identifies the fine
@@ -1455,8 +1492,9 @@ Invariants:
 - The decoder retains no borrowed C views
 - The domain owns the converted values
 
-Thread Safety: Each decode owns a separate FineAlertWire value. The worker can move its fields
-into the result without a lock or a reference to the original input buffer.
+Thread Safety: Each decode owns a separate FineAlertWire value. The worker can move its fields into
+the result without a lock or a reference to the original input buffer. Each read builds an
+independent collection of fine summaries.
 
 Error Handling: A missing currency invalidates the row. The enclosing decoder rejects the result
 as INTERNAL so callers never receive an outcome assembled from only the fields that happened to
@@ -1527,11 +1565,15 @@ pub fn decode_fine_list(bytes: &[u8]) -> Result<Vec<FineSummaryOutcome>, CoreErr
 }
 
 /*
-Purpose: Represents one field retained by the core for a redacted log export.
+Purpose: Represents one field retained by the core for a redacted log export. The decoder
+expects a JSON object with two strings at each position in the fields array. It transfers the
+key and value into a pair in the same position. A positional array in place of the object
+makes the entire export malformed.
 
 Fields:
 - key names the exported field
 - value holds its redacted text
+- Both strings must be present in the same object to form one exported pair
 
 Responsibilities:
 - Decode the LogFieldWire fields
@@ -1551,7 +1593,8 @@ Invariants:
 - The domain owns the converted values
 
 Thread Safety: Each decode owns a separate LogFieldWire value. The worker can move its fields
-into the result without a lock or a reference to the original input buffer.
+into the result without a lock or a reference to the original input buffer. The resulting
+pair belongs to one exported record.
 
 Error Handling: A non-string value invalidates the field. The enclosing decoder rejects the
 result as INTERNAL so callers never receive an outcome assembled from only the fields that
@@ -1589,11 +1632,15 @@ struct LogFieldWire {
 }
 
 /*
-Purpose: Groups the exported log level with the fields that passed the core's redaction checks.
+Purpose: Groups the exported log level with the fields that passed the core's redaction checks. The
+level must be an exact lowercase severity name from LOG_LEVELS. The decoder checks every nested
+field object before building the exported record. It preserves the order of the key and value pairs
+without merging repeated keys or adding shell diagnostics.
 
 Fields:
 - level gives the severity name
 - fields contains the ordered exported entries
+- Each entry in fields must supply the two strings required by LogFieldWire
 
 Responsibilities:
 - Decode the LogRecordWire fields
@@ -1612,8 +1659,9 @@ Invariants:
 - The decoder retains no borrowed C views
 - The domain owns the converted values
 
-Thread Safety: Each decode owns a separate LogRecordWire value. The worker can move its fields
-into the result without a lock or a reference to the original input buffer.
+Thread Safety: Each decode owns a separate LogRecordWire value. The worker can move its fields into
+the result without a lock or a reference to the original input buffer. Parallel exports build
+separate vectors of field pairs.
 
 Error Handling: An unknown level invalidates the export. The enclosing decoder rejects the
 result as INTERNAL so callers never receive an outcome assembled from only the fields that

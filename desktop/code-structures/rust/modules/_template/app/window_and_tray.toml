@@ -229,9 +229,16 @@ use shell_domain::port::{TrayError, TrayLabels, TrayPort};
 use shell_presentation::ipc::events::{EVENT_NAME, Event};
 
 /*
-Purpose: Composition-root tray adapter implementing shell_domain::port::TrayPort (S-66).
+Purpose: TauriTrayAdapter implements the domain TrayPort for the composition root. It checks all
+four translated labels on the calling thread and schedules the native menu change on the main
+thread. The command can report successful dispatch immediately. The UI receives confirmation of the
+actual change only after the native writes succeed.
 
-Fields: app shares the optional handle that setup installs and shutdown removes.
+Fields:
+- app holds the shared slot for the Tauri application handle
+- The Arc lets setup and the adapter refer to the same slot
+- The mutex protects cloning the handle while shutdown can clear it
+- An empty Option indicates that dispatch is unavailable
 
 Responsibilities:
 - Validate all four labels
@@ -247,6 +254,7 @@ Invariants:
 - Validate before dispatch
 - Release the slot lock before scheduling
 - Keep native handles on the main thread
+- Successful scheduling alone never emits TrayLabelsApplied
 
 Thread Safety: Command workers clone the handle under the slot mutex and move owned labels into
 a main-thread closure.
@@ -360,9 +368,10 @@ impl TrayPort for TauriTrayAdapter {
 }
 
 /*
-Purpose: TrayLabels carries the four menu labels the UI sets through set_tray_labels. The
-shell keeps no i18n catalog: the defaults are English constants and the UI sends its own strings
-on mount and on every locale change. The item ids never change; only the labels do.
+Purpose: TrayLabels carries the four menu labels that the UI sets through set_tray_labels. The
+shell supplies English defaults while the window loads. On mount and on every locale change the UI
+sends the complete translation. The same strings serve the window menu in a session without a tray
+host. Changing the labels leaves the action ids intact.
 
 Fields:
 - `show` (`String`) names the action that restores the window
@@ -379,19 +388,23 @@ Responsibilities:
 Collaborators:
 - commands::settings::set_tray_labels, the only setter
 - tray::build, which builds the four items from the current labels
+- TauriTrayAdapter checks the strings before scheduling the native update
 
 Invariants:
 - Each label is non-empty and at most MAX_TRAY_LABEL_LEN characters
 - The four item ids are constants; the UI never sends an id
 - The tray tooltip is {display_name}, set once by tray::build
+- The applied labels advance only after every native write succeeds
 
-Thread Safety: The adapter clones TrayLabels for the main thread before scheduling the update.
+Thread Safety: The adapter clones TrayLabels for the main thread before scheduling the update. The
+command can then release its request.
 
 Error Handling: A label that fails validation returns TrayError::InvalidLabel { field } (mapped
 via ShellError::Tray in commands::error to VALIDATION_FAILED with DetailKey::Field); the previous
 labels stay applied.
 
 Performance Considerations: set_labels updates four strings in place on mount and locale change.
+The menu keeps its existing item handles.
 
 Platform Support:
 - Windows 11 22H2+: the tray menu is keyboard reachable and the title is the window's name
@@ -406,8 +419,8 @@ Accessibility:
 - 200% text and 200% OS scaling keep the menu unclipped; high contrast follows the system theme
 
 Examples:
-let labels = TrayLabels::new();
-set_labels(app, &labels)?;
+- TrayLabels::new() supplies the initial English menu
+- A locale change passes all four translated strings to set_labels
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -574,11 +587,15 @@ fn on_close_requested(app: &AppHandle, window: &WebviewWindow, event: &WindowEve
 
 /*
 Purpose: Keeps the installed menu items and their last complete labels together for updates and
-rollback.
+rollback. Each native write can fail after changing the displayed text. The update routine walks
+the attempted items in reverse order, including the failing item, and tries to restore their
+previous text. A later request writes every label again so it can repair an incomplete rollback.
 
 Fields:
-- show and hide control window visibility
-- settings and quit retain their action ids
+- show restores the main window
+- hide puts the window away
+- settings opens the settings view
+- quit requests application exit
 - applied stores the last complete set of labels
 
 Responsibilities:
@@ -595,6 +612,7 @@ Invariants:
 - Item ids stay fixed
 - Only a complete update advances applied
 - Rollback includes the failing item
+- Each new request attempts all four writes even if some labels already match
 
 Thread Safety: The main thread owns the thread-local menu and takes it out of its cell during an
 update.

@@ -462,8 +462,9 @@ Ownership: The key is borrowed for the _core_new call only and zeroized by the k
 after it; the event sink is cloned into the one CallbackSink.
 
 Lifecycle: The composition root builds the configuration before starting the core. Borrowed
-views remain valid through core_new. Dropping the configuration clears the key while the adapter
-retains its event sink and local id generator.
+views remain valid through core_new. Dropping the configuration clears the key while the
+adapter retains its event sink and local id generator. The borrowed directory and version views
+expire when initialization returns.
 
 Fields:
 - key and data_dir supply storage inputs
@@ -488,17 +489,20 @@ Invariants:
 - Views never outlive the configuration
 
 Thread Safety: The startup thread owns the configuration while the library reads its views. The
-event sink can be shared with the pump independently of the borrowed configuration.
+event sink can be shared with the pump independently of the borrowed configuration. Commands never
+borrow the startup key or path views.
 
 Error Handling: A directory that cannot be expressed as UTF-8 fails conversion with
-invalid_argument. A startup failure drops the configuration and clears the key even when no
-handle was created.
+invalid_argument. A startup failure drops the configuration and clears the key even when no handle
+was created. The caller receives no partially initialized adapter.
 
 Performance Considerations: The configuration lends byte slices directly to the initialization
-call. Only the event sink reference and id generator need to survive that call.
+call. Only the event sink reference and id generator need to survive that call. The library borrows
+the key directly from its fixed array.
 
-Platform Support: Windows and Linux use the same C signatures and record encodings. The linked
-library must match the target architecture.
+Platform Support:
+- Windows startup converts the selected data directory to a UTF-8 view for the library
+- Linux passes its resolved data directory through the same configuration record
 
 Examples:
 - Changing the language tag updates the next configuration view
@@ -684,13 +688,18 @@ const UNBOUND_OPERATION_CODE: &str = "CAPABILITY_UNSUPPORTED";
 
 /*
 Purpose: Encodes the requested loan limit for the task list ABI without adding serialization
-dependencies to the domain.
+dependencies to the domain. The adapter translates the domain page size into the single JSON field
+that core_list_tasks reads. The worker lends those bytes to the library while it fills a separate
+output buffer. The correlation id belongs to the shell's local read and stays outside this request.
 
-Lifecycle: list_loans constructs this record after checking its input. Serialization creates an
-owned buffer before entering the blocking call. The C string view borrows that buffer only until
-the selected verb returns.
+Lifecycle: After admission, list_loans assigns the read an id and serializes the page limit. The
+blocking worker owns the resulting bytes and lends a string view to core_list_tasks. That borrow
+ends when the call returns the output buffer for decoding.
 
-Fields: limit carries the validated page size.
+Fields:
+- limit is the unsigned page size copied from LoanListInput
+- The JSON number retains the count requested by the caller
+- The limit is the entire request body, with the local read id kept separately
 
 Responsibilities:
 - Isolate the ABI field name
@@ -709,18 +718,20 @@ Invariants:
 - The view borrows live bytes
 - No pointer escapes the call
 
-Thread Safety: Each invocation builds its own record. The worker owns the encoded bytes while
-the core borrows the view, so concurrent operations never depend on a shared serialization
-buffer.
+Thread Safety: Each invocation builds its own record. The worker owns the encoded bytes while the
+core borrows the view, so concurrent operations never depend on a shared serialization buffer. Each
+output buffer also belongs to one read.
 
-Error Handling: If serialization fails, the adapter returns an invalid argument error for
-request before invoking the core. A later non-OK status follows the ordinary ABI error path.
+Error Handling: If serialization fails, the adapter returns an invalid argument error for request
+before invoking the core. A later non-OK status follows the ordinary ABI error path. The adapter
+attaches the local read id to either failure.
 
 Performance Considerations: The adapter serializes the single field once per call. The worker
 passes a view over the resulting bytes without copying them again into a C string.
 
-Platform Support: Windows and Linux use the same C signatures and record encodings. The linked
-library must match the target architecture.
+Platform Support:
+- Windows passes the encoded limit through a borrowed C string view
+- Linux uses the same numeric JSON field regardless of the native pointer width
 
 Examples:
 - A limit of one requests a single row
@@ -744,13 +755,18 @@ struct ListTasksRecord {
 
 /*
 Purpose: Carries the approval id as UTF-8 JSON in a borrowed string view. The selected approve or
-deny verb conveys the decision.
+deny verb conveys the decision. The adapter parses the submitted id and rebuilds its canonical
+spelling before encoding the request. Both verbs accept the same record, so the bytes contain only
+the target. The library supplies the operation id separately for registration with the pending map.
 
-Lifecycle: decide_approval constructs this record after checking its input. Serialization
-creates an owned buffer before entering the blocking call. The C string view borrows that buffer
-only until the selected verb returns.
+Lifecycle: decide_approval constructs this record after checking its input. Serialization creates
+an owned buffer before entering the blocking call. The C string view borrows that buffer only until
+the selected verb returns. The pending map then tracks the operation by its returned id.
 
-Fields: approval_id carries the canonical hyphenated approval identifier.
+Fields:
+- approval_id owns the validated approval identifier
+- Its string uses the canonical hyphenated spelling produced from the parsed bytes
+- The JSON object contains only this field because the verb carries the decision
 
 Responsibilities:
 - Isolate the ABI field name
@@ -769,18 +785,20 @@ Invariants:
 - The view borrows live bytes
 - No pointer escapes the call
 
-Thread Safety: Each invocation builds its own record. The worker owns the encoded bytes while
-the core borrows the view, so concurrent operations never depend on a shared serialization
-buffer.
+Thread Safety: Each invocation builds its own record. The worker owns the encoded bytes while the
+core borrows the view, so concurrent operations never depend on a shared serialization buffer. The
+pending map tracks each resulting id separately.
 
 Error Handling: If serialization fails, the adapter returns an invalid argument error for
 approval_id before invoking the core. A later non-OK status follows the ordinary ABI error path.
+Neither failure produces a successful approval outcome.
 
 Performance Considerations: The adapter serializes the single field once per call. The worker
 passes a view over the resulting bytes without copying them again into a C string.
 
-Platform Support: Windows and Linux use the same C signatures and record encodings. The linked
-library must match the target architecture.
+Platform Support:
+- Windows and Linux both pass the record by value as a borrowed string view
+- On each target the selected verb receives the same UTF-8 identifier spelling
 
 Examples:
 - Approval sends the id to core_approve_step
@@ -848,8 +866,9 @@ Invariants:
 - No verb runs on the UI thread
 - Every record a verb passes crosses as UTF-8 JSON in a {c_prefix}_str_t the verb keeps alive
 
-Thread Safety: Every verb runs on shared_tauri_infrastructure::async_runtime::spawn_blocking.
-The pending map's lock is never held across an await. A callback never calls a verb into the ABI.
+Thread Safety: Every verb runs on shared_tauri_infrastructure::async_runtime::spawn_blocking. The
+pending map's lock is never held across an await. A callback never calls a verb into the ABI.
+Overlapping shutdown calls share the result stored by the first caller.
 
 Error Handling: Read {c_prefix}_last_error_detail before any other ABI call and release both
 detail buffers with {c_prefix}_buf_free on the thread that received the failure. For verbs and
@@ -861,23 +880,25 @@ Performance Considerations: A local read is bounded by the core's in-memory look
 worker registers the correlation id, a network-backed verb awaits its OPERATION_COMPLETED result
 under COMMAND_TIMEOUT_MS.
 
-Lifecycle:
-new -> set_callbacks -> the first verb. Explicit shutdown and Drop share the same shutdown order,
-even if callback installation failed. Detach an installed table before _core_shutdown. The last
-handle drop calls _core_free.
+Lifecycle: Creation checks the ABI and installs callbacks before the first verb can run. Explicit
+shutdown and Drop share the same shutdown order even if installation failed. The adapter attempts
+to detach the table before shutdown. Dropping the final handle frees the core.
 
 Fields:
-handle: the one Arc<CoreHandle>; pending: correlation id -> oneshot; sink: the one CallbackSink;
-shutdown_outcome: the one shutdown's DrainOutcome; mint_local_id: the platform's id source for
-local reads.
-abi: CabiTable holds the injected ABI function pointers.
+- handle shares ownership of the live core with the process guards
+- pending connects each operation id with its completion waiter
+- sink retains the installed callback target
+- shutdown_outcome records the first drain result for all callers
+- mint_local_id supplies fresh identifiers for bounded local reads
+- abi holds the selected table of function pointers
 
 Platform Support:
 - Windows 11 22H2+ and Linux x64: the same extern block; the rlib is linked in process
 - macOS later: the same adapter; the core's cabi feature builds the same exports
 
 Examples:
-let loans = core.list_loans(LoanListInput { limit: 20 }).await?;
+- list_loans serializes a limit of 20 for a bounded read
+- decide_approval registers the returned id before awaiting its completion
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1064,9 +1085,9 @@ Invariants:
 - Diagnostic buffers use buf_free
 - Only the owner frees the core
 
-Thread Safety: Copying immutable function pointers does not transfer handle ownership. The
-invoking thread reads any thread-local failure detail before making another ABI call and
-releases both diagnostic buffers.
+Thread Safety: Copying immutable function pointers does not transfer handle ownership. The invoking
+thread reads any thread-local failure detail before making another ABI call and releases both
+diagnostic buffers. Other workers can use their own copies of the table.
 
 Error Handling: An unexpected version prevents creation. Callers map failed statuses through the
 table and retrieve the diagnostic before cleanup. A failed detail lookup must still allow the
@@ -1075,8 +1096,9 @@ handle to be freed.
 Performance Considerations: Calls use stored function pointers without repeated symbol lookup.
 The handle needs only the small subset that shuts down the core and releases its allocations.
 
-Platform Support: Windows and Linux use the same C signatures and record encodings. The linked
-library must match the target architecture.
+Platform Support:
+- Windows resolves the linked symbols for the architecture of the shell binary
+- Linux uses the C calling convention for the same functions and record layouts
 
 Examples:
 - Production reads abi_version before core_new
@@ -2234,16 +2256,19 @@ so hello fails and the UI opens the update-required view, and shutdown has nothi
 composition root builds it only for that refusal; any other startup failure still exits.
 
 Lifecycle: The composition root selects this port after the ABI check fails. It stays in
-application state for the session and can report the original refusal on each operation.
-Dropping it requires no native cleanup.
+application state for the session and can report the original refusal on each operation. Dropping
+it requires no native cleanup. No callback table was installed for this port.
 
-Fields: refusal stores the startup error returned to callers.
+Fields:
+- refusal owns the CoreError returned by the startup compatibility check
+- The stored error remains available to each later compatibility query
+- Operations clone this error so a caller cannot consume the original refusal
 
 Responsibilities:
-- Keep the window, the tray and the shell-local commands (settings, tray labels, core_status;
-  never the core-backed export_logs) alive while the core is refused
-- Answer every operational command with the refusal and never call the C ABI
+- Keep the window, tray, settings, label updates and diagnostics available after an ABI refusal
+- Refuse every operation, including export_logs, without calling the C ABI
 - Report the refusal through compatibility() for hello and core_status
+- Expose the expected ABI number for the diagnostics view
 
 Collaborators:
 - start_core selects this port
@@ -2256,17 +2281,21 @@ Invariants:
 - Never dispatch a verb
 - Allow shutdown to finish without a drain
 
-Thread Safety: IncompatibleCore holds one immutable CoreError and is Send + Sync.
+Thread Safety: The shared port holds a single immutable CoreError. Concurrent callers can clone the
+refusal independently without waiting for an initialization lock, submitting work to the blocking
+pool or borrowing a native handle.
 
-Error Handling: Compatibility checks and operations return the stored error. The command layer
-maps the refusal to CORE_INCOMPATIBLE so the UI can offer an update while shell settings remain
-accessible.
+Error Handling: Compatibility checks and operations return the stored error. The command layer maps
+the refusal to CORE_INCOMPATIBLE so the UI can offer an update while shell settings remain
+accessible. Core log export also returns the refusal.
 
 Performance Considerations: Returning the stored refusal avoids native calls and queue
 registration. Only the error value needs to be cloned for an individual request.
+Shutdown has no event pump to drain.
 
-Platform Support: Windows and Linux use the same C signatures and record encodings. The linked
-library must match the target architecture.
+Platform Support:
+- Windows can display the update view even when the linked ABI differs
+- Linux can still read the user's startup preference through the separate platform port
 
 Examples:
 - hello reports the startup refusal
