@@ -12,7 +12,7 @@ c_kind = "cmake_script"
 blank_line_after_comment = true
 blank_line_between_items = true
 indent_style = "spaces"
-indent_size = 2
+indent_size = 4
 column_limit = 100
 comment_style = "hash_comment"
 line_prefix = "# "
@@ -117,6 +117,7 @@ if(NOT EXISTS "${LIB}")
 endif()
 
 set(extracted_symbols "")
+set(extracted_count 0)
 
 if(SYSTEM STREQUAL "Windows")
     if(NOT DEFINED DUMPBIN OR DUMPBIN STREQUAL "")
@@ -139,9 +140,19 @@ if(SYSTEM STREQUAL "Windows")
         message(FATAL_ERROR "export dump failed (${dump_res}): ${dump_err}")
     endif()
     string(REPLACE "\r\n" "\n" dump_out "${dump_out}")
-    string(REPLACE "\n" ";" dump_lines "${dump_out}")
     set(in_export_table FALSE)
-    foreach(line IN LISTS dump_lines)
+    # Read one physical line at a time: a CMake list expansion would let a '[' or a ';' in a
+    # path or a name merge rows, so no raw output line is ever stored in a list.
+    while(NOT "${dump_out}" STREQUAL "")
+        string(FIND "${dump_out}" "\n" line_end)
+        if(line_end EQUAL -1)
+            set(line "${dump_out}")
+            set(dump_out "")
+        else()
+            string(SUBSTRING "${dump_out}" 0 ${line_end} line)
+            math(EXPR next_line "${line_end} + 1")
+            string(SUBSTRING "${dump_out}" ${next_line} -1 dump_out)
+        endif()
         string(STRIP "${line}" line)
         # The whole name field is kept, decorated or not: the allowlist below decides, never
         # this parser. An export with no name is reported as [NONAME].
@@ -151,7 +162,8 @@ if(SYSTEM STREQUAL "Windows")
                 if(export_name STREQUAL "")
                     set(export_name "[NONAME]")
                 endif()
-                list(APPEND extracted_symbols "${export_name}")
+                string(APPEND extracted_symbols "${export_name}\n")
+                math(EXPR extracted_count "${extracted_count} + 1")
             endif()
         else()
             # Skip the dumpbin preamble (including the ordinal base) and section summary.
@@ -172,16 +184,18 @@ if(SYSTEM STREQUAL "Windows")
             # A forwarder has a blank RVA. Read its public name before trying the ordinary
             # row, since a name like FACE also looks like a hexadecimal address.
             if(line MATCHES "^[0-9]+ [0-9A-Fa-f]+ ([^ ]+) \\(forwarded to [^ ]+\\)$")
-                list(APPEND extracted_symbols "${CMAKE_MATCH_1}")
+                set(export_name "${CMAKE_MATCH_1}")
             elseif(line MATCHES "^[0-9]+ [0-9A-Fa-f]+ [0-9A-Fa-f]+ ([^ ]+)( = .+| \\(.+\\))?$")
-                list(APPEND extracted_symbols "${CMAKE_MATCH_1}")
+                set(export_name "${CMAKE_MATCH_1}")
             elseif(line MATCHES "^[0-9]+ ([0-9A-Fa-f]+ )?\\[NONAME\\]( .+)?$")
-                list(APPEND extracted_symbols "[NONAME]")
+                set(export_name "[NONAME]")
             else()
                 message(FATAL_ERROR "unrecognised dumpbin export row: ${line}")
             endif()
+            string(APPEND extracted_symbols "${export_name}\n")
+            math(EXPR extracted_count "${extracted_count} + 1")
         endif()
-    endforeach()
+    endwhile()
 else()
     if(NOT DEFINED NM OR NM STREQUAL "")
         message(FATAL_ERROR "check_exports.cmake needs -DNM=<nm>")
@@ -202,55 +216,79 @@ else()
     if(NOT nm_result EQUAL 0)
         message(FATAL_ERROR "nm failed (${nm_result}): ${nm_error}")
     endif()
-    string(REPLACE "\n" ";" symbol_lines "${symbols}")
-    foreach(line IN LISTS symbol_lines)
+    string(REPLACE "\r\n" "\n" symbols "${symbols}")
+    # Read one physical line at a time: a path such as group[/ must never be parsed as a CMake
+    # list, where an unmatched bracket can merge following lines and hide a forbidden symbol.
+    while(NOT "${symbols}" STREQUAL "")
+        string(FIND "${symbols}" "\n" line_end)
+        if(line_end EQUAL -1)
+            set(line "${symbols}")
+            set(symbols "")
+        else()
+            string(SUBSTRING "${symbols}" 0 ${line_end} line)
+            math(EXPR next_line "${line_end} + 1")
+            string(SUBSTRING "${symbols}" ${next_line} -1 symbols)
+        endif()
         string(STRIP "${line}" line)
-        if(line STREQUAL "")
+        if("${line}" STREQUAL "")
             continue()
         endif()
         # nm prints "<address> <type> <name>", on Darwin after the file and slice that -A adds;
         # the last token is the symbol.
         string(REGEX MATCH "[^ ]+$" symbol "${line}")
-        if(NOT symbol STREQUAL "")
-            list(APPEND extracted_symbols "${symbol}")
+        if(NOT "${symbol}" STREQUAL "")
+            string(APPEND extracted_symbols "${symbol}\n")
+            math(EXPR extracted_count "${extracted_count} + 1")
         endif()
-    endforeach()
+    endwhile()
 endif()
 
-# A list is tested by its length, never as a condition: a list holding one name that CMake reads
-# as false, such as OFF, NO or N, would otherwise take the wrong branch.
-list(LENGTH extracted_symbols extracted_count)
+# Counts are integers, never a list condition: a single name CMake reads as false, such as OFF,
+# NO or N, still fails.
 if(extracted_count EQUAL 0)
     message(FATAL_ERROR "no exported symbols parsed from ${LIB}")
 endif()
 
-set(unexpected "")
+set(unexpected_count 0)
+set(unexpected_text "")
 
-foreach(symbol IN LISTS extracted_symbols)
+# Validate one recorded symbol at a time without re-expanding a CMake list: a symbol that
+# contains '[' or ';' must not merge with its neighbour.
+while(NOT "${extracted_symbols}" STREQUAL "")
+    string(FIND "${extracted_symbols}" "\n" symbol_end)
+    if(symbol_end EQUAL -1)
+        set(symbol "${extracted_symbols}")
+        set(extracted_symbols "")
+    else()
+        string(SUBSTRING "${extracted_symbols}" 0 ${symbol_end} symbol)
+        math(EXPR next_symbol "${symbol_end} + 1")
+        string(SUBSTRING "${extracted_symbols}" ${next_symbol} -1 extracted_symbols)
+    endif()
+
     # A hidden native symbol must never be dynamic (match optional Mach-O leading '_').
-    if(symbol MATCHES "^_?{c_prefix}_native_")
-        list(APPEND unexpected "${symbol}")
+    if("${symbol}" MATCHES "^_?{c_prefix}_native_")
+        math(EXPR unexpected_count "${unexpected_count} + 1")
+        string(APPEND unexpected_text "\n  ${symbol}")
         continue()
     endif()
 
     # The one commented allowlist entry: the sdk root package's Rust-ABI core-factory hook,
     # declared by shared-cabi-presentation in an unsafe extern "Rust" block and never in the header.
-    if(symbol MATCHES "^_?{c_prefix}_cabi_core_factory$")
+    if("${symbol}" MATCHES "^_?{c_prefix}_cabi_core_factory$")
         continue()
     endif()
 
     # The three allowed families: the C ABI, the UniFFI scaffolding and its ffi helpers.
-    if(symbol MATCHES "^_?({c_prefix}_|uniffi_|ffi_)")
+    if("${symbol}" MATCHES "^_?({c_prefix}_|uniffi_|ffi_)")
         continue()
     endif()
 
-    list(APPEND unexpected "${symbol}")
-endforeach()
+    math(EXPR unexpected_count "${unexpected_count} + 1")
+    string(APPEND unexpected_text "\n  ${symbol}")
+endwhile()
 
-list(LENGTH unexpected unexpected_count)
 if(unexpected_count GREATER 0)
-    list(JOIN unexpected "\n  " unexpected_text)
-    message(FATAL_ERROR "unexpected exported symbols:\n  ${unexpected_text}")
+    message(FATAL_ERROR "unexpected exported symbols:${unexpected_text}")
 endif()
 
 message(STATUS "check_exports: all exported symbols are allowed")'''
@@ -277,7 +315,8 @@ check = """
 ✅ Rejects ^_?{c_prefix}_native_ on all platforms (Mach-O leading '_' included)?
 ✅ Accepts ^_?{c_prefix}_cabi_core_factory$ explicitly before the broad family match?
 ✅ Accepts the {c_prefix}_*, uniffi_* and ffi_* families and fails on any other symbol, with one line each?
-✅ Both list tests count with list(LENGTH ...), never if(<list>), so one rejected export named OFF, NO, N or FALSE still fails?
+✅ Both counts are integer counters, never if(<list>), so one rejected export named OFF, NO, N or FALSE still fails?
+✅ Output is read one physical line at a time, never split through a CMake list, and every symbol is validated independently, so a directory or symbol containing [ or ; cannot merge rows?
 ✅ Both PE parsers keep the complete name field, so a decorated (?leaked@@YAXXZ) or nameless export reaches the allowlist and fails?
 ✅ The dumpbin_mixed table reports exactly dumpbin_unexpected, and any unrecognised row between the table heading and Summary fails with the row text?
 ✅ The header is a hash comment with the stakeholder lines through the one include entry?
