@@ -1,4 +1,4 @@
-use super::super::bindings::{Binding, Bindings};
+use super::super::bindings::{Binding, Bindings, has_fill, unanswered};
 use super::*;
 use toml_edit::{ImDocument, Item};
 
@@ -13,7 +13,7 @@ pub(super) struct FeatureScope<'a> {
     pub(super) owners: BTreeMap<String, Vec<&'a str>>,
 }
 
-fn items(item: &Item) -> impl Iterator<Item = &Item> {
+pub(super) fn items(item: &Item) -> impl Iterator<Item = &Item> {
     // A single table/value, an array of tables or an inline array.
     std::iter::once(item)
         .filter(|i| !i.is_array() && !i.is_array_of_tables())
@@ -83,11 +83,12 @@ impl<'a> FeatureScope<'a> {
     ) {
         let text = doc.raw();
         if let Some(phases) = doc.get("phases") {
-            if trailing_marker(phases, text) {
+            let scope = if id.is_empty() { "the product" } else { id };
+            if !phases.is_table_like() || trailing_marker(phases, text) {
                 plan.issue(
                     "feature_scope",
                     FEATURES,
-                    &format!("Confirm phases for {id}"),
+                    &format!("Confirm phases for {scope}"),
                 );
             }
             for (key, list) in phases.as_table_like().into_iter().flat_map(|t| t.iter()) {
@@ -96,14 +97,23 @@ impl<'a> FeatureScope<'a> {
                         let tail = text[span.start + 1..].trim_start_matches([' ', '\t']);
                         tail.starts_with('#') && has_fill(tail.lines().next().unwrap_or_default())
                     });
-                if opening_marker
+                let invalid_list = matches!(
+                    key,
+                    "phase_1" | "phase_2" | "split" | "phase_2_backend_modules"
+                ) && list
+                    .as_array()
+                    .is_none_or(|array| array.iter().any(|v| v.as_str().is_none_or(unanswered)));
+                if invalid_list
+                    || opening_marker
                     || trailing_marker(list, text)
-                    || items(list).any(|entry| entry.as_str() == Some(id) && marked(entry, text))
+                    || items(list).any(|entry| {
+                        (id.is_empty() || entry.as_str() == Some(id)) && marked(entry, text)
+                    })
                 {
                     plan.issue(
                         "feature_scope",
                         FEATURES,
-                        &format!("Confirm phases.{key} for {id}"),
+                        &format!("Confirm phases.{key} for {scope}"),
                     );
                 }
             }
@@ -117,7 +127,10 @@ impl<'a> FeatureScope<'a> {
                 );
             }
             for key in ["owners", "phase"] {
-                if row.get(key).is_some_and(|value| marked(value, text)) {
+                if row.get(key).is_some_and(|value| {
+                    marked(value, text)
+                        || key == "phase" && !matches!(value.as_integer(), Some(1 | 2))
+                }) {
                     plan.issue("feature_scope", FEATURES, &format!("Supply {key} for {id}"));
                 }
             }
@@ -139,21 +152,11 @@ impl<'a> FeatureScope<'a> {
     }
 
     pub(super) fn module_eligible(&self, m: &ModuleSummary) -> bool {
-        matches!(m.phase.trim(), "" | "1")
+        !m.invalid_phase
+            && matches!(m.phase.as_str(), "" | "1")
             && !(m.target == "rust-backend" && self.deferred_backend.contains(m.name.as_str()))
             && (m.features.is_empty() || m.features.iter().any(|f| self.eligible(f)))
     }
-}
-
-fn has_fill(value: &str) -> bool {
-    value.split('[').skip(1).any(|part| {
-        part.split_once(']')
-            .is_some_and(|(marker, _)| marker.trim().eq_ignore_ascii_case("fill"))
-    })
-}
-
-fn unanswered(value: &str) -> bool {
-    matches!(value.trim(), "" | "?" | "TBD" | "TODO") || has_fill(value)
 }
 
 // After an inline row's comma TOML attaches the comment to the *next*
@@ -172,7 +175,7 @@ fn trailing_marker(item: &Item, text: &str) -> bool {
     })
 }
 
-fn marked(item: &Item, text: &str) -> bool {
+pub(super) fn marked(item: &Item, text: &str) -> bool {
     trailing_marker(item, text)
         || item.as_str().is_some_and(has_fill)
         || item.span().is_some_and(|span| has_fill(&text[span]))
@@ -231,6 +234,13 @@ impl Compiler {
             .iter()
             .filter(|m| m.features.iter().any(|f| f == id))
             .collect();
+        if modules.iter().any(|m| m.invalid_phase) {
+            self.plan.issue(
+                "feature_scope",
+                PRODUCT,
+                "Supply an integer module phase of 1 or 2",
+            );
+        }
         let mut targets = BTreeSet::new();
         for m in &modules {
             targets.insert(m.target.as_str());
@@ -367,6 +377,8 @@ impl Compiler {
             let text = self.source(&path)?;
             let doc = ImDocument::parse(text.as_str())
                 .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {path}")))?;
+            // A nested contract owns the selector. Root fields still require valid
+            // answers, but cannot override or broaden the contract's feature scope.
             let row = doc.get("contract").unwrap_or(doc.as_item());
             let feature_keys = ["feature", "feature_id", "features", "feature_ids"];
             let mut references = feature_keys.iter().filter_map(|k| row.get(*k));
@@ -383,11 +395,12 @@ impl Compiler {
             let missing_feature = invalid_fields.iter().any(|k| feature_keys.contains(k))
                 || refs.iter().any(|reference| unanswered(reference))
                 || references.any(|v| marked(v, &text));
-            if !feature.is_empty()
-                && !refs.is_empty()
-                && !missing_feature
-                && !refs.contains(&feature)
-            {
+            // A misplaced root selector does not make a nested contract
+            // global. Only a reference on the contract itself can match.
+            let scoped = !refs.is_empty()
+                || doc.get("contract").is_some()
+                    && feature_keys.iter().any(|k| doc.contains_key(k));
+            if !feature.is_empty() && scoped && !missing_feature && !refs.contains(&feature) {
                 continue;
             }
             let mut inferred = None;

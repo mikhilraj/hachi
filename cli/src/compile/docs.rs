@@ -722,6 +722,9 @@ impl<'a> Comment<'a> {
             result.lines.push(body);
             let line = body.trim();
             if line.is_empty() {
+                if active_param.is_none() && !fenced {
+                    entry_indent = None;
+                }
                 continue;
             }
             if line.starts_with("```") {
@@ -738,7 +741,8 @@ impl<'a> Comment<'a> {
             } else if tagged {
                 Some(tagged_section(line, schema))
             } else if let Some(label) = line.strip_prefix('#') {
-                Some((label.trim_start_matches('#').trim(), ""))
+                let label = label.trim_start_matches('#').trim();
+                Some(label.split_once(':').unwrap_or((label, "")))
             } else {
                 let top_level =
                     current.is_empty() || current == "summary" || indent <= section_indent;
@@ -864,6 +868,9 @@ impl<'a> Comment<'a> {
                 issues.push(("placeholder", label.clone()));
             }
         }
+        if s.short_kdoc {
+            return issues;
+        }
         if let Some(schema) = schema {
             for name in &schema.required {
                 if !self.parts.contains_key(&section_key(name)) {
@@ -931,6 +938,13 @@ impl<'a> Comment<'a> {
         indent: &str,
         raw: &str,
     ) -> Result<String> {
+        if s.short_kdoc {
+            return Ok(if raw.trim().is_empty() {
+                format!("{indent}/** [description] */\n")
+            } else {
+                raw.into()
+            });
+        }
         let mut labels = schema.map(|v| v.required.clone()).unwrap_or_default();
         if labels.is_empty() && self.parts.is_empty() {
             labels.push("Purpose".into());
@@ -1009,6 +1023,9 @@ impl<'a> Comment<'a> {
                     {
                         if s.parameters.is_empty()
                             && !self.params.is_empty()
+                            && self.lines[part.first]
+                                .split_once(':')
+                                .is_none_or(|(_, value)| value.trim().is_empty())
                             && lines[part.first + 1..=part.last]
                                 .iter()
                                 .flatten()
@@ -1265,6 +1282,103 @@ mod tests {
             let path =
                 "android/build-logic/convention/src/main/kotlin/sdk/SamplelibSdkFirewallPlugin.kt";
             assert_eq!(closest(&[&api, &expected], path), Some(expected.as_str()));
+        }
+    }
+
+    #[test]
+    fn inline_parameter_policy_survives_removal_of_the_last_entry() {
+        let s = symbols::scan("pub fn reset() {}", "rust")
+            .unwrap()
+            .remove(0);
+        let raw = "/// Parameters: Keep the seven-year retention policy.\n/// - `old`: Loan ID.\n";
+        let parsed = Comment::read(raw, "rust", None, &s);
+        let repaired = parsed.render(&s, None, "rust", "", raw).unwrap();
+        assert_eq!(
+            repaired,
+            "/// Parameters: Keep the seven-year retention policy.\n"
+        );
+    }
+
+    #[test]
+    fn indented_bullets_after_a_note_belong_to_parameters() {
+        let s = symbols::scan("pub fn reset(item: u8) {}", "rust")
+            .unwrap()
+            .remove(0);
+        let raw = "/// Parameters:\n/// note: keep this.\n///\n///   - `old`: Obsolete.\n///   - `item`: Valid.\n";
+        let parsed = Comment::read(raw, "rust", None, &s);
+        let repaired = parsed.render(&s, None, "rust", "", raw).unwrap();
+        assert_eq!(repaired, raw.replace("///   - `old`: Obsolete.\n", ""));
+        assert!(
+            Comment::read(&repaired, "rust", None, &s)
+                .audit(&s, None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn kotlin_helpers_and_overrides_keep_short_kdoc() {
+        let raw = "/** Returns whether the configuration is a test. */\n";
+        for modifier in ["private", "public override", "override\n    suspend"] {
+            let text = format!("{raw}{modifier} fun isTest(name: String): Boolean = false");
+            let s = symbols::scan(&text, "kotlin").unwrap().remove(0);
+            let parsed = Comment::read(raw, "kotlin", None, &s);
+            assert!(parsed.audit(&s, None).is_empty());
+            assert_eq!(parsed.render(&s, None, "kotlin", "", raw).unwrap(), raw);
+        }
+        for modifier in ["public", "protected", "internal"] {
+            let text = format!("{modifier} fun isTest(name: String): Boolean = false");
+            let s = symbols::scan(&text, "kotlin").unwrap().remove(0);
+            assert!(
+                !Comment::read(raw, "kotlin", None, &s)
+                    .audit(&s, None)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_metadata_headers_keep_their_inline_values() {
+        let s = symbols::scan("package sdk", "kotlin").unwrap().remove(0);
+        let fields = [
+            ("Architecture Layer", "Composition Root"),
+            ("Bounded Context", "sdk (convention)"),
+            ("Gradle Project", ":build-logic:convention"),
+            ("Team", "Sample Library Team"),
+        ];
+        let schema = Schema {
+            path: String::new(),
+            kind: "file".into(),
+            format: String::new(),
+            sections: vec![],
+            required: fields.iter().map(|(key, _)| key.to_string()).collect(),
+            sources: vec![],
+        };
+        let mut raw = String::from("/**\n");
+        for (k, v) in fields {
+            raw.push_str(&format!(" * ## {k}: {v}\n"));
+        }
+        raw.push_str(" */\n");
+        let parsed = Comment::read(&raw, "kotlin", Some(&schema), &s);
+        for (k, v) in fields {
+            assert_eq!(parsed.value(&section_key(k)), v);
+        }
+        assert_eq!(
+            parsed
+                .render(&s, Some(&schema), "kotlin", "", &raw)
+                .unwrap(),
+            raw
+        );
+    }
+
+    #[test]
+    fn calling_conventions_do_not_change_doxygen_void_returns() {
+        let raw = "/** @return None (void): no return value. */\n";
+        for convention in ["LOANS_CALL", "API_CALL", "__stdcall", "__cdecl"] {
+            let s = symbols::scan(&format!("static void {convention} on_event(void);"), "c")
+                .unwrap()
+                .remove(0);
+            assert_eq!(s.return_type.as_deref(), Some("void"));
+            assert!(Comment::read(raw, "c", None, &s).audit(&s, None).is_empty());
         }
     }
 }

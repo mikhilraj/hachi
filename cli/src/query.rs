@@ -43,6 +43,10 @@ pub struct ModuleSummary {
     pub name: String,
     pub target: String,
     pub phase: String,
+    // Keep the display spelling for project context without treating a
+    // malformed explicit phase as a missing (legacy) phase during generation.
+    #[serde(skip)]
+    pub(crate) invalid_phase: bool,
     pub layers: Vec<String>,
     pub exports: Option<bool>,
     pub features: Vec<String>,
@@ -1092,6 +1096,10 @@ fn load_scope_from(
                 name,
                 target,
                 phase,
+                invalid_phase: !matches!(
+                    tbl.get("phase"),
+                    None | Some(toml::Value::Integer(1 | 2))
+                ),
                 layers: charged_strings(tbl, "layers", budget)?,
                 exports: tbl.get("exports").and_then(|v| v.as_bool()),
                 features: charged_strings(tbl, "features", budget)?,

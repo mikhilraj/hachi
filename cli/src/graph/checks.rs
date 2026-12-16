@@ -56,7 +56,8 @@ impl ArchGraph {
         let mut modules = BTreeSet::new();
         for row in &self.scope.modules {
             if target.is_none_or(|t| t == row.target) {
-                report.modules_ok &= !row.name.trim().is_empty()
+                report.modules_ok &= !row.invalid_phase
+                    && !row.name.trim().is_empty()
                     && modules.insert((row.target.as_str(), row.name.as_str()));
             }
         }

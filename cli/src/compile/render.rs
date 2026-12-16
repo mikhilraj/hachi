@@ -9,7 +9,7 @@ static TS_BINDING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:\b(?:const|let|var|import|export)\s*|\(\s*)\{([A-Za-z_]\w*)\}\s*(?:[=:;]|from\b|\)\s*=>)").unwrap()
 });
 static TS_REPLACE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\.\s*replace(?:All)?\s*\(\s*["'`]/?(\{[A-Za-z_]\w*\})["'`]\s*,"#).unwrap()
+    Regex::new(r#"\.\s*replace(?:All)?\s*\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)\s*,"#).unwrap()
 });
 
 pub(super) fn substitute(
@@ -44,12 +44,15 @@ fn substitute_in(
     if let Some(code) = &code {
         // JSX text is not JavaScript. An apostrophe is prose and an
         // entity's semicolon does not terminate the enclosing statement.
-        static CHILD: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"<[A-Za-z][\w.:-]*(?:\s+[^<>]*)?>[^<>{}]*\{[A-Za-z_]\w*\}").unwrap()
-        });
-        for child in CHILD.find_iter(input) {
-            if code.as_bytes()[child.start()] == b'<' {
-                children.insert(child.end());
+        static CHILD: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"<(?:[A-Za-z][\w.:-]*(?:\s+[^<>]*)?)?>([^<]*)").unwrap());
+        for element in CHILD.captures_iter(input) {
+            let text = element.get(1).unwrap();
+            if code.as_bytes()[element.get(0).unwrap().start()] == b'<' {
+                children.extend(
+                    SLOT.find_iter(text.as_str())
+                        .map(|slot| text.start() + slot.start()),
+                );
             }
         }
         // A single destructured binding can itself look exactly like a slot.
@@ -61,7 +64,11 @@ fn substitute_in(
         let literals = symbols::without_comments(input, language)?;
         for capture in TS_REPLACE.captures_iter(&literals) {
             if code.as_bytes()[capture.get(0).unwrap().start()] == b'.' {
-                operands.insert(capture.get(1).unwrap().start());
+                let literal = capture.get(1).unwrap();
+                operands.extend(
+                    SLOT.find_iter(literal.as_str())
+                        .map(|slot| literal.start() + slot.start()),
+                );
             }
         }
     }
@@ -93,7 +100,9 @@ fn substitute_in(
             // Text can touch both braces in JSX children, e.g. <b>{days}d</b>.
             let standalone = !before.ends_with(ident) && !after.starts_with(ident);
             if operands.contains(&slot.start())
-                || children.contains(&slot.end()) && names.contains(key)
+                || capture.get(2).is_some()
+                    && children.contains(&slot.start())
+                    && names.contains(key)
                 || before.ends_with('$')
                 || capture.get(2).is_some()
                     && code.as_bytes()[slot.start()] == b'{'
@@ -299,18 +308,112 @@ fn rust_file(source: &str) -> Result<()> {
             "unsupported Rust template: invalid assembled file ({e})"
         ))
     })?;
-    rust_items(&file.items)
+    rust_items(&file.items, None)
 }
 
-fn cfg_key(attrs: &[syn::Attribute]) -> Vec<String> {
+// cfg_attr(P, cfg(Q)) permits an item whenever !P || Q. Keep these
+// conditions on the declaration, separate from its method identity.
+#[derive(Clone)]
+enum Cfg {
+    Atom(String),
+    Not(Box<Cfg>),
+    All(Vec<Cfg>),
+    Any(Vec<Cfg>),
+}
+
+impl Cfg {
+    fn parse(meta: &syn::Meta) -> Option<Self> {
+        let key = meta.path().get_ident()?.to_string();
+        match meta {
+            // These families cannot coexist, but a target can be neither.
+            syn::Meta::Path(_) if key == "windows" => Some(Self::All(vec![
+                Self::Atom(key),
+                Self::Not(Box::new(Self::Atom("unix".into()))),
+            ])),
+            syn::Meta::Path(_) => Some(Self::Atom(key)),
+            syn::Meta::NameValue(pair) => {
+                let syn::Expr::Lit(value) = &pair.value else {
+                    return None;
+                };
+                let syn::Lit::Str(value) = &value.lit else {
+                    return None;
+                };
+                Some(Self::Atom(format!("{key}={}", value.value())))
+            }
+            syn::Meta::List(list) => {
+                let parts = list
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .ok()?;
+                let mut args = parts.iter();
+                Some(match key.as_str() {
+                    "cfg" => Self::parse(args.next()?)?,
+                    "not" => Self::Not(Box::new(Self::parse(args.next()?)?)),
+                    "any" => Self::Any(args.map(Self::parse).collect::<Option<_>>()?),
+                    "all" => Self::All(args.map(Self::parse).collect::<Option<_>>()?),
+                    "cfg_attr" => Self::Any(vec![
+                        Self::Not(Box::new(Self::parse(args.next()?)?)),
+                        Self::All(args.filter_map(Self::gate).collect()),
+                    ]),
+                    _ => return None,
+                })
+            }
+        }
+    }
+
+    fn gate(meta: &syn::Meta) -> Option<Self> {
+        if meta.path().is_ident("cfg") || meta.path().is_ident("cfg_attr") {
+            Self::parse(meta)
+        } else {
+            None
+        }
+    }
+
+    fn enabled<'a>(
+        &'a self,
+        values: &BTreeMap<&'a str, bool>,
+    ) -> std::result::Result<bool, &'a str> {
+        match self {
+            Self::Atom(name) => values.get(name.as_str()).copied().ok_or(name),
+            Self::Not(inner) => Ok(!inner.enabled(values)?),
+            Self::All(args) => args
+                .iter()
+                .try_fold(true, |ok, arg| Ok(ok && arg.enabled(values)?)),
+            Self::Any(args) => args
+                .iter()
+                .try_fold(false, |ok, arg| Ok(ok || arg.enabled(values)?)),
+        }
+    }
+}
+
+fn overlap<'a>(left: &'a [Cfg], right: &'a [Cfg], values: &mut BTreeMap<&'a str, bool>) -> bool {
+    for gate in left.iter().chain(right) {
+        match gate.enabled(values) {
+            Ok(false) => return false,
+            Ok(true) => (),
+            Err(name) => {
+                // Bound work for adversarial templates. Beyond the limit we
+                // cannot establish that the two declarations are exclusive.
+                if values.len() >= 12 {
+                    return true;
+                }
+                let found = [true, false].into_iter().any(|value| {
+                    values.insert(name, value);
+                    overlap(left, right, values)
+                });
+                values.remove(name);
+                return found;
+            }
+        }
+    }
+    true
+}
+
+fn gates(attrs: &[syn::Attribute]) -> Vec<Cfg> {
     attrs
         .iter()
-        .filter_map(|attr| {
-            let syn::Meta::List(list) = &attr.meta else {
-                return None;
-            };
-            list.path.is_ident("cfg").then(|| list.tokens.to_string())
-        })
+        .filter_map(|attr| Cfg::gate(&attr.meta))
         .collect()
 }
 
@@ -327,6 +430,10 @@ fn inherent_type(block: &syn::ItemImpl) -> Option<String> {
     let mut key = target.ident.to_string();
     if let syn::PathArguments::AngleBracketed(args) = &target.arguments {
         for arg in &args.args {
+            if matches!(arg, syn::GenericArgument::Lifetime(_)) {
+                key.push_str(":'_");
+                continue;
+            }
             let syn::GenericArgument::Type(syn::Type::Path(t)) = arg else {
                 return None;
             };
@@ -344,10 +451,19 @@ fn inherent_type(block: &syn::ItemImpl) -> Option<String> {
 
 fn check_associated_types(t: &syn::ItemTrait) -> Result<()> {
     // Supertraits and where bounds may provide nonlocal associated types.
-    if t.supertraits.iter().any(|bound| {
+    let supplies_type = |bound: &syn::TypeParamBound| {
         matches!(bound, syn::TypeParamBound::Trait(b)
         if !b.path.is_ident("Send") && !b.path.is_ident("Sync") && !b.path.is_ident("Sized"))
-    }) || t.generics.where_clause.is_some()
+    };
+    if t.supertraits.iter().any(supplies_type)
+        || t.generics.where_clause.as_ref().is_some_and(|clause| {
+            clause.predicates.iter().any(|predicate| {
+                matches!(predicate,
+                syn::WherePredicate::Type(ty)
+                if matches!(&ty.bounded_ty, syn::Type::Path(p) if p.path.is_ident("Self"))
+                    && ty.bounds.iter().any(supplies_type))
+            })
+        })
     {
         return Ok(());
     }
@@ -380,10 +496,26 @@ fn check_associated_types(t: &syn::ItemTrait) -> Result<()> {
     Ok(())
 }
 
-fn rust_items(items: &[syn::Item]) -> Result<()> {
+fn rust_items(items: &[syn::Item], parent: Option<&RustTypes<'_>>) -> Result<()> {
     let mut types = RustTypes::default();
     for item in items {
         types.visit_item(item);
+    }
+    let imports_parent = items.iter().any(|item| {
+        let syn::Item::Use(import) = item else {
+            return false;
+        };
+        matches!(&import.tree, syn::UseTree::Path(path)
+            if path.ident == "super" && matches!(&*path.tree, syn::UseTree::Glob(_)))
+    });
+    if imports_parent && let Some(parent) = parent {
+        types.declared.extend(
+            parent
+                .declared
+                .iter()
+                .filter(|name| name.len() == 1)
+                .cloned(),
+        );
     }
     if let Some(name) = types.unbound.difference(&types.declared).next() {
         return Err(invalid(&format!(
@@ -397,26 +529,30 @@ fn rust_items(items: &[syn::Item]) -> Result<()> {
     }
     let mut inherent = BTreeMap::new();
     for item in items {
-        let mut local = BTreeSet::new();
-        let mut gates = vec![];
+        let mut local = BTreeMap::<String, Vec<Vec<Cfg>>>::new();
+        let mut impl_gates = vec![];
         let names = if let syn::Item::Impl(block) = item
             && let Some(key) = inherent_type(block)
         {
-            gates = cfg_key(&block.attrs);
+            impl_gates = gates(&block.attrs);
             inherent.entry(key).or_default()
         } else {
             &mut local
         };
         let mut method = |sig: &syn::Signature, attrs: &[syn::Attribute]| {
-            let mut conditions = gates.clone();
-            conditions.extend(cfg_key(attrs));
-            conditions.sort();
-            if !names.insert((sig.ident.to_string(), conditions)) {
+            let mut conditions = impl_gates.clone();
+            conditions.extend(gates(attrs));
+            let prior = names.entry(sig.ident.to_string()).or_default();
+            if prior
+                .iter()
+                .any(|other| overlap(other, &conditions, &mut BTreeMap::new()))
+            {
                 return Err(invalid(&format!(
                     "unsupported Rust template: duplicate method {}",
                     sig.ident
                 )));
             }
+            prior.push(conditions);
             Ok(())
         };
         match item {
@@ -429,7 +565,7 @@ fn rust_items(items: &[syn::Item]) -> Result<()> {
             }
             syn::Item::Mod(module) => {
                 if let Some((_, contents)) = &module.content {
-                    rust_items(contents)?;
+                    rust_items(contents, Some(&types))?;
                 }
             }
             syn::Item::Trait(t) => {
@@ -526,7 +662,46 @@ fn rust(
             .and_then(|d| d.get("standard"))
             .and_then(Toml::as_array)
     {
-        let list: Vec<_> = derives.iter().filter_map(Toml::as_str).collect();
+        // Only promise Copy for primitive wrappers whose payload is known
+        // to support it. An owned String or collection cannot implement Copy.
+        let wrapper = doc
+            .get("fields")
+            .and_then(|f| f.get("common"))
+            .is_some_and(|fields| {
+                entries(fields)
+                    .iter()
+                    .any(|f| field(f, "type") == "{PrimitiveType}")
+            });
+        let copy = !wrapper
+            || values
+                .get("PrimitiveType")
+                .and_then(Value::as_str)
+                .is_none_or(|ty| {
+                    matches!(
+                        ty.trim(),
+                        "bool"
+                            | "char"
+                            | "u8"
+                            | "u16"
+                            | "u32"
+                            | "u64"
+                            | "u128"
+                            | "usize"
+                            | "i8"
+                            | "i16"
+                            | "i32"
+                            | "i64"
+                            | "i128"
+                            | "isize"
+                            | "f32"
+                            | "f64"
+                    )
+                });
+        let list: Vec<_> = derives
+            .iter()
+            .filter_map(Toml::as_str)
+            .filter(|name| *name != "Copy" || copy)
+            .collect();
         for item in &list {
             rust_syntax::<syn::Path>(&rust_slot(item, values)?, "derive path")?;
         }
@@ -726,11 +901,12 @@ fn kotlin_stubs(body: &str) -> Result<String> {
 // first entry and ask for numbered keys for additional entries.
 fn kotlin_enum(body: &str, values: &Map<String, Value>) -> Result<String> {
     static ENTRY: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\{ENTRY\}|\b[A-Za-z_]\w*\s*[,;]").unwrap());
+        LazyLock::new(|| Regex::new(r"\{ENTRY\}|\b[A-Za-z_]\w*\s*(?:[,;]|$)").unwrap());
     static IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_]\w*$").unwrap());
     let code = symbols::mask(body, "kotlin")?;
-    static ENUM: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\benum\s+class\s+(?:\{\w+\}|\w+)[^{;]*\{").unwrap());
+    static ENUM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\benum\s+class\s+(?:\{\w+\}|\w+)(?:\{\w+\}|[^{;])*\{").unwrap()
+    });
     let mut index = 0;
     let mut pos = 0;
     let mut out = String::new();
@@ -1226,6 +1402,136 @@ mod tests {
             assert_eq!(
                 substitute_in(
                     input,
+                    "typescript",
+                    values.as_object().unwrap(),
+                    &mut BTreeSet::new()
+                )
+                .unwrap(),
+                input
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_where_bounds_cannot_supply_associated_types() {
+        assert!(
+            rust_file("trait Factory<T> where T: Clone { fn build(t: T) -> Self::Cache; }")
+                .is_err()
+        );
+        rust_file("trait Factory<T> where Self: Parent<T> { fn build(t: T) -> Self::Cache; }")
+            .unwrap();
+    }
+
+    #[test]
+    fn overlapping_method_conditions_are_duplicates() {
+        for attr in ["", "#[cfg(unix)]", "#[cfg(any(test, unix))]"] {
+            let src = format!(
+                "struct Cache; impl Cache {{ {attr} fn build() {{}} #[cfg(not(test))] fn build() {{}} }}"
+            );
+            assert!(
+                rust_file(&src)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("duplicate method build")
+            );
+        }
+    }
+
+    #[test]
+    fn lifetimes_do_not_create_distinct_inherent_namespaces() {
+        let src = "struct Slice<'a>(&'a str); impl<'a> Slice<'a> { fn get() {} } impl<'b> Slice<'b> { fn get() {} }";
+        assert!(
+            rust_file(src)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate method get")
+        );
+    }
+
+    #[test]
+    fn complementary_conditional_attributes_can_share_methods() {
+        rust_file("struct Cache; impl Cache { #[cfg_attr(test, cfg(any()))] fn build() {} #[cfg_attr(not(test), cfg(any()))] fn build() {} }").unwrap();
+        rust_file("struct Cache; impl Cache { #[cfg_attr(all(), cfg(test))] fn build() {} #[cfg_attr(all(), cfg(not(test)))] fn build() {} }").unwrap();
+    }
+
+    #[test]
+    fn super_globs_provide_parent_type_names_only_in_importing_modules() {
+        let src = "pub struct K; pub mod nested { use super::*; pub fn use_k(_: K) {} }";
+        rust_file(src).unwrap();
+        assert!(rust_file(&src.replace("use super::*;", "")).is_err());
+    }
+
+    #[test]
+    fn kotlin_when_inside_interpolation_has_a_branch() {
+        for text in [
+            r#""Answer: ${when (name) { ... }}""#,
+            r#""""${when (name) { ... }}""""#,
+        ] {
+            assert_eq!(
+                kotlin_stubs(text).unwrap(),
+                text.replace("...", "else -> TODO()")
+            );
+        }
+    }
+
+    #[test]
+    fn kotlin_when_ignores_parentheses_in_nested_strings() {
+        let src = r#"when ("${name.substringBefore(")")}") { ... }"#;
+        assert_eq!(
+            kotlin_stubs(src).unwrap(),
+            src.replace("...", "else -> TODO()")
+        );
+        let literal = r#""when (value) { ... }""#;
+        assert_eq!(kotlin_stubs(literal).unwrap(), literal);
+    }
+
+    #[test]
+    fn enum_supertype_slots_are_not_bodies() {
+        let src = "enum class {Type} : {Interface} { {ENTRY}, {ENTRY}, UNKNOWN }";
+        let values = json!({"ENTRY":"ACTIVE"});
+        let text = kotlin_enum(src, values.as_object().unwrap()).unwrap();
+        assert_eq!(
+            text,
+            "enum class {Type} : {Interface} { {ENTRY}, {ENTRY_2}, UNKNOWN }"
+        );
+        let duplicate = json!({"ENTRY":"ACTIVE","ENTRY_2":"UNKNOWN"});
+        assert!(kotlin_enum(src, duplicate.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn jsx_sibling_expressions_survive_prose_and_fragments() {
+        for body in [
+            "<span>{days}d&nbsp;{hours}h</span>",
+            "<>It's {days}d and {hours}h</>",
+            "<b>{days}d, that's {hours}h</b>",
+        ] {
+            let src = format!("const days = 3; const hours = 1; const Remaining = () => {body};");
+            let values = json!({"days":"4","hours":"7"});
+            assert_eq!(
+                substitute_in(
+                    &src,
+                    "typescript",
+                    values.as_object().unwrap(),
+                    &mut BTreeSet::new()
+                )
+                .unwrap(),
+                src
+            );
+        }
+    }
+
+    #[test]
+    fn route_search_literals_keep_every_segment() {
+        let values = json!({"loan_id":"42","other":"7"});
+        for search in [
+            r#""/{loan_id}/""#,
+            "'/loans/{loan_id}'",
+            "`/{loan_id}/{other}`",
+        ] {
+            let input = format!("PATH.replace({search}, '/:loan_id/').replaceAll({search}, 'x')");
+            assert_eq!(
+                substitute_in(
+                    &input,
                     "typescript",
                     values.as_object().unwrap(),
                     &mut BTreeSet::new()

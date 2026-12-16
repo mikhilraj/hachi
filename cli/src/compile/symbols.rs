@@ -22,6 +22,8 @@ pub(super) struct Symbol {
     pub doc_end: usize,
     #[serde(skip)]
     pub body_indent: Option<String>,
+    #[serde(skip)]
+    pub short_kdoc: bool,
 }
 
 pub(super) fn language(path: &str) -> Option<&'static str> {
@@ -92,6 +94,9 @@ pub(super) fn without_comments<'a>(text: &'a str, lang: &str) -> Result<Cow<'a, 
 fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
+    // Each Kotlin interpolation suspends a string until its matching brace.
+    // Keep the expression visible to the same lexer, including nested strings.
+    let mut interpolations = Vec::<(usize, usize)>::new();
     let mut i = 0;
     while i < bytes.len() {
         if i % 8192 == 0 {
@@ -116,6 +121,34 @@ fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
                 } else {
                     i += 1;
                 }
+            }
+        } else if lang == "kotlin"
+            && (bytes[i] == b'"'
+                || bytes[i] == b'}' && interpolations.last().is_some_and(|&(_, depth)| depth == 0))
+        {
+            let width = if bytes[i] == b'}' {
+                i += 1;
+                interpolations.pop().unwrap().0
+            } else {
+                let width = if rest.starts_with(b"\"\"\"") { 3 } else { 1 };
+                i += width;
+                width
+            };
+            while i < bytes.len() {
+                if bytes[i..].starts_with(&b"\"\"\""[..width]) {
+                    i += width;
+                    break;
+                }
+                if bytes[i..].starts_with(b"${") {
+                    interpolations.push((width, 0));
+                    i += 2;
+                    break;
+                }
+                i += if width == 1 && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    2
+                } else {
+                    1
+                };
             }
         } else if lang == "rust" && bytes[i] == b'r' && rest.get(1) == Some(&b'#') {
             let hashes = rest[1..].iter().take_while(|b| **b == b'#').count();
@@ -149,6 +182,13 @@ fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
             }
             i += literal_len(rest).unwrap_or(rest.len());
         } else {
+            if let Some((_, depth)) = interpolations.last_mut() {
+                match bytes[i] {
+                    b'{' => *depth += 1,
+                    b'}' => *depth -= 1,
+                    _ => {}
+                }
+            }
             i += 1;
             continue;
         }
@@ -360,6 +400,23 @@ fn attribute(text: &str) -> Option<(&str, usize)> {
     Some((name, end))
 }
 
+// A colon inside a nested callback or object belongs to that type, not
+// the enclosing parentheses of a grouped return annotation.
+fn callback_parameters(mut text: &str) -> bool {
+    if text.trim().is_empty() {
+        return true;
+    }
+    while let Some(i) = text.find(['(', '[', '{', '<', ':']) {
+        text = &text[i..];
+        if text.starts_with(':') {
+            return true;
+        }
+        let Some(len) = group_len(text) else { break };
+        text = &text[len..];
+    }
+    false
+}
+
 fn return_tail<'a>(ty: &'a str, lang: &str, source: &str) -> &'a str {
     static MARKER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[\(\[<{;=\n:]|\bwhere\b").unwrap());
@@ -389,7 +446,7 @@ fn return_tail<'a>(ty: &'a str, lang: &str, source: &str) -> &'a str {
                 end += len;
                 // A callback's arrow belongs to its type. The next arrow,
                 // after the result, can still introduce the function body.
-                if (params.trim().is_empty() || params.contains(':'))
+                if callback_parameters(params)
                     && let Some(rest) = ty[end..].trim_start().strip_prefix("=>")
                 {
                     end = ty.len() - rest.len();
@@ -449,6 +506,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
     let mut attr = None;
     let mut annotations = Vec::new();
     let mut kotlin_modifier = None;
+    let mut short_kdoc = false;
     let mut pending_impl = false;
     let mut depth = 0usize;
     let mut parents: Vec<(usize, String)> = vec![];
@@ -476,6 +534,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             {
                 attr.get_or_insert(line_start);
                 let modifier = m.as_str().trim_end();
+                short_kdoc |= matches!(modifier, "private" | "override");
                 if matches!(modifier, "sealed" | "companion") {
                     kotlin_modifier = Some(modifier);
                 }
@@ -498,6 +557,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         let start = attr.take().unwrap_or(line_start);
         let attrs = std::mem::take(&mut annotations);
         let modifier = kotlin_modifier.take();
+        let short_doc = std::mem::take(&mut short_kdoc);
         parents.retain(|(level, _)| {
             if lang == "python" {
                 indent > *level
@@ -543,15 +603,48 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         } else if lang == "c"
             && let Some(c) = C_FN.captures(signature(&masked[at..]))
         {
-            if c["ret"].trim_end().ends_with(':')
-                || matches!(
-                    c["ret"].trim(),
-                    "return" | "if" | "while" | "switch" | "for" | "new" | "throw"
-                )
+            let mut ty = c["ret"].trim();
+            if ty.ends_with(':')
+                || ty
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| {
+                        matches!(
+                            word,
+                            "return"
+                                | "goto"
+                                | "case"
+                                | "default"
+                                | "else"
+                                | "do"
+                                | "if"
+                                | "while"
+                                | "switch"
+                                | "for"
+                                | "new"
+                                | "throw"
+                        )
+                    })
             {
                 continue;
             }
-            ret = Some(type_text(&c["ret"]));
+            if let Some(last) = ty.split_whitespace().next_back()
+                && (last.ends_with("_CALL")
+                    || matches!(
+                        last,
+                        "__stdcall"
+                            | "__cdecl"
+                            | "__fastcall"
+                            | "__vectorcall"
+                            | "WINAPI"
+                            | "CALLBACK"
+                    ))
+            {
+                ty = ty[..ty.len() - last.len()].trim_end();
+            }
+            if ty.is_empty() {
+                continue;
+            }
+            ret = Some(type_text(ty));
             (
                 "function",
                 c.name("name").unwrap().as_str(),
@@ -709,6 +802,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             docs,
             doc_end,
             body_indent,
+            short_kdoc: short_doc && matches!(kind, "method" | "function"),
         });
         if out.len() > 4096 {
             return Err(invalid("too many declarations in one file"));
@@ -977,5 +1071,32 @@ mod tests {
             assert!(scan(&source, "c").unwrap().is_empty());
         }
         assert_eq!(scan("std::string\nname();", "c").unwrap()[0].name, "name");
+    }
+
+    #[test]
+    fn grouped_callback_annotation_stops_before_implementation() {
+        let src = "export const make = (): ((n: number) => number) => (n) => n + 1;";
+        let decl = scan(src, "typescript").unwrap();
+        assert_eq!(
+            decl[0].return_type.as_deref(),
+            Some("((n: number) => number)")
+        );
+    }
+
+    #[test]
+    fn return_statements_under_labels_are_not_declarations() {
+        let src = "int release(int status);\nint work(int status) {\n switch (status) {\n default:\n return release(status);\n }\n}";
+        let decl = scan(src, "c").unwrap();
+        assert_eq!(
+            decl.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["release", "work"]
+        );
+        for prefix in ["goto", "case 1:", "else", "do", "cleanup:\n return"] {
+            assert!(
+                scan(&format!("{prefix} release(status);"), "c")
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 }

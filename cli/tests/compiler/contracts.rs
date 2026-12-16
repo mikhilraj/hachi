@@ -821,3 +821,120 @@ fn android_ownership_requires_feature_membership() {
     assert!(has_issue(&plan["next_questions"], "missing_binding"));
     session.finish();
 }
+
+#[test]
+fn pending_contract_values_cannot_be_verified_or_finalized() {
+    let tmp = workflow_repo();
+    let path = tmp
+        .path()
+        .join(".code-generation-config/product/contracts/routes.toml");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    for source in [
+        contract("[fill]"),
+        contract("routes") + "feature='[fill]'\n",
+        format!("feature='[fill]'\n[contract]\n{}", contract("routes")),
+        format!(
+            "[contract]\n{}features=['LF-02', '[ FiLL ]']",
+            contract("routes")
+        ),
+    ] {
+        write_file(&path, &source);
+        let args = json!({"contract":"routes"});
+        let report = tool_payload(&session.call("hachi_resolve_contract", args.clone()));
+        let plan = tool_payload(&session.call("hachi_finalize_product", args));
+        assert_ne!(report["conflicts"], json!([]), "{source}");
+        assert_ne!(plan["next_questions"], json!([]), "{source}");
+        assert_eq!(plan["operations"], json!([]), "{source}");
+        let result = verify_workflow(
+            &mut session,
+            tmp.path(),
+            json!({"workflow":"contracts","scope":"repository"}),
+            json!({"domain":"Loans"}),
+        );
+        assert_eq!(
+            result["error_code"], "VERIFICATION_FAILED",
+            "{source} {result}"
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn only_nested_feature_selects_a_nested_contract() {
+    let tmp = workflow_repo();
+    let dir = tmp.path().join(".code-generation-config/product");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    for nested in ["", "feature='LF-02'\n"] {
+        write_file(
+            &dir.join("contracts/routes.toml"),
+            &format!(
+                "feature='LF-03'\n[contract]\n{nested}{}",
+                contract("routes")
+            ),
+        );
+        for feature in ["LF-02", "LF-03"] {
+            let report =
+                tool_payload(&session.call("hachi_resolve_contract", json!({"feature":feature})));
+            assert_eq!(
+                report["contracts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["id"] == "routes"),
+                !nested.is_empty() && feature == "LF-02",
+                "{nested} {feature}"
+            );
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn malformed_phase_lists_and_module_phases_block_generation() {
+    let tmp = workflow_repo();
+    let product = tmp.path().join(".code-generation-config/product");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    for (phases, phase) in [
+        ("phase_1 = '[fill] decide active'", "1"),
+        ("phase_2 = 'LF-02'", "1"),
+        ("split = [true]", "1"),
+        ("phase_1 = ['LF-02']", "false"),
+    ] {
+        write_file(
+            &product.join("features/feature-scope.toml"),
+            &format!(
+                "[phases]\n{phases}\n[[features]]\nid='LF-02'\nname='Borrow'\nowners={{backend='loans'}}"
+            ),
+        );
+        write_file(
+            &product.join("product.toml"),
+            &format!(
+                "[targets]\nactive=['rust-backend']\n[[modules]]\nname='loans'\ntarget='rust-backend'\nfeatures=['LF-02']\nphase={phase}"
+            ),
+        );
+        for (tool, key) in [
+            ("hachi_resolve_contract", "conflicts"),
+            ("hachi_finalize_product", "next_questions"),
+        ] {
+            let report = tool_payload(&session.call(tool, json!({"feature":"LF-02"})));
+            assert!(
+                has_issue(&report[key], "feature_scope"),
+                "{tool} {}",
+                report[key]
+            );
+        }
+        let plan = tool_payload(&session.call(
+            "hachi_scaffold",
+            json!({"kind":"artifact","name":"Borrow","feature":"LF-02","target":"rust-backend"}),
+        ));
+        assert_eq!(plan["operations"], json!([]));
+        assert!(has_issue(&plan["next_questions"], "feature_scope"));
+    }
+    session.finish();
+}

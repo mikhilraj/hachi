@@ -48,6 +48,17 @@ impl Bindings {
     }
 }
 
+pub(super) fn has_fill(value: &str) -> bool {
+    value.split('[').skip(1).any(|part| {
+        part.split_once(']')
+            .is_some_and(|(marker, _)| marker.trim().eq_ignore_ascii_case("fill"))
+    })
+}
+
+pub(super) fn unanswered(value: &str) -> bool {
+    matches!(value.trim(), "" | "?" | "TBD" | "TODO") || has_fill(value)
+}
+
 fn role(s: &str) -> Option<&'static str> {
     match s.trim() {
         "producer" | "produces" => Some("producer"),
@@ -200,7 +211,7 @@ impl Builder {
                 self.invalid_table(path, key.into(), Some(idx))?;
                 continue;
             }
-            let nonempty = |v: &Toml| v.as_str().is_some_and(|s| !s.trim().is_empty());
+            let answered = |v: &Toml| v.as_str().is_some_and(|s| !unanswered(s));
             for field in [
                 "id",
                 "domain",
@@ -223,9 +234,9 @@ impl Builder {
                 let valid = if matches!(field, "features" | "feature_ids") {
                     value
                         .as_array()
-                        .is_some_and(|ids| !ids.is_empty() && ids.iter().all(nonempty))
+                        .is_some_and(|ids| !ids.is_empty() && ids.iter().all(answered))
                 } else {
-                    nonempty(value)
+                    answered(value)
                 };
                 if !valid {
                     self.unresolved(idx, path, Relation::AppliesTo, field)?;

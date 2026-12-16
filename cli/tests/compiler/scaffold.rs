@@ -566,6 +566,15 @@ fn sdk_conventions_enforce_custom_buckets_and_strict_root_resolution() {
     ));
     let firewall = operation(&plan, "sdk/SamplelibSdkFirewallPlugin.kt");
     assert!(firewall.contains(
+        r#""androidJdkImage", "androidApis" -> android && dependency is FileCollectionDependency"#
+    ));
+    assert!(!firewall.contains("|| ANDROID_TEST_CLASSPATH.matches(configuration)"));
+    assert!(
+        firewall
+            .contains("android && !configuration.isCanBeDeclared && configuration.isCanBeResolved")
+    );
+    assert!(firewall.contains("dependency !in configuration.dependencies"));
+    assert!(firewall.contains(
         "if (configuration.isCanBeDeclared) {\n                configuration.allDependencies"
     ));
     assert!(operation(&plan, "android/build.gradle.kts").contains("id(\"samplelib.sdk.resolve\")"));
@@ -591,5 +600,127 @@ fn sdk_conventions_enforce_custom_buckets_and_strict_root_resolution() {
                 .contains("LockMode.DEFAULT")
         );
     }
+    session.finish();
+}
+
+#[test]
+fn pending_android_decisions_block_artifacts_and_android_only_shared_files() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let rules = repo.join("product/contracts/kotlin-app-modules.toml");
+    let original = fs::read_to_string(&rules).unwrap();
+    let manifest = repo.join("product/product.toml");
+    let product = fs::read_to_string(&manifest).unwrap();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for key in [
+        "phase = 1",
+        "generated = true",
+        "included_in_settings = true",
+    ] {
+        write_file(
+            &rules,
+            &original.replace(key, &format!("{key} # [fill] confirm")),
+        );
+        for (kind, target) in [
+            ("artifact", "kotlin-app"),
+            ("feature", "_cross_target"),
+            ("repo", "kotlin-app"),
+        ] {
+            let app_only = "[targets]\nactive=['_cross_target','kotlin-app']\n\
+                [[modules]]\nname='shelving'\ntarget='kotlin-app'\nphase=1\nfeatures=['LF-02']\nlayers=['presentation']";
+            write_file(
+                &manifest,
+                if kind == "artifact" {
+                    &product
+                } else {
+                    app_only
+                },
+            );
+            let plan = tool_payload(&session.call(
+                "hachi_scaffold",
+                json!({"kind":kind,"target":target,"name":"Borrow","feature":"LF-02"}),
+            ));
+            assert_eq!(plan["operations"], json!([]), "{key} {target}");
+            assert_eq!(plan["next_questions"][0]["kind"], "incomplete_contract");
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn disabled_resolver_requires_an_application_question() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for (line, pending) in [
+        ("// id(\"samplelib.sdk.resolve\")", true),
+        ("id(\"samplelib.sdk.resolve\") apply false", true),
+        ("id(\"samplelib.sdk.resolve\").apply(false)", true),
+        ("id ( \"samplelib.sdk.resolve\" )", false),
+    ] {
+        write_file(
+            &repo.join("android/build.gradle.kts"),
+            &format!("plugins {{\n {line}\n}}\n"),
+        );
+        let plan = tool_payload(&session.call(
+            "hachi_scaffold",
+            json!({"kind":"feature","target":"kotlin-sdk","name":"Borrow","feature":"LF-02"}),
+        ));
+        assert_eq!(
+            plan["next_questions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|q| q["kind"] == "plugin" && q["source"] == "android/build.gradle.kts"),
+            pending,
+            "{line}"
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn android_locks_cover_settings_buildscript_and_included_projects() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let plan = tool_payload(&session.call(
+        "hachi_scaffold",
+        json!({"kind":"repo","target":"kotlin-sdk","name":"Borrow","feature":"LF-02"}),
+    ));
+    for path in [
+        "android/settings.gradle.kts",
+        "build-logic/settings.gradle.kts",
+        "android/build.gradle.kts",
+    ] {
+        let script = operation(&plan, path);
+        assert!(script.contains("resolutionStrategy.activateDependencyLocking()"));
+        assert!(script.contains("lockMode.set(LockMode.STRICT)"));
+    }
+    for path in [
+        "android/settings-gradle.lockfile",
+        "build-logic/settings-gradle.lockfile",
+    ] {
+        assert!(operation(&plan, path).contains("empty=classpath,incomingCatalogForLibs0"));
+    }
+    let settings = operation(&plan, "build-logic/settings.gradle.kts");
+    assert!(
+        settings.contains("gradle.beforeProject") && settings.contains("lockAllConfigurations()")
+    );
+    let plugin = operation(&plan, "sdk/SamplelibSdkResolvePlugin.kt");
+    assert!(plugin.contains("configurations.maybeCreate(\"androidApis\")"));
+    let root = plan["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["path"] == "android/build.gradle.kts")
+        .unwrap();
+    assert_eq!(root["owner_target"], "_cross_target");
     session.finish();
 }

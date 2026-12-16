@@ -274,3 +274,41 @@ fn sparkline_preserves_jsx_with_and_without_substitutions() {
     }
     session.finish();
 }
+
+#[test]
+fn primitive_wrappers_only_derive_copy_for_copy_payloads() {
+    let template = "rust/modules/_template/domain/models/types/primitives.toml";
+    let tmp = template_repo(&[("rust-backend", template)]);
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    for ty in ["String", "Vec<u8>", "u32"] {
+        let plan=tool_payload(&session.call("hachi_render_artifact",json!({"target":"rust-backend","template_path":template,"mode":"stub","output_path":"book.rs",
+            "substitutions":{"PrimitiveName":"BookTitle","PrimitiveType":ty,"Aggregate":"Book"}})));
+        assert_eq!(plan["next_questions"], json!([]));
+        let code = plan["operations"][0]["content"].as_str().unwrap();
+        assert_eq!(code.contains("Copy"), ty == "u32");
+        write_file(
+            &repo.join("lib.rs"),
+            &format!("pub struct BookError;\n{code}"),
+        );
+        let result = Command::new("rustc")
+            .current_dir(repo)
+            .args([
+                "--edition=2024",
+                "-Dwarnings",
+                "--crate-type=lib",
+                "--emit=metadata",
+                "lib.rs",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    session.finish();
+}
