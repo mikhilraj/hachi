@@ -3053,6 +3053,16 @@ Holder.build()"""
         self.assert_python_generic("import xml as x\nfrom .xml.etree.ElementTree import parse",
                                    "x.etree.ElementTree")
 
+    def test_python_from_import_distinguishes_established_submodules_from_types(self):
+        member = "from xml.etree import ElementTree as et, MissingType"
+        for evidence in ("from xml.etree.ElementTree import parse", "import xml.etree.ElementTree as tree"):
+            for imports in ((member, evidence), (evidence, member)):
+                with self.subTest(imports=imports):
+                    code = "\n".join((*imports, "et.parse(path)", "from other import ElementTree"))
+                    self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                     [("MissingType", imports.index(member), "import"),
+                                      ("ElementTree", 3, "import")])
+
     def test_python_module_writes_follow_import_paths(self):
         consumer = "from schema import Record\ndef read(value: Record): pass"
         for setup, write, read in (
@@ -3071,6 +3081,20 @@ Holder.build()"""
                     self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                      [("K1", *expected)])
         self.assert_python_generic("import types as a, other as b\na.Box = {}", "b.Box")
+
+    def test_python_module_writes_survive_later_submodule_imports(self):
+        consumer = "from schema import Record\ndef read(value: Record): pass"
+        for receiver in ("e", "other", "xml.etree"):
+            for member, replacement in (("Box", "{int: 1}"), ("box", "list")):
+                with self.subTest(receiver=receiver, member=member):
+                    provider = ("from xml import etree as e\n"
+                                f"e.{member} = {replacement}\n"
+                                "from xml.etree.ElementTree import parse\n"
+                                "from xml import etree as other\nimport xml\n"
+                                f"Record = {receiver}.{member}[int]")
+                    findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "")
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [] if replacement == "list" else [("K1", "Record", "import")])
 
     def test_python_typing_replacements_follow_module_aliases(self):
         consumer = "from schema import Record\ndef read(value: Record): pass"
@@ -3459,6 +3483,24 @@ print(settings.Config["Value"])"""
                          [("Annotated", 1, "import"),
                           ("MissingLeft", 6, "return"), ("MissingRight", 6, "return")])
 
+    def test_python_escaped_newlines_keep_quoted_types_on_the_source_line(self):
+        statements = [r'field: "list[\nMissingBase]"', r'Record: t.TypeAlias = "list[\nMissingBase]"',
+                      r'Record = t.NewType("Record", "list[\nMissingBase]")']
+        if sys.version_info >= (3, 12):
+            statements.append(r'type Record = "list[\nMissingBase]"')
+        for statement in statements:
+            with self.subTest(statement=statement):
+                code = f"import typing as t\n{statement}\nValueError()"
+                self.assertEqual(check_config._decl_type_uses(code, "python"),
+                                 [("MissingBase", 1, "type"), ("ValueError", 2, "ctor")])
+
+    def test_python_single_line_toml_keeps_all_quoted_type_names(self):
+        content = r'code = "field: \"tuple[\\nMissingLeft, MissingRight, int]\""'
+        findings, stats = self.scan_targets("python", "source", (), (content,), "", key=None)
+        self.assertEqual(stats["scan_errors"], 0)
+        self.assertEqual([(f["kind"], f["name"], f["line"]) for f in findings],
+                         [("K1", "MissingLeft", 1), ("K1", "MissingRight", 1)])
+
     def test_python_newtype_exports_and_checks_base_types(self):
         allow = '[language.python.stdlib]\nreason = "Typing factory"\nnames = ["NewType"]'
         consumer = "from schema import Record\ndef read(value: Record): pass"
@@ -3501,6 +3543,21 @@ Good: {marker} = Known
 Other: unrelated.TypeAlias = Value"""
                 findings, _ = self.scan_targets("python", "source", (), (code,), "", allow)
                 self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "MissingType")])
+
+    def test_python_quoted_type_alias_markers_check_and_export_aliases(self):
+        allow = '[target.source.stdlib]\nreason = "Typing marker"\nnames = ["TypeAlias"]'
+        consumer = "from schema import Record, Valid, Other"
+        for module in ("typing", "typing_extensions"):
+            for setup, marker in ((f"import {module}", f"{module}.TypeAlias"),
+                                  (f"import {module} as t", "t.TypeAlias"),
+                                  (f"from {module} import TypeAlias", "TypeAlias"),
+                                  (f"from {module} import TypeAlias as Marker", "Marker")):
+                with self.subTest(setup=setup):
+                    provider = (f'{setup}\nRecord: "{marker}" = "MissingBase"\n'
+                                f'Valid: "{marker}" = int\nOther: "unrelated.TypeAlias" = "Ignored"')
+                    findings, _ = self.scan_targets("python", "source", (), (provider, consumer), "", allow)
+                    self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                     [("K1", "MissingBase", "type"), ("K1", "Other", "import")])
 
     def test_python_type_alias_exports_share_marker_resolution(self):
         allow = '[target.source.stdlib]\nreason = "Typing marker"\nnames = ["TypeAlias"]'
@@ -4388,6 +4445,30 @@ Fault.Path()"""
         other: Value
         Local()"""
         self.assertEqual(check_config._decl_type_uses(code, "python"), [("Local", 4, "ctor")])
+
+    @unittest.skipUnless(sys.version_info >= (3, 12), "requires generic declaration syntax")
+    def test_python_generic_parameter_bounds_and_constraints_check_forward_references(self):
+        for declaration in ("type Record[Item: MissingBase] = list[Item]",
+                            'class Container[Item: "MissingBase"]: pass',
+                            'def read[Item: (MissingBase, "OtherBase")](value: Item) -> Item: pass'):
+            with self.subTest(declaration=declaration):
+                names = ["MissingBase", "OtherBase"] if "OtherBase" in declaration else ["MissingBase"]
+                self.assertEqual(check_config._decl_type_uses(declaration, "python"),
+                                 [(name, 0, "type") for name in names])
+                code = declaration + "\nclass MissingBase: pass\nclass OtherBase: pass"
+                self.assertEqual(check_config._decl_type_uses(code, "python"), [])
+
+    @unittest.skipUnless(sys.version_info >= (3, 13), "requires generic parameter defaults")
+    def test_python_generic_parameter_defaults_check_forward_references(self):
+        for declaration in ("def read[Item = MissingBase](value: Item) -> Item: pass",
+                            'type Record[Item, Value = tuple[Item, "MissingBase"]] = list[Value]',
+                            'class Container[**Params = ["MissingBase"]]: pass',
+                            "type Record[*Items = *tuple[MissingBase, ...]] = tuple[*Items]"):
+            with self.subTest(declaration=declaration):
+                self.assertEqual(check_config._decl_type_uses(declaration, "python"),
+                                 [("MissingBase", 0, "type")])
+                code = declaration + "\nclass MissingBase: pass"
+                self.assertEqual(check_config._decl_type_uses(code, "python"), [])
 
     def test_python_class_patterns_check_the_class_and_bind_captures(self):
         code = """class Known: pass

@@ -10006,6 +10006,14 @@ class _DeclPythonUses(ast.NodeVisitor):
     def from_tree(cls, tree, allowed, template_classes=()):
         visitor = cls(allowed, template_classes)
         visitor.module_assignments = {node for node in tree.body if isinstance(node, ast.Assign)}
+        # A later import can identify an earlier imported member as a module.
+        # Index paths up front, but bind local names only at their statements.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for item in node.names:
+                    visitor.register_module(item.name)
+            elif isinstance(node, ast.ImportFrom) and not node.level:
+                visitor.register_module(node.module)
         visitor.resolve(tree.body)
         return visitor
 
@@ -10196,15 +10204,18 @@ class _DeclPythonUses(ast.NodeVisitor):
             builtin = getattr(builtins, name, None)
             if isinstance(builtin, type) and issubclass(builtin, BaseException):
                 return
+        # Several names can share one quoted annotation's source position.
         # Keep a failure from any invocation, preferring known unbound cells.
-        if owner or position not in self.uses:
-            self.uses[position] = (name, context, owner is not None)
+        key = position, name
+        if owner or key not in self.uses:
+            self.uses[key] = (context, owner is not None)
 
     def results(self, *, scoped=False):
         # Deferred annotations have already seen their completed scopes.
         # An unresolved eager use cannot borrow a later inventory alias.
         aliases = {decl.name for decl in self.declarations if decl.kind == "type"}
-        for position, (name, context, unbound) in sorted(self.uses.items()):
+        for position, name in sorted(self.uses, key=operator.itemgetter(0)):
+            context, unbound = self.uses[position, name]
             use = (name, position[0] - 1, context)
             if (context in ("ctor", "receiver", "base", "type", "isinstance")
                     and name in aliases and not hasattr(builtins, name)):
@@ -10224,6 +10235,9 @@ class _DeclPythonUses(ast.NodeVisitor):
         self.scope.parent = outer
         self.scope.bindings.update(param.name for param in params)
         try:
+            for param in params:
+                self.defer_annotation(getattr(param, "bound", None))
+                self.defer_annotation(getattr(param, "default_value", None))
             yield
         finally:
             self.scope = outer
@@ -10318,7 +10332,6 @@ class _DeclPythonUses(ast.NodeVisitor):
 
     def visit_Import(self, node):
         for item in node.names:
-            self.register_module(item.name)
             prefix = item.name if item.asname else item.name.partition(".")[0]
             self.bind(item.asname or prefix, item, self.imported_modules[prefix])
 
@@ -10328,13 +10341,13 @@ class _DeclPythonUses(ast.NodeVisitor):
         known = ()
         members = None
         if not node.level and module:
-            self.register_module(module)
             members = self.module.members.get(self.imported_modules[module])
             if root in sys.stdlib_module_names or root in self.allowed:
                 known = _DECL_PYTHON_EXPORTS.get(module, ())
         prefix = "." * node.level + (module + "." if module else "")
         for item in node.names:
-            if item.name not in known:
+            path = prefix + item.name
+            if item.name not in known and path not in self.imported_modules:
                 self.record(item, item.name, "import")
             name = item.asname or item.name
             if members and item.name in members.bindings:
@@ -10346,7 +10359,7 @@ class _DeclPythonUses(ast.NodeVisitor):
                 if item.name in members.type_aliases:
                     owner.type_aliases[name] = members.type_aliases[item.name]
             else:
-                self.bind(name, item, prefix + item.name)
+                self.bind(name, item, path)
 
     def annotation(self, node, context="type"):
         if node:
@@ -10360,18 +10373,20 @@ class _DeclPythonUses(ast.NodeVisitor):
         if node:
             self.annotations[self.scope, node] = context
 
-    def visit_Constant(self, node):
-        if self.context not in ("type", "return", "base") or not isinstance(node.value, str):
-            return
+    def unquote_type(self, node):
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+            return node
         ref = self.syntax_tree(node.value.strip(), mode="eval")
-        if ref:
-            # Keep uses distinct on the source line, even for several quoted
-            # arguments. Forward references see the completed lexical scope.
-            for part in ast.walk(ref):
-                if getattr(part, "lineno", None) == 1:
-                    part.col_offset += node.col_offset + 1
-            ast.increment_lineno(ref, node.lineno - 1)
-            self.defer_annotation(ref.body, self.context)
+        if not ref:
+            return None
+        # Decoded escapes can introduce lines absent from the source snippet.
+        for part in ast.walk(ref.body):
+            ast.copy_location(part, node)
+        return ref.body
+
+    def visit_Constant(self, node):
+        if self.context in ("type", "return", "base") and isinstance(node.value, str):
+            self.defer_annotation(self.unquote_type(node), self.context)
 
     def visit_Name(self, node):
         if isinstance(node.ctx, ast.Store):
@@ -10521,10 +10536,9 @@ class _DeclPythonUses(ast.NodeVisitor):
             return True
         for arg in args[:1] if name == "Annotated" else args:
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                tree = self.syntax_tree(arg.value.strip(), mode="eval")
-                if not tree:
+                ref = self.unquote_type(arg)
+                if not ref:
                     return False
-                ref = tree.body
                 if (known and isinstance(ref, ast.Name)) or (isinstance(ref, ast.Constant) and ref.value is None):
                     continue
                 if not self.implicit_alias(ref, operand=True):
@@ -10591,8 +10605,9 @@ class _DeclPythonUses(ast.NodeVisitor):
         return origin in ("typing." + member, "typing_extensions." + member)
 
     def visit_AnnAssign(self, node):
+        annotation = self.unquote_type(node.annotation)
         if node.value:
-            if self.typing_member(node.annotation, "TypeAlias"):
+            if self.typing_member(annotation, "TypeAlias"):
                 yield from self.assign((node.target,), node.value, type_alias=node)
                 if isinstance(node.target, ast.Name):
                     self.declare(node.target.id, "type")
@@ -10600,7 +10615,7 @@ class _DeclPythonUses(ast.NodeVisitor):
                 yield from self.assign((node.target,), node.value)
         elif not isinstance(node.target, ast.Name):
             yield from self.visit(node.target)
-        self.defer_annotation(node.annotation)
+        self.defer_annotation(annotation)
 
     def visit_TypeAlias(self, node):
         self.bind(node.name.id, node.name)
