@@ -74,8 +74,9 @@ no_throw = """\
   A native reports failure through its own return class. No Java exception or Rust unwind \
   escapes a registered native"""
 copy = """\
-  A ByteBuffer is read within the frame, a String is copied before it returns and no JObject is \
-  stored across calls"""
+  The exports boundary extracts a direct ByteBuffer as &[u8] inside its own unsafe block with a \
+  // SAFETY: line (unsafe-policy.toml), passes the slice to session::apply_scene, and reads it \
+  within the frame; a String is copied before return and no JObject is stored across calls"""
 thread = """\
   Every native but nativeApiVersion is called on the session's one render thread; a body asserts \
   the calling thread in a debug build (each element's Calling Thread section)"""
@@ -148,7 +149,23 @@ pub extern "system" fn native_apply_scene(
     update: JObject,
     length: jint,
 ) -> jint {
-    panic::contain::status(handle, || session::apply_scene(handle, &env, update, length).code())
+    panic::contain::status(handle, || {
+        let Ok(length) = usize::try_from(length) else {
+            return GraphicsStatus::CODEC_MISMATCH.code();
+        };
+        let Ok(capacity) = env.get_direct_buffer_capacity((&update).into()) else {
+            return GraphicsStatus::CODEC_MISMATCH.code();
+        };
+        let Ok(address) = env.get_direct_buffer_address((&update).into()) else {
+            return GraphicsStatus::CODEC_MISMATCH.code();
+        };
+        if length > capacity {
+            return GraphicsStatus::CODEC_MISMATCH.code();
+        }
+        // SAFETY: `update` stays alive for this call and `length` is within its direct capacity.
+        let bytes = unsafe { std::slice::from_raw_parts(address, length) };
+        session::apply_scene(handle, bytes).code()
+    })
 }
 
 // graphics/android-cdylib/src/lib.rs: crate root declares child modules only (L-148).

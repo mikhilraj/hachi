@@ -181,15 +181,17 @@ Flag it as a normal or build dependency in either owner and as a dev-dependency 
 crate. Accept first-party method and function calls such as r.glow::<f32>() and glow::<f32>().
 Flag external crate paths such as glow::Context and r#glow::foo.
 Accept a glob of a first-party module declared in its own file (lib.rs: mod engine; use
-engine::*; glow::draw(), with engine.rs or engine/mod.rs declaring pub mod glow), from the crate root
-or a sibling file (use crate::engine::*; or use super::engine::*;). Flag the same glob when that
-module declares no glow, and a glob of an outside crate.
+engine::*; glow::draw(), with engine.rs or engine/mod.rs declaring pub mod glow), from the crate
+root or a sibling file (use crate::engine::*; or use super::engine::*;). Flag the same glob when
+that module declares no glow, and a glob of an outside crate.
 Accept `use crate::engine as local; use local::*;` wherever `use crate::engine::*;` works.
 Also accept `use crate::outer::*; use engine as local; use local::*;` when outer exports
 engine and engine exports glow. Do not import a private child into an unrelated module,
 or use an outer alias while a block's explicit alias is unresolved. Resolve
-`extern crate self as app; use app::engine::*;` against the crate root.
-An absolute `::glow` still names an external crate, including after `a < 2 && b >`.
+`extern crate self as app;` from every module and through `use ::app::engine::*;` against the
+crate root, and keep a public re-export visible in either declaration order beside a private glob.
+An absolute `::glow` still names an external crate, including after a comparison, comma-separated
+expression, block or match arm (`a < 2, b > ::glow`, `a < 2 => ...`, `{ ... } b > ::glow`).
 Accept wasm-bindgen-futures with a tokio edge restricted to Emscripten. Flag banned transitive
 normal and build dependencies selected on the host or any configured Android or WebGPU target.
 """
@@ -246,6 +248,10 @@ NON_PATH_KW = {
     "as", "async", "break", "const", "continue", "dyn", "else", "enum", "extern", "fn", "for", "if",
     "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "static",
     "struct", "trait", "type", "unsafe", "use", "where", "while", "yield",
+}
+PRIMITIVES = {
+    "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize",
+    "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
 }
 TOKEN = re.compile(r"""(?P<line>//[^\n]*)|(?P<block>/\*)|(?P<raw>(?:br|cr|r)(?P<hashes>#*)")"""
                    r"""|(?P<text>[bc]?"(?:[^"\\]|\\.)*")|(?P<char>b?'(?:[^'\\\n]|\\[^\n]+?)')"""
@@ -352,6 +358,19 @@ def scan_source(found):
     module_imports = []
     # The outermost module allowed to see each binding, including re-exports.
     visible_from = {}
+    declared_items = set()
+    crate_aliases = set()
+    type_names = {
+        words[i + 1].removeprefix("r#") for i, word in enumerate(words[:-1])
+        if word in ("struct", "enum", "trait", "type", "union")
+    }
+    value_names = set()
+    for i, word in enumerate(words):
+        if word in ("const", "static", "let") and i + 1 < len(words):
+            name = words[i + 1]
+            if name == "mut" and i + 2 < len(words):
+                name = words[i + 2]
+            value_names.add(name.removeprefix("r#"))
 
     def within(module, ancestor):
         while module is not None:
@@ -393,13 +412,15 @@ def scan_source(found):
         visible_from[scope, name] = access
 
     def local(name, scope):
+        if name in crate_aliases:
+            return True
         while scope is not None:
             bindings, scope = scopes[scope]
             if name in bindings:
                 return True
         return False
 
-    def module_at(scope, segments):
+    def module_at(scope, segments, absolute=False):
         # The inline module a glob's path names from scope, or None (an outside crate, an enum).
         origin = home[scope]
         target = None
@@ -409,12 +430,18 @@ def scan_source(found):
             elif segment in ("self", "super"):
                 target = home[scope] if target is None else target
                 target = up.get(target) if segment == "super" else target
+            elif not step and absolute:
+                target = 0 if segment in crate_aliases else None
             elif not step:
-                while scope is not None:
-                    if (scope, segment) in explicit or segment in scopes[scope][0]:
+                search = scope
+                while search is not None:
+                    if (search, segment) in explicit or segment in scopes[search][0]:
                         break
-                    scope = scopes[scope][1]
-                target = children.get((scope, segment))
+                    search = scopes[search][1]
+                if search is not None:
+                    target = children.get((search, segment))
+                else:
+                    target = 0 if segment in crate_aliases else None
             else:
                 if not within(origin, visible_from.get((target, segment), target)):
                     return None
@@ -439,8 +466,8 @@ def scan_source(found):
         if words[at + 1] == "::":
             return use_tree(at + 2, root, name, absolute, segments + (name.removeprefix("r#"),))
         path = segments + (name.removeprefix("r#"),)
-        if name == "*" and segments and not absolute:
-            globs.append((scope, segments, access))
+        if name == "*" and segments:
+            globs.append((scope, segments, access, absolute))
         at += 1
         if words[at] == "as":
             name, at = words[at + 1], at + 2
@@ -449,8 +476,7 @@ def scan_source(found):
         name = name.removeprefix("r#")
         if name.isidentifier() and name != "_":
             visible_from[scope, name] = access
-            if not absolute:
-                module_imports.append((scope, name, path))
+            module_imports.append((scope, name, path, absolute))
         if banned(name):
             if not banned(root):
                 bind(name)
@@ -469,15 +495,18 @@ def scan_source(found):
         if word == "extern" and after == "crate":
             candidate(at + 2, True)
             if words[at + 3] == "as":
+                alias = words[at + 4].removeprefix("r#")
                 bind(words[at + 4])
                 if words[at + 2] == "self":
-                    children[scope, words[at + 4].removeprefix("r#")] = 0
+                    crate_aliases.add(alias)
+                    children[scope, alias] = 0
             at += 3
             continue
         if word in ("mod", "struct", "enum", "trait", "type", "union") and (
             after.removeprefix("r#").isidentifier()
         ):
             bind(after)
+            declared_items.add((scope, after.removeprefix("r#")))
         if word == "{":
             module = at >= 2 and words[at - 2] == "mod"
             scopes_at_brace.append(scope)
@@ -491,7 +520,7 @@ def scan_source(found):
             scope = scopes_at_brace.pop()
         elif after == "::" and words[at + 2] != "<" and banned(word.removeprefix("r#")):
             absolute = at > 0 and words[at - 1] == "::"
-            if not absolute or not path_qualifier(words, at - 2):
+            if not absolute or not path_qualifier(words, at - 2, type_names, value_names):
                 candidate(at, absolute)
         at += 1
 
@@ -506,27 +535,34 @@ def scan_source(found):
         changed, pending = False, []
         # Register only imports that resolve to a declared module. Revisit forward references
         # and chains alongside globs, leaving external roots and cycles unresolved.
-        for scope, name, path in module_imports:
+        for scope, name, path, absolute in module_imports:
             if (scope, name) not in children:
-                target = module_at(scope, path)
+                target = module_at(scope, path, absolute)
                 if target is not None:
                     children[scope, name] = target
                     scopes[scope][0].add(name)
                     changed = True
-        for scope, segments, access in globs:
-            target = module_at(scope, segments)
+        for scope, segments, access, absolute in globs:
+            target = module_at(scope, segments, absolute)
             if target is None:
                 continue
             # A binding may precede its module identity by several passes through a chain
-            # of globs and aliases. Revisit all names without replacing explicit modules.
+            # of globs and aliases. Revisit all names without replacing declared items.
             for name in scopes[target][0]:
                 key = (scope, name)
                 limit = visible_from[target, name]
-                if key in explicit or not within(home[scope], limit):
+                if key in declared_items or not within(home[scope], limit):
                     continue
+                candidate = access if within(access, limit) else limit
                 if name not in scopes[scope][0]:
                     scopes[scope][0].add(name)
-                    visible_from[key] = access if within(access, limit) else limit
+                    changed = True
+                if key not in visible_from:
+                    visible_from[key] = candidate
+                    changed = True
+                elif candidate != visible_from[key] and within(visible_from[key], candidate):
+                    # A public re-export widens an earlier private glob in either order.
+                    visible_from[key] = candidate
                     changed = True
                 child = children.get((target, name))
                 if child is not None and key not in children:
@@ -545,32 +581,62 @@ def scan_source(found):
             hits.add(f"{path}:{line}: {word}")
 
 
-def path_qualifier(words, at):
+def path_qualifier(words, at, type_names=frozenset(), value_names=frozenset()):
     if at < 0:
         return False
     if words[at] != ">":
         return words[at].removeprefix("r#").isidentifier() and words[at] not in NON_PATH_KW
-    # A type-qualified path (<T as Trait>::item) or generic path (Type<T>::item). An arrow
-    # or an unpaired comparison operator before an absolute path does not qualify it.
-    depth, groups = 1, []
+    # A type-qualified path (<T as Trait>::item) or generic path (Type<T>::item). A comparison
+    # operator, block, match arm or expression separator between comparisons never qualifies.
+    depth, groups, saw_as = 1, [], False
+
+    def operand(token):
+        name = token.removeprefix("r#")
+        return (
+            token[:1].isdigit() or token[:1] in ("'", '"')
+            or token in (")", "]", "}")
+            or (name.isidentifier() and name not in NON_PATH_KW)
+        )
+
     while at > 0:
         at -= 1
         token = words[at]
         if token in (")", "]", "}"):
+            if token == "}" and not groups:
+                return False
             groups.append({")": "(", "]": "[", "}": "{"}[token])
         elif token in ("(", "[", "{"):
+            if token == "{" and not groups:
+                return False
             if not groups or groups.pop() != token:
-                break
+                return False
         elif not groups:
-            if token in (";", "=", "|"):
-                break
+            if token in (";", "=", "|", "=>", ":", "."):
+                return False
             # A double reference may start a type argument. A logical conjunction
             # after an operand (including a numeric literal) separates comparisons.
             if token == "&&" and at and words[at - 1] not in ("<", ",", "&", "&&", "as"):
-                break
-            depth += (token == ">") - (token == "<")
-            if not depth:
-                return True
+                return False
+            if token == "as":
+                saw_as = True
+            elif token == ">":
+                depth += 1
+            elif token == "<":
+                depth -= 1
+                if not depth:
+                    before = words[at - 1] if at else ""
+                    if before == "::":
+                        return True
+                    if saw_as:
+                        return not operand(before)
+                    if not operand(before):
+                        return False
+                    name = before.removeprefix("r#")
+                    if at >= 2 and words[at - 2] == ".":
+                        return False
+                    if name in value_names:
+                        return False
+                    return name in PRIMITIVES or name[:1].isupper() or name in type_names
     return False
 
 
