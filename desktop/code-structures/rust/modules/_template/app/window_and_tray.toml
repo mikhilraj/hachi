@@ -13,8 +13,8 @@ layer = "app"
 description = """
 The window and tray surface. It builds the one main window from Tauri.toml and the one
 application menu and tray icon and menu (the four tray items become the main window's application
-menu when the session has no tray host), hides the window on CloseRequested instead of exiting
-(minimizing it when there is no tray icon),
+menu on Linux or without a tray icon), hides the window on CloseRequested instead of exiting
+(minimizing it on Linux or without a tray icon),
 focuses and raises the existing window on a second launch, and applies the four tray labels the UI
 sends through set_tray_labels. It builds no notification payload, makes no core call and
 never evaluates JavaScript in the webview.
@@ -92,13 +92,13 @@ description = "Looks up the one Tauri.toml-created main window by MAIN_WINDOW_LA
 name = "hide"
 visibility = "pub"
 signature = "pub fn hide(app: &AppHandle, window: &WebviewWindow)"
-description = "Puts the window away: hides it to the tray icon, or minimizes it when the session has no tray icon, so the window manager can always restore it; CloseRequested, the Hide item and an implicit exit request call it"
+description = "Puts the window away: hides it to the tray icon, or minimizes it on Linux or without a tray icon, so the window manager can always restore it; CloseRequested, the Hide item and an implicit exit request call it"
 
 [[methods.common]]
 name = "attach_menu"
 visibility = "pub"
 signature = "pub fn attach_menu(app: &AppHandle, menu: Menu) -> Result<(), PlatformError>"
-description = "Installs the four-item menu once during tray::build when the session has no tray icon"
+description = "Installs the four-item menu once during tray::build on Linux or without a tray icon"
 
 [[methods.common]]
 name = "show_and_focus"
@@ -116,7 +116,7 @@ description = "Looks up the main window by MAIN_WINDOW_LABEL and runs show_and_f
 name = "build"
 visibility = "pub"
 signature = "pub fn build(app: &AppHandle) -> Result<Option<TrayIcon>, PlatformError>"
-description = "Looks up the one Tauri.toml-created tray icon by TRAY_ID, attaches the four-item menu from TrayLabels, registers on_menu_event and registers the primary click through shared_tauri_presentation::on_tray_primary_click(&tray, focus_main_window) (never creates a duplicate tray); when setup removed the icon because the session has no tray host, it installs the same four items as the main window's application menu and returns None"
+description = "Looks up the one Tauri.toml-created tray icon by TRAY_ID, attaches the four-item menu from TrayLabels, registers on_menu_event and registers the primary click through shared_tauri_presentation::on_tray_primary_click(&tray, focus_main_window) (never creates a duplicate tray); installs the same four items on the main window on Linux or without an icon and returns None if setup removed the icon"
 
 [[methods.common]]
 name = "set_labels"
@@ -142,10 +142,9 @@ description = "Constructs the composition-root adapter implementing shell_domain
 [dependency_injection]
 style = "the Tauri AppHandle is passed in; the window and tray are built once from the setup hook"
 note = """
-window::build() and tray::build() take &AppHandle from composition_root::setup; no window or tray is
-built in a command or a test. setup removes the Tauri.toml tray icon first when
-platform::notifications::tray_host_present reports no tray host, and tray::build then installs the
-four items as the main window's application menu. In either case tray.rs keeps the installed handles
+window::build() and tray::build() take &AppHandle from composition_root::setup. Commands and tests
+never build a native window or tray. setup removes the startup icon if there is no host. On Linux
+tray::build always shares the four items with the main window. tray.rs keeps the installed handles
 and last successful TrayLabels on the main thread. AppState remains the only managed state.
 """
 
@@ -210,8 +209,8 @@ must_read = [
 output_example = '''
 //! # Window and Tray (excerpt)
 //!
-//! One window, one tray, hide on close; a session without a tray host carries the four tray items
-//! in the main window's application menu and minimizes instead of hiding. The four labels are the
+//! Close hides to the tray. Linux and sessions without an icon keep all four actions
+//! in the window menu and minimize so host loss cannot strand the window. The labels are the
 //! only strings the shell takes from the UI; the defaults are English constants and the UI replaces
 //! them on mount and on locale change.
 // src-tauri/src/app/tray.rs and src-tauri/src/app/window.rs (excerpt)
@@ -266,7 +265,7 @@ Unavailable. Native write failures are reported separately after dispatch.
 Performance Considerations: One scheduled closure updates the full set of labels without
 rebuilding the menu on each locale change.
 
-Platform Support: Windows uses the tray menu. Linux sessions without a tray host expose the same
+Platform Support: Windows uses the tray menu. Linux windows always expose the same
 actions in the application menu.
 
 Accessibility:
@@ -337,8 +336,8 @@ Related_tickets: N/A
 impl TrayPort for TauriTrayAdapter {
     /*
     Purpose: Validates all four labels synchronously, then clones AppHandle and TrayLabels and
-    dispatches the one set_labels call onto Tauri's main thread so the tray menu (or, without a tray
-    host, the window's application menu) is never mutated from a Tokio async command worker.
+    dispatches set_labels onto Tauri's main thread. The tray and window share the same menu
+    handles, which stay on that thread.
 
     Created_on: 5th-Nov-2026
     Created_by: Rusty
@@ -398,7 +397,7 @@ pub const TRAY_ITEM_QUIT: &str = "tray-quit";
 Purpose: build() retrieves the one main window already created from src-tauri/Tauri.toml
 ([[app.windows]] label = "main", title = "{display_name}", resizable with minWidth/minHeight) and
 attaches the CloseRequested handler, which puts the window away through hide(): to the tray, or
-minimized when the session has no tray icon. It never calls WebviewWindowBuilder::build() a second
+minimized on Linux or without a tray icon. It never calls WebviewWindowBuilder::build() a second
 time, avoiding label collision. A second window is a new ledger decision, not a local addition.
 
 Side Effects: Attaches the CloseRequested handler to the config-created main window.
@@ -475,8 +474,8 @@ pub fn focus_main_window(app: &AppHandle) {
 }
 
 /*
-Purpose: Hides the window when a tray icon is present. Otherwise it minimizes the window so the
-window manager can restore it and the application menu still offers Quit, the only exit path.
+Purpose: Keep Linux windows restorable through the window manager even if the indicator host
+disappears while the window is minimized. A registered icon cannot guarantee host availability.
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -488,7 +487,7 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 pub fn hide(app: &AppHandle, window: &WebviewWindow) {
-    let result = if app.tray_by_id(TRAY_ID).is_some() {
+    let result = if !cfg!(target_os = "linux") && app.tray_by_id(TRAY_ID).is_some() {
         window.hide()
     } else {
         window.minimize()
@@ -499,7 +498,7 @@ pub fn hide(app: &AppHandle, window: &WebviewWindow) {
 }
 
 /*
-Purpose: Installs `menu` once during tray::build when the session has no tray icon.
+Purpose: Installs `menu` once during tray::build on Linux or without a tray icon.
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -567,7 +566,7 @@ restoration produces RollbackFailed so the caller can distinguish incomplete rec
 Performance Considerations: Updating four existing handles avoids rebuilding the menu. At most
 four restoration attempts follow a failed write.
 
-Platform Support: Windows uses the tray menu. Linux sessions without a tray host expose the same
+Platform Support: Windows uses the tray menu. Linux windows always expose the same
 actions in the application menu.
 
 Accessibility:
@@ -623,10 +622,25 @@ pub(crate) fn release_menu() {
 
 /// Initial action names until the UI supplies the current locale.
 const DEFAULT_SHOW: &str = "Show";
+/// Hide action before the first locale update.
 const DEFAULT_HIDE: &str = "Hide";
+/// Settings action before the first locale update.
 const DEFAULT_SETTINGS: &str = "Settings";
+/// Quit action before the first locale update.
 const DEFAULT_QUIT: &str = "Quit";
 
+/*
+Purpose: Builds the initial labels for both menu locations.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 fn default_labels() -> TrayLabels {
     TrayLabels {
         show: DEFAULT_SHOW.to_owned(),
@@ -636,11 +650,17 @@ fn default_labels() -> TrayLabels {
     }
 }
 
+/// Tauri uses & for mnemonics. Keep unescaped labels in the rollback snapshot.
+fn menu_text(label: &str) -> String {
+    label.replace('&', "&&")
+}
+
 /// Install once. Tauri 2 cannot replace an installed tray menu on Linux.
 fn install_menu(app: &AppHandle, tray: Option<&TrayIcon>) -> Result<(), PlatformError> {
     let labels = default_labels();
     let item = |id: &'static str, text: &str| {
-        MenuItem::with_id(app, id, text, true, None::<&str>).map_err(|_| PlatformError::Internal)
+        MenuItem::with_id(app, id, menu_text(text), true, None::<&str>)
+            .map_err(|_| PlatformError::Internal)
     };
     let items = InstalledMenu {
         show: item(TRAY_ITEM_SHOW, &labels.show)?,
@@ -654,11 +674,12 @@ fn install_menu(app: &AppHandle, tray: Option<&TrayIcon>) -> Result<(), Platform
         &[&items.show, &items.hide, &items.settings, &items.quit],
     )
     .map_err(|_| PlatformError::Internal)?;
-    match tray {
-        Some(icon) => icon
-            .set_menu(Some(menu))
-            .map_err(|_| PlatformError::Internal)?,
-        None => attach_menu(app, menu)?,
+    // Invariant: a Linux host can disappear even after a successful menu installation
+    if cfg!(target_os = "linux") || tray.is_none() {
+        attach_menu(app, menu.clone())?;
+    }
+    if let Some(icon) = tray {
+        icon.set_menu(Some(menu)).map_err(|_| PlatformError::Internal)?;
     }
     INSTALLED_MENU.set(Some(items));
     Ok(())
@@ -671,9 +692,8 @@ app name as a best-effort tooltip, attaches the menu using the four English defa
 registers the global menu-event handler on AppHandle and registers the primary click (a
 left-button release on the icon) through shared_tauri_presentation::on_tray_primary_click, which
 restores the main window with focus_main_window. It never builds a duplicate TrayIconBuilder with
-TRAY_ID. When the session has no tray host, setup has removed the icon first: build() then
-installs the same four items as the main window's application menu, so Show, Hide, Settings and
-Quit stay reachable, and returns None.
+TRAY_ID. Linux always installs the same menu on the main window, including when the tray
+host is present at startup. If setup removed the icon, build() returns None.
 
 Side Effects: Requests the tooltip and attaches the four-item menu, the menu-event listener and the
 primary-click handler to the config-created tray icon, or attaches the menu to the main window.
@@ -767,7 +787,8 @@ impl InstalledMenu {
     /// Check the menu API readback, including during rollback. A backend can return cached
     /// text, so a match cannot certify what the desktop host actually rendered.
     fn write_label(item: &MenuItem, text: &str) -> bool {
-        item.set_text(text).is_ok() && item.text().is_ok_and(|actual| actual == text)
+        let native = menu_text(text);
+        item.set_text(&native).is_ok() && item.text().is_ok_and(|actual| actual == native)
     }
 
     /// Write every label so the next request repairs any incomplete rollback.
@@ -808,11 +829,35 @@ fn report_label_failure(app: &AppHandle, failure: LabelFailure) -> TrayError {
 
 // src-tauri/src/app/window.rs: tray.rs imports warn_ui and record_warning from this module
 
-/// Only static operation names enter diagnostics, never backend messages or window contents.
+/*
+Purpose: Only static operation names enter diagnostics, never backend messages or window
+contents.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 pub(crate) fn warn_ui(app: &AppHandle, action: &'static str) {
     record_warning(app, action, "failed");
 }
 
+/*
+Purpose: Offers a static operation and status to the managed logger when available.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 pub(crate) fn record_warning(app: &AppHandle, action: &'static str, status: &'static str) {
     if let Some(state) = app.try_state::<AppState>() {
         state.log().try_log(ShellLogLine {
@@ -878,6 +923,19 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Locale strings remain literal through native mnemonic encoding.
+    use super::*;
+
+    #[test]
+    fn escapes_each_literal_ampersand_once() {
+        assert_eq!(menu_text("R&D"), "R&&D");
+        assert_eq!(menu_text("&&"), "&&&&");
+        assert_eq!(menu_text(DEFAULT_QUIT), DEFAULT_QUIT);
+    }
+}
 '''
 
 # ============================================================
@@ -886,7 +944,7 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
 [quick_check]
 check = """
 - Is there exactly one main window and one tray, both built in the setup hook?
-- Does CloseRequested prevent the close and hide the window, or minimize it when the session has no tray icon?
+- Does CloseRequested prevent the close and hide the window, or minimize it on Linux or without a tray icon?
 - Without a tray host, does the main window's application menu carry the same four items, so Show and Quit stay reachable?
 - Is Quit the only exit path, and does it run the composition root's shutdown order?
 - Are the four labels set only through set_tray_labels, with English defaults?

@@ -72,7 +72,7 @@ core_incompatible = "A CORE_INCOMPATIBLE hello refusal alone shows that view and
 listen = "@tauri-apps/api/event listen reads Envelope<Event>. Read and compare v before interpreting the version-specific data so an unfamiliar payload cannot hide a mismatch."
 ready = "the page's one subscription awaits listen, then emits LISTENER_READY_NAME (EVENTS.listenerReady, no payload); if the ready emit fails it calls unlisten() and rethrows, and the next onEvent subscribes again, so the shell never delivers to a listener the UI gave up. onEvent awaits the hello handshake and that shared subscription, adds its handler and returns a function that removes only that handler"
 replay = "On every notice or route emit, including replay after reload, the shell snapshots pending_ids in FIFO order under the queue lock. The parser requires 1 to 288 strictly increasing positive safe integers including delivery.id. The first is lowestPendingId. Every smaller id and every gap through the last id is permanently retired by acknowledgement or quota eviction. Prune retired ids from receivedIds and retained without acknowledging them. Add only newly issued ids above prior snapshot coverage to the live set, so stale snapshots cannot restore retired ids. Even a pinned first id leaves at most 256 notices and 32 routes. Only delivery goes back in the acknowledgement."
-ack = "a notice or a notification-activated event carries delivery { id, document }: onEvent hands each id to a registered handler once per document, tracking only actually received ids in the live window, so an unseen lower live id is never treated as a replayed duplicate and an out-of-order replay delivers every unseen live id; it emits DELIVERY_ACK_NAME (EVENTS.deliveryAck, \"desktop-delivery-ack\") with JSON.stringify(delivery) to preserve the original JSON through Tauri only after a registered handler actually received the delivery (a duplicate whose id a handler already received counts as received). For a retained id, keep its original arrival seq and replace the event only if its document stamp increases. A delivery no handler received stays in a retained map kept apart from the bounded transient buffer and bounded per class to the shell's quotas (MAX_RETAINED_DELIVERIES: 256 notices, 32 routes, the oldest of a full class dropped without an acknowledgement or a received mark), so a remount, a reload or a later progress event never evicts it within quota and a burst with no handler cannot grow it without bound, and the shell keeps the event until acknowledgement or quota eviction"
+ack = "a notice or a notification-activated event carries delivery { id, document }: onEvent hands each id to a registered handler once per document, tracking only actually received ids in the live window, so an unseen lower live id is never treated as a replayed duplicate and an out-of-order replay delivers every unseen live id; before live or replay dispatch it copies id and document for local removal and acknowledgement, independent of handler mutations. It emits DELIVERY_ACK_NAME (EVENTS.deliveryAck, \"desktop-delivery-ack\") with JSON.stringify(stamp) on that copy to preserve the original JSON through Tauri only after a registered handler actually received the delivery (a duplicate whose id a handler already received counts as received). For a retained id, keep its original arrival seq and replace the event only if its document stamp increases. A delivery no handler received stays in a retained map kept apart from the bounded transient buffer and bounded per class to the shell's quotas (MAX_RETAINED_DELIVERIES: 256 notices, 32 routes, the oldest of a full class dropped without an acknowledgement or a received mark), so a remount, a reload or a later progress event never evicts it within quota and a burst with no handler cannot grow it without bound, and the shell keeps the event until acknowledgement or quota eviction"
 transient = "a progress, completion or failure event carries no delivery: onEvent hands every copy to the handler, a replay included, so the handler tolerates a repeat; the shell keeps such an event once emitted only until the next document starts loading, and because a stale ready report from a replaced document also counts as a send, one emitted after it is lost when another document starts loading before the genuine report (within quota only an acknowledgement releases a notice or route). Such an event is the only kind the bounded MAX_BUFFERED_EVENTS buffer holds and may drop; an undelivered notice or route is never in it"
 update_required = "The transport keeps the latest update-required event and its arrival seq for the document, even if a handler received it live. Each new update replaces that entry. It takes no space in either bounded collection and needs no acknowledgement. Each new handler receives it once on registration."
 subscription = "All onEvent calls share one native listener and one LISTENER_READY_NAME report per document. The transport sends each event to all subscribed handlers. While none is subscribed it queues transient events up to MAX_BUFFERED_EVENTS and retains deliveries up to MAX_RETAINED_DELIVERIES per class. Every kept entry has a monotonic arrival seq. On registration the new handler receives the latest update requirement, retained deliveries and buffered transient events in ascending seq order. A component remount keeps the native listener installed, so a click during the gap still reaches the UI. Across reloads and navigation the shell keeps notices, routes and the latest update requirement for the new document."
@@ -260,36 +260,32 @@ function retainDelivery(delivery, entry) {
 
 // Keep the latest update even when a handler sees it live. During a remount, deliveries
 // wait in the retained map and transient events wait in their own bounded buffer.
-// True when a handler received the event, so only then may its retained delivery be
-// acknowledged; an actually received id is true again, an unseen lower id never is.
+// Capture both stamp fields before passing the mutable event to any handler.
 function dispatch(data) {
   const delivery = deliveryOf(data);
-  if (delivery) {
-    if (!applySnapshot(data.notice ?? data["notification-activated"])) return false;
-    if (receivedIds.has(delivery.id)) return true;
-  }
-  const hasHandlers = handlers.length > 0;
-  if (data["update-required"] !== undefined) {
-    latestUpdate = { seq: ++nextSeq, data };
-  } else if (!hasHandlers) {
-    const entry = { seq: ++nextSeq, data };
-    if (delivery) {
-      retainDelivery(delivery, entry);
-    } else {
-      buffered.push(entry);
-      if (buffered.length > MAX_BUFFERED_EVENTS) buffered.shift();
+  if (delivery && !applySnapshot(data.notice ?? data["notification-activated"])) return;
+  const stamp = delivery && { id: delivery.id, document: delivery.document };
+  if (!stamp || !receivedIds.has(stamp.id)) {
+    if (data["update-required"] !== undefined) {
+      latestUpdate = { seq: ++nextSeq, data };
+    } else if (!handlers.length) {
+      const entry = { seq: ++nextSeq, data };
+      if (stamp) {
+        retainDelivery(stamp, entry);
+      } else {
+        buffered.push(entry);
+        if (buffered.length > MAX_BUFFERED_EVENTS) buffered.shift();
+      }
     }
+    if (!handlers.length) return;
+    if (stamp) receivedIds.add(stamp.id);
+    for (const handler of handlers.slice()) deliver(handler, data);
   }
-  if (!hasHandlers) return false;
-  if (delivery) receivedIds.add(delivery.id);
-  for (const handler of handlers.slice()) deliver(handler, data);
-  return true;
-}
-
-// releases the shell's retained copy only after a handler actually received the delivery
-function acknowledge(data) {
-  const delivery = deliveryOf(data);
-  if (delivery) emit(EVENTS.deliveryAck, JSON.stringify(delivery)).catch(() => {});
+  // A retry of an already received id repeats only the acknowledgement
+  if (stamp) {
+    retained.delete(stamp.id);
+    emit(EVENTS.deliveryAck, JSON.stringify(stamp)).catch(() => {});
+  }
 }
 
 // installs the page's one listener, then reports it ready; a failed report removes it again
@@ -300,7 +296,7 @@ async function subscribePage() {
     if (envelope.v !== DESKTOP_IPC_VERSION) return blockIpc();
     // never acknowledge before a registered handler received it; a kept event stays with the
     // shell and is replayed, and a delivery no handler received waits in the retained map
-    if (dispatch(envelope.data)) acknowledge(envelope.data);
+    dispatch(envelope.data);
   });
   try {
     // the listener is installed: the shell may now deliver kept notices and routes
@@ -329,11 +325,8 @@ export const TauriTransport = {
     if (latestUpdate) pending.push(latestUpdate);
     pending.sort((a, b) => a.seq - b.seq);
     for (const { data } of pending) {
-      const delivery = deliveryOf(data);
-      if (delivery) {
-        if (!dispatch(data)) continue;
-        acknowledge(data);
-        retained.delete(delivery.id);
+      if (deliveryOf(data)) {
+        dispatch(data);
       } else {
         deliver(handler, data);
       }

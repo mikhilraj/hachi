@@ -25,7 +25,10 @@ must be UTF-8, a result view with a NULL pointer and a nonzero length breaks the
 is INTERNAL, never the empty result, every SDK record position must hold a JSON object (serde's derive alone also reads a
 positional array), the SDK's LoginRecord needs its string correlation_id, and an
 ApprovalDecisionRecord or LogLevelRecord value is one exact lowercase string, never a variant
-object. The C ABI v2 notice events map to CoreEvent::Notice: APPROVAL_REQUESTED (HoldAvailable,
+object. Generate exact snake_case names for loan kind, status and approval kind from the product
+vocabulary tables values.task_kind, values.task_status and values.approval_kind. Unknown names
+invalidate the whole read or completion. The C ABI v2 notice events map to CoreEvent::Notice:
+APPROVAL_REQUESTED (HoldAvailable,
 the summary), QUESTION_ASKED (DueSoon, the question) and FINE_ALERT_RAISED (FineRecorded, the alert
 kind's wire name plus the currency and minor units when present). The C header classifies the
 summary and the question as user content: they reach the in-app UI only, and the composition root
@@ -627,6 +630,17 @@ where
     from_slice(bytes).ok()
 }
 
+/// Product task kinds in their JSON spelling.
+const LOAN_KINDS: [&str; 3] = ["standard", "print_book", "audiobook"];
+
+/// Product task states in their JSON spelling.
+const LOAN_STATUSES: [&str; 6] = [
+    "requested", "active", "overdue", "returned", "closed", "cancelled",
+];
+
+/// Product approval kinds in their JSON spelling.
+const APPROVAL_KINDS: [&str; 2] = ["renew", "waive_fine"];
+
 /// The SDK's ApprovalDecisionRecord in its JSON form, one exact lowercase string; any other value,
 /// a variant object such as {"approved":null} included, is malformed.
 const APPROVAL_DECISIONS: [&str; 2] = ["approved", "denied"];
@@ -1068,7 +1082,7 @@ impl From<ApprovalHandoffWire> for CoreApprovalHandoff {
 }
 
 /*
-Purpose: Checks the decision and the single destination of any handoff before conversion.
+Purpose: Checks the approval kind, decision and single destination of any handoff.
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1087,6 +1101,7 @@ impl DecideApprovalWire {
         }) {
             return None;
         }
+        exact_name(&APPROVAL_KINDS, &self.kind)?;
         let decision = match self.decision {
             Some(name) => Some(exact_name(&APPROVAL_DECISIONS, &name)?.to_owned()),
             None => None,
@@ -1108,7 +1123,18 @@ impl DecideApprovalWire {
 /// alert_kind carries: 0 DuplicateFine, 1 FineDue, 2 RefundFailed.
 const FINE_ALERT_KINDS: [&str; 3] = ["duplicate_fine", "fine_due", "refund_failed"];
 
-/// Fixed diagnostic categories for discarded events. No event contents enter the log.
+/*
+Purpose: Fixed diagnostic categories for discarded events. No event contents enter the log.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventDecodeError {
     /// Malformed notice text.
@@ -1123,8 +1149,31 @@ pub enum EventDecodeError {
     UnknownKind,
 }
 
+/*
+Purpose: Maps discarded event categories to fixed diagnostic strings.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
 impl EventDecodeError {
-    /// Stable warning text for the local log.
+    /*
+    Purpose: Stable warning text for the local log.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
     pub(super) fn status(self) -> &'static str {
         match self {
             Self::NoticeText => "malformed notice text",
@@ -1425,7 +1474,7 @@ struct LoanSummaryWire {
 }
 
 /*
-Purpose: Carries the loan's identity, due date and status into the domain without reinterpretation.
+Purpose: Both loan reads reject a row with an unknown kind or status.
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1436,9 +1485,11 @@ Review_date: N/A
 Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
-impl From<LoanSummaryWire> for LoanSummaryOutcome {
+impl TryFrom<LoanSummaryWire> for LoanSummaryOutcome {
+    type Error = CoreError;
+
     /*
-    Purpose: Moves the decoded id, category, due date and status directly into the domain result.
+    Purpose: Validate both enum names before moving the decoded strings into the domain.
 
     Created_on: 5th-Nov-2026
     Created_by: Rusty
@@ -1449,13 +1500,18 @@ impl From<LoanSummaryWire> for LoanSummaryOutcome {
     Domain_expert: Platform Engineer
     Related_tickets: N/A
     */
-    fn from(wire: LoanSummaryWire) -> Self {
-        Self {
+    fn try_from(wire: LoanSummaryWire) -> Result<Self, CoreError> {
+        if !LOAN_KINDS.contains(&wire.kind.as_str())
+            || !LOAN_STATUSES.contains(&wire.status.as_str())
+        {
+            return Err(CoreError::internal("INTERNAL"));
+        }
+        Ok(Self {
             id: wire.id,
             kind: wire.kind,
             due_on: wire.due_on,
             status: wire.status,
-        }
+        })
     }
 }
 
@@ -1475,7 +1531,7 @@ Related_tickets: N/A
 pub fn decode_loan_list(bytes: &[u8]) -> Result<Vec<LoanSummaryOutcome>, CoreError> {
     let rows: Vec<LoanSummaryWire> =
         decode(bytes, &RECORD_ROWS).ok_or_else(|| CoreError::internal("INTERNAL"))?;
-    Ok(rows.into_iter().map(LoanSummaryOutcome::from).collect())
+    rows.into_iter().map(LoanSummaryOutcome::try_from).collect()
 }
 
 /*
@@ -1494,7 +1550,7 @@ Related_tickets: N/A
 pub fn decode_loan_summary(bytes: &[u8]) -> Result<LoanSummaryOutcome, CoreError> {
     let row: LoanSummaryWire =
         decode(bytes, &RECORD).ok_or_else(|| CoreError::internal("INTERNAL"))?;
-    Ok(LoanSummaryOutcome::from(row))
+    LoanSummaryOutcome::try_from(row)
 }
 
 /*
@@ -1761,6 +1817,71 @@ pub fn decode_log_export(bytes: &[u8]) -> Result<Vec<ExportedLogRecord>, CoreErr
         })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| CoreError::internal("INTERNAL"))
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    //! Check both loan read shapes and the correlated approval completion.
+    use super::*;
+
+    /*
+    Purpose: Supply a copied completion with a known id and no borrowed fields.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub(in crate::core) fn completion(result: Vec<u8>) -> AgentEventRecord {
+        AgentEventRecord {
+            kind: AgentEventKind::Completed,
+            correlation_id: CoreCorrelationId::from_ffi([1; 16]),
+            status: {C_PREFIX}_STATUS_OK,
+            code: String::new(),
+            result,
+            malformed_result: false,
+            label: "",
+            step_index: 0,
+            min_app_version: String::new(),
+            text: Vec::new(),
+            alert_kind: 0,
+            amount_minor_units: 0,
+            amount_currency: [0; 4],
+        }
+    }
+
+    #[test]
+    fn unknown_loan_kind_or_status_fails_the_entire_read() {
+        let valid = r#"{"id":"1","kind":"print_book","due_on":"2026-11-05","status":"active"}"#;
+        assert!(decode_loan_summary(valid.as_bytes()).is_ok());
+        for bad in [valid.replace("print_book", "book"), valid.replace("active", "ACTIVE")] {
+            let list = format!("[{valid},{bad}]");
+            for error in [
+                decode_loan_summary(bad.as_bytes()).unwrap_err(),
+                decode_loan_list(list.as_bytes()).unwrap_err(),
+            ] {
+                assert_eq!(error.registry_code(), Some("INTERNAL"));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_approval_kind_keeps_the_completion_id() {
+        let valid = concat!(
+            r#"{"approval_id":"a","task_id":"t","kind":"waive_fine","#,
+            r#""summary":"example","expires_at_ms":123,"decision":"approved"}"#,
+        );
+        let kind = CompletionKind::DecideApproval;
+        assert!(completion(valid.into()).decode_completion(kind).is_ok());
+        let bad = completion(valid.replace("waive_fine", "other").into_bytes());
+        let error = bad.decode_completion(kind).unwrap_err();
+        assert_eq!(error.registry_code(), Some("INTERNAL"));
+        assert_eq!(error.correlation_id(), Some(&bad.correlation_id));
+    }
 }
 '''
 

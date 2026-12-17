@@ -44,10 +44,11 @@ tier = 1
 facade_kind = "reexport-facade"
 whole_crate_reexport = "none; tokio is never re-exported whole"
 no_tauri = "tauri is owned strictly by shared-tauri-presentation; this crate carries zero tauri UI types"
-no_second_runtime = "exposes task spawning on Tauri's existing runtime only; never constructs a second tokio::runtime::Runtime"
+no_second_runtime = "Production uses Tauri’s runtime exclusively. Only the test-runtime feature may build a private current-thread runtime in a test process without Tauri."
 no_net = "no tokio::net, tokio::process or HTTP/TLS crate crosses this facade"
 
 [facade]
+test_runtime = "Only shell-infrastructure dev-dependencies enable test-runtime. Inline core tests use async_runtime::block_on_for_test without installing a process handle."
 async_runtime = "pub mod async_runtime { install_handle(Handle), spawn(...) -> Result<JoinHandle<...>, RuntimeError>, spawn_blocking(...) -> Result<JoinHandle<...>, RuntimeError> }"
 handle = "pub use tokio::runtime::Handle; pub use tokio::task::JoinHandle;"
 runtime_error = "pub enum RuntimeError { NotInitialized } — returned if spawn/spawn_blocking is called with neither an ambient Tokio runtime nor an installed Tauri Handle"
@@ -111,11 +112,11 @@ output_example = '''
 //! - Name tokio once, in Cargo.toml and src/lib.rs
 //! - Store Tauri's existing tokio::runtime::Handle in a process-wide OnceLock installed by
 //!   src-tauri
-//! - Resolve ambient Handle::try_current() first (for async tasks and #[tokio::test]) and fall
+//! - Resolve ambient Handle::try_current() first (for tasks and inline tests) and fall
 //!   back to the installed Handle
 //! - Expose async_runtime, Handle, JoinHandle, RuntimeError, Mutex, oneshot and timeout without
 //!   re-exporting tokio whole
-//! - Keep Runtime construction, tokio::net and tokio::process out of the workspace
+//! - Keep Runtime construction behind test-runtime and never expose net or process APIs
 //!
 //! Invariants:
 //! - No other crate in desktop/ names tokio directly
@@ -173,12 +174,12 @@ pub enum RuntimeError {
 }
 
 /*
-Purpose: Task-spawning helpers backed by Tauri's already-running Tokio runtime (never builds a
-second runtime).
+Purpose: Spawn production tasks on Tauri's existing Tokio runtime. Only isolated tests
+without Tauri use the test-runtime helper.
 
 `composition_root::run()` installs `tauri::async_runtime::handle().inner().clone()` once at startup
 so synchronous startup callers (such as `EventPump::start`) spawn onto Tauri's Tokio blocking pool
-without panicking; async callers and `#[tokio::test]` transparently resolve the ambient runtime via
+without panicking; tasks and inline tests resolve their ambient runtime via
 `Handle::try_current()`.
 
 Created_on: 5th-Nov-2026
@@ -193,7 +194,30 @@ Related_tickets: N/A
 pub mod async_runtime {
     use super::{Future, Handle, JoinHandle, OnceLock, RuntimeError};
 
+    /// The production handle installed during startup.
     static RUNTIME: OnceLock<Handle> = OnceLock::new();
+
+    /*
+    Purpose: Drive one inline core test with timers and a blocking pool. The ambient handle
+    lasts through pump shutdown and never enters the process-wide slot.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    #[cfg(feature = "test-runtime")]
+    pub fn block_on_for_test<F: Future>(test: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("create test runtime")
+            .block_on(test)
+    }
 
     /*
     Purpose: Installs Tauri's Tokio runtime handle once during startup before any sync-context
@@ -287,9 +311,9 @@ pub mod async_runtime {
 check = """
 - Is shared-tauri-infrastructure the only crate in desktop/ that names tokio directly?
 - Does async_runtime resolve Handle::try_current() first and fall back to the installed Tauri Handle without panicking?
-- Does it export only async_runtime::{install_handle, spawn, spawn_blocking}, Handle, JoinHandle, RuntimeError, Mutex, oneshot, timeout and Timeout?
+- Does the production build export only async_runtime::{install_handle, spawn, spawn_blocking}, Handle, JoinHandle, RuntimeError, Mutex, oneshot, timeout and Timeout?
 - Is tauri completely absent from this crate?
-- Is no second tokio Runtime constructed and no tokio::net or tokio::process exposed?
-- Are consumers strictly shell-infrastructure (core) and src-tauri (never tests)?
+- Does production use only Tauri's runtime and keep tokio::net and tokio::process private?
+- Is block_on_for_test enabled only by shell-infrastructure dev-dependencies for inline core tests?
 - Does the owner row match dependency-owners.toml?
 """

@@ -88,7 +88,7 @@ fetch = "❌ fetch() in the UI -> ✅ TauriTransport.listLoans"
 
 [example]
 code = '''
-// ✅ the UI maps an operation to one command (nesting the payload under the Rust `request` param),
+// ✅ the UI maps an operation to one command (nesting the payload under the `request` key),
 // sends it only after the cached hello handshake and does not retry; implements react-web's
 // ApiTransport. Events arrive only through the shell, over one page-lifetime subscription.
 
@@ -236,36 +236,32 @@ function retainDelivery(delivery, entry) {
 
 // Keep the latest update even when a handler sees it live. During a remount, deliveries
 // wait in the retained map and transient events wait in their own bounded buffer.
-// True when a handler received the event, so only then may its retained delivery be
-// acknowledged; an actually received id is true again, an unseen lower id never is.
+// Capture both stamp fields before passing the mutable event to any handler.
 function dispatch(data) {
   const delivery = deliveryOf(data);
-  if (delivery) {
-    if (!applySnapshot(data.notice ?? data["notification-activated"])) return false;
-    if (receivedIds.has(delivery.id)) return true;
-  }
-  const hasHandlers = handlers.length > 0;
-  if (data["update-required"] !== undefined) {
-    latestUpdate = { seq: ++nextSeq, data };
-  } else if (!hasHandlers) {
-    const entry = { seq: ++nextSeq, data };
-    if (delivery) {
-      retainDelivery(delivery, entry);
-    } else {
-      buffered.push(entry);
-      if (buffered.length > MAX_BUFFERED_EVENTS) buffered.shift();
+  if (delivery && !applySnapshot(data.notice ?? data["notification-activated"])) return;
+  const stamp = delivery && { id: delivery.id, document: delivery.document };
+  if (!stamp || !receivedIds.has(stamp.id)) {
+    if (data["update-required"] !== undefined) {
+      latestUpdate = { seq: ++nextSeq, data };
+    } else if (!handlers.length) {
+      const entry = { seq: ++nextSeq, data };
+      if (stamp) {
+        retainDelivery(stamp, entry);
+      } else {
+        buffered.push(entry);
+        if (buffered.length > MAX_BUFFERED_EVENTS) buffered.shift();
+      }
     }
+    if (!handlers.length) return;
+    if (stamp) receivedIds.add(stamp.id);
+    for (const handler of handlers.slice()) deliver(handler, data);
   }
-  if (!hasHandlers) return false;
-  if (delivery) receivedIds.add(delivery.id);
-  for (const handler of handlers.slice()) deliver(handler, data);
-  return true;
-}
-
-// releases the shell's retained copy only after a handler actually received the delivery
-function acknowledge(data) {
-  const delivery = deliveryOf(data);
-  if (delivery) emit(EVENTS.deliveryAck, JSON.stringify(delivery)).catch(() => {});
+  // A retry of an already received id repeats only the acknowledgement
+  if (stamp) {
+    retained.delete(stamp.id);
+    emit(EVENTS.deliveryAck, JSON.stringify(stamp)).catch(() => {});
+  }
 }
 
 // installs the page's one listener, then reports it ready; a failed report removes it again
@@ -276,7 +272,7 @@ async function subscribePage() {
     if (envelope.v !== DESKTOP_IPC_VERSION) return blockIpc();
     // never acknowledge before a registered handler received it; a kept event stays with the
     // shell and is replayed, and a delivery no handler received waits in the retained map
-    if (dispatch(envelope.data)) acknowledge(envelope.data);
+    dispatch(envelope.data);
   });
   try {
     // the listener is installed: the shell may now deliver kept notices and routes
@@ -305,11 +301,8 @@ export const TauriTransport = {
     if (latestUpdate) pending.push(latestUpdate);
     pending.sort((a, b) => a.seq - b.seq);
     for (const { data } of pending) {
-      const delivery = deliveryOf(data);
-      if (delivery) {
-        if (!dispatch(data)) continue;
-        acknowledge(data);
-        retained.delete(delivery.id);
+      if (deliveryOf(data)) {
+        dispatch(data);
       } else {
         deliver(handler, data);
       }

@@ -2276,6 +2276,132 @@ pub enum EventPumpError {
     /// The pump task is gone; the core is shutting down.
     Stopped,
 }
+
+#[cfg(test)]
+pub(super) mod tests {
+    //! Exercise pump completion and shutdown delivery on the owner's runtime.
+    use super::*;
+    use crate::core::json::tests::completion;
+
+    /*
+    Purpose: Collect events in order without blocking the worker on external I/O.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    #[derive(Default)]
+    pub(in crate::core) struct Recorder(Mutex<Vec<CoreEvent>>);
+
+    /*
+    Purpose: Record each delivered event.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    impl EventSink for Recorder {
+        /*
+        Purpose: Append one event under the test lock.
+
+        Created_on: 5th-Nov-2026
+        Created_by: Rusty
+        Updated_on: N/A
+        Updated_by: N/A
+        Reviewed_by: Tech Lead
+        Review_date: N/A
+        Domain_expert: Platform Engineer
+        Related_tickets: N/A
+        */
+        fn emit(&self, event: CoreEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    /*
+    Purpose: The test needs no external logger.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    impl LogSink for Recorder {
+        /*
+        Purpose: Discard diagnostics from the in-memory pump.
+
+        Created_on: 5th-Nov-2026
+        Created_by: Rusty
+        Updated_on: N/A
+        Updated_by: N/A
+        Reviewed_by: Tech Lead
+        Review_date: N/A
+        Domain_expert: Platform Engineer
+        Related_tickets: N/A
+        */
+        fn log(&self, _: ShellLogLine) {}
+    }
+
+    #[test]
+    fn pump_resolves_completion_and_shutdown_drains_on_worker() {
+        async_runtime::block_on_for_test(async {
+            let sink = Arc::new(Recorder::default());
+            let pending = PendingMap::new(sink.clone());
+            let pump = EventPump::start(pending.clone(), sink.clone()).unwrap();
+            let record = completion(Vec::new());
+            let (tx, rx) = oneshot::channel();
+            let _first = pending.begin_dispatch().unwrap().register(
+                record.correlation_id.clone(),
+                CompletionKind::SignOut,
+                tx,
+            );
+            pump.submit(record).unwrap();
+            let result = shared_tauri_infrastructure::timeout(PUMP_DRAIN_TIMEOUT_S, rx).await;
+            assert!(matches!(result, Ok(Ok(Ok(CoreOutcome::SignOut(_))))));
+            assert_eq!(pump.close(), DrainOutcome::Drained);
+            assert_eq!(sink.0.lock().unwrap().len(), 1);
+
+            let (tx, rx) = oneshot::channel();
+            let _second = pending.begin_dispatch().unwrap().register(
+                CoreCorrelationId::from_ffi([2; 16]),
+                CompletionKind::SignOut,
+                tx,
+            );
+            pending.close();
+            let error = rx.await.unwrap().unwrap_err();
+            assert_eq!(error.registry_code(), Some("SHUT_DOWN"));
+            // Invariant: the waiter resolves before the worker delivers its event
+            let state = pending.inner.lock().unwrap();
+            let (state, _) = pending.idle.wait_timeout_while(
+                state,
+                PUMP_DRAIN_TIMEOUT_S,
+                |state| state.emitting || !state.outbound.is_empty(),
+            ).unwrap();
+            assert!(!state.emitting && state.outbound.is_empty());
+            drop(state);
+            assert!(pending.is_empty());
+            let events = sink.0.lock().unwrap();
+            assert!(matches!(
+                events.as_slice(),
+                [CoreEvent::OperationCompleted { .. }, CoreEvent::OperationFailed { .. }]
+            ));
+        });
+    }
+}
 '''
 
 # ============================================================

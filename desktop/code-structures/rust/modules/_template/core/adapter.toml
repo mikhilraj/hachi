@@ -2735,6 +2735,159 @@ impl CorePort for IncompatibleCore {
         DrainOutcome::Drained
     }
 }
+
+/*
+Purpose: Build a core over a private test table. Each handle owns its own free counter. All
+data calls return CONFLICT so a failed worker launch cannot pass as a call to the table.
+No production symbol is used, even for operations the lifetime test never invokes.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+#[cfg(any(test, feature = "test-support"))]
+pub fn recording_core(
+    sink: Arc<dyn EventSink>,
+) -> (CabiCore, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Match the shell ABI without probing a library.
+    extern "C" fn version() -> u32 {
+        EXPECTED_ABI_VERSION
+    }
+
+    /// Give the handle one owned reference to its private counter.
+    unsafe extern "C" fn create(
+        _: *const {c_prefix}_core_config_t,
+        out: *mut *mut {c_prefix}_core_t,
+    ) -> {c_prefix}_status_t {
+        let counter = Box::new(Arc::new(AtomicUsize::new(0)));
+        // SAFETY: with_abi supplies the writable pointer slot
+        unsafe { out.write(Box::into_raw(counter).cast()) };
+        {C_PREFIX}_STATUS_OK
+    }
+
+    /// Count the final handle release and drop the table's reference.
+    unsafe extern "C" fn free(ptr: *mut {c_prefix}_core_t) {
+        // SAFETY: CoreHandle returns the allocation from create exactly once
+        let counter = unsafe { Box::from_raw(ptr.cast::<Arc<AtomicUsize>>()) };
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Accept callback installation or detach without retaining the pointer.
+    extern "C" fn callbacks(
+        _: *mut {c_prefix}_core_t,
+        _: *const {c_prefix}_core_callbacks_t,
+    ) -> {c_prefix}_status_t {
+        {C_PREFIX}_STATUS_OK
+    }
+
+    /// No outstanding work remains in the recording table.
+    extern "C" fn shutdown(_: *mut {c_prefix}_core_t) -> {c_prefix}_status_t {
+        {C_PREFIX}_STATUS_OK
+    }
+
+    /// No failure detail is available.
+    extern "C" fn detail(_: *mut {c_prefix}_error_detail_t) -> {c_prefix}_status_t {
+        {C_PREFIX}_STATUS_UNAVAILABLE
+    }
+
+    /// Rejected reads leave the empty output untouched.
+    extern "C" fn release(_: *mut {c_prefix}_buf_t) {}
+
+    /// Reject each data call without reading borrowed inputs or writing outputs.
+    extern "C" fn reject<T, U>(_: *mut {c_prefix}_core_t, _: T, _: U) -> {c_prefix}_status_t {
+        {C_PREFIX}_STATUS_CONFLICT
+    }
+
+    /// Reject the two-input dispatch.
+    extern "C" fn verify(
+        _: *mut {c_prefix}_core_t,
+        _: {c_prefix}_str_t,
+        _: {c_prefix}_str_t,
+        _: *mut {c_prefix}_id_t,
+    ) -> {c_prefix}_status_t {
+        {C_PREFIX}_STATUS_CONFLICT
+    }
+
+    /// Reject the zero-input calls.
+    extern "C" fn empty<T>(_: *mut {c_prefix}_core_t, _: T) -> {c_prefix}_status_t {
+        {C_PREFIX}_STATUS_CONFLICT
+    }
+
+    let abi = CabiTable {
+        abi_version: version,
+        core_new: create,
+        core_set_callbacks: callbacks,
+        core_shutdown: shutdown,
+        core_free: free,
+        core_list_tasks: reject,
+        core_get_task: reject,
+        core_approve_step: reject,
+        core_deny_step: reject,
+        core_login: reject,
+        core_verify_otp: verify,
+        core_sign_out: empty,
+        core_list_fine_alerts: empty,
+        core_export_redacted_logs: empty,
+        buf_free: release,
+        last_error_detail: detail,
+    };
+    let config = CabiConfig::new(
+        KeyBytes::from_slice(&[0; 32]).expect("test key"),
+        PathBuf::from("unused"),
+        sink,
+        || Some([1; 16]),
+        "1.0.0".into(),
+    );
+    let core = CabiCore::with_abi(config, abi).expect("recording table");
+    let ptr = core.handle().as_ptr().cast::<Arc<AtomicUsize>>();
+    // SAFETY: core still owns the allocation from create, which holds an immutable Arc
+    let frees = unsafe { Arc::clone(&*ptr) };
+    (core, frees)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Exercise the real dispatch and read workers with a deterministic table.
+    use super::*;
+    use crate::core::events::tests::Recorder;
+
+    #[test]
+    fn reads_and_dispatches_reach_the_table() {
+        async_runtime::block_on_for_test(async {
+            let (core, _) = recording_core(Arc::new(Recorder::default()));
+            let id = "00000000-0000-4000-8000-000000000001";
+            let loan = GetLoanInput { loan_id: id.into() };
+            let login = LoginInput { phone_number: "+15550100000".into() };
+            let otp = VerifyOtpInput { phone_number: login.phone_number.clone(), otp: "0".into() };
+            let decision = |name: &str| DecideApprovalInput {
+                approval_id: id.into(),
+                decision: name.into(),
+            };
+            let errors = [
+                core.list_loans(LoanListInput { limit: 1 }).await.err(),
+                core.get_loan(loan).await.err(),
+                core.list_fines().await.err(),
+                core.export_logs().await.err(),
+                core.login(login).await.err(),
+                core.verify_otp(otp).await.err(),
+                core.sign_out().await.err(),
+                core.decide_approval(decision("approved")).await.err(),
+                core.decide_approval(decision("denied")).await.err(),
+            ];
+            for error in errors {
+                assert!(matches!(error, Some(CoreError::Conflict { .. })), "{error:?}");
+            }
+            assert!(core.pending().is_empty());
+        });
+    }
+}
 '''
 
 # ============================================================

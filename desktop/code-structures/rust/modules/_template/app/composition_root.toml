@@ -158,7 +158,7 @@ description = "The second-launch path: forwards launch_message(args_os, current_
 name = "setup"
 visibility = "private"
 signature = "fn setup(app: &mut App, first_event: Event, tray_host: bool, listeners: Listeners) -> Result<(), Box<dyn Error>>"
-description = "Configures Tauri.toml's main window and tray (menu and primary click; via get_webview_window and tray_by_id), and, when run() found no tray host, removes the tray icon so tray::build installs the four items as the main window's application menu and the window minimizes instead of hiding; listens on the main window (Listener::listen) for the UI's LISTENER_READY_NAME report (-> UiChannel::listener_ready) and its DELIVERY_ACK_NAME acknowledgements (Delivery::from_ack -> UiChannel::acknowledge), emits hello on ipc::events::EVENT_NAME or hands update-required (while IncompatibleCore stands in) to UiChannel, which replays it on every report, and then starts the notice worker and the single-instance and activation listeners, so a launch forwarded or a notification clicked during startup waits until the window can take focus; performs no business call"
+description = "Configures Tauri.toml's main window and tray (menu and primary click; via get_webview_window and tray_by_id), removes an unhosted startup icon and keeps the window menu and minimize behavior on Linux even if startup found a host; listens on the main window (Listener::listen) for the UI's LISTENER_READY_NAME report (-> UiChannel::listener_ready) and its DELIVERY_ACK_NAME acknowledgements (Delivery::from_ack -> UiChannel::acknowledge), emits hello on ipc::events::EVENT_NAME or hands update-required (while IncompatibleCore stands in) to UiChannel, which replays it on every report, and then starts the notice worker and the single-instance and activation listeners, so a launch forwarded or a notification clicked during startup waits until the window can take focus; performs no business call"
 
 [[methods.common]]
 name = "spawn_notice_worker"
@@ -170,7 +170,7 @@ description = "Starts the one notice worker on Tauri's blocking pool: it attempt
 name = "on_run_event"
 visibility = "private"
 signature = "fn on_run_event(app: &AppHandle, event: RunEvent, guards: &mut Option<ProcessGuards>, ui: &UiChannel)"
-description = "ExitRequested { code: None, .. } puts the window away through window::hide (to the tray, or minimized without a tray icon) while explicit app.exit(0) (code: Some(_)) proceeds; Exit takes ProcessGuards once, runs shutdown (which bounds the wait for retained notices) and then detaches the UiChannel, ending its emits, stopping the notice worker and clearing the AppHandle slot; no lock is held across an IPC emit, so an emit still in flight never delays the detach"
+description = "ExitRequested { code: None, .. } puts the window away through window::hide (to the tray, or minimized on Linux or without a tray icon) while explicit app.exit(0) (code: Some(_)) proceeds; Exit takes ProcessGuards once, runs shutdown (which bounds the wait for retained notices) and then detaches the UiChannel, ending its emits, stopping the notice worker and clearing the AppHandle slot; no lock is held across an IPC emit, so an emit still in flight never delays the detach"
 
 [[methods.common]]
 name = "shutdown"
@@ -234,6 +234,7 @@ orchestration methods; tests build AppState::new(...) with fakes in tests/suppor
 # app/ names tauri only through shared_tauri_presentation; it names no external crate directly and
 # no {c_prefix}_* symbol. The adapter is the only place the C ABI is named.
 [imports]
+tests = ["desktop_test_support", "shared_tauri_presentation::{CommandBody, tauri}", "shell_infrastructure::core::adapter::recording_core"]
 std = [
     "std::collections::VecDeque",
     "std::error::Error",
@@ -346,7 +347,7 @@ output_example = '''
 //!
 //! ## Platform Support
 //! - Windows uses the package mode to select toast or tray notifications
-//! - Linux checks for a tray host and can use the window menu instead
+//! - Linux keeps the window menu available across tray host changes
 //! - macOS requires additional platform adapters
 //!
 //! Created_on: 5th-Nov-2026
@@ -1441,7 +1442,9 @@ impl UiChannel {
     event leaves the order when the stamp names the current document; one from a replaced document,
     or for an id no longer kept, changes nothing. If a page load overlaps an emit, the UI keeps the
     highest document stamp for each buffered id at its original arrival position and acknowledges it
-    only after a handler receives it.
+    only after a handler receives it. Before dispatch the UI copies id and document into a
+    separate stamp. It uses that copy for both local removal and the JSON acknowledgement,
+    even if a handler mutates the delivered event.
 
     Created_on: 5th-Nov-2026
     Created_by: Rusty
@@ -2376,6 +2379,38 @@ fn open_keyring(
 /// the SDK and the UI's first hello report the app version instead of a library version.
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Use one managed state and the same handler list for native and mock invokes.
+fn register_commands<R: shared_tauri_presentation::tauri::Runtime>(
+    builder: shared_tauri_presentation::tauri::Builder<R>,
+    state: AppState,
+) -> shared_tauri_presentation::tauri::Builder<R> {
+    builder
+        .manage(state)
+        .invoke_handler(shared_tauri_presentation::tauri::generate_handler![
+            // Invariant: list one command per line in ipc::commands::ALL_COMMANDS order.
+            // The contract test and cargo xtask check compare the sets.
+            commands::session::login,
+            commands::session::verify_otp,
+            commands::session::sign_out,
+            commands::loans::list_loans,
+            commands::loans::get_loan,
+            commands::loans::decide_approval,
+            commands::holds::list_holds,
+            commands::holds::place_hold,
+            commands::holds::cancel_hold,
+            commands::fines::list_fines,
+            commands::fines::pay_fine,
+            commands::account::get_profile,
+            commands::account::update_profile,
+            commands::settings::get_settings,
+            commands::settings::set_settings,
+            commands::settings::set_tray_labels,
+            commands::diagnostics::hello,
+            commands::diagnostics::core_status,
+            commands::diagnostics::export_logs,
+        ])
+}
+
 /*
 Purpose: run() builds the process. It resolves Paths, settles single-instance ownership, and only
 in the first instance initialises ShellLog, so exactly one process ever owns the rolling
@@ -2419,7 +2454,7 @@ core so later failures can be recorded. A second launch exits after forwarding i
 
 Platform Support:
 - Windows selects the startup adapter according to package mode
-- Linux installs the application menu when there is no tray host
+- Linux always installs the application menu in case the tray host disappears
 
 Examples:
 - A second launch forwards its arguments before opening shell.log
@@ -2506,6 +2541,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let startup_mode = platform::startup::detect_mode();
     let notifier = platform::notifications::select(startup_mode, app_name)?;
+    // Invariant: this probe only decides whether to keep the startup icon
     let tray_host = platform::notifications::tray_host_present(startup_mode);
 
     let tray: Arc<dyn TrayPort> = Arc::new(crate::app::tray::TauriTrayAdapter::new(Arc::clone(
@@ -2534,31 +2570,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let page_ui = Arc::clone(&ui);
     let exit_ui = Arc::clone(&ui);
 
-    let app = shared_tauri_presentation::tauri::Builder::default()
-        .manage(state)
-        .invoke_handler(shared_tauri_presentation::tauri::generate_handler![
-            // Invariant: list one command per line in ipc::commands::ALL_COMMANDS order.
-            // The contract test and cargo xtask check compare the sets.
-            commands::session::login,
-            commands::session::verify_otp,
-            commands::session::sign_out,
-            commands::loans::list_loans,
-            commands::loans::get_loan,
-            commands::loans::decide_approval,
-            commands::holds::list_holds,
-            commands::holds::place_hold,
-            commands::holds::cancel_hold,
-            commands::fines::list_fines,
-            commands::fines::pay_fine,
-            commands::account::get_profile,
-            commands::account::update_profile,
-            commands::settings::get_settings,
-            commands::settings::set_settings,
-            commands::settings::set_tray_labels,
-            commands::diagnostics::hello,
-            commands::diagnostics::core_status,
-            commands::diagnostics::export_logs,
-        ])
+    let builder = shared_tauri_presentation::tauri::Builder::default();
+    let app = register_commands(builder, state)
         // Invariant: loading replaces the listener,
         // so notices and routes wait for the new document to report LISTENER_READY_NAME.
         .on_page_load(move |_webview, payload| {
@@ -2675,11 +2688,10 @@ Purpose: setup() attaches handlers to the Tauri.toml-created main window and tra
 the main window's LISTENER_READY_NAME report and DELIVERY_ACK_NAME acknowledgement and hands on
 the first event: hello is emitted on
 ipc::events::EVENT_NAME for a live core, and update-required, while IncompatibleCore stands in,
-is retained by UiChannel and replayed on every report. When run() found no tray host (a Linux
-session without a StatusNotifierItem host), it removes the tray icon first, so tray::build installs
-the four tray items as the main window's application menu and the window minimizes instead of
-hiding. The setup closure has already attached the AppHandle. Only then does it start the notice
-worker, which shows the native notices that waited for the managed AppState, and the
+is retained by UiChannel and replayed on every report. Remove an unhosted startup icon. On Linux
+tray::build also attaches the same menu to the window and close always minimizes, so loss of the
+host after setup leaves Quit accessible. The setup closure has already attached the AppHandle.
+Only then does it start the notice worker for notices awaiting managed state, and the
 single-instance and notification-activation listeners, so a launch forwarded or a notification
 clicked during startup waits until the window can take focus. It performs no business call and
 constructs no facade: run() already built every adapter and put the ports in AppState.
@@ -2746,7 +2758,7 @@ fn setup(
 
 /*
 Purpose: on_run_event() keeps the process alive on implicit/window-close exit requests (code: None),
-putting the window away through window::hide (to the tray, or minimized without a tray icon), lets
+using window::hide to minimize on Linux or without a tray icon and hide otherwise. It lets
 explicit app.exit(0) from the Quit item (code: Some(_)) proceed to RunEvent::Exit, and runs
 shutdown once with owned ProcessGuards on RunEvent::Exit, bounds the wait for retained notices,
 then detaches the UiChannel, ending its emits, stopping the notice worker and
@@ -2875,9 +2887,118 @@ fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiCha
 
 #[cfg(test)]
 mod tests {
-    //! # Keyring startup
+    //! # Startup, command invocation and managed shutdown
     use super::*;
-    use desktop_test_support::{FakeKeyStore, RecordingLog};
+    use desktop_test_support::{
+        FakeCore, FakeKeyStore, FakeNotifier, FakeSingleInstance, FakeStartup, FakeTrayPort,
+        RecordingLog, TempDirs,
+    };
+    use shared_tauri_presentation::{CommandBody, tauri};
+
+    /// Input to the mock webview, distinct from a command's borrowed CommandRequest.
+    type MockInvoke = tauri::webview::InvokeRequest;
+
+    /// Keep the caller's temporary directories alive until managed state is released.
+    fn test_state(core: Arc<dyn CorePort>, dirs: &TempDirs, log: Arc<RecordingLog>) -> AppState {
+        AppState::new(
+            core,
+            FakeTrayPort::new(),
+            FakeKeyStore::empty(),
+            FakeNotifier::new(),
+            FakeStartup::new(),
+            dirs.paths(),
+            log,
+            APP_VERSION.to_owned(),
+        )
+    }
+
+    #[test]
+    fn managed_state_releases_the_handle_before_guard_drop() {
+        let dirs = TempDirs::new().unwrap();
+        let ui = Arc::new(UiChannel::new(Arc::new(Mutex::new(None))));
+        let (core, frees) = shell_infrastructure::core::adapter::recording_core(
+            Arc::new(TauriEventSink::new(ui)),
+        );
+        let weak = Arc::downgrade(core.handle());
+        let instance = FakeSingleInstance::first();
+        let guards = ProcessGuards {
+            _handle: Some(Arc::clone(core.handle())),
+            _single_instance: Arc::new(SingleInstanceGuard::for_test(instance.clone())),
+            listener_stop: Arc::new((Mutex::new(false), Condvar::new())),
+        };
+        let state = test_state(Arc::new(core), &dirs, Arc::new(RecordingLog::default()));
+        let app = register_commands(tauri::test::mock_builder(), state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let managed = app.state::<AppState>();
+        assert_eq!(weak.strong_count(), 2);
+        assert_eq!(managed.shutdown_core(), DrainOutcome::Drained);
+        assert_eq!(weak.strong_count(), 1);
+        assert_eq!(frees.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(guards);
+        assert!(instance.released());
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(managed.shutdown_core(), DrainOutcome::Drained);
+        assert_eq!(frees.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn malformed_invokes_log_once_without_delegating() {
+        let dirs = TempDirs::new().unwrap();
+        let core = FakeCore::scripted(Vec::new());
+        let log = Arc::new(RecordingLog::default());
+        let state = test_state(core.clone(), &dirs, log.clone());
+        let app = register_commands(tauri::test::mock_builder(), state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let current = shell_presentation::ipc::version::DESKTOP_IPC_VERSION;
+        let next = current + 1;
+        let wrong_type = |v| format!(r#"{{"request":{{"v":{v},"limit":"private"}}}}"#);
+        for command in shell_presentation::ipc::commands::ALL_COMMANDS {
+            let mut cases = vec![
+                (r#"{"request":7}"#.to_owned(), "VALIDATION_FAILED"),
+                (wrong_type(next), "IPC_VERSION_MISMATCH"),
+            ];
+            if command == shell_presentation::ipc::commands::LIST_LOANS {
+                cases.push((wrong_type(current), "VALIDATION_FAILED"));
+            }
+            for (json, code) in cases {
+                let before = log.lines().len();
+                let request = MockInvoke {
+                    cmd: command.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: if cfg!(windows) {
+                        "http://tauri.localhost"
+                    } else {
+                        "tauri://localhost"
+                    }
+                    .parse()
+                    .unwrap(),
+                    body: CommandBody::Json(json.parse().unwrap()),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.into(),
+                };
+                let error = tauri::test::get_ipc_response(&window, request).err().unwrap();
+                assert_eq!(error["code"], code, "{command}");
+                if code == "IPC_VERSION_MISMATCH" {
+                    assert_eq!(error["details"]["expected"], current.to_string());
+                    assert_eq!(error["details"]["actual"], next.to_string());
+                } else {
+                    assert_eq!(error["details"]["field"], "request");
+                }
+                assert!(!error.to_string().contains("private"));
+                assert!(core.calls().is_empty());
+                let lines = log.lines();
+                assert_eq!(lines.len(), before + 1);
+                assert_eq!(lines[before].error_code.as_deref(), Some(code));
+                assert!(!format!("{:?}", lines[before]).contains("private"));
+            }
+        }
+    }
 
     #[test]
     fn keyring_selection_and_read_failures_are_fatal_before_setup() {
