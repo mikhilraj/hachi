@@ -32,15 +32,21 @@ fn preview(session: &mut McpSession, repo: &Path, name: &str, args: Value) -> Va
         let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         let prior = fs::read(&dest).ok();
         assert_eq!(op["pre_sha256"], json!(prior.as_deref().map(hash)));
-        let text = op["content"].as_str().unwrap();
-        assert_eq!(op["post_sha256"], hash(text.as_bytes()));
         assert!(!op["provenance"].as_array().unwrap().is_empty());
-        if op["action"] != "noop" {
+        if op["action"] == "noop" {
+            if let Some(text) = op["content"].as_str() {
+                assert_eq!(op["post_sha256"], hash(text.as_bytes()));
+            } else {
+                assert_eq!(op["pre_sha256"], op["post_sha256"]);
+            }
+        } else {
+            let text = op["content"].as_str().unwrap();
+            assert_eq!(op["post_sha256"], hash(text.as_bytes()));
             assert!(op["diff"].as_str().unwrap().starts_with("--- "));
             write_file(&dest, text);
-        }
-        if dest.extension().is_some_and(|ext| ext == "toml") {
-            text.parse::<toml::Value>().unwrap();
+            if dest.extension().is_some_and(|ext| ext == "toml") {
+                text.parse::<toml::Value>().unwrap();
+            }
         }
     }
     let repeated = call(session);

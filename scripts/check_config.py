@@ -826,6 +826,11 @@ class Context:
         self.layer_roots = sorted({self.stack_root_str, self.app_root_str}, key=len, reverse=True)
         self.examples_root = os.path.abspath(os.path.join(self.stack_root_str, EXAMPLES_DIR))
         self.app_is_example = is_inside(self.app_root_str, self.examples_root)
+        self.cached_pin = (
+            self.split_stack_root
+            and not self.app_is_example
+            and (self.app_root / "hachi.toml").is_file()
+        )
         self.app_files = set()
         self.app_errors = {}
         if self.split_stack_root:
@@ -2006,6 +2011,8 @@ def check_literal_names(ctx):
     scanned = 0
     hits = []
     for path in ctx.citation_files:
+        if ctx.cached_pin and is_inside(os.path.abspath(str(path)), ctx.stack_root_str):
+            continue
         relative = ctx.rel(path)
         if relative.split("/", 1)[0] in LITERAL_SCAN_EXCLUDED or relative.startswith(
             PRODUCT_BLUEPRINTS_DIR + "/"
@@ -2036,6 +2043,8 @@ def check_literal_names(ctx):
         plural(forbidden_count, "forbidden name"),
         plural(provider_count, "provider word"),
     )
+    if ctx.cached_pin:
+        result.notes.append("external cached stack skipped (validated at stack release)")
     if source:
         result.notes.append("provider words from %s: %s" % (source, ", ".join(providers)))
     if hits:
@@ -3528,6 +3537,16 @@ def check_product_words(ctx):
     module_names = set(manifest_module_names(ctx))
     matchers.extend(manifest_module_matchers(ctx))
     config_problems = len(result.failures)
+    if ctx.cached_pin:
+        result.notes.append("external cached stack skipped (validated at stack release)")
+        if config_problems:
+            result.summary = "%s in %s (external cached stack skipped)" % (
+                plural(config_problems, "vocabulary problem"),
+                VOCABULARY_FILE,
+            )
+        else:
+            result.summary = "vocabulary valid; external cached stack skipped"
+        return result
     # Both code guards apply even before the app supplies a vocabulary.
     registry_hits, registry_scanned, stack_codes, example_codes = check_app_registry_codes(
         ctx, result

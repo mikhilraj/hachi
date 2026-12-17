@@ -797,7 +797,7 @@ impl Compiler {
                     if old.as_deref() != Some(&text) {
                         return Err(invalid("contract changed during planning"));
                     }
-                    self.propose(
+                    self.propose_compact_noop(
                         &dest,
                         ARBITER,
                         Some(&text),

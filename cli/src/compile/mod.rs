@@ -95,7 +95,8 @@ struct PlannedFileOp {
     pre_sha256: Option<String>,
     base_sha256: Option<String>,
     post_sha256: String,
-    content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diff: Option<String>,
     provenance: BTreeSet<String>,
@@ -302,6 +303,29 @@ impl Compiler {
         content: String,
         sources: impl IntoIterator<Item = String>,
     ) -> Result<()> {
+        self.propose_inner(raw, target, old, content, sources, false)
+    }
+
+    fn propose_compact_noop(
+        &mut self,
+        raw: &str,
+        target: &str,
+        old: Option<&str>,
+        content: String,
+        sources: impl IntoIterator<Item = String>,
+    ) -> Result<()> {
+        self.propose_inner(raw, target, old, content, sources, true)
+    }
+
+    fn propose_inner(
+        &mut self,
+        raw: &str,
+        target: &str,
+        old: Option<&str>,
+        content: String,
+        sources: impl IntoIterator<Item = String>,
+        omit_noop_content: bool,
+    ) -> Result<()> {
         check_cancelled()?;
         let path = path(raw)?;
         if content.len() as u64 > MAX_QUERY_FILE_BYTES || content.contains('\0') {
@@ -322,13 +346,15 @@ impl Compiler {
             None
         };
         let base_sha256 = old.map(hash);
+        let post_sha256 = hash(&content);
+        let content = (!(omit_noop_content && action == "noop")).then_some(content);
         self.plan.operations.push(PlannedFileOp {
             path,
             action,
             owner_target: target.into(),
             pre_sha256: base_sha256.clone(),
             base_sha256,
-            post_sha256: hash(&content),
+            post_sha256,
             content,
             diff,
             provenance: sources.into_iter().collect(),

@@ -1393,3 +1393,61 @@ class ContractInventoryTests(unittest.TestCase):
         self.assertEqual(check_config.check_data_refs(self.ctx).failures, [])
         modules.clear()
         self.assert_problem("kotlin-app-modules.toml", ":feature:shelving")
+
+    def test_cached_pin_literal_names_skips_external_stack_and_checks_consumer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = Path(tmp) / "app", Path(tmp) / "stack"
+            (app / "config").mkdir(parents=True)
+            (app / "product" / "contracts").mkdir(parents=True)
+            (app / "product" / "features").mkdir(parents=True)
+            (app / "hachi.toml").write_text('version = "v1.0.2"\n', encoding="utf-8")
+            (app / "config" / "project.toml").write_text(
+                '[project]\nname = "echo"\ndisplay_name = "Echo"\nenv_prefix = "ECHO"\n'
+                'c_prefix = "echo"\n[naming]\nforbidden_names = ["otherapp"]\n',
+                encoding="utf-8",
+            )
+            (app / "product" / "features" / "feature-scope.toml").write_text(
+                '[[features]]\nid = "ECHO-01"\nnotes = "Bridges claude and codex sessions."\n',
+                encoding="utf-8",
+            )
+            (app / check_config.PROVIDERS_FILE).write_text(
+                '[grep_patterns]\nprovider_words = ["claude", "codex"]\n',
+                encoding="utf-8",
+            )
+            stack.mkdir()
+            (stack / "README.md").write_text(
+                "Run `echo ok` with claude or codex.\n", encoding="utf-8"
+            )
+            ctx = check_config.Context(app, stack_root=stack)
+            self.assertTrue(ctx.cached_pin)
+            res = check_config.check_literal_names(ctx)
+            self.assertEqual(res.failures, [], res.failures)
+            (app / "notes.md").write_text(
+                "Leaked otherapp reference.\n", encoding="utf-8"
+            )
+            ctx_dirty = check_config.Context(app, stack_root=stack)
+            failures = check_config.check_literal_names(ctx_dirty).failures
+            self.assertEqual(len(failures), 1, failures)
+            self.assertIn("otherapp", failures[0])
+
+    def test_cached_pin_product_words_validates_vocabulary_and_skips_external_stack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, stack = Path(tmp) / "app", Path(tmp) / "stack"
+            (app / "product").mkdir(parents=True)
+            (app / "hachi.toml").write_text('version = "v1.0.2"\n', encoding="utf-8")
+            (app / check_config.VOCABULARY_FILE).write_text(
+                '[words]\nlist = ["SessionState"]\n[patterns]\nlist = []\n',
+                encoding="utf-8",
+            )
+            (stack / "react-web").mkdir(parents=True)
+            (stack / "scripts").mkdir(parents=True)
+            (stack / check_config.CLEAN_TARGETS_FILE).write_text("react-web\n", encoding="utf-8")
+            (stack / "react-web" / "template.toml").write_text(
+                'code = "type SessionState = string;"\n', encoding="utf-8"
+            )
+            ctx = check_config.Context(app, stack_root=stack)
+            self.assertTrue(ctx.cached_pin)
+            self.assertEqual(check_config.check_product_words(ctx).failures, [])
+            (app / check_config.VOCABULARY_FILE).write_text("[broken", encoding="utf-8")
+            ctx_bad = check_config.Context(app, stack_root=stack)
+            self.assertTrue(check_config.check_product_words(ctx_bad).failures)
