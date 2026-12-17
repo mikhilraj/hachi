@@ -313,7 +313,13 @@ impl Compiler {
                         comments.push(json!({"line":symbol.line,"text":doc}));
                     }
                     if write {
-                        let declaration = &text[symbol.start..];
+                        let inline_block =
+                            raw.trim_start().starts_with("/*") && !raw.ends_with('\n');
+                        let declaration = if inline_block {
+                            raw
+                        } else {
+                            &text[symbol.start..]
+                        };
                         let indent =
                             &declaration[..declaration.len() - declaration.trim_start().len()];
                         let inline_suite = lang == "python"
@@ -327,7 +333,11 @@ impl Compiler {
                             let comment = parsed.render(&symbol, schema, lang, indent, "")?;
                             format!("\n{comment}{}", symbol.body_indent.as_deref().unwrap())
                         } else {
-                            parsed.render(&symbol, schema, lang, indent, raw)?
+                            let mut comment = parsed.render(&symbol, schema, lang, indent, raw)?;
+                            if inline_block && comment != raw {
+                                comment.push_str(indent);
+                            }
+                            comment
                         };
                         if rendered != raw {
                             issues = Comment::read(&rendered, lang, schema, &symbol)
@@ -393,8 +403,15 @@ fn verify_edits(
     lang: &str,
     edits: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
 ) -> Result<()> {
-    let original = symbols::mask(text, lang)?;
-    let proposed = symbols::mask(output, lang)?;
+    let tokens = |text: &str| -> Result<String> {
+        if lang == "python" {
+            symbols::mask(text, lang)
+        } else {
+            Ok(symbols::without_comments(text, lang)?.into_owned())
+        }
+    };
+    let original = tokens(text)?;
+    let proposed = tokens(output)?;
     let (mut a, mut b) = (0, 0);
     for (before, after) in edits.into_iter().chain(std::iter::once((
         text.len()..text.len(),
@@ -413,12 +430,10 @@ fn verify_edits(
 
 fn file_role(path: &str) -> &'static str {
     let file = path.rsplit('/').next().unwrap_or(path);
-    if path.contains("/baselineprofile/") || path.starts_with("baselineprofile/") {
-        return "test_code";
-    }
     match file {
         "build.gradle.kts" => "gradle_build_file",
         "settings.gradle.kts" => "settings_includes",
+        _ if path.split('/').any(|dir| dir == "baselineprofile") => "test_code",
         _ if path.contains("build-logic/convention/src/main/kotlin/") => "convention_plugin",
         "NotificationExtras.kt" => "public_constants",
         "Bootstrap.kt" | "BootstrapError.kt" => "bootstrap",
@@ -683,7 +698,7 @@ fn parameter_entry(value: &str, tagged: bool) -> Option<(&str, &str)> {
     } else if let Some(quoted) = bare.strip_prefix('`') {
         let (signature, rest) = quoted.split_once('`')?;
         let annotated = single_colon(signature).map_or(signature, |i| &signature[..i]);
-        let name = annotated.split_whitespace().next()?;
+        let name = annotated.trim();
         if name.contains(':') || name.contains("::") {
             return None;
         }
@@ -692,6 +707,9 @@ fn parameter_entry(value: &str, tagged: bool) -> Option<(&str, &str)> {
         let name = bare.split([':', ' ', '\t']).next()?;
         (name, bare[name.len()..].trim_start())
     };
+    if rest.starts_with("::") {
+        return None;
+    }
     let description = if let Some(text) = rest.strip_prefix(':') {
         text
     } else if rest.starts_with('(')
@@ -1037,6 +1055,19 @@ impl<'a> Comment<'a> {
         if !s.short_kdoc
             && let Some(schema) = schema
         {
+            if schema.blank_line_between_sections && schema.format == "kdoc_block" {
+                let mut ordered: Vec<_> = self.parts.iter().collect();
+                ordered.sort_by_key(|(_, part)| part.first);
+                for pair in ordered.windows(2) {
+                    let (key, part) = pair[1];
+                    if !self.lines[part.first - 1].trim().is_empty()
+                        && !(is_stakeholder_section(Some(schema), key)
+                            && is_stakeholder_section(Some(schema), pair[0].0))
+                    {
+                        issues.push(("missing_blank_line", part.label.clone()));
+                    }
+                }
+            }
             for name in &schema.required {
                 if !self.parts.contains_key(&section_key(name)) {
                     issues.push(("missing_section", name.clone()));
@@ -1058,7 +1089,7 @@ impl<'a> Comment<'a> {
                 }
             }
             for p in self.params.keys() {
-                if !s.parameters.contains(p) {
+                if !s.destructured && !s.parameters.contains(p) {
                     issues.push(("unknown_parameter", p.clone()));
                 }
             }
@@ -1180,7 +1211,7 @@ impl<'a> Comment<'a> {
                         self.lines[part.first].trim_start().starts_with("@param")
                     });
                     for (name, indices) in &self.params {
-                        if !s.parameters.contains(name) {
+                        if !s.destructured && !s.parameters.contains(name) {
                             for &i in indices {
                                 lines[i] = existing
                                     .filter(|part| !tagged && part.first == i)
@@ -1197,6 +1228,8 @@ impl<'a> Comment<'a> {
                                 format!("{indent}    {n}: [description]")
                             } else if n == "@receiver" {
                                 "@receiver [description]".to_string()
+                            } else if tagged && n.contains(' ') {
+                                format!("@param [{n}] [description]")
                             } else if tagged {
                                 format!("@param {n} [description]")
                             } else {
@@ -1846,6 +1879,21 @@ mod tests {
             sources: vec![],
             blank_line_between_sections: true,
         };
+        let complete =
+            "/**\n * Purpose: Handle loans.\n * Responsibilities: Close the loan.\n */\n";
+        let parsed = Comment::read(complete, "kotlin", Some(&schema), &s);
+        assert_eq!(
+            parsed.audit(&s, Some(&schema)),
+            [("missing_blank_line", "Responsibilities".into())]
+        );
+        let spaced = parsed
+            .render(&s, Some(&schema), "kotlin", "", complete)
+            .unwrap();
+        assert!(
+            Comment::read(&spaced, "kotlin", Some(&schema), &s)
+                .audit(&s, Some(&schema))
+                .is_empty()
+        );
         let raw = "/** A quoted string whose delimiter is explicit. */\n";
         let parsed = Comment::read(raw, "kotlin", Some(&schema), &s);
         let output = parsed.render(&s, Some(&schema), "kotlin", "", raw).unwrap();

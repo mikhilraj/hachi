@@ -603,6 +603,21 @@ fn sdk_conventions_enforce_custom_buckets_and_strict_root_resolution() {
     ] {
         assert!(!patterns.iter().any(|re| re.is_match(name)), "{name}");
     }
+    for name in [
+        "testDebugImplementation",
+        "testReleaseRuntimeOnly",
+        "debugUnitTestImplementation",
+    ] {
+        assert!(!patterns[0].is_match(name));
+    }
+    assert!(firewall.contains(
+        "!outgoing && ANDROID_TEST_CLASSPATH.matches(name) && dependency.path == project.path"
+    ));
+    assert!(firewall.contains(
+        r#""androidLintTool" -> android && coordinate == "com.android.tools.lint:lint-gradle""#
+    ));
+    assert!(firewall.contains(r#""unified-test-platform-gradle-work-action" -> android &&"#));
+    assert!(firewall.contains(r#"coordinate == "com.android.tools.utp:gradle-work-action""#));
     assert!(!firewall.contains("|| ANDROID_TEST_CLASSPATH.matches(configuration)"));
     assert!(
         firewall
@@ -979,6 +994,11 @@ fn commented_or_disabled_includes_do_not_count_as_workspace_membership() {
         .to_owned();
     for (label, wrapped) in [
         ("block comment", format!("/*\n{line}\n*/")),
+        (
+            "raw string",
+            format!("val greeting = \"\"\"café\n{line}\n\"\"\""),
+        ),
+        ("nested condition", format!("if ((false)) {{\n{line}\n}}")),
         ("disabled block", format!("if (false) {{\n    {line}\n}}")),
         ("disabled statement", format!("if (false)\n    {line}")),
     ] {
@@ -987,7 +1007,7 @@ fn commented_or_disabled_includes_do_not_count_as_workspace_membership() {
         let plan = tool_payload(&session.call("hachi_scaffold", args.clone()));
         let updated = operation(&plan, settings);
         assert_eq!(updated.matches(&line).count(), 2, "{label} {updated}");
-        assert!(updated.trim_end().ends_with(&line), "{label} {updated}");
+        assert_eq!(updated, format!("{modified}{line}\n"), "{label}");
     }
     session.finish();
 }
@@ -1003,6 +1023,9 @@ fn lockfile_configuration_lists_reject_whitespace() {
     let lock = "android/settings-gradle.lockfile";
     for invalid in [
         "empty=other, classpath\n",
+        "empty=classpath \n",
+        "nonsense=classpath\n",
+        "a::1=classpath\n",
         "empty=classpath, incomingCatalogForLibs0\n",
         "empty=classpath,\n",
     ] {
@@ -1081,6 +1104,9 @@ fn resolver_apply_boolean_expressions_match_gradle_evaluation() {
     for (line, pending) in [
         (r#"id("samplelib.sdk.resolve").apply(apply = false)"#, true),
         (r#"id("samplelib.sdk.resolve").apply(!true)"#, true),
+        (r#"id("samplelib.sdk.resolve").apply(false,)"#, true),
+        (r#"id("samplelib.sdk.resolve").apply(true == false)"#, true),
+        (r#"id("samplelib.sdk.resolve").apply(true != false)"#, false),
         (r#"id("samplelib.sdk.resolve").apply(false || true)"#, false),
         (r#"id("samplelib.sdk.resolve").apply(true && false)"#, true),
         (r#"id("samplelib.sdk.resolve").apply(!false)"#, false),
@@ -1103,5 +1129,70 @@ fn resolver_apply_boolean_expressions_match_gradle_evaluation() {
         });
         assert_eq!(apply_question, pending, "{line} {plan}");
     }
+    session.finish();
+}
+
+#[test]
+fn rust_artifact_uses_the_library_target_from_the_manifest() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let manifest = repo.join("backend/crates/dueback/domain/Cargo.toml");
+    write_file(
+        &manifest,
+        "[package]\nname='dueback-domain'\nversion='0.1.0'\n[lib]\npath='src/domain.rs'\n",
+    );
+    let plan = preview(
+        &mut session,
+        &repo,
+        "hachi_scaffold",
+        json!({"target":"rust-backend","kind":"artifact","name":"Borrow","feature":"LF-02"}),
+    );
+    assert!(operation(&plan, "domain/src/domain.rs").contains("pub mod models;"));
+    assert!(!manifest.with_file_name("src").join("lib.rs").exists());
+    session.finish();
+}
+
+#[test]
+fn generated_conventions_repair_without_signature_or_section_errors() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let plan = preview(
+        &mut session,
+        &repo,
+        "hachi_scaffold",
+        json!({"kind":"repo","target":"kotlin-sdk","name":"Borrow","feature":"LF-02"}),
+    );
+    assert_eq!(plan["summary"]["create"], 117);
+    let paths: Vec<_> = plan["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|op| op["path"].as_str())
+        .filter(|p| p.contains("/convention/") && p.ends_with(".kt"))
+        .collect();
+    assert_eq!(paths.len(), 7);
+    preview(
+        &mut session,
+        &repo,
+        "hachi_docs",
+        json!({"target":"kotlin-sdk","paths":paths,"action":"repair-preview"}),
+    );
+    let audit = tool_payload(&session.call(
+        "hachi_docs",
+        json!({"target":"kotlin-sdk","paths":paths,"action":"audit"}),
+    ));
+    let findings: Vec<_> = audit["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] != "placeholder")
+        .collect();
+    assert!(findings.is_empty(), "{findings:?}");
     session.finish();
 }

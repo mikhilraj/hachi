@@ -685,6 +685,20 @@ fn baseline_profile_files_require_only_a_title() {
     let output = plan["operations"][0]["content"].as_str().unwrap();
     assert_eq!(output, content);
     assert!(!output.contains("Created_on"));
+    let build = "android/baselineprofile/build.gradle.kts";
+    write_file(&repo.join(build), "// # Baseline\nplugins {}\n");
+    let audit = tool_payload(&session.call(
+        "hachi_docs",
+        json!({"target":"kotlin-app","paths":[build],"symbol_kind":"file","action":"audit"}),
+    ));
+    assert!(
+        audit["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "missing_section"),
+        "{audit}"
+    );
     session.finish();
 }
 
@@ -757,5 +771,123 @@ fn line_comment_globs_and_bare_block_bullets_survive_repair() {
     );
     let output = plan["operations"][0]["content"].as_str().unwrap();
     assert!(output.contains("\n* Implements KernelClock.\n"), "{output}");
+    session.finish();
+}
+
+#[test]
+fn repair_preserves_raw_delimiters_spliced_comments_and_nested_templates() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    for (path, protected, declaration) in [
+        (
+            "literal.cpp",
+            "constexpr auto code = R\"x\"z(\nint draw(int n);\n)x\"z\";\n",
+            "int actual(int n);",
+        ),
+        (
+            "continued.cpp",
+            "// hidden \\\r\nint draw(int n);\\\r\nint draw_again(int n);\r\n",
+            "int actual(int n);",
+        ),
+        (
+            "nested.ts",
+            "const sample = `outer ${`nested ${1}\nfunction draw(n: number): void {}\n`}`;\n",
+            "function actual(n: number): void {}",
+        ),
+    ] {
+        write_file(&repo.join(path), &format!("{protected}{declaration}\n"));
+        let symbols = inspect(&mut session, path);
+        assert_eq!(symbols.as_array().unwrap().len(), 1, "{symbols}");
+        assert_eq!(symbols[0]["name"], "actual");
+        let plan = preview(
+            &mut session,
+            repo,
+            "hachi_docs",
+            json!({"action":"repair-preview","paths":[path],"target":"rust-backend"}),
+        );
+        let output = plan["operations"][0]["content"].as_str().unwrap();
+        assert!(
+            output.starts_with(protected) && output.ends_with(&format!("{declaration}\n")),
+            "{output}"
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn inline_docs_escaped_names_and_binding_descriptions_survive_repairs() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    for (file, text, keep) in [
+        (
+            "inline.kt",
+            "/** Inline doc. */ fun alpha(x: Int) {}\n    /** Helper. */ private fun beta() {}\n",
+            &["Inline doc.", "Helper."][..],
+        ),
+        (
+            "names.kt",
+            "fun `doesn't crash`() {}\n/**\n * Doesn't lose names.\n * @param [first name] Full given name.\n */\nfun take(`first name`: String, @Query(value = \"q\") term: String) {}\nfun `when`() {}\n",
+            &["Doesn't lose names.", "Full given name.", "@param term"][..],
+        ),
+        (
+            "params.rs",
+            "/// Parameters:\n/// - `state`: shared state\n/// - `query`: filters\n///   Loan::Closed is rejected.\npub async fn list(State(state): State<AppState>, Query(query): Query<Filter>, n: u8) {}\n",
+            &["shared state", "filters", "Loan::Closed is rejected."][..],
+        ),
+        (
+            "destructure.ts",
+            "/**\n * @param props The original properties.\n * @param props.id The item identifier.\n */\nfunction id({ id }: { id: string }): string { return id; }\n",
+            &[
+                "@param props The original properties.",
+                "@param props.id The item identifier.",
+            ][..],
+        ),
+    ] {
+        write_file(&repo.join(file), text);
+        let inspected = tool_payload(&session.call(
+            "hachi_inspect_artifacts",
+            json!({"paths":[file],"include_comments":true}),
+        ));
+        let symbols = &inspected["files"][0]["symbols"];
+        match file {
+            "inline.kt" => {
+                for (i, description) in keep.iter().enumerate() {
+                    assert!(
+                        symbols[i]["comment"]
+                            .as_str()
+                            .unwrap()
+                            .contains(description),
+                        "{symbols}"
+                    );
+                }
+            }
+            "names.kt" => {
+                assert_eq!(symbols[0]["name"], "doesn't crash");
+                assert_eq!(symbols[1]["parameters"], json!(["first name", "term"]));
+                assert_eq!(symbols[2]["name"], "when");
+            }
+            "params.rs" => assert_eq!(symbols[0]["parameters"], json!(["state", "query", "n"])),
+            _ => {}
+        }
+        let plan = preview(
+            &mut session,
+            repo,
+            "hachi_docs",
+            json!({"target":"rust-backend","paths":[file],"action":"repair-preview"}),
+        );
+        let output = plan["operations"][0]["content"].as_str().unwrap();
+        for description in keep {
+            assert_eq!(output.matches(description).count(), 1, "{output}");
+        }
+        if file == "inline.kt" {
+            assert_eq!(output.matches("/**").count(), 2, "{output}");
+        }
+    }
     session.finish();
 }

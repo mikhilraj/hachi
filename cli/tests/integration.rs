@@ -10578,6 +10578,7 @@ fn mcp_help_states_the_command_reads_no_repository_and_commands_keep_repo_dir() 
         assert!(help.status.success());
         let text = String::from_utf8_lossy(&help.stdout);
         assert!(text.contains("Usage: hachi mcp"), "{text}");
+        assert!(text.contains("19 tools"), "{text}");
         assert!(!text.contains("--repo-dir"), "{text}");
         assert!(text.contains("--offline"), "{text}");
         assert!(text.contains("repo_path"), "{text}");

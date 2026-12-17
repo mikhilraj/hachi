@@ -104,7 +104,7 @@ enum Command {
     /// Use `repo_path` or `repo_dir` on queries and a token for workflow steps. The server reads no
     /// repository at startup. The offline setting applies to the server's cache mode.
     ///
-    /// Use tools/list for the 13 tools, prompts/list for guided workflows and
+    /// Use tools/list for the 19 tools, prompts/list for guided workflows and
     /// resources/templates/list for the read-only
     /// summary, target and contract resources of the last eight graph snapshots.
     Mcp,

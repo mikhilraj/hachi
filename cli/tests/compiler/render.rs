@@ -449,3 +449,31 @@ fn kotlin_enum_entries_number_past_constructor_lambdas() {
     );
     session.finish();
 }
+
+#[test]
+fn kotlin_file_patterns_use_the_shipped_skeleton_contents() {
+    let templates = [
+        (
+            "wear-app",
+            "kotlin/composition_root/_template/module_build_script.toml",
+        ),
+        (
+            "kotlin-app",
+            "kotlin/features/_template/presentation/navigation.toml",
+        ),
+    ];
+    let tmp = template_repo(&templates);
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    for ((target, template), (file, expected)) in templates.into_iter().zip([
+        ("build.gradle.kts", "id(\"library.wear.application\")"),
+        ("LoanNavigation.kt", "public data class LoanCallbacks("),
+    ]) {
+        let plan = tool_payload(&session.call("hachi_render_artifact",json!({"target":target,"template_path":template,"mode":"skeleton","output_path":file,"substitutions":{"project":"library","Feature":"Loan","feature":"loan"}})));
+        let text = plan["operations"][0]["content"].as_str().unwrap();
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains(&format!("class {file}")) && !text.contains(&format!("fun {file}")));
+    }
+    session.finish();
+}

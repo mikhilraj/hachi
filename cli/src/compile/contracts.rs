@@ -257,6 +257,44 @@ impl Compiler {
             .transpose()
     }
 
+    pub(super) fn check_modules(&mut self, modules: &[&ModuleSummary]) {
+        if self.graph.scope.invalid_modules {
+            self.plan.issue(
+                "feature_scope",
+                PRODUCT,
+                "Confirm the module list and supply table rows with string targets",
+            );
+        }
+        if modules.iter().any(|m| m.invalid_features) {
+            self.plan.issue(
+                "feature_scope",
+                PRODUCT,
+                "Supply a nonempty list of module feature IDs",
+            );
+        }
+        for m in modules.iter().filter(|m| m.invalid_layers) {
+            self.plan.issue(
+                "feature_scope",
+                PRODUCT,
+                &format!(
+                    "Supply valid module layers for {} (received {:?})",
+                    m.name, m.layers
+                ),
+            );
+        }
+        if modules.iter().any(|m| m.pending_identity) {
+            self.plan
+                .issue("feature_scope", PRODUCT, "Confirm module name and target");
+        }
+        if modules.iter().any(|m| m.invalid_phase) {
+            self.plan.issue(
+                "feature_scope",
+                PRODUCT,
+                "Supply an integer module phase of 1 or 2",
+            );
+        }
+    }
+
     fn feature(&mut self, id: &str, target_filter: &str) -> Result<Bindings> {
         if !id.is_empty() && unanswered(id) {
             self.plan
@@ -270,48 +308,20 @@ impl Compiler {
         } else {
             None
         };
-        let modules: Vec<_> = self
-            .graph
+        let graph = self.graph.clone();
+        let modules: Vec<_> = graph
             .scope
             .modules
             .iter()
             .filter(|m| {
-                (id.is_empty() || m.features.iter().any(|f| f == id))
+                (m.invalid_features || id.is_empty() || m.features.iter().any(|f| f == id))
                     && (target_filter.is_empty() || m.target == target_filter)
             })
             .collect();
         if let Some(doc) = &doc {
             scope.check_decisions(doc, id, &modules, &mut self.plan);
         }
-        if self.graph.scope.invalid_modules {
-            self.plan.issue(
-                "feature_scope",
-                PRODUCT,
-                "Supply a table module row with a string target",
-            );
-        }
-        if modules.iter().any(|m| m.invalid_features) {
-            self.plan.issue(
-                "feature_scope",
-                PRODUCT,
-                "Supply a nonempty list of module feature IDs",
-            );
-        }
-        if modules.iter().any(|m| m.invalid_layers) {
-            self.plan
-                .issue("feature_scope", PRODUCT, "Supply valid module layers");
-        }
-        if modules.iter().any(|m| m.pending_identity) {
-            self.plan
-                .issue("feature_scope", PRODUCT, "Confirm module name and target");
-        }
-        if modules.iter().any(|m| m.invalid_phase) {
-            self.plan.issue(
-                "feature_scope",
-                PRODUCT,
-                "Supply an integer module phase of 1 or 2",
-            );
-        }
+        self.check_modules(&modules);
         if !id.is_empty() && scope.rows.is_empty() {
             // Still check contributors for a requested but undefined feature.
             scope.owners.entry(id).or_default();
@@ -332,6 +342,9 @@ impl Compiler {
         // Keep product-wide diagnostics separate from the selected feature's bindings.
         let filtered = !id.is_empty();
         for (&id, declarations) in &scope.owners {
+            if !filtered && scope.deferred.contains(id) {
+                continue;
+            }
             let mut current = Bindings::default();
             let modules = memberships.get(id).map(Vec::as_slice).unwrap_or_default();
             let targets: BTreeSet<_> = modules.iter().map(|m| m.target.as_str()).collect();

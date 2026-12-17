@@ -60,7 +60,10 @@ impl ArchGraph {
                     && !row.invalid_phase
                     && !row.invalid_features
                     && !row.invalid_layers
-                    && !row.name.trim().is_empty()
+                    && self
+                        .feature_ids
+                        .as_ref()
+                        .is_none_or(|ids| row.features.iter().all(|id| ids.contains(id)))
                     && modules.insert((row.target.as_str(), row.name.as_str()));
             }
         }

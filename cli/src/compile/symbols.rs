@@ -26,6 +26,8 @@ pub(super) struct Symbol {
     pub short_kdoc: bool,
     #[serde(skip)]
     pub inferred_return: bool,
+    #[serde(skip)]
+    pub destructured: bool,
 }
 
 pub(super) fn language(path: &str) -> Option<&'static str> {
@@ -82,9 +84,7 @@ fn c_raw_string_len(s: &[u8]) -> Option<usize> {
         if b == b'(' {
             break;
         }
-        if matches!(b, b')' | b'\\' | b' ' | b'\t' | b'\n' | b'\r' | b'"')
-            || !(0x21..=0x7e).contains(&b)
-        {
+        if matches!(b, b')' | b'\\' | b' ' | b'\t' | b'\n' | b'\r') || !(0x21..=0x7e).contains(&b) {
             return None;
         }
         open += 1;
@@ -123,22 +123,28 @@ fn literal_len(s: &[u8]) -> Option<usize> {
 }
 
 pub(super) fn mask(text: &str, lang: &str) -> Result<String> {
-    mask_source(text, lang, true)
+    mask_source(text, lang, Some(b' '))
+}
+
+// Keep a token in place of a Kotlin string so a line ending in an assignment
+// to a literal is complete, even when the value spans multiple lines.
+pub(super) fn settings_code(text: &str) -> Result<String> {
+    mask_source(text, "kotlin", Some(b'_'))
 }
 
 pub(super) fn without_comments<'a>(text: &'a str, lang: &str) -> Result<Cow<'a, str>> {
     if text.contains(if lang == "python" { '#' } else { '/' }) {
-        Ok(Cow::Owned(mask_source(text, lang, false)?))
+        Ok(Cow::Owned(mask_source(text, lang, None)?))
     } else {
         Ok(Cow::Borrowed(text))
     }
 }
 
-fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
+fn mask_source(text: &str, lang: &str, literal_fill: Option<u8>) -> Result<String> {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
-    // Each Kotlin interpolation suspends a string until its matching brace.
-    // Keep the expression visible to the same lexer, including nested strings.
+    // Lex nested expressions until the matching brace resumes the literal.
+    // Kotlin expressions stay visible for rendering. Mask whole TS templates.
     let mut interpolations = Vec::<(usize, usize)>::new();
     let mut i = 0;
     while i < bytes.len() {
@@ -148,7 +154,21 @@ fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
         let start = i;
         let rest = &bytes[i..];
         if (lang == "python" && bytes[i] == b'#') || (lang != "python" && rest.starts_with(b"//")) {
-            i += rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+            loop {
+                i += bytes[i..]
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .unwrap_or(bytes.len() - i);
+                if lang != "c"
+                    || i == bytes.len()
+                    || !text[..i]
+                        .trim_end_matches(['\r', ' ', '\t'])
+                        .ends_with('\\')
+                {
+                    break;
+                }
+                i += 1;
+            }
         } else if lang != "python" && rest.starts_with(b"/*") {
             i += 2;
             let mut depth = 1;
@@ -165,8 +185,15 @@ fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
                     i += 1;
                 }
             }
-        } else if lang == "kotlin"
-            && (bytes[i] == b'"'
+        } else if lang == "kotlin" && bytes[i] == b'`' {
+            // Escaped identifiers are visible tokens, including spaces and apostrophes.
+            i += 1 + rest[1..]
+                .iter()
+                .position(|b| matches!(b, b'`' | b'\n'))
+                .map_or(rest.len() - 1, |n| n + 1);
+            continue;
+        } else if matches!(lang, "kotlin" | "typescript")
+            && (bytes[i] == if lang == "typescript" { b'`' } else { b'"' }
                 || bytes[i] == b'}' && interpolations.last().is_some_and(|&(_, depth)| depth == 0))
         {
             let width = if bytes[i] == b'}' {
@@ -177,8 +204,13 @@ fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
                 i += width;
                 width
             };
+            let delimiter = if lang == "typescript" {
+                b"`".as_slice()
+            } else {
+                &b"\"\"\""[..width]
+            };
             while i < bytes.len() {
-                if bytes[i..].starts_with(&b"\"\"\""[..width]) {
+                if bytes[i..].starts_with(delimiter) {
                     i += width;
                     break;
                 }
@@ -219,7 +251,20 @@ fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
         {
             i += 1 + literal_len(&rest[1..]).unwrap_or(rest.len() - 1);
-        } else if bytes[i] == b'"' || bytes[i] == b'\'' || (bytes[i] == 96 && lang != "kotlin") {
+        } else if lang == "typescript"
+            && bytes[i] == b'\''
+            && i > 0
+            && bytes[i - 1].is_ascii_alphanumeric()
+            && rest.get(1).is_some_and(u8::is_ascii_alphabetic)
+            && text[..i]
+                .rsplit(['<', '>', '{', '}', ';'])
+                .next()
+                .is_some_and(|s| text[..i - s.len()].ends_with('>'))
+        {
+            // An apostrophe in JSX child text is not a string delimiter.
+            i += 1;
+            continue;
+        } else if matches!(bytes[i], b'"' | b'\'' | b'`') {
             if lang == "rust"
                 && bytes[i] == b'\''
                 && rest.get(2) != Some(&b'\'')
@@ -237,15 +282,26 @@ fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
                     _ => {}
                 }
             }
+            if literal_fill.is_some()
+                && lang == "typescript"
+                && !interpolations.is_empty()
+                && !matches!(bytes[i], b'\n' | b'\r')
+            {
+                out[i] = b' ';
+            }
             i += 1;
             continue;
         }
-        if !mask_literals && !matches!(bytes[start], b'#' | b'/') {
+        let fill = if matches!(bytes[start], b'#' | b'/') {
+            b' '
+        } else if let Some(fill) = literal_fill {
+            fill
+        } else {
             continue;
-        }
+        };
         for b in &mut out[start..i] {
             if *b != b'\n' && *b != b'\r' {
-                *b = b' ';
+                *b = fill;
             }
         }
     }
@@ -281,6 +337,21 @@ fn before_type_annotation(param: &str) -> &str {
     let bytes = param.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if matches!(bytes[i], b'(' | b'[' | b'{' | b'<')
+            && let Some(len) = group_len(&param[i..])
+        {
+            i += len;
+            continue;
+        }
+        if bytes[i] == b'`'
+            && let Some(end) = param[i + 1..].find('`')
+        {
+            i += end + 2;
+            continue;
+        }
+        if bytes[i] == b'=' {
+            return &param[..i];
+        }
         if bytes[i] == b':' {
             let prev = i > 0 && bytes[i - 1] == b':';
             let next = i + 1 < bytes.len() && bytes[i + 1] == b':';
@@ -298,8 +369,9 @@ fn before_type_annotation(param: &str) -> &str {
 }
 
 fn parameter_name(param: &str, lang: &str) -> Option<String> {
-    let param = param.split('=').next()?.trim();
+    let param = param.trim();
     if lang == "c" {
+        let param = param.split('=').next()?.trim();
         let name = if let Some(c) = C_CALLBACK.captures(param) {
             return Some(c[1].to_string());
         } else {
@@ -314,6 +386,23 @@ fn parameter_name(param: &str, lang: &str) -> Option<String> {
         return (!matches!(name, "" | "void" | "_" | "/")).then(|| name.to_string());
     }
     let before = before_type_annotation(param).trim();
+    if lang == "kotlin"
+        && let Some(prefix) = before.strip_suffix('`')
+    {
+        return Some(prefix.rsplit_once('`')?.1.to_owned());
+    }
+    if lang == "rust" && !before.starts_with('(') {
+        if before.contains('{') {
+            return None;
+        }
+        if let Some((_, pattern)) = before.split_once('(') {
+            let binding = pattern.strip_suffix(')')?.trim().trim_start_matches("mut ");
+            return (binding != "_"
+                && !binding.is_empty()
+                && binding.chars().all(|c| c.is_alphanumeric() || c == '_'))
+            .then(|| binding.to_owned());
+        }
+    }
     if before.starts_with(['{', '[', '(']) {
         return None;
     }
@@ -328,13 +417,14 @@ fn parameter_name(param: &str, lang: &str) -> Option<String> {
         .then(|| name.to_string())
 }
 
-fn parameters(sig: &str, lang: &str, python_method: bool) -> Option<(Vec<String>, usize)> {
+fn parameters(sig: &str, lang: &str, python_method: bool) -> Option<(Vec<String>, usize, bool)> {
     let mut rest = sig.trim_start();
     if lang == "typescript" && !rest.starts_with(['(', '<']) {
         let (single, _) = rest.split_once("=>")?;
         return Some((
             vec![single.trim_end().into()],
             sig.len() - rest.len() + single.len(),
+            false,
         ));
     }
     if rest.starts_with('<') {
@@ -343,10 +433,16 @@ fn parameters(sig: &str, lang: &str, python_method: bool) -> Option<(Vec<String>
     rest = rest.strip_prefix('(')?;
     let mut names = vec![];
     let first = rest.len();
+    let mut destructured = false;
     let mut i = 0;
     loop {
-        i += rest[i..].find(['(', '[', '{', '<', ',', ')'])?;
+        i += rest[i..].find(['(', '[', '{', '<', ',', ')', '`'])?;
+        if rest.as_bytes()[i] == b'`' {
+            i += rest[i + 1..].find('`')? + 2;
+            continue;
+        }
         if matches!(rest.as_bytes()[i], b',' | b')') {
+            destructured |= lang == "typescript" && rest[..i].trim_start().starts_with(['{', '[']);
             if let Some(name) = parameter_name(&rest[..i], lang)
                 && !(python_method
                     && rest.len() == first
@@ -355,7 +451,7 @@ fn parameters(sig: &str, lang: &str, python_method: bool) -> Option<(Vec<String>
                 names.push(name);
             }
             if rest.as_bytes()[i] == b')' {
-                return Some((names, sig.len() - rest.len() + i + 1));
+                return Some((names, sig.len() - rest.len() + i + 1, destructured));
             }
             rest = &rest[i + 1..];
             i = 0;
@@ -586,25 +682,41 @@ fn type_text(ty: &str) -> String {
 fn kotlin_throws(tail: &str) -> bool {
     static THROW: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"\b(?:throw\b|orElseThrow\s*[(\{]|require(?:NotNull)?\s*\(|check(?:NotNull)?\s*\(|error\s*\()",
+            r"\b(?:throw\b|orElseThrow\s*[(\{]|require(?:NotNull)?\s*\(|check(?:NotNull)?\s*\(|(?:error|fail)\s*\()",
         )
         .unwrap()
     });
+    let throws = |code: &str| {
+        THROW.find_iter(code).any(|m| {
+            m.as_str().starts_with("orElseThrow") || !code[..m.start()].trim_end().ends_with('.')
+        })
+    };
     let body = tail.trim_start();
     if body.starts_with('{') {
-        return group_len(body).is_some_and(|len| THROW.is_match(&body[..len]));
+        return group_len(body).is_some_and(|len| throws(&body[..len]));
     }
     let Some(expr) = body.strip_prefix('=') else {
         return false;
     };
-    let mut lines = expr.trim_start().lines();
-    let first = lines.next().unwrap_or_default();
-    std::iter::once(first)
-        .chain(lines.take_while(|l| {
-            let line = l.trim_start();
-            line.starts_with('.') || line.starts_with("?.") || line.starts_with("?:")
-        }))
-        .any(|line| THROW.is_match(line.split(';').next().unwrap_or_default()))
+    let expr = expr.trim_start().split(';').next().unwrap_or_default();
+    let mut end = 0;
+    let mut continuation = true;
+    for line in expr.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !continuation
+            && !trimmed.starts_with(['.', '}'])
+            && !trimmed.starts_with("?.")
+            && !trimmed.starts_with("?:")
+            && !trimmed.starts_with("else")
+        {
+            break;
+        }
+        end += line.len();
+        continuation = trimmed.ends_with("else")
+            || trimmed.ends_with('{')
+            || (trimmed.starts_with("if") && trimmed.ends_with(')'));
+    }
+    throws(&expr[..end])
 }
 
 // The receiver may itself have qualified, nested or nullable type arguments.
@@ -617,6 +729,8 @@ fn kotlin_function(sig: &str) -> Option<(&str, usize)> {
     while !rest.is_empty() {
         if rest.starts_with('<') {
             rest = &rest[group_len(rest)?..];
+        } else if let Some(escaped) = rest.strip_prefix('`') {
+            rest = escaped.split_once('`')?.1;
         } else if rest.starts_with('(') {
             let name = start[..start.len() - rest.len()].trim_end();
             return (!name.is_empty()).then_some((name, sig.len() - rest.len()));
@@ -775,7 +889,7 @@ fn c_parameter(param: &str) -> bool {
     if tokens.is_empty() {
         return false;
     }
-    if tokens[0].contains('(') && !tokens[0].contains(['*', '&']) {
+    if tokens[0].split('<').next().unwrap().contains('(') && !tokens[0].contains(['*', '&']) {
         return false;
     }
     !tokens.iter().any(|token| {
@@ -798,8 +912,8 @@ fn c_parameter_list(masked: &str, source: &str) -> bool {
     let mut start = 0usize;
     for (i, b) in masked.bytes().enumerate() {
         match b {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
             b',' if depth == 0 => {
                 if !c_parameter(masked[start..i].trim()) {
                     return false;
@@ -836,6 +950,7 @@ pub(super) fn script_header(path: &str, text: &str) -> Symbol {
         body_indent: None,
         short_kdoc: false,
         inferred_return: false,
+        destructured: false,
     }
 }
 
@@ -870,11 +985,17 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             continue;
         }
         let mut code = masked[line_start.max(skip)..offset].trim_start();
+        let first_token = offset - code.len();
+        let declaration_start = if text[line_start..first_token].trim_end().ends_with("*/") {
+            first_token
+        } else {
+            line_start
+        };
         while !code.is_empty() {
             if lang == "kotlin"
                 && let Some(m) = KOTLIN_MODIFIER.find(code)
             {
-                attr.get_or_insert(line_start);
+                attr.get_or_insert(declaration_start);
                 let modifier = m.as_str().trim_end();
                 short_kdoc |= modifier == "private";
                 kotlin_override |= modifier == "override";
@@ -888,7 +1009,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             let Some((name, len)) = attribute(signature(&masked[at..])) else {
                 break;
             };
-            attr.get_or_insert(line_start);
+            attr.get_or_insert(declaration_start);
             annotations.push(name.to_owned());
             skip = at + len;
             code = masked[skip.min(offset)..offset].trim_start();
@@ -897,7 +1018,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             continue;
         }
         let at = offset - code.len();
-        let start = attr.take().unwrap_or(line_start);
+        let start = attr.take().unwrap_or(declaration_start);
         let attrs = std::mem::take(&mut annotations);
         let modifier = kotlin_modifier.take();
         interface_implementations.retain(|level| enclosing > *level);
@@ -1034,7 +1155,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 else {
                     continue;
                 };
-                (kind, name, token.end() + len)
+                (kind, name.trim_matches('`'), token.end() + len)
             } else {
                 let name = if let Some(name) = c.name("name") {
                     name.as_str()
@@ -1087,6 +1208,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         };
         let mut throws = false;
         let mut inferred_return = false;
+        let mut destructured = false;
         if kind == "function" {
             if parents.last().is_some_and(|(_, k)| k != "module") {
                 kind = "method";
@@ -1131,13 +1253,14 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         let parameters = if matches!(kind, "function" | "method" | "typedef") {
             let end = at + after + signature(&text[at + after..]).len();
             let sig = &masked[at + after..end];
-            let Some((mut names, param_end)) = parameters(
+            let Some((mut names, param_end, has_pattern)) = parameters(
                 sig,
                 lang,
                 lang == "python" && kind == "method" && !attrs.iter().any(|a| a == "staticmethod"),
             ) else {
                 continue;
             };
+            destructured = has_pattern;
             skip = at + after + param_end;
             let mut tail = sig[param_end..].trim_start();
             if lang == "swift" {
@@ -1165,6 +1288,16 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 skip = end - tail.len();
                 if !ty.is_empty() {
                     ret = Some(ty);
+                }
+            }
+            // A local direct initializer and a prototype may have identical
+            // tokens. Do not discover declarations inside C/C++ function bodies.
+            if lang == "c" && kind != "typedef" {
+                let rest = &masked[skip..];
+                if let Some(open) = rest.find(['{', ';'])
+                    && rest.as_bytes()[open] == b'{'
+                {
+                    skip += open + group_len(&rest[open..]).unwrap_or(rest.len() - open);
                 }
             }
             if lang == "kotlin" {
@@ -1204,6 +1337,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             parameters,
             return_type: ret,
             inferred_return,
+            destructured,
             throws,
             line: line_no + 1,
             start,
@@ -1685,5 +1819,48 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn cpp_template_parameters_survive_and_local_initializers_stay_local() {
+        let raw = "void set_callback(std::function<void(int)> cb);\nint hash(std::array<uint8_t, 32> key);\nint real(int cap) {\n int count(cap+1);\n std::string copy(other);\n return count;\n}\n";
+        let symbols = scan(raw, "c").unwrap();
+        assert_eq!(symbols.len(), 3, "{symbols:?}");
+        assert_eq!(symbols[0].parameters, ["cb"]);
+        assert_eq!(symbols[1].parameters, ["key"]);
+        assert_eq!(symbols[2].parameters, ["cap"]);
+    }
+
+    #[test]
+    fn parameters_ignore_annotation_arguments_and_anonymous_patterns() {
+        for (lang, source) in [
+            ("kotlin", r#"fun find(@Query(value = "q") term: String) {}"#),
+            ("swift", "func find(@Query(value = 1) term: String) {}"),
+            (
+                "typescript",
+                "function find(@Query(value = 1) term: string) {}",
+            ),
+            (
+                "rust",
+                "fn find(User { id }: User, Pair { a, b }: Pair, term: String) {}",
+            ),
+        ] {
+            assert_eq!(
+                scan(source, lang).unwrap()[0].parameters,
+                ["term"],
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn kotlin_error_calls_respect_receivers_and_expression_branches() {
+        let code = "fun log() { logger.error(1); obj?.check(2); obj . require(3) }\nfun first() = if (ok) 1\n    else throw IllegalArgumentException()\nfun next() = if (ok)\n  2\nelse\n  throw Failure()\nfun read() { fail(1) }";
+        let flags: Vec<_> = scan(code, "kotlin")
+            .unwrap()
+            .iter()
+            .map(|s| s.throws)
+            .collect();
+        assert_eq!(flags, [false, true, true, true]);
     }
 }

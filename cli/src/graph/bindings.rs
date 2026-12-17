@@ -205,6 +205,9 @@ impl Builder {
                     let pending = trailing_marker(&syntax["targets"], text)
                         || trailing_marker(declaration, text)
                         || list_marker(list, text);
+                    if pending && value.as_array().is_some_and(Vec::is_empty) {
+                        self.bind(ContractRef::Malformed(key), source, role, target, None)?;
+                    }
                     for (i, entry) in string_entries(key, value).enumerate() {
                         let reference = match &entry {
                             Ok(name) => self.arch.contract_ref(name),

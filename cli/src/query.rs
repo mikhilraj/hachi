@@ -49,6 +49,11 @@ fn has_fill(value: &str) -> bool {
 // After an inline row's comma TOML attaches the comment to the *next*
 // element (or the array). Read only the remainder of the answer's own line.
 fn trailing_marker(item: &toml_edit::Item, text: &str) -> bool {
+    // An array of tables ends at its last field. That field owns any
+    // trailing comment, while each table owns its header suffix.
+    if item.is_array_of_tables() {
+        return false;
+    }
     if let Some(table) = item.as_table() {
         return table
             .decor()
@@ -127,6 +132,18 @@ fn marked(item: &toml_edit::Item, text: &str) -> bool {
             .is_some_and(|t| t.iter().any(|(_, v)| marked(v, text)))
         || (item.is_array() || item.is_array_of_tables())
             && (0..).map_while(|i| item.get(i)).any(|v| marked(v, text))
+}
+
+fn module_layer(target: &str, layer: &str) -> bool {
+    match target {
+        "rust-backend" | "rust-sdk" => matches!(
+            layer,
+            "domain" | "application" | "infrastructure" | "presentation"
+        ),
+        "kotlin-sdk" => matches!(layer, "domain" | "application" | "infrastructure" | "api"),
+        "kotlin-app" => layer == "presentation",
+        _ => true,
+    }
 }
 
 /// Summary of one `[[modules]]` row from `product/product.toml`.
@@ -1170,6 +1187,7 @@ fn load_scope_from(
         let modules_marker = syntax
             .get("modules")
             .is_some_and(|list| list_marker(list, &text));
+        invalid_modules |= modules_marker && mod_arr.is_empty();
         for (index, item) in mod_arr.iter().enumerate() {
             let Some(tbl) = item.as_table() else {
                 warnings.push(
@@ -1214,15 +1232,20 @@ fn load_scope_from(
                 .is_some_and(|v| marked(v, &text) || list_marker(v, &text))
                 || tbl.get("layers").is_some_and(|v| {
                     v.as_array().is_none_or(|layers| {
-                        layers.iter().any(|layer| {
-                            layer.as_str().is_none_or(|s| {
-                                unanswered_value(s) || s.is_empty() || s.trim() != s
+                        layers.is_empty()
+                            || layers.iter().any(|layer| {
+                                layer.as_str().is_none_or(|s| {
+                                    unanswered_value(s)
+                                        || s.trim() != s
+                                        || !module_layer(&target, s)
+                                })
                             })
-                        })
                     })
                 });
             let module = ModuleSummary {
-                pending_identity: modules_marker
+                pending_identity: unanswered_value(&name)
+                    || name.trim() != name
+                    || modules_marker
                     || trailing_marker(row, &text)
                     || ["name", "target"]
                         .iter()

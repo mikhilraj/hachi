@@ -297,17 +297,14 @@ fn typescript_add_binding<'a>(element: &'a str, names: &mut BTreeSet<&'a str>) {
 }
 
 fn typescript_parameter_bindings<'a>(code: &'a str, names: &mut BTreeSet<&'a str>) {
-    let bytes = code.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != b'(' {
-            i += 1;
+    let mut openings = Vec::new();
+    for (end, token) in code.match_indices(['(', ')']) {
+        if token == "(" {
+            openings.push(end);
             continue;
         }
-        let Some(len) = symbols::group_len(&code[i..]) else {
-            i += 1;
-            continue;
-        };
+        let Some(i) = openings.pop() else { continue };
+        let len = end + 1 - i;
         let after = code[i + len..].trim_start();
         let is_arrow = after.starts_with("=>");
         let is_decl = if after.starts_with('{') {
@@ -318,7 +315,7 @@ fn typescript_parameter_bindings<'a>(code: &'a str, names: &mut BTreeSet<&'a str
             let mut j = 0usize;
             let mut found = false;
             while j < tb.len() && j <= 256 {
-                if tail[j..].starts_with("=>") {
+                if tb[j..].starts_with(b"=>") {
                     found = true;
                     break;
                 }
@@ -343,7 +340,6 @@ fn typescript_parameter_bindings<'a>(code: &'a str, names: &mut BTreeSet<&'a str
             false
         };
         if !(is_arrow || is_decl) {
-            i += len;
             continue;
         }
         let before = code[..i].trim_end();
@@ -355,7 +351,6 @@ fn typescript_parameter_bindings<'a>(code: &'a str, names: &mut BTreeSet<&'a str
             last_word,
             "if" | "while" | "for" | "switch" | "catch" | "with"
         ) {
-            i += len;
             continue;
         }
         let params = &code[i + 1..i + len - 1];
@@ -373,7 +368,6 @@ fn typescript_parameter_bindings<'a>(code: &'a str, names: &mut BTreeSet<&'a str
             }
         }
         typescript_add_pattern(params[start..].trim(), names);
-        i += len;
     }
 }
 
@@ -398,6 +392,7 @@ fn substitute_in(
         .collect();
     let mut operands = BTreeSet::new();
     let mut children = BTreeSet::new();
+    let mut attributes = BTreeSet::new();
     if let Some(code) = &code {
         // Only paired JSX tags establish a child region. Type arguments
         // such as Array<string> have no closing tag. Scan the original text
@@ -406,6 +401,14 @@ fn substitute_in(
         let mut text_start = 0;
         let mut pending = Vec::new();
         for tag in jsx_tags(input) {
+            if !tag.closing && code.as_bytes()[tag.start] == b'<' {
+                let opening = &input[tag.start..tag.end];
+                attributes.extend(
+                    SLOT.find_iter(opening)
+                        .filter(|slot| opening[..slot.start()].trim_end().ends_with('='))
+                        .map(|slot| tag.start + slot.start()),
+                );
+            }
             if !open.is_empty() {
                 pending.extend(
                     SLOT.find_iter(&input[text_start..tag.start])
@@ -450,40 +453,38 @@ fn substitute_in(
     }
     let mut output = String::new();
     let mut pos = 0;
-    let mut in_tag = false;
     for capture in SLOT.captures_iter(input) {
         check_cancelled()?;
         let slot = capture.get(0).unwrap();
         let key = capture.get(1).or_else(|| capture.get(2)).unwrap().as_str();
         output.push_str(&input[pos..slot.start()]);
-        let start = pos;
         pos = slot.end();
         if language == "kotlin" && input[..slot.start()].ends_with('$') {
             output.push_str(slot.as_str());
             continue;
         }
         if let Some(code) = &code {
-            if let Some((_, delimiter)) = code[start..slot.start()]
-                .rmatch_indices(['<', '>', ';'])
-                .next()
-            {
-                in_tag = delimiter == "<";
-            }
             let before = &input[..slot.start()];
             let after = &input[slot.end()..];
             let left = before.trim_end();
-            let jsx = in_tag && left.ends_with('=')
+            let jsx = attributes.contains(&slot.start())
                 || left.ends_with('>') && !left.ends_with("=>")
                 || after.trim_start().starts_with("</");
             // Text can touch both braces in JSX children, e.g. <b>{days}d</b>.
             let standalone = !before.ends_with(ident) && !after.starts_with(ident);
+            let body_slot = (key == "body"
+                || key
+                    .strip_prefix("body_")
+                    .is_some_and(|suffix| suffix.parse::<usize>().is_ok()))
+                && left.ends_with('{')
+                && after.trim_start().starts_with('}');
             if operands.contains(&slot.start())
                 || capture.get(2).is_some() && children.contains(&slot.start())
                 || before.ends_with('$')
                 || capture.get(2).is_some()
                     && code.as_bytes()[slot.start()] == b'{'
                     && standalone
-                    && (jsx || names.contains(key))
+                    && (jsx || names.contains(key) && !body_slot)
             {
                 output.push_str(slot.as_str());
                 continue;
@@ -613,7 +614,8 @@ impl<'a> Visit<'a> for RustTypes<'a> {
     fn visit_type_trait_object(&mut self, ty: &'a syn::TypeTraitObject) {
         for bound in &ty.bounds {
             if let syn::TypeParamBound::Trait(bound) = bound
-                && bound.path.segments.len() == 1
+                && (bound.path.segments.len() == 1
+                    || bound.path.segments.len() == 2 && bound.path.segments[0].ident == "self")
                 && let Some(name) = bound.path.segments.last()
             {
                 self.objects.insert(name.ident.to_string());
@@ -686,7 +688,7 @@ fn rust_file(source: &str) -> Result<()> {
             "unsupported Rust template: invalid assembled file ({e})"
         ))
     })?;
-    rust_items(&file.items, None)
+    rust_items(&file.items, None, &file.items)
 }
 
 // cfg_attr(P, cfg(Q)) permits an item whenever !P || Q. Keep these
@@ -1023,7 +1025,11 @@ fn check_associated_types(t: &syn::ItemTrait) -> Result<()> {
     Ok(())
 }
 
-fn rust_items(items: &[syn::Item], parent: Option<&RustTypes<'_>>) -> Result<()> {
+fn rust_items(
+    items: &[syn::Item],
+    parent: Option<&RustTypes<'_>>,
+    root: &[syn::Item],
+) -> Result<()> {
     let mut types = RustTypes::default();
     for item in items {
         types.visit_item(item);
@@ -1074,9 +1080,6 @@ fn rust_items(items: &[syn::Item], parent: Option<&RustTypes<'_>>) -> Result<()>
                 }
                 syn::Item::Mod(module) => {
                     out.insert(module.ident.to_string());
-                    if let Some((_, contents)) = &module.content {
-                        type_names(contents, out);
-                    }
                 }
                 _ => {}
             }
@@ -1098,27 +1101,27 @@ fn rust_items(items: &[syn::Item], parent: Option<&RustTypes<'_>>) -> Result<()>
             syn::UseTree::Name(_) | syn::UseTree::Rename(_) => {}
         }
     }
-    let mut local_modules = BTreeMap::<String, BTreeSet<String>>::new();
-    for item in items {
-        if let syn::Item::Mod(module) = item
-            && let Some((_, contents)) = &module.content
-        {
-            let mut names = BTreeSet::new();
-            type_names(contents, &mut names);
-            local_modules.insert(module.ident.to_string(), names);
-        }
-    }
     for item in items {
         if let syn::Item::Use(import) = item {
             let mut globs = vec![];
             glob_paths(&import.tree, &mut Vec::new(), &mut globs);
             for path in globs {
-                let root = match path.first().map(String::as_str) {
-                    Some("self" | "crate") => path.get(1),
-                    _ => path.first(),
+                let (scope, segments) = match path.first().map(String::as_str) {
+                    Some("self") => (items, &path[1..]),
+                    Some("crate") => (root, &path[1..]),
+                    _ => (items, path.as_slice()),
                 };
-                if let Some(names) = root.and_then(|root| local_modules.get(root)) {
-                    types.declared.extend(names.iter().cloned());
+                // A glob exposes only immediate members of the named module.
+                let contents = segments.iter().try_fold(scope, |scope, name| {
+                    scope.iter().find_map(|item| match item {
+                        syn::Item::Mod(module) if module.ident == name => {
+                            module.content.as_ref().map(|(_, body)| body.as_slice())
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some(contents) = contents {
+                    type_names(contents, &mut types.declared);
                 }
             }
         }
@@ -1182,7 +1185,7 @@ fn rust_items(items: &[syn::Item], parent: Option<&RustTypes<'_>>) -> Result<()>
             }
             syn::Item::Mod(module) => {
                 if let Some((_, contents)) = &module.content {
-                    rust_items(contents, Some(&types))?;
+                    rust_items(contents, Some(&types), root)?;
                 }
             }
             syn::Item::Trait(t) => {
@@ -1565,7 +1568,7 @@ fn kotlin_enum(body: &str, values: &Map<String, Value>) -> Result<String> {
                             && inner
                                 .chars()
                                 .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
-                            && (rest.starts_with('{') || rest.starts_with(','));
+                            && rest.starts_with(['{', ',', '<', '(']);
                         if slot {
                             cursor += len;
                             continue;
@@ -1672,7 +1675,11 @@ pub(super) fn template(
     let visibility = field(t, "visibility");
     let body = literal("body").or_else(|| doc.get("template").and_then(Toml::as_str));
     if let Some(body) = body
-        && (mode != "skeleton" || field(t, "name_pattern").is_empty() || visibility == "n/a")
+        && (mode != "skeleton"
+            || field(t, "name_pattern").is_empty()
+            || visibility == "n/a"
+            || name.ends_with(".kt")
+            || name.ends_with(".kts"))
     {
         return Ok(body.to_owned());
     }
@@ -1734,7 +1741,15 @@ fn body_slots(text: &str, language: &str, mode: &str) -> Result<String> {
     let mut result = String::new();
     let mut pos = 0;
     let mut index = 0usize;
-    for (i, pattern) in code.match_indices("{ ... }") {
+    static BLOCK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\{\s*(?:\.\.\.|\{body(?:_\d+)?\})\s*\}").unwrap());
+    for matched in BLOCK.find_iter(&code) {
+        let i = matched.start();
+        let pattern = matched.as_str();
+        if !pattern.contains("...") {
+            index += 1;
+            continue;
+        }
         result.push_str(&text[pos..i]);
         let slot = match (mode, language) {
             ("stub", "rust") => "{ todo!() }".to_string(),
@@ -2544,5 +2559,77 @@ mod tests {
                 input
             );
         }
+    }
+
+    #[test]
+    fn nested_bindings_and_jsx_expressions_are_never_substitution_keys() {
+        let values = json!({"title":"Title","unknownExpr":"changed","id":"42"});
+        for text in [
+            "function f(): Résumé { return {}; }",
+            "const C = memo(function Item({title}) { return <b>{title}</b>; });",
+            "export const C = ({items}: Props) => <Card ok={items.length > 0} label={unknownExpr} />;",
+            r#"const view = <span>It's ready</span>; path.replace?.("/{id}", ":id");"#,
+        ] {
+            let mut missing = BTreeSet::new();
+            assert_eq!(
+                substitute_in(
+                    text,
+                    "typescript",
+                    values.as_object().unwrap(),
+                    &mut missing
+                )
+                .unwrap(),
+                text
+            );
+            assert!(missing.is_empty());
+        }
+    }
+
+    #[test]
+    fn explicit_bodies_and_generic_enum_supertypes_keep_independent_answers() {
+        let values =
+            json!({"body":"return 1","body_2":"return 2","ENTRY":"A","ENTRY_2":"B","Iface":"Kind"});
+        let values = values.as_object().unwrap();
+        for (lang, source, expected) in [
+            (
+                "kotlin",
+                "fun first(): Int { {body} }\nfun second(): Int { ... }",
+                "fun first(): Int { return 1 }\nfun second(): Int { return 2 }",
+            ),
+            (
+                "typescript",
+                "function size(body: string): number { ... }",
+                "function size(body: string): number { return 1 }",
+            ),
+        ] {
+            let mapped = body_slots(source, lang, "complete").unwrap();
+            assert_eq!(
+                substitute_in(&mapped, lang, values, &mut BTreeSet::new()).unwrap(),
+                expected
+            );
+        }
+        let mapped = kotlin_enum(
+            "enum class E : {Iface}<String> { {ENTRY}, {ENTRY}, UNKNOWN }",
+            values,
+        )
+        .unwrap();
+        assert_eq!(
+            substitute(&mapped, values, &mut BTreeSet::new()).unwrap(),
+            "enum class E : Kind<String> { A, B, UNKNOWN }"
+        );
+    }
+
+    #[test]
+    fn rust_globs_resolve_only_the_selected_module_and_self_qualifies_local_traits() {
+        let text = "mod data { pub mod child { pub struct K; } } use data::*; fn f(_: K) {}";
+        assert!(rust_file(text).is_err());
+        rust_file(&text.replace("data::*", "data::child::*")).unwrap();
+        rust_file(
+            "mod data { pub struct K; } mod sibling { use crate::data::*; pub fn f(_: K) {} }",
+        )
+        .unwrap();
+        assert!(
+            rust_file("pub trait Loader { fn load(); } pub fn f(_: &dyn self::Loader) {}").is_err()
+        );
     }
 }

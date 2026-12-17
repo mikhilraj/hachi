@@ -1486,3 +1486,178 @@ fn inline_list_and_layers_decisions_block_every_planner() {
     }
     session.finish();
 }
+
+#[test]
+fn pending_empty_bindings_block_contract_workflows() {
+    let tmp = workflow_repo();
+    let mut session = McpSession::spawn(|c| {
+        c.current_dir(tmp.path());
+    });
+    let marker = "confirm";
+    for list in [
+        &format!("produces=[] # [{marker}]"),
+        "consumes=[\n # [fill]\n]",
+        "produces=[# [fill]\n]",
+    ] {
+        write_file(
+            &tmp.path()
+                .join(".code-generation-config/product/product.toml"),
+            &format!("[targets]\nactive=['rust-backend']\n[targets.rust-backend]\n{list}\n"),
+        );
+        for (tool, key) in [
+            ("hachi_resolve_contract", "conflicts"),
+            ("hachi_finalize_product", "next_questions"),
+        ] {
+            let report = tool_payload(&session.call(tool, json!({"target":"rust-backend"})));
+            assert!(
+                has_issue(&report[key], "invalid_binding"),
+                "{list} {report}"
+            );
+        }
+        let result = verify_workflow(
+            &mut session,
+            tmp.path(),
+            json!({"workflow":"contracts","scope":"repository"}),
+            json!({"domain":"Loans"}),
+        );
+        assert_eq!(result["status"], "failed", "{list} {result}");
+    }
+    session.finish();
+}
+
+#[test]
+fn invalid_module_answers_block_planning_and_verification() {
+    let tmp = workflow_repo();
+    let cfg = tmp.path().join(".code-generation-config");
+    let mut session = McpSession::spawn(|c| {
+        c.current_dir(tmp.path());
+    });
+    write_file(
+        &cfg.join("product/features/feature-scope.toml"),
+        "[phases]\nphase_1=['LF-02']\n[[features]]\nid='LF-02'\nname='Borrow'\nowners={backend='loans'}\n",
+    );
+    let base = "[targets]\nactive=['rust-backend']\n[[modules]]\nname='loans'\ntarget='rust-backend'\nfeatures=['LF-02']\nlayers=['domain']\n";
+    let marker = "confirm";
+    for product in [
+        "name=42",
+        "",
+        "name=''",
+        "name='?'",
+        "name='TODO'",
+        "name='TBD'",
+        "name=' loans'",
+    ]
+    .map(|answer| base.replace("name='loans'", answer))
+    .into_iter()
+    .chain(["[]", "['domain','bogus']"].map(|answer| base.replace("['domain']", answer)))
+    .chain(
+        ["[]", "'LF-02'", "[123]", "['LF-02','LF-55']"]
+            .map(|answer| base.replace("['LF-02']", answer)),
+    )
+    .chain([format!(
+        "modules=[] # [{marker}]\n[targets]\nactive=['rust-backend']\n"
+    )]) {
+        write_file(&cfg.join("product/product.toml"), &product);
+        for (tool, key) in [
+            ("hachi_resolve_contract", "conflicts"),
+            ("hachi_finalize_product", "next_questions"),
+        ] {
+            let report = tool_payload(
+                &session.call(tool, json!({"feature":"LF-02","target":"rust-backend"})),
+            );
+            assert!(
+                has_issue(&report[key], "feature_scope"),
+                "{product} {report}"
+            );
+        }
+        let plan = tool_payload(&session.call(
+            "hachi_scaffold",
+            json!({"kind":"artifact","name":"Borrow","target":"rust-backend","feature":"LF-02"}),
+        ));
+        assert!(
+            has_issue(&plan["next_questions"], "feature_scope"),
+            "{product} {plan}"
+        );
+        assert_eq!(plan["operations"], json!([]));
+        let result = verify_workflow(
+            &mut session,
+            tmp.path(),
+            json!({"workflow":"scaffold","scope":"repository"}),
+            json!({"layout":"stub"}),
+        );
+        assert_eq!(result["status"], "failed", "{product} {result}");
+    }
+    session.finish();
+}
+
+#[test]
+fn deferred_owners_and_other_targets_do_not_block_active_modules() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let product = repo.join("product/product.toml");
+    let features = repo.join("product/features/feature-scope.toml");
+    let original = fs::read_to_string(&product).unwrap();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    write_file(
+        &features,
+        &(fs::read_to_string(&features)
+            .unwrap()
+            .replace("phase_2 = []", "phase_2 = ['LF-04']")
+            + "\n[[features]]\nid='LF-04'\nname='Renew'\nphase=2\nowners={backend='renewals'}\n"),
+    );
+    write_file(
+        &product,
+        &format!(
+            "{original}\n[[modules]]\nname='renewals'\ntarget='rust-backend'\nphase=2\nfeatures=['LF-04']\nlayers=['domain']\n"
+        ),
+    );
+    for (tool, key) in [
+        ("hachi_resolve_contract", "conflicts"),
+        ("hachi_finalize_product", "next_questions"),
+    ] {
+        assert_eq!(tool_payload(&session.call(tool, json!({})))[key], json!([]));
+    }
+    let marker = "confirm";
+    for changed in [
+        format!("{} # [{marker}]\n", original.trim_end()),
+        original.replace(
+            "features = [\"LF-01\", \"LF-02\", \"LF-03\"]",
+            "features = ['LF-02','LF-55']",
+        ),
+    ] {
+        write_file(&product, &changed);
+        let report = tool_payload(&session.call(
+            "hachi_resolve_contract",
+            json!({"feature":"LF-02","target":"rust-backend"}),
+        ));
+        assert_eq!(report["conflicts"], json!([]));
+        let plan = tool_payload(&session.call(
+            "hachi_scaffold",
+            json!({"kind":"artifact","name":"Borrow","target":"rust-backend","feature":"LF-02"}),
+        ));
+        assert_eq!(plan["summary"]["create"], 6, "{}", plan["next_questions"]);
+    }
+    session.finish();
+}
+
+#[test]
+fn developer_identity_changes_invalidate_workflow_tokens() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let start = budgeted(&session.call(
+        "hachi_workflow_start",
+        json!({"workflow":"scaffold","scope":"repository","repo_dir":repo}),
+    ));
+    write_file(
+        &repo.join("config/developer.toml"),
+        "[developer]\nteam='Another Team'\n",
+    );
+    let status = workflow_event(&mut session, &start["token"], "status");
+    assert_eq!(status["error_code"], "STALE_CONTRACT", "{status}");
+    session.finish();
+}

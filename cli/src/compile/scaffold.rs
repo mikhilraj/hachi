@@ -363,6 +363,10 @@ abstract class ResolveLockedDependenciesSummary : BuildService<BuildServiceParam
     private var projects = 0
     private var configurations = 0
 
+    /**
+     * Returns: A running summary of the project count, configuration count and distinct
+     * external artifacts resolved across all projects processed so far.
+     */
     @Synchronized
     fun record(count: Int, files: Set<File>): String {
         projects++
@@ -547,7 +551,8 @@ fn sdk_class(example: &str, filename: &str, app: &Android, team: &str) -> Result
                 r#"private fun isTest(configuration: String): Boolean =
     configuration.startsWith("test") || configuration.startsWith("androidTest")"#,
                 r#"private fun isTest(configuration: String, android: Boolean): Boolean =
-    configuration.matches(Regex("test(Debug|Release)?(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor|CompileClasspath|RuntimeClasspath)")) ||
+    configuration.matches(Regex("test(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor|CompileClasspath|RuntimeClasspath)")) ||
+        (android && configuration.matches(Regex("test(Debug|Release)(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor|CompileClasspath|RuntimeClasspath)"))) ||
         (android && configuration.matches(Regex("androidTest(Debug|Release)?(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor|CompileClasspath|RuntimeClasspath)"))) ||
         (android && configuration.matches(Regex("(debug|release)(UnitTest|AndroidTest)(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor)")))"#,
             )
@@ -570,6 +575,9 @@ fn sdk_class(example: &str, filename: &str, app: &Android, team: &str) -> Result
                             coordinate == "org.jetbrains.kotlin:kotlin-klib-commonizer-embeddable"
                         "kotlinCompilerPluginClasspathMain", "kotlinCompilerPluginClasspathTest" ->
                             coordinate == "org.jetbrains.kotlin:kotlin-scripting-compiler-embeddable"
+                        "androidLintTool" -> android && coordinate == "com.android.tools.lint:lint-gradle"
+                        "unified-test-platform-gradle-work-action" -> android &&
+                            coordinate == "com.android.tools.utp:gradle-work-action"
                         "androidJacocoAnt" -> android && coordinate == "org.jacoco:org.jacoco.ant"
                         "androidJdkImage", "androidApis" -> android && dependency is FileCollectionDependency &&
                             dependency.files.files.singleOrNull()?.let { jar ->
@@ -586,7 +594,7 @@ fn sdk_class(example: &str, filename: &str, app: &Android, team: &str) -> Result
                     if (tool) return@mapNotNull null
                 }
                 when (dependency) {"#)
-            .replace("is ProjectDependency ->\n", "is ProjectDependency -> if (android && configuration.isCanBeResolved &&\n                        isTest(name, android) && dependency.path == project.path) null else\n");
+            .replace("is ProjectDependency ->\n", "is ProjectDependency -> if (android && configuration.isCanBeResolved &&\n                        !outgoing && ANDROID_TEST_CLASSPATH.matches(name) && dependency.path == project.path) null else\n");
     }
     source.push('\n');
     Ok(source)
@@ -672,14 +680,32 @@ impl<'a> BoolParser<'a> {
         }
     }
     fn parse_and(&mut self) -> Bool3 {
-        let mut value = self.parse_unary();
+        let mut value = self.parse_equality();
         loop {
             self.skip();
             if self.consume("&&") {
-                value = value.and(self.parse_unary());
+                value = value.and(self.parse_equality());
             } else {
                 return value;
             }
+        }
+    }
+    fn parse_equality(&mut self) -> Bool3 {
+        let mut value = self.parse_unary();
+        loop {
+            self.skip();
+            let equal = self.consume("==");
+            if !equal && !self.consume("!=") {
+                return value;
+            }
+            let rhs = self.parse_unary();
+            value = if matches!(value, Bool3::Unknown) || matches!(rhs, Bool3::Unknown) {
+                Bool3::Unknown
+            } else if (value == rhs) == equal {
+                Bool3::True
+            } else {
+                Bool3::False
+            };
         }
     }
     fn parse_unary(&mut self) -> Bool3 {
@@ -778,7 +804,7 @@ fn apply_call_expression(rest: &str, visible: &str) -> Option<Bool3> {
     let expression = if bytes.get(pos) == Some(&b'(') {
         let len = symbols::group_len(&rest[pos..])?;
         let args = &rest[pos + 1..pos + len - 1];
-        let trimmed = args.trim();
+        let trimmed = args.trim().trim_end_matches(',').trim_end();
         trimmed
             .strip_prefix("apply")
             .filter(|rest| rest.starts_with(|c: char| c.is_whitespace() || c == '='))
@@ -794,10 +820,7 @@ fn apply_call_expression(rest: &str, visible: &str) -> Option<Bool3> {
             .map_or(rest.len(), |offset| pos + offset);
         rest[pos..end].trim()
     };
-    match BoolParser::new(expression).parse() {
-        Bool3::False => Some(Bool3::False),
-        Bool3::True | Bool3::Unknown => Some(Bool3::True),
-    }
+    Some(BoolParser::new(expression).parse())
 }
 
 fn applies_plugin(script: &str, id: &str) -> Result<bool> {
@@ -814,29 +837,9 @@ fn normalized_code(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-fn is_control_head(head: &str) -> bool {
-    let head = normalized_code(head);
-    let starts = |keyword: &str| {
-        head.strip_prefix(keyword).is_some_and(|rest| {
-            rest.starts_with('(')
-                || rest.starts_with("if(")
-                || rest.is_empty()
-                || rest.starts_with('{')
-        })
-    };
-    starts("if")
-        || starts("else")
-        || starts("for")
-        || starts("while")
-        || starts("when")
-        || starts("catch")
-        || starts("synchronized")
-        || matches!(head.as_str(), "try" | "finally" | "do")
-}
-
 enum GradleEvent<'a> {
     Block { head: String, body: &'a str },
-    Statement(&'a str),
+    Statement(std::ops::Range<usize>),
 }
 
 fn pending_guard(seg: &str) -> bool {
@@ -918,7 +921,7 @@ fn gradle_events(code: &str) -> Vec<GradleEvent<'_>> {
             b';' if paren == 0 && bracket == 0 => {
                 let segment = code[segment_start..i].trim();
                 if !segment.is_empty() {
-                    events.push(GradleEvent::Statement(segment));
+                    events.push(GradleEvent::Statement(segment_start..i));
                 }
                 i += 1;
                 segment_start = i;
@@ -940,7 +943,7 @@ fn gradle_events(code: &str) -> Vec<GradleEvent<'_>> {
                     || next.starts_with("?.")
                     || next.starts_with("?:");
                 if !continues {
-                    events.push(GradleEvent::Statement(segment));
+                    events.push(GradleEvent::Statement(segment_start..i));
                     segment_start = i + 1;
                 }
                 i += 1;
@@ -951,7 +954,7 @@ fn gradle_events(code: &str) -> Vec<GradleEvent<'_>> {
     if segment_start < bytes.len() {
         let segment = code[segment_start..].trim();
         if !segment.is_empty() {
-            events.push(GradleEvent::Statement(segment));
+            events.push(GradleEvent::Statement(segment_start..code.len()));
         }
     }
     events
@@ -969,77 +972,34 @@ fn gradle_blocks<'a>(code: &'a str, name: &str) -> impl Iterator<Item = &'a str>
         })
 }
 
-static LOCK_CALL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(activate|deactivate)DependencyLocking\s*\(").unwrap());
-static LOCK_MODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bLockMode\.([A-Z][A-Za-z0-9_]*)").unwrap());
+static DISABLE_LOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bdeactivateDependencyLocking\s*\(").unwrap());
 
-fn classpath_locking(body: &str, activated: &mut bool) {
-    for event in gradle_events(body) {
+// Descend only through unconditional DSL receivers. A reference to
+// LockMode.STRICT in another call does not set the property.
+fn locking_statements(code: &str, prefix: &str, activated: &mut bool, strict: &mut bool) {
+    for event in gradle_events(code) {
         match event {
-            GradleEvent::Block { head, .. } if is_control_head(&head) => {}
-            GradleEvent::Block { head, body }
-                if head == "resolutionStrategy" || head.ends_with(".resolutionStrategy") =>
-            {
-                classpath_locking(body, activated);
-            }
-            GradleEvent::Block { .. } => {}
-            GradleEvent::Statement(statement) => {
-                let normalized = normalized_code(statement);
-                if is_control_head(&normalized) {
-                    continue;
-                }
-                for capture in LOCK_CALL.captures_iter(statement) {
-                    *activated = &capture[1] == "activate";
+            GradleEvent::Block { head, body } => {
+                let receiver = format!("{prefix}{head}.");
+                if matches!(
+                    receiver.as_str(),
+                    "configurations.classpath."
+                        | "configurations.classpath.resolutionStrategy."
+                        | "dependencyLocking."
+                ) {
+                    locking_statements(body, &receiver, activated, strict);
                 }
             }
-        }
-    }
-}
-
-fn lock_mode(body: &str, strict: &mut bool) {
-    for event in gradle_events(body) {
-        match event {
-            GradleEvent::Block { head, .. } if is_control_head(&head) => {}
-            GradleEvent::Block { body, .. } => lock_mode(body, strict),
-            GradleEvent::Statement(statement) => {
-                let normalized = normalized_code(statement);
-                if is_control_head(&normalized) {
-                    continue;
-                }
-                for capture in LOCK_MODE.captures_iter(statement) {
-                    *strict = &capture[1] == "STRICT";
-                }
-            }
-        }
-    }
-}
-
-fn buildscript_locking(body: &str, activated: &mut bool, strict: &mut bool) {
-    for event in gradle_events(body) {
-        match event {
-            GradleEvent::Block { head, .. } if is_control_head(&head) => {}
-            GradleEvent::Block { head, body } if head == "configurations.classpath" => {
-                classpath_locking(body, activated);
-            }
-            GradleEvent::Block { head, body } if head == "dependencyLocking" => {
-                lock_mode(body, strict);
-            }
-            GradleEvent::Block { .. } => {}
-            GradleEvent::Statement(statement) => {
-                let normalized = normalized_code(statement);
-                if is_control_head(&normalized) {
-                    continue;
-                }
-                if normalized.contains("configurations.classpath") {
-                    for capture in LOCK_CALL.captures_iter(statement) {
-                        *activated = &capture[1] == "activate";
-                    }
-                }
-                if normalized.contains("dependencyLocking") || normalized.contains("lockMode") {
-                    for capture in LOCK_MODE.captures_iter(statement) {
-                        *strict = &capture[1] == "STRICT";
-                    }
+            GradleEvent::Statement(range) => {
+                let statement = format!("{prefix}{}", normalized_code(&code[range]));
+                *activated |= statement
+                    == "configurations.classpath.resolutionStrategy.activateDependencyLocking()";
+                if let Some(setter) = statement.strip_prefix("dependencyLocking.lockMode") {
+                    *strict = matches!(
+                        setter,
+                        ".set(LockMode.STRICT)" | ".set(LockMode.STRICT,)" | "=LockMode.STRICT"
+                    );
                 }
             }
         }
@@ -1049,12 +1009,13 @@ fn buildscript_locking(body: &str, activated: &mut bool, strict: &mut bool) {
 fn script_locking(code: &str) -> bool {
     let mut activated = false;
     let mut strict = false;
-    for event in gradle_events(code) {
-        if let GradleEvent::Block { head, body } = event
-            && head == "buildscript"
-        {
-            buildscript_locking(body, &mut activated, &mut strict);
+    for body in gradle_blocks(code, "buildscript") {
+        // A callback or condition can undo a direct activation. Require
+        // reconciliation when we cannot prove the classpath stays locked.
+        if DISABLE_LOCK.is_match(body) {
+            return false;
         }
+        locking_statements(body, "", &mut activated, &mut strict);
     }
     activated && strict
 }
@@ -1476,14 +1437,20 @@ impl Compiler {
             if old.as_ref().is_some_and(|text| {
                 let lines: Vec<_> = text
                     .lines()
-                    .map(str::trim)
                     .filter(|line| !line.is_empty() && !line.starts_with('#'))
                     .collect();
                 let invalid = lines.iter().any(|line| {
-                    line.split_once('=').is_none_or(|(_, names)| {
-                        names
-                            .split(',')
-                            .any(|name| name.is_empty() || name.chars().any(char::is_whitespace))
+                    line.split_once('=').is_none_or(|(key, names)| {
+                        let valid_key = key == "empty"
+                            || (key.split(':').count() == 3
+                                && key.split(':').all(|part| {
+                                    !part.is_empty() && !part.contains(char::is_whitespace)
+                                }));
+                        !valid_key
+                            || names.contains('=')
+                            || names.split(',').any(|name| {
+                                name.is_empty() || name.chars().any(char::is_whitespace)
+                            })
                     })
                 });
                 let has_classpath = lines
@@ -1716,32 +1683,28 @@ impl Compiler {
             feature
         };
         self.plan.scope = json!({"kind":scope,"target":target,"name":name,"feature":(!feature.is_empty()).then_some(feature)});
-        if self.graph.scope.invalid_modules
-            || self.graph.scope.modules.iter().any(|m| {
-                (m.invalid_features
-                    || (m.pending_identity || m.invalid_phase || m.invalid_layers)
-                        && (feature.is_empty() || m.features.iter().any(|id| id == feature)))
-                    && (targets.contains(&m.target) || target == ARBITER)
+        let graph = self.graph.clone();
+        let modules: Vec<_> = graph
+            .scope
+            .modules
+            .iter()
+            .filter(|m| {
+                (targets.contains(&m.target) || target == ARBITER)
                     && (kind != "module" || m.name == name)
+                    && (m.invalid_features
+                        || feature.is_empty()
+                        || m.features.iter().any(|id| id == feature))
             })
-        {
-            self.plan.issue(
-                "feature_scope",
-                PRODUCT,
-                "Confirm module name, target, phase (1 or 2), layers and nonempty feature membership",
-            );
-            return self.plan.finish();
-        }
+            .collect();
+        self.check_modules(&modules);
         if let Some(doc) = &lock {
-            let modules: Vec<_> = self.graph.scope.modules.iter().collect();
             features.check_decisions(doc, feature, &modules, &mut self.plan);
-            if !self.plan.next_questions.is_empty() {
-                return self.plan.finish();
-            }
+        }
+        if !self.plan.next_questions.is_empty() {
+            return self.plan.finish();
         }
         // Shared contracts have no module of their own. Apply the same
         // phase gate before dispatching to any target, including the arbiter.
-        let graph = self.graph.clone();
         let mut contributors = graph
             .scope
             .modules
@@ -1978,8 +1941,29 @@ impl Compiler {
                                 return Err(invalid("expected a single Rust artifact"));
                             };
                             let project_root = format!("{prefix}{root}/{project}");
-                            let mut parent = format!("{project_root}/src");
-                            let mut dest = format!("{parent}/lib.rs");
+                            let manifest_path = format!("{project_root}/Cargo.toml");
+                            let existing = self.existing(&manifest_path)?;
+                            let manifest_doc = existing
+                                .as_deref()
+                                .map(|text| parse(text, &manifest_path))
+                                .transpose()?;
+                            let library = manifest_doc
+                                .as_ref()
+                                .and_then(|doc| doc.get("lib"))
+                                .and_then(|lib| lib.get("path"));
+                            let lib_path = library.map_or(Some("src/lib.rs".to_owned()), |v| {
+                                v.as_str().and_then(|s| path(s).ok())
+                            });
+                            let Some(lib_path) = lib_path.filter(|p| p.ends_with(".rs")) else {
+                                self.plan.issue(
+                                    "conflicting_module",
+                                    &manifest_path,
+                                    "Choose a crate-relative Rust library path",
+                                );
+                                continue 'layers;
+                            };
+                            let mut dest = format!("{project_root}/{lib_path}");
+                            let mut parent = dest.rsplit_once('/').unwrap().0.to_owned();
                             let mut indexes = vec![];
                             let mut components =
                                 tail.split('/').chain(file.strip_suffix(".rs")).peekable();
@@ -2017,13 +2001,24 @@ impl Compiler {
                                 } else {
                                     nested
                                 };
+                                if indexes
+                                    .iter()
+                                    .any(|(index, _, _)| case_fold(index) == case_fold(&dest))
+                                {
+                                    self.plan.issue(
+                                        "conflicting_module",
+                                        &dest,
+                                        "Choose distinct library and module paths",
+                                    );
+                                    continue 'layers;
+                                }
                             }
                             for (dest, old, content) in indexes {
                                 self.propose(&dest, &t, old.as_deref(), content, sources.clone())?;
                             }
                             members.insert(project.into());
                             self.seed(
-                                &format!("{project_root}/Cargo.toml"),
+                                &manifest_path,
                                 &t,
                                 manifest(&format!("{module}-{layer}")),
                                 &sources,
@@ -2095,78 +2090,20 @@ impl Compiler {
 
 fn active_settings_lines(content: &str) -> Result<BTreeSet<String>> {
     let visible = symbols::without_comments(content, "kotlin")?;
-    let bytes = visible.as_bytes();
-    let mut out = bytes.to_vec();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
-            let triple =
-                quote == b'"' && bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"');
-            i += if triple { 3 } else { 1 };
-            while i < bytes.len() {
-                if triple && visible[i..].starts_with("\"\"\"") {
-                    i += 3;
-                    break;
-                }
-                if !triple && bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            if &visible[start..i] == "if" {
-                let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if bytes.get(j) == Some(&b'(')
-                    && let Some(len) = symbols::group_len(&visible[j..])
-                {
-                    let condition = visible[j + 1..j + len - 1].trim();
-                    if condition == "false" {
-                        let mut k = j + len;
-                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                            k += 1;
-                        }
-                        let end = if bytes.get(k) == Some(&b'{') {
-                            symbols::group_len(&visible[k..]).map_or(bytes.len(), |l| k + l)
-                        } else {
-                            visible[k..]
-                                .find(['\n', ';'])
-                                .map_or(bytes.len(), |offset| k + offset)
-                        };
-                        for b in &mut out[k..end] {
-                            if *b != b'\n' && *b != b'\r' {
-                                *b = b' ';
-                            }
-                        }
-                        i = end;
-                        continue;
-                    }
-                    i = j + len;
-                    continue;
-                }
-            }
-            continue;
-        }
-        i += 1;
-    }
-    Ok(String::from_utf8(out)
-        .map_err(|_| invalid("invalid settings text"))?
-        .lines()
-        .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty())
+    let code = symbols::settings_code(content)?;
+    // Only unconditional top-level calls establish membership. Recover their
+    // literal arguments from the offset-preserving, comment-free source.
+    Ok(gradle_events(&code)
+        .into_iter()
+        .filter_map(|event| {
+            let GradleEvent::Statement(statement) = event else {
+                return None;
+            };
+            code[statement.clone()]
+                .trim_start()
+                .starts_with("include")
+                .then(|| visible[statement].trim().to_owned())
+        })
         .collect())
 }
 
@@ -2267,6 +2204,36 @@ pub mod models;"#;
             .unwrap();
             assert!(active_app_owner(&rules, "loans", "LF-02"));
             assert!(!active_app_owner(&rules, "loans", "LF-0"));
+        }
+    }
+
+    #[test]
+    fn settings_strings_do_not_absorb_adjacent_includes() {
+        let text = "val name = \"Résumé\"\ninclude(\":one\")\nval greeting = \"\"\"café\ninclude(\":hidden\")\n\"\"\"\ninclude(\":two\")\n";
+        let actual = active_settings_lines(text).unwrap();
+        assert_eq!(
+            actual,
+            BTreeSet::from(["include(\":one\")".into(), "include(\":two\")".into()])
+        );
+    }
+
+    #[test]
+    fn locking_requires_a_setter_and_no_classpath_deactivation() {
+        assert!(script_locking(CLASSPATH_LOCK));
+        assert!(!script_locking(
+            &CLASSPATH_LOCK.replace("lockMode.set", "println")
+        ));
+        for statement in [
+            r#"configurations.named("classpath") { resolutionStrategy.deactivateDependencyLocking() }"#,
+            "configurations.all { resolutionStrategy.deactivateDependencyLocking() }",
+            r#"configurations.getByName("classpath").resolutionStrategy.deactivateDependencyLocking()"#,
+            "if (true) { configurations.classpath { resolutionStrategy.deactivateDependencyLocking() } }",
+        ] {
+            let code = format!("{CLASSPATH_LOCK}\nbuildscript {{ {statement} }}");
+            assert!(
+                !script_locking(&symbols::mask(&code, "kotlin").unwrap()),
+                "{statement}"
+            );
         }
     }
 }
