@@ -47,6 +47,106 @@ class ProductConfigurationTests(unittest.TestCase):
             path.write_text(text, encoding="utf-8")
         return check_config.Context(app, stack_root=stack)
 
+    def test_indented_and_detached_decision_rows_are_not_evidence(self):
+        row = "| P-" + "9 | x | x | x | confirm-later |\n"
+        for indent in ("    ", "\t", ""):
+            ctx = self.fixture({"product/DECISIONS.md": "| ID | Answer |\n|---|---|\n\n" + indent + row})
+            self.assertEqual(check_config.ledger_rows(ctx, "product/DECISIONS.md"), {})
+
+    def test_stack_history_allows_row_groups_but_not_code(self):
+        path = "_blueprints/DECISIONS.md"
+        ctx = self.fixture({path: "| ID | Answer |\n|---|---|\n| L-01 | a |\n\n"
+                                   "| L-03 | b |\n\n    | L-05 | example |\n"})
+        self.assertEqual(set(check_config.ledger_rows(ctx, path)), {"L-01", "L-03"})
+
+    def test_connected_citation_belongs_to_the_first_marker(self):
+        marker = "confirm"
+        line = f"[{marker} L-125] and L-126 followed by [{marker}]"
+        self.assertEqual([check_config.marker_citations(line, m)
+                          for m in check_config.CONFIRM_MARKER.finditer(line)], [["L-125", "L-126"], []])
+
+    def test_aligned_compliance_table_and_indented_example(self):
+        lines = ["Rule ID | File", ":--|--:", "unknown | bad.toml"]
+        self.assertEqual(list(check_config.rule_tables("\n".join(lines))), [(3, ["unknown", "bad.toml"])])
+        self.assertEqual(list(check_config.rule_tables("\n".join("    " + line for line in lines))), [])
+
+    def test_array_items_do_not_start_tables(self):
+        ctx = self.literal_context(check_config.MODEL_OPACITY_FILE,
+                                   '[client]\nitems = [ # ]\n["grep_patterns"]\n]\nname = "BlueRiver"')
+        failure, = check_config.check_literal_names(ctx).failures
+        self.assertIn(":5:", failure)
+
+    def test_unreadable_literal_source(self):
+        name = "rust-sdk/note.md"
+        ctx = self.literal_context(name, "")
+        ctx.path(name).write_bytes(b"BlueRiver\xff")
+        failure, = check_config.check_literal_names(ctx).failures
+        self.assertIn(name, failure)
+        self.assertIn("UTF-8", failure)
+
+    def test_mirror_prefix_only_normalized_inside_reference(self):
+        text = 'row = { notes = "own/x", comment_structure_ref = "own/x", more = "own/x" }'
+        lines, wrong = check_config.normalise_refs(text, "own/", "other/")
+        self.assertEqual(lines, [text.replace('ref = "own/', 'ref = "comment-structures/')])
+        self.assertFalse(wrong)
+
+    def test_safety_scope_boundaries(self):
+        table = {"binds": ["one"], "excludes": {"c-lib": "L-01"}}
+        for scope, suffix in (("redaction", "-preview"), ("rule:scope.host", "s")):
+            result = check_config.Result("scopes")
+            known = ({"L-01": "c-lib exempt from " + scope + suffix}, {}, {}, re.compile(r"(?!)"))
+            check_config.check_pair(result, "example", table, ["one", "c-lib"], known, [scope], True)
+            self.assertTrue(any("safety-critical" in f for f in result.failures))
+
+    def test_scan_roots_requires_a_table(self):
+        ctx = library_context()
+        path = ctx.path(check_config.MODEL_OPACITY_FILE)
+        ctx.toml[path] = dict(ctx.toml[path], scan_roots=True)
+        self.assertTrue(any("scan_roots" in f for f in check_config.check_scopes(ctx).failures))
+
+    def test_bookkeeping_paths_and_non_target_vocabulary(self):
+        files = {top + "/.meta.json": '"BlueRiver"' for top in ("_blueprints", "templates", "repo-scripts")}
+        ctx = self.fixture({**files, check_config.VOCABULARY_FILE:
+                            '[words]\nlist = ["BlueRiver"]\n[patterns]\nlist = []\n',
+                            "rust-backend/.meta.json": '"product/absent.toml"',
+                            "rust-backend/design-rules/test.toml": ""})
+        failures = check_config.check_product_words(ctx).failures
+        for path in files:
+            self.assertTrue(any(path in f for f in failures), failures)
+        result = check_config.Result("manifest")
+        self.assertEqual(check_config.prose_product_paths(ctx, result)[0], 1)
+        self.assertIn("absent.toml", result.failures[0])
+
+    def test_all_implementing_targets_require_current_owners(self):
+        ctx = library_context()
+        owners = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]["features"][0]["owners"]
+        for key in ("rust_sdk", "kotlin_sdk", "kotlin_app"):
+            name = owners.pop(key)
+            self.assertIn("owners." + key, check_config.check_manifest(ctx).failures[0])
+            owners[key] = name
+        module = next(m for m in check_config.manifest_rows(ctx)
+                      if m["target"] == "rust-backend" and m["name"] == owners["backend"])
+        module["phase"] = 2
+        self.assertIn("owners.backend", check_config.check_manifest(ctx).failures[0])
+
+    def test_required_keys_need_data_paths_and_a_table(self):
+        ctx = library_context()
+        path = ctx.path(check_config.MODEL_OPACITY_FILE)
+        for value, word in ((True, "table"), ({"required_x": ["key"]}, "required_x")):
+            ctx.toml[path] = dict(ctx.toml[path], data=value)
+            self.assertTrue(any(word in f for f in check_config.check_data_refs(ctx).failures))
+
+    def test_todo_deduplicates_numeric_colons_in_filename(self):
+        name = "config/a:42:b.ini"
+        ctx = self.fixture({name: "[fill] value", "templates/" + name: "",
+                            check_config.ONBOARDING_FILE: '[[steps]]\nstep = 1\ntitle = "Settings"\nwhy = "Set"\n'
+                            f'files = ["{name}"]\nneeds_targets = []\nafter = []\n'})
+        output = io.StringIO()
+        with mock.patch.object(check_config, "CHECKS", (check_config.check_fill_markers,)), redirect_stdout(output):
+            check_config.todo_report(ctx)
+        self.assertNotIn("fill-markers: " + name, output.getvalue())
+        self.assertIn(name, output.getvalue())
+
     def test_fenced_decisions_do_not_supply_rows_or_confirmations(self):
         marker = "confirm"
         rid = "P-" + "99"
@@ -118,7 +218,7 @@ class ProductConfigurationTests(unittest.TestCase):
         ctx = library_context()
         ctx.citation_files = []  # Only the product answers are at issue here.
         words = ctx.toml[ctx.path(check_config.PROVIDERS_FILE)]["grep_patterns"]
-        for values in (["UnusedCloud"], [" northbook "], ["northbook", 1]):
+        for values in ([], "northbook", {}, ["UnusedCloud"], [" northbook "], ["northbook", 1]):
             words["provider_words"] = values
             for check in (check_config.check_literal_names, check_config.check_data_refs):
                 with self.subTest(values=values, check=check.__name__):
@@ -1102,6 +1202,14 @@ class ContractInventoryTests(unittest.TestCase):
     def test_routes_outside_presentation_inventory_require_tables(self):
         self.contract("wire-routes")["paths"]["PATH_APPROVALS"] = "/api/v1/approvals"
         self.assert_problem("wire-routes.toml", "PATH_APPROVALS")
+
+    def test_route_shapes_and_method_tokens(self):
+        route = self.contract("wire-routes")["paths"]["PATH_LOANS"]
+        route.update(method="GET", path="/api/v1/plans/{id}")
+        self.assert_problem("duplicates", "plans")
+        for method, path in (("GET POST", "/api/v1/loans"), ("GET", "/health")):
+            route.update(method=method, path=path)
+            self.assert_problem("PATH_LOANS", "method and path")
 
     def test_client_routes_cannot_redefine_stack_paths(self):
         paths = self.contract("wire-routes")["paths"]

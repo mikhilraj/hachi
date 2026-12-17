@@ -338,34 +338,29 @@ def add_binds(lines, found, scope, ids, relative):
         match = re.match(r"^(\s*)binds\s*=\s*\[", line)
         if not match:
             continue
-        if "]" in line[match.end():]:
-            position = line.rfind("]")
-            before, after = line[:position].rstrip(), line[position:]
-            separator = "" if before.endswith("[") else ", "
-            quoted = ", ".join('"%s"' % target for target in ids)
-            return [(number, [before + separator + quoted + after], "replace")]
-        closing = None
-        for later in range(number + 1, section["end"]):
-            if lines[later].lstrip().startswith("]"):
-                closing = later
-                break
-        if closing is None:
-            raise SystemExit("%s: [%s] binds has no closing ]" % (relative, scope))
-        edits = []
-        previous = closing - 1
-        while previous > number and not lines[previous].strip():
-            previous -= 1
-        if previous > number:
-            code, marker, comment = lines[previous].partition("#")
-            if not code.rstrip().endswith(","):
-                if marker:
-                    edits.append((previous, [code.rstrip() + ", " + marker + comment], "replace"))
-                else:
-                    edits.append((previous, [lines[previous].rstrip("\n") + ",\n"], "replace"))
-        indent_match = re.match(r"^(\s*)", lines[previous]) if previous > number else None
-        indent = indent_match.group(1) if indent_match else "  "
-        edits.append((closing, [indent + '"%s",\n' % target for target in ids], "insert"))
-        return edits
+        # A binds array contains only target ids. Find its closing delimiter
+        # outside comments and append after the last value, preserving comments.
+        last = number
+        for closing in range(number, section["end"]):
+            code = lines[closing].partition("#")[0]
+            position = code.find("]", match.end() if closing == number else 0)
+            if position < 0:
+                if code.strip():
+                    last = closing
+                continue
+            before = code[:position].rstrip()
+            edits = []
+            if closing == number or before:
+                separator = "" if before.endswith("[") else " " if before.endswith(",") else ", "
+                quoted = ", ".join('"%s"' % target for target in ids)
+                return [(closing, [before + separator + quoted + lines[closing][position:]], "replace")]
+            previous = lines[last].partition("#")[0].rstrip()
+            if not previous.endswith(("[", ",")):
+                edits.append((last, [previous + "," + lines[last][len(previous):]], "replace"))
+            indent = re.match(r"^\s*", lines[last])[0] if last > number else match[1] + "  "
+            edits.append((closing, [indent + '"%s",\n' % target for target in ids], "insert"))
+            return edits
+        raise SystemExit("%s: [%s] binds has no closing ]" % (relative, scope))
     raise SystemExit("%s: no binds in [%s]" % (relative, scope))
 
 
@@ -519,7 +514,7 @@ def main():
     validate(VERDICTS, parsed, known, critical)
 
     changed = 0
-    edited = 0
+    pending = {}
     for path in files:
         relative = relative_of[path]
         lines = texts[path].splitlines(keepends=True)
@@ -546,25 +541,27 @@ def main():
             if args.dry_run:
                 for line in replacement:
                     print("%s:%d: %s" % (relative, number + 1, line.strip()))
-            elif mode == "insert":
+            if mode == "insert":
                 lines[number:number] = replacement
             else:
                 lines[number:number + 1] = replacement
             changed += 1
         if edits:
-            edited += 1
-        if not args.dry_run:
             new_text = "".join(lines)
             try:
                 tomllib.loads(new_text)
             except tomllib.TOMLDecodeError as error:
                 raise SystemExit("%s: edit produced invalid TOML: %s" % (relative, error))
+            pending[path] = new_text
+
+    if not args.dry_run:
+        for path, new_text in pending.items():
             path.write_text(new_text, encoding="utf-8")
 
     cells = sum(len(entries) for entries in VERDICTS.values())
     mode = "would make" if args.dry_run else "made"
     print("%s: %d verdict cells, %s %d edits in %d files"
-          % (HERE.name, cells, mode, changed, edited))
+          % (HERE.name, cells, mode, changed, len(pending)))
     return 0
 
 

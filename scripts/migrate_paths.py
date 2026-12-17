@@ -185,7 +185,7 @@ def patterns():
         # Folder rows match prefixes. A file row ends before punctuation or
         # whitespace, never partway through a longer name or another extension.
         end = "" if old.endswith("/") else FILE_END
-        expression = re.compile((BOUNDARY if bare else "") + re.escape(old) + end)
+        expression = re.compile(BOUNDARY + re.escape(old) + end)
         compiled.append((expression, old, new, bare))
     return compiled
 
@@ -195,7 +195,7 @@ def rewrite_line(line, compiled, allow_bare=True):
     if not any(token in line for token in PREFILTERS):
         return line, 0, []
     for index, preserved in enumerate(PRESERVED):
-        line = line.replace(preserved, SENTINEL % index)
+        line = re.sub(BOUNDARY + re.escape(preserved) + FILE_END, SENTINEL % index, line)
     total = 0
     pairs = []
     for expression, old, new, bare in compiled:

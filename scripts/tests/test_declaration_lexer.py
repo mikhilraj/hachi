@@ -5036,7 +5036,7 @@ class Good implements Spec {
                 findings, _ = self.scan_targets(lang, "source", (), (code,), "")
                 self.assertEqual(findings, [])
 
-    def scan_targets(self, lang, sdk, apps, sdk_examples, app_example, allow="", inventory="", key="example"):
+    def scan_targets(self, lang, sdk, apps, sdk_examples, app_example, allow="", inventory="", key="example", files=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
@@ -5052,6 +5052,8 @@ class Good implements Spec {
             write("_cross_target/design-rules/dependencies.toml", "[dependency_flow.edges]\n"
                   + "".join(f'{target} = ["{sdk}"]\n' for target in apps))
             write(check_config.DECLARATIONS_ALLOW_FILE, allow)
+            for relative, content in (files or {}).items():
+                write(relative, content)
             if inventory:
                 write(check_config.DECLARATIONS_STACK_DATA_ROOT + "/product/contracts/contract-inventory.toml",
                       inventory)
@@ -5092,6 +5094,87 @@ class Base { func read() {} }""",
                 self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings],
                                       [("K2", name, "Bad conforms to Reader") for name in ("size", "read")])
 
+    def test_nested_owners_keep_the_full_lexical_path(self):
+        for lang, method in (("kotlin", "fun"), ("swift", "func")):
+            code = f"""class One {{ class Box {{ class A {{}}; class Item {{ {method} read() {{}} }} }} }}
+class Two {{
+    class Box {{ class B {{}}; class Item {{ {method} write() {{}} }} }}
+    {method} use(a: Box.A, b: Box.B) {{}}
+}}
+{method} access(x: Two.Box.Item) {{ x.read(); x.write() }}"""
+            findings, stats = self.scan_targets(lang, "source", (), (code,), "")
+            self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "Two.Box.A"), ("K3", "read")])
+            self.assertEqual(stats["k3_member_checked"], 2)
+
+    def test_nested_aliases_and_multiline_type_positions(self):
+        for lang, contract, method in (("swift", "protocol", "func"), ("kotlin", "interface", "fun")):
+            code = f"""class Box {{ {contract} Reader {{ {method} read() }} }}
+typealias Alias = Box.Reader
+typealias Other = Box.Missing
+{contract} Scope {{}}
+class Bad: Scope, Alias, AbsentType {{}}
+{method} use(x:
+  MissingType) {{}}"""
+            findings, stats = self.scan_targets(lang, "source", (), (code,), "")
+            self.assertEqual(stats["k2_checked"], 1)
+            self.assertCountEqual([(f["kind"], f["name"]) for f in findings],
+                                  [("K1", "Box.Missing"), ("K1", "AbsentType"), ("K1", "MissingType"), ("K2", "Bad")])
+
+    def test_kotlin_import_aliases_and_escaped_properties(self):
+        definitions = "class Box { class Item {} }\ninterface Reader { val \u0060size\u0060: Int }"
+        code = """import fixtures.Box as Crate
+import fixtures.Reader as ReaderAlias
+class Bad: ReaderAlias {}
+fun use(x: Crate.Item, y: Crate.Absent) {}"""
+        findings, stats = self.scan_targets("kotlin", "source", (), (definitions, code), "")
+        self.assertEqual(stats["k2_checked"], 1)
+        self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K1", "Box.Absent"), ("K2", "Bad")])
+
+    def test_swift_enum_cases_and_nested_metatypes(self):
+        code = """enum Box { case One, Two
+struct Good {} }
+let value: Box.Good.Type = Box.Good.self
+use(x: Box.One, y: Box.Two)"""
+        findings, _ = self.scan_targets("swift", "source", (), (code,), "")
+        self.assertEqual(findings, [])
+
+    def test_qualified_constructor_labels(self):
+        for lang, code in (("swift", "struct Box { struct Good { let alpha: Int } }\nBox.Good(bad: 1)"),
+                           ("kotlin", "class Box { class Good(val alpha: Int) }\nBox.Good(bad = 1)")):
+            findings, _ = self.scan_targets(lang, "source", (), (code,), "")
+            self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K3", "bad")])
+
+    def test_excerpt_members_match_structured_methods_and_exported_operations(self):
+        files = {"rust-sdk/design-rules/presentation/exports.toml": '[returns]\nclose_file = "none"\n',
+                 "kotlin-sdk/code-structures/kotlin/handler.toml":
+                     'example = "// excerpt\\nclass Handler { ... }"\n[[methods.common]]\nname = "handle"\n'}
+        code = """interface Core {
+    // ... one per rust-sdk export ...
+    fun start()
+}
+fun use(core: Core, handler: Handler) {
+    core.closeFile(); core.notExported()
+    handler.handle(); handler.missing()
+}"""
+        findings, stats = self.scan_targets("kotlin", "rust-sdk", ("kotlin-sdk",), (), code, files=files)
+        self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K3", "notExported"), ("K3", "missing")])
+        self.assertEqual(stats["k3_member_checked"], 4)
+
+    def test_excerpt_skips_conformance_only(self):
+        code = """// excerpt
+protocol Reader { func read() }
+struct Record: Reader { let code: Int }
+let item: Record = Record(wrong: 0)
+item.absent"""
+        findings, _ = self.scan_targets("swift", "source", (), (code,), "")
+        self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K3", "wrong"), ("K3", "absent")])
+
+    def test_python_escaped_and_physical_newlines_in_annotations(self):
+        code = 'field: """tuple[\\n\\\n    MissingType,\\\n    MissingType]"""'
+        content = "code = " + "'" * 3 + "\n" + code + "\n" + "'" * 3
+        findings, _ = self.scan_targets("python", "source", (), (content,), "", key=None)
+        self.assertEqual([(f["name"], f["line"]) for f in findings], [("MissingType", 3), ("MissingType", 4)])
+
     def test_unqualified_receiver_prefers_its_enclosing_type(self):
         for lang, method, param in (("swift", "func", "_ w"), ("kotlin", "fun", "w")):
             code = f"""class One {{ class Widget {{ {method} read() {{}} }} }}
@@ -5102,6 +5185,19 @@ class Two {{
             findings, stats = self.scan_targets(lang, "source", (), (code,), "")
             self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K3", "read")])
             self.assertEqual(stats["k3_member_checked"], 2)
+
+    def test_nested_variant_keeps_its_parameterized_owner(self):
+        code = """sealed interface {Screen}UiEffect {
+    data class OpenLoan(val loanId: Int) : {Screen}UiEffect
+}
+fun use(effect: {Screen}UiEffect) {
+    when (effect) {
+        is {Screen}UiEffect.OpenLoan -> { effect.loanId; effect.other }
+    }
+}"""
+        findings, stats = self.scan_targets("kotlin", "source", (), (code,), "", key="body")
+        self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K3", "other")])
+        self.assertEqual(stats["k3_member_checked"], 2)
 
     def test_excerpt_nested_receivers_still_check_members(self):
         code = """// excerpt
@@ -5143,7 +5239,7 @@ class Bad: Box.Reader {{ {method} other() {{}} }}"""
             self.assertEqual(stats["k2_checked"], 1)
 
     def test_swift_split_static_modifier_cannot_implement_instance_method(self):
-        for modifier in ("static", "class"):
+        for modifier in ("static", "class", "static\npublic"):
             code = "protocol Reader { func read() }\nclass Bad: Reader { " + modifier + "\nfunc read() {} }"
             findings, _ = self.scan_targets("swift", "source", (), (code,), "")
             self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K2", "read")])
@@ -6042,6 +6138,49 @@ class RepositoryScriptTests(unittest.TestCase):
         self.check_script("check_boundaries.sh", 0)
         self.write_files({path: 'let folder = "../sdk/crates"'})
         self.check_script("check_boundaries.sh", 1)
+
+    def test_module_declarations_across_physical_lines(self):
+        self.write_files({"sdk/src/mod.rs": "pub mod\nchild;\npub (crate) mod one;\n",
+                          "pkg/__init__.py": "from . import a; from . import b\rfrom .import first\r"})
+        self.check_script("check_module_files.sh", 0)
+        self.write_files({"pkg/__init__.py": "import os\rprint(1)\r"})
+        self.assertIn("pkg/__init__.py:2: print(1)", self.check_script("check_module_files.sh", 1))
+
+    def test_uniffi_banner_in_a_literal_is_handwritten(self):
+        self.write_project_identity()
+        banner = 'val note = "// This file was autogenerated by some hot garbage in the \u0060uniffi\u0060 crate. Acme"'
+        path = "android/sdk/shared/ffi/infrastructure/src/main/kotlin/Bindings.kt"
+        self.write_files({path: banner + "\nclass First\nclass Second\n"})
+        self.assertIn(path, self.check_script("check_module_files.sh", 1)[0])
+        self.assertIn(path, self.check_script("rename.sh", 1, "--check")[0])
+
+    def test_display_prefix_inside_derived_identifiers(self):
+        self.write_files({".code-generation-config/config/project.toml":
+                          'name="acmeapp"\ndisplay_name="Acme"\nenv_prefix="ACMEAPP"\nc_prefix="acmeapp"\n',
+                          "docs/names.md": "acmeapp-core\nACMEAPP_API_KEY\nAcmeappCore\n"})
+        self.check_script("rename.sh", 0, "--check")
+        self.write_files({"docs/names.md": "acmeapp-core Acme"})
+        self.check_script("rename.sh", 1, "--check")
+
+    def test_masking_a_window_label_does_not_join_identifiers(self):
+        self.write_project_identity("Acme Reader")
+        self.write_files({"desktop/src/window.rs": 'acme.title("Acme Reader").desktop()'})
+        self.check_script("rename.sh", 1, "--check")
+
+    def test_base_url_contains_a_derived_identifier(self):
+        self.write_project_identity()
+        with (self.root / ".code-generation-config/config/project.toml").open("a", encoding="utf-8") as config:
+            config.write('base_url_production = "https://acme-core.example.org"\n')
+        self.write_files({"docs/connect.md": "Connect to https://acme-core.example.org"})
+        self.check_script("rename.sh", 1, "--check")
+
+    def test_appx_display_and_derived_attributes_on_one_line(self):
+        self.write_project_identity("Acme Reader")
+        path = "desktop/AppxManifest.xml"
+        self.write_files({path: '<Task TaskId="acme-desktop-startup" DisplayName="Acme Reader"/>'})
+        self.check_script("rename.sh", 0, "--check")
+        self.write_files({path: '<Task TaskId="acme" DisplayName="Acme Reader"/>'})
+        self.check_script("rename.sh", 1, "--check")
 
     def test_rust_module_attribute_after_semicolon(self):
         self.write_files({"sdk/src/mod.rs": "mod x; #[cfg(test)] mod tests;"})

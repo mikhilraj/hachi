@@ -111,14 +111,14 @@ const TARGETS = {targets_json};
 document.getElementById('meta').textContent = FILES.length + ' files · ' + TARGETS.length + ' targets';
 
 function buildTree(list) {{
-  const root = {{}};
+  const root = Object.create(null);
   for (const p of list) {{
     const parts = p.split('/');
     let node = root;
     for (let i = 0; i < parts.length; i++) {{
       const k = parts[i];
       if (i === parts.length - 1) node[k] = node[k] || null;
-      else {{ node[k] = node[k] || {{}}; node = node[k]; }}
+      else {{ node[k] = node[k] || Object.create(null); node = node[k]; }}
     }}
   }}
   return root;

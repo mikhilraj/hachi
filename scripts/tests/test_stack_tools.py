@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 from pathlib import Path
@@ -16,9 +17,10 @@ scripts_dir = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(scripts_dir.parent))
 # A regular package named scripts in the caller can shadow this namespace package.
 if str(scripts_dir) in (find_spec("scripts").submodule_search_locations or ()):
-    from scripts import make_explorer, make_structures_html, migrate_paths, serve_config
+    from scripts import add_target_verdicts, make_explorer, make_structures_html, migrate_paths, serve_config
 else:
     sys.path.insert(0, str(scripts_dir))
+    import add_target_verdicts
     import make_explorer
     import make_structures_html
     import migrate_paths
@@ -114,6 +116,12 @@ class ExplorerTests(unittest.TestCase):
             with self.subTest(race=race):
                 self.assertEqual(races[race], expected)
 
+    def test_tree_keys_include_object_property_names(self):
+        page = make_explorer.explorer_html([], [])
+        script = page[page.index("function buildTree"):page.index("function keyActivate")]
+        check = 'if (count(buildTree(["sdk/constructor", "__proto__/toString"])) !== 2) process.exit(1)'
+        subprocess.run(["node", "-e", script + check], check=True)
+
     def test_only_the_newest_request_writes_the_viewer(self):
         self.assert_newest_request_wins(
             make_explorer.explorer_html(["docs/b.txt", "docs/c.md", "docs/d.md", "docs/e.md"], ["docs"]))
@@ -191,6 +199,13 @@ class GeneratorSizeTests(unittest.TestCase):
 
 
 class BlueprintTests(unittest.TestCase):
+    def test_registry_descriptions_include_app_and_tooling_folders(self):
+        text = (scripts_dir.parent / "_blueprints/GENERATION.md").read_text(encoding="utf-8")
+        for prefix in ("- **Which folders are targets.", "| 9 | "):
+            line = next(line for line in text.splitlines() if line.startswith(prefix))
+            for folder in ("product/", "cli/", "skills/"):
+                self.assertIn(folder, line)
+
     def test_android_layout_matches_the_sdk_project_inventory(self):
         blueprints = scripts_dir.parent / "_blueprints"
         layouts = {}
@@ -206,6 +221,36 @@ class BlueprintTests(unittest.TestCase):
                       layouts["_cross_target.md"])
 
 
+class VerdictMigrationTests(unittest.TestCase):
+    def test_preflight_and_apply_use_the_same_binds_edits(self):
+        tool = add_target_verdicts
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = [root / f"rule{i:02}.toml" for i in range(20)]
+            verdicts = {target: [(file.name, None, "bind", "L-01") for file in files] for target in tool.IDS}
+            original = '[metadata]\nbinds=["rust-sdk",] # ]\n'
+            for file in files:
+                file.write_text(original, encoding="utf-8")
+            files[-1].write_text("[metadata]\n", encoding="utf-8")
+            with mock.patch.multiple(tool, DESIGN_RULES=root, VERDICTS=verdicts,
+                                     load_known=lambda: ({"L-01": ""}, {}, {}), load_critical=set), \
+                    redirect_stdout(io.StringIO()):
+                for args in (["--dry-run"], []):
+                    with mock.patch.object(sys, "argv", ["script", *args]), self.assertRaisesRegex(SystemExit, "no binds"):
+                        tool.main()
+                    self.assertTrue(all(f.read_text(encoding="utf-8") == original for f in files[:-1]))
+                files[-1].write_text('[metadata]\nbinds=[ # ]\n "rust-sdk" # ]\n # ]\n]\n', encoding="utf-8")
+                with mock.patch.object(sys, "argv", ["script", "--dry-run"]):
+                    self.assertEqual(tool.main(), 0)
+                self.assertEqual(files[0].read_text(encoding="utf-8"), original)
+                with mock.patch.object(sys, "argv", ["script"]):
+                    self.assertEqual(tool.main(), 0)
+                for file in files:
+                    text = file.read_text(encoding="utf-8")
+                    self.assertIn("# ]", text)
+                    self.assertEqual(tool.tomllib.loads(text)["metadata"]["binds"], ["rust-sdk", *tool.IDS])
+
+
 class MigratePathsTests(unittest.TestCase):
     OLD_LINE = "see .code-generation-config/rust-sdk/README.md\n"
     NEW_LINE = "see .code-generation-config/stack/rust-sdk/README.md\n"
@@ -215,6 +260,12 @@ class MigratePathsTests(unittest.TestCase):
         with redirect_stdout(printed):
             self.assertEqual(migrate_paths.main(["--root", str(self.root), *args]), 0)
         return printed.getvalue()
+
+    def test_exact_preservation_and_root_prefixes(self):
+        line = "_blueprints/_audit.md _blueprints/_audit.md.bak my.code-generation-config/rust-sdk/a.toml"
+        rewritten, count, _ = migrate_paths.rewrite_line(line, migrate_paths.patterns())
+        self.assertEqual(count, 1)
+        self.assertEqual(rewritten, line.replace(" _blueprints/", " stack/_blueprints/"))
 
     def test_bare_script_references_require_exact_names(self):
         compiled = migrate_paths.patterns()

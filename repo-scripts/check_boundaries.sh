@@ -54,8 +54,8 @@
 # including file's folder, a spelling whose .. climbs out of the repository root and a quoted
 # spelling found nowhere else. Any other angle spelling is a system or vendored header
 # (<android/log.h>, <ios/x.h>). An include from ios/swift-sdk/ into rust-sdk fails, because that
-# edge is artefact-only. Not read: a directive after a comment on its line
-# (/* c */ #include), one split by a backslash continuation, a macro spelling (#include HEADER),
+# edge is artefact-only. Not read: a directive split by a backslash continuation,
+# a macro spelling (#include HEADER),
 # #include_next and #import, files ending .hh, .hxx, .inc, .ipp, .m or .mm, and a header reached
 # only through an -I folder that none of these rules names.
 #
@@ -5819,6 +5819,82 @@ EOF
   self_test_run "a tracked ios check_boundaries.py runs and can fail the gate" 1 \
     "check_boundaries.py failed"
 
+  self_test_new_case contract-capability
+  self_test_add_file backend/Cargo.toml <<'EOF'
+[workspace.dependencies]
+extra-domain = { path = "../contracts/crates/shared/extra/domain" }
+EOF
+  self_test_add_file contracts/crates/shared/extra/domain/Cargo.toml <<< $'[package]\nname = "extra-domain"'
+  self_test_seal
+  self_test_run "contract capabilities are registered" 1 "unregistered contract crate"
+
+  self_test_one_file android/sdk/books/api/build.gradle.kts "SDK API tests cannot use domain fakes" 1 \
+    "even in tests" <<< 'dependencies { testImplementation(project(":sdk:testing")) }'
+  self_test_one_file android/sdk/books/domain/build.gradle.kts "variant prefix cannot grant test access" 1 \
+    "test-only sdk project" <<< 'dependencies { add("prodTestImplementation", project(":sdk:testing")) }'
+  self_test_one_file android/sdk/books/domain/build.gradle.kts "SDK project cannot import itself" 1 \
+    "SDK self-dependency" <<< 'dependencies { implementation(project(":sdk:books:domain")) }'
+  self_test_one_file sdk/src/callback.rs "export attribute is local to the annotated function" 0 "" <<'EOF'
+#[unsafe(export_name = "other")] pub fn rust_abi_only() {}
+pub type Callback = unsafe extern "C" fn();
+EOF
+  self_test_one_file c/tests/x.c "comments between directive and header" 1 "include edge" \
+    <<< '#include /* comment */ <backend/crates/x.h>'
+  self_test_one_file c/tests/x.c "comments do not split an angle header path" 1 "include edge" \
+    <<< '#include /* comment */ <././/backend/crates/x.h>'
+  self_test_one_file c/tests/x.cpp "digit separators preserve comment boundaries" 0 "" <<'EOF'
+int n = 1'000; /*
+#include <backend/crates/x.h>
+*/
+EOF
+  self_test_new_case swift-parent-header
+  self_test_add_file ios/swift-sdk/Sources/Core/shim.c <<< '#include "../backend/codec.h"'
+  self_test_add_file ios/swift-sdk/Sources/backend/codec.h <<< '#pragma once'
+  self_test_seal
+  self_test_run "quoted include stays in the package" 0 ""
+  self_test_one_file ios/swift-sdk/Package.swift "dot segment in SDK path" 1 "another workspace" \
+    <<< '.package(path: "../.././sdk")'
+  self_test_one_file ios/swift-sdk/Package.swift "workers source path" 1 "another workspace" \
+    <<< '.package(path: "../../workers")'
+  self_test_one_file ios/watchos-app/Package.swift "watch cannot import phone SDK" 1 "another workspace" \
+    <<< '.package(path: "../swift-sdk")'
+  self_test_one_file ios/swift-sdk/Sources/Paths.swift "backend is a complete directory" 0 "" \
+    <<< 'let url = "../mock-backend/data"'
+
+  self_test_new_case tooling-graph
+  self_test_add_file web/tooling/eslint-config/package.json <<< '{"name":"@demo/eslint-config"}'
+  self_test_add_file web/packages/generated-types/package.json \
+    <<< '{"name":"@demo/generated-types","devDependencies":{"@demo/eslint-config":"workspace:*"}}'
+  self_test_seal
+  self_test_run "tooling is available during development" 0 ""
+  self_test_add_file web/tooling/eslint-config/package.json \
+    <<< '{"name":"@demo/eslint-config","dependencies":{"@demo/generated-types":"workspace:*"}}'
+  self_test_seal
+  self_test_run "tooling cannot close a package cycle" 1 "package cycle"
+  self_test_add_file web/packages/generated-types/package.json \
+    <<< '{"name":"@demo/generated-types","dependencies":{"@demo/eslint-config":"workspace:*"}}'
+  self_test_seal
+  self_test_run "runtime dependencies cannot include tooling" 1 "development dependency only"
+  self_test_one_file web/packages/generated-types/src/index.ts "runtime import into tooling" 1 \
+    "development dependency only" <<< 'import "../../../tooling/eslint-config"'
+  self_test_new_case staff-charts
+  self_test_add_file web/packages/charts/package.json <<< '{"name":"@demo/charts"}'
+  self_test_add_file web/apps/staff-console/package.json <<< '{"dependencies":{"@demo/charts":"workspace:*"}}'
+  self_test_seal
+  self_test_run "staff console excludes charts" 1 "cannot depend on charts"
+  self_test_one_file web/apps/web/package.json "app cannot depend on itself" 1 "self-dependency" \
+    <<< '{"name":"@demo/web","dependencies":{"@demo/web":"workspace:*"}}'
+  self_test_one_file web/apps/web/src/index.ts "query on a deep import" 1 "source tree" \
+    <<< 'import "../../../packages/ui/src?raw"'
+  self_test_one_file web/apps/web/package.json "numeric prerelease has no leading zero" 1 "exact version pin" \
+    <<< '{"dependencies":{"external":"1.0.0-01"}}'
+  self_test_one_file web/apps/web/src/index.ts "import method is not a module import" 0 "" \
+    <<< 'const a = { import(x:string){return x} }; a.import("../../../../backend/src")'
+  self_test_one_file web/apps/web/vite.config.ts "alias selector is not a destination" 0 "" \
+    <<< 'export default {resolve:{alias:[{find:"../../../backend",replacement:"./src"}]}}'
+  self_test_one_file web/apps/web/vite.config.ts "alias replacement is checked" 1 "Vite alias" \
+    <<< 'export default {resolve:{alias:[{find:"./src",replacement:"../../../backend"}]}}'
+
   self_test_lexer_cases
 
   # Inject a fatal expansion at the first fixture setup in a child shell. Bash
@@ -6859,6 +6935,8 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
             dep_target = target_for_path(direct_rel)
             if (src_target != dep_target) {
               if (direct_rel ~ /^contracts\/crates\/shared\/[^\/]+\/(domain|application|infrastructure|presentation)$/) {
+                if (direct_rel !~ /^contracts\/crates\/shared\/(kernel\/domain|serialization\/(presentation|infrastructure)|api\/(domain|application|infrastructure|presentation))$/)
+                  print m ":" ln ": unregistered contract crate " direct_rel " (S-65)"
                 # Sanctioned cross-workspace contracts path strictly in {backend,sdk}/Cargo.toml [workspace.dependencies] (monorepo-layout.toml, S-65/S-66).
                 if (!((m == "backend/Cargo.toml" || m == "sdk/Cargo.toml") && kind == "ws")) {
                   print m ":" ln ": cross-workspace contracts path \047" pv "\047 is allowed only in {backend,sdk}/Cargo.toml [workspace.dependencies] ([forbidden_edges] cross_workspace_path)"
@@ -6942,8 +7020,8 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
     function record_c_fn(ln) {
       if (cur_file ~ /^sdk\//) {
         if (cur_file !~ /^sdk\/crates\/shared\/cabi\/presentation\//) {
-          n_c_lines++
-          c_lines[n_c_lines] = ln
+          if (item_export)
+            print cur_file ":" ln ": extern \"C\" export outside shared-cabi-presentation ([forbidden_edges] extern_c_exports)"
         }
       } else if (cur_file ~ /^graphics\//) {
         print cur_file ":" ln ": extern \"C\" is forbidden in graphics/ ([forbidden_edges] graphics_exports)"
@@ -6980,7 +7058,7 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
     }
 
     function finish_prefix() {
-      if (item_export)
+      if (graphics_file && item_export)
         print cur_file ":" item_export ": only JNI_OnLoad may have an export attribute ([forbidden_edges] graphics_exports)"
       debug_gate = item_public = item_unsafe = item_export = 0
     }
@@ -6997,14 +7075,9 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
       system_fn = 0
     }
 
-    function flush_rust_file(   i) {
+    function flush_rust_file() {
       if (extern_line > 0) finish_extern("")
       finish_prefix()
-      if (cur_file ~ /^sdk\// && cur_file !~ /^sdk\/crates\/shared\/cabi\/presentation\// && has_export_attr) {
-        for (i = 1; i <= n_c_lines; i++) {
-          print cur_file ":" c_lines[i] ": extern \"C\" export outside shared-cabi-presentation ([forbidden_edges] extern_c_exports)"
-        }
-      }
     }
 
     # Keep only atomic string tokens used by the ABI check and the Vulkan feature gate.
@@ -7137,7 +7210,7 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
         if (token == "[") attr_depth++
         if (token == "]" && --attr_depth == 0) {
           if (export_attr(attr_text)) {
-            if (sdk_file) has_export_attr = 1
+            if (sdk_file) item_export = attr_line
             else if (jni_file && !attr_inner && attr_text == "unsafe ( no_mangle )" && !item_export)
               item_export = attr_line
             else
@@ -7202,10 +7275,9 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
       native_file = (cur_file ~ /^graphics\/crates\/android\/presentation\/src\/exports\//)
       debug_file = (cur_file == "graphics/crates/vulkan/infrastructure/src/vk/debug.rs")
       inblock = instr = inraw = string_continues = 0
-      has_export_attr = n_c_lines = extern_line = 0
+      extern_line = 0
       extern_abi = ""
       seen_onload = system_fn = visibility_start = visibility_scope = attr_line = attr_depth = 0
-      split("", c_lines)
     }
 
     {
@@ -8989,6 +9061,10 @@ while IFS=$'\t' read -r src_proj file; do
     if is_test_cfg "$cfg"; then
       is_test=1
     fi
+    if [[ "$src_proj" == :sdk:* && "$src_proj" == "$proj" ]]; then
+      violation "$file:$lineno: SDK self-dependency $proj (S-68)"
+      continue
+    fi
     dep_target="$(project_target "$proj")"
     if [ -n "$dep_target" ] && [ "$dep_target" != "$src_target" ] &&
        ! edge_allowed "$src_target" "$dep_target"; then
@@ -9010,9 +9086,11 @@ while IFS=$'\t' read -r src_proj file; do
           case "$src_proj" in
             :baselineprofile|:sdk:testing|:sdk:testing-android) ;;
             *)
-              if [ "$proj" = ":sdk:testing" ] && { [ "$src_target" = "kotlin-app" ] || [ "$src_target" = "wear-app" ]; }; then
+              if [[ "$proj" == :sdk:testing && "$src_proj" == :sdk:*:api ]]; then
+                violation "$file:$lineno: $src_proj may not depend on :sdk:testing even in tests (S-68)"
+              elif [ "$proj" = ":sdk:testing" ] && { [ "$src_target" = "kotlin-app" ] || [ "$src_target" = "wear-app" ]; }; then
                 violation "$file:$lineno: $proj is a test-only sdk project reserved for SDK tests, use :sdk:testing-android in $src_proj tests"
-              elif [ "$is_test" -ne 1 ]; then
+              elif [ "$is_test" -ne 1 ] || [[ "$cfg" != test* && "$cfg" != androidTest* ]]; then
                 if [ "$proj" = ":sdk:testing-android" ] && [ "$cfg" = "api" ] &&
                    { [ "$file" = "android/core/testing/build.gradle.kts" ] ||
                      [ "$file" = "android/core/testing/build.gradle" ] ||
@@ -9294,14 +9372,15 @@ own_target_header() {
 # string literal, a C++ raw string literal or a // comment never opens one.
 c_includes() {
   LC_ALL=C tr -d '\000' < "./$1" | LC_ALL=C awk '
-    function track_comments(line,   i, n, c, q, rpos, j, delim, ch, ok) {
+    function strip_comments(line,   i, n, c, q, rpos, j, delim, ch, ok, start, out) {
       i = 1
       n = length(line)
       q = ""
+      start = 1
       while (i <= n) {
         c = substr(line, i, 1)
         if (in_block) {
-          if (c == "*" && substr(line, i + 1, 1) == "/") { in_block = 0; i += 2 }
+          if (c == "*" && substr(line, i + 1, 1) == "/") { in_block = 0; i += 2; start = i }
           else i++
           continue
         }
@@ -9348,11 +9427,21 @@ c_includes() {
             continue
           }
         }
+        # Header names are tokens: a doubled slash inside <...> is part of the path.
+        if (c == "<" && (out substr(line, start, i-start)) ~ /^[[:space:]]*#[[:space:]]*include[[:space:]]*$/) {
+          q = ">"; i++; continue
+        }
+        if (c == "\047" && i > 1 && substr(line, i-1, 1) ~ /[[:xdigit:]]/ &&
+            substr(line, i+1, 1) ~ /[[:xdigit:]]/) { i++; continue }
         if (c == "\"" || c == "\047") { q = c; i++; continue }
-        if (c == "/" && substr(line, i + 1, 1) == "/") break
-        if (c == "/" && substr(line, i + 1, 1) == "*") { in_block = 1; i += 2; continue }
+        if (c == "/" && substr(line, i + 1, 1) == "/") return out substr(line, start, i-start)
+        if (c == "/" && substr(line, i + 1, 1) == "*") {
+          out = out substr(line, start, i-start) " "
+          in_block = 1; i += 2; continue
+        }
         i++
       }
+      return out (in_block ? "" : substr(line, start))
     }
     BEGIN { in_block = 0; in_raw = 0; raw_close = "" }
     {
@@ -9360,7 +9449,7 @@ c_includes() {
       if (FNR == 1) sub(/^\357\273\277/, "", line)
       started_in_block = in_block
       started_in_raw = in_raw
-      track_comments(line)
+      line = strip_comments(line)
       if (started_in_block || started_in_raw) next
       if (!match(line, /^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]/)) next
       opener = substr(line, RLENGTH, 1)
@@ -9400,6 +9489,10 @@ while IFS= read -r file; do
         ;;
       ..|../*)
         resolved="$(normalize_path "$ROOT_ABS/$file_dir/$spelled")"
+        if [[ "$delim" == '"' && "$resolved" == "$ROOT_ABS"/ios/swift-sdk/* && "$file" == ios/swift-sdk/* ]] &&
+           is_tracked "${resolved#"$ROOT_ABS"/}" && [ -f "$resolved" ]; then
+          printf '%s:%s\n' "$file" "$lineno" >> "$TMP/c_local_includes"
+        fi
         ;;
       *)
         local_resolved="$(normalize_path "$ROOT_ABS/$file_dir/$spelled")"
@@ -9473,6 +9566,11 @@ web_internal_edge() {
   local file="$1" lineno="$2" target_rel="$3" what="$4"
   local src_cat="" src_pkg="" tgt_cat="" tgt_pkg="" rest=""
   case "$file" in
+    web/tooling/*)
+      src_cat="tooling"
+      rest="${file#web/tooling/}"
+      src_pkg="${rest%%/*}"
+      ;;
     web/apps/*)
       src_cat="apps"
       rest="${file#web/apps/}"
@@ -9490,6 +9588,11 @@ web_internal_edge() {
       ;;
   esac
   case "$target_rel" in
+    web/tooling/*)
+      tgt_cat="tooling"
+      rest="${target_rel#web/tooling/}"
+      tgt_pkg="${rest%%/*}"
+      ;;
     web/apps/*)
       tgt_cat="apps"
       rest="${target_rel#web/apps/}"
@@ -9506,11 +9609,23 @@ web_internal_edge() {
       tgt_pkg="${rest%%/*}"
       ;;
   esac
+  if [ "$tgt_cat" = tooling ] && [ "$src_cat" != tooling ] && [ "${5:-}" != devDependencies ]; then
+    violation "$file:$lineno: tooling/$tgt_pkg is a development dependency only ([package_graph])"
+  fi
   [ -n "$src_cat" ] || return 0
-  # The allowed package edges are acyclic by construction (layer-dependencies.toml).
+  if [ -n "$tgt_cat" ]; then
+    if [ "$src_cat/$src_pkg" != "$tgt_cat/$tgt_pkg" ]; then
+      printf '%s/%s\t%s/%s\t%s:%s\n' "$src_cat" "$src_pkg" "$tgt_cat" "$tgt_pkg" "$file" "$lineno" >> "$TMP/web_graph"
+    elif [ "$what" = "manifest dependency" ]; then
+      violation "$file:$lineno: forbidden package edge $src_pkg -> $tgt_pkg (self-dependency)"
+      return 0
+    fi
+  fi
   if [ "$tgt_cat" = packages ] && [ -n "$tgt_pkg" ] && [ "$src_cat" != extensions ]; then
     case "$src_cat/$src_pkg:$tgt_pkg" in
       apps/*:ui|apps/*:api-client|apps/*:i18n|apps/*:generated-types|apps/web:audio|apps/web:wasm-redactor) ;;
+      apps/staff-console:charts)
+        violation "$file:$lineno: staff-console cannot depend on charts ([package_graph])" ;;
       apps/desktop:charts|apps/desktop:wasm-graphics)
         violation "$file:$lineno: desktop cannot depend on $tgt_pkg ([package_graph])" ;;
       apps/*:charts|apps/*:wasm-graphics) ;;
@@ -9581,6 +9696,7 @@ web_internal_edge() {
 web_check_relative() {
   local file="$1" lineno="$2" value="$3" base_abs="$4" what="$5"
   local resolved rel root_name
+  value="${value%%[?#]*}"
   case "$value" in
     /*|.|..|./*|../*) ;;
     *) return 0 ;;
@@ -9728,7 +9844,7 @@ web_json_values() {
             if (mode == "deps" &&
                 ((depth == 2 && container[depth] ~ /^(dependencies|devDependencies|peerDependencies|optionalDependencies)$/) ||
                  (value ~ /^(workspace|file|link):/ && key !~ /^(name|version|description|license|homepage|repository|author)$/)))
-              print FNR "\t" key "\t" value
+              print FNR "\t" key "\t" value "\t" container[depth]
           } else if (mode == "paths" && depth == 4 && container[2] == "compilerOptions" &&
                      container[3] == "paths" && opening[depth] == "[") {
             print FNR "\t" value
@@ -9750,6 +9866,7 @@ web_json_values() {
 }
 
 if [ -d web ]; then
+  : > "$TMP/web_graph"
   : > "$TMP/web_pkg_dirs"
   matching_files '^web/(.*/)?package\.json$'
   while IFS= read -r file; do
@@ -9771,7 +9888,7 @@ if [ -d web ]; then
     [ -n "$file" ] || continue
     file_dir="$(dirname "$file")"
     web_json_values deps "$file" > "$TMP/web_rows"
-    while IFS=$'\t' read -r lineno name spec; do
+    while IFS=$'\t' read -r lineno name spec section; do
       [ -n "$lineno" ] || continue
       printf -v spec '%b' "$spec"
       case "$spec" in
@@ -9797,7 +9914,7 @@ if [ -d web ]; then
             violation "$file:$lineno: workspace dependency '$name' is not a package" \
               "of the web workspace ([forbidden_edges] web_source_edges)"
           else
-            web_internal_edge "$file" "$lineno" "$dep_dir" "manifest dependency"
+            web_internal_edge "$file" "$lineno" "$dep_dir" "manifest dependency" "$section"
           fi
           ;;
         file:*|link:*)
@@ -9818,7 +9935,8 @@ if [ -d web ]; then
         *)
           if [ -n "$(web_pkg_dir "$name")" ]; then
             violation "$file:$lineno: manifest dependency '$name' must use workspace:*"
-          elif ! [[ "$spec" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?(\+[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?$ ]]; then
+          elif [[ "${spec%%+*}" =~ ^[0-9.]+-([a-zA-Z0-9-]+\.)*0[0-9]+(\.|$) ]] ||
+               ! [[ "$spec" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?(\+[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?$ ]]; then
             violation "$file:$lineno: manifest dependency '$name' needs an exact version pin, found '$spec'"
           fi
           ;;
@@ -10260,7 +10378,7 @@ if [ -d web ]; then
         if (mode == "imports") {
           if ((expect_import && kind == "string") || (expect_import == "call" && kind == "static_template"))
             print line "\t" value
-          if (kind == "word" && value ~ /^(from|import|require)$/) expect_import = value
+          if (kind == "word" && !(previous == "." && value == "import") && value ~ /^(from|import|require)$/) expect_import = value
           else if (expect_import ~ /^(import|require|call)$/ && punct == "(") expect_import = "call"
           else expect_import = 0
           return
@@ -10610,6 +10728,7 @@ if [ -d web ]; then
             else in_alias = 0
           } else if (!nesting && !embedded[j] && (p == "," || p == ";")) in_alias = 0
           else if (vk[j] ~ /^(string|static_template)$/ &&
+                   !(vp[j-1] == ":" && vv[j-2] == "find") &&
                    !((vp[j-1] == "{" || vp[j-1] == ",") && vp[j+1] == ":"))
             print vl[j] "\t" vv[j]
         }
@@ -11052,6 +11171,23 @@ if [ -d web ]; then
       web_check_relative "$file" "$lineno" "$spec" "$ROOT_ABS/$file_dir" "import specifier"
     done < "$TMP/web_rows"
   done < "$TMP/matches"
+  # Include development edges: an otherwise legal tooling dependency can close a cycle.
+  LC_ALL=C awk -F "\t" '
+    function visit(node,    i, dest) {
+      state[node] = 1
+      for (i = 1; i <= degree[node]; i++) {
+        dest = edge[node,i]
+        if (state[dest] == 1) print site[node,i] ": package cycle through " node " -> " dest
+        else if (!state[dest]) visit(dest)
+      }
+      state[node] = 2
+    }
+    { i = ++degree[$1]; edge[$1,i] = $2; site[$1,i] = $3; nodes[$1] = 1 }
+    END { for (node in nodes) if (!state[node]) visit(node) }
+  ' "$TMP/web_graph" > "$TMP/web_cycles"
+  while IFS= read -r message; do
+    violation "$message"
+  done < "$TMP/web_cycles"
 fi
 
 # ------------------------------------------------------------- iOS package ----
@@ -11079,7 +11215,13 @@ while IFS= read -r file; do
     *.swift|*.c|*.h) comment_marker="//" ;;
     *) comment_marker="#" ;;
   esac
-  LC_ALL=C grep -a -nE '\.\./(backend|contracts|sdk)([^A-Za-z0-9_.-]|$)|(^|[^A-Za-z0-9_])(backend/|(contracts|sdk)/crates)' "./$file" > "$TMP/ios_refs" || [ "$?" -eq 1 ]
+  forbidden="backend|contracts|sdk|workers"
+  case "$file" in
+    ios/watchos-app/*) forbidden="$forbidden|swift-sdk|swift-app" ;;
+    ios/swift-sdk/*) forbidden="$forbidden|c" ;;
+  esac
+  LC_ALL=C grep -a -nE "\\.\\./(\\./|/)*($forbidden)([^A-Za-z0-9_.-]|$)|(^|[^A-Za-z0-9_.-])(backend/|(contracts|sdk)/crates)" \
+    "./$file" > "$TMP/ios_refs" || [ "$?" -eq 1 ]
   while IFS=: read -r lineno line; do
     [ -n "$lineno" ] || continue
     # A UTF-8 byte order mark can open only the first line.
