@@ -1444,6 +1444,26 @@ internal class ColdStartRoutingTest {
     }
 
     @Test
+    fun `given re-enrolment after Loans then the new session starts on Notices just once`() = runTest {
+        preferences.setLastTopLevelDestination(TopLevelDestination.LOANS)
+        preferences.setEnrolmentCompleted(false)
+        composeRule.waitForIdle()
+        val old = composeRule.runOnIdle { checkNotNull(shellState) }
+        assertEquals(listOf(EnrolmentKey), old.backStack.toList())
+        preferences.setEnrolmentCompleted(true)
+        composeRule.waitForIdle()
+        composeRule.runOnIdle { old.onTopLevelSelected(TopLevelDestination.LOANS) }
+        composeRule.waitForIdle()
+        assertEquals(TopLevelDestination.NOTICES, storedTab())
+        assertEquals(TopLevelDestination.NOTICES, shellState?.topLevelDestination)
+        assertEquals(listOf({project_package}.feature.notices.presentation.navigation.NoticesKey),
+            shellState?.backStack?.toList())
+        preferences.setLastTopLevelDestination(TopLevelDestination.LOANS)
+        preferences.setEnrolmentCompleted(true)
+        assertEquals(TopLevelDestination.LOANS, storedTab())
+    }
+
+    @Test
     fun `given a starting SDK when a desk tap arrives then the desk opens once it is ready`() {
         sdkState.value = SdkState.Starting
         tapDeskSurface()
@@ -1818,6 +1838,64 @@ internal class AppStateReentryTest {
     }
 }
 
+// android/app/src/test/kotlin/{project_package_path}/app/ui/UpdateRequiredScreenTest.kt
+/*
+# Update Required Screen Test
+*/
+package {project_package}.app.ui
+
+import android.app.Application
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
+import {project_package}.core.designsystem.theme.{Project}Theme
+import {project_package}.core.ui.R
+import {project_package}.core.ui.components.UpdateRequiredScreen
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import kotlin.test.assertTrue
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "cy", application = Application::class)
+internal class UpdateRequiredScreenTest {
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun `given large Welsh text and a failed launch then the retry action remains reachable`() {
+        var clicked = false
+        composeRule.setContent {
+            val scaled = androidx.compose.ui.unit.Density(LocalDensity.current.density, fontScale = 2f)
+            CompositionLocalProvider(LocalDensity provides scaled) {
+                {Project}Theme {
+                    UpdateRequiredScreen(
+                        minAppVersion = "3",
+                        onOpenStore = { clicked = true },
+                        modifier = Modifier.size(320.dp, 200.dp),
+                        storeUnavailable = true,
+                    )
+                }
+            }
+        }
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        composeRule.onNodeWithText(app.getString(R.string.core_ui_update_open_store))
+            .performScrollTo().assertIsDisplayed().performClick()
+        composeRule.runOnIdle { assertTrue(clicked) }
+    }
+}
+
 // android/app/src/test/kotlin/{project_package_path}/app/ui/ShellBoundaryTest.kt
 /*
 # Shell boundary tests
@@ -1870,6 +1948,38 @@ internal class ShellBoundaryTest {
             }
         }
         assertFalse(openStoreListing(context))
+    }
+
+    @Test
+    fun `given a denied handler then the update action reports failure`() {
+        val context = object : ContextWrapper(org.robolectric.RuntimeEnvironment.getApplication()) {
+            override fun startActivity(intent: Intent) {
+                throw SecurityException()
+            }
+        }
+        assertFalse(openStoreListing(context))
+    }
+
+    @Test
+    fun `given accepted initialization before readiness then release logs both events in order`() = runTest {
+        val diagnostics = FakeDiagnostics()
+        val logger = SdkForwardingLogger(diagnostics, LogcatLogger())
+        val state = MutableStateFlow<SdkState>(SdkState.Starting)
+        val startup = SdkStartup(FakeCirculation(), state, UpdateRequirement(), logger,
+            StandardTestDispatcher(testScheduler))
+        val observer = startup.observe()
+        try {
+            startup.initialized()
+            assertTrue(diagnostics.entries().isEmpty())
+            state.value = SdkState.Ready
+            testScheduler.runCurrent()
+            assertEquals(
+                listOf(LogEvents.SDK_STARTUP.wireName, LogEvents.SDK_CORE_READY.wireName),
+                diagnostics.entries().map { it.event },
+            )
+        } finally {
+            observer.cancel()
+        }
     }
 
     @Test

@@ -93,13 +93,12 @@ choice in one place.
 # ============================================================
 [properties]
 visibility = "private"
-mutability = "val"
+mutability = "val for dependencies, synchronized private startup state in the release logger"
 diagnostics = "private val diagnostics: Diagnostics - the SDK surface the release logger forwards through; startupLog is the code-only fallback"
 tag = "private const val TAG: String = \"{project}_app\" - the Logcat tag, a derived identifier, no product prose"
 notes = """
-The adapters hold no state beyond their dependency. The clock has no field at all; the Logcat logger
-has
-only the tag constant; the forwarder has the diagnostics surface and the startup fallback.
+The clock has no fields and the Logcat logger has only its tag. The forwarder synchronizes
+readiness and one pending SDK_STARTUP record. It clears the record on readiness or failure.
 """
 
 # ============================================================
@@ -358,8 +357,8 @@ internal class LogcatLogger : Logger {
 // android/app/src/main/kotlin/{project_package_path}/app/platform/SdkForwardingLogger.kt
 /*
 # Sdk Forwarding Logger
-The release logger forwards typed fields to Diagnostics.log. A startup failure uses the
-code-only LogcatLogger fallback because the SDK cannot accept a log until Ready.
+The release logger holds SDK_STARTUP until SDK_CORE_READY, then sends both in order.
+A startup failure discards the pending success and uses the code-only LogcatLogger fallback.
 
 ## Provides
 - `SdkForwardingLogger`: Logger, implemented over Diagnostics.log
@@ -418,6 +417,9 @@ internal class SdkForwardingLogger(
     private val diagnostics: Diagnostics,
     private val startupLog: LogcatLogger,
 ) : Logger {
+    private var ready = false
+    private var pendingStartup: Array<out AppLogField>? = null
+
     override fun debug(
         event: LogEvents,
         vararg fields: AppLogField,
@@ -429,6 +431,17 @@ internal class SdkForwardingLogger(
         event: LogEvents,
         vararg fields: AppLogField,
     ) {
+        if (event == LogEvents.SDK_STARTUP || event == LogEvents.SDK_CORE_READY) {
+            synchronized(this) {
+                if (event == LogEvents.SDK_STARTUP && !ready) {
+                    pendingStartup = fields
+                    return
+                }
+                ready = true
+                pendingStartup?.let { forward(LogLevel.INFO, LogEvents.SDK_STARTUP, it) }
+                pendingStartup = null
+            }
+        }
         forward(LogLevel.INFO, event, fields)
     }
 
@@ -444,6 +457,7 @@ internal class SdkForwardingLogger(
         vararg fields: AppLogField,
     ) {
         if (event == LogEvents.SDK_STARTUP_FAILED) {
+            synchronized(this) { pendingStartup = null }
             // Diagnostics drops calls outside Ready. Only the registry code may reach Logcat.
             val code = fields.filterIsInstance<AppLogField.ErrorCodeField>().firstOrNull()
             if (code == null) startupLog.error(event) else startupLog.error(event, code)
