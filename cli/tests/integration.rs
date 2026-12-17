@@ -12102,7 +12102,10 @@ fn unanchored_data_paths_start_in_the_citing_directory() {
 #[test]
 fn backslashes_in_data_paths_do_not_create_contract_dependencies() {
     let contract = "product/contracts/billing/price.toml";
-    let mut session = McpSession::spawn(|_| {});
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    });
     for folder in ["design-rules", "folder-structures"] {
         let tmp = TempDir::new("data-separators");
         let repo = tmp.path();

@@ -1856,7 +1856,13 @@ fn execute_frame<W: Write + Send>(
                 out.hub.active().fail(err);
             }
         });
-        guard.hub.active().writing += 1;
+        {
+            let mut active = guard.hub.active();
+            for id in std::mem::take(&mut guard.flags).into_keys() {
+                active.flags.remove(&id);
+            }
+            active.writing += 1;
+        }
         guard.writing = true;
         out.write_frame(frame)
     }));
