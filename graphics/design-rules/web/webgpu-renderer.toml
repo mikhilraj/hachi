@@ -84,6 +84,11 @@ size = """\
 context = """\
   the worker gets its own context from the transferred OffscreenCanvas; it never touches the DOM, \
   window or document"""
+cleanup = """
+Canvas owns the configured context immediately, even during fallible sizing and pipeline
+creation. Drop it before DeviceLoss on failure, cancellation and disposal. DeviceLoss
+disarms recovery, detaches the error handler and destroys the device, including headless.
+"""
 one_canvas = """\
   one canvas and one session per worker; a second create replaces nothing and is rejected"""
 headless = """\
@@ -186,7 +191,10 @@ more word. Verify that a render with empty geometry still budgets both minimum a
 """
 error_test = """
 Reject a compute or render pipeline promise with an invalid entry point. Require creation
-to fail before publishing the renderer or issuing any writes. A retry must validate afresh.
+to fail before publishing the renderer or issuing any writes. Retain the canvas and check
+that failure after configuration unconfigures its context, destroys any MSAA attachment,
+removes the error handler and destroys the device without starting recovery. A retry
+must validate afresh.
 Dispatch an uncapturederror with a synthetic private label while idle. Assert that the worker
 receives the named Error, the log contains only its category and device loss stays clear.
 After teardown, verify the device no longer has the handler.
@@ -220,37 +228,21 @@ check = """
 
 [example]
 code = '''
-use crate::constants::formats::{CANVAS_ALPHA_MODE, scene_format};
-
-// Uses web_sys::wasm_bindgen::JsCast::dyn_into (never direct wasm-bindgen) and
-// wasm_bindgen_futures::JsFuture (via Into) on typed web-sys >= 0.3.97 / 0.3.106 promises.
-let gpu = worker_gpu()?;
-let adapter = Into::<wasm_bindgen_futures::JsFuture<_>>::into(gpu.request_adapter())
-    .await
-    .map_err(|_| WebGpuError::Adapter)?
-    .into_option()
-    .ok_or(WebGpuError::Adapter)?;
-let device = Into::<wasm_bindgen_futures::JsFuture<_>>::into(adapter.request_device())
-    .await
-    .map_err(|_| WebGpuError::Device)?;
-let lost = DeviceLoss::watch(&device, on_device_lost); // stored in WebGpuRenderer
+// Renderer construction owns the watcher before any fallible setup.
+let lost = DeviceLoss::watch(&device);
 let caps = device_caps(&device);
-let rotation = SurfaceRotation::Identity;
-let size = SurfaceSize { width: canvas.width(), height: canvas.height(), rotation };
-Canvas::target_bytes(size, caps)?;
-let context = canvas
-    .get_context("webgpu")
-    .map_err(|_| WebGpuError::Canvas)?
-    .ok_or(WebGpuError::Canvas)?
-    .dyn_into::<web_sys::GpuCanvasContext>()
-    .map_err(|_| WebGpuError::Canvas)?;
-let preferred = gpu.get_preferred_canvas_format();
-let format = scene_format(preferred).ok_or(WebGpuError::Canvas)?;
-let present = presentation_pipeline(&device, preferred).await?; // retain alongside the scene format
-let config = web_sys::GpuCanvasConfiguration::new(&device, preferred);
-config.set_alpha_mode(CANVAS_ALPHA_MODE);
-config.set_usage(web_sys::gpu_texture_usage::RENDER_ATTACHMENT);
-context.configure(&config).map_err(|_| WebGpuError::Canvas)?;
+let canvas = Canvas::configure(&gpu, &device, canvas, caps).await?;
+let mut pipelines = Pipelines::default();
+for kind in PipelineKind::ALL {
+    pipelines.create(&device, kind, Some(canvas.format())).await?;
+}
+// Publish immediately after arming. Keep lost last so the canvas drops first.
+lost.arm(on_device_lost)?;
+Ok(Self {
+    device, canvas: Some(canvas), caps, pipelines,
+    buffers: FrameBuffers::default(), readbacks: Readbacks::default(),
+    stats: std::cell::Cell::default(), lost,
+})
 '''
 
 [agent_instructions]

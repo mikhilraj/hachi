@@ -529,8 +529,16 @@ pub(crate) struct Device {
 
 /// All device children clone this owner, never just the dispatch table.
 pub(crate) struct DeviceOwner {
+    // Set only when submissions have permanently stopped for this device.
+    pub(super) teardown_safe: std::sync::OnceLock<bool>,
     raw: ash::Device,
     pub(super) instance: Arc<InstanceOwner>,
+}
+
+impl DeviceOwner {
+    pub(super) fn new(raw: ash::Device, instance: Arc<InstanceOwner>) -> Arc<Self> {
+        Arc::new(Self { raw, instance, teardown_safe: std::sync::OnceLock::new() })
+    }
 }
 
 impl Device {
@@ -608,19 +616,15 @@ pub(super) fn can_destroy(wait: &Result<(), VulkanError>) -> bool {
 
 /// Only final waits may retain the hierarchy. Active retirement and rollback stay retryable.
 pub(super) fn wait_for_teardown(device: &Arc<DeviceOwner>) -> bool {
-    let retained = &device.instance.retain_parents;
-    if retained.load(Ordering::Acquire) {
-        return false;
-    }
-    if can_destroy(&wait_idle(device)) {
-        return true;
-    }
-    // Keep one strong owner forever. Neither DeviceOwner nor its InstanceOwner (including
-    // the loader and optional messenger) can then reach Drop, even as Rust drops every field.
-    if !retained.swap(true, Ordering::AcqRel) {
+    *device.teardown_safe.get_or_init(|| {
+        if can_destroy(&wait_idle(device)) {
+            return true;
+        }
+        // Retain this device once, together with its instance, loader and optional messenger.
+        device.instance.retain_parents.store(true, Ordering::Release);
         std::mem::forget(Arc::clone(device));
-    }
-    false
+        false
+    })
 }
 
 /// The owner is unpublished, idle or on a confirmed lost device.
@@ -1038,13 +1042,22 @@ pub(crate) struct UploadPlan<'a> {
 
 // vk/sync.rs
 impl Sync {
+    /// Both paths use the descriptor pool retired with the current upload slot.
+    pub(crate) fn frame_slot(&mut self) -> (vk::Fence, &mut SlotDescriptors) {
+        (self.in_flight[self.slot], &mut self.sets[self.slot])
+    }
+
+    pub(crate) fn compute_slot(&mut self) -> (vk::Fence, &mut SlotDescriptors) {
+        (self.compute_fence, &mut self.sets[self.slot])
+    }
+
     /// Upload and submission use the same slot. Only a successful submit advances it.
     /// Leave its fence signalled through preflight, staging, preparation and acquisition.
     pub(crate) fn retire_slot(&mut self, allocator: &mut Allocator) -> Result<(), VulkanError> {
         let fence = self.in_flight[self.slot];
         // Headless submission borrows this ring without advancing the graphics slot.
-        // SAFETY: Sync owns both live, initially signalled fences. Only this thread resets them.
         let owners = [fence, self.compute_fence];
+        // SAFETY: Sync owns both live, initially signalled fences. Only this thread resets them.
         unsafe { self.device.wait_for_fences(&owners, true, ACQUIRE_TIMEOUT_NS) }
             .map_err(VulkanError::from_vk)?;
         for owner in owners {
@@ -1320,12 +1333,17 @@ mod buffer_tests {
         let bins = BufferDesc { id: BufferId::new(1), size: WORD_BYTES, ..desc };
         let job = ComputeJob {
             kind: ComputeKind::Bin2d, reads: vec![id], writes: vec![bins.id],
-            clears: vec![], workgroups: [1, 1, 1], params: UniformBlock::bin_2d(1, 1, 0, 1),
+            clears: vec![bins.id], workgroups: [1, 1, 1], params: UniformBlock::bin_2d(1, 1, 0, 1),
         };
         let work = WorkList {
             buffers: vec![desc, bins], uploads: vec![(id, 0..middle)],
             jobs: vec![job], readbacks: vec![],
         };
+        work.check(RendererCaps {
+            max_texture_size: 4096, msaa_samples: 4, timestamp_support: false,
+            max_storage_buffer_bytes: 1 << 27, max_workgroup_invocations: 256,
+            max_workgroups_per_dimension: 65_535,
+        }).expect("valid headless dispatch");
         let slot = u64::from(UNIFORM_BLOCK_BYTES);
         for start in [slot, slot - 4, 0] {
             let mut buffers = empty_buffers();

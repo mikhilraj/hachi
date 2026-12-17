@@ -374,11 +374,19 @@ internal class DefaultGraphicsSession(
             surface = holder
             registered = callback
             holder.addCallback(callback)
-            // SurfaceView does not replay creation or the initial size to a late listener.
-            if (liveSurface == 0 && holder.surface?.isValid == true) {
-                callback.surfaceCreated(holder)
-                val frame = holder.surfaceFrame
-                callback.surfaceChanged(holder, 0, frame.width(), frame.height())
+            // SurfaceView snapshots callbacks. A listener added during destruction misses
+            // that event while the outgoing surface still looks valid. Seed a late listener
+            // only after the UI looper finishes dispatching, unless real callbacks ran first.
+            val before = surfaceGenerations.get()
+            Handler(Looper.getMainLooper()).post {
+                synchronized(surfaceLock) {
+                    if (closed.get() || registered !== callback ||
+                        surfaceGenerations.get() != before || holder.surface?.isValid != true
+                    ) return@post
+                    callback.surfaceCreated(holder)
+                    val frame = holder.surfaceFrame
+                    callback.surfaceChanged(holder, 0, frame.width(), frame.height())
+                }
             }
         }
     }
@@ -386,8 +394,9 @@ internal class DefaultGraphicsSession(
     // Invalidate this registration now, but leave its destruction barrier installed until
     // the render thread retires its generation. A reattachment has a different callback.
     override fun detach(holder: SurfaceHolder) {
-        val (callback, generations) = synchronized(surfaceLock) {
-            if (surface !== holder || closed.get()) return
+        val retirement = synchronized(surfaceLock) {
+            if (surface !== holder) return
+            if (closed.get()) return@synchronized null
             val outgoing = checkNotNull(registered)
             surface = null
             registered = null
@@ -395,6 +404,13 @@ internal class DefaultGraphicsSession(
             liveSurface = 0
             outgoing to retiring.toList().also { retiring.clear() }
         }
+        // Close owns this registration through nativeDestroy. Join it outside surfaceLock
+        // or claim its queued teardown inline when already on the render thread.
+        if (retirement == null) {
+            close()
+            return
+        }
+        val (callback, generations) = retirement
         // Either caller can post first. On the render thread a second release is a no-op.
         if (generations.isNotEmpty()) postAndWait { generations.forEach(::releaseSurface) }
         holder.removeCallback(callback)

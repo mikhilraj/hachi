@@ -181,12 +181,15 @@ Flag it as a normal or build dependency in either owner and as a dev-dependency 
 crate. Accept first-party method and function calls such as r.glow::<f32>() and glow::<f32>().
 Flag external crate paths such as glow::Context and r#glow::foo.
 Accept a glob of a first-party module declared in its own file (lib.rs: mod engine; use
-engine::*; glow::draw(), with engine.rs or engine/mod.rs declaring mod glow), from the crate root
+engine::*; glow::draw(), with engine.rs or engine/mod.rs declaring pub mod glow), from the crate root
 or a sibling file (use crate::engine::*; or use super::engine::*;). Flag the same glob when that
 module declares no glow, and a glob of an outside crate.
 Accept `use crate::engine as local; use local::*;` wherever `use crate::engine::*;` works.
 Also accept `use crate::outer::*; use engine as local; use local::*;` when outer exports
-engine and engine exports glow. An absolute `::glow` still names an external crate.
+engine and engine exports glow. Do not import a private child into an unrelated module,
+or use an outer alias while a block's explicit alias is unresolved. Resolve
+`extern crate self as app; use app::engine::*;` against the crate root.
+An absolute `::glow` still names an external crate, including after `a < 2 && b >`.
 Accept wasm-bindgen-futures with a tokio edge restricted to Emscripten. Flag banned transitive
 normal and build dependencies selected on the host or any configured Android or WebGPU target.
 """
@@ -347,13 +350,47 @@ def scan_source(found):
     scope, uses, aliases, globs = 0, [], [], []
     home, children, up = [0], {}, {0: None}
     module_imports = []
+    # The outermost module allowed to see each binding, including re-exports.
+    visible_from = {}
+
+    def within(module, ancestor):
+        while module is not None:
+            if module == ancestor:
+                return True
+            module = up[module]
+        return False
+
+    def visibility(at):
+        module = home[scope]
+        if at and words[at - 1] == "pub":
+            return 0
+        if at and words[at - 1] == ")":
+            start = at - 2
+            while start > 0 and words[start] not in ("(", ";", "{", "}"):
+                start -= 1
+            if start and words[start - 1:start + 1] == ["pub", "("]:
+                path = words[start + 1:at - 1]
+                if path[:1] == ["in"]:
+                    path = path[1:]
+                for part in path[::2]:
+                    if part == "crate":
+                        module = 0
+                    elif part == "super":
+                        module = up[module]
+                    elif part != "self":
+                        module = children.get((module, part.removeprefix("r#")))
+                    if module is None:
+                        return home[scope]
+        return module
 
     def candidate(at, absolute=False):
         if banned(words[at].removeprefix("r#")):
             uses.append((at, scope, absolute))
 
     def bind(name):
-        scopes[scope][0].add(name.removeprefix("r#"))
+        name = name.removeprefix("r#")
+        scopes[scope][0].add(name)
+        visible_from[scope, name] = access
 
     def local(name, scope):
         while scope is not None:
@@ -364,6 +401,7 @@ def scan_source(found):
 
     def module_at(scope, segments):
         # The inline module a glob's path names from scope, or None (an outside crate, an enum).
+        origin = home[scope]
         target = None
         for step, segment in enumerate(segments):
             if segment == "crate" and not step:
@@ -372,10 +410,14 @@ def scan_source(found):
                 target = home[scope] if target is None else target
                 target = up.get(target) if segment == "super" else target
             elif not step:
-                while scope is not None and (scope, segment) not in children:
+                while scope is not None:
+                    if (scope, segment) in explicit or segment in scopes[scope][0]:
+                        break
                     scope = scopes[scope][1]
-                target = None if scope is None else children[(scope, segment)]
+                target = children.get((scope, segment))
             else:
+                if not within(origin, visible_from.get((target, segment), target)):
+                    return None
                 target = children.get((target, segment))
             if target is None:
                 return None
@@ -398,15 +440,17 @@ def scan_source(found):
             return use_tree(at + 2, root, name, absolute, segments + (name.removeprefix("r#"),))
         path = segments + (name.removeprefix("r#"),)
         if name == "*" and segments and not absolute:
-            globs.append((scope, segments))
+            globs.append((scope, segments, access))
         at += 1
         if words[at] == "as":
             name, at = words[at + 1], at + 2
         elif name == "self":
             name = parent
         name = name.removeprefix("r#")
-        if not absolute and name.isidentifier() and name != "_":
-            module_imports.append((scope, name, path))
+        if name.isidentifier() and name != "_":
+            visible_from[scope, name] = access
+            if not absolute:
+                module_imports.append((scope, name, path))
         if banned(name):
             if not banned(root):
                 bind(name)
@@ -417,6 +461,8 @@ def scan_source(found):
     at = 0
     while at < len(found):
         word, after = words[at:at + 2]
+        if word in ("use", "extern", "mod", "struct", "enum", "trait", "type", "union"):
+            access = visibility(at)
         if word == "use" and (after.removeprefix("r#").isidentifier() or after in ("::", "{", "*")):
             at = use_tree(at + 1)
             continue
@@ -424,6 +470,8 @@ def scan_source(found):
             candidate(at + 2, True)
             if words[at + 3] == "as":
                 bind(words[at + 4])
+                if words[at + 2] == "self":
+                    children[scope, words[at + 4].removeprefix("r#")] = 0
             at += 3
             continue
         if word in ("mod", "struct", "enum", "trait", "type", "union") and (
@@ -452,7 +500,7 @@ def scan_source(found):
     # all declarations, so an external import cannot vouch for itself.
     # Reserve explicit names before propagating globs. An alias may resolve only after
     # another glob supplies its root. Never let a fallback module seed that alias's globs.
-    explicit = {(scope, name) for scope, name, _ in module_imports}
+    explicit = set(visible_from)
     changed = True
     while changed:
         changed, pending = False, []
@@ -465,20 +513,25 @@ def scan_source(found):
                     children[scope, name] = target
                     scopes[scope][0].add(name)
                     changed = True
-        for scope, segments in globs:
+        for scope, segments, access in globs:
             target = module_at(scope, segments)
             if target is None:
                 continue
             # A binding may precede its module identity by several passes through a chain
             # of globs and aliases. Revisit all names without replacing explicit modules.
             for name in scopes[target][0]:
-                child = children.get((target, name))
-                if child is not None and (scope, name) not in explicit and (scope, name) not in children:
-                    children[scope, name] = child
+                key = (scope, name)
+                limit = visible_from[target, name]
+                if key in explicit or not within(home[scope], limit):
+                    continue
+                if name not in scopes[scope][0]:
+                    scopes[scope][0].add(name)
+                    visible_from[key] = access if within(access, limit) else limit
                     changed = True
-            names = scopes[target][0] - scopes[scope][0]
-            scopes[scope][0].update(names)
-            changed = changed or bool(names)
+                child = children.get((target, name))
+                if child is not None and key not in children:
+                    children[key] = child
+                    changed = True
         for scope, name, root in aliases:
             if local(root, scope):
                 scopes[scope][0].add(name)
@@ -511,7 +564,9 @@ def path_qualifier(words, at):
         elif not groups:
             if token in (";", "=", "|"):
                 break
-            if token == "&&" and at and words[at - 1].removeprefix("r#").isidentifier():
+            # A double reference may start a type argument. A logical conjunction
+            # after an operand (including a numeric literal) separates comparisons.
+            if token == "&&" and at and words[at - 1] not in ("<", ",", "&", "&&", "as"):
                 break
             depth += (token == ">") - (token == "<")
             if not depth:

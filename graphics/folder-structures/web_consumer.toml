@@ -60,11 +60,20 @@ files = [
     src/client/detectGraphicsCapability.ts: navigator.gpu and requestAdapter() check returning the \
     typed GraphicsCapability result for the Canvas 2D / SVG degrade path""",
   """\
-    src/protocol/{GraphicsRequest.ts,GraphicsResponse.ts}: closed request union (init, scene) and \
+    src/protocol/{GraphicsRequest.ts,GraphicsResponse.ts}: closed request union (init, scene, resize) and \
     response union (ready, frame, error)""",
 ]
 
 [rules]
+resize = """
+Observe page layout and pixel ratio independently of frame scheduling. Send the latest
+physical size after ready and every subsequent change, including zero edges. Disconnect
+observers on disposal. Process resize requests in order on the existing worker session.
+Validate both dimensions before wasm conversion. After a successful resize, cancel any
+pending frame on a zero edge or schedule one redraw on a usable size, even at the same
+size. Keep scene updates while parked without scheduling. Route resize failures through
+the worker error response. Never transfer the canvas again.
+"""
 worker_only = """\
   The renderer runs in a dedicated module Worker; the page transfers an OffscreenCanvas and no \
   SharedArrayBuffer or thread is used (react-web §11.4, §13.1)"""
@@ -86,6 +95,11 @@ pkg_ignored = """\
   where react-web allows one"""
 
 [enforcement]
+resize_test = """
+Transfer a 0 by 100 canvas and observe scheduling stop. Send scene then resize to
+640 by 100 and require exactly one pending redraw of the updated scene. Resize to zero
+and back again. Require the same canvas and session throughout.
+"""
 build = """\
   just build-graphics-web runs in the web and graphics CI jobs before lint and test once \
   webgpu-cdylib is adopted"""
@@ -105,6 +119,27 @@ check = """
 """
 
 [example]
+protocol = '''
+export type GraphicsRequest =
+  | { readonly kind: "init"; readonly expectedApiVersion: number; readonly canvas: OffscreenCanvas }
+  | { readonly kind: "scene"; readonly scene: GraphicsScene }
+  | { readonly kind: "resize"; readonly width: number; readonly height: number };
+'''
+resize = '''
+// In the worker's request handler, inside its error boundary.
+if (request.kind === "resize") {
+  const { width, height } = request;
+  for (const edge of [width, height]) {
+    if (!Number.isInteger(edge) || edge < 0 || edge > 0xffff_ffff) {
+      throw new RangeError("Invalid canvas size");
+    }
+  }
+  session.resize(width, height);
+  parked = width === 0 || height === 0;
+  if (parked) cancelPendingFrame();
+  else scheduleFrameIfNeeded();
+}
+'''
 code = '''
 // web/packages/wasm-graphics/src/worker/graphics.worker.ts
 let module: typeof import("../../pkg/{project}_graphics_web.js");
