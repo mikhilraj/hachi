@@ -6,7 +6,7 @@
 
 Created and maintained by **Rusty**.
 
-[![Release v0.12.0](https://img.shields.io/badge/release-v0.12.0-111827?style=flat-square)](https://github.com/mikhilraj/hachi/releases/tag/v0.12.0)
+[![Release v0.13.0](https://img.shields.io/badge/release-v0.13.0-111827?style=flat-square)](https://github.com/mikhilraj/hachi/releases/tag/v0.13.0)
 [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square)](LICENSE)
 [![Rust >= 1.89](https://img.shields.io/badge/rust-%3E%3D%201.89-dea584?style=flat-square)](cli/Cargo.toml)
 [![16 Targets](https://img.shields.io/badge/targets-16-059669?style=flat-square)](#supported-targets)
@@ -59,7 +59,7 @@ Inside a product repository:
 ```sh
 git init
 git commit --allow-empty -m "chore: start the app repository"
-hachi init --version v0.12.0
+hachi init --version v0.13.0
 ```
 
 `hachi init` caches the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/<version>-<hash>/stack/`, copies starter skeletons into `.code-generation-config/config/` and `.code-generation-config/product/`, and writes `.code-generation-config/hachi.toml`.
@@ -150,9 +150,9 @@ args = ["mcp"]
 </details>
 
 <details>
-<summary><strong>MCP tools &amp; protocol details (13 tools)</strong></summary>
+<summary><strong>MCP tools &amp; protocol details (19 tools)</strong></summary>
 
-`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 13 tools.
+`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 19 tools.
 
 | Tool | Read-Only | Purpose |
 |---|---|---|
@@ -169,6 +169,12 @@ args = ["mcp"]
 | `hachi_run_gates` | No | Runs `todo`, `check`, `boundaries`, `module-files`, or `rename-check` against `repo_path` |
 | `hachi_workflow_start` | Stateful | Opens a repository, target, module, artifact or diff workflow in memory |
 | `hachi_workflow_step` | Stateful | Inspects live evidence, accepts answers, verifies obligations, refreshes a stale session or reports status |
+| `hachi_resolve_contract` | Yes | Resolves canonical ownership, producers/consumers, missing bindings, and conflicts across product contracts |
+| `hachi_inspect_artifacts` | Yes | Inspects source symbols, signatures, and comment-schema bindings across active targets |
+| `hachi_finalize_product` | Yes | Validates cross-target `product/contracts/*.toml` bindings & owners and previews TOML finalisation patches |
+| `hachi_scaffold` | Yes | Previews repo, target, workspace, module, feature, layer, or artifact scaffolding and wiring plans |
+| `hachi_render_artifact` | Yes | Compiles `skeleton`, `stub`, or `complete` artifacts from typed template metadata |
+| `hachi_docs` | Yes | Runs comment-schema lookup, rendering, signature-vs-doc drift audit, and repair-preview |
 
 ### Guided workflows
 
