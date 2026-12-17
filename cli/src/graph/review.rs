@@ -47,7 +47,7 @@ fn is_resource_path(path: &str) -> bool {
         || parts.any(|part| part == "res" || part.eq_ignore_ascii_case("resources"))
 }
 
-fn is_test_path(path: &str) -> bool {
+pub(super) fn is_test_path(path: &str) -> bool {
     let mut parts = path.rsplit('/');
     let file = parts.next().unwrap_or_default();
     if parts.any(|part| {

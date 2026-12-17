@@ -99,12 +99,37 @@ enum Command {
         no_check: bool,
     },
 
+    /// Audit local architecture drift or compare two local stack revisions.
+    Audit {
+        #[arg(long, default_value="repo",value_parser=["repo","target","module","feature","path","stack-upgrade"])]
+        scope: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        module: Option<String>,
+        #[arg(long)]
+        feature: Option<String>,
+        /// Repo-relative file or directory. Repeat to audit several paths.
+        #[arg(long = "path", alias = "paths")]
+        paths: Vec<String>,
+        /// Local stack directory, tag or commit.
+        #[arg(long)]
+        from: Option<String>,
+        /// Local stack directory, tag or commit.
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long,default_value="json",value_parser=["json","sarif","text"])]
+        format: String,
+        #[arg(long,default_value="error",value_parser=["error","warning","none"])]
+        fail_on: String,
+    },
+
     /// Start the scoped stdio MCP JSON-RPC 2.0 server.
     ///
     /// Use `repo_path` or `repo_dir` on queries and a token for workflow steps. The server reads no
     /// repository at startup. The offline setting applies to the server's cache mode.
     ///
-    /// Use tools/list for the 19 tools, prompts/list for guided workflows and
+    /// Use tools/list for the 22 tools, prompts/list for guided workflows and
     /// resources/templates/list for the read-only
     /// summary, target and contract resources of the last eight graph snapshots.
     Mcp,
@@ -166,6 +191,25 @@ fn main() -> ExitCode {
             no_check,
             offline,
         ),
+        Command::Audit {
+            scope,
+            target,
+            module,
+            feature,
+            paths,
+            from,
+            to,
+            format,
+            fail_on,
+        } => {
+            let args = serde_json::json!({"scope":scope,"target":target,"module":module,"feature":feature,"paths":paths,"from":from,"to":to});
+            hachi::graph::audit_cli(
+                &cli.repo_dir,
+                args.as_object().unwrap().clone(),
+                &format,
+                &fail_on,
+            )
+        }
         Command::Mcp => match mcp::serve_stdio(offline) {
             Ok(()) => Ok(0),
             Err(err) => Err(err),

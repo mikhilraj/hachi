@@ -1,0 +1,231 @@
+//! Git trees are compared by object ID without checkout. Only mixed
+//! directory/ref comparisons need the corresponding blob bytes.
+use super::*;
+use crate::graph::diff::git;
+
+struct Tree {
+    git_root: Option<PathBuf>,
+    entries: BTreeMap<String, String>,
+}
+
+fn kind(path: &str) -> Option<&'static str> {
+    let (_, tail) = path.split_once('/')?;
+    let (folder, _) = tail.split_once('/')?;
+    Some(match folder {
+        "design-rules" => "rule",
+        "folder-structures" => "folder_structure",
+        "code-structures" | "comment-structures" | "templates" => "template",
+        _ => return None,
+    })
+}
+
+impl Tree {
+    fn read(ctx: &QueryContext, input: &str, targets: &BTreeSet<&str>) -> Result<Self> {
+        let repo = &ctx.resolved.repo_root;
+        let dir = repo.join(input);
+        if dir.is_dir() {
+            let root = QueryRoot {
+                dir: Dir::open(&dir)?,
+            };
+            let mut budget = ResponseBudget::new();
+            let mut entries = BTreeMap::new();
+            for &target in targets {
+                for folder in [
+                    "design-rules",
+                    "folder-structures",
+                    "code-structures",
+                    "comment-structures",
+                    "templates",
+                ] {
+                    for file in root.list_files(&format!("{target}/{folder}"), &mut budget)? {
+                        check_cancelled()?;
+                        entries.insert(file.clone(), hash(&root.read(&file)?));
+                    }
+                }
+            }
+            return Ok(Self {
+                git_root: None,
+                entries,
+            });
+        }
+        validate_base(Some(input))?;
+        if !input
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
+        {
+            return Err(invalid("expected a local stack directory, tag or commit"));
+        }
+        let filters = BTreeSet::new();
+        let mut last = None;
+        for root in [ctx.stack.path(), repo] {
+            let commit = match git(
+                root,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{input}^{{commit}}"),
+                ],
+                &filters,
+            ) {
+                Ok(id) => id,
+                Err(HachiError::Git(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            let tree = git(
+                root,
+                &["ls-tree", "--full-tree", "-rz", commit.trim()],
+                &filters,
+            )?;
+            let mut entries = BTreeMap::new();
+            for record in tree.split_terminator('\0') {
+                let (meta, raw) = record
+                    .split_once('\t')
+                    .ok_or_else(|| invalid("invalid Git tree"))?;
+                if !meta.starts_with("100") {
+                    continue;
+                }
+                let file = raw
+                    .strip_prefix(".code-generation-config/stack/")
+                    .unwrap_or(raw);
+                if kind(file).is_none() || !targets.contains(file.split_once('/').unwrap().0) {
+                    continue;
+                }
+                let oid = meta.split_ascii_whitespace().last().unwrap();
+                let file = path(file)?;
+                if entries.insert(file, oid.to_owned()).is_some() {
+                    return Err(invalid("ambiguous stack tree"));
+                }
+            }
+            let result = Self {
+                git_root: Some(root.to_owned()),
+                entries,
+            };
+            if !result.entries.is_empty() {
+                return Ok(result);
+            }
+            last = Some(result);
+        }
+        last.ok_or_else(|| invalid("stack revision or directory unavailable locally"))
+    }
+
+    fn digest(&self, key: &str, mixed: bool) -> Result<Option<String>> {
+        let Some(value) = self.entries.get(key) else {
+            return Ok(None);
+        };
+        if mixed && let Some(root) = &self.git_root {
+            return Ok(Some(hash(&git(
+                root,
+                &["cat-file", "blob", value],
+                &BTreeSet::new(),
+            )?)));
+        }
+        Ok(Some(value.clone()))
+    }
+}
+
+pub(super) fn compare(
+    compiler: &mut Compiler,
+    args: &Args,
+    targets: &BTreeSet<&str>,
+    files: &[Source<'_>],
+    report: &mut Report,
+) -> Result<()> {
+    let from = arg(args, "from");
+    let to = arg(args, "to");
+    let old = Tree::read(&compiler.ctx, from, targets)?;
+    let new = Tree::read(&compiler.ctx, to, targets)?;
+    let mixed = old.git_root.is_some() != new.git_root.is_some();
+    let keys: BTreeSet<_> = old.entries.keys().chain(new.entries.keys()).collect();
+    let mut changes = vec![];
+    for file in keys {
+        check_cancelled()?;
+        let before = old.digest(file, mixed)?;
+        let after = new.digest(file, mixed)?;
+        if before == after {
+            continue;
+        }
+        let (rank, change, severity) = if after.is_none() {
+            (0, "removed", "error")
+        } else if before.is_none() {
+            (2, "added", "info")
+        } else {
+            (1, "changed", "warning")
+        };
+        changes.push((rank, file, change, severity, before, after));
+    }
+    changes.sort();
+    for (_, file, change, severity, before, after) in changes {
+        let object = kind(file).unwrap();
+        let (owner, _) = file.split_once('/').unwrap();
+        let node = compiler
+            .graph
+            .document_at(file)
+            .map(|i| &compiler.graph.graph[i]);
+        let affected: BTreeSet<_> = targets
+            .iter()
+            .copied()
+            .filter(|t| {
+                if owner == ARBITER {
+                    node.is_none_or(|n| n.binds.is_empty() || n.binds.iter().any(|b| b == t))
+                } else {
+                    *t == owner
+                }
+            })
+            .collect();
+        let layer = node
+            .map(|n| n.layer.as_str())
+            .filter(|l| !l.is_empty())
+            .or_else(|| {
+                file.split('/').find(|part| {
+                    matches!(
+                        *part,
+                        "domain" | "application" | "infrastructure" | "presentation" | "api"
+                    )
+                })
+            })
+            .filter(|layer| {
+                compiler.graph.scope.modules.iter().any(|m| {
+                    affected.contains(m.target.as_str()) && m.layers.iter().any(|l| l == layer)
+                })
+            });
+        let modules: Vec<_> = compiler
+            .graph
+            .scope
+            .modules
+            .iter()
+            .filter(|m| {
+                affected.contains(m.target.as_str())
+                    && layer.is_none_or(|l| m.layers.iter().any(|v| v == l))
+            })
+            .map(|m| json!({"target":m.target,"name":m.name}))
+            .collect();
+        let paths: BTreeSet<_> = files
+            .iter()
+            .filter(|f| {
+                affected.contains(f.target) && layer.is_none_or(|l| f.layer.is_none_or(|v| v == l))
+            })
+            .map(|f| &f.path)
+            .collect();
+        let action = match change {
+            "removed" => "Replace references to the removed",
+            "added" => "Check adoption of the new",
+            _ => "Reconcile consumers with the changed",
+        };
+        let message = format!("{action} {object} {file}");
+        report.add(
+            "stack-upgrade",
+            severity,
+            &format!("{object}_{change}"),
+            file,
+            1,
+            &message,
+        );
+        let task = json!({"order":report.tasks.len()+1,"change":change,"kind":object,"path":file,"severity":severity,
+            "message":message,"provenance":{"from":from,"to":to,"before":before,"after":after},
+            "impacted_targets":affected,"impacted_modules":modules,"impacted_files":paths});
+        compiler.budget.charge(task.to_string().len())?;
+        report.tasks.push(task);
+    }
+    Ok(())
+}

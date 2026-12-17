@@ -352,7 +352,7 @@ fn protocol_and_token_validation() {
         let structured = version >= "2025-06-18";
         let list = session.request(request("tools/list", json!({})));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 22);
         assert_eq!(
             session.request(request("prompts/list", json!({})))["result"]["prompts"]
                 .as_array()
@@ -1317,3 +1317,4 @@ fn audit_distinguishes_route_parameters_from_template_fields() {
     }
     session.finish();
 }
+mod governance;

@@ -148,7 +148,7 @@ impl Compiler {
                     .filter(|t| target.is_empty() || *t == target)
                 {
                     let before = paths.len();
-                    paths.extend(self.declared_roots(t).map(str::to_owned));
+                    paths.extend(self.graph.declared_roots(t).map(str::to_owned));
                     if paths.len() == before {
                         paths.push(format!("{t}/"));
                     }

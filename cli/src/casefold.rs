@@ -348,6 +348,16 @@ pub(crate) fn case_fold(text: &str) -> String {
     folded
 }
 
+/// Canonical caseless matching identifies possible aliases. Only a directory
+/// lookup can establish that two spellings actually name the same entry.
+pub(crate) fn name_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+    case_fold(&name.nfd().collect::<String>()).nfd().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;

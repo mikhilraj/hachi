@@ -333,7 +333,7 @@ impl Compiler {
         modules
     }
 
-    fn feature(&mut self, id: &str, target_filter: &str) -> Result<Bindings> {
+    fn feature(&mut self, id: &str, target_filter: &str, module_filter: &str) -> Result<Bindings> {
         if !id.is_empty() && unanswered(id) {
             self.plan
                 .issue("feature_scope", FEATURES, "Supply a feature ID");
@@ -354,8 +354,32 @@ impl Compiler {
                 .iter()
                 .filter(|m| target_filter.is_empty() || m.target == target_filter),
             id,
-            None,
+            (!module_filter.is_empty()).then_some(module_filter),
         );
+        if !module_filter.is_empty() {
+            // A contributor can share a feature with a different canonical owner.
+            let relevant = |id: &str| {
+                modules.iter().any(|m| m.features.iter().any(|f| f == id))
+                    || scope.owners.get(id).is_some_and(|owners| {
+                        owners.iter().any(|(t, names)| {
+                            (target_filter.is_empty() || t == target_filter)
+                                && names.contains(&module_filter)
+                        })
+                    })
+            };
+            let selected: BTreeSet<_> = scope
+                .owners
+                .keys()
+                .copied()
+                .filter(|id| relevant(id))
+                .collect();
+            scope.rows.retain(|row| {
+                row.get("id")
+                    .and_then(Item::as_str)
+                    .is_some_and(|id| selected.contains(id))
+            });
+            scope.owners.retain(|id, _| selected.contains(id));
+        }
         if let Some(doc) = &doc {
             scope.check_decisions(doc, id, &modules, |code, path, message| {
                 self.plan.issue(code, path, message)
@@ -412,8 +436,11 @@ impl Compiler {
                         .is_some_and(|rules| scaffold::active_app_owner(rules, module, id));
                 if !app_active
                     || !scope.eligible(id)
-                    || !modules.iter().any(|m| {
-                        m.target == *target && m.name == *module && scope.module_eligible(m)
+                    || !graph.scope.modules.iter().any(|m| {
+                        m.target == *target
+                            && m.name == *module
+                            && m.features.iter().any(|f| f == id)
+                            && scope.module_eligible(m)
                     })
                 {
                     self.plan.issue(
@@ -473,7 +500,7 @@ impl Compiler {
         Ok(Bindings::default())
     }
 
-    pub(super) fn contracts(mut self, args: &Args, finalize: bool) -> Result<Value> {
+    pub(super) fn contracts(&mut self, args: &Args, finalize: bool) -> Result<Value> {
         let (feature, target, filter) = (
             arg(args, "feature"),
             arg(args, "target"),
@@ -484,7 +511,7 @@ impl Compiler {
                 "invalid TOML in {source}"
             )));
         }
-        let mut all = self.feature(feature, target)?;
+        let mut all = self.feature(feature, target, arg(args, "module"))?;
         let feature_targets: BTreeSet<_> = all.0.iter().map(|b| b.target.clone()).collect();
         let graph = self.graph.clone();
         let mut contracts = vec![];

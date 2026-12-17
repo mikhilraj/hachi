@@ -20,6 +20,7 @@ pub(super) struct Bindings(pub(super) BTreeSet<Binding>);
 
 #[derive(Default)]
 pub(super) struct Declarations {
+    pub(super) features: BTreeMap<NodeIndex, BTreeSet<String>>,
     pub(super) invalid_source: Option<&'static str>,
     pub(super) invalid_fields: BTreeMap<NodeIndex, Vec<&'static str>>,
     pub(super) invalid_tables: BTreeSet<(String, String)>,
@@ -229,6 +230,23 @@ impl Builder {
         doc: &Toml,
         text: &str,
     ) -> Result<()> {
+        let contract = doc.get("contract").unwrap_or(doc);
+        for key in ["feature", "feature_id", "features", "feature_ids"] {
+            for id in contract
+                .get(key)
+                .into_iter()
+                .flat_map(entries)
+                .filter_map(Toml::as_str)
+            {
+                self.budget.charge(id.len())?;
+                self.arch
+                    .declarations
+                    .features
+                    .entry(idx)
+                    .or_default()
+                    .insert(id.to_owned());
+            }
+        }
         // Inspect the original spans before accepting answers. TOML values
         // alone lose both decision comments and the form of binding lists.
         let syntax = toml_edit::ImDocument::parse(text)

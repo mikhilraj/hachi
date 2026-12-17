@@ -1,14 +1,17 @@
-//! Local compilation shares the graph's held stack and product roots. The only
-//! representation of an edit is a preconditioned file operation returned to the caller.
+//! Compilation shares held stack and product roots with the graph. Only
+//! the approved plan executor publishes preconditioned edits.
 use super::*;
 use serde_json::{Map, Value, json};
 use toml::Value as Toml;
 
+mod apply;
+pub(crate) mod audit;
 mod contracts;
 mod docs;
 mod render;
 pub(crate) mod scaffold;
 mod symbols;
+pub(super) mod trace;
 
 // Preserve both membership and eligibility for workflows and contract
 // selectors. The compiler and the graph use the same split-feature rules.
@@ -66,6 +69,7 @@ struct PlannedFileOp {
     action: &'static str,
     owner_target: String,
     pre_sha256: Option<String>,
+    base_sha256: Option<String>,
     post_sha256: String,
     content: String,
     diff: String,
@@ -85,6 +89,7 @@ struct Summary {
 struct ChangePlan {
     schema_version: &'static str,
     snapshot_id: String,
+    contract_fingerprint: String,
     scope: Value,
     idempotent: bool,
     summary: Summary,
@@ -109,11 +114,12 @@ impl ChangePlan {
         self.question(code, path, message);
     }
 
-    fn finish(mut self) -> Result<Value> {
+    fn finish(&mut self) -> Result<Value> {
+        self.summary = Summary::default();
         self.operations.sort_by(|a, b| a.path.cmp(&b.path));
         let mut seen = BTreeSet::new();
         for op in &self.operations {
-            if !seen.insert(case_fold(&op.path)) {
+            if !seen.insert(crate::casefold::name_key(&op.path)) {
                 return Err(invalid("multiple operations for the same path"));
             }
             match op.action {
@@ -273,11 +279,13 @@ impl Compiler {
         };
         let diff = diff(&path, old, &content);
         self.budget.charge(diff.len())?;
+        let base_sha256 = old.map(hash);
         self.plan.operations.push(PlannedFileOp {
             path,
             action,
             owner_target: target.into(),
-            pre_sha256: old.map(hash),
+            pre_sha256: base_sha256.clone(),
+            base_sha256,
             post_sha256: hash(&content),
             content,
             diff,
@@ -285,11 +293,11 @@ impl Compiler {
         });
         Ok(())
     }
-
+}
+impl ArchGraph {
     fn declared_roots(&self, target: &str) -> impl Iterator<Item = &str> {
-        let idx = self.graph.index[&key(Kind::Target, target, "")];
+        let idx = self.index[&key(Kind::Target, target, "")];
         self.graph
-            .graph
             .edges(idx)
             .filter_map(|edge| match &edge.weight().relation {
                 Relation::OwnsPath { root, .. } if edge.weight().provenance == Declared => {
@@ -298,9 +306,11 @@ impl Compiler {
                 _ => None,
             })
     }
-
+}
+impl Compiler {
     fn roots(&self, target: &str) -> Vec<String> {
         let mut roots: BTreeSet<_> = self
+            .graph
             .declared_roots(target)
             .filter_map(|root| root.strip_suffix('/').map(str::to_owned))
             .collect();
@@ -313,6 +323,9 @@ impl Compiler {
 
 impl GraphCache {
     pub(crate) fn compile_tool(&self, repo: &Path, name: &str, args: &Args) -> Result<Value> {
+        if name == "hachi_apply_plan" {
+            return apply::run(self, repo, args);
+        }
         let resolved = Self::resolve(repo)?;
         let graph = self.load(&resolved)?.0;
         let target = arg(args, "target");
@@ -329,6 +342,7 @@ impl GraphCache {
         let plan = ChangePlan {
             schema_version: "hachi.change_plan/v1",
             snapshot_id: graph.snapshot_id.clone(),
+            contract_fingerprint: graph.contract_fingerprint.clone(),
             scope: json!({"kind":scope,"target":args.get("target"),"feature":args.get("feature"),"contract":args.get("contract")}),
             idempotent: true,
             summary: Summary::default(),
@@ -336,7 +350,7 @@ impl GraphCache {
             next_questions: vec![],
             warnings: vec![],
         };
-        let compiler = Compiler {
+        let mut compiler = Compiler {
             graph,
             ctx: query_context(resolved)?,
             repo: QueryRoot {
@@ -346,6 +360,8 @@ impl GraphCache {
             plan,
         };
         match name {
+            "hachi_trace" => compiler.trace(args),
+            "hachi_audit" => compiler.audit(args),
             "hachi_resolve_contract" | "hachi_finalize_product" => {
                 compiler.contracts(args, name == "hachi_finalize_product")
             }

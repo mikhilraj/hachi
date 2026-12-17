@@ -670,14 +670,21 @@ impl McpServer {
         }
         // Never hold the session lock while a requested gate runs.
         let mut body = self.dispatch_tool(name, args)?;
+        if body.is_error && name == "hachi_apply_plan" {
+            return Ok(body);
+        }
         let mut value: Value = serde_json::from_str(&body.text)
             .map_err(|_| ToolCallError::Internal("invalid tool result".into()))?;
         let guidance = if let (Some(handle), Some(token)) = (handle, token) {
             let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
             let spec = session.spec.clone();
             session.update(&self.graphs, spec, "status", None)?;
+            let snapshot = value
+                .get("snapshot_id")
+                .unwrap_or(&value["runs"][0]["properties"]["snapshot_id"]);
             if preview
-                && (session.state == State::Stale || value["snapshot_id"] != session.live.snapshot)
+                && name != "hachi_apply_plan"
+                && (session.state == State::Stale || *snapshot != session.live.snapshot)
             {
                 return Err(ToolCallError::ToolError(HachiError::InvalidArgument(
                     "STALE_CONTRACT: refresh the workflow token".into(),
@@ -689,6 +696,7 @@ impl McpServer {
         } else {
             let workflow = match name {
                 "hachi_check_file"
+                | "hachi_audit"
                 | "hachi_review_diff"
                 | "hachi_get_compliance_checklist"
                 | "hachi_run_gates" => "review",
@@ -727,7 +735,11 @@ impl McpServer {
         body.text = if graph {
             graph::with_guidance(value, guidance)
         } else {
-            value["guidance"] = guidance;
+            if name == "hachi_audit" && value["version"] == "2.1.0" {
+                value["runs"][0]["properties"]["guidance"] = guidance;
+            } else {
+                value["guidance"] = guidance;
+            }
             if preview {
                 return compiler::body(&value);
             }

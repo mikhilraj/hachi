@@ -7,13 +7,12 @@ use std::sync::Arc;
 use crate::cache::{
     ensure_cached, pinned_commit_id, resolve_stack, resolved_from_cached, working_tree_sha256,
 };
-use crate::casefold::case_fold;
+use crate::casefold::{case_fold, name_key as template_name_key};
 use crate::dir::{Dir, EntryIdentity, EntryKind};
 use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_check_config, run_repo_script};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::pin::{
     CONFIG_DIR_NAME, DEFAULT_STACK_REPO, ENV_LOCAL_PATH, HachiPin, MANIFEST_FILE_NAME, Publication,
@@ -630,15 +629,6 @@ fn write_init_marker(
         identity,
     });
     Ok(())
-}
-
-/// Canonical caseless matching identifies possible aliases. Only a directory
-/// lookup can establish that two spellings actually name the same entry.
-fn template_name_key(name: &str) -> String {
-    if name.is_ascii() {
-        return name.to_ascii_lowercase();
-    }
-    case_fold(&name.nfd().collect::<String>()).nfd().collect()
 }
 
 /// Resolve the spelling of a file already opened or statted by `name`. An exact entry

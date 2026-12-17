@@ -8,7 +8,7 @@ use std::process::Command;
 const RESOLVE_HEAD: &[&str] = &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
 const MAX_NESTED_DEPTH: usize = 8;
 
-fn git(repo: &Path, args: &[&str], filters: &BTreeSet<String>) -> Result<String> {
+pub(super) fn git(repo: &Path, args: &[&str], filters: &BTreeSet<String>) -> Result<String> {
     git_with_stdout(repo, args, filters, None)
 }
 

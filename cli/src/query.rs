@@ -520,15 +520,30 @@ impl QueryRoot {
     /// every level; none when the directory is missing. Every name is charged to `budget` as it
     /// is gathered.
     fn list_files(&self, rel_dir: &str, budget: &mut ResponseBudget) -> Result<Vec<String>> {
+        self.list_filtered(rel_dir, budget, |_| true)
+    }
+
+    fn list_filtered(
+        &self,
+        rel_dir: &str,
+        budget: &mut ResponseBudget,
+        include: fn(&str) -> bool,
+    ) -> Result<Vec<String>> {
         let normalized = normalize_relative_input(rel_dir)?;
         let parts = path_components(&normalized);
         let Some(dir) = self.dir.walk(&parts)? else {
             return Ok(Vec::new());
         };
         let mut files = Vec::new();
-        collect_files(&dir, &parts.join("/"), budget, &mut files, 0, &mut |_| {
-            Ok(())
-        })?;
+        collect_files(
+            &dir,
+            &parts.join("/"),
+            budget,
+            &mut files,
+            0,
+            include,
+            &mut |_| Ok(()),
+        )?;
         Ok(files)
     }
 }
@@ -568,6 +583,7 @@ fn collect_files(
     budget: &mut ResponseBudget,
     out: &mut Vec<String>,
     depth: usize,
+    include: fn(&str) -> bool,
     visit_dir: &mut dyn FnMut(&Dir) -> Result<()>,
 ) -> Result<()> {
     crate::proc::check_cancelled()?;
@@ -589,6 +605,7 @@ fn collect_files(
     dir.for_each_entry(&mut |name| {
         budget.charge(name.len())?;
         if let Ok(name) = name.into_string()
+            && include(&name)
             && name != ".DS_Store"
             && name != "__pycache__"
             && !(in_overrides && is_init_artifact(&name))
@@ -608,7 +625,7 @@ fn collect_files(
         match dir.kind(&name)? {
             Some(EntryKind::Dir) => {
                 if let Some(sub) = dir.open_dir(&name)? {
-                    collect_files(&sub, &rel, budget, out, depth + 1, visit_dir)?;
+                    collect_files(&sub, &rel, budget, out, depth + 1, include, visit_dir)?;
                 }
             }
             Some(EntryKind::File) => {

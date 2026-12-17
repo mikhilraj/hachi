@@ -16,6 +16,7 @@ mod checks;
 #[path = "compile/mod.rs"]
 pub(crate) mod compile;
 pub(crate) use checks::Inspection;
+pub use compile::audit::audit_cli;
 #[path = "graph/comments.rs"]
 mod comments;
 #[path = "graph/diff.rs"]
@@ -342,6 +343,18 @@ impl std::fmt::Debug for ArchGraph {
             .field("snapshot_id", &self.snapshot_id)
             .finish_non_exhaustive()
     }
+}
+
+fn module_base(prefix: &str, module: &ModuleSummary) -> Option<String> {
+    if dir::component_problem(&module.name).is_some() {
+        return None;
+    }
+    Some(match module.target.as_str() {
+        "rust-backend" | "rust-sdk" => format!("{prefix}/crates/{}", module.name),
+        "kotlin-app" if prefix != "android/feature" && prefix != "kotlin-app" => return None,
+        "kotlin-sdk" if prefix.contains("/build-logic/") => return None,
+        _ => format!("{prefix}/{}", module.name),
+    })
 }
 
 fn key(kind: Kind, target: &str, path: &str) -> String {
@@ -916,13 +929,11 @@ impl Builder {
             // more specific prefixes than the target-wide default.
             for i in 0..self.arch.scope.modules.len() {
                 let module = &self.arch.scope.modules[i];
-                if module.target != target || dir::component_problem(&module.name).is_some() {
+                if module.target != target {
                     continue;
                 }
-                let base = match target {
-                    "rust-backend" | "rust-sdk" => format!("{prefix}/crates/{}", module.name),
-                    "kotlin-app" if prefix != "android/feature" => continue,
-                    _ => format!("{prefix}/{}", module.name),
+                let Some(base) = module_base(prefix, module) else {
+                    continue;
                 };
                 for layer in module.layers.clone() {
                     if dir::component_problem(&layer).is_some() {
@@ -976,9 +987,15 @@ impl Builder {
             return Ok(());
         };
         let mut paths = Vec::new();
-        collect_files(&dir, folder, &mut self.budget, &mut paths, 0, &mut |dir| {
-            watch.track_dir(dir)
-        })?;
+        collect_files(
+            &dir,
+            folder,
+            &mut self.budget,
+            &mut paths,
+            0,
+            |_| true,
+            &mut |dir| watch.track_dir(dir),
+        )?;
         for path in paths {
             check_cancelled()?;
             let row = kind == Kind::ChecklistRow;

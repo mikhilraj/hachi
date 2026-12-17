@@ -12,6 +12,35 @@ struct Tool {
 const CONTRACT: &[&str] = &["repo_dir", "target", "feature", "contract"];
 const TOOLS: &[Tool] = &[
     Tool {
+        name: "hachi_audit",
+        description: "Audit repo, target, module, feature or paths. For stack-upgrade supply from and to local directories, tags or commits. JSON includes any mechanical change_plan.",
+        keys: &[
+            "repo_dir", "scope", "target", "module", "feature", "path", "paths", "from", "to",
+            "format",
+        ],
+        required: &[],
+    },
+    Tool {
+        name: "hachi_trace",
+        description: "Trace a contract, rule ID or path, module, feature or target to live files, symbols, tests and docs. Reverse by source path and optional symbol.",
+        keys: &[
+            "repo_dir", "target", "contract", "module", "feature", "rule", "path", "symbol",
+        ],
+        required: &[],
+    },
+    Tool {
+        name: "hachi_apply_plan",
+        description: "Validate a ChangePlan without writing. Only approve=true publishes validated operations, including any explicit deletes. Supply the complete preview to retain all preconditions.",
+        keys: &[
+            "repo_dir",
+            "plan",
+            "approve",
+            "expected_snapshot_id",
+            "expected_contract_fingerprint",
+        ],
+        required: &["plan"],
+    },
+    Tool {
         name: "hachi_resolve_contract",
         description: "Trace contract ownership, producers, consumers and missing bindings.",
         keys: CONTRACT,
@@ -76,6 +105,7 @@ pub(super) fn keys(name: &str) -> Option<&'static [&'static str]> {
 
 fn choices(key: &str) -> Option<&'static [&'static str]> {
     match key {
+        "format" => Some(&["json", "sarif", "text"]),
         "action" => Some(&["schema", "render", "audit", "repair-preview"]),
         "kind" => Some(&[
             "repo",
@@ -98,6 +128,14 @@ pub(super) fn validate(name: &str, args: &Map<String, Value>) -> std::result::Re
             return Err(format!("missing argument '{key}'"));
         }
     }
+    if name == "hachi_trace"
+        && (!["target", "module", "feature", "rule", "contract", "path"]
+            .iter()
+            .any(|k| args.contains_key(*k))
+            || args.contains_key("symbol") && !args.contains_key("path"))
+    {
+        return Err("provide a trace selector and a path for symbol lookup".into());
+    }
     let string = |v: &Value| {
         v.as_str()
             .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0') && s.len() <= 4096)
@@ -105,6 +143,9 @@ pub(super) fn validate(name: &str, args: &Map<String, Value>) -> std::result::Re
     let relative = |v: &Value| string(v) && path(v.as_str().unwrap()).is_ok();
     for (key, v) in args {
         let valid = match key.as_str() {
+            "plan" => v.get("operations").is_some_and(Value::is_array),
+            "approve" => v.is_boolean(),
+            "path" => relative(v),
             "guide" | "include_symbols" | "include_comments" => v.is_boolean(),
             "repo_dir" => string(v) && Path::new(v.as_str().unwrap()).is_absolute(),
             "output_path" | "output_dir" | "template_path" | "scope" => relative(v),
@@ -140,6 +181,10 @@ pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<
         for &key in t.keys {
             props[key]=match key {
                 "repo_dir" => repo.clone(),
+                "scope" if t.name=="hachi_audit"=>json!({"type":"string","enum":["repo","target","module","feature","path","stack-upgrade"],"default":"repo"}),
+                "path"=>relative.clone(),
+                "approve"=>json!({"type":"boolean","default":false}),
+                "plan"=>plan_input(),
                 "paths" => json!({"type":"array","items":relative,"minItems":1,"maxItems":512}),
                 "substitutions"=>json!({"type":"object","additionalProperties":{"type":"string"}}),
                 "include_symbols"|"include_comments"=>json!({"type":"boolean","default":true}),
@@ -150,6 +195,14 @@ pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<
             };
         }
         let mut schema=json!({"type":"object","properties":props,"required":t.required,"additionalProperties":false});
+        if t.name=="hachi_trace" {
+            schema["anyOf"]=json!(["target","module","feature","path","contract","rule"].iter().map(|k|json!({"required":[k]})).collect::<Vec<_>>());
+            schema["if"]=json!({"required":["symbol"]});
+            schema["then"]=json!({"required":["path"]});
+        }
+        let annotations=if t.name=="hachi_apply_plan" {
+            json!({"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false})
+        } else {local.clone()};
         if t.name=="hachi_scaffold" {
             schema["if"]=json!({"properties":{"target":{"pattern":"^(kotlin-|wear-app$)"}}});
             schema["then"]=json!({"properties":{"name":{"not":{"pattern":scaffold::reserved_names(true).as_str()}}}});
@@ -160,8 +213,47 @@ pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<
                 "then":{"properties":{"name":{"not":{"pattern":scaffold::reserved_names(false).as_str()}}}}
             });
         }
-        json!({"name":t.name,"description":t.description,"annotations":local,"inputSchema":schema})
+        json!({"name":t.name,"description":t.description,"annotations":annotations,"inputSchema":schema})
     }).collect()
+}
+
+fn plan_input() -> Value {
+    let s = json!({"type":"string"});
+    let digest = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
+    json!({"type":"object","required":["operations"],"properties":{
+        "expected_snapshot_id":s,"expected_contract_fingerprint":s,"snapshot_id":s,"contract_fingerprint":s,
+        "operations":{"type":"array","items":{"type":"object","required":["path","action"],
+            "properties":{"path":s,"action":{"enum":["create","update","delete","noop"]},"content":s,
+            "base_sha256":{"type":["string","null"]},"pre_sha256":{"type":["string","null"]},
+            "expected_sha256":digest,"post_sha256":digest},
+            "if":{"properties":{"action":{"enum":["create","update"]}}},"then":{"required":["content"]}}}}})
+}
+
+// Supply a flat form alongside the deterministic questions. The client can
+// present it when ready without a server request or a blocked reader.
+pub(super) fn elicitation(result: &mut Value, supported: bool) {
+    let result = if result.get("change_plan").is_some_and(Value::is_object) {
+        &mut result["change_plan"]
+    } else {
+        result
+    };
+    let Some(questions) = result.get("next_questions").and_then(Value::as_array) else {
+        return;
+    };
+    if supported && !questions.is_empty() {
+        let properties: Map<_, _> = questions
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                (
+                    format!("answer_{}", i + 1),
+                    json!({"type":"string","title":q["kind"],"description":q["prompt"]}),
+                )
+            })
+            .collect();
+        result["elicitation_schema"] = record(Value::Object(properties));
+    }
+    result["elicitation_supported"] = json!(supported);
 }
 
 fn record(properties: Value) -> Value {
@@ -174,6 +266,69 @@ pub(super) fn schema(name: &str) -> Value {
     let n = json!({"type":"integer","minimum":0});
     let strings = json!({"type":"array","items":s});
     let list = |item: Value| json!({"type":"array","items":item});
+    if matches!(name, "hachi_audit" | "hachi_trace" | "hachi_apply_plan") {
+        let obj = json!({"type":"object"});
+        let rows = list(obj.clone());
+        let mut properties = json!({"snapshot_id":s,"contract_fingerprint":s,"guidance":workflow::guidance_schema()});
+        let mut schema = json!({"type":"object"});
+        match name {
+            "hachi_trace" => {
+                for key in ["targets", "features", "consumers", "docs", "tests"] {
+                    properties[key] = strings.clone();
+                }
+                for key in [
+                    "modules",
+                    "contracts",
+                    "rules",
+                    "files",
+                    "symbols",
+                    "warnings",
+                ] {
+                    properties[key] = rows.clone();
+                }
+                schema["required"] = json!([
+                    "snapshot_id",
+                    "contract_fingerprint",
+                    "targets",
+                    "modules",
+                    "contracts",
+                    "rules",
+                    "files",
+                    "symbols",
+                    "features",
+                    "consumers",
+                    "docs",
+                    "tests",
+                    "warnings"
+                ]);
+            }
+            "hachi_apply_plan" => {
+                properties["status"] = json!({"enum":["dry_run","applied","error"]});
+                properties["dry_run"] = json!({"type":"boolean"});
+                properties["summary"] = record(json!({"create":n,"update":n,"delete":n,"noop":n}));
+                properties["warnings"] = strings;
+                for key in ["code", "message", "rollback"] {
+                    properties[key] = s.clone();
+                }
+                schema["oneOf"] = json!([{"required":["status","dry_run","summary","snapshot_id","contract_fingerprint"]},{"required":["status","code","message","rollback"]}]);
+            }
+            _ => {
+                properties["version"] = json!({"const":"2.1.0"});
+                for key in ["status", "text", "scope", "$schema"] {
+                    properties[key] = s.clone();
+                }
+                for key in ["findings", "migration_tasks", "runs"] {
+                    properties[key] = rows.clone();
+                }
+                properties["change_plan"] = json!({"type":["object","null"]});
+                properties["summary"] =
+                    record(json!({"total":n,"by_severity":obj,"by_category":obj}));
+                schema["oneOf"] = json!([{"required":["status","summary","snapshot_id","contract_fingerprint","findings","migration_tasks"]},{"required":["version","runs"]},{"required":["text","snapshot_id"]}]);
+            }
+        }
+        schema["properties"] = properties;
+        return schema;
+    }
     let mut binding = record(
         json!({"target":s,"role":s,"source":s,"provenance":{"type":"string","enum":["Declared","Derived","Inferred","Unresolved"]}}),
     );
@@ -181,6 +336,7 @@ pub(super) fn schema(name: &str) -> Value {
     let mut props =
         json!({"snapshot_id":s,"warnings":list(record(json!({"code":s,"message":s,"source":s})))});
     if !matches!(name, "hachi_resolve_contract" | "hachi_inspect_artifacts") {
+        props["contract_fingerprint"] = s.clone();
         props["schema_version"] = json!({"type":"string","const":"hachi.change_plan/v1"});
         let nullable = json!({"type":["string","null"]});
         props["scope"] = json!({"type":"object","required":["kind"],"additionalProperties":false,"properties":{
@@ -194,7 +350,7 @@ pub(super) fn schema(name: &str) -> Value {
         ));
         props["operations"] = list(record(
             json!({"path":s,"action":{"type":"string","enum":["create","update","noop"]},"owner_target":s,
-            "pre_sha256":{"type":["string","null"]},"post_sha256":s,"content":s,"diff":s,"provenance":strings}),
+            "pre_sha256":{"type":["string","null"]},"base_sha256":{"type":["string","null"]},"post_sha256":s,"content":s,"diff":s,"provenance":strings}),
         ));
     }
     if name == "hachi_resolve_contract" {
@@ -231,6 +387,10 @@ pub(super) fn schema(name: &str) -> Value {
         props["coverage"] = coverage;
     }
     let mut out = record(props);
+    if out["properties"].get("next_questions").is_some() {
+        out["properties"]["elicitation_supported"] = json!({"type":"boolean"});
+        out["properties"]["elicitation_schema"] = json!({"type":"object"});
+    }
     out["properties"]["guidance"] = workflow::guidance_schema();
     out
 }
@@ -307,13 +467,19 @@ mod tests {
             for &key in tool.required {
                 args[key] = json!(choices(key).map_or("example", |choices| choices[0]));
             }
+            if tool.name == "hachi_apply_plan" {
+                args["plan"] = json!({"operations":[]});
+            }
+            if tool.name == "hachi_trace" {
+                args["target"] = json!("rust-backend");
+            }
             let msg = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":tool.name,"arguments":args}});
             let guard = server.admit(&msg, &hub).unwrap().unwrap();
             let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}});
             server.admit(&cancel, &hub).unwrap();
             assert!(
                 server
-                    .handle_single(&msg, false, guard.flags.get(&json!(7)))
+                    .handle_single(&msg, false, guard.flags.get(&json!(7)), &|_| {})
                     .is_none()
             );
         }

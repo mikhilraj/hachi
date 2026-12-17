@@ -85,6 +85,7 @@ pub struct McpServer {
     graphs: Arc<GraphCache>,
     workflows: Arc<workflow::Store>,
     offline: bool,
+    elicitation: bool,
     /// Protocol revision agreed by this session's `initialize`; `None` until the session is
     /// initialized.
     protocol_version: Option<&'static str>,
@@ -96,6 +97,7 @@ impl McpServer {
             offline,
             graphs: Arc::default(),
             workflows: Arc::default(),
+            elicitation: false,
             protocol_version: None,
         }
     }
@@ -150,6 +152,7 @@ impl McpServer {
             offline: self.offline,
             graphs: self.graphs.clone(),
             workflows: self.workflows.clone(),
+            elicitation: self.elicitation,
             protocol_version: self.protocol_version,
         }
     }
@@ -231,7 +234,7 @@ impl McpServer {
                 scope.spawn(move || execute_frame(worker, msg, guard, out));
                 Ok(())
             }
-            Ok(None) => out.write_frame(self.respond(&msg, &CancelFlags::new())),
+            Ok(None) => out.write_frame(self.respond(&msg, &CancelFlags::new(), &|_| {})),
         }
     }
 
@@ -285,14 +288,19 @@ impl McpServer {
 
     /// Encode each reply once, reserving room for every later ID. Keep the encoded
     /// members separate until publication so cancellation never requires reparsing JSON.
-    fn respond(&mut self, msg: &Value, flags: &CancelFlags) -> ResponseFrame {
+    fn respond(
+        &mut self,
+        msg: &Value,
+        flags: &CancelFlags,
+        notify: &dyn Fn(&Value),
+    ) -> ResponseFrame {
         let mut frame = ResponseFrame {
             batch: msg.is_array(),
             replies: Vec::new(),
         };
         let Value::Array(messages) = msg else {
             let flag = msg.get("id").and_then(|id| flags.get(id));
-            if let Some(resp) = self.handle_single(msg, false, flag) {
+            if let Some(resp) = self.handle_single(msg, false, flag, notify) {
                 frame.push(&resp, MAX_RESPONSE_BYTES, flag);
             }
             return frame;
@@ -309,7 +317,7 @@ impl McpServer {
             // From here on, kept only for the messages after this one.
             reserved -= shortest;
             let flag = message.get("id").and_then(|id| flags.get(id));
-            let Some(resp) = self.handle_single(message, true, flag) else {
+            let Some(resp) = self.handle_single(message, true, flag, notify) else {
                 continue;
             };
             let room = MAX_RESPONSE_BYTES.saturating_sub(written + 1 + reserved);
@@ -338,7 +346,7 @@ impl McpServer {
         let empty = CancelFlags::new();
         let flags = guard.as_ref().map_or(&empty, |guard| &guard.flags);
         let mut line = Vec::new();
-        self.respond(msg, flags).write_to(&mut line).ok()?;
+        self.respond(msg, flags, &|_| {}).write_to(&mut line).ok()?;
         serde_json::from_slice(&line).ok()
     }
 
@@ -377,6 +385,7 @@ impl McpServer {
         msg: &Value,
         in_batch: bool,
         flag: Option<&Arc<AtomicBool>>,
+        notify: &dyn Fn(&Value),
     ) -> Option<Value> {
         let (method, raw_id) = match request_parts(msg, in_batch) {
             Ok(parts) => parts,
@@ -410,6 +419,8 @@ impl McpServer {
                     .find(|supported| *supported == requested_version)
                     .unwrap_or(DEFAULT_PROTOCOL_VERSION);
                 self.protocol_version = Some(negotiated);
+                self.elicitation = self.structured_output()
+                    && msg["params"]["capabilities"]["elicitation"].is_object();
                 Some(jsonrpc_ok(
                     id,
                     json!({
@@ -425,7 +436,7 @@ impl McpServer {
                             "name": "hachi",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. Queries and preview tools are read-only. Workflow tools keep session state in memory. hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
+                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. Queries and preview tools are read-only. hachi_apply_plan writes only with explicit approval. Workflow tools keep session state in memory. hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
                     }),
                 ))
             }
@@ -454,7 +465,7 @@ impl McpServer {
                     Err(msg) => return Some(jsonrpc_error(id, -32602, msg)),
                 };
                 match method {
-                    "tools/call" => self.answer_tool_call(id, params, flag),
+                    "tools/call" => self.answer_tool_call(id, params, flag, notify),
                     "prompts/list" | "prompts/get" => Some(prompts::answer(id, method, params)),
                     "resources/read" => Some(self.read_resource(id, params)),
                     "resources/list" => Some(self.list_resources(id, params)),
@@ -566,6 +577,7 @@ impl McpServer {
         id: Value,
         params_obj: &Map<String, Value>,
         flag: Option<&Arc<AtomicBool>>,
+        notify: &dyn Fn(&Value),
     ) -> Option<Value> {
         let (name, args) = match self.begin_tool_call(&id, params_obj) {
             Ok(ready) => ready,
@@ -575,10 +587,41 @@ impl McpServer {
             return None;
         }
         let _scope = flag.cloned().map(CancelScope::enter);
+        let token = params_obj
+            .get("_meta")
+            .and_then(|meta| meta.get("progressToken"))
+            .filter(|_| {
+                matches!(
+                    name,
+                    "hachi_run_gates"
+                        | "hachi_audit"
+                        | "hachi_scaffold"
+                        | "hachi_docs"
+                        | "hachi_apply_plan"
+                )
+            });
+        let progress = |step, message: &str| {
+            if let Some(token) = token {
+                notify(&json!({"jsonrpc":"2.0","method":"notifications/progress",
+                    "params":{"progressToken":token,"progress":step,"total":2,"message":format!("{name} {message}")}}));
+            }
+        };
+        progress(0, "started");
+        if flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return None;
+        }
         let outcome = self.dispatch_guided(name, args);
         if flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
             return None;
         }
+        progress(
+            2,
+            if outcome.as_ref().is_ok_and(|b| !b.is_error) {
+                "finished"
+            } else {
+                "failed"
+            },
+        );
         self.tool_response(id, name, outcome)
     }
 
@@ -599,7 +642,7 @@ impl McpServer {
                     "isError": body.is_error
                 });
                 if self.structured_output()
-                    && !body.is_error
+                    && (!body.is_error || name == "hachi_apply_plan")
                     && (graph_fields(name).is_some()
                         || compiler::keys(name).is_some()
                         || name.starts_with("hachi_workflow_"))
@@ -651,11 +694,14 @@ impl McpServer {
     ) -> std::result::Result<ToolBody, ToolCallError> {
         if compiler::keys(name).is_some() {
             let repo = Path::new(args.get("repo_dir").and_then(Value::as_str).unwrap_or("."));
-            let result = self
+            let mut result = self
                 .graphs
                 .compile_tool(repo, name, args)
                 .map_err(ToolCallError::ToolError)?;
-            return compiler::body(&result);
+            compiler::elicitation(&mut result, self.elicitation);
+            let mut body = compiler::body(&result)?;
+            body.is_error = name == "hachi_apply_plan" && result["status"] == "error";
+            return Ok(body);
         }
         // `repo_path` selects the repository, so it is used byte-for-byte as given: trimming
         // would silently redirect `consumer ` to its sibling `consumer`. It must be absolute, as
@@ -1794,7 +1840,11 @@ fn execute_frame<W: Write + Send>(
     out: &SharedWriter<W>,
 ) {
     let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let frame = server.respond(&msg, &guard.flags);
+        let frame = server.respond(&msg, &guard.flags, &|notification| {
+            if let Err(err) = emit(out, notification) {
+                out.hub.active().fail(err);
+            }
+        });
         guard.hub.active().writing += 1;
         guard.writing = true;
         out.write_frame(frame)
@@ -2055,6 +2105,16 @@ fn graph_fields(name: &str) -> Option<&'static [(&'static str, &'static str, &'s
                 "affected_targets",
                 "array",
                 "Reached targets and their roles.",
+            ),
+            (
+                "traced_files",
+                "array",
+                "Source and supporting files on disk.",
+            ),
+            (
+                "traced_symbols",
+                "array",
+                "Source declarations by file and line.",
             ),
             ("affected_contracts", "array", "Reached product contracts."),
             ("affected_rules", "array", "Reached design rules."),
@@ -2546,7 +2606,7 @@ mod tests {
         let hub = InFlight::default();
         for msg in [tool(1), json!([tool(1)]), json!([tool(1), tool(2)])] {
             let guard = server.admit(&msg, &hub).unwrap().unwrap();
-            let frame = server.respond(&msg, &guard.flags);
+            let frame = server.respond(&msg, &guard.flags, &|_| {});
             assert_eq!(frame.replies.len(), guard.flags.len());
             let out = SharedWriter {
                 inner: Mutex::new(Vec::new()),
@@ -2731,7 +2791,7 @@ mod tests {
         // The answer is the line the stdio transport writes for the same frame.
         let mut line = Vec::new();
         batch_server()
-            .respond(&batch, &CancelFlags::new())
+            .respond(&batch, &CancelFlags::new(), &|_| {})
             .write_to(&mut line)
             .expect("write into memory");
         assert_eq!(

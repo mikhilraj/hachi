@@ -1,0 +1,248 @@
+use super::*;
+use regex::Regex;
+use std::sync::LazyLock;
+
+// Escape literal stack text first. A placeholder matches one segment,
+// except for a package path which can span several directories.
+fn pattern(value: &str) -> Result<Regex> {
+    static SLOT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{(\w+)\}").unwrap());
+    let mut result = String::from("^");
+    let mut end = 0;
+    for slot in SLOT.captures_iter(value) {
+        let span = slot.get(0).unwrap();
+        result.push_str(&regex::escape(&value[end..span.start()]));
+        result.push_str(if slot[1].ends_with("_path") {
+            ".+"
+        } else {
+            "[^/]+"
+        });
+        end = span.end();
+    }
+    result.push_str(&regex::escape(&value[end..]));
+    result.push('$');
+    Regex::new(&result).map_err(|_| invalid("invalid layout pattern"))
+}
+
+struct Layout {
+    folder: Regex,
+    files: Vec<Regex>,
+}
+
+impl Compiler {
+    fn layouts(&mut self, target: &str, layer: &str) -> Result<Vec<Layout>> {
+        let graph = self.graph.clone();
+        let mut result = vec![];
+        for n in graph
+            .graph
+            .node_weights()
+            .filter(|n| n.kind == Kind::FolderStructure && n.target == target)
+        {
+            let relative = rel_below(&n.path, "product/overrides");
+            let directory = relative.split('/').nth(2).unwrap_or("");
+            if !directory.ends_with(".toml") && directory != layer {
+                continue;
+            }
+            let doc = self.metadata(&n.path)?;
+            let Some(paths) = doc.get("paths") else {
+                continue;
+            };
+            let declared = doc
+                .get("category")
+                .map(|c| field(c, "layer"))
+                .unwrap_or_default();
+            if !declared.is_empty() && declared != layer {
+                continue;
+            }
+            let folder = field(
+                paths,
+                if target == "kotlin-app" {
+                    "feature_path"
+                } else {
+                    "app_path"
+                },
+            );
+            if folder.is_empty() {
+                continue;
+            }
+            let files = doc
+                .get("files")
+                .and_then(Toml::as_table)
+                .into_iter()
+                .flat_map(|t| t.values())
+                .filter_map(Toml::as_str)
+                .filter(|v| symbols::language(v).is_some())
+                .map(pattern)
+                .collect::<Result<Vec<_>>>()?;
+            result.push(Layout {
+                folder: pattern(&folder.replace("{layer}", layer))?,
+                files,
+            });
+        }
+        Ok(result)
+    }
+
+    pub(super) fn structure(
+        &mut self,
+        modules: &[&ModuleSummary],
+        files: &[Source<'_>],
+        paths: &[String],
+        report: &mut Report,
+    ) -> Result<()> {
+        let selected =
+            |base: &str| paths.is_empty() || paths.iter().any(|p| under(base, p) || under(p, base));
+        for &m in modules {
+            if m.phase == "2" || m.pending_identity {
+                continue;
+            }
+            let bases = self.graph.module_paths(m);
+            let mut found = false;
+            for base in &bases {
+                if !selected(base) || !self.repo.is_dir(base)? {
+                    continue;
+                }
+                found = true;
+                if m.target == "kotlin-app" {
+                    continue;
+                }
+                for layer in &m.layers {
+                    if dir::component_problem(layer).is_some() {
+                        continue;
+                    }
+                    let dir = format!("{base}/{layer}");
+                    if selected(&dir) && !self.repo.is_dir(&dir)? {
+                        report.add(
+                            "structural",
+                            "error",
+                            "missing_layer",
+                            &dir,
+                            1,
+                            &format!("Missing {layer} layer for {}", m.name),
+                        );
+                    }
+                }
+            }
+            if !found && let Some(base) = bases.iter().find(|b| selected(b)) {
+                report.add(
+                    "structural",
+                    "error",
+                    "missing_module",
+                    base,
+                    1,
+                    &format!("Missing {} module for {}", m.name, m.target),
+                );
+            }
+        }
+        let mut cache = BTreeMap::new();
+        for file in files.iter().filter(|f| f.kind == "source") {
+            let target = file.target;
+            let roots = self.roots(target);
+            let rel = roots
+                .iter()
+                .filter(|r| under(&file.path, r))
+                .max_by_key(|r| r.len())
+                .map_or(file.path.as_str(), |root| rel_below(&file.path, root));
+            let Some(module) = file.module else {
+                let misplaced = modules
+                    .iter()
+                    .any(|m| m.target == target && rel.split('/').any(|part| part == m.name));
+                if misplaced
+                    || rel.starts_with("crates/")
+                        && !rel.starts_with("crates/shared/")
+                        && rel.split('/').count() >= 3
+                {
+                    report.add(
+                        "structural",
+                        "error",
+                        if misplaced {
+                            "misplaced_module"
+                        } else {
+                            "undeclared_module"
+                        },
+                        &file.path,
+                        1,
+                        "File is outside the declared module layout",
+                    );
+                }
+                continue;
+            };
+            let Some(layer) = file.layer else {
+                if !module.layers.is_empty() && rel.contains("/src/") {
+                    report.add(
+                        "structural",
+                        "warning",
+                        "undeclared_file",
+                        &file.path,
+                        1,
+                        "Source outside a declared layer",
+                    );
+                }
+                continue;
+            };
+            if !module.layers.iter().any(|l| l == layer) {
+                report.add(
+                    "structural",
+                    "error",
+                    "undeclared_layer",
+                    &file.path,
+                    1,
+                    &format!("Layer {layer} is absent from the module manifest"),
+                );
+                continue;
+            }
+            let Some((dir, name)) = file.path.rsplit_once('/') else {
+                continue;
+            };
+            if matches!(
+                name,
+                "mod.rs" | "lib.rs" | "main.rs" | "build.rs" | "build.gradle.kts"
+            ) {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) = cache.entry((target, layer))
+            {
+                entry.insert(self.layouts(target, layer)?);
+            }
+            let layouts = &cache[&(target, layer)];
+            let local_dir = rel.rsplit_once('/').map_or("", |p| p.0);
+            if !layouts.is_empty()
+                && !layouts.iter().any(|l| {
+                    (l.folder.is_match(dir) || l.folder.is_match(local_dir))
+                        && (l.files.is_empty() || l.files.iter().any(|p| p.is_match(name)))
+                })
+            {
+                report.add(
+                    "structural",
+                    "warning",
+                    "undeclared_file",
+                    &file.path,
+                    1,
+                    &format!("No {target} {layer} folder structure declares this file"),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_slots_obey_directory_boundaries_and_literal_extensions() {
+        let rule = pattern("crates/{module}/src/{name}.rs").unwrap();
+        assert!(rule.is_match("crates/items/src/list.rs"));
+        for path in [
+            "crates/a/b/src/list.rs",
+            "crates/a/src/listXrs",
+            "crates/a/src/list.rs.bak",
+        ] {
+            assert!(!rule.is_match(path));
+        }
+        assert!(
+            pattern("src/{project_package_path}/{module}")
+                .unwrap()
+                .is_match("src/org/example/items")
+        );
+    }
+}

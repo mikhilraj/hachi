@@ -207,7 +207,7 @@ impl GraphCache {
             json!({
                 "repo_dir":repo, "snapshot_id":arch.snapshot_id,"seeds":[],
                 "affected_targets":[],"affected_contracts":[],"affected_rules":[],"affected_templates":[],
-                "affected_folder_structures":[],
+                "traced_files":[],"traced_symbols":[],"affected_folder_structures":[],
                 "declared_impacts":[],"advisory_impacts":[],"recommended_gates":["check","boundaries"]
             }),
             max,
@@ -269,9 +269,40 @@ impl GraphCache {
             }
         }
         walk.walk(&arch, depth)?;
+        let mut targets: BTreeSet<_> = walk
+            .visited
+            .keys()
+            .map(|(i, _, _)| &arch.graph[*i])
+            .filter(|n| n.kind == Kind::Target)
+            .map(|n| n.target.as_str())
+            .chain(
+                walk.unexpanded_owners
+                    .iter()
+                    .map(|(i, _, _)| arch.graph[*i].target.as_str()),
+            )
+            .collect();
+        // Explicit owners can exist without a producer edge. Include their
+        // live sources without changing the historical dependency traversal.
+        if let Some(id) = filter.contract.and_then(|name| arch.contract_index(name))
+            && let Some(bindings) = arch.declarations.resolved.get(&id)
+        {
+            targets.extend(
+                bindings
+                    .0
+                    .iter()
+                    .filter(|b| b.provenance != "Unresolved")
+                    .map(|b| b.target.as_str()),
+            );
+        }
         walk.write(&arch, &mut out);
         for warning in &arch.warnings {
             out.push("warnings", json!(warning));
+        }
+        if let Err(e) = compile::trace::impact(&arch, root, &targets, filter, &mut out) {
+            if matches!(e, HachiError::Cancelled) {
+                return Err(e);
+            }
+            out.push("warnings", json!(format!("Source trace incomplete: {e}")));
         }
         Ok(out.finish())
     }
