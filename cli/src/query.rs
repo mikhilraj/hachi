@@ -62,13 +62,24 @@ fn trailing_marker(item: &toml_edit::Item, text: &str) -> bool {
     })
 }
 
+fn list_marker(list: &toml_edit::Item, text: &str) -> bool {
+    trailing_marker(list, text)
+        || list.is_array()
+            && list.span().is_some_and(|span| {
+                let tail = text[span.start + 1..].trim_start_matches([' ', '\t']);
+                tail.starts_with('#') && has_fill(tail.lines().next().unwrap_or_default())
+            })
+}
+
 fn marked(item: &toml_edit::Item, text: &str) -> bool {
     trailing_marker(item, text)
         || item.as_str().is_some_and(has_fill)
         || item.span().is_some_and(|span| has_fill(&text[span]))
         || item
-            .as_table()
+            .as_table_like()
             .is_some_and(|t| t.iter().any(|(_, v)| marked(v, text)))
+        || (item.is_array() || item.is_array_of_tables())
+            && (0..).map_while(|i| item.get(i)).any(|v| marked(v, text))
 }
 
 /// Summary of one `[[modules]]` row from `product/product.toml`.
@@ -83,6 +94,8 @@ pub struct ModuleSummary {
     pub(crate) invalid_phase: bool,
     #[serde(skip)]
     pub(crate) invalid_features: bool,
+    #[serde(skip)]
+    pub(crate) pending_identity: bool,
     pub layers: Vec<String>,
     pub exports: Option<bool>,
     pub features: Vec<String>,
@@ -1130,26 +1143,30 @@ fn load_scope_from(
                 _ => String::new(),
             };
             budget.charge_all([name.as_str(), &target, &phase])?;
+            let row = &syntax["modules"][index];
             let module = ModuleSummary {
+                pending_identity: trailing_marker(row, &text)
+                    || ["name", "target"]
+                        .iter()
+                        .any(|k| row.get(*k).is_some_and(|v| marked(v, &text))),
                 name,
                 target,
                 phase,
                 invalid_phase: !matches!(
                     tbl.get("phase"),
                     None | Some(toml::Value::Integer(1 | 2))
-                ) || syntax["modules"][index]
-                    .get("phase")
-                    .is_some_and(|v| marked(v, &text)),
-                invalid_features: tbl.get("features").is_some_and(|v| {
-                    v.as_array().is_none_or(|ids| {
-                        ids.is_empty()
-                            || ids.iter().any(|id| {
-                                id.as_str().is_none_or(|s| {
-                                    s.trim().is_empty() || s.trim() != s || has_fill(s)
+                ) || row.get("phase").is_some_and(|v| marked(v, &text)),
+                invalid_features: row.get("features").is_some_and(|v| marked(v, &text))
+                    || tbl.get("features").is_some_and(|v| {
+                        v.as_array().is_none_or(|ids| {
+                            ids.is_empty()
+                                || ids.iter().any(|id| {
+                                    id.as_str().is_none_or(|s| {
+                                        s.trim().is_empty() || s.trim() != s || has_fill(s)
+                                    })
                                 })
-                            })
-                    })
-                }),
+                        })
+                    }),
                 layers: charged_strings(tbl, "layers", budget)?,
                 exports: tbl.get("exports").and_then(|v| v.as_bool()),
                 features: charged_strings(tbl, "features", budget)?,

@@ -56,7 +56,8 @@ impl ArchGraph {
         let mut modules = BTreeSet::new();
         for row in &self.scope.modules {
             if target.is_none_or(|t| t == row.target) {
-                report.modules_ok &= !row.invalid_phase
+                report.modules_ok &= !row.pending_identity
+                    && !row.invalid_phase
                     && !row.invalid_features
                     && !row.name.trim().is_empty()
                     && modules.insert((row.target.as_str(), row.name.as_str()));
@@ -71,7 +72,12 @@ impl ArchGraph {
             match node.kind {
                 Kind::Contract => {
                     report.contracts += 1;
-                    report.contracts_ok &= !self.unresolved(i);
+                    report.contracts_ok &= !self.unresolved(i)
+                        && !self
+                            .declarations
+                            .resolved
+                            .get(&i)
+                            .is_some_and(bindings::Bindings::conflicting_owners);
                 }
                 Kind::Target if selection.targets.contains(node.target.as_str()) => {
                     report.bindings_ok &= !self.unresolved(i);

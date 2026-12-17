@@ -38,7 +38,7 @@ struct Section {
 }
 
 impl Compiler {
-    fn schema(&mut self, source: &str) -> Result<Schema> {
+    fn schema(&mut self, source: &str, role: &str) -> Result<Schema> {
         let doc = self.metadata(source)?;
         let meta = doc.get("metadata").unwrap_or(&doc);
         let mut schema = Schema {
@@ -69,15 +69,21 @@ impl Compiler {
                     .unwrap_or_default(),
             );
         }
+        let required_for_role = doc
+            .get("role_requirements")
+            .and_then(|rules| rules.get(role))
+            .and_then(Toml::as_array);
         for section in sections {
             let name = field(&section, "name");
             if name.is_empty() {
                 continue;
             }
-            let required = section
-                .get("required")
-                .and_then(Toml::as_bool)
-                .unwrap_or(false);
+            let required = required_for_role
+                .is_some_and(|names| names.iter().any(|v| v.as_str() == Some(name)))
+                || section
+                    .get("required")
+                    .and_then(Toml::as_bool)
+                    .unwrap_or(false);
             if required {
                 schema.required.push(name.into());
             }
@@ -199,7 +205,7 @@ impl Compiler {
         if action == "schema" && !args.contains_key("paths") {
             for paths in candidates.values() {
                 let source = closest(paths, "").unwrap();
-                schemas.insert(source, self.schema(source)?);
+                schemas.insert((source, ""), self.schema(source, "")?);
             }
         } else {
             let paths = self.files(args)?;
@@ -231,7 +237,11 @@ impl Compiler {
                     files: 1,
                     ..Coverage::default()
                 };
-                for mut symbol in symbols::scan(&text, lang)? {
+                let declarations = symbols::scan(&text, lang)?;
+                let header = (path.ends_with(".gradle.kts")
+                    && !declarations.iter().any(|s| s.kind == "package"))
+                .then(|| symbols::script_header(&path, &text));
+                for mut symbol in header.into_iter().chain(declarations) {
                     check_cancelled()?;
                     symbol.kind = element_kind(&symbol, lang).to_owned();
                     if !kind.is_empty() && symbol.kind != kind {
@@ -242,10 +252,17 @@ impl Compiler {
                         .get(&(owner, symbol.kind.as_str()))
                         .and_then(|v| closest(v, &path));
                     let schema = if let Some(source) = matched {
-                        if let Entry::Vacant(entry) = schemas.entry(source) {
-                            entry.insert(self.schema(source)?);
+                        let role = if symbol.kind == "file" && source.contains("/composition_root/")
+                        {
+                            file_role(&path)
+                        } else {
+                            ""
+                        };
+                        let key = (source, role);
+                        if let Entry::Vacant(entry) = schemas.entry(key) {
+                            entry.insert(self.schema(source, role)?);
                         }
-                        let schema = &schemas[source];
+                        let schema = &schemas[&key];
                         sources.extend(schema.sources.iter().cloned());
                         local.matched += 1;
                         Some(schema)
@@ -376,15 +393,44 @@ fn verify_edits(
     Ok(())
 }
 
+fn file_role(path: &str) -> &'static str {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    match file {
+        "build.gradle.kts" => "gradle_build_file",
+        "settings.gradle.kts" => "settings_includes",
+        _ if path.contains("build-logic/convention/src/main/kotlin/") => "convention_plugin",
+        "NotificationExtras.kt" => "public_constants",
+        "Bootstrap.kt" | "BootstrapError.kt" => "bootstrap",
+        "SdkGraph.kt" => "graph",
+        "EventsWiring.kt" => "concern_wiring",
+        "LogcatSink.kt" => "sink",
+        "MainActivity.kt" => "activity",
+        "IntentRouting.kt" => "intent_routing",
+        "AppModule.kt" | "SdkModule.kt" => "di_module",
+        "JvmClock.kt" | "LogcatLogger.kt" | "SdkForwardingLogger.kt" => "technical_adapter",
+        _ if file.ends_with("Phase.kt") => "phase",
+        _ if file.ends_with("Wiring.kt") => "module_wiring",
+        _ if file.ends_with("Sdk.kt") => "entry_object",
+        _ if file.ends_with("Application.kt") => "application",
+        _ if file.ends_with("App.kt") => "root_composable",
+        _ if file.ends_with("AppState.kt") => "app_state",
+        _ if file.ends_with("NavDisplay.kt") => "nav_host",
+        _ => "",
+    }
+}
+
 fn closest<'a>(paths: &[&'a str], file: &str) -> Option<&'a str> {
-    let convention = file.contains("build-logic/convention/src/main/kotlin/");
+    let composition = file.contains("build-logic/convention/src/main/kotlin/")
+        || file.ends_with(".gradle.kts")
+        || file.contains("android/sdk/runtime/")
+        || file.contains("android/app/src/") && !file_role(file).is_empty();
     paths.iter().copied().max_by_key(|p| {
         let overlap = p
             .split('/')
             .filter(|s| file.split('/').any(|v| v == *s))
             .count();
         (
-            convention && p.contains("/comment-structures/composition_root/"),
+            composition && p.contains("/comment-structures/composition_root/"),
             overlap,
             p.starts_with("product/overrides/"),
             p.contains("/modules/"),
@@ -571,7 +617,9 @@ fn parameter_entry(value: &str, tagged: bool) -> Option<(&str, &str)> {
         return None;
     }
     let bare = list_item(value).unwrap_or(value);
-    let (name, rest) = if let Some(quoted) = bare.strip_prefix('`') {
+    let (name, rest) = if tagged && let Some(bracketed) = bare.strip_prefix('[') {
+        bracketed.split_once(']')?
+    } else if let Some(quoted) = bare.strip_prefix('`') {
         let (signature, rest) = quoted.split_once('`')?;
         (signature.split([':', ' ']).next()?, rest.trim_start())
     } else {
@@ -594,12 +642,13 @@ fn parameter_entry(value: &str, tagged: bool) -> Option<(&str, &str)> {
 
 // Doxygen allows a space between @param and its direction. Other tags
 // can include a heading, e.g. "@note Thread-safety:".
-fn tagged_section<'a>(line: &'a str, schema: Option<&'a Schema>) -> (&'a str, &'a str) {
+fn tagged_section<'a>(line: &'a str, schema: Option<&'a Schema>, lang: &str) -> (&'a str, &'a str) {
     if let Some(rest) = line.strip_prefix("@param")
         && rest.starts_with(['[', ' ', '\t'])
     {
         let rest = rest.trim_start();
-        if let Some((direction, text)) = rest.strip_prefix('[').and_then(|s| s.split_once(']'))
+        if lang != "kotlin"
+            && let Some((direction, text)) = rest.strip_prefix('[').and_then(|s| s.split_once(']'))
             && matches!(direction, "in" | "out" | "in,out" | "in, out")
         {
             if direction == "out"
@@ -723,6 +772,7 @@ impl<'a> Comment<'a> {
             } else {
                 trimmed
                     .strip_prefix("///")
+                    .or_else(|| trimmed.strip_prefix("//"))
                     .map_or(raw, |s| s.strip_prefix(' ').unwrap_or(s))
             };
             let index = result.lines.len();
@@ -746,7 +796,16 @@ impl<'a> Comment<'a> {
             let heading = if fenced || continuation {
                 None
             } else if tagged {
-                Some(tagged_section(line, schema))
+                if lang == "kotlin" && line.starts_with("@receiver ") {
+                    let name = if symbol.parameters.iter().any(|p| p == "@receiver") {
+                        line
+                    } else {
+                        &line[1..]
+                    };
+                    Some(("param", name))
+                } else {
+                    Some(tagged_section(line, schema, lang))
+                }
             } else if markdown_title && current.is_empty() && line.starts_with("# ") {
                 Some(("Role Title", line[2..].trim()))
             } else if current == "role title"
@@ -810,10 +869,15 @@ impl<'a> Comment<'a> {
                     let bare =
                         !tagged && !marked && !value.starts_with('`') && indent <= section_indent;
                     let declared = symbol.parameters.iter().any(|p| p == name);
-                    // A prose bullet has no syntactic parameter marker. Never
-                    // remove its first word as an obsolete argument.
+                    // Only delete a stale bullet with an explicit parameter
+                    // signature. Labels and code spans also occur in prose.
                     let prose = list_item(value).is_some_and(|item| {
-                        !item.starts_with('`') && !item[name.len()..].trim_start().starts_with(':')
+                        !item
+                            .strip_prefix('`')
+                            .and_then(|s| s.split_once('`'))
+                            .is_some_and(|(signature, rest)| {
+                                signature.contains(':') || rest.trim_start().starts_with(':')
+                            })
                     });
                     if declared || !bare && !prose {
                         active_param = Some(result.params.entry(name.into()).or_default());
@@ -934,13 +998,14 @@ impl<'a> Comment<'a> {
                 self.lines[part.first].trim_start().starts_with("@return")
                     && returns.starts_with("None (void)")
             });
-            if (!s.short_kdoc || self.parts.contains_key("returns"))
-                && ret.is_some() == (absent(returns) || void_description)
-                || self
-                    .parts
-                    .get("returns")
-                    .and_then(Part::documented_type)
-                    .is_some_and(|ty| ret.map(|t| self.type_text(t)).as_deref() != Some(ty))
+            if !s.inferred_return
+                && ((!s.short_kdoc || self.parts.contains_key("returns"))
+                    && ret.is_some() == (absent(returns) || void_description)
+                    || self
+                        .parts
+                        .get("returns")
+                        .and_then(Part::documented_type)
+                        .is_some_and(|ty| ret.map(|t| self.type_text(t)).as_deref() != Some(ty)))
             {
                 issues.push(("return_drift", ret.unwrap_or("None").into()));
             }
@@ -1044,6 +1109,8 @@ impl<'a> Comment<'a> {
                         .map(|n| {
                             if lang == "python" {
                                 format!("{indent}    {n}: [description]")
+                            } else if n == "@receiver" {
+                                "@receiver [description]".to_string()
                             } else if tagged {
                                 format!("@param {n} [description]")
                             } else {
@@ -1084,6 +1151,11 @@ impl<'a> Comment<'a> {
                         append.extend(missing);
                     }
                 }
+                "returns" if s.inferred_return => {
+                    if existing.is_none() {
+                        append.push(format!("{label}: [description]"));
+                    }
+                }
                 "returns" | "errors" if callable(s) => {
                     let value = if key == "returns" {
                         ret.map_or_else(|| "None".into(), |ty| format!("`{}`", self.type_text(ty)))
@@ -1107,7 +1179,26 @@ impl<'a> Comment<'a> {
                         append.push(format!("{label}: {value}"));
                     }
                 }
-                _ if existing.is_none() => append.push(format!("{label}: [description]")),
+                _ if existing.is_none() => {
+                    let heading = schema.is_some_and(|schema| {
+                        schema.kind == "file"
+                            && schema.required.iter().any(|label| label == "Role Title")
+                    });
+                    if heading && label == "Role Title" {
+                        lines.insert(0, Some("# [description]".into()));
+                    } else if heading
+                        && !schema.is_some_and(|schema| {
+                            schema
+                                .sections
+                                .iter()
+                                .any(|s| s.name == label && s.kind == "stakeholder_metadata")
+                        })
+                    {
+                        append.push(format!("## {label}: [description]"));
+                    } else {
+                        append.push(format!("{label}: [description]"));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1169,6 +1260,7 @@ impl<'a> Comment<'a> {
             return Ok(out);
         }
         let (open, prefix, close) = match raw.trim_start() {
+            _ if s.kind == "file" && s.name.ends_with(".gradle.kts") => ("", "// ", ""),
             text if text.starts_with("///") => ("", "/// ", ""),
             text if text.starts_with("/**") => ("/**", " * ", " */"),
             text if text.starts_with("/*") => ("/*", "", "*/"),
@@ -1205,6 +1297,60 @@ impl<'a> Comment<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_preserves_prose_with_labels_and_code_spans() {
+        let raw = "/// Parameters:\n/// - Warning: Never cache payment tokens.\n/// - `None` means the account is closed.\n/// - `old`: Gone.\n";
+        let s = symbols::scan("fn reset() {}", "rust").unwrap().remove(0);
+        let parsed = Comment::read(raw, "rust", None, &s);
+        assert_eq!(
+            parsed.render(&s, None, "rust", "", raw).unwrap(),
+            raw.replace("/// - `old`: Gone.\n", "")
+        );
+    }
+
+    #[test]
+    fn inferred_results_and_bracketed_parameters_survive_kdoc_repair() {
+        for src in [
+            "private fun check(item: Int) = 1",
+            "private fun check(item: Int): Int = item",
+        ] {
+            let s = symbols::scan(src, "kotlin").unwrap().remove(0);
+            let raw = "/**\n * @param [item] Loan ID\n * @return `Int`\n */\n";
+            let parsed = Comment::read(raw, "kotlin", None, &s);
+            assert!(parsed.audit(&s, None).is_empty());
+            assert_eq!(parsed.render(&s, None, "kotlin", "", raw).unwrap(), raw);
+        }
+        let s = symbols::scan("private fun check() = 1", "kotlin")
+            .unwrap()
+            .remove(0);
+        let raw = "/** @return `Int` */";
+        assert!(
+            Comment::read(raw, "kotlin", None, &s)
+                .audit(&s, None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn extension_receiver_is_independent_of_a_parameter_named_receiver() {
+        let s = symbols::scan("fun String.toLabel(receiver: Int) {}", "kotlin")
+            .unwrap()
+            .remove(0);
+        assert_eq!(s.parameters, ["@receiver", "receiver"]);
+        let raw = "/**\n * @param [receiver] Loan ID\n */\n";
+        let doc = Comment::read(raw, "kotlin", None, &s);
+        assert_eq!(
+            doc.audit(&s, None),
+            [("missing_parameter", "@receiver".into())]
+        );
+        let both = raw.replace(" */", " * @receiver Current label\n */");
+        assert!(
+            Comment::read(&both, "kotlin", None, &s)
+                .audit(&s, None)
+                .is_empty()
+        );
+    }
 
     #[test]
     fn audit_checks_declared_limits_and_missing_metadata() {

@@ -30,6 +30,22 @@ pub(super) struct Declarations {
 }
 
 impl Bindings {
+    pub(super) fn names(&self, role: &str) -> BTreeSet<String> {
+        self.0
+            .iter()
+            .filter(|b| b.role == role && b.provenance != "Unresolved")
+            .map(|b| b.target.clone())
+            .collect()
+    }
+
+    pub(super) fn conflicting_owners(&self) -> bool {
+        let owners = self.names("owner");
+        let producers = self.names("producer");
+        owners.len() > 1
+            || (owners.is_empty() && producers.len() > 1)
+            || (!owners.is_empty() && !producers.is_empty() && owners.is_disjoint(&producers))
+    }
+
     pub(super) fn add(
         &mut self,
         target: &str,
@@ -122,7 +138,9 @@ impl Builder {
         Ok(())
     }
 
-    pub(super) fn declarations(&mut self, doc: &Toml, source: &str) -> Result<()> {
+    pub(super) fn declarations(&mut self, doc: &Toml, text: &str, source: &str) -> Result<()> {
+        let syntax = toml_edit::ImDocument::parse(text)
+            .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {source}")))?;
         for key in ["contracts", "targets"] {
             if doc.get(key).is_some_and(|item| !item.is_table()) {
                 self.invalid_table(source, key.into(), None)?;
@@ -140,6 +158,17 @@ impl Builder {
                     continue;
                 }
                 let reference = self.arch.contract_ref(name);
+                if marked(&syntax["contracts"][name], text)
+                    || trailing_marker(&syntax["contracts"], text)
+                {
+                    self.bind(
+                        reference,
+                        source,
+                        "binding",
+                        "",
+                        Some(&format!("contracts.{name}")),
+                    )?;
+                }
                 self.binding_table(reference, source, row)?;
                 if let ContractRef::Missing(name) = reference
                     && !self.arch.declarations.missing.contains_key(name)
@@ -171,12 +200,18 @@ impl Builder {
                 }
                 for (key, role) in [("produces", "producer"), ("consumes", "consumer")] {
                     let Some(value) = row.get(key) else { continue };
-                    for entry in string_entries(key, value) {
+                    let declaration = &syntax["targets"][target];
+                    let list = &declaration[key];
+                    let pending = trailing_marker(&syntax["targets"], text)
+                        || trailing_marker(declaration, text)
+                        || list_marker(list, text);
+                    for (i, entry) in string_entries(key, value).enumerate() {
                         let reference = match &entry {
                             Ok(name) => self.arch.contract_ref(name),
                             Err(location) => ContractRef::Malformed(location),
                         };
-                        self.bind(reference, source, role, target, None)?;
+                        let decision = pending || marked(list.get(i).unwrap_or(list), text);
+                        self.bind(reference, source, role, target, decision.then_some(key))?;
                     }
                 }
             }
@@ -220,7 +255,6 @@ impl Builder {
             if let Some(field) = pending {
                 self.unresolved(idx, path, Relation::AppliesTo, field)?;
             }
-            let answered = |v: &Toml| v.as_str().is_some_and(|s| !unanswered(s));
             for field in [
                 "id",
                 "domain",
@@ -240,6 +274,11 @@ impl Builder {
                 {
                     continue;
                 }
+                let answered = |v: &Toml| {
+                    v.as_str().is_some_and(|s| {
+                        !unanswered(s) && (matches!(field, "domain" | "id") || s.trim() == s)
+                    })
+                };
                 let valid = if matches!(field, "features" | "feature_ids") {
                     value
                         .as_array()

@@ -331,3 +331,60 @@ fn callback_repair_preserves_doxygen_parameters() {
     assert!(!content.contains("@param loan_callback_t"));
     session.finish();
 }
+
+#[test]
+fn gradle_and_plugin_headers_use_independent_file_requirements() {
+    let tmp = schema_repo(
+        "kotlin-sdk",
+        "kotlin-sdk/comment-structures/composition_root/file.toml",
+    );
+    let repo = tmp.path();
+    let plugin = "android/build-logic/convention/src/main/kotlin/sdk/LibrarySdkJvmPlugin.kt";
+    let build = "android/sdk/accession/domain/build.gradle.kts";
+    write_file(&repo.join(plugin), "package sdk\n");
+    write_file(
+        &repo.join(build),
+        "plugins {\n    id(\"library.sdk.jvm\")\n}\n",
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let args = json!({"target":"kotlin-sdk","paths":[build,plugin],"symbol_kind":"file","action":"repair-preview"});
+    let plan = preview(&mut session, repo, "hachi_docs", args);
+    assert_eq!(plan["coverage"]["matched"], 2);
+    let output = |path| {
+        plan["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["path"] == path)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    };
+    let kt = output(plugin);
+    assert!(kt.starts_with("/*\n# ") && kt.contains("\n## Architecture Layer:"));
+    assert!(kt.contains("## Provides") && !kt.contains("## Plugins"));
+    let script = output(build);
+    assert!(script.starts_with("// # ") && script.contains("// ## Plugins"));
+    assert!(!script.contains("## Provides"));
+    assert!(script.ends_with("plugins {\n    id(\"library.sdk.jvm\")\n}\n"));
+    let header = format!(
+        "/*\n# Plugin: library.sdk.jvm\n{}\n## Architecture Layer: Composition Root\n## Bounded Context: library\n## Gradle Project: :build-logic:convention\n## Team: Library Team\nCreated_on: 22nd-Oct-2026\nCreated_by: Library Team\nUpdated_on: N/A\nUpdated_by: N/A\nReviewed_by: Tech Lead\nReview_date: N/A\nDomain_expert: Product Owner\nRelated_tickets: N/A\n*/\npackage sdk\n",
+        "Builds the library. ".repeat(30)
+    );
+    write_file(&repo.join(plugin), &header);
+    let audit = tool_payload(&session.call(
+        "hachi_docs",
+        json!({"target":"kotlin-sdk","paths":[plugin],"symbol_kind":"file","action":"audit"}),
+    ));
+    assert!(
+        audit["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "missing_section" && f["detail"] == "Provides"),
+        "{audit}"
+    );
+    session.finish();
+}

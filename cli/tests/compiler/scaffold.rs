@@ -566,8 +566,10 @@ fn sdk_conventions_enforce_custom_buckets_and_strict_root_resolution() {
     ));
     let firewall = operation(&plan, "sdk/SamplelibSdkFirewallPlugin.kt");
     assert!(firewall.contains("dependency.files.files.singleOrNull()"));
-    assert!(firewall.contains(r#"jar.name == "android.jar""#));
-    assert!(firewall.contains("bootClasspath.get().any { it.asFile == jar }"));
+    assert!(firewall.contains(r#"else "android.jar""#));
+    assert!(firewall.contains("jar.name == expected"));
+    assert!(firewall.contains("bootClasspath.get().any"));
+    assert!(firewall.contains(r#"it.asFile.name == "android.jar""#));
     assert!(!firewall.contains(r#"configuration.startsWith("test")"#));
     let patterns: Vec<_> = firewall
         .split("private fun isTest(")
@@ -595,6 +597,9 @@ fn sdk_conventions_enforce_custom_buckets_and_strict_root_resolution() {
         "testimonyCodegen",
         "dataUnitTestCompileClasspath",
         "testimonyImplementation",
+        "testDataImplementation",
+        "androidTestReportsApi",
+        "customUnitTestImplementation",
     ] {
         assert!(!patterns.iter().any(|re| re.is_match(name)), "{name}");
     }
@@ -604,6 +609,9 @@ fn sdk_conventions_enforce_custom_buckets_and_strict_root_resolution() {
             .contains("android && !configuration.isCanBeDeclared && configuration.isCanBeResolved")
     );
     assert!(firewall.contains("dependency !in configuration.dependencies"));
+    assert!(firewall.contains(r#""androidJdkImage", "androidApis" -> android && dependency is FileCollectionDependency &&"#));
+    assert!(firewall.contains(r#""core-for-system-modules.jar""#));
+    assert!(firewall.contains("it.asFile.resolveSibling(expected) == jar"));
     assert!(firewall.contains(
         "if (configuration.isCanBeDeclared) {\n                configuration.allDependencies"
     ));
@@ -651,6 +659,9 @@ fn pending_android_decisions_block_artifacts_and_android_only_shared_files() {
         ("feature_ids = [\"LF-01\", \"LF-02\", \"LF-03\"]", "fill"),
         ("phase = 1", "fill"),
         ("generated = true", "fill"),
+        ("plugin = \"{project}.app.feature\"", "confirm"),
+        ("[feature_ids]", "confirm"),
+        ("shelving = \"LF-01, LF-02 and LF-03\"", "confirm"),
         ("included_in_settings = true", "fill"),
     ] {
         write_file(
@@ -691,6 +702,14 @@ fn disabled_resolver_requires_an_application_question() {
         cmd.current_dir(&repo);
     });
     for (line, pending) in [
+        (
+            "id(\"samplelib.sdk.resolve\").version(\n\"1.0\"\n).apply(false)",
+            true,
+        ),
+        (
+            "id(\"samplelib.sdk.resolve\").version(\n\"1.0\"\n).apply(true)",
+            false,
+        ),
         ("// id(\"samplelib.sdk.resolve\")", true),
         ("id(\"samplelib.sdk.resolve\") apply false", true),
         ("id(\"samplelib.sdk.resolve\").apply(false)", true),
@@ -805,7 +824,33 @@ fn existing_settings_and_locks_require_classpath_state() {
         operation(&plan, lock),
         fs::read_to_string(repo.join(lock)).unwrap()
     );
-    write_file(&repo.join(settings), operation(&initial, settings));
+    let script = operation(&initial, settings);
+    for inactive in ["if (false) ", "if (false)\n"] {
+        write_file(
+            &repo.join(settings),
+            &script.replace(
+                "resolutionStrategy.",
+                &format!("{inactive}resolutionStrategy."),
+            ),
+        );
+        let plan = tool_payload(&session.call("hachi_scaffold", args.clone()));
+        assert!(
+            plan["next_questions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|q| q["source"] == settings
+                    && q["prompt"].as_str().unwrap().contains("locking"))
+        );
+    }
+    write_file(
+        &repo.join(settings),
+        "// pluginManagement and dependencyResolutionManagement\n",
+    );
+    let plan = tool_payload(&session.call("hachi_scaffold", args.clone()));
+    assert!(operation(&plan, settings).contains("pluginManagement {"));
+    assert!(operation(&plan, settings).contains("dependencyResolutionManagement {"));
+    write_file(&repo.join(settings), script);
     for path in [lock, included] {
         write_file(
             &repo.join(path),

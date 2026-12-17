@@ -24,6 +24,8 @@ pub(super) struct Symbol {
     pub body_indent: Option<String>,
     #[serde(skip)]
     pub short_kdoc: bool,
+    #[serde(skip)]
+    pub inferred_return: bool,
 }
 
 pub(super) fn language(path: &str) -> Option<&'static str> {
@@ -250,10 +252,11 @@ fn parameter_name(param: &str, lang: &str) -> Option<String> {
             .next_back()?
             .trim_matches(['&', '*', '?', '.'])
     };
-    (!matches!(name, "" | "void" | "self" | "cls" | "_" | "/")).then(|| name.to_string())
+    (!matches!(name, "" | "void" | "_" | "/") && !(lang == "rust" && name == "self"))
+        .then(|| name.to_string())
 }
 
-fn parameters(sig: &str, lang: &str) -> Option<(Vec<String>, usize)> {
+fn parameters(sig: &str, lang: &str, python_method: bool) -> Option<(Vec<String>, usize)> {
     let mut rest = sig.trim_start();
     if lang == "typescript" && !rest.starts_with(['(', '<']) {
         let (single, _) = rest.split_once("=>")?;
@@ -267,11 +270,16 @@ fn parameters(sig: &str, lang: &str) -> Option<(Vec<String>, usize)> {
     }
     rest = rest.strip_prefix('(')?;
     let mut names = vec![];
+    let first = rest.len();
     let mut i = 0;
     loop {
         i += rest[i..].find(['(', '[', '{', '<', ',', ')'])?;
         if matches!(rest.as_bytes()[i], b',' | b')') {
-            if let Some(name) = parameter_name(&rest[..i], lang) {
+            if let Some(name) = parameter_name(&rest[..i], lang)
+                && !(python_method
+                    && rest.len() == first
+                    && matches!(name.as_str(), "self" | "cls"))
+            {
                 names.push(name);
             }
             if rest.as_bytes()[i] == b')' {
@@ -374,7 +382,7 @@ fn signature(text: &str) -> &str {
     &text[..end]
 }
 
-fn attribute(text: &str) -> Option<(&str, usize)> {
+pub(super) fn attribute(text: &str) -> Option<(&str, usize)> {
     if text.starts_with("#[") {
         let end = group_len(&text[1..])? + 1;
         let name = text[2..end - 1]
@@ -516,8 +524,76 @@ fn kotlin_throws(tail: &str) -> bool {
     let mut lines = expr.trim_start().lines();
     let first = lines.next().unwrap_or_default();
     std::iter::once(first)
-        .chain(lines.take_while(|l| l.trim_start().starts_with('.')))
+        .chain(lines.take_while(|l| {
+            let line = l.trim_start();
+            line.starts_with('.') || line.starts_with("?.") || line.starts_with("?:")
+        }))
         .any(|line| THROW.is_match(line.split(';').next().unwrap_or_default()))
+}
+
+// The receiver may itself have qualified, nested or nullable type arguments.
+fn kotlin_function(sig: &str) -> Option<(&str, usize)> {
+    let mut rest = sig.trim_start();
+    if rest.starts_with('<') {
+        rest = rest[group_len(rest)?..].trim_start();
+    }
+    let start = rest;
+    while !rest.is_empty() {
+        if rest.starts_with('<') {
+            rest = &rest[group_len(rest)?..];
+        } else if rest.starts_with('(') {
+            let name = start[..start.len() - rest.len()].trim_end();
+            return (!name.is_empty()).then_some((name, sig.len() - rest.len()));
+        } else {
+            let c = rest.chars().next()?;
+            if !(c.is_alphanumeric() || matches!(c, '_' | '.' | '?' | ' ' | '\t')) {
+                return None;
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    None
+}
+
+fn kotlin_header(sig: &str) -> Option<(&str, usize)> {
+    let mut rest = sig.trim_start();
+    for open in ['<', '('] {
+        if rest.starts_with(open) {
+            rest = rest[group_len(rest)?..].trim_start();
+        }
+    }
+    let (parents, tail) = rest.split_once('{')?;
+    if !parents.trim().is_empty() && (!parents.starts_with(':') || parents.contains([';', '\n'])) {
+        return None;
+    }
+    Some((parents, sig.len() - tail.len()))
+}
+
+pub(super) fn script_header(path: &str, text: &str) -> Symbol {
+    let start = text
+        .strip_prefix("#!")
+        .map_or(0, |_| text.find('\n').map_or(text.len(), |i| i + 1));
+    let end = start
+        + text[start..]
+            .split_inclusive('\n')
+            .take_while(|l| l.trim_start().starts_with("//") && !l.trim_start().starts_with("///"))
+            .map(str::len)
+            .sum::<usize>();
+    Symbol {
+        name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+        kind: "file".into(),
+        annotations: vec![],
+        parameters: vec![],
+        return_type: None,
+        throws: false,
+        line: 1 + usize::from(start > 0),
+        start: end,
+        docs: start,
+        doc_end: end,
+        body_indent: None,
+        short_kdoc: false,
+        inferred_return: false,
+    }
 }
 
 pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
@@ -653,6 +729,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                                 | "switch"
                                 | "for"
                                 | "new"
+                                | "delete"
                                 | "throw"
                         )
                     })
@@ -697,14 +774,22 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 "fun interface" => "interface",
                 s => s,
             };
-            let name = if let Some(name) = c.name("name") {
-                name.as_str()
-            } else if kind == "companion" {
-                "Companion"
+            if lang == "kotlin" && kind == "function" {
+                let Some((name, len)) = kotlin_function(signature(&masked[at + token.end()..]))
+                else {
+                    continue;
+                };
+                (kind, name, token.end() + len)
             } else {
-                continue;
-            };
-            (kind, name, c.get(0).unwrap().end())
+                let name = if let Some(name) = c.name("name") {
+                    name.as_str()
+                } else if kind == "companion" {
+                    "Companion"
+                } else {
+                    continue;
+                };
+                (kind, name, c.get(0).unwrap().end())
+            }
         } else if lang == "typescript"
             && let Some(c) = TS_FN.captures(signature(&masked[at..]))
             && !matches!(&c["name"], "if" | "while" | "switch" | "for" | "catch")
@@ -746,9 +831,26 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             continue;
         };
         let mut throws = false;
+        let mut inferred_return = false;
         if kind == "function" {
             if parents.last().is_some_and(|(_, k)| k != "module") {
                 kind = "method";
+            }
+        } else if lang == "kotlin"
+            && matches!(
+                kind,
+                "class" | "object" | "interface" | "enum" | "companion"
+            )
+        {
+            if let Some((parents_text, len)) = kotlin_header(signature(&masked[at + after..])) {
+                // Keep the parent in scope across the constructor's lines.
+                skip = at + after + len;
+                if parents_text.starts_with(':') && !parents_text.contains('(') {
+                    interface_implementations.push(enclosing);
+                }
+                parents.push((enclosing, kind.into()));
+            } else if code.contains('{') {
+                parents.push((enclosing, kind.into()));
             }
         } else if matches!(
             kind,
@@ -765,25 +867,6 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 | "extension"
         ) && (lang == "python" || code.contains('{'))
         {
-            // A concrete Kotlin superclass requires a constructor invocation.
-            // Only infer interface overrides for a type with uncalled supertypes.
-            if lang == "kotlin" && matches!(kind, "class" | "object" | "interface") {
-                let mut header = code[after..]
-                    .split('{')
-                    .next()
-                    .unwrap_or_default()
-                    .trim_start();
-                for open in ['<', '('] {
-                    if header.starts_with(open)
-                        && let Some(len) = group_len(header)
-                    {
-                        header = header[len..].trim_start();
-                    }
-                }
-                if header.starts_with(':') && !header.contains('(') {
-                    interface_implementations.push(enclosing);
-                }
-            }
             parents.push((
                 if lang == "python" { indent } else { enclosing },
                 kind.into(),
@@ -792,7 +875,11 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
         let parameters = if matches!(kind, "function" | "method" | "typedef") {
             let end = at + after + signature(&text[at + after..]).len();
             let sig = &masked[at + after..end];
-            let Some((mut names, param_end)) = parameters(sig, lang) else {
+            let Some((mut names, param_end)) = parameters(
+                sig,
+                lang,
+                lang == "python" && kind == "method" && !attrs.iter().any(|a| a == "staticmethod"),
+            ) else {
                 continue;
             };
             skip = at + after + param_end;
@@ -826,8 +913,14 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             }
             if lang == "kotlin" {
                 if name.contains('.') {
-                    names.insert(0, "receiver".into());
+                    let receiver = if names.iter().any(|p| p == "receiver") {
+                        "@receiver"
+                    } else {
+                        "receiver"
+                    };
+                    names.insert(0, receiver.into());
                 }
+                inferred_return = ret.is_none() && tail.trim_start().starts_with('=');
                 throws |= kotlin_throws(tail);
             }
             if arrow && !tail.starts_with("=>") {
@@ -854,6 +947,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             annotations: attrs,
             parameters,
             return_type: ret,
+            inferred_return,
             throws,
             line: line_no + 1,
             start,
@@ -874,6 +968,71 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kotlin_receivers_and_multiline_implementations_preserve_scope() {
+        for receiver in [
+            "List<String>",
+            "Map<String, List<Int>>",
+            "String?",
+            "EntryProviderScope<NavKey>",
+        ] {
+            let src = format!("fun {receiver}.renewalsEntries(x: Int) {{}}");
+            let symbols = scan(&src, "kotlin").unwrap();
+            assert_eq!(symbols[0].name, format!("{receiver}.renewalsEntries"));
+            assert_eq!(symbols[0].parameters, ["receiver", "x"]);
+        }
+        let src = "class Checker(\n val item: String,\n) : Predicate {\n override fun test(): String = item\n  ?: throw IllegalArgumentException()\n}\nfun after() = 1";
+        let found = scan(src, "kotlin").unwrap();
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[1].kind, "method");
+        assert!(found[1].throws && found[1].short_kdoc);
+        assert_eq!(found[2].kind, "function");
+        assert!(!found[2].throws);
+    }
+
+    #[test]
+    fn only_language_receivers_are_implicit() {
+        for (lang, src, want) in [
+            ("c", "void close(void *self);", vec!["self"]),
+            ("rust", "fn close(&self, cls: usize) {}", vec!["cls"]),
+            (
+                "kotlin",
+                "fun close(cls: Int, self: Int) {}",
+                vec!["cls", "self"],
+            ),
+            ("python", "def close(self, cls): pass", vec!["self", "cls"]),
+            (
+                "python",
+                "class C:\n    def close(self, cls): pass",
+                vec!["cls"],
+            ),
+            (
+                "python",
+                "class C:\n    def close(self, value): pass",
+                vec!["value"],
+            ),
+        ] {
+            assert_eq!(
+                scan(src, lang).unwrap().last().unwrap().parameters,
+                want,
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_expressions_are_not_declarations() {
+        let symbols = scan(
+            "void clear(int index) {\n delete error_slot(index);\n}\nint get();",
+            "c",
+        )
+        .unwrap();
+        assert_eq!(
+            symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["clear", "get"]
+        );
+    }
 
     #[test]
     fn nested_function_types_keep_parameter_boundaries() {

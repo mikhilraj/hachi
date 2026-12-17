@@ -17,7 +17,7 @@ const RUST_KEYWORDS: &str = "as break const continue crate else enum extern fals
 const KOTLIN_KEYWORDS: &str = "as break class continue do else false for fun if in interface is null \
     object package return super this throw true try typealias typeof val var when while";
 
-fn identifier(name: &str, kotlin: bool) -> bool {
+pub(super) fn identifier(name: &str, kotlin: bool) -> bool {
     let keywords = if kotlin {
         KOTLIN_KEYWORDS
     } else {
@@ -545,8 +545,8 @@ fn sdk_class(example: &str, filename: &str, app: &Android, team: &str) -> Result
         source = source
             .replace(
                 r#"configuration.startsWith("test") || configuration.startsWith("androidTest")"#,
-                r#"configuration.matches(Regex("(test|androidTest)([A-Z][A-Za-z0-9]*)?(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor|Classpath)")) ||
-        configuration.matches(Regex(".+(UnitTest|AndroidTest)(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor)"))"#,
+                r#"configuration.matches(Regex("(test|androidTest)(Debug|Release)?(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor|CompileClasspath|RuntimeClasspath)")) ||
+        configuration.matches(Regex("(debug|release)(UnitTest|AndroidTest)(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor)"))"#,
             )
             .replace("(Compile|Runtime)Classpath", "(Compile|Runtime|LintChecks)Classpath")
             .replace("when (dependency) {", r#"if (configuration.isCanBeResolved) {
@@ -566,12 +566,14 @@ fn sdk_class(example: &str, filename: &str, app: &Android, team: &str) -> Result
                         "kotlinCompilerPluginClasspathMain", "kotlinCompilerPluginClasspathTest" ->
                             coordinate == "org.jetbrains.kotlin:kotlin-scripting-compiler-embeddable"
                         "androidJacocoAnt" -> android && coordinate == "org.jacoco:org.jacoco.ant"
-                        "androidJdkImage" -> android && dependency is FileCollectionDependency
-                        "androidApis" -> android && dependency is FileCollectionDependency &&
+                        "androidJdkImage", "androidApis" -> android && dependency is FileCollectionDependency &&
                             dependency.files.files.singleOrNull()?.let { jar ->
-                                jar.name == "android.jar" && project.extensions.getByType(
+                                val expected = if (name == "androidJdkImage") "core-for-system-modules.jar" else "android.jar"
+                                jar.name == expected && project.extensions.getByType(
                                     com.android.build.api.variant.AndroidComponentsExtension::class.java
-                                ).sdkComponents.bootClasspath.get().any { it.asFile == jar }
+                                ).sdkComponents.bootClasspath.get().any {
+                                    it.asFile.name == "android.jar" && it.asFile.resolveSibling(expected) == jar
+                                }
                             } == true
                         else -> android && name == "_internal-unified-test-platform-${dependency.name}" &&
                             dependency.group in setOf("com.android.tools.utp", "com.google.testing.platform")
@@ -590,26 +592,49 @@ fn applies_plugin(script: &str, id: &str) -> Result<bool> {
     let visible = symbols::without_comments(script, "kotlin")?;
     let call = Regex::new(&format!(r#"\bid\s*\(\s*"{}"\s*\)"#, regex::escape(id))).unwrap();
     static DISABLED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:\.?\s*version\b[^\n;{}]*?)?\.?\s*\bapply\s*(?:\(\s*)*false\b").unwrap()
+        Regex::new(r"^\s*(?:\.?\s*version\b\s*(?:\([^;{}]*?\)|[^\n;{}]*?))?\.?\s*\bapply\s*(?:\(\s*)*false\b").unwrap()
     });
     Ok(call
         .find_iter(&visible)
         .any(|m| code[m.start()..].starts_with("id") && !DISABLED.is_match(&code[m.end()..])))
 }
 
-fn settings_locking(script: &str) -> Result<bool> {
-    static BUILD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bbuildscript\s*\{").unwrap());
-    let code = symbols::mask(script, "kotlin")?;
-    Ok(BUILD.find_iter(&code).any(|m| {
-        let rest = &code[m.end() - 1..];
-        let Some(len) = symbols::group_len(rest) else {
-            return false;
+// Only direct, unconditional statements count as evidence. Skip the
+// contents of other blocks, including callbacks and conditional branches.
+fn gradle_blocks<'a>(mut code: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
+    std::iter::from_fn(move || {
+        while let Some(open) = code.find('{') {
+            let head = code[..open]
+                .trim_end()
+                .rsplit([';', '\n', '}'])
+                .next()?
+                .trim();
+            let block = &code[open..];
+            let len = symbols::group_len(block)?;
+            code = &block[len..];
+            if head.split_whitespace().collect::<String>() == name {
+                return Some(&block[1..len - 1]);
+            }
+        }
+        None
+    })
+}
+
+fn settings_locking(code: &str) -> bool {
+    gradle_blocks(code, "buildscript").any(|block| {
+        let direct = |name, call: &str| {
+            gradle_blocks(block, name).any(|body| {
+                body.split_whitespace()
+                    .collect::<String>()
+                    .trim_end_matches(';')
+                    == call
+            })
         };
-        let block = rest[..len].split_whitespace().collect::<String>();
-        block.contains("configurations.classpath")
-            && block.contains("resolutionStrategy.activateDependencyLocking()")
-            && block.contains("lockMode.set(LockMode.STRICT)")
-    }))
+        direct(
+            "configurations.classpath",
+            "resolutionStrategy.activateDependencyLocking()",
+        ) && direct("dependencyLocking", "lockMode.set(LockMode.STRICT)")
+    })
 }
 
 struct Android {
@@ -889,7 +914,8 @@ impl Compiler {
         if matches!(kind, "artifact" | "layer") {
             let owners = scope
                 .owners
-                .get(target)
+                .get(feature)
+                .and_then(|owners| owners.get(target))
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             if let [owner] = owners {
@@ -1240,7 +1266,7 @@ impl Compiler {
         self.plan.scope = json!({"kind":scope,"target":target,"name":name,"feature":(!feature.is_empty()).then_some(feature)});
         if self.graph.scope.modules.iter().any(|m| {
             (m.invalid_features
-                || m.invalid_phase
+                || (m.pending_identity || m.invalid_phase)
                     && (feature.is_empty() || m.features.iter().any(|id| id == feature)))
                 && (targets.contains(&m.target) || target == ARBITER)
                 && (kind != "module" || m.name == name)
@@ -1248,12 +1274,12 @@ impl Compiler {
             self.plan.issue(
                 "feature_scope",
                 PRODUCT,
-                "Confirm module phase (1 or 2) and nonempty feature membership",
+                "Confirm module name, target, phase (1 or 2) and nonempty feature membership",
             );
             return self.plan.finish();
         }
         if let Some(doc) = &lock {
-            features.check_decisions(doc, feature, &mut self.plan);
+            features.check_decisions(doc, feature, &self.graph.scope.modules, &mut self.plan);
             if !self.plan.next_questions.is_empty() {
                 return self.plan.finish();
             }
@@ -1295,7 +1321,10 @@ impl Compiler {
                 {
                     continue;
                 }
-                if trailing_marker(row, &text)
+                if doc.get("feature_ids").is_some_and(|index| {
+                    trailing_marker(index, &text)
+                        || index.get(module).is_some_and(|v| marked(v, &text))
+                }) || trailing_marker(row, &text)
                     || row
                         .get("feature_ids")
                         .is_some_and(|list| contracts::marked_selection(list, &text, feature))
@@ -1306,7 +1335,13 @@ impl Compiler {
                         &format!("Confirm feature membership for {module}"),
                     );
                 }
-                for key in ["gradle_path", "generated", "phase", "included_in_settings"] {
+                for key in [
+                    "gradle_path",
+                    "plugin",
+                    "generated",
+                    "phase",
+                    "included_in_settings",
+                ] {
                     if row.get(key).is_some_and(|v| marked(v, &text)) {
                         self.plan.issue(
                             "incomplete_contract",
@@ -1563,7 +1598,8 @@ impl Compiler {
             let old = self.existing(&dest)?;
             let mut content = old.clone().unwrap_or_default();
             let include = if self.build_logic(&prefix, &app, plugins)? {
-                let locked = settings_locking(&content)?;
+                let code = symbols::mask(&content, "kotlin")?;
+                let locked = settings_locking(&code);
                 if old.is_some() && !locked {
                     self.plan.question(
                         "plugin",
@@ -1571,8 +1607,10 @@ impl Compiler {
                         "Enable strict buildscript classpath locking in settings",
                     );
                 }
-                if !content.contains("pluginManagement")
-                    && !content.contains("dependencyResolutionManagement")
+                if gradle_blocks(&code, "pluginManagement").next().is_none()
+                    && gradle_blocks(&code, "dependencyResolutionManagement")
+                        .next()
+                        .is_none()
                 {
                     let locking = if locked { "" } else { CLASSPATH_LOCK };
                     content.insert_str(0, &format!("{GRADLE_SETTINGS}{locking}"));

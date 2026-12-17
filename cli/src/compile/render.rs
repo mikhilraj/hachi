@@ -60,8 +60,10 @@ fn substitute_in(
                 );
             }
             if &tag[1] == "/" {
-                if open.last() == Some(&name) {
-                    open.pop();
+                // Type arguments inside a child expression have no closing
+                // tag. Match the nearest enclosing element with this name.
+                if let Some(index) = open.iter().rposition(|candidate| candidate == &name) {
+                    open.truncate(index);
                     if open.is_empty() {
                         children.extend(pending.drain(..));
                     }
@@ -420,7 +422,16 @@ fn overlap<'a>(left: &'a [Cfg], right: &'a [Cfg], values: &mut BTreeMap<&'a str,
                 }
                 let found = [true, false].into_iter().any(|value| {
                     if value
-                        && let Some((key @ ("target_os" | "target_arch"), _)) = name.split_once('=')
+                        && let Some((
+                            key @ ("target_os"
+                            | "target_arch"
+                            | "target_pointer_width"
+                            | "target_endian"
+                            | "target_env"
+                            | "target_vendor"
+                            | "target_abi"),
+                            _,
+                        )) = name.split_once('=')
                         && values.iter().any(|(other, enabled)| {
                             *enabled && other.split_once('=').is_some_and(|(k, _)| k == key)
                         })
@@ -445,33 +456,151 @@ fn gates(attrs: &[syn::Attribute]) -> Vec<Cfg> {
         .collect()
 }
 
-// Normalize generic parameter names across repeated inherent impl blocks.
-// Distinct specializations such as Store<u8> and Store<u16> can reuse names.
-fn inherent_type(block: &syn::ItemImpl) -> Option<(String, Vec<Option<String>>)> {
+// Preserve repeated variables and nested arguments. Each impl has its
+// own variable namespace, even when both authors chose the same spelling.
+#[derive(Clone)]
+enum Argument {
+    Variable(String),
+    Concrete(String, Vec<Argument>),
+}
+
+impl Argument {
+    fn path(path: &syn::Path, generics: &syn::Generics) -> Option<Self> {
+        if let Some(id) = path.get_ident()
+            && (generics.type_params().any(|p| p.ident == *id)
+                || generics.const_params().any(|p| p.ident == *id))
+        {
+            return Some(Self::Variable(id.to_string()));
+        }
+        let mut name = String::new();
+        let mut args = vec![];
+        for segment in &path.segments {
+            if !name.is_empty() {
+                name.push_str("::");
+            }
+            name.push_str(segment.ident.to_string().trim_start_matches("r#"));
+            if let syn::PathArguments::AngleBracketed(list) = &segment.arguments {
+                for arg in &list.args {
+                    args.push(match arg {
+                        syn::GenericArgument::Lifetime(_) => Self::Concrete("'".into(), vec![]),
+                        syn::GenericArgument::Type(ty) => Self::ty(ty, generics)?,
+                        syn::GenericArgument::Const(expr) => Self::constant(expr, generics)?,
+                        _ => return None,
+                    });
+                }
+            }
+        }
+        Some(Self::Concrete(name, args))
+    }
+
+    fn ty(ty: &syn::Type, generics: &syn::Generics) -> Option<Self> {
+        match ty {
+            syn::Type::Path(t) if t.qself.is_none() => Self::path(&t.path, generics),
+            syn::Type::Paren(t) => Self::ty(&t.elem, generics),
+            syn::Type::Tuple(t) => Some(Self::Concrete(
+                "()".into(),
+                t.elems
+                    .iter()
+                    .map(|v| Self::ty(v, generics))
+                    .collect::<Option<_>>()?,
+            )),
+            syn::Type::Reference(t) => Some(Self::Concrete(
+                if t.mutability.is_some() { "&mut" } else { "&" }.into(),
+                vec![Self::ty(&t.elem, generics)?],
+            )),
+            syn::Type::Array(t) => Some(Self::Concrete(
+                "[]".into(),
+                vec![
+                    Self::ty(&t.elem, generics)?,
+                    Self::constant(&t.len, generics)?,
+                ],
+            )),
+            _ => None,
+        }
+    }
+
+    fn constant(expr: &syn::Expr, generics: &syn::Generics) -> Option<Self> {
+        let value = match expr {
+            syn::Expr::Path(p) => return Self::path(&p.path, generics),
+            syn::Expr::Lit(lit) => match &lit.lit {
+                syn::Lit::Int(n) => n.base10_digits().to_owned(),
+                syn::Lit::Bool(b) => b.value.to_string(),
+                syn::Lit::Char(c) => format!("{:?}", c.value()),
+                _ => return None,
+            },
+            syn::Expr::Block(b)
+                if let [syn::Stmt::Expr(value, None)] = b.block.stmts.as_slice() =>
+            {
+                return Self::constant(value, generics);
+            }
+            _ => return None,
+        };
+        Some(Self::Concrete(value, vec![]))
+    }
+}
+
+fn inherent_type(block: &syn::ItemImpl) -> Option<(String, Vec<Argument>)> {
     let syn::Type::Path(ty) = &*block.self_ty else {
         return None;
     };
     if block.trait_.is_some() || ty.qself.is_some() || ty.path.segments.len() != 1 {
         return None;
     }
-    let target = &ty.path.segments[0];
-    let mut arguments = Vec::new();
-    if let syn::PathArguments::AngleBracketed(args) = &target.arguments {
-        for arg in &args.args {
-            if matches!(arg, syn::GenericArgument::Lifetime(_)) {
-                arguments.push(None);
-                continue;
+    match Argument::path(&ty.path, &block.generics)? {
+        Argument::Concrete(name, args) => Some((name, args)),
+        _ => None,
+    }
+}
+
+fn compatible(left: &[Argument], right: &[Argument]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    // The side distinguishes unrelated variables with the same name.
+    let mut bindings = BTreeMap::<(bool, &str), (bool, &Argument)>::new();
+    let mut pairs: Vec<_> = left
+        .iter()
+        .zip(right)
+        .map(|(a, b)| ((false, a), (true, b)))
+        .collect();
+    while let Some((a, b)) = pairs.pop() {
+        match (a.1, b.1) {
+            (Argument::Concrete(x, xs), Argument::Concrete(y, ys)) => {
+                if x != y || xs.len() != ys.len() {
+                    return false;
+                }
+                pairs.extend(xs.iter().zip(ys).map(|(x, y)| ((a.0, x), (b.0, y))));
             }
-            let syn::GenericArgument::Type(syn::Type::Path(t)) = arg else {
-                return None;
-            };
-            let id = t.path.get_ident()?;
-            arguments.push(
-                (!block.generics.type_params().any(|p| p.ident == *id)).then(|| id.to_string()),
-            );
+            (Argument::Variable(x), Argument::Variable(y)) if a.0 == b.0 && x == y => {}
+            (Argument::Variable(x), _) if bindings.contains_key(&(a.0, x)) => {
+                pairs.push((bindings[&(a.0, x.as_str())], b));
+            }
+            (_, Argument::Variable(y)) if bindings.contains_key(&(b.0, y)) => {
+                pairs.push((a, bindings[&(b.0, y.as_str())]));
+            }
+            (Argument::Variable(x), _) => {
+                // T = Vec<T> has no finite solution. Follow earlier bindings
+                // too, so an indirect cycle cannot grow the work list forever.
+                let mut pending = vec![b];
+                let mut visited = BTreeSet::new();
+                while let Some((side, term)) = pending.pop() {
+                    match term {
+                        Argument::Concrete(_, args) => {
+                            pending.extend(args.iter().map(|arg| (side, arg)))
+                        }
+                        Argument::Variable(n) if side == a.0 && n == x => return false,
+                        Argument::Variable(n) if visited.insert((side, n)) => {
+                            pending.extend(bindings.get(&(side, n)).copied());
+                        }
+                        _ => {}
+                    }
+                }
+                bindings.insert((a.0, x), b);
+            }
+            (_, Argument::Variable(_)) => pairs.push((b, a)),
         }
     }
-    Some((target.ident.to_string(), arguments))
+    true
 }
 
 fn check_associated_types(t: &syn::ItemTrait) -> Result<()> {
@@ -479,7 +608,8 @@ fn check_associated_types(t: &syn::ItemTrait) -> Result<()> {
     // comparison traits cannot, even when written with a qualified path.
     fn supplies_type(bound: &syn::TypeParamBound) -> bool {
         matches!(bound, syn::TypeParamBound::Trait(b)
-        if b.path.segments.last().is_some_and(|seg| !matches!(
+        if (b.path.segments.len() > 1 && !matches!(b.path.segments[0].ident.to_string().as_str(), "std" | "core"))
+        || b.path.segments.last().is_some_and(|seg| !matches!(
             seg.ident.to_string().as_str(),
             "Send" | "Sync" | "Sized" | "Unpin" | "Copy" | "Clone" | "Default" |
             "Eq" | "PartialEq" | "Ord" | "PartialOrd" | "Debug" | "Display" | "Hash"
@@ -545,13 +675,16 @@ fn rust_items(items: &[syn::Item], parent: Option<&RustTypes<'_>>) -> Result<()>
             _ => false,
         }
     }
-    let imports_parent = items.iter().any(|item| {
-        let syn::Item::Use(import) = item else {
-            return false;
-        };
-        matches!(&import.tree, syn::UseTree::Path(path)
-            if path.ident == "super" && includes_glob(&path.tree))
-    });
+    fn parent_glob(tree: &syn::UseTree) -> bool {
+        match tree {
+            syn::UseTree::Path(path) => path.ident == "super" && includes_glob(&path.tree),
+            syn::UseTree::Group(group) => group.items.iter().any(parent_glob),
+            _ => false,
+        }
+    }
+    let imports_parent = items
+        .iter()
+        .any(|item| matches!(item, syn::Item::Use(import) if parent_glob(&import.tree)));
     if imports_parent && let Some(parent) = parent {
         types.declared.extend(
             parent
@@ -572,7 +705,7 @@ fn rust_items(items: &[syn::Item], parent: Option<&RustTypes<'_>>) -> Result<()>
         )));
     }
     struct Method {
-        arguments: Vec<Option<String>>,
+        arguments: Vec<Argument>,
         conditions: Vec<Cfg>,
     }
     let mut inherent = BTreeMap::new();
@@ -592,14 +725,11 @@ fn rust_items(items: &[syn::Item], parent: Option<&RustTypes<'_>>) -> Result<()>
         let mut method = |sig: &syn::Signature, attrs: &[syn::Attribute]| {
             let mut conditions = impl_gates.clone();
             conditions.extend(gates(attrs));
-            let prior = names.entry(sig.ident.to_string()).or_default();
+            let prior = names
+                .entry(sig.ident.to_string().trim_start_matches("r#").to_owned())
+                .or_default();
             if prior.iter().any(|other| {
-                other.arguments.len() == arguments.len()
-                    && other
-                        .arguments
-                        .iter()
-                        .zip(&arguments)
-                        .all(|(a, b)| a.is_none() || b.is_none() || a == b)
+                compatible(&other.arguments, &arguments)
                     && overlap(&other.conditions, &conditions, &mut BTreeMap::new())
             }) {
                 return Err(invalid(&format!(
@@ -704,6 +834,20 @@ fn stub_body(sig: &syn::Signature) -> String {
     "todo!()".into()
 }
 
+#[derive(Default)]
+struct FloatTypes(bool);
+
+impl Visit<'_> for FloatTypes {
+    fn visit_type_path(&mut self, ty: &syn::TypePath) {
+        self.0 |= ty
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "f32" || s.ident == "f64");
+        visit::visit_type_path(self, ty);
+    }
+}
+
 fn rust(
     doc: &Toml,
     mode: &str,
@@ -730,11 +874,14 @@ fn rust(
                     .iter()
                     .any(|f| field(f, "type") == "{PrimitiveType}")
             });
-        let float = wrapper
-            && values
-                .get("PrimitiveType")
-                .and_then(Value::as_str)
-                .is_some_and(|ty| matches!(ty.trim(), "f32" | "f64"));
+        let float = if wrapper && let Some(ty) = values.get("PrimitiveType").and_then(Value::as_str)
+        {
+            let mut floats = FloatTypes::default();
+            floats.visit_type(&rust_syntax::<syn::Type>(ty, "primitive type")?);
+            floats.0
+        } else {
+            false
+        };
         let copy = !wrapper
             || values
                 .get("PrimitiveType")
@@ -966,7 +1113,6 @@ fn kotlin_stubs(body: &str) -> Result<String> {
 fn kotlin_enum(body: &str, values: &Map<String, Value>) -> Result<String> {
     static ENTRY: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(?:\{ENTRY\}|[A-Za-z_]\w*)").unwrap());
-    static IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_]\w*$").unwrap());
     let code = symbols::mask(body, "kotlin")?;
     static ENUM: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\benum\s+class\s+(?:\{\w+\}|\w+)(?:\{\w+\}|[^{;])*\{").unwrap()
@@ -983,6 +1129,9 @@ fn kotlin_enum(body: &str, values: &Map<String, Value>) -> Result<String> {
         let mut names = BTreeSet::new();
         while !rest.is_empty() {
             rest = rest.trim_start();
+            while let Some((_, size)) = symbols::attribute(rest) {
+                rest = rest[size..].trim_start();
+            }
             let offset = start + len - 2 - rest.len();
             let Some(entry) = ENTRY.find(rest) else { break };
             rest = rest[entry.end()..].trim_start();
@@ -1010,7 +1159,7 @@ fn kotlin_enum(body: &str, values: &Map<String, Value>) -> Result<String> {
                     continue;
                 };
                 let name = name.trim();
-                if !IDENT.is_match(name) {
+                if !scaffold::identifier(name, true) {
                     return Err(invalid("expected a Kotlin enum entry name"));
                 }
                 name
@@ -1062,11 +1211,7 @@ pub(super) fn template(
     if let Some(body) = body
         && (mode != "skeleton" || field(t, "name_pattern").is_empty())
     {
-        return Ok(if mode == "stub" {
-            body.to_owned()
-        } else {
-            body.replace("{ ... }", "{ {body} }")
-        });
+        return Ok(body.to_owned());
     }
     let kind = field(meta, "rust_type");
     if !kind.is_empty() {
@@ -1116,6 +1261,27 @@ pub(super) fn template(
     Err(invalid(
         "template has no supported declaration or literal body",
     ))
+}
+
+fn body_slots(text: &str, language: &str, mode: &str) -> Result<String> {
+    if mode == "stub" && language == "kotlin" {
+        return kotlin_stubs(text);
+    }
+    let slot = match (mode, language) {
+        ("stub", "rust") => "{ todo!() }",
+        ("stub", _) => "{ TODO() }",
+        _ => "{ {body} }",
+    };
+    let code = symbols::mask(text, language)?;
+    let mut result = String::new();
+    let mut pos = 0;
+    for (i, pattern) in code.match_indices("{ ... }") {
+        result.push_str(&text[pos..i]);
+        result.push_str(slot);
+        pos = i + pattern.len();
+    }
+    result.push_str(&text[pos..]);
+    Ok(result)
 }
 
 // Give each omitted expression its own substitution, without treating prose or
@@ -1186,12 +1352,8 @@ impl Compiler {
         let language =
             symbols::language(&output).unwrap_or_else(|| rel.split('/').next().unwrap_or(target));
         let mut raw = template(&doc, mode, 0, &values)?;
-        if mode == "stub" && raw.contains("...") {
-            raw = match language {
-                "kotlin" => kotlin_stubs(&raw)?,
-                "rust" => raw.replace("{ ... }", "{ todo!() }"),
-                _ => raw.replace("{ ... }", "{ TODO() }"),
-            };
+        if raw.contains("...") {
+            raw = body_slots(&raw, language, mode)?;
         }
         if language == "kotlin" && raw.contains("{ENTRY}") {
             raw = kotlin_enum(&raw, &values)?;
@@ -1396,6 +1558,79 @@ mod tests {
     }
 
     #[test]
+    fn specialization_checks_unify_variables_and_const_arguments() {
+        for src in [
+            "struct Store<T>(T); impl<T> Store<T> { fn get() {} } impl Store<Vec<u8>> { fn get() {} }",
+            "struct Store<T>(T); impl<T> Store<Vec<T>> { fn get() {} } impl Store<Vec<Vec<u8>>> { fn get() {} }",
+            "struct Store<const N: usize>; impl<const N: usize> Store<N> { fn get() {} } impl Store<4> { fn get() {} }",
+            "struct Store; impl Store { fn r#get() {} fn get() {} }",
+            "struct Pair<A,B>(A,B); impl<T> Pair<T,T> { fn get() {} } impl Pair<u8,u8> { fn get() {} }",
+        ] {
+            assert!(
+                rust_file(src)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("duplicate method"),
+                "{src}"
+            );
+        }
+        for src in [
+            "struct Store<const N: usize>; impl Store<3> { fn get() {} } impl Store<4> { fn get() {} }",
+            "struct Store<T>(T); impl Store<Vec<u8>> { fn get() {} } impl Store<Vec<u16>> { fn get() {} }",
+            "struct Pair<A,B>(A,B); impl<T> Pair<T,T> { fn get() {} } impl Pair<u8,u16> { fn get() {} }",
+            "struct Pair<A,B>(A,B); impl<T> Pair<T,T> { fn get() {} } impl<T> Pair<Vec<T>,T> { fn get() {} }",
+        ] {
+            rust_file(src).unwrap();
+        }
+    }
+
+    #[test]
+    fn qualified_traits_and_grouped_globs_resolve_local_types() {
+        rust_file("mod model { pub trait Display { type Cache; } } trait Cacheable: model::Display { fn cache(&self) -> Self::Cache; }").unwrap();
+        rust_file("struct T; mod child { use {super::*}; fn get() -> T { T } }").unwrap();
+        assert!(rust_file("struct T; mod child { use {other::*}; fn get() -> T { T } }").is_err());
+    }
+
+    #[test]
+    fn annotated_entries_are_distinct_and_cannot_be_keywords() {
+        let src = r#"enum class Direction { @Deprecated("legacy") NORTH, @Mark {ENTRY}, {ENTRY} }"#;
+        let values = json!({"ENTRY":"EAST","ENTRY_2":"WEST"});
+        let mapped = kotlin_enum(src, values.as_object().unwrap()).unwrap();
+        assert!(mapped.ends_with("NORTH, @Mark {ENTRY}, {ENTRY_2} }"));
+        for name in ["class", "when", "_", "NORTH", "WEST"] {
+            let invalid = json!({"ENTRY":name,"ENTRY_2":"WEST"});
+            assert!(
+                kotlin_enum(src, invalid.as_object().unwrap()).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_code_bodies_expand_ellipsis_slots() {
+        for (language, src) in [
+            (
+                "kotlin",
+                r#"val caption = "A { ... } B"; fun demo() { ... }"#,
+            ),
+            (
+                "rust",
+                r##"const S: &str = r#"A { ... } B"#; fn demo() { ... }"##,
+            ),
+            ("typescript", r#"/* A { ... } B */ function demo() { ... }"#),
+        ] {
+            for mode in ["complete", "stub"] {
+                let mapped = body_slots(src, language, mode).unwrap();
+                assert!(mapped.contains("A { ... } B"));
+                assert_eq!(mapped.matches("...").count(), 1);
+                if mode == "complete" {
+                    assert!(mapped.ends_with("{ {body} }"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn generic_impl_blocks_share_method_names() {
         let src = "struct Cache<T>(T); impl<T> Cache<T> { fn build() {} } impl<U> Cache<U> { fn build() {} }";
         assert!(
@@ -1526,6 +1761,8 @@ mod tests {
     fn single_valued_target_properties_exclude_other_values() {
         for (key, first, second) in [
             ("target_os", "linux", "macos"),
+            ("target_endian", "little", "big"),
+            ("target_pointer_width", "32", "64"),
             ("target_arch", "x86_64", "aarch64"),
         ] {
             let src = format!(
@@ -1670,6 +1907,7 @@ mod tests {
     fn jsx_sibling_expressions_survive_prose_and_fragments() {
         for body in [
             "<span>{days}d&nbsp;{hours}h</span>",
+            "<span>{Array.of<number>(days)} {days}d</span>",
             "<span><b>{days}d</b>&nbsp;{hours}h</span>",
             "<>It's {days}d and {hours}h</>",
             "<b>{days}d, that's {hours}h</b>",

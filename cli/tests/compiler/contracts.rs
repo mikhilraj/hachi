@@ -836,6 +836,10 @@ fn pending_contract_values_cannot_be_verified_or_finalized() {
     let marker = "confirm";
     for source in [
         contract("[fill]"),
+        contract("routes") + "terms=[\"\\u005bconfirm]\"]\n",
+        contract("routes") + "terms=[{choice=\"\\u005bfill]\"}]\n",
+        contract("routes") + "producer='_cross_target'\n",
+        contract("routes") + "feature='LF-02 '\n",
         contract("routes").replace("'routes'", "'routes' # [fill]"),
         contract("routes").replace("'Loans'", &format!("'Loans' # [{marker}]")),
         contract("routes") + "feature='LF-02' # [fill]\n",
@@ -1007,6 +1011,176 @@ fn unfiltered_generation_validates_feature_rows_and_module_membership() {
                 "{phase} {membership} {kind}"
             );
             assert_eq!(plan["operations"], json!([]));
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn external_binding_decisions_block_preview_and_verification() {
+    let tmp = workflow_repo();
+    let dir = tmp.path().join(".code-generation-config/product");
+    write_file(
+        &dir.join("contracts/routes.toml"),
+        "id='routes'\ndomain='Loans'\nconsumers=['_cross_target']",
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    let marker = "confirm";
+    for declaration in [
+        format!("[contracts.routes]\nproducer='rust-backend' # [{marker}]"),
+        "[contracts.routes] # [fill]\nowner='rust-backend'".to_owned(),
+        format!("[targets.rust-backend]\nproduces=['routes'] # [{marker}]"),
+        format!("[targets.rust-backend]\nproduces=[ # [{marker}]\n'routes']"),
+        format!("[targets.rust-backend]\nproduces=[\n'routes', # [{marker}]\n]"),
+    ] {
+        write_file(
+            &dir.join("product.toml"),
+            &format!("[targets]\nactive=['rust-backend']\n{declaration}\n"),
+        );
+        let report =
+            tool_payload(&session.call("hachi_resolve_contract", json!({"contract":"routes"})));
+        assert!(
+            has_issue(&report["conflicts"], "invalid_binding"),
+            "{declaration}"
+        );
+        let plan = tool_payload(&session.call("hachi_finalize_product", json!({})));
+        assert_eq!(plan["operations"], json!([]));
+        assert!(has_issue(&plan["next_questions"], "invalid_binding"));
+        let result = verify_workflow(
+            &mut session,
+            tmp.path(),
+            json!({"workflow":"contracts","scope":"repository"}),
+            json!({"domain":"Loans"}),
+        );
+        assert_eq!(result["error_code"], "VERIFICATION_FAILED", "{declaration}");
+    }
+    session.finish();
+}
+
+#[test]
+fn padded_selectors_are_diagnosed_even_in_filtered_results() {
+    let tmp = workflow_repo();
+    let dir = tmp.path().join(".code-generation-config/product");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    write_file(
+        &dir.join("features/feature-scope.toml"),
+        "[phases]\nphase_1=['LF-02']\n[[features]]\nid='LF-02'\nname='Borrow'",
+    );
+    for field in ["feature='LF-02 '", "feature_ids=[' LF-02']"] {
+        write_file(
+            &dir.join("contracts/routes.toml"),
+            &(contract("routes") + field),
+        );
+        for args in [json!({}), json!({"feature":"LF-02"})] {
+            let report = tool_payload(&session.call("hachi_resolve_contract", args));
+            assert_eq!(report["contracts"][0]["id"], "routes");
+            assert!(has_issue(&report["conflicts"], "feature_scope"));
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn module_and_feature_decisions_reach_all_planners() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let product = repo.join("product/product.toml");
+    let features = repo.join("product/features/feature-scope.toml");
+    let manifest = fs::read_to_string(&product).unwrap();
+    let lock = fs::read_to_string(&features).unwrap();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let marker = "confirm";
+    for (file, original, field) in [
+        (&product, &manifest, "name = \"dueback\""),
+        (&product, &manifest, "target = \"rust-backend\""),
+        (&product, &manifest, "features = [\"LF-02\", \"LF-03\"]"),
+        (&product, &manifest, "features = [\"LF-02\","),
+        (&features, &lock, "id = \"LF-02\""),
+        (&features, &lock, "name = \"Borrow and return\""),
+        (&features, &lock, "phase_2_backend_modules = []"),
+    ] {
+        let answer = if field.starts_with("phase_2") {
+            format!("phase_2_backend_modules = [\n'dueback', # [{marker}]\n]")
+        } else {
+            format!("{field} # [{marker}]\n")
+        };
+        write_file(file, &original.replacen(field, &answer, 1));
+        let args = json!({"feature":"LF-02"});
+        for (tool, key) in [
+            ("hachi_resolve_contract", "conflicts"),
+            ("hachi_finalize_product", "next_questions"),
+        ] {
+            let report = tool_payload(&session.call(tool, args.clone()));
+            assert!(
+                has_issue(&report[key], "feature_scope"),
+                "{field} {}",
+                report[key]
+            );
+        }
+        let plan = tool_payload(&session.call(
+            "hachi_scaffold",
+            json!({"feature":"LF-02","kind":"artifact","target":"rust-backend","name":"Borrow"}),
+        ));
+        assert_eq!(plan["operations"], json!([]), "{field}");
+        assert!(
+            has_issue(&plan["next_questions"], "feature_scope"),
+            "{field}"
+        );
+        write_file(file, original);
+    }
+    session.finish();
+}
+
+#[test]
+fn whole_product_checks_every_feature_without_merging_owners() {
+    let tmp = workflow_repo();
+    let dir = tmp.path().join(".code-generation-config/product");
+    write_file(&dir.join("contracts/routes.toml"), &contract("routes"));
+    write_file(
+        &dir.join("product.toml"),
+        "[targets]\nactive=['rust-backend']\n[[modules]]\nname='loans'\ntarget='rust-backend'\nfeatures=['LF-02']",
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    let marker = "confirm";
+    let channel = format!("name='Borrow'\nchannel='[{marker}]'");
+    for (answer, expected) in [
+        ("name='Borrow'\nowners={backend='loans'}", ""),
+        ("name='Borrow' # [fill]", "feature_scope"),
+        (&channel, "feature_scope"),
+        (
+            "name='Borrow'\n[[features]]\nid='LF-02'\nname='Duplicate'",
+            "feature_scope",
+        ),
+        ("name='Borrow'\nowners={backend='ghost'}", "missing_binding"),
+    ] {
+        write_file(
+            &dir.join("features/feature-scope.toml"),
+            &format!(
+                "[phases]\nphase_1=['LF-01','LF-02']\n[[features]]\nid='LF-01'\nname='Search'\n[[features]]\nid='LF-02'\n{answer}"
+            ),
+        );
+        for (tool, key) in [
+            ("hachi_resolve_contract", "conflicts"),
+            ("hachi_finalize_product", "next_questions"),
+        ] {
+            let report = tool_payload(&session.call(tool, json!({})));
+            if expected.is_empty() {
+                assert_eq!(report[key], json!([]));
+            } else {
+                assert!(
+                    has_issue(&report[key], expected),
+                    "{answer} {}",
+                    report[key]
+                );
+            }
         }
     }
     session.finish();

@@ -5,12 +5,14 @@ use toml_edit::{ImDocument, Item};
 pub(super) const FEATURES: &str = "product/features/feature-scope.toml";
 pub(super) const PRODUCT: &str = "product/product.toml";
 
+type Owners<'a> = BTreeMap<String, Vec<&'a str>>;
+
 pub(super) struct FeatureScope<'a> {
     active: Option<BTreeSet<&'a str>>,
     deferred: BTreeSet<&'a str>,
     pub(super) deferred_backend: BTreeSet<&'a str>,
     pub(super) rows: Vec<&'a Item>,
-    pub(super) owners: BTreeMap<String, Vec<&'a str>>,
+    pub(super) owners: BTreeMap<&'a str, Owners<'a>>,
 }
 
 pub(super) fn items(item: &Item) -> impl Iterator<Item = &Item> {
@@ -35,27 +37,28 @@ impl<'a> FeatureScope<'a> {
             deferred.remove(id);
         }
         let mut rows = vec![];
-        let mut owners = BTreeMap::<String, Vec<&str>>::new();
+        let mut owners = BTreeMap::<_, Owners>::new();
         for row in lock
             .and_then(|doc| doc.get("features"))
             .into_iter()
             .flat_map(items)
         {
-            let Some(id) = row.get("id").and_then(Item::as_str).map(str::trim) else {
-                continue;
-            };
+            let id = row
+                .get("id")
+                .and_then(Item::as_str)
+                .unwrap_or_default()
+                .trim();
             if row.get("phase").is_some_and(|p| {
                 p.as_integer() != Some(1) && p.as_str().is_none_or(|s| s.trim() != "1")
             }) {
                 deferred.insert(id);
             }
-            if feature.is_empty() || id == feature {
-                rows.push(row);
+            if !feature.is_empty() && id != feature {
+                continue;
             }
-            if !feature.is_empty()
-                && id == feature
-                && let Some(table) = row.get("owners").and_then(Item::as_table_like)
-            {
+            rows.push(row);
+            let owners = owners.entry(id).or_default();
+            if let Some(table) = row.get("owners").and_then(Item::as_table_like) {
                 for (alias, value) in table.iter() {
                     let target = if alias == "backend" {
                         "rust-backend".into()
@@ -82,6 +85,7 @@ impl<'a> FeatureScope<'a> {
         &self,
         doc: &ImDocument<String>,
         id: &str,
+        modules: &[ModuleSummary],
         plan: &mut ChangePlan,
     ) {
         let text = doc.raw();
@@ -116,7 +120,26 @@ impl<'a> FeatureScope<'a> {
                         })
                     })
                 });
-                if invalid_list || marked_selection(list, text, id) {
+                let pending = if key == "phase_2_backend_modules" && !id.is_empty() {
+                    modules
+                        .iter()
+                        .filter(|m| {
+                            m.target == "rust-backend" && m.features.iter().any(|f| f == id)
+                        })
+                        .map(|m| m.name.as_str())
+                        .chain(
+                            self.owners
+                                .get(id)
+                                .and_then(|o| o.get("rust-backend"))
+                                .into_iter()
+                                .flatten()
+                                .copied(),
+                        )
+                        .any(|name| marked_selection(list, text, name))
+                } else {
+                    marked_selection(list, text, id)
+                };
+                if invalid_list || pending {
                     plan.issue(
                         "feature_scope",
                         FEATURES,
@@ -125,8 +148,16 @@ impl<'a> FeatureScope<'a> {
                 }
             }
         }
+        let mut seen = BTreeSet::new();
         for row in &self.rows {
             let id = row.get("id").and_then(Item::as_str).unwrap_or(id);
+            if !seen.insert(id) || unanswered(id) || id.trim() != id {
+                plan.issue(
+                    "feature_scope",
+                    FEATURES,
+                    &format!("Provide one feature definition for {id}"),
+                );
+            }
             if trailing_marker(row, text) {
                 plan.issue(
                     "feature_scope",
@@ -134,11 +165,15 @@ impl<'a> FeatureScope<'a> {
                     &format!("Complete the definition of {id}"),
                 );
             }
-            for key in ["owners", "phase"] {
-                if row.get(key).is_some_and(|value| {
-                    marked(value, text)
-                        || key == "phase" && !matches!(value.as_integer(), Some(1 | 2))
-                }) {
+            let missing_name =
+                unanswered(row.get("name").and_then(Item::as_str).unwrap_or_default());
+            if missing_name && (row.get("name").is_some() || self.eligible(id)) {
+                plan.issue("missing_domain", FEATURES, "Supply a feature name");
+            }
+            for (key, value) in row.as_table_like().into_iter().flat_map(|t| t.iter()) {
+                if marked(value, text) && !(key == "name" && missing_name)
+                    || key == "phase" && !matches!(value.as_integer(), Some(1 | 2))
+                {
                     plan.issue("feature_scope", FEATURES, &format!("Supply {key} for {id}"));
                 }
             }
@@ -160,7 +195,8 @@ impl<'a> FeatureScope<'a> {
     }
 
     pub(super) fn module_eligible(&self, m: &ModuleSummary) -> bool {
-        !m.invalid_phase
+        !m.pending_identity
+            && !m.invalid_phase
             && !m.invalid_features
             && matches!(m.phase.as_str(), "" | "1")
             && !(m.target == "rust-backend" && self.deferred_backend.contains(m.name.as_str()))
@@ -170,25 +206,12 @@ impl<'a> FeatureScope<'a> {
 
 // An array can have a decision on the whole list or on an individual ID.
 pub(super) fn marked_selection(list: &Item, text: &str, id: &str) -> bool {
-    let opening_marker = list.is_array()
-        && list.span().is_some_and(|span| {
-            let tail = text[span.start + 1..].trim_start_matches([' ', '\t']);
-            tail.starts_with('#') && has_fill(tail.lines().next().unwrap_or_default())
-        });
-    opening_marker
-        || trailing_marker(list, text)
+    list_marker(list, text)
         || items(list)
             .any(|entry| (id.is_empty() || entry.as_str() == Some(id)) && marked(entry, text))
 }
 
 impl Bindings {
-    fn names(&self, role: &str) -> BTreeSet<String> {
-        self.0
-            .iter()
-            .filter(|b| b.role == role && b.provenance != "Unresolved")
-            .map(|b| b.target.clone())
-            .collect()
-    }
     fn report(&self) -> Value {
         json!({"owners":self.names("owner"),"producers":self.names("producer"),"consumers":self.names("consumer"),"bindings":self.0})
     }
@@ -205,18 +228,17 @@ impl Compiler {
     }
 
     fn feature(&mut self, id: &str) -> Result<Bindings> {
-        let mut result = Bindings::default();
         if !id.is_empty() && unanswered(id) {
             self.plan
                 .issue("feature_scope", FEATURES, "Supply a feature ID");
-            return Ok(result);
+            return Ok(Bindings::default());
         }
         let doc = self.feature_lock()?;
-        let scope = FeatureScope::new(doc.as_ref(), id);
+        let mut scope = FeatureScope::new(doc.as_ref(), id);
         if let Some(doc) = &doc {
-            scope.check_decisions(doc, id, &mut self.plan);
+            scope.check_decisions(doc, id, &self.graph.scope.modules, &mut self.plan);
         }
-        let app_modules = if scope.owners.contains_key("kotlin-app") {
+        let app_modules = if scope.owners.values().any(|o| o.contains_key("kotlin-app")) {
             self.optional_metadata(scaffold::APP_MODULES)?
         } else {
             None
@@ -235,6 +257,10 @@ impl Compiler {
                 "Supply a nonempty list of module feature IDs",
             );
         }
+        if modules.iter().any(|m| m.pending_identity) {
+            self.plan
+                .issue("feature_scope", PRODUCT, "Confirm module name and target");
+        }
         if modules.iter().any(|m| m.invalid_phase) {
             self.plan.issue(
                 "feature_scope",
@@ -242,92 +268,86 @@ impl Compiler {
                 "Supply an integer module phase of 1 or 2",
             );
         }
-        if id.is_empty() {
-            return Ok(result);
-        }
-        let mut targets = BTreeSet::new();
-        for m in &modules {
-            targets.insert(m.target.as_str());
-            result.add(&m.target, "binding", PRODUCT, "Declared");
-        }
-        if scope.rows.len() != 1 {
+        if !id.is_empty() && scope.rows.is_empty() {
+            // Still check contributors for a requested but undefined feature.
+            scope.owners.entry(id).or_default();
             self.plan.issue(
                 "feature_scope",
                 FEATURES,
                 &format!("Provide one feature definition for {id}"),
             );
         }
-        let text = doc.as_ref().map_or("", ImDocument::raw);
-        for row in &scope.rows {
-            let Some(row) = row.as_table_like() else {
-                continue;
-            };
-            let missing_name =
-                unanswered(row.get("name").and_then(Item::as_str).unwrap_or_default());
-            if missing_name {
-                self.plan
-                    .issue("missing_domain", FEATURES, "Supply a feature name");
-            }
-            for (key, value) in row.iter() {
-                if !matches!(key, "owners" | "phase")
-                    && !(key == "name" && missing_name)
-                    && marked(value, text)
-                {
-                    self.plan
-                        .issue("feature_scope", FEATURES, &format!("Supply {key} for {id}"));
+        let mut memberships = BTreeMap::<&str, Vec<&ModuleSummary>>::new();
+        for m in modules {
+            for feature in &m.features {
+                if id.is_empty() || feature == id {
+                    memberships.entry(feature).or_default().push(m);
                 }
             }
         }
-        for (target, owners) in &scope.owners {
-            let [module] = owners.as_slice() else {
-                self.plan.issue(
-                    "conflicting_owners",
-                    FEATURES,
-                    &format!("Choose one {target} owner for {id}"),
-                );
-                result.add(target, "owner", FEATURES, "Unresolved");
-                continue;
-            };
-            if *module == "none" && !targets.contains(target.as_str()) {
-                continue;
+        // Keep product-wide diagnostics separate from the selected feature's bindings.
+        let filtered = !id.is_empty();
+        for (&id, declarations) in &scope.owners {
+            let mut current = Bindings::default();
+            let modules = memberships.get(id).map(Vec::as_slice).unwrap_or_default();
+            let targets: BTreeSet<_> = modules.iter().map(|m| m.target.as_str()).collect();
+            for target in &targets {
+                current.add(target, "binding", PRODUCT, "Declared");
             }
-            let app_active = target != "kotlin-app"
-                || app_modules
-                    .as_ref()
-                    .is_some_and(|rules| scaffold::active_app_owner(rules, module, id));
-            if !app_active
-                || !scope.eligible(id)
-                || !modules
-                    .iter()
-                    .any(|m| m.target == *target && m.name == *module && scope.module_eligible(m))
-            {
-                self.plan.issue(
-                    "missing_binding",
-                    FEATURES,
-                    &format!("Identify the active {target} module for {id}"),
-                );
-                result.add(target, "owner", FEATURES, "Unresolved");
-            } else {
-                result.0.insert(Binding {
-                    target: target.clone(),
-                    role: "owner",
-                    source: FEATURES.into(),
-                    module: Some((*module).into()),
-                    provenance: "Declared",
-                    invalid_at: None,
-                });
+            for (target, owners) in declarations {
+                let [module] = owners.as_slice() else {
+                    self.plan.issue(
+                        "conflicting_owners",
+                        FEATURES,
+                        &format!("Choose one {target} owner for {id}"),
+                    );
+                    current.add(target, "owner", FEATURES, "Unresolved");
+                    continue;
+                };
+                if *module == "none" && !targets.contains(target.as_str()) {
+                    continue;
+                }
+                let app_active = target != "kotlin-app"
+                    || app_modules
+                        .as_ref()
+                        .is_some_and(|rules| scaffold::active_app_owner(rules, module, id));
+                if !app_active
+                    || !scope.eligible(id)
+                    || !modules.iter().any(|m| {
+                        m.target == *target && m.name == *module && scope.module_eligible(m)
+                    })
+                {
+                    self.plan.issue(
+                        "missing_binding",
+                        FEATURES,
+                        &format!("Identify the active {target} module for {id}"),
+                    );
+                    current.add(target, "owner", FEATURES, "Unresolved");
+                } else {
+                    current.0.insert(Binding {
+                        target: target.clone(),
+                        role: "owner",
+                        source: FEATURES.into(),
+                        module: Some((*module).into()),
+                        provenance: "Declared",
+                        invalid_at: None,
+                    });
+                }
+            }
+            for target in targets {
+                if !declarations.contains_key(target) {
+                    self.plan.issue(
+                        "missing_owner",
+                        FEATURES,
+                        &format!("Choose the {target} owner of {id}"),
+                    );
+                }
+            }
+            if filtered {
+                return Ok(current);
             }
         }
-        for target in targets {
-            if !scope.owners.contains_key(target) {
-                self.plan.issue(
-                    "missing_owner",
-                    FEATURES,
-                    &format!("Choose the {target} owner of {id}"),
-                );
-            }
-        }
-        Ok(result)
+        Ok(Bindings::default())
     }
 
     pub(super) fn contracts(mut self, args: &Args, finalize: bool) -> Result<Value> {
@@ -471,9 +491,7 @@ impl Compiler {
                 );
             }
             let owners = bindings.names("owner");
-            if owners.len() > 1
-                || (!owners.is_empty() && owners.is_disjoint(&bindings.names("producer")))
-            {
+            if bindings.conflicting_owners() {
                 self.plan.issue(
                     "conflicting_owners",
                     &path,

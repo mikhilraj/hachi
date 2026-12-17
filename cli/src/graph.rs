@@ -588,6 +588,7 @@ impl ArchGraph {
                     declarations.invalid_source = Some(key);
                     continue;
                 };
+                let doc = (doc, text);
                 match path {
                     REGISTRY => roots = Some(doc),
                     "hachi.toml" => manifest = Some(doc),
@@ -609,7 +610,7 @@ impl ArchGraph {
         let scope = if !fingerprints.contains_key("product/product.toml")
             && manifest
                 .as_ref()
-                .is_some_and(|doc| doc.get("targets").is_some())
+                .is_some_and(|(doc, _)| doc.get("targets").is_some())
         {
             load_scope_from(ctx, true, &mut budget, "hachi.toml")?
         } else {
@@ -666,7 +667,7 @@ impl ArchGraph {
         }
         if let Some(registry) = roots
             .as_ref()
-            .and_then(|doc| doc.get("targets"))
+            .and_then(|(doc, _)| doc.get("targets"))
             .and_then(toml::Value::as_table)
         {
             for (target, row) in registry {
@@ -745,16 +746,16 @@ impl ArchGraph {
             }
         }
         for (source, doc) in [("hachi.toml", manifest), ("product/product.toml", product)] {
-            if let Some(doc) = doc {
+            if let Some((doc, text)) = doc {
                 builder.target_roots(&doc)?;
-                builder.declarations(&doc, source)?;
+                builder.declarations(&doc, &text, source)?;
             }
         }
-        if let Some(doc) = roots {
-            builder.declarations(&doc, REGISTRY)?;
+        if let Some((doc, text)) = roots {
+            builder.declarations(&doc, &text, REGISTRY)?;
         }
-        for doc in stacks {
-            builder.declarations(&doc, "stack.toml")?;
+        for (doc, text) in stacks {
+            builder.declarations(&doc, &text, "stack.toml")?;
         }
         // Infer ownership before connecting document reads to contracts.
         builder.infer_contract_owners()?;

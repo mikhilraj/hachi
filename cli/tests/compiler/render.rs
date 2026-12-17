@@ -305,7 +305,16 @@ fn primitive_wrappers_only_derive_copy_for_copy_payloads() {
     let mut session = McpSession::spawn(|cmd| {
         cmd.current_dir(repo);
     });
-    for ty in ["String", "Vec<u8>", "u32", "f32", "f64"] {
+    for ty in [
+        "String",
+        "Vec<u8>",
+        "u32",
+        "f32",
+        "f64",
+        "std::primitive::f32",
+        "Vec<f64>",
+        "Option<Vec<core::primitive::f64>>",
+    ] {
         let plan=tool_payload(&session.call("hachi_render_artifact",json!({"target":"rust-backend","template_path":template,"mode":"stub","output_path":"book.rs",
             "substitutions":{"PrimitiveName":"BookTitle","PrimitiveType":ty,"Aggregate":"Book"}})));
         assert_eq!(plan["next_questions"], json!([]));
