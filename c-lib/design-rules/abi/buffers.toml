@@ -58,7 +58,7 @@ typedef struct {c_prefix}_error_detail_t {
 {c_prefix}_id_to_string(const {c_prefix}_id_t *id, {c_prefix}_buf_t *out);
 '''
 text_notes = "All four structs are pointer-bearing, so their sizes are width-relative: sizeof(_str_t) == sizeof(_bytes_t) == sizeof(_buf_t) == 2 * sizeof(size_t) and sizeof(_error_detail_t) == 4 * sizeof(size_t), asserted by test_layout.c."
-free_null = "buf_free(NULL) is a no-op, and so is the empty buffer { NULL, 0 } (the zeroing leaves a released struct in that state). A { NULL, n } with n != 0 is not a buffer the library produces and is never passed. A second free of the same non-NULL buffer is undefined; the host never frees twice (memory-ownership.toml)."
+free_null = "buf_free(NULL) is a no-op, and so is the empty buffer { NULL, 0 }; an empty release leaves the descriptor { NULL, 0 } unchanged. A { NULL, n } with n != 0 is not a buffer the library produces and is never passed. A second free of the same non-NULL buffer is undefined; the host never frees twice (memory-ownership.toml)."
 
 # ============================================================
 # BUFFER RULES
@@ -69,8 +69,8 @@ str_view = "{c_prefix}_str_t is a borrowed UTF-8 view whose owner is whoever len
 bytes_view = "{c_prefix}_bytes_t is the same layout with no UTF-8 guarantee: the database key in {c_prefix}_core_config_t, audio frames for push_frames (host-owned, for the call only), and the screenshot pixels and the read_screen tree (host-owned out views, valid until the library's next call into the same member). It is never UTF-8-checked."
 buf_out = "{c_prefix}_buf_t is a Rust-allocated output of an exported function and is released only by {c_prefix}_buf_free. It has no capacity field: the library sizes it, the host reads ptr/len and frees it once."
 exact_length = "Because the struct carries a pointer and a length and nothing else, the allocation behind it is exactly len bytes: the library never hands out a buffer with spare capacity, since {ptr, len} could not describe that allocation to the function that releases it. An empty output is ptr = NULL with len = 0 and owns no allocation."
-free_zeroes = "{c_prefix}_buf_free zeroes ptr and len before it releases the allocation, so a transcript, a contact name or a credential copied into an output buffer does not survive the free (security-privacy, RS-8)."
-error_detail = "{c_prefix}_error_detail_t holds two buffers, code and field. Each is released with its own {c_prefix}_buf_free call after last_error_detail fills it; an empty field is a zeroed struct. Never free the struct itself."
+free_zeroes = "{c_prefix}_buf_free overwrites the payload bytes ptr[0..len] with zeroes first, then releases the allocation, and only then clears the descriptor by setting ptr = NULL and len = 0. Erasing the payload before the release is what keeps a transcript, a contact name or a credential copied into an output buffer from surviving the free (security-privacy, RS-8); clearing the descriptor is a separate, later step and does not erase any payload byte."
+error_detail = "{c_prefix}_error_detail_t holds two buffers, code and field. Each is released with its own {c_prefix}_buf_free call after last_error_detail fills it; an empty field is the zeroed struct { NULL, 0 }, never {non-NULL, 0}. Never free the struct itself."
 id_to_string = "`{c_prefix}_id_to_string(const {c_prefix}_id_t *id, {c_prefix}_buf_t *out)` writes the id's hyphenated uuid text into a Rust-owned buffer. It is the only text form of an id in the ABI; there is no length constant and no id-to-text struct. A NULL id or out answers {C_PREFIX}_STATUS_NULL_POINTER and writes nothing."
 out_only_on_ok = "Every out-parameter is written only on {C_PREFIX}_STATUS_OK: a failed id_to_string leaves *out untouched, and a failed last_error_detail leaves the caller's struct untouched."
 no_two_call = "No ABI function uses the caller-buffer two-call sizing protocol (call with a NULL buffer to learn the length). That protocol belongs to the deferred native layer, never to the ABI: the library owns the output buffer."
@@ -85,9 +85,9 @@ privacy = "A buffer that may hold user content carries `@note Privacy:` on the f
 [rust_side_reference]
 owner = "rust-sdk"
 rule_ids = ["c-abi-conventions", "cabi-functions", "ffi-panic-safety", "build-profiles-and-size", "feature-flags"]
-shape = "views are `#[repr(C)] { ptr: *const u8, len: usize }`; a _buf_t out transfers an exact-length boxed slice: the bytes are converted with `Vec::into_boxed_slice()` (which drops any spare capacity) and released to the host with `Box::into_raw` as ptr and len, and an empty slice crosses as { NULL, 0 }; buf_free reconstructs the `Box<[u8]>` from ptr and len (`ptr::slice_from_raw_parts_mut` + `Box::from_raw`), zeroises it and drops it; id_to_string formats the hyphenated uuid through the kernel's id type"
+shape = "views are `#[repr(C)] { ptr: *const u8, len: usize }`; a _buf_t out transfers an exact-length boxed slice: the bytes are converted with `Vec::into_boxed_slice()` (which drops any spare capacity) and released to the host with `Box::into_raw` as ptr and len, and an empty slice crosses as { NULL, 0 }; buf_free reconstructs the `Box<[u8]>` from ptr and len (`ptr::slice_from_raw_parts_mut` + `Box::from_raw`), zeroises its bytes, drops it, and then clears the descriptor to { NULL, 0 }, with NULL and { NULL, 0 } as no-ops; id_to_string formats the hyphenated uuid through the kernel's id type"
 no_vec_rebuild = "buf_free never rebuilds a Vec<u8> with `Vec::from_raw_parts(ptr, len, len)`: a Vec with spare capacity was allocated with a layout of `capacity` bytes, and deallocating it with a layout of `len` bytes is undefined behaviour. The boxed slice makes len the whole allocation, so pointer and length are enough"
-zeroizing = "the zeroize step goes through shared-secrets-application on the Rust side (S-65, RS-8, L-83); c-lib only requires the observable behaviour: ptr and len are zero after the call"
+zeroizing = "the payload zeroize step goes through shared-secrets-application on the Rust side (S-65, RS-8, L-83) and runs before the allocation is dropped; c-lib keeps the two facts distinct: the payload bytes ptr[0..len] are zeroed before release, and the descriptor ptr and len read NULL and 0 after the call. A release that clears the descriptor but frees unwiped payload bytes violates this rule even though the post-call descriptor looks zeroed"
 
 # ============================================================
 # QUICK CHECK
@@ -97,7 +97,7 @@ zeroizing = "the zeroize step goes through shared-secrets-application on the Rus
 check = """
 ✅ _str_t and _bytes_t are borrowed {ptr, len}; an argument view is valid for the call only, a callback payload view until the callback returns, a request/response answer until the next call into its member; no NUL assumption?
 ✅ Every variable-length exported-function output is a Rust-owned _buf_t, released only by _buf_free; the handle, a correlation id and the error-detail struct are typed caller storage?
-✅ _buf_free zeroes before releasing and is NULL-safe?
+✅ _buf_free overwrites the payload bytes ptr[0..len] before releasing, then clears the descriptor to NULL and 0, and both NULL and the empty { NULL, 0 } buffer are no-ops?
 ✅ A _buf_t allocation is exactly len bytes (a boxed slice, never a Vec with spare capacity), so ptr and len are enough to release it?
 ✅ _error_detail_t released field by field (code, field); never the struct?
 ✅ id_to_string writes hyphenated uuid text; NULL id/out -> NULL_POINTER; out only on OK?
@@ -117,7 +117,7 @@ code = '''
 {c_prefix}_status_t status = {c_prefix}_id_to_string(&approval_id, &text);
 if (status == {C_PREFIX}_STATUS_OK) {
     // text.ptr/text.len hold the hyphenated uuid; copy if you keep it
-    {c_prefix}_buf_free(&text);                 // zeroes ptr and len before releasing
+    {c_prefix}_buf_free(&text);                 // zeroes payload bytes, frees, then clears ptr and len
 }
 
 /* ✅ the error detail is two buffers, released one by one */

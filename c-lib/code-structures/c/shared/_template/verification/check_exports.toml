@@ -24,7 +24,7 @@ invocation = "add_test(NAME check_exports COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_
 elf = "ELF: nm --dynamic --defined-only --extern-only"
 macho = "Mach-O (SYSTEM STREQUAL Darwin): nm -A -arch all -gU. Plain nm -gU reads only the host slice of a universal library, so an export present only in another slice (x86_64 beside arm64) would pass unseen; -arch all reads every slice, and -A puts the file and slice before each symbol instead of a header line per slice, so the address and single-letter type columns still precede the complete symbol field"
 windows = "PE/COFF (SYSTEM STREQUAL Windows): dumpbin /nologo /exports \"$LIB\" (or llvm-readobj --coff-exports), parsing the ordinal/hint/RVA/name table; the .dll is the LIB argument and the import .lib is not an export table (S-18)"
-whole_name = "Every parser hands the complete exported-name field to the allowlist. The nm branches parse the complete symbol field after the address and single-letter type column (so a Mach-O symbol containing a space stays whole), and on Darwin a row must start with the exact LIB: prefix before that one parse. llvm-readobj takes everything after the single Name: delimiter and fails on a malformed Name: row. The dumpbin branch takes the name after the single delimiter space following the RVA, or after the ten-column blank RVA gap when a forwarded export has no RVA, while preserving leading spaces and names containing spaces, and accepts a row ending in (forwarded to ...) only through the forwarder pattern that allows parentheses inside the target. It keeps decorated names such as ?leaked@@YAXXZ, reports an ordinal-only export as [NONAME], including in a headerless table, and fails on an unrecognised nm or dumpbin row."
+whole_name = "Every parser hands the complete exported-name field to the allowlist. The nm branches parse the complete symbol field after the address and single-letter type column (so a Mach-O symbol containing a space stays whole), and on Darwin a row must start with the exact LIB: prefix before that one parse. llvm-readobj parses each complete Export record: it takes everything after the single Name: delimiter, requires a Name row in every record, fails on any malformed or unrecognised field or record (such as `Name : leaked`, a missing Name row or an unterminated block), skips an unused ordinal gap (empty Name with RVA 0x0), and reports a real ordinal-only export as [NONAME]. The dumpbin branch takes the name after the single delimiter space following the RVA, or after the ten-column blank RVA gap when a forwarded export has no RVA, while preserving leading and trailing spaces and names containing spaces; the ordinary row requires one space between hint, RVA and name, and a suffix ending in `(forwarded to ...)` is routed through the forwarder guard (which accepts an empty target so a malformed forwarder cannot fall through to the ordinary row) and validated by the forwarder pattern that allows parentheses inside the target. All parsers keep trailing spaces in the exported name and in failure diagnostics. It keeps decorated names such as ?leaked@@YAXXZ, reports an ordinal-only dumpbin export as [NONAME], including in a headerless table, and fails on an unrecognised nm, llvm-readobj or dumpbin row."
 families = ["^{c_prefix}_", "uniffi_", "ffi_"]
 allowlist = ["{c_prefix}_cabi_core_factory: the sdk root package's Rust-ABI hook, not part of the C ABI and never in the header (rust-sdk decision 34; c-lib.md §2.3)"]
 forbidden = ["{c_prefix}_native_*: hand-written C symbols must stay hidden and never enter the dynamic table (D22)"]
@@ -143,6 +143,10 @@ if(SYSTEM STREQUAL "Windows")
     endif()
     string(REPLACE "\r\n" "\n" dump_out "${dump_out}")
     set(in_export_table FALSE)
+    set(llvm_in_export FALSE)
+    set(llvm_name_seen FALSE)
+    set(llvm_export_name "")
+    set(llvm_rva_zero FALSE)
     # Read one physical line at a time: a CMake list expansion would let a '[' or a ';' in a
     # path or a name merge rows, so no raw output line is ever stored in a list.
     while(NOT "${dump_out}" STREQUAL "")
@@ -155,22 +159,74 @@ if(SYSTEM STREQUAL "Windows")
             math(EXPR next_line "${line_end} + 1")
             string(SUBSTRING "${dump_out}" ${next_line} -1 dump_out)
         endif()
-        string(STRIP "${line}" line)
+        # Remove only the tool's leading indentation: trailing spaces are part of an exported
+        # symbol name, so never strip the end of a line.
+        string(REGEX REPLACE "^[ \t]+" "" line "${line}")
         # The whole name field is kept, decorated or not: the allowlist below decides, never
         # this parser. Consume only the single delimiter space after Name: so a symbol with
         # leading spaces keeps them, and an export with no name is reported as [NONAME].
         if(dumpbin_lower MATCHES "llvm-readobj")
-            if(line MATCHES "^Name: (.+)$")
-                string(CONCAT export_name "${CMAKE_MATCH_1}")
-            elseif(line STREQUAL "Name:")
-                set(export_name "[NONAME]")
-            elseif(line MATCHES "^Name:")
-                message(FATAL_ERROR "unrecognised llvm-readobj export row: ${line}")
+            # Parse complete Export records: every record needs its Name row, malformed fields
+            # fail, and an unused ordinal gap (empty Name with RVA 0x0) is skipped rather than
+            # reported as a nameless export.
+            if(line STREQUAL "Export {")
+                if(llvm_in_export)
+                    message(FATAL_ERROR
+                        "malformed llvm-readobj export record: nested Export block")
+                endif()
+                set(llvm_in_export TRUE)
+                set(llvm_name_seen FALSE)
+                set(llvm_export_name "")
+                set(llvm_rva_zero FALSE)
+            elseif(line STREQUAL "}")
+                if(NOT llvm_in_export OR NOT llvm_name_seen)
+                    message(FATAL_ERROR
+                        "malformed llvm-readobj export record: missing Name row")
+                endif()
+                set(llvm_in_export FALSE)
+                if(NOT llvm_export_name STREQUAL "")
+                    string(APPEND extracted_symbols "${llvm_export_name}\n")
+                    math(EXPR extracted_count "${extracted_count} + 1")
+                elseif(NOT llvm_rva_zero)
+                    string(APPEND extracted_symbols "[NONAME]\n")
+                    math(EXPR extracted_count "${extracted_count} + 1")
+                endif()
+            elseif(llvm_in_export)
+                if(line MATCHES "^Ordinal: [0-9]+$")
+                    continue()
+                elseif(line MATCHES "^Name: (.+)$")
+                    if(llvm_name_seen)
+                        message(FATAL_ERROR "malformed llvm-readobj export row: ${line}")
+                    endif()
+                    set(llvm_name_seen TRUE)
+                    set(llvm_export_name "${CMAKE_MATCH_1}")
+                elseif(line STREQUAL "Name: " OR line STREQUAL "Name:")
+                    if(llvm_name_seen)
+                        message(FATAL_ERROR "malformed llvm-readobj export row: ${line}")
+                    endif()
+                    set(llvm_name_seen TRUE)
+                    set(llvm_export_name "")
+                elseif(line MATCHES "^RVA: 0x([0-9A-Fa-f]+)$")
+                    string(REGEX REPLACE "^0+$" "" llvm_rva_nonzero "${CMAKE_MATCH_1}")
+                    if(llvm_rva_nonzero STREQUAL "")
+                        set(llvm_rva_zero TRUE)
+                    else()
+                        set(llvm_rva_zero FALSE)
+                    endif()
+                elseif(line MATCHES "^ForwardedTo: .+$")
+                    continue()
+                else()
+                    message(FATAL_ERROR "unrecognised llvm-readobj export row: ${line}")
+                endif()
             else()
-                continue()
+                # Outside an Export record only the tool's file header and blank lines appear;
+                # a stray or malformed export field is refused instead of silently skipped.
+                if(line STREQUAL "" OR line MATCHES "^(File|Format|Arch|AddressSize): .+$")
+                    continue()
+                else()
+                    message(FATAL_ERROR "unrecognised llvm-readobj export row: ${line}")
+                endif()
             endif()
-            string(APPEND extracted_symbols "${export_name}\n")
-            math(EXPR extracted_count "${extracted_count} + 1")
         else()
             # Skip the dumpbin preamble (including the ordinal base) and section summary.
             # A bare table can also start directly with an ordinal/hint/RVA row or a [NONAME]
@@ -201,13 +257,13 @@ if(SYSTEM STREQUAL "Windows")
             if(line MATCHES
                     "^[0-9]+[ \t]+([0-9A-Fa-f]+[ \t]+)?([0-9A-Fa-f]+[ \t]+)?\\[NONAME\\]( .+)?$")
                 set(export_name "[NONAME]")
-            elseif(line MATCHES " \\(forwarded to .+\\)$")
+            elseif(line MATCHES " \\(forwarded to .*\\)$")
                 if(line MATCHES "^[0-9]+[ \t]+[0-9A-Fa-f]+          (.+) \\(forwarded to .+\\)$")
                     string(CONCAT export_name "${CMAKE_MATCH_1}")
                 else()
                     message(FATAL_ERROR "unrecognised dumpbin export row: ${line}")
                 endif()
-            elseif(line MATCHES "^[0-9]+[ \t]+[0-9A-Fa-f]+[ \t]+[0-9A-Fa-f]+ (.+)$")
+            elseif(line MATCHES "^[0-9]+[ \t]+[0-9A-Fa-f]+ [0-9A-Fa-f]+ (.+)$")
                 string(CONCAT export_name "${CMAKE_MATCH_1}")
             else()
                 message(FATAL_ERROR "unrecognised dumpbin export row: ${line}")
@@ -216,6 +272,9 @@ if(SYSTEM STREQUAL "Windows")
             math(EXPR extracted_count "${extracted_count} + 1")
         endif()
     endwhile()
+    if(dumpbin_lower MATCHES "llvm-readobj" AND llvm_in_export)
+        message(FATAL_ERROR "malformed llvm-readobj export record: unterminated Export block")
+    endif()
 else()
     if(NOT DEFINED NM OR NM STREQUAL "")
         message(FATAL_ERROR "check_exports.cmake needs -DNM=<nm>")
@@ -249,13 +308,12 @@ else()
             math(EXPR next_line "${line_end} + 1")
             string(SUBSTRING "${symbols}" ${next_line} -1 symbols)
         endif()
-        string(STRIP "${line}" line)
-        if("${line}" STREQUAL "")
+        if(line MATCHES "^[ \t]*$")
             continue()
         endif()
         # nm prints "<address> <type> <name>", with the file and slice that -A adds before those
         # columns on Darwin; the complete remainder after the type column is the symbol, spaces
-        # included.
+        # included, and trailing spaces are never stripped.
         if(SYSTEM STREQUAL "Darwin")
             string(CONCAT nm_line "${line}")
             if(nm_line MATCHES "^\\(for architecture [^)]*\\):(.*)$")
@@ -367,8 +425,8 @@ check = """
 ✅ Accepts the {c_prefix}_*, uniffi_* and ffi_* families and fails on any other symbol, with one line each?
 ✅ Both counts are integer counters, never if(<list>), so one rejected export named OFF, NO, N or FALSE still fails?
 ✅ Output is read one physical line at a time, never split through a CMake list, and every symbol is validated independently, so a directory or symbol containing [ or ; cannot merge rows?
-✅ Both PE parsers keep the complete name field, so a decorated (?leaked@@YAXXZ) or nameless export reaches the allowlist and fails, and a malformed llvm-readobj Name: row fails with the row text?
+✅ Both PE parsers keep the complete name field including trailing spaces in diagnostics, so a decorated (?leaked@@YAXXZ) or nameless export reaches the allowlist and fails; llvm-readobj skips unused ordinal gaps (empty Name with RVA 0x0), reports a real ordinal-only export as [NONAME], and rejects a malformed record (Name : leaked, a missing Name row or an unterminated block) with the row text?
 ✅ The nm parser keeps the complete symbol field after the address and single-letter type column; on Darwin it requires the exact "<LIB>: " prefix after any "(for architecture ...):" and parses the rest once, so a spaced symbol whose name starts with a non-allowed prefix or a space is caught while a spaced symbol like _ffi_valid leaked whose prefix matches an allowed family passes the prefix rule, and an unrecognised nm row fails with the row text?
-✅ The dumpbin_mixed table reports exactly dumpbin_unexpected, including PARENT_SCOPE, CACHE and a forwarded name with a space, while a leading-space name stays leading, a name containing spaces stays whole, a forwarder target with parentheses stays whole, a [NONAME] row starts a headerless table, and any unrecognised row between the table heading and Summary fails with the row text?
+✅ The dumpbin_mixed table reports exactly dumpbin_unexpected, including PARENT_SCOPE, CACHE and a forwarded name with a space, while a leading-space name stays leading, a name containing spaces or trailing spaces stays whole, a forwarder target with parentheses stays whole, an empty-target or unclosed forwarder fails instead of falling through as an RVA, a [NONAME] row starts a headerless table, and any unrecognised row between the table heading and Summary fails with the row text?
 ✅ The header is a hash comment with the stakeholder lines through the one include entry?
 """

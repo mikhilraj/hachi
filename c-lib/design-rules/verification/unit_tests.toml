@@ -27,7 +27,7 @@ must_read = [
 ]
 
 [local_notes]
-reach = "the test includes the feature's FFI header, {c_prefix}_native_{feature}.h, and nothing else of the implementation: no _constants.h, no .c and no sdk path; the one exception is the feature's own internal header, included after the FFI header only to seed a state through the two state accessors (state_load, state_store) when a refusal is unreachable through the FFI header within a test run, such as the checked frame_index + 1 at SIZE_MAX (it would take SIZE_MAX calls); it never reads the state layout or any other declaration of that header"
+reach = "the test includes the feature's FFI header, {c_prefix}_native_{feature}.h, and nothing else of the implementation: no _constants.h, no .c and no sdk path; the one exception is the feature's own internal header, included after the FFI header only to seed or read a state through the two state accessors (state_load, state_store): the frame unit's test seeds the checked frame_index + 1 at SIZE_MAX (it would take SIZE_MAX calls), and the state unit's test reads the progress and advances it before checking reset, so it never reads the state layout or any other declaration of that header"
 
 [rule]
 name = "One test file per unit, through the FFI header, with honest vectors"
@@ -59,7 +59,7 @@ code = "still deferred to the first hot-path admission: c/src/, shared-native-in
 # ============================================================
 
 [files]
-one_per_unit = "one c/tests/{feature}/test_{unit}.c per unit of c/src/{feature}/; a unit with two concerns is split before it gets two tests"
+one_per_unit = "one c/tests/{feature}/test_{unit}.c per unit of c/src/{feature}/; a unit with two concerns is split before it gets two tests, and the state unit's test_state.c and the frame unit's test_frame.c each test only their own unit"
 name = "test_{unit}.c, exactly the unit's name; a test that spans units is not a unit test"
 executable = "one file is one executable: its own main, the harness's {C_PREFIX}_RUN per static test function and {C_PREFIX}_TEST_EXIT() as the return"
 storage_precondition = "a test that copies state_size() bytes into a fixed stack buffer checks first, in main, that state_size() fits that buffer and state_align() is at most _Alignof({c_prefix}_align_t), asserting both; when either fails main returns {C_PREFIX}_TEST_EXIT() before any test runs, so the regression is reported and no test overruns its own storage"
@@ -78,7 +78,7 @@ buffer_too_small = "the two-call protocol is exercised on both calls: call 1 ret
 determinate_bytes = "a test that compares its whole stack block, not only the state_size() bytes state_init writes, fills the block with a fixed byte (0x5A) before state_init, so every compared byte is determinate and the comparison never reads an indeterminate value"
 null_rules = "a NULL state, a NULL out span pointer and each non-empty span with NULL ptr (every span of the params on its own, the optional pcm frame included) are asserted to return INVALID_ARGUMENT and to write nothing, each in its own isolated call with every other argument valid, so one check can never answer for another"
 unprepared_state = "when the state carries an initialisation marker (the magic value of native/units.toml), a non-NULL block state_init never prepared, filled with one byte value that cannot hold the marker, is passed to state_reset, which must leave every byte as it was, and to the processing function, which must answer INVALID_ARGUMENT and write nothing; the two are separate tests, so each marker check is proven on its own"
-state_lifecycle = "state_init, use, state_reset and use again produce the same result as a fresh init: the test processes at least once before the reset, then compares the reset block byte for byte with a freshly initialised one and processes both, so a reset that does nothing fails"
+state_lifecycle = "state_init, use, state_reset and use again produce the same result as a fresh init: the state unit's test advances the progress at least once before the reset (a processed frame where the feature has a processing unit, or a state_store advance in the state unit's own test), then compares the reset block byte for byte with a freshly initialised one and checks the progress is fresh, so a reset that does nothing fails"
 
 # ============================================================
 # VECTORS: BIT-EXACT
@@ -141,7 +141,7 @@ check = """
 ✅ the feature's FFI header first, then the harness; no _constants.h, no .c and no sdk path, and the feature's own _internal.h only to seed a state through state_load and state_store
 ✅ every status the unit can return is asserted, INVALID_ARGUMENT and OVERFLOW and BUFFER_TOO_SMALL included
 ✅ every bounds refusal asserted, with state bytes and the out buffer still matching their pre-call sentinels, and out.len written back only on BUFFER_TOO_SMALL
-✅ state_reset after use compared byte for byte with a fresh init, and both blocks processed again
+✅ state_reset after a used state compared byte for byte with a fresh init, and the progressed state checked fresh
 ✅ a state with an initialisation marker: an unprepared block left untouched by state_reset and refused by processing, in separate tests
 ✅ the two-call protocol asserted on both calls, with the required and written lengths, and call 1 compared with a state snapshot taken before it
 ✅ a stack block compared in full is filled with a fixed byte before state_init
@@ -160,8 +160,8 @@ code = '''
 /**
  * @file test_frame.c
  *
- * @brief Unit tests of the frame unit: the two-call sizing, the refusals, the peaks, the reset and
- *        the softness transform.
+ * @brief Unit tests of the frame unit: the two-call sizing, the refusals, the peaks and the
+ *        softness transform.
  *
  * The test reaches the unit through its FFI header only and links {c_prefix}_native.
  *
@@ -169,11 +169,11 @@ code = '''
  * Exercise both sizing calls, the short span and a frame with no peak; check that every refusal
  * except BUFFER_TOO_SMALL leaves the state bytes, out.len and the output as they were, while the
  * sizing query writes the required length to out.len and leaves the state and output bytes
- * untouched; compare the peaks bit for bit; and check that a reset after use matches a fresh
- * init. A peak is an input sample copied unchanged, so the comparison needs no tolerance.
- * Softness calls tanhf, which is platform-approximate, so it is compared within the 2e-3 absolute
- * tolerance its @par Algorithm documents; its NULL and non-finite refusals leave *out and every
- * state byte as they were.
+ * untouched; compare the peaks bit for bit. A peak is an input sample copied unchanged, so the
+ * comparison needs no tolerance. Softness calls tanhf, which is platform-approximate, so it is
+ * compared within the 2e-3 absolute tolerance its @par Algorithm documents; its NULL and
+ * non-finite refusals leave *out and every state byte as they were. The state unit's reset
+ * lifecycle belongs to its own test_state.c, not this file.
  *
  * @par Fixtures
  * Synthetic vectors from tools/generate_frame_vectors.py (seed 7). Every state block is filled
@@ -323,38 +323,6 @@ static void test_protocol_refusals_and_peaks(void) {
     {C_PREFIX}_ASSERT_MEM_EQ(sentinel, output, sizeof output);
 }
 
-static void test_state_reset_after_use(void) {
-    _Alignas({c_prefix}_align_t) uint8_t state[TEST_STATE_BYTES];
-    _Alignas({c_prefix}_align_t) uint8_t fresh[TEST_STATE_BYTES];
-    float reused_peaks[TEST_MAX_PEAKS] = {0.0f, 0.0f};
-    float fresh_peaks[TEST_MAX_PEAKS] = {0.0f, 0.0f};
-    {c_prefix}_native_f32_span_t reused_out = {reused_peaks, (size_t)TEST_MAX_PEAKS};
-    {c_prefix}_native_f32_span_t fresh_out = {fresh_peaks, (size_t)TEST_MAX_PEAKS};
-    const size_t state_bytes = {c_prefix}_native_{feature}_state_size();
-
-    memset(state, 0x5A, sizeof state);
-    memset(fresh, 0x5A, sizeof fresh);
-    {c_prefix}_native_{feature}_state_init(state);
-    {c_prefix}_native_{feature}_state_init(fresh);
-    {C_PREFIX}_ASSERT_STATUS(
-        {C_PREFIX}_NATIVE_STATUS_OK,
-        {c_prefix}_native_{feature}_peaks(state, frame_in, (size_t)TEST_FRAME_LEN, &reused_out));
-    // Processing advanced the state, so a reset that does nothing fails the comparison below.
-    {C_PREFIX}_ASSERT_TRUE(memcmp(fresh, state, state_bytes) != 0);
-    {c_prefix}_native_{feature}_state_reset(state);
-    {C_PREFIX}_ASSERT_MEM_EQ(fresh, state, state_bytes);
-    // The reset block and a fresh one give the same peaks and end in the same state.
-    {C_PREFIX}_ASSERT_STATUS(
-        {C_PREFIX}_NATIVE_STATUS_OK,
-        {c_prefix}_native_{feature}_peaks(state, frame_in, (size_t)TEST_FRAME_LEN, &reused_out));
-    {C_PREFIX}_ASSERT_STATUS(
-        {C_PREFIX}_NATIVE_STATUS_OK,
-        {c_prefix}_native_{feature}_peaks(fresh, frame_in, (size_t)TEST_FRAME_LEN, &fresh_out));
-    {C_PREFIX}_ASSERT_EQ_SIZE(fresh_out.len, reused_out.len);
-    {C_PREFIX}_ASSERT_MEM_EQ(fresh_peaks, reused_peaks, sizeof fresh_peaks);
-    {C_PREFIX}_ASSERT_MEM_EQ(fresh, state, state_bytes);
-}
-
 static void test_softness_tolerance(void) {
     _Alignas({c_prefix}_align_t) uint8_t state[TEST_STATE_BYTES];
     uint8_t state_snapshot[TEST_STATE_BYTES];
@@ -401,7 +369,6 @@ int main(void) {
         return {C_PREFIX}_TEST_EXIT();
     }
     {C_PREFIX}_RUN(test_protocol_refusals_and_peaks);
-    {C_PREFIX}_RUN(test_state_reset_after_use);
     {C_PREFIX}_RUN(test_softness_tolerance);
     {C_PREFIX}_RUN(test_softness_refusals);
     return {C_PREFIX}_TEST_EXIT();

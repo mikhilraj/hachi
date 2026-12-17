@@ -53,10 +53,10 @@ host_state_init = "Zeroes the completion slot and creates the mutex and the cond
 host_state_destroy = "Destroys the two synchronisation objects; called only after {c_prefix}_core_free returned."
 wait_for_completion = "Waits under the lock until a completion is recorded or the monotonic deadline passes (UTC on Windows), then returns 0 only for the matching id with status OK whose recorded arrival is at or before that deadline; a completion stamped after it is a timeout."
 read_screen = "The request/response stub: answers UNSUPPORTED, which the core reports as a missing capability."
-read_env = "A static helper that copies one {PROJECT}_* environment variable into caller-owned stack storage at once: getenv_s on MSVC (where /WX makes getenv C4996) and getenv plus an immediate copy elsewhere, so no later lookup can overwrite the value (C11 7.22.4.6)."
+read_env = "A static helper that copies one {PROJECT}_* environment variable into caller-owned stack storage at once: getenv_s on MSVC (where /WX makes getenv C4996) and getenv plus an immediate copy elsewhere, so no later lookup can overwrite the value (C11 7.22.4.6). It returns 1 when copied, 0 when the variable is absent and -1 when the value does not fit the buffer, so main refuses an oversized value before core_new instead of treating it as absent."
 hex_nibble = "A static helper that converts one hex digit to 0..15, or -1; it never reads past the string."
 parse_key = "A static helper that turns 64 hex characters into the 32-byte store key; exits 1 on a malformed value."
-environment_from = "A static helper that maps the optional environment text to LOCAL, STAGING or PRODUCTION, defaulting an absent value to PRODUCTION and returning -1 for any other value."
+environment_from = "A static helper that maps the optional environment text to LOCAL, STAGING or PRODUCTION, defaulting an absent value to PRODUCTION and returning -1 for any other value; an oversized value is already refused before it is called."
 report_sync_failure = "A static helper that reads the calling thread's error detail, prints the numeric status, status text and available registry code to stderr, and releases both detail buffers."
 
 [includes]
@@ -103,7 +103,8 @@ output_example = '''/**
  * 1. Check {c_prefix}_abi_version() equals {C_PREFIX}_ABI_VERSION; exit 1 on a mismatch.
  * 2. Read the config from {PROJECT}_DATA_DIR, {PROJECT}_DATABASE_KEY_HEX and the optional
  *    {PROJECT}_DEVICE_TOKEN, {PROJECT}_LANGUAGE_TAG, {PROJECT}_HOST_APP_VERSION,
- *    {PROJECT}_ENVIRONMENT and {PROJECT}_BASE_URL (LOCAL only).
+ *    {PROJECT}_ENVIRONMENT and {PROJECT}_BASE_URL (LOCAL only). A value too long for its
+ *    stack buffer exits 1 before {c_prefix}_core_new instead of reading as absent.
  * 3. Create one core with {c_prefix}_core_new; on a non-OK status print it and exit 1.
  * 4. Install a callbacks table with on_event, a read_screen stub and the host record as user_data.
  * 5. Call {c_prefix}_core_create_task with a synthetic request JSON; keep out_correlation_id.
@@ -124,7 +125,7 @@ output_example = '''/**
  *   value exits 1
  * - {PROJECT}_HOST_APP_VERSION: the host version text (default 1.0.0)
  * - {PROJECT}_ENVIRONMENT: LOCAL, STAGING or PRODUCTION (default PRODUCTION when absent; any
- *   other value exits 1)
+ *   other value, or any value too long for its buffer, exits 1)
  * - {PROJECT}_BASE_URL: the local backend URL, read only for LOCAL
  *
  * @par Output
@@ -596,19 +597,23 @@ static {c_prefix}_status_t {C_PREFIX}_CALL read_screen(void *user_data,
  * Looks the variable up once and copies it into the caller's fixed stack buffer before any later
  * lookup can run, so a subsequent getenv call cannot overwrite the text (C11 7.22.4.6). On MSVC,
  * where /WX makes getenv's C4996 deprecation fatal, it uses getenv_s: a sizing call first, so a
- * value longer than the buffer is refused without invoking the invalid-parameter handler. An
- * absent value and one that does not fit both return 0, and main treats either as a missing key.
+ * value longer than the buffer is refused without invoking the invalid-parameter handler. It
+ * distinguishes an absent variable from a value that does not fit: absent returns 0, an oversized
+ * value returns -1, and a copied value returns 1, so main can refuse an oversized value before
+ * {c_prefix}_core_new instead of silently falling back to a default.
  *
  * @param[in]  name  The variable name, a static string; read only.
  * @param[in]  cap   The size of out in bytes; a value of cap bytes or more does not fit.
  * @param[out] out   The caller-owned buffer that receives the value and its terminator, if it fits.
- * @return 1 when the value was copied; 0 when the variable is absent or does not fit.
+ * @return 1 when the value was copied; 0 when the variable is absent; -1 when the value does not
+ *         fit in cap bytes.
  * @note Thread-safety: Reads the process environment and touches only caller storage and the
  * environment; safe on any thread that does not modify the environment at the same time.
  *
  * @par Usage
  * Called once per optional and required key at the start of main, before {c_prefix}_core_new; each
- * value lives in its own stack buffer until main returns.
+ * value lives in its own stack buffer until main returns, and a -1 result makes main print an
+ * error and exit 1 before any handle exists.
  *
  * Created_on: 13th-Dec-2026
  * Created_by: Rusty
@@ -625,10 +630,13 @@ static int read_env(const char *name, size_t cap, char *out) {
 
     // The sizing call accepts a NULL buffer; a missing variable leaves required at 0.
     (void)getenv_s(&required, NULL, 0U, name);
-    if (required == 0U || required > cap) {
+    if (required == 0U) {
         return 0;
     }
-    return getenv_s(&required, out, cap, name) == 0 ? 1 : 0;
+    if (required > cap) {
+        return -1;
+    }
+    return getenv_s(&required, out, cap, name) == 0 ? 1 : -1;
 #else
     const char *value = getenv(name);
     size_t length;
@@ -638,7 +646,7 @@ static int read_env(const char *name, size_t cap, char *out) {
     }
     length = strlen(value) + 1U;
     if (length > cap) {
-        return 0;
+        return -1;
     }
     memcpy(out, value, length);
     return 1;
@@ -866,6 +874,7 @@ int main(void) {
     static const char language_env[] = "{PROJECT}_LANGUAGE_TAG";
     static const char host_version_env[] = "{PROJECT}_HOST_APP_VERSION";
     static const char base_url_env[] = "{PROJECT}_BASE_URL";
+    static const char env_too_long[] = "an environment value is too long for its buffer\n";
     static const char request_text[] = "{\"kind\":\"print_book\",\"title\":\"Book loan\","
                                        "\"amount\":{\"minor_units\":19900,\"currency\":\"GBP\"},"
                                        "\"member_card_number\":\"<CARD_1>\"}";
@@ -913,6 +922,12 @@ int main(void) {
     have_environment = read_env(environment_env, sizeof environment, environment);
     have_language = read_env(language_env, sizeof language, language);
     have_host_version = read_env(host_version_env, sizeof host_version, host_version);
+    // A value that does not fit is refused, never mistaken for an absent variable.
+    if (have_data_dir < 0 || have_key_hex < 0 || have_device_token < 0 || have_environment < 0 ||
+        have_language < 0 || have_host_version < 0) {
+        (void)fprintf(stderr, "%s", env_too_long);
+        return 1;
+    }
     environment_value = {C_PREFIX}_ENVIRONMENT_PRODUCTION;
     if (environment_from(have_environment != 0 ? environment : NULL, &environment_value) != 0) {
         (void)fprintf(stderr, "{PROJECT}_ENVIRONMENT must be LOCAL, STAGING or PRODUCTION\n");
@@ -922,6 +937,10 @@ int main(void) {
     have_base_url = 0;
     if (environment_value == {C_PREFIX}_ENVIRONMENT_LOCAL) {
         have_base_url = read_env(base_url_env, sizeof base_url, base_url);
+        if (have_base_url < 0) {
+            (void)fprintf(stderr, "%s", env_too_long);
+            return 1;
+        }
     }
     if (have_data_dir == 0 || have_key_hex == 0) {
         (void)fprintf(stderr,
@@ -1027,9 +1046,9 @@ cleanup:
 [quick_check]
 check = """
 ✅ Checks {c_prefix}_abi_version() first, before reading any configuration, and reads {PROJECT}_BASE_URL only when the environment is LOCAL?
-✅ Rejects an empty {PROJECT}_LANGUAGE_TAG and any {PROJECT}_ENVIRONMENT value outside LOCAL, STAGING and PRODUCTION before core_new, exiting 1?
+✅ Rejects an empty {PROJECT}_LANGUAGE_TAG, any {PROJECT}_ENVIRONMENT value outside LOCAL, STAGING and PRODUCTION, and any environment value too long for its stack buffer before core_new, exiting 1?
 ✅ Reads only {PROJECT}_* environment variables, never a literal path, host or credential?
-✅ Copies each value into caller-owned stack storage with read_env before the next lookup: getenv_s on MSVC (no C4996 under /WX), getenv plus an immediate copy elsewhere?
+✅ Copies each value into caller-owned stack storage with read_env before the next lookup: getenv_s on MSVC (no C4996 under /WX), getenv plus an immediate copy elsewhere; read_env returns 0 for absent, -1 for a value that does not fit, and main exits 1 before core_new on -1 instead of falling back to a default?
 ✅ Uses only <{project}_core.h>, hosted libc, <time.h> and the platform mutex/condition-variable header (with <unistd.h> on POSIX for _POSIX_CLOCK_SELECTION); creates no thread?
 ✅ Is the deadline monotonic on POSIX (pthread_condattr_setclock with CLOCK_MONOTONIC and clock_gettime) and on Apple (pthread_cond_timedwait_relative_np for what is left of a CLOCK_MONOTONIC deadline), with the Windows TIME_UTC deadline documented?
 ✅ Checks every status, and a non-OK one exits 1 (id_to_string and shutdown included); frees every buffer and the handle on every path?
