@@ -381,7 +381,7 @@ store_deletion_example = """
 // ## Architecture Layer: Testing (unit)
 // ## Bounded Context: snapshot storage
 // ## Swift Package: {Project}WatchRelayTests
-// ## Team: {team}
+// ## Team: AI Developer
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
@@ -450,7 +450,7 @@ renewals_page_example = """
 // ## Architecture Layer: Testing (unit)
 // ## Bounded Context: renewals
 // ## Swift Package: {Project}WatchUITests
-// ## Team: {team}
+// ## Team: AI Developer
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
@@ -520,7 +520,7 @@ detail_reply_example = """
 // ## Architecture Layer: Testing (unit)
 // ## Bounded Context: renewals
 // ## Swift Package: {Project}WatchUITests
-// ## Team: {team}
+// ## Team: AI Developer
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
@@ -556,6 +556,54 @@ func restoredActionFindsReply() async throws {
     await model.onReply(reply)
     #expect(model.state == .decided(.applied))
     #expect(model.bufferedReply(in: replies) == nil)
+    await model.load()
+    #expect(model.state == .decided(.applied))
+}
+
+@Test("given an unknown reply then detail logs once and About shows the same reference")
+@MainActor
+func unknownReplyReference() async throws {
+    let action = ActionFixtures.approved
+    let reservations = ActionReservations()
+    try #require(reservations.reserve(action, until: .now.advanced(by: .seconds(10))))
+    let logger = RecordingLogger()
+    let relay = FakeRelaySession()
+    relay.snapshotValue = try SnapshotFixtures.pending
+    let model = RenewalDetailViewModel(
+        argument: action.approvalId,
+        relay: relay,
+        clock: FakeAppClock(),
+        logger: logger,
+        reservations: reservations,
+    )
+    let about = AboutViewModel(
+        argument: relay.snapshotValue?.correlationId,
+        relay: relay,
+        clock: FakeAppClock(),
+        logger: logger,
+    )
+    await about.load()
+    await model.load()
+    let reply = ReplyFixtures.applied
+    await model.onReply(
+        .init(
+            actionId: action.actionId,
+            outcome: .unknown,
+            correlationId: reply.correlationId,
+            decidedAt: reply.decidedAt,
+        ),
+    )
+    about.update(correlationId: reply.correlationId)
+    await model.load()
+    let id = reply.correlationId.rawValue
+    #expect(model.state == .failed(message: .coreErrorGeneric, retryable: false, reference: id))
+    guard case .content(_, _, let reference) = about.state else {
+        Issue.record("About did not render the reply reference")
+        return
+    }
+    #expect(reference == id)
+    #expect(logger.events == ["approval_decision_failed"])
+    #expect(logger.fields == [[.errorCode("PROTOCOL_UNSUPPORTED"), .correlationId(id)]])
 }
 
 @Test(
@@ -1197,6 +1245,29 @@ struct WatchAppStateTests {
             ])
     }
 
+    @Test("given a foreground restore then diagnostics retain the reference on a read error")
+    func foregroundReference() async throws {
+        let logger = RecordingLogger()
+        let store = FakeSnapshotStore()
+        let state = makeState(store: store, logger: logger)
+        await state.start()
+        let pending = try SnapshotFixtures.pending
+        store.stored = pending
+        await state.onGateEvent(.reloadStore)
+        let id = try #require(pending.correlationId)
+        #expect(state.lastCorrelationId == id)
+        #expect(!state.handle(SnapshotFixtures.envelope(.unknown)))
+        store.failsLoad = true
+        await state.onGateEvent(.reloadStore)
+        #expect(state.snapshot == pending)
+        #expect(logger.events == ["envelope_ignored", "store_failed"])
+        #expect(
+            logger.fields == [
+                [.errorCode("PROTOCOL_UNSUPPORTED"), .correlationId(id.rawValue)],
+                [.errorCode("INTERNAL"), .correlationId(id.rawValue)],
+            ])
+    }
+
     private func makeState(
         store: FakeSnapshotStore,
         logger: RecordingLogger = RecordingLogger(),
@@ -1235,7 +1306,7 @@ session_client_example = """
 // ## Architecture Layer: Testing (unit)
 // ## Bounded Context: background delivery
 // ## Swift Package: {Project}WatchShellTests
-// ## Team: {team}
+// ## Team: AI Developer
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty

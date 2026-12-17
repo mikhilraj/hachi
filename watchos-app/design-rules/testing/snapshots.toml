@@ -42,7 +42,7 @@ failed for detail; every component state. Both complication families cover nil, 
 positive count, privacy redaction and reduced luminance through SnapshotWidgetView(entry:)"""
 locales = "at least one snapshot per screen renders a non-default locale when product/contracts/market.toml [market] locales includes one"
 type = "at least one snapshot per screen renders AX2 Dynamic Type; the glance also renders AX3"
-reference = "a reference PNG is committed under __Snapshots__/ and regenerated only by the documented command"
+reference = "Commit __Snapshots__/<device>/<screen>-<state>-<size>-<locale>-<type>.png. Pass --update to the local test process to record references. CI always compares."
 no_assertion_on_image = "a snapshot asserts pixels; it does not assert a String, a log or a business rule"
 no_xcuitest = "no XCUITest and no simulator UI automation (D12)"
 
@@ -77,7 +77,7 @@ check = """
 """
 
 [test_expectations]
-files = ["Tests/{Project}WatchUITests/Snapshots/RenewalDetailSnapshotTests.swift", "Tests/{Project}WatchComplicationsTests/Snapshots/CircularComplicationSnapshotTests.swift"]
+files = ["Tests/{Project}WatchUITests/Snapshots/RenewalDetailSnapshotTests.swift", "Tests/{Project}WatchUITests/Snapshots/SnapshotSnapshotTests.swift", "Tests/{Project}WatchComplicationsTests/Snapshots/CircularComplicationSnapshotTests.swift"]
 rule = "the suites render the full matrix and compare each state against its committed reference"
 
 [example]
@@ -85,27 +85,6 @@ code = '''
 // Sources/{Project}WatchTesting/Snapshots/SnapshotHarness.swift
 import ImageIO
 import SwiftUI
-
-public nonisolated struct WatchSize: Sendable {
-    public let width: CGFloat
-    public let height: CGFloat
-    public let folder: String
-
-    public init(width: CGFloat, height: CGFloat, folder: String) {
-        self.width = width
-        self.height = height
-        self.folder = folder
-    }
-
-    public static let watch45 = WatchSize(width: 198, height: 242, folder: "watch45")
-    public static let watch41 = WatchSize(width: 176, height: 215, folder: "watch41")
-}
-
-public nonisolated enum SnapshotHarnessError: Error, Sendable {
-    case renderFailed
-    case missingReference(named: String)
-    case toleranceExceeded(named: String, difference: Double)
-}
 
 @MainActor
 public struct SnapshotHarness {
@@ -127,30 +106,47 @@ public struct SnapshotHarness {
         tolerance: Double,
         referenceDirectory: URL,
     ) throws {
-        let reference = try reference(named: named, size: size, in: referenceDirectory)
+        let folder = referenceDirectory.appending(path: "__Snapshots__/\(size.folder)")
+        let url = folder.appending(path: "\(named).png")
+        if CommandLine.arguments.contains("--update"),
+            ProcessInfo.processInfo.environment["CI"] == nil
+        {
+            let files = FileManager.default
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            let staging = folder.appending(path: "\(UUID().uuidString).png")
+            defer { try? files.removeItem(at: staging) }
+            guard
+                let destination = CGImageDestinationCreateWithURL(
+                    staging as CFURL, "public.png" as CFString, 1, nil,
+                )
+            else { throw SnapshotHarnessError.renderFailed }
+            CGImageDestinationAddImage(destination, image, nil)
+            guard CGImageDestinationFinalize(destination), rename(staging.path, url.path) == 0
+            else {
+                throw SnapshotHarnessError.renderFailed
+            }
+            return
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+            let reference = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else {
+            throw SnapshotHarnessError.missingReference(named: named)
+        }
         guard image.width == reference.width, image.height == reference.height else {
             throw SnapshotHarnessError.toleranceExceeded(named: named, difference: 1)
         }
-        let left = try rgbaBytes(image)
-        let right = try rgbaBytes(reference)
-        let difference = Double(differingPixels(left, right)) / Double(image.width * image.height)
+        let difference = try difference(image, reference)
         guard difference <= tolerance else {
             throw SnapshotHarnessError.toleranceExceeded(named: named, difference: difference)
         }
     }
 
-    private static func reference(
-        named: String,
-        size: WatchSize,
-        in directory: URL,
-    ) throws -> CGImage {
-        let url = directory.appending(path: "__Snapshots__/\(size.folder)/\(named).png")
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else {
-            throw SnapshotHarnessError.missingReference(named: named)
-        }
-        return image
+    /// Compares two renders directly, including while recording references.
+    public static func difference(_ image: CGImage, _ reference: CGImage) throws -> Double {
+        guard image.width == reference.width, image.height == reference.height else { return 1 }
+        let left = try rgbaBytes(image)
+        let right = try rgbaBytes(reference)
+        return Double(differingPixels(left, right)) / Double(image.width * image.height)
     }
 
     private static func differingPixels(_ left: Data, _ right: Data) -> Int {
@@ -223,25 +219,47 @@ struct RenewalDetailSnapshotTests {
     }
 }
 
+// Tests/{Project}WatchUITests/Snapshots/SnapshotSnapshotTests.swift
 @Suite("Glance snapshots")
 @MainActor
-struct GlanceSnapshotTests {
+struct SnapshotSnapshotTests {
     @Test(
-        "given a glance at AX3 then its count and reachability fit",
+        "given a positive count then changing reachability changes the rendered glance",
         arguments: [WatchSize.watch45, .watch41],
-        ["en-GB", "cy"],
+        [
+            ("en-GB", DynamicTypeSize.large, "default"),
+            ("cy", .accessibility2, "ax2"),
+            ("en-GB", .accessibility3, "ax3"),
+            ("cy", .accessibility3, "ax3"),
+        ],
     )
-    func glance(size: WatchSize, locale: String) throws {
-        let image = try SnapshotHarness.render(
-            SnapshotScreen(state: .content(.preview), onEvent: { _ in }, onNavigate: { _ in })
-                .environment(\.locale, Locale(identifier: locale))
-                .dynamicTypeSize(.accessibility3),
-            size: size,
-            scale: 2,
-        )
+    func glance(size: WatchSize, variant: (String, DynamicTypeSize, String)) throws {
+        let (tag, typeSize, label) = variant
+        let locale = Locale(identifier: tag)
+        let snapshot = try SnapshotFixtures.pending
+        func render(connected: Bool) throws -> CGImage {
+            let model = SnapshotUiMapper(
+                clock: FakeAppClock(),
+                deadline: DeadlineFormatter(
+                    locale: locale, calendar: Calendar(identifier: .gregorian),
+                ),
+                reachability: connected ? .reachable : .unreachable,
+            ).model(for: snapshot)
+            return try SnapshotHarness.render(
+                SnapshotScreen(state: .content(model), onEvent: { _ in }, onNavigate: { _ in })
+                    .environment(\.locale, locale)
+                    .dynamicTypeSize(typeSize),
+                size: size,
+                scale: 2,
+            )
+        }
+        let image = try render(connected: true)
+        let offline = try render(connected: false)
+        let difference = try SnapshotHarness.difference(image, offline)
+        #expect(difference > 0)
         try SnapshotHarness.assert(
             image,
-            named: "glance-content-\(size.folder)-\(locale)-ax3",
+            named: "snapshot-content-\(size.folder)-\(tag)-\(label)",
             size: size,
             tolerance: 0.02,
             referenceDirectory: URL(filePath: #filePath)

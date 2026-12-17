@@ -70,7 +70,8 @@ public final class WatchAppState {
     private var pendingDecisionAt: Date?
     private var freshnessDate: Date? { snapshot?.freshnessDate ?? pendingDecisionAt }
     private var isActive = true
-    private var lastCorrelationId: CorrelationId?
+    /// The most recent phone reference for About and diagnostics in this session.
+    private(set) var lastCorrelationId: CorrelationId?
     @ObservationIgnored private(set) var reloadTask: Task<Void, Never>?
     @ObservationIgnored private(set) var replacementTask: Task<Void, Never>?
     @ObservationIgnored private var staleGateTask: Task<Void, Never>?
@@ -85,7 +86,6 @@ public final class WatchAppState {
 
     public func start() async {
         if !isLoaded, snapshot == nil { loadStoredSnapshot() }
-        lastCorrelationId = snapshot?.correlationId ?? lastCorrelationId
         isLoaded = true
         applyGate()
         await dependencies.relay.activate()
@@ -94,9 +94,9 @@ public final class WatchAppState {
 
     @discardableResult
     public func handle(_ envelope: RelayEnvelope) -> Bool {
-        recordCorrelationId(from: envelope.body)
         switch envelope.body {
         case .event(let event) where event.eventKind == WatchEvent.signedOutEventKind:
+            lastCorrelationId = event.correlationId
             return performPhoneSignOut(at: event.occurredAt)
         case .snapshot(let incoming):
             return apply(incoming)
@@ -149,6 +149,7 @@ public final class WatchAppState {
         canRetrySnapshot = false
         pendingDecisionAt = nil
         snapshot = incoming
+        lastCorrelationId = incoming.correlationId ?? lastCorrelationId
         persist(incoming)
         applyGate()
         return true
@@ -156,6 +157,7 @@ public final class WatchAppState {
 
     @discardableResult
     public func apply(_ event: WatchEvent) -> Bool {
+        lastCorrelationId = event.correlationId
         guard var current = snapshot else {
             guard !isSignedOut, !hasContractMismatch, event.approvalId != nil else { return false }
             if let pendingDecisionAt, event.occurredAt <= pendingDecisionAt { return false }
@@ -181,6 +183,7 @@ public final class WatchAppState {
 
     @discardableResult
     public func apply(_ reply: WatchReply) -> Bool {
+        lastCorrelationId = reply.correlationId
         pruneReplies()
         guard !hasContractMismatch, !isSignedOut,
             reservations.reservation(forActionId: reply.actionId) != nil
@@ -265,6 +268,7 @@ public final class WatchAppState {
         hasUnsavedSnapshot = false
         applyGate()
         deleteStoredSnapshot()
+        lastCorrelationId = nil
     }
 
     private func accepts(_ incoming: WatchSnapshot) -> Bool {
@@ -275,13 +279,17 @@ public final class WatchAppState {
     }
 
     private func loadStoredSnapshot() {
-        guard !isSignedOut, !hasContractMismatch,
-            let stored = try? dependencies.store.load(), accepts(stored)
-        else { return }
-        pendingDecisionAt = nil
-        snapshot = stored
-        hasUnsavedSnapshot = false
-        canRetrySnapshot = false
+        guard !isSignedOut, !hasContractMismatch else { return }
+        do {
+            guard let stored = try dependencies.store.load(), accepts(stored) else { return }
+            pendingDecisionAt = nil
+            snapshot = stored
+            lastCorrelationId = stored.correlationId ?? lastCorrelationId
+            hasUnsavedSnapshot = false
+            canRetrySnapshot = false
+        } catch {
+            dependencies.logger.error(LogEvents.storeFailed, diagnostics(code: error.code))
+        }
     }
 
     private func requestReplacement() {
@@ -329,6 +337,7 @@ public final class WatchAppState {
         do {
             return try dependencies.store.load() == nil
         } catch {
+            dependencies.logger.error(LogEvents.storeFailed, diagnostics(code: error.code))
             return false
         }
     }
@@ -366,19 +375,6 @@ public final class WatchAppState {
             } else {
                 dependencies.logger.error(LogEvents.snapshotRequestFailed, fields)
             }
-        }
-    }
-
-    private func recordCorrelationId(from body: RelayBody) {
-        switch body {
-        case .snapshot(let value):
-            lastCorrelationId = value.correlationId ?? lastCorrelationId
-        case .event(let value):
-            lastCorrelationId = value.correlationId
-        case .reply(let value):
-            lastCorrelationId = value.correlationId
-        case .action, .request, .unknown:
-            break
         }
     }
 
@@ -474,19 +470,20 @@ public struct RootScene: View {
                 gate: state.gate,
                 onEvent: { event in pendingGateEvent = event },
             )
-        case .stale:
+        case .stale, .ready:
             VStack(spacing: theme.spacing.xs) {
-                HStack(spacing: theme.spacing.xs) {
-                    Text(.gateStaleTitle)
-                    if let snapshotDate = state.snapshot?.generatedAt {
-                        Text(snapshotDate, style: .relative)
+                if state.gate == .stale {
+                    HStack(spacing: theme.spacing.xs) {
+                        Text(.gateStaleTitle)
+                        if let snapshotDate = state.snapshot?.generatedAt {
+                            Text(snapshotDate, style: .relative)
+                        }
                     }
+                    .font(theme.typography.caption)
+                    .foregroundStyle(theme.colors.textMuted)
                 }
-                .font(theme.typography.caption)
-                .foregroundStyle(theme.colors.textMuted)
                 RootView(state: state)
             }
-        case .ready: RootView(state: state)
         }
     }
 }
@@ -550,7 +547,7 @@ struct RootView: View {
                     )
                 case .about:
                     AboutRoute(
-                        argument: (),
+                        argument: state.lastCorrelationId,
                         relay: dependencies.relay,
                         clock: dependencies.clock,
                         logger: dependencies.logger,
@@ -789,7 +786,7 @@ session transfers it; a matching reply keeps that reservation until its screen t
 reopened detail still finds the action and takes the buffered reply. `replies` therefore holds at
 most one matched reply per live reservation; a reply whose reservation lapsed is pruned at the next
 gate re-resolve, so a second reply in the same turn never overwrites the first and the buffer never
-becomes a history. Sign-out and mismatch clear it. About shows the snapshot's correlation id.
+becomes a history. Sign-out and mismatch clear it. About shows the last phone correlation id.
 
 WatchAppState stores the dependency value so RootScene can hand it to RootView; RootView reads it
 back from the environment. No computed property caches a derived display value: formatting is the UI's.
@@ -882,7 +879,7 @@ signed_out_at = "the run's last sign-out: the phone event's occurredAt, or the l
 reservations = "the owned ActionReservations: at most one reserved action per approval; the screen that takes the matching reply releases it, as do a failed or cancelled send, the deadline and session clearance. Each lookup prunes expired reservations across approvals"
 reachability = "the last WCSession.default.isReachable value; .unknown before activation"
 replies = "the matched WatchReply values awaiting their screens, keyed by action id, held only while their action's reservation is live; a reopened detail takes it with takeReply(for:), a lapsed reply is discarded on take or at the next gate resolution and sign-out clears the buffer"
-correlation = "the snapshot's correlation id; About and every log line read it from here"
+correlation = "the last phone correlation id from a restore or delivery, shared by About and diagnostics"
 bounded = "no history, no per-item cache, no second decoded envelope and no reply outliving its reservation"
 
 [gates]
@@ -1164,7 +1161,8 @@ public final class WatchAppState {
     /// A newer snapshot takes over the session watermark from the pending decision.
     private var freshnessDate: Date? { snapshot?.freshnessDate ?? pendingDecisionAt }
     private var isActive = true
-    private var lastCorrelationId: CorrelationId?
+    /// The most recent phone reference for About and diagnostics in this session.
+    private(set) var lastCorrelationId: CorrelationId?
     @ObservationIgnored private(set) var reloadTask: Task<Void, Never>?
     @ObservationIgnored private(set) var replacementTask: Task<Void, Never>?
     @ObservationIgnored private var staleGateTask: Task<Void, Never>?
@@ -1181,7 +1179,6 @@ public final class WatchAppState {
     /// Reads the stored snapshot once, activates the session and asks the phone for a fresh one.
     public func start() async {
         if !isLoaded, snapshot == nil { loadStoredSnapshot() }
-        lastCorrelationId = snapshot?.correlationId ?? lastCorrelationId
         isLoaded = true
         applyGate()
         await dependencies.relay.activate()
@@ -1192,9 +1189,9 @@ public final class WatchAppState {
     /// then a snapshot, event or reply.
     @discardableResult
     public func handle(_ envelope: RelayEnvelope) -> Bool {
-        recordCorrelationId(from: envelope.body)
         switch envelope.body {
         case .event(let event) where event.eventKind == WatchEvent.signedOutEventKind:
+            lastCorrelationId = event.correlationId
             return performPhoneSignOut(at: event.occurredAt)
         case .snapshot(let incoming):
             return apply(incoming)
@@ -1254,6 +1251,7 @@ public final class WatchAppState {
         canRetrySnapshot = false
         pendingDecisionAt = nil
         snapshot = incoming
+        lastCorrelationId = incoming.correlationId ?? lastCorrelationId
         persist(incoming)
         applyGate()
         return true
@@ -1264,6 +1262,7 @@ public final class WatchAppState {
     /// rows left. Before start, the launch request supplies that page.
     @discardableResult
     public func apply(_ event: WatchEvent) -> Bool {
+        lastCorrelationId = event.correlationId
         guard var current = snapshot else {
             guard !isSignedOut, !hasContractMismatch, event.approvalId != nil else { return false }
             if let pendingDecisionAt, event.occurredAt <= pendingDecisionAt { return false }
@@ -1291,6 +1290,7 @@ public final class WatchAppState {
     /// that takes it releases the reservation, and a lapsed reservation prunes the reply.
     @discardableResult
     public func apply(_ reply: WatchReply) -> Bool {
+        lastCorrelationId = reply.correlationId
         pruneReplies()
         guard !hasContractMismatch, !isSignedOut,
             reservations.reservation(forActionId: reply.actionId) != nil
@@ -1387,6 +1387,7 @@ public final class WatchAppState {
         hasUnsavedSnapshot = false
         applyGate()
         deleteStoredSnapshot()
+        lastCorrelationId = nil
     }
 
     /// True when no contract mismatch holds, the snapshot was generated after the last sign-out
@@ -1400,13 +1401,17 @@ public final class WatchAppState {
 
     /// Apply the same freshness checks on launch and foreground reads without writing back.
     private func loadStoredSnapshot() {
-        guard !isSignedOut, !hasContractMismatch,
-            let stored = try? dependencies.store.load(), accepts(stored)
-        else { return }
-        pendingDecisionAt = nil
-        snapshot = stored
-        hasUnsavedSnapshot = false
-        canRetrySnapshot = false
+        guard !isSignedOut, !hasContractMismatch else { return }
+        do {
+            guard let stored = try dependencies.store.load(), accepts(stored) else { return }
+            pendingDecisionAt = nil
+            snapshot = stored
+            lastCorrelationId = stored.correlationId ?? lastCorrelationId
+            hasUnsavedSnapshot = false
+            canRetrySnapshot = false
+        } catch {
+            dependencies.logger.error(LogEvents.storeFailed, diagnostics(code: error.code))
+        }
     }
 
     /// Ask for an authoritative page after a removal, off-page or pre-snapshot decision.
@@ -1457,6 +1462,7 @@ public final class WatchAppState {
         do {
             return try dependencies.store.load() == nil
         } catch {
+            dependencies.logger.error(LogEvents.storeFailed, diagnostics(code: error.code))
             return false
         }
     }
@@ -1495,19 +1501,6 @@ public final class WatchAppState {
             } else {
                 dependencies.logger.error(LogEvents.snapshotRequestFailed, fields)
             }
-        }
-    }
-
-    private func recordCorrelationId(from body: RelayBody) {
-        switch body {
-        case .snapshot(let value):
-            lastCorrelationId = value.correlationId ?? lastCorrelationId
-        case .event(let value):
-            lastCorrelationId = value.correlationId
-        case .reply(let value):
-            lastCorrelationId = value.correlationId
-        case .action, .request, .unknown:
-            break
         }
     }
 

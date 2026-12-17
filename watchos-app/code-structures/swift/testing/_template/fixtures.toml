@@ -100,8 +100,14 @@ public nonisolated final class FakeRelaySession: WatchRelaying {
 
 public nonisolated final class FakeSnapshotStore: SnapshotStoring {
     private let storage: OSAllocatedUnfairLock<WatchSnapshot?>
+    private let loadFailure = OSAllocatedUnfairLock(initialState: false)
     private let saveFailure = OSAllocatedUnfairLock(initialState: false)
     private let deletionFailure = OSAllocatedUnfairLock(initialState: false)
+
+    public var failsLoad: Bool {
+        get { loadFailure.withLock { $0 } }
+        set { loadFailure.withLock { $0 = newValue } }
+    }
 
     public var failsSave: Bool {
         get { saveFailure.withLock { $0 } }
@@ -123,7 +129,8 @@ public nonisolated final class FakeSnapshotStore: SnapshotStoring {
     }
 
     public func load() throws -> WatchSnapshot? {
-        storage.withLock { $0 }
+        if failsLoad { throw SnapshotStoreError.readFailed }
+        return storage.withLock { $0 }
     }
 
     public func save(_ snapshot: WatchSnapshot) throws {
@@ -436,7 +443,7 @@ property wrapper and no `@Observable`: a double is not view state.
 visibility = "public in {Project}WatchTesting; internal in a local fixture"
 sent = "FakeRelaySession.sent records envelopes in order and snapshotRequests counts snapshot requests"
 values = "FakeRelaySession.snapshotValue (nil throws RelayError.unreachable) and error: the answer the test set"
-store = "FakeSnapshotStore.stored holds one snapshot and failsSave and failsDeletion independently simulate failed writes and deletes"
+store = "FakeSnapshotStore.stored holds one snapshot and failsLoad, failsSave and failsDeletion independently simulate failed reads, writes and deletes"
 recorded = "RecordingLogger.events and fields: one entry per call"
 reloads = "FakeComplicationReloader.reloads: the count the shell test asserts"
 notes = """
@@ -884,17 +891,16 @@ core_output_example = '''
 // fixtures and tolerance.
 //
 // ## Provides
-// - `WatchSize` names the two reference screen dimensions
 // - `SnapshotHarness` renders a view and compares its pixels
-// - `SnapshotHarnessError` identifies render, reference and comparison failures
 //
 // ## Related Files
 // - `RenewalDetailSnapshotTests.swift` chooses states and reference locations
+// - `WatchSize.swift` defines the render dimensions and reference folders
 //
 // ## Architecture Layer: Testing
 // ## Bounded Context: visual regression
 // ## Swift Package: {Project}WatchTesting
-// ## Team: {team}
+// ## Team: AI Developer
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
@@ -908,34 +914,17 @@ core_output_example = '''
 import ImageIO
 import SwiftUI
 
-/// The two watch sizes the snapshot matrix renders.
-public nonisolated struct WatchSize: Sendable {
-    public let width: CGFloat
-    public let height: CGFloat
-    public let folder: String
-
-    public init(width: CGFloat, height: CGFloat, folder: String) {
-        self.width = width
-        self.height = height
-        self.folder = folder
-    }
-
-    public static let watch45 = WatchSize(width: 198, height: 242, folder: "watch45")
-    public static let watch41 = WatchSize(width: 176, height: 215, folder: "watch41")
-}
-
-/// The harness failures a snapshot suite can report.
-public nonisolated enum SnapshotHarnessError: Error, Sendable {
-    case renderFailed
-    case missingReference(named: String)
-    case toleranceExceeded(named: String, difference: Double)
-}
-
 /// Renders a view at a fixed size and scale and compares it with its committed reference.
 ///
-/// Purpose: The one rasterisation and comparison seam of the snapshot suites, so every screen is
-/// rendered at the same two sizes and the same tolerance. It reads ImageIO here and nowhere in a
-/// test target.
+/// Purpose: Renders each screen at a fixed scale on both watch sizes and compares its pixels
+/// with a reference from the calling suite. A local run with `--update` writes a complete PNG
+/// before replacing the reference. Comparison runs and CI leave every reference unchanged.
+///
+/// Sizes: WatchSize supplies the dimensions and the directory for each display.
+///
+/// Tolerance: The suite sets the maximum fraction of pixels with any changed colour channel.
+///
+/// Never: The harness never captures a live display or relies on a simulator's default scale.
 @MainActor
 public struct SnapshotHarness {
     public static func render<V: View>(
@@ -956,30 +945,47 @@ public struct SnapshotHarness {
         tolerance: Double,
         referenceDirectory: URL,
     ) throws {
-        let reference = try reference(named: named, size: size, in: referenceDirectory)
+        let folder = referenceDirectory.appending(path: "__Snapshots__/\(size.folder)")
+        let url = folder.appending(path: "\(named).png")
+        if CommandLine.arguments.contains("--update"),
+            ProcessInfo.processInfo.environment["CI"] == nil
+        {
+            let files = FileManager.default
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            let staging = folder.appending(path: "\(UUID().uuidString).png")
+            defer { try? files.removeItem(at: staging) }
+            guard
+                let destination = CGImageDestinationCreateWithURL(
+                    staging as CFURL, "public.png" as CFString, 1, nil,
+                )
+            else { throw SnapshotHarnessError.renderFailed }
+            CGImageDestinationAddImage(destination, image, nil)
+            guard CGImageDestinationFinalize(destination), rename(staging.path, url.path) == 0
+            else {
+                throw SnapshotHarnessError.renderFailed
+            }
+            return
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+            let reference = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else {
+            throw SnapshotHarnessError.missingReference(named: named)
+        }
         guard image.width == reference.width, image.height == reference.height else {
             throw SnapshotHarnessError.toleranceExceeded(named: named, difference: 1)
         }
-        let left = try rgbaBytes(image)
-        let right = try rgbaBytes(reference)
-        let difference = Double(differingPixels(left, right)) / Double(image.width * image.height)
+        let difference = try difference(image, reference)
         guard difference <= tolerance else {
             throw SnapshotHarnessError.toleranceExceeded(named: named, difference: difference)
         }
     }
 
-    private static func reference(
-        named: String,
-        size: WatchSize,
-        in directory: URL,
-    ) throws -> CGImage {
-        let url = directory.appending(path: "__Snapshots__/\(size.folder)/\(named).png")
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else {
-            throw SnapshotHarnessError.missingReference(named: named)
-        }
-        return image
+    /// Compares two renders directly, including while recording references.
+    public static func difference(_ image: CGImage, _ reference: CGImage) throws -> Double {
+        guard image.width == reference.width, image.height == reference.height else { return 1 }
+        let left = try rgbaBytes(image)
+        let right = try rgbaBytes(reference)
+        return Double(differingPixels(left, right)) / Double(image.width * image.height)
     }
 
     private static func differingPixels(_ left: Data, _ right: Data) -> Int {
