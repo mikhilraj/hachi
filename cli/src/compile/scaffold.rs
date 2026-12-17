@@ -53,12 +53,17 @@ pub(crate) fn reserved_names(kotlin: bool) -> &'static Regex {
     if kotlin { &KOTLIN } else { &RUST }
 }
 
-pub(crate) fn valid_name(name: &str, target: &str) -> bool {
+pub(crate) fn valid_name(name: &str, target: &str, module: bool) -> bool {
     static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(NAME_PATTERN).unwrap());
-    let kotlin = target.starts_with("kotlin-");
-    NAME.is_match(name)
-        && !reserved_names(kotlin).is_match(name)
-        && identifier(&pascal(name), kotlin)
+    if !NAME.is_match(name) {
+        return false;
+    }
+    if target.starts_with("kotlin-") || target == "wear-app" {
+        // Feature IDs may contain a dash, but a module is a package segment.
+        return !reserved_names(true).is_match(name) && (!module || identifier(name, true));
+    }
+    !target.starts_with("rust-")
+        || !reserved_names(false).is_match(name) && identifier(&pascal(name), false)
 }
 
 fn pascal(name: &str) -> String {
@@ -585,8 +590,10 @@ fn sdk_class(example: &str, filename: &str, app: &Android, team: &str) -> Result
             .replace("when (dependency) {", r#"if (configuration.isCanBeResolved) {
                     // Some AGP versions mark test classpaths declarable. Check every
                     // direct declaration, but count inherited test libraries at their source.
-                    if (android && ANDROID_TEST_CLASSPATH.matches(name) &&
-                        dependency is ExternalModuleDependency && dependency !in configuration.dependencies &&
+                    if (android && !outgoing && ANDROID_TEST_CLASSPATH.matches(name) &&
+                        (dependency is ExternalModuleDependency ||
+                            dependency is ProjectDependency && dependency.path in TEST_PROJECTS && dependency.path != project.path) &&
+                        dependency !in configuration.dependencies &&
                         configuration.hierarchy.any { isTest(it.name, android) && dependency in it.dependencies }
                     ) return@mapNotNull null
                     if (testedProjects[name] === dependency ||
@@ -808,7 +815,24 @@ fn apply_call_expression(rest: &str, visible: &str) -> Option<Bool3> {
                     pos += 1;
                 }
             } else {
-                let _ = word(&mut pos)?;
+                // An infix version may be a catalog accessor, e.g. libs.versions.sdk.get().
+                word(&mut pos)?;
+                loop {
+                    skip(&mut pos);
+                    if bytes.get(pos) == Some(&b'(') {
+                        pos += symbols::group_len(&rest[pos..])?;
+                    } else if bytes.get(pos) == Some(&b'.') {
+                        let dot = pos;
+                        pos += 1;
+                        skip(&mut pos);
+                        if word(&mut pos)? == "apply" {
+                            pos = dot;
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
             }
             skip(&mut pos);
             if bytes.get(pos) == Some(&b'.') {
@@ -969,12 +993,24 @@ fn gradle_events(code: &str) -> Vec<GradleEvent> {
                 let segment = code[segment_start..i].trim();
                 let next = code[i + 1..].trim_start();
                 let last = segment.chars().last();
-                let incomplete = last.is_some_and(|c| {
-                    matches!(
-                        c,
-                        '.' | ',' | '=' | '(' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '?' | ':'
-                    )
-                });
+                let incomplete = !segment.ends_with(".*")
+                    && last.is_some_and(|c| {
+                        matches!(
+                            c,
+                            '.' | ','
+                                | '='
+                                | '('
+                                | '+'
+                                | '-'
+                                | '*'
+                                | '/'
+                                | '%'
+                                | '&'
+                                | '|'
+                                | '?'
+                                | ':'
+                        )
+                    });
                 let continues = segment.is_empty()
                     || incomplete
                     || pending_guard(segment)
@@ -1011,7 +1047,7 @@ fn gradle_blocks(code: &str, name: &str) -> impl Iterator<Item = Range<usize>> {
 }
 
 static DISABLE_LOCK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:(?:deactivateDependencyLocking|unlockAllConfigurations)\s*\(|LockMode\s*\.\s*(?:LENIENT|DEFAULT)\b)").unwrap()
+    Regex::new(r"\b(?:(?:deactivateDependencyLocking|unlockAllConfigurations|lockMode\s*\.\s*unset)\s*\(|LockMode\s*\.\s*(?:LENIENT|DEFAULT)\b)").unwrap()
 });
 
 // Descend only through unconditional DSL receivers. A reference to
@@ -1392,6 +1428,45 @@ impl Compiler {
             .collect()
     }
 
+    fn library_path(&mut self, manifest_path: &str, default: &str) -> Result<Option<String>> {
+        let existing = self.existing(manifest_path)?;
+        let manifest_doc = existing
+            .as_deref()
+            .map(|text| parse(text, manifest_path))
+            .transpose()?;
+        if manifest_doc.as_ref().is_some_and(|doc| {
+            doc.get("lib").is_none()
+                && doc
+                    .get("package")
+                    .and_then(|p| p.get("autolib"))
+                    .and_then(Toml::as_bool)
+                    == Some(false)
+        }) {
+            self.plan.issue(
+                "conflicting_module",
+                manifest_path,
+                "Declare a library target or enable library discovery",
+            );
+            return Ok(None);
+        }
+        let library = manifest_doc
+            .as_ref()
+            .and_then(|doc| doc.get("lib"))
+            .and_then(|lib| lib.get("path"));
+        let lib_path = library.map_or(Some(default.to_owned()), |v| {
+            v.as_str().and_then(|s| path(s).ok())
+        });
+        let Some(lib_path) = lib_path.filter(|p| p.ends_with(".rs")) else {
+            self.plan.issue(
+                "conflicting_module",
+                manifest_path,
+                "Choose a crate-relative Rust library path",
+            );
+            return Ok(None);
+        };
+        Ok(Some(lib_path))
+    }
+
     // Return whether the proposed file still has the generated contents.
     fn seed(&mut self, path: &str, target: &str, text: String, sources: &[String]) -> Result<bool> {
         let old = self.existing(path)?;
@@ -1723,21 +1798,19 @@ impl Compiler {
         };
         self.plan.scope = json!({"kind":scope,"target":target,"name":name,"feature":(!feature.is_empty()).then_some(feature)});
         let graph = self.graph.clone();
-        let modules: Vec<_> = graph
-            .scope
-            .modules
-            .iter()
-            .filter(|m| {
-                (targets.contains(&m.target) || target == ARBITER)
-                    && (kind != "module" || m.name == name)
-                    && (m.invalid_features
-                        || feature.is_empty()
-                        || m.features.iter().any(|id| id == feature))
-            })
-            .collect();
-        self.check_modules(&modules);
+        let modules = self.check_modules(
+            graph
+                .scope
+                .modules
+                .iter()
+                .filter(|m| targets.contains(&m.target) || target == ARBITER),
+            feature,
+            (kind == "module").then_some(name),
+        );
         if let Some(doc) = &lock {
-            features.check_decisions(doc, feature, &modules, &mut self.plan);
+            features.check_decisions(doc, feature, &modules, |code, path, message| {
+                self.plan.issue(code, path, message)
+            });
         }
         if !self.plan.next_questions.is_empty() {
             return self.plan.finish();
@@ -1854,20 +1927,21 @@ impl Compiler {
                     .ok_or_else(|| invalid("missing crate layout"))?;
                 let dir = field(krate, "path");
                 let package = field(krate, "package");
+                let manifest_path = format!("{prefix}{dir}/{}", field(krate, "manifest_file"));
+                let Some(lib_path) =
+                    self.library_path(&manifest_path, field(krate, "main_file"))?
+                else {
+                    continue;
+                };
                 members.insert(
                     dir.strip_prefix("contracts/")
                         .ok_or_else(|| invalid("invalid contracts layout"))?
                         .into(),
                 );
                 let sources = [folder.into(), REGISTRY.into()];
+                self.seed(&manifest_path, &t, manifest(package), &sources)?;
                 self.seed(
-                    &format!("{prefix}{dir}/{}", field(krate, "manifest_file")),
-                    &t,
-                    manifest(package),
-                    &sources,
-                )?;
-                self.seed(
-                    &format!("{prefix}{dir}/{}", field(krate, "main_file")),
+                    &format!("{prefix}{dir}/{lib_path}"),
                     &t,
                     format!("//! Shared {name} contracts.\n"),
                     &sources,
@@ -1886,8 +1960,13 @@ impl Compiler {
                     None
                 };
                 for (module, mut layers) in modules {
-                    if dir::component_problem(&module).is_some() || !valid_name(&module, &t) {
-                        return Err(invalid("invalid module name"));
+                    if dir::component_problem(&module).is_some() || !valid_name(&module, &t, true) {
+                        self.plan.issue(
+                            "feature_scope",
+                            PRODUCT,
+                            &format!("Choose a valid {t} module name for {module:?}"),
+                        );
+                        continue;
                     }
                     if !feature.is_empty()
                         && t == "kotlin-app"
@@ -1981,39 +2060,8 @@ impl Compiler {
                             };
                             let project_root = format!("{prefix}{root}/{project}");
                             let manifest_path = format!("{project_root}/Cargo.toml");
-                            let existing = self.existing(&manifest_path)?;
-                            let manifest_doc = existing
-                                .as_deref()
-                                .map(|text| parse(text, &manifest_path))
-                                .transpose()?;
-                            if manifest_doc.as_ref().is_some_and(|doc| {
-                                doc.get("lib").is_none()
-                                    && doc
-                                        .get("package")
-                                        .and_then(|p| p.get("autolib"))
-                                        .and_then(Toml::as_bool)
-                                        == Some(false)
-                            }) {
-                                self.plan.issue(
-                                    "conflicting_module",
-                                    &manifest_path,
-                                    "Declare a library target or enable library discovery",
-                                );
-                                continue 'layers;
-                            }
-                            let library = manifest_doc
-                                .as_ref()
-                                .and_then(|doc| doc.get("lib"))
-                                .and_then(|lib| lib.get("path"));
-                            let lib_path = library.map_or(Some("src/lib.rs".to_owned()), |v| {
-                                v.as_str().and_then(|s| path(s).ok())
-                            });
-                            let Some(lib_path) = lib_path.filter(|p| p.ends_with(".rs")) else {
-                                self.plan.issue(
-                                    "conflicting_module",
-                                    &manifest_path,
-                                    "Choose a crate-relative Rust library path",
-                                );
+                            let Some(lib_path) = self.library_path(&manifest_path, "src/lib.rs")?
+                            else {
                                 continue 'layers;
                             };
                             let mut dest = format!("{project_root}/{lib_path}");
@@ -2121,7 +2169,13 @@ impl Compiler {
                         .is_none()
                 {
                     let locking = if locked { "" } else { CLASSPATH_LOCK };
-                    content.insert_str(0, &format!("{GRADLE_SETTINGS}{locking}"));
+                    let at = settings_import_end(&code);
+                    let newline = if at > 0 && !content[..at].ends_with('\n') {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    content.insert_str(at, &format!("{newline}{GRADLE_SETTINGS}{locking}"));
                 }
                 Some("includeBuild(\"build-logic\")".to_owned())
             } else {
@@ -2144,6 +2198,24 @@ impl Compiler {
         }
         self.plan.finish()
     }
+}
+
+// Kotlin imports must precede every DSL block. Statement ends exclude
+// their newline or semicolon, which should stay with the import.
+fn settings_import_end(code: &str) -> usize {
+    let mut at = 0;
+    for event in gradle_events(code) {
+        let GradleEvent::Statement(range) = event else {
+            break;
+        };
+        let statement = code[range.clone()].trim_start();
+        if !statement.starts_with("@file:") && statement.split_whitespace().next() != Some("import")
+        {
+            break;
+        }
+        at = (range.end + 1).min(code.len());
+    }
+    at
 }
 
 fn active_settings_lines(content: &str) -> Result<BTreeSet<String>> {

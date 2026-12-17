@@ -83,10 +83,10 @@ impl<'a> FeatureScope<'a> {
 
     pub(super) fn check_decisions(
         &self,
-        doc: &ImDocument<String>,
+        doc: &ImDocument<impl AsRef<str>>,
         id: &str,
         modules: &[&ModuleSummary],
-        plan: &mut ChangePlan,
+        mut issue: impl FnMut(&str, &str, &str),
     ) {
         let text = doc.raw();
         let known: BTreeSet<_> = doc
@@ -96,12 +96,12 @@ impl<'a> FeatureScope<'a> {
             .filter_map(|row| row.get("id")?.as_str())
             .collect();
         if doc.get("phases").and_then(|p| p.get("phase_1")).is_none() {
-            plan.issue("feature_scope", FEATURES, "Declare phases.phase_1");
+            issue("feature_scope", FEATURES, "Declare phases.phase_1");
         }
         if let Some(phases) = doc.get("phases") {
             let scope = if id.is_empty() { "the product" } else { id };
             if !phases.is_table_like() || trailing_marker(phases, text) {
-                plan.issue(
+                issue(
                     "feature_scope",
                     FEATURES,
                     &format!("Confirm phases for {scope}"),
@@ -140,7 +140,7 @@ impl<'a> FeatureScope<'a> {
                     marked_selection(list, text, id)
                 };
                 if invalid_list || pending {
-                    plan.issue(
+                    issue(
                         "feature_scope",
                         FEATURES,
                         &format!("Confirm phases.{key} for {scope}"),
@@ -153,7 +153,7 @@ impl<'a> FeatureScope<'a> {
             .is_some_and(|list| list_marker(list, text))
         {
             let scope = if id.is_empty() { "the product" } else { id };
-            plan.issue(
+            issue(
                 "feature_scope",
                 FEATURES,
                 &format!("Confirm feature definitions for {scope}"),
@@ -165,14 +165,14 @@ impl<'a> FeatureScope<'a> {
                 // diagnostic. Check the other memberships even in filtered plans.
                 if !known.contains(feature.as_str()) {
                     if feature != id {
-                        plan.issue(
+                        issue(
                             "feature_scope",
                             PRODUCT,
                             &format!("Use a declared feature ID for module {}", module.name),
                         );
                     }
                 } else if module.phase != "2" && !self.eligible(feature) {
-                    plan.issue(
+                    issue(
                         "feature_scope",
                         PRODUCT,
                         &format!(
@@ -187,14 +187,14 @@ impl<'a> FeatureScope<'a> {
         for row in &self.rows {
             let id = row.get("id").and_then(Item::as_str).unwrap_or(id);
             if !seen.insert(id) || unanswered(id) || id.trim() != id {
-                plan.issue(
+                issue(
                     "feature_scope",
                     FEATURES,
                     &format!("Provide one feature definition for {id}"),
                 );
             }
             if trailing_marker(row, text) {
-                plan.issue(
+                issue(
                     "feature_scope",
                     FEATURES,
                     &format!("Complete the definition of {id}"),
@@ -203,13 +203,13 @@ impl<'a> FeatureScope<'a> {
             let missing_name =
                 unanswered(row.get("name").and_then(Item::as_str).unwrap_or_default());
             if missing_name && (row.get("name").is_some() || self.eligible(id)) {
-                plan.issue("missing_domain", FEATURES, "Supply a feature name");
+                issue("missing_domain", FEATURES, "Supply a feature name");
             }
             for (key, value) in row.as_table_like().into_iter().flat_map(|t| t.iter()) {
                 if marked(value, text) && !(key == "name" && missing_name)
                     || key == "phase" && !matches!(value.as_integer(), Some(1 | 2))
                 {
-                    plan.issue("feature_scope", FEATURES, &format!("Supply {key} for {id}"));
+                    issue("feature_scope", FEATURES, &format!("Supply {key} for {id}"));
                 }
             }
         }
@@ -263,19 +263,33 @@ impl Compiler {
             .transpose()
     }
 
-    pub(super) fn check_modules(&mut self, modules: &[&ModuleSummary]) {
+    pub(super) fn check_modules<'a>(
+        &mut self,
+        candidates: impl Iterator<Item = &'a ModuleSummary>,
+        feature: &str,
+        name: Option<&str>,
+    ) -> Vec<&'a ModuleSummary> {
         if self.graph.scope.pending_targets {
             self.plan
                 .issue("feature_scope", PRODUCT, "Confirm the active targets");
         }
+        // Identity belongs to the target, even for disjoint feature lists.
         let mut identities = BTreeSet::new();
-        for m in modules {
+        let mut modules = Vec::new();
+        for m in candidates {
             if !identities.insert((&m.target, &m.name)) {
                 self.plan.issue(
                     "feature_scope",
                     PRODUCT,
                     &format!("Declare {} on {} only once", m.name, m.target),
                 );
+            }
+            if name.is_none_or(|n| m.name == n)
+                && (m.invalid_features
+                    || feature.is_empty()
+                    || m.features.iter().any(|f| f == feature))
+            {
+                modules.push(m);
             }
         }
         if self.graph.scope.invalid_modules {
@@ -316,6 +330,7 @@ impl Compiler {
                 "Supply an integer module phase of 1 or 2",
             );
         }
+        modules
     }
 
     fn feature(&mut self, id: &str, target_filter: &str) -> Result<Bindings> {
@@ -332,19 +347,20 @@ impl Compiler {
             None
         };
         let graph = self.graph.clone();
-        let modules: Vec<_> = graph
-            .scope
-            .modules
-            .iter()
-            .filter(|m| {
-                (m.invalid_features || id.is_empty() || m.features.iter().any(|f| f == id))
-                    && (target_filter.is_empty() || m.target == target_filter)
-            })
-            .collect();
+        let modules = self.check_modules(
+            graph
+                .scope
+                .modules
+                .iter()
+                .filter(|m| target_filter.is_empty() || m.target == target_filter),
+            id,
+            None,
+        );
         if let Some(doc) = &doc {
-            scope.check_decisions(doc, id, &modules, &mut self.plan);
+            scope.check_decisions(doc, id, &modules, |code, path, message| {
+                self.plan.issue(code, path, message)
+            });
         }
-        self.check_modules(&modules);
         if !id.is_empty() && scope.rows.is_empty() {
             // Still check contributors for a requested but undefined feature.
             scope.owners.entry(id).or_default();

@@ -640,6 +640,7 @@ fn sdk_conventions_enforce_custom_buckets_and_strict_root_resolution() {
             .contains("android && !configuration.isCanBeDeclared && configuration.isCanBeResolved")
     );
     assert!(firewall.contains("dependency !in configuration.dependencies"));
+    assert!(firewall.contains("dependency is ProjectDependency && dependency.path in TEST_PROJECTS && dependency.path != project.path"));
     assert!(firewall.contains(r#""androidJdkImage", "androidApis" -> android && dependency is FileCollectionDependency &&"#));
     assert!(firewall.contains(r#""core-for-system-modules.jar""#));
     assert!(firewall.contains("it.asFile.resolveSibling(expected) == jar"));
@@ -748,6 +749,14 @@ fn disabled_resolver_requires_an_application_question() {
         (
             r#"id("samplelib.sdk.resolve") version "1.0" apply false"#,
             true,
+        ),
+        (
+            r#"id("samplelib.sdk.resolve") version libs.versions.sdk.get() apply false"#,
+            true,
+        ),
+        (
+            r#"id("samplelib.sdk.resolve") version libs.versions.sdk.get() apply true"#,
+            false,
         ),
         (r#"id("samplelib.sdk.resolve").apply((false))"#, true),
         (
@@ -921,6 +930,10 @@ fn settings_locking_requires_unconditional_final_strict_state() {
                 "    dependencyLocking { lockMode.set(LockMode.STRICT) }",
                 "    dependencyLocking { lockMode.set(LockMode.STRICT) }\n    configurations.classpath { resolutionStrategy.deactivateDependencyLocking() }",
             ),
+        ),
+        (
+            "reset",
+            script.replace("lockMode.set(LockMode.STRICT) }", "lockMode.set(LockMode.STRICT) }\n    dependencyLocking { this.lockMode.unset() }"),
         ),
         (
             "later lenient",
@@ -1243,6 +1256,76 @@ fn rust_artifact_requires_a_distinct_reachable_library() {
             "{plan}"
         );
         assert!(!plan["operations"].to_string().contains(root));
+    }
+    session.finish();
+}
+
+#[test]
+fn settings_management_follows_imports_and_precedes_the_buildscript() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let settings = "android/settings.gradle.kts";
+    let imports = "// Settings\nimport java.util.Locale\nimport java.io.* // preserved\n";
+    let script = "buildscript {\n    configurations.classpath { resolutionStrategy.activateDependencyLocking() }\n    dependencyLocking { lockMode.set(LockMode.STRICT) }\n}\nrootProject.name = \"Acme\".lowercase(Locale.ROOT)\n";
+    write_file(&repo.join(settings), &format!("{imports}{script}"));
+    let plan = preview(
+        &mut session,
+        &repo,
+        "hachi_scaffold",
+        json!({"kind":"feature","name":"Borrow","target":"kotlin-sdk","feature":"LF-02"}),
+    );
+    let result = operation(&plan, settings);
+    assert!(
+        result.starts_with(&format!("{imports}pluginManagement {{")),
+        "{result}"
+    );
+    assert!(result.contains(script));
+    assert_eq!(plan["next_questions"], json!([]));
+    session.finish();
+}
+
+#[test]
+fn shared_contracts_require_a_discoverable_library() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let file = repo.join("contracts/crates/shared/api/domain/Cargo.toml");
+    let package = "[package]\nname='shared-api-domain'\nversion='0.1.0'\nautolib=false\n[[bin]]\nname='app'\npath='src/main.rs'\n";
+    let args = json!({"kind":"feature","name":"Borrow","target":"_cross_target","feature":"LF-02"});
+    write_file(&file, package);
+    let plan = tool_payload(&session.call("hachi_scaffold", args.clone()));
+    assert_eq!(plan["next_questions"][0]["kind"], "conflicting_module");
+    assert_eq!(plan["operations"], json!([]));
+    write_file(&file, &format!("{package}[lib]\npath='src/shared.rs'\n"));
+    let plan = tool_payload(&session.call("hachi_scaffold", args));
+    assert!(operation(&plan, "domain/src/shared.rs").contains("Shared Borrow"));
+    session.finish();
+}
+
+#[test]
+fn kotlin_feature_ids_are_distinct_from_fallback_packages() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let args = |kind, name| json!({"kind":kind,"name":name,"target":"kotlin-sdk"});
+    let selected = tool_payload(&session.call("hachi_scaffold", args("feature", "LF-02")));
+    assert_eq!(selected["next_questions"], json!([]));
+    assert!(selected["summary"]["create"].as_u64().unwrap() > 0);
+    write_file(
+        &repo.join("product/product.toml"),
+        "[targets]\nactive=['kotlin-sdk']\n",
+    );
+    for kind in ["feature", "artifact"] {
+        let plan = tool_payload(&session.call("hachi_scaffold", args(kind, "check-out")));
+        assert_eq!(plan["operations"], json!([]));
+        assert_eq!(plan["next_questions"][0]["kind"], "feature_scope");
     }
     session.finish();
 }

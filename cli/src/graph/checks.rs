@@ -61,7 +61,7 @@ impl ArchGraph {
             contracts_ok: !self.invalid_contracts,
             modules_ok: !self.scope.invalid_modules
                 && !self.scope.pending_targets
-                && !self.pending_phases,
+                && !self.pending_feature_scope,
             ..Default::default()
         };
         let mut modules = BTreeSet::new();

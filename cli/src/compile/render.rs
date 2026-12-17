@@ -233,7 +233,7 @@ fn substitute_in(
             } else if !tag.self_closing
                 && (!open.is_empty()
                     || code.as_bytes().get(tag.start) == Some(&b'<')
-                        && !code[..tag.start].ends_with(ident))
+                        && symbols::ts_expression_start(&code[..tag.start]))
             {
                 open.push(tag.name);
             }
@@ -501,7 +501,7 @@ fn rust_file(source: &str) -> Result<()> {
             "unsupported Rust template: invalid assembled file ({e})"
         ))
     })?;
-    rust_items(&file.items, None, &file.items)
+    rust_items(&file.items, &[])
 }
 
 // cfg_attr(P, cfg(Q)) permits an item whenever !P || Q. Keep these
@@ -842,43 +842,13 @@ fn check_associated_types(t: &syn::ItemTrait) -> Result<()> {
     Ok(())
 }
 
-fn rust_items(
-    items: &[syn::Item],
-    parent: Option<(&RustTypes<'_>, &[syn::Item])>,
-    root: &[syn::Item],
-) -> Result<()> {
+fn rust_items(items: &[syn::Item], ancestors: &[(&RustTypes<'_>, &[syn::Item])]) -> Result<()> {
     let mut types = RustTypes {
-        crate_root: parent.is_none(),
+        crate_root: ancestors.is_empty(),
         ..Default::default()
     };
     for item in items {
         types.visit_item(item);
-    }
-    fn includes_glob(tree: &syn::UseTree) -> bool {
-        match tree {
-            syn::UseTree::Glob(_) => true,
-            syn::UseTree::Group(group) => group.items.iter().any(includes_glob),
-            _ => false,
-        }
-    }
-    fn parent_glob(tree: &syn::UseTree) -> bool {
-        match tree {
-            syn::UseTree::Path(path) => path.ident == "super" && includes_glob(&path.tree),
-            syn::UseTree::Group(group) => group.items.iter().any(parent_glob),
-            _ => false,
-        }
-    }
-    let imports_parent = items
-        .iter()
-        .any(|item| matches!(item, syn::Item::Use(import) if parent_glob(&import.tree)));
-    if imports_parent && let Some((parent, _)) = parent {
-        types.declared.extend(
-            parent
-                .declared
-                .iter()
-                .filter(|name| name.len() == 1)
-                .cloned(),
-        );
     }
     fn type_names(items: &[syn::Item], out: &mut BTreeSet<String>) {
         for item in items {
@@ -928,12 +898,19 @@ fn rust_items(
             for path in globs {
                 let (scope, segments) = match path.first().map(String::as_str) {
                     Some("self") => (items, &path[1..]),
-                    Some("crate") => (root, &path[1..]),
+                    Some("crate") => (ancestors.first().map_or(items, |a| a.1), &path[1..]),
                     Some("super") => {
-                        let Some((_, parent_items)) = parent else {
+                        let levels = path.iter().take_while(|s| *s == "super").count();
+                        let Some(&(parent, scope)) = ancestors.iter().rev().nth(levels - 1) else {
                             continue;
                         };
-                        (parent_items, &path[1..])
+                        if levels == path.len() {
+                            // A direct ancestor glob also imports its local aliases.
+                            types
+                                .declared
+                                .extend(parent.declared.iter().filter(|s| s.len() == 1).cloned());
+                        }
+                        (scope, &path[levels..])
                     }
                     _ => (items, path.as_slice()),
                 };
@@ -1011,7 +988,9 @@ fn rust_items(
             }
             syn::Item::Mod(module) => {
                 if let Some((_, contents)) = &module.content {
-                    rust_items(contents, Some((&types, items)), root)?;
+                    let mut parents = ancestors.to_vec();
+                    parents.push((&types, items));
+                    rust_items(contents, &parents)?;
                 }
             }
             syn::Item::Trait(t) => {
@@ -1558,6 +1537,33 @@ pub(super) fn template(
     ))
 }
 
+// Reserve explicit answers even in strings and comments, where substitution
+// still applies. Only the automatic elisions are restricted to code.
+fn automatic_slots<'a>(
+    text: &'a str,
+    language: &str,
+    prefix: &'static str,
+) -> impl FnMut() -> String + 'a {
+    let interpolation = matches!(language, "kotlin" | "typescript");
+    let reserved: BTreeSet<_> = SLOT
+        .captures_iter(text)
+        .filter(|slot| !interpolation || !text[..slot.get(0).unwrap().start()].ends_with('$'))
+        .filter_map(|slot| slot.get(1).or_else(|| slot.get(2)).map(|key| key.as_str()))
+        .collect();
+    let mut index = 0usize;
+    move || loop {
+        index += 1;
+        let key = if prefix == "body" && index == 1 {
+            prefix.to_owned()
+        } else {
+            format!("{prefix}_{index}")
+        };
+        if !reserved.contains(key.as_str()) {
+            return key;
+        }
+    }
+}
+
 fn body_slots(text: &str, language: &str, mode: &str) -> Result<String> {
     if mode == "stub" && language == "kotlin" {
         return kotlin_stubs(text);
@@ -1565,37 +1571,15 @@ fn body_slots(text: &str, language: &str, mode: &str) -> Result<String> {
     let code = symbols::mask(text, language)?;
     let mut result = String::new();
     let mut pos = 0;
-    let mut index = 0usize;
     static BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{\s*\.\.\.\s*\}").unwrap());
-    let reserved: BTreeSet<_> = SLOT
-        .captures_iter(&code)
-        .filter_map(|slot| {
-            let key = slot.get(1).or_else(|| slot.get(2))?.as_str();
-            if key == "body" {
-                Some(1)
-            } else {
-                key.strip_prefix("body_")?.parse::<usize>().ok()
-            }
-        })
-        .collect();
+    let mut next_body = automatic_slots(text, language, "body");
     for matched in BLOCK.find_iter(&code) {
         let i = matched.start();
         result.push_str(&text[pos..i]);
         let slot = match (mode, language) {
             ("stub", "rust") => "{ todo!() }".to_string(),
             ("stub", _) => "{ TODO() }".to_string(),
-            _ => {
-                index += 1;
-                while reserved.contains(&index) {
-                    index += 1;
-                }
-                let key = if index == 1 {
-                    "body".to_string()
-                } else {
-                    format!("body_{index}")
-                };
-                format!("{{ {{{key}}} }}")
-            }
+            _ => format!("{{ {{{}}} }}", next_body()),
         };
         result.push_str(&slot);
         pos = matched.end();
@@ -1610,12 +1594,14 @@ fn expression_slots(text: &str, language: &str) -> Result<String> {
     let masked = symbols::mask(text, language)?;
     let mut out = String::new();
     let mut pos = 0;
+    let mut next_expression = automatic_slots(text, language, "expression");
     let elisions = masked.match_indices("...").filter(|&(start, _)| {
         // A spread has a right operand. A Swift range may have either
         // operand, and a variadic parameter ends in an ellipsis.
         let after = text[start + 3..].trim_start();
         let no_rhs = after.is_empty() || after.starts_with([',', ')', ']', '}', ';']);
         match language {
+            "c" => !symbols::c_variadic(&masked, start),
             "typescript" => no_rhs,
             "swift" => {
                 let before = text[..start].trim_end();
@@ -1629,7 +1615,7 @@ fn expression_slots(text: &str, language: &str) -> Result<String> {
             return Err(invalid("too many template elisions"));
         }
         out.push_str(&text[pos..start]);
-        out.push_str(&format!("{{expression_{}}}", i + 1));
+        out.push_str(&format!("{{{}}}", next_expression()));
         pos = start + 3;
     }
     out.push_str(&text[pos..]);
@@ -1771,7 +1757,33 @@ mod tests {
     }
 
     #[test]
+    fn explicit_slots_reserve_their_answers_across_literals_and_code() {
+        let source = r#"const LABEL: &str = "{{body}}"; pub fn f() -> i32 { ... }"#;
+        let mapped = body_slots(source, "rust", "complete").unwrap();
+        let values = json!({"body":"label","body_2":"42","expression_1":"1","expression_2":"2"});
+        let mut missing = BTreeSet::new();
+        let values = values.as_object().unwrap();
+        let output = substitute_in(&mapped, "rust", values, &mut missing).unwrap();
+        assert_eq!(
+            output,
+            r#"const LABEL: &str = "label"; pub fn f() -> i32 { 42 }"#
+        );
+        rust_file(&output).unwrap();
+        let mapped = expression_slots("({expression_1}, ...)", "rust").unwrap();
+        assert_eq!(substitute(&mapped, values, &mut missing).unwrap(), "(1, 2)");
+        assert!(missing.is_empty());
+    }
+
+    #[test]
     fn only_expression_elisions_become_slots() {
+        assert_eq!(
+            expression_slots(
+                "void log_event(const char *format, ...);\nlog_event(format, ...);",
+                "c"
+            )
+            .unwrap(),
+            "void log_event(const char *format, ...);\nlog_event(format, {expression_1});"
+        );
         assert_eq!(
             expression_slots("call(..., \"...\") // ...\nnext(...)", "kotlin").unwrap(),
             "call({expression_1}, \"...\") // ...\nnext({expression_2})"
@@ -2464,6 +2476,9 @@ mod tests {
 
     #[test]
     fn rust_globs_resolve_only_the_selected_module_and_self_qualifies_local_traits() {
+        let nested = "mod a { pub struct K; } mod b { pub mod c { use super::super::a::*; pub fn take(_: K) {} } }";
+        rust_file(nested).unwrap();
+        assert!(rust_file(&nested.replace("super::super::", "super::")).is_err());
         rust_file(
             "mod data { pub struct K; } mod sibling { use super::data::*; pub fn f(_: K) {} }",
         )

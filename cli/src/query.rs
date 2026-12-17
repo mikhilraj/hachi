@@ -1126,6 +1126,7 @@ fn load_scope_from(
             return Ok(unscoped(warnings, active_set));
         }
     };
+    let mut pending_targets = false;
     if let Some(arr) = parsed
         .get("targets")
         .and_then(|t| t.get("active"))
@@ -1167,6 +1168,7 @@ fn load_scope_from(
                     active_set.push(s.to_string());
                 }
             } else {
+                pending_targets = true;
                 warnings.push(
                     budget,
                     format!("ignoring non-string entry in {product_rel} [targets] active"),
@@ -1184,12 +1186,14 @@ fn load_scope_from(
         .then(|| toml_edit::ImDocument::parse(text.as_str()))
         .transpose()
         .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {product_rel}")))?;
-    let pending_targets = syntax
+    pending_targets |= syntax
         .as_ref()
         .and_then(|doc| doc.get("targets"))
         .is_some_and(|targets| {
             trailing_marker(targets, &text)
-                || targets.get("active").is_some_and(|v| marked(v, &text))
+                || targets
+                    .get("active")
+                    .is_none_or(|v| !v.is_array() || marked(v, &text))
         });
 
     if let Some(syntax) = &syntax
@@ -1259,7 +1263,7 @@ fn load_scope_from(
             let module = ModuleSummary {
                 pending_identity: unanswered_value(&name)
                     || dir::component_problem(&name).is_some()
-                    || !graph::compile::scaffold::valid_name(&name, &target)
+                    || !graph::compile::scaffold::valid_name(&name, &target, true)
                     || modules_marker
                     || trailing_marker(row, &text)
                     || ["name", "target"]

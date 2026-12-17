@@ -1554,6 +1554,7 @@ fn invalid_module_answers_block_planning_and_verification() {
     .into_iter()
     .chain([
         base.replace("layers=['domain']", ""),
+        format!("{base}[[modules]]\nname='loans'\ntarget='rust-backend'\nfeatures=['LF-01']\nlayers=['domain']\n"),
         format!("{base}{}", &base[base.find("[[modules]]").unwrap()..]),
     ])
     .chain(
@@ -1685,6 +1686,34 @@ fn product_decisions_block_planning_and_both_workflows() {
     let marker = "confirm";
     for (manifest, scope) in [
         (
+            product.replace("active=[", "active=[false,"),
+            features.to_owned(),
+        ),
+        (
+            product.to_owned(),
+            features.replace("phase_1=['LF-02']", "phase_1='LF-02'"),
+        ),
+        (
+            product.to_owned(),
+            features.replace("phase_2=['LF-04']", "phase_2=['LF-99']"),
+        ),
+        (
+            product.to_owned(),
+            features.replace("name='Borrow'", "name='Borrow'\nphase=3"),
+        ),
+        (
+            product.to_owned(),
+            features.replace("[[features]]", &format!("[[features]] # [{marker}]")),
+        ),
+        (
+            product.to_owned(),
+            features.replace("backend='loans'}", "backend='loans'} # [fill]"),
+        ),
+        (
+            product.to_owned(),
+            format!("{features}[[features]]\nid='LF-02'\nname='Duplicate'\n"),
+        ),
+        (
             product.replace(
                 "active=['rust-backend']",
                 &format!("active=['rust-backend'] # [{marker}]"),
@@ -1738,6 +1767,94 @@ fn product_decisions_block_planning_and_both_workflows() {
             assert_eq!(result["status"], "failed", "{result}");
         }
     }
+    session.finish();
+}
+
+#[test]
+fn workflows_distinguish_phase_prose_from_unanswered_feature_fields() {
+    let tmp = workflow_repo();
+    let dir = tmp.path().join(".code-generation-config/product");
+    write_file(&dir.join("contracts/routes.toml"), &contract("routes"));
+    let mut session = McpSession::spawn(|c| {
+        c.current_dir(tmp.path());
+    });
+    let marker = "confirm";
+    for (fields, status) in [
+        ("id='LF-02'\nname='Borrow'", "complete"),
+        ("id='LF-02'\nname='[fill]'", "failed"),
+        ("id='LF-02'", "failed"),
+        (
+            "id='LF-02'\nname='Borrow'\n[[features]]\nid='TODO'\nname='Other'",
+            "failed",
+        ),
+    ] {
+        write_file(
+            &dir.join("features/feature-scope.toml"),
+            &format!(
+                "[phases]\n# The owner will [{marker}] and [fill] this in later.\nphase_1=['LF-02']\n[[features]]\n{fields}\n"
+            ),
+        );
+        for (workflow, answer) in [
+            ("contracts", json!({"domain":"Loans"})),
+            ("scaffold", json!({"layout":"stub"})),
+        ] {
+            let result = verify_workflow(
+                &mut session,
+                tmp.path(),
+                json!({"workflow":workflow,"scope":"repository"}),
+                answer,
+            );
+            assert_eq!(result["status"], status, "{fields} {result}");
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn kotlin_package_names_block_planning_before_generation() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for file in [
+        "product/product.toml",
+        "product/features/feature-scope.toml",
+    ] {
+        let path = repo.join(file);
+        write_file(
+            &path,
+            &fs::read_to_string(&path)
+                .unwrap()
+                .replace("colophon", "loan-ui"),
+        );
+    }
+    for (tool, key) in [
+        ("hachi_resolve_contract", "conflicts"),
+        ("hachi_finalize_product", "next_questions"),
+    ] {
+        let result =
+            tool_payload(&session.call(tool, json!({"feature":"LF-02","target":"kotlin-sdk"})));
+        assert!(has_issue(&result[key], "feature_scope"), "{result}");
+    }
+    for (workflow, answer) in [
+        ("contracts", json!({"domain":"Loans"})),
+        ("scaffold", json!({"layout":"stub"})),
+    ] {
+        let result = verify_workflow(
+            &mut session,
+            &repo,
+            json!({"workflow":workflow,"scope":"repository"}),
+            answer,
+        );
+        assert_eq!(result["status"], "failed", "{result}");
+    }
+    let plan = tool_payload(&session.call(
+        "hachi_scaffold",
+        json!({"kind":"target","name":"Borrow","target":"kotlin-sdk"}),
+    ));
+    assert!(has_issue(&plan["next_questions"], "feature_scope"));
+    assert_eq!(plan["operations"], json!([]));
     session.finish();
 }
 

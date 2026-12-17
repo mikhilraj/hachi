@@ -521,17 +521,27 @@ fn signature(s: &Symbol) -> (Option<&str>, bool) {
     (ret, s.throws || ret.is_some_and(|r| r.contains("Result<")))
 }
 
-fn absent(value: &str) -> bool {
-    let lower = value.trim().to_ascii_lowercase();
-    if matches!(lower.as_str(), "" | "none" | "n/a" | "void" | "()" | "unit") {
-        return true;
+// Return the original suffix so replacing a stale absence marker preserves prose.
+fn absence_suffix(value: &str) -> Option<&str> {
+    let value = value.trim();
+    if value.is_empty() || value == "()" {
+        return Some("");
     }
-    ["none", "unit", "n/a", "void"].into_iter().any(|prefix| {
-        lower.strip_prefix(prefix).is_some_and(|rest| {
-            rest.trim_start()
-                .starts_with([':', ';', '.', ',', '(', '-'])
+    ["none", "unit", "n/a", "void"]
+        .into_iter()
+        .find_map(|prefix| {
+            let (start, rest) = value.split_at_checked(prefix.len())?;
+            (start.eq_ignore_ascii_case(prefix)
+                && (rest.is_empty()
+                    || rest
+                        .trim_start()
+                        .starts_with([':', ';', '.', ',', '(', '-'])))
+            .then_some(rest)
         })
-    })
+}
+
+fn absent(value: &str) -> bool {
+    absence_suffix(value).is_some()
 }
 
 fn placeholder(value: &str) -> bool {
@@ -1289,7 +1299,12 @@ impl<'a> Comment<'a> {
                     };
                     if let Some(part) = existing {
                         if part.text.is_empty() && !absent(&value) {
-                            lines[part.first] = Some(format!("{}: {value}", part.label));
+                            let heading = self.lines[part.first].trim_end();
+                            lines[part.first] = Some(if heading.trim_start().starts_with('@') {
+                                format!("{heading} {value}")
+                            } else {
+                                format!("{}: {value}", part.label)
+                            });
                         } else if let Some((first, column)) = part.value_start
                             && ((absent(&part.text) && !absent(&value))
                                 || (key == "returns"
@@ -1298,7 +1313,11 @@ impl<'a> Comment<'a> {
                         {
                             // The logical value can span several physical lines.
                             // Keep explanatory prose following an absence marker.
-                            lines[first] = Some(format!("{}{value}", &self.lines[first][..column]));
+                            let line = self.lines[first];
+                            let suffix = absence_suffix(&line[column..])
+                                .filter(|s| s.chars().any(char::is_alphanumeric))
+                                .unwrap_or_default();
+                            lines[first] = Some(format!("{}{value}{suffix}", &line[..column]));
                             if part.documented_type().is_some() {
                                 lines[first + 1..=part.last].fill(None);
                             }
@@ -1455,6 +1474,39 @@ impl<'a> Comment<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_preserves_empty_tag_spelling_and_inline_explanations() {
+        for (lang, src, raw, expected) in [
+            (
+                "rust",
+                "pub fn check() -> Result<(), ()> { Ok(()) }",
+                "/// Returns: None. Never returns early.\n/// Errors: None. The caller checks the input.\n",
+                [
+                    "Returns: `Result<(), ()>`. Never returns early.",
+                    "Errors: [error conditions]. The caller checks the input.",
+                ],
+            ),
+            (
+                "kotlin",
+                "public fun f(x: Int): Int { error(\"boom\") }",
+                "/**\n * @param\n * @return\n * @throws\n */\n",
+                ["@return `Int`", "@throws [error conditions]"],
+            ),
+        ] {
+            let s = symbols::scan(src, lang).unwrap().remove(0);
+            let repair = |raw: &str| {
+                Comment::read(raw, lang, None, &s)
+                    .render(&s, None, lang, "", raw)
+                    .unwrap()
+            };
+            let fixed = repair(raw);
+            for fragment in expected {
+                assert!(fixed.contains(fragment), "{fixed}");
+            }
+            assert_eq!(repair(&fixed), fixed);
+        }
+    }
 
     #[test]
     fn repair_preserves_prose_with_labels_and_code_spans() {

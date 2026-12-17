@@ -293,7 +293,9 @@ pub(super) fn jsx_tags(input: &str) -> Vec<JsxTag<'_>> {
                     end = Some(pos + 2);
                     break;
                 }
-                b'<' => break,
+                // Outside an attribute expression or string, these are operators,
+                // not part of a JSX tag (e.g. a <i && i> 0).
+                b'<' | b'&' | b'|' | b'?' | b';' => break,
                 b'"' | b'\'' => {
                     let quote = bytes[pos];
                     pos += 1;
@@ -334,22 +336,25 @@ pub(super) fn jsx_tags(input: &str) -> Vec<JsxTag<'_>> {
     tags
 }
 
-// A slash following an operand is division. In expression position, scan
-// to the unescaped delimiter outside character classes on this line.
-fn ts_regex_len(prefix: &str, rest: &[u8]) -> Option<usize> {
+// A slash or '<' following an operand is an operator. Both regex literals
+// and JSX elements can begin an expression, including immediately after return.
+pub(super) fn ts_expression_start(prefix: &str) -> bool {
     let prefix = prefix.trim_end();
-    if !prefix.is_empty()
-        && !prefix.ends_with([
+    prefix.is_empty()
+        || prefix.ends_with([
             '=', '(', '[', '{', ',', ':', ';', '!', '?', '&', '|', '>', '~', '+', '-', '*', '%',
             '^',
         ])
-        && !matches!(
+        || matches!(
             prefix
-                .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                .rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$'))
                 .next(),
-            Some("return" | "throw" | "case" | "yield" | "typeof" | "await")
+            Some("return" | "throw" | "case" | "yield" | "typeof" | "await" | "default")
         )
-    {
+}
+
+fn ts_regex_len(prefix: &str, rest: &[u8]) -> Option<usize> {
+    if !ts_expression_start(prefix) {
         return None;
     }
     let mut class = false;
@@ -413,8 +418,8 @@ fn mask_source(text: &str, lang: &str, literal_fill: Option<u8>) -> Result<Strin
                             elements.pop();
                         }
                     } else if !tag.self_closing
-                        && !text[..i]
-                            .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'))
+                        && (elements.last().is_some_and(|&(_, level)| level == braces)
+                            || ts_expression_start(&text[..i]))
                         && closes.get(&tag.name).is_some_and(|&end| end >= tag.end)
                     {
                         elements.push((tag.name, braces));
@@ -691,7 +696,7 @@ fn parameter_name(param: &str, lang: &str) -> Option<String> {
         return Some(prefix.rsplit_once('`')?.1.to_owned());
     }
     if lang == "rust" && !before.starts_with('(') {
-        if before.contains('{') {
+        if before.contains(['{', '[']) {
             return None;
         }
         if let Some((_, pattern)) = before.split_once('(') {
@@ -1036,6 +1041,7 @@ fn kotlin_throws(tail: &str) -> bool {
         return false;
     };
     let expr = expr.trim_start();
+    let mut end = 0;
     if let Some(rest) = expr.strip_prefix("when")
         && rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '(' | '{'))
     {
@@ -1046,13 +1052,13 @@ fn kotlin_throws(tail: &str) -> bool {
         if body.starts_with('{')
             && let Some(len) = group_len(body)
         {
-            return throws(&expr[..expr.len() - body.len() + len]);
+            // Skip branch separators, then continue through any trailing expression.
+            end = expr.len() - body.len() + len;
         }
     }
-    let expr = expr.split(';').next().unwrap_or_default();
-    let mut end = 0;
+    let suffix = expr[end..].split(';').next().unwrap_or_default();
     let mut continuation = true;
-    for line in expr.split_inclusive('\n') {
+    for line in suffix.split_inclusive('\n') {
         let trimmed = line.trim();
         if !continuation
             && !trimmed.starts_with(['.', '}'])
@@ -1064,6 +1070,7 @@ fn kotlin_throws(tail: &str) -> bool {
         }
         end += line.len();
         continuation = trimmed.ends_with("else")
+            || trimmed.ends_with("?:")
             || trimmed.ends_with('{')
             || (trimmed.starts_with("if") && trimmed.ends_with(')'));
     }
@@ -1280,10 +1287,28 @@ fn c_function(sig: &str) -> Option<(&str, &str, usize)> {
     ))
 }
 
+// In a declaration a final ellipsis is part of the parameter list. Keep
+// argument elisions in calls available to the template renderer.
+pub(super) fn c_variadic(code: &str, start: usize) -> bool {
+    if !code[start + 3..].trim_start().starts_with(')') {
+        return false;
+    }
+    let before = code[..start].trim_end();
+    if !before.ends_with([',', '(']) {
+        return false;
+    }
+    let decl = before
+        .rsplit([';', '{', '}'])
+        .next()
+        .unwrap_or_default()
+        .trim_start();
+    c_function(decl).is_some_and(|(ty, _, _)| ty.trim() != "return") || C_CALLBACK.is_match(decl)
+}
+
 fn c_constructor<'a>(sig: &'a str, class: Option<&str>) -> Option<(&'a str, usize)> {
     static CTOR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"^(?:(?:public|private|protected)\s*:\s*)?(?:(?:explicit|inline|constexpr|consteval)\s+)*(?P<name>\w+(?:::\w+)*)\s*\("
+        r"^(?:(?:public|private|protected)[ \t]*:[ \t]*)?(?:(?:explicit|inline|constexpr|consteval)\s+)*(?P<name>\w+(?:::\w+)*)\s*\("
     ).unwrap()
     });
     let captures = CTOR.captures(sig)?;
@@ -1350,7 +1375,14 @@ pub(super) fn script_header(path: &str, text: &str) -> Symbol {
 }
 
 pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
-    let masked = mask(text, lang)?;
+    // Keep Kotlin literal operands visible as tokens so an expression ending
+    // in a string cannot consume the next declaration. Leave word boundaries
+    // around interpolations intact.
+    let masked = if lang == "kotlin" {
+        mask_source(text, lang, Some(b'~'))?
+    } else {
+        mask(text, lang)?
+    };
     let mut out = vec![];
     let mut offset = 0;
     let mut attr = None;
@@ -1655,7 +1687,9 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             if lang == "c"
                 && kind != "typedef"
                 && sig[1..param_end - 1].trim().is_empty()
-                && !text[at + after + 1..skip - 1].trim().is_empty()
+                && !without_comments(&text[at + after + 1..skip - 1], lang)?
+                    .trim()
+                    .is_empty()
             {
                 continue;
             }
@@ -2334,5 +2368,90 @@ mod tests {
             found.iter().map(|s| s.throws).collect::<Vec<_>>(),
             [false, true, true, true, false]
         );
+    }
+
+    #[test]
+    fn cpp_access_labels_leave_constructor_comments_in_place() {
+        for access in ["public", "private", "protected"] {
+            let text = format!(
+                "class Bar {{\n{access}:\n  /** @param n Width. */\n  explicit Bar(int n) {{}}\n}};"
+            );
+            let found = scan(&text, "c").unwrap();
+            assert_eq!(found.len(), 2, "{found:?}");
+            let ctor = &found[1];
+            assert_eq!((ctor.name.as_str(), ctor.line), ("Bar", 4));
+            assert_eq!(
+                text[ctor.docs..ctor.doc_end].trim(),
+                "/** @param n Width. */"
+            );
+        }
+        let found = scan("class Bar {\npublic: Bar(int n);\n};", "c").unwrap();
+        assert_eq!(found[1].line, 2);
+    }
+
+    #[test]
+    fn cpp_comment_only_parameters_open_function_scope() {
+        for args in ["/* no arguments */", "// none\n", "/* abc */ /* def */"] {
+            let text = format!(
+                "int f({args}) {{\n  const int x=1;\n  int count(x);\n  return count;\n}}\nint g();"
+            );
+            let found = scan(&text, "c").unwrap();
+            assert_eq!(
+                found.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                ["f", "g"]
+            );
+            assert!(found[0].parameters.is_empty());
+        }
+        assert!(
+            scan("Widget text(/* name */ \"foo\");", "c")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn jsx_text_starts_in_expression_position_only() {
+        for comparison in ["a <i && i> 0", "a <i ? a : i", "a <i > 0"] {
+            let text = format!(
+                "function compare(a, i) {{ return {comparison}; }}\nfunction View() {{ return<pre>\nfunction demo()\n<i>text</i></pre>; }}\nfunction after() {{}}"
+            );
+            let found = scan(&text, "typescript").unwrap();
+            assert_eq!(
+                found.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                ["compare", "View", "after"],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_reference_slice_patterns_have_no_synthetic_names() {
+        let found = scan(
+            "pub fn run(&[x, y]: &[u32; 2], z: u32) -> u32 { x + y + z }",
+            "rust",
+        )
+        .unwrap();
+        assert!(found[0].destructured);
+        assert_eq!(found[0].parameters, ["z"]);
+    }
+
+    #[test]
+    fn kotlin_expression_boundaries_include_when_suffixes_and_literal_operands() {
+        for suffix in [
+            " ?: throw Failure()",
+            "\n ?: error(\"bad\")",
+            ".also { require(ok) }",
+            " + checkNotNull(value)",
+        ] {
+            let text = format!(
+                "fun parse(x: Int): Int = when (x) {{\n1 -> 1\nelse -> null\n}}{suffix}\nfun message(): String = \"OK\"\nfun fail(): Nothing = throw Failure()\n"
+            );
+            let found = scan(&text, "kotlin").unwrap();
+            assert_eq!(
+                found.iter().map(|s| s.throws).collect::<Vec<_>>(),
+                [true, false, true],
+                "{text}"
+            );
+        }
     }
 }

@@ -20,10 +20,10 @@ pub(super) fn feature_index(
     let Ok(doc) = toml_edit::ImDocument::parse(text) else {
         return Ok((active, true));
     };
-    let pending = doc
-        .get("phases")
-        .is_none_or(|p| p.get("phase_1").is_none() || marked(p, text));
     let features = contracts::FeatureScope::new(Some(&doc), "");
+    let mut pending = false;
+    // Workflows check every feature. Module membership is checked in the selected graph scope.
+    features.check_decisions(&doc, "", &[], |_, _, _| pending = true);
     for row in &features.rows {
         if let Some(id) = row.get("id").and_then(toml_edit::Item::as_str) {
             budget.charge(id.len())?;

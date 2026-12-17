@@ -118,10 +118,11 @@ pub(super) fn validate(name: &str, args: &Map<String, Value>) -> std::result::Re
             "name" => {
                 let target = args.get("target").and_then(Value::as_str).unwrap_or("");
                 string(v)
-                    && scaffold::valid_name(v.as_str().unwrap(), target)
-                    && !(target.starts_with("kotlin-")
-                        && args.get("kind").and_then(Value::as_str) == Some("module")
-                        && v.as_str().unwrap().contains('-'))
+                    && scaffold::valid_name(
+                        v.as_str().unwrap(),
+                        target,
+                        args.get("kind").and_then(Value::as_str) == Some("module"),
+                    )
             }
             "target" => string(v) && v.as_str().is_some_and(|t| t == t.trim()),
             _ => string(v) && choices(key).is_none_or(|list| list.contains(&v.as_str().unwrap())),
@@ -150,11 +151,14 @@ pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<
         }
         let mut schema=json!({"type":"object","properties":props,"required":t.required,"additionalProperties":false});
         if t.name=="hachi_scaffold" {
-            schema["if"]=json!({"properties":{"target":{"pattern":"^kotlin-"}}});
+            schema["if"]=json!({"properties":{"target":{"pattern":"^(kotlin-|wear-app$)"}}});
             schema["then"]=json!({"properties":{"name":{"not":{"pattern":scaffold::reserved_names(true).as_str()}}}});
             schema["then"]["if"]=json!({"properties":{"kind":{"const":"module"}}});
             schema["then"]["then"]=json!({"properties":{"name":{"not":{"pattern":"-"}}}});
-            schema["else"]=json!({"properties":{"name":{"not":{"pattern":scaffold::reserved_names(false).as_str()}}}});
+            schema["else"]=json!({
+                "if":{"properties":{"target":{"pattern":"^rust-"}}},
+                "then":{"properties":{"name":{"not":{"pattern":scaffold::reserved_names(false).as_str()}}}}
+            });
         }
         json!({"name":t.name,"description":t.description,"annotations":local,"inputSchema":schema})
     }).collect()
@@ -255,22 +259,41 @@ mod tests {
         let pattern = |v: &Value| regex::Regex::new(v["pattern"].as_str().unwrap()).unwrap();
         let name = pattern(&schema["properties"]["name"]);
         let kotlin = pattern(&schema["if"]["properties"]["target"]);
-        for target in ["rust-backend", "kotlin-app"] {
-            let branch = if kotlin.is_match(target) {
-                "then"
+        let rust = pattern(&schema["else"]["if"]["properties"]["target"]);
+        for target in ["rust-backend", "kotlin-app", "wear-app", "swift-app"] {
+            let reserved = if kotlin.is_match(target) {
+                Some(pattern(&schema["then"]["properties"]["name"]["not"]))
+            } else if rust.is_match(target) {
+                Some(pattern(
+                    &schema["else"]["then"]["properties"]["name"]["not"],
+                ))
             } else {
-                "else"
+                None
             };
-            let reserved = pattern(&schema[branch]["properties"]["name"]["not"]);
             for candidate in [
-                "_", "_8", "123", "class", "type", "Mod", "Self_", "my-loan", "Borrow",
+                "_", "_8", "123", "class", "type", "Mod", "Self_", "my-loan", "Borrow", "Box",
+                "match", "when",
             ] {
                 assert_eq!(
-                    name.is_match(candidate) && !reserved.is_match(candidate),
-                    scaffold::valid_name(candidate, target),
+                    name.is_match(candidate)
+                        && !reserved.as_ref().is_some_and(|r| r.is_match(candidate)),
+                    scaffold::valid_name(candidate, target, false),
                     "{target} {candidate}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn module_keywords_and_packages_follow_the_target_language() {
+        for name in ["Box", "match"] {
+            assert!(scaffold::valid_name(name, "swift-app", true));
+            assert!(!scaffold::valid_name(name, "rust-sdk", true));
+        }
+        for target in ["kotlin-app", "kotlin-sdk", "wear-app"] {
+            assert!(!scaffold::valid_name("loan-ui", target, true));
+            assert!(!scaffold::valid_name("when", target, true));
+            assert!(scaffold::valid_name("match", target, true));
         }
     }
 
