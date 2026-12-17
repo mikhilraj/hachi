@@ -65,6 +65,47 @@ static C_CALLBACK: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+fn c_raw_string_len(s: &[u8]) -> Option<usize> {
+    let quote = if s.starts_with(b"R\"") {
+        1
+    } else if s.starts_with(b"u8R\"") {
+        3
+    } else if s.starts_with(b"uR\"") || s.starts_with(b"UR\"") || s.starts_with(b"LR\"") {
+        2
+    } else {
+        return None;
+    };
+    let delim_start = quote + 1;
+    let mut open = delim_start;
+    while open < s.len() && open - delim_start <= 16 {
+        let b = s[open];
+        if b == b'(' {
+            break;
+        }
+        if matches!(b, b')' | b'\\' | b' ' | b'\t' | b'\n' | b'\r' | b'"')
+            || !(0x21..=0x7e).contains(&b)
+        {
+            return None;
+        }
+        open += 1;
+    }
+    if open >= s.len() || s[open] != b'(' || open - delim_start > 16 {
+        return None;
+    }
+    let delim = &s[delim_start..open];
+    let mut i = open + 1;
+    while i < s.len() {
+        if s[i] == b')' && s[i + 1..].starts_with(delim) {
+            let end = i + 1 + delim.len();
+            if s.get(end) == Some(&b'"') {
+                return Some(end + 1);
+            }
+        }
+        i += 1;
+    }
+    Some(s.len())
+}
+
 fn literal_len(s: &[u8]) -> Option<usize> {
     let width = if s.starts_with(b"\"\"\"") || s.starts_with(b"'''") {
         3
@@ -152,6 +193,11 @@ fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
                     1
                 };
             }
+        } else if lang == "c"
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && let Some(len) = c_raw_string_len(rest)
+        {
+            i += len;
         } else if lang == "rust" && bytes[i] == b'r' && matches!(rest.get(1), Some(b'#' | b'"')) {
             let hashes = rest[1..].iter().take_while(|b| **b == b'#').count();
             if rest.get(1 + hashes) != Some(&b'"') {
@@ -173,7 +219,7 @@ fn mask_source(text: &str, lang: &str, mask_literals: bool) -> Result<String> {
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
         {
             i += 1 + literal_len(&rest[1..]).unwrap_or(rest.len() - 1);
-        } else if matches!(bytes[i], b'"' | b'\'' | 96) {
+        } else if bytes[i] == b'"' || bytes[i] == b'\'' || (bytes[i] == 96 && lang != "kotlin") {
             if lang == "rust"
                 && bytes[i] == b'\''
                 && rest.get(2) != Some(&b'\'')
@@ -231,27 +277,53 @@ pub(super) fn group_len(s: &str) -> Option<usize> {
     None
 }
 
+fn before_type_annotation(param: &str) -> &str {
+    let bytes = param.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let prev = i > 0 && bytes[i - 1] == b':';
+            let next = i + 1 < bytes.len() && bytes[i + 1] == b':';
+            if !prev && !next {
+                return &param[..i];
+            }
+            if next {
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    param
+}
+
 fn parameter_name(param: &str, lang: &str) -> Option<String> {
     let param = param.split('=').next()?.trim();
-    let name = if lang == "c" {
-        if let Some(c) = C_CALLBACK.captures(param) {
+    if lang == "c" {
+        let name = if let Some(c) = C_CALLBACK.captures(param) {
             return Some(c[1].to_string());
-        }
-        param
-            .split('[')
-            .next()?
-            .rsplit(['*', '&'])
-            .next()?
-            .split_whitespace()
-            .next_back()?
-    } else {
-        param
-            .split(':')
-            .next()?
-            .split_whitespace()
-            .next_back()?
-            .trim_matches(['&', '*', '?', '.'])
-    };
+        } else {
+            param
+                .split('[')
+                .next()?
+                .rsplit(['*', '&'])
+                .next()?
+                .split_whitespace()
+                .next_back()?
+        };
+        return (!matches!(name, "" | "void" | "_" | "/")).then(|| name.to_string());
+    }
+    let before = before_type_annotation(param).trim();
+    if before.starts_with(['{', '[', '(']) {
+        return None;
+    }
+    let mut name = before
+        .split_whitespace()
+        .next_back()?
+        .trim_matches(['&', '*', '?', '.']);
+    if lang == "kotlin" {
+        name = name.trim_matches('`');
+    }
     (!matches!(name, "" | "void" | "_" | "/") && !(lang == "rust" && name == "self"))
         .then(|| name.to_string())
 }
@@ -512,8 +584,12 @@ fn type_text(ty: &str) -> String {
 }
 
 fn kotlin_throws(tail: &str) -> bool {
-    static THROW: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\b(?:throw\b|orElseThrow\s*[(\{])").unwrap());
+    static THROW: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(?:throw\b|orElseThrow\s*[(\{]|require(?:NotNull)?\s*\(|check(?:NotNull)?\s*\(|error\s*\()",
+        )
+        .unwrap()
+    });
     let body = tail.trim_start();
     if body.starts_with('{') {
         return group_len(body).is_some_and(|len| THROW.is_match(&body[..len]));
@@ -557,16 +633,183 @@ fn kotlin_function(sig: &str) -> Option<(&str, usize)> {
 
 fn kotlin_header(sig: &str) -> Option<(&str, usize)> {
     let mut rest = sig.trim_start();
-    for open in ['<', '('] {
-        if rest.starts_with(open) {
-            rest = rest[group_len(rest)?..].trim_start();
+    if rest.starts_with('<') {
+        rest = rest[group_len(rest)?..].trim_start();
+    }
+    loop {
+        if rest.starts_with('@') {
+            let (_, len) = attribute(rest)?;
+            rest = rest[len..].trim_start();
+            continue;
+        }
+        let mut advanced = false;
+        for keyword in ["public", "private", "protected", "internal"] {
+            if let Some(after) = rest.strip_prefix(keyword)
+                && after.starts_with(char::is_whitespace)
+            {
+                let trimmed = after.trim_start();
+                if let Some(after_ctor) = trimmed.strip_prefix("constructor")
+                    && (after_ctor.is_empty()
+                        || !after_ctor.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+                {
+                    rest = after_ctor.trim_start();
+                    advanced = true;
+                    break;
+                }
+                if trimmed.starts_with('@') {
+                    rest = trimmed;
+                    advanced = true;
+                    break;
+                }
+            }
+        }
+        if advanced {
+            continue;
+        }
+        if let Some(after_ctor) = rest.strip_prefix("constructor")
+            && (after_ctor.is_empty()
+                || !after_ctor.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        {
+            rest = after_ctor.trim_start();
+            continue;
+        }
+        break;
+    }
+    if rest.starts_with('(') {
+        rest = rest[group_len(rest)?..].trim_start();
+    }
+    let offset = sig.len() - rest.len();
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    loop {
+        if i >= bytes.len() {
+            return None;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'<' => {
+                i += group_len(&rest[i..])?;
+            }
+            b'{' => {
+                let parents = &rest[..i];
+                let trimmed = parents.trim_start();
+                if !parents.trim().is_empty()
+                    && !trimmed.starts_with(':')
+                    && !trimmed.strip_prefix("where").is_some_and(|r| {
+                        r.is_empty() || r.starts_with(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    })
+                {
+                    return None;
+                }
+                return Some((parents, offset + i + 1));
+            }
+            b';' | b'}' => return None,
+            b'\n' | b'\r' => {
+                let mut next = i;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                let prev = rest[..i].trim_end().chars().last();
+                let continues = matches!(prev, Some(':' | ',' | '(' | '<'))
+                    || matches!(bytes.get(next), Some(b'{' | b',' | b':'));
+                if !continues {
+                    return None;
+                }
+                i = next;
+            }
+            _ => i += 1,
         }
     }
-    let (parents, tail) = rest.split_once('{')?;
-    if !parents.trim().is_empty() && (!parents.starts_with(':') || parents.contains([';', '\n'])) {
-        return None;
+}
+
+fn type_header_body(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'<' => {
+                i += group_len(&text[i..])?;
+            }
+            b'{' => return Some(i + 1),
+            b';' | b'}' => return None,
+            b'\n' | b'\r' => {
+                let mut next = i;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                let line = text[..i].rsplit('\n').next().unwrap_or("").trim_end();
+                let prev = text[..i].trim_end().chars().last();
+                let next_where = text[next..].strip_prefix("where").is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.starts_with(|c: char| !(c.is_alphanumeric() || c == '_'))
+                });
+                let continues = line == "where"
+                    || line.ends_with(" where")
+                    || matches!(prev, Some(',' | ':' | '(' | '[' | '<' | '&' | '+'))
+                    || next_where
+                    || matches!(bytes.get(next), Some(b'{' | b',' | b':'));
+                if !continues {
+                    return None;
+                }
+                i = next;
+            }
+            _ => i += 1,
+        }
     }
-    Some((parents, sig.len() - tail.len()))
+    None
+}
+
+fn c_parameter(param: &str) -> bool {
+    if param.is_empty() {
+        return false;
+    }
+    let first = param.as_bytes()[0];
+    if first.is_ascii_digit()
+        || matches!(
+            first,
+            b'"' | b'\'' | b'{' | b'[' | b'.' | b'+' | b'-' | b'!' | b'~'
+        )
+    {
+        return false;
+    }
+    let tokens: Vec<_> = param.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    if tokens[0].contains('(') && !tokens[0].contains(['*', '&']) {
+        return false;
+    }
+    !tokens.iter().any(|token| {
+        matches!(
+            *token,
+            "+" | "-" | "/" | "%" | "?" | ":" | "<" | ">" | "==" | "!=" | "&&" | "||" | "|"
+        )
+    })
+}
+
+fn c_parameter_list(masked: &str, source: &str) -> bool {
+    let trimmed = masked.trim();
+    if trimmed.is_empty() {
+        return source.trim().is_empty();
+    }
+    if matches!(trimmed, "void" | "...") {
+        return true;
+    }
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, b) in masked.bytes().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if !c_parameter(masked[start..i].trim()) {
+                    return false;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    c_parameter(masked[start..].trim())
 }
 
 pub(super) fn script_header(path: &str, text: &str) -> Symbol {
@@ -736,6 +979,18 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             {
                 continue;
             }
+            let paren = at + c.get(0).unwrap().end() - 1;
+            if masked.as_bytes().get(paren) == Some(&b'(') {
+                let Some(len) = group_len(&masked[paren..]) else {
+                    continue;
+                };
+                if !c_parameter_list(
+                    &masked[paren + 1..paren + len - 1],
+                    &text[paren + 1..paren + len - 1],
+                ) {
+                    continue;
+                }
+            }
             if let Some(last) = ty.split_whitespace().next_back()
                 && last.len() < ty.len()
                 && (last.ends_with("_CALL")
@@ -845,7 +1100,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             if let Some((parents_text, len)) = kotlin_header(signature(&masked[at + after..])) {
                 // Keep the parent in scope across the constructor's lines.
                 skip = at + after + len;
-                if parents_text.starts_with(':') && !parents_text.contains('(') {
+                if parents_text.trim_start().starts_with(':') && !parents_text.contains('(') {
                     interface_implementations.push(enclosing);
                 }
                 parents.push((enclosing, kind.into()));
@@ -865,12 +1120,13 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 | "companion"
                 | "actor"
                 | "extension"
-        ) && (lang == "python" || code.contains('{'))
-        {
-            parents.push((
-                if lang == "python" { indent } else { enclosing },
-                kind.into(),
-            ));
+        ) {
+            if lang == "python" {
+                parents.push((indent, kind.into()));
+            } else if let Some(len) = type_header_body(&masked[at + after..]) {
+                skip = at + after + len;
+                parents.push((enclosing, kind.into()));
+            }
         }
         let parameters = if matches!(kind, "function" | "method" | "typedef") {
             let end = at + after + signature(&text[at + after..]).len();
@@ -1326,6 +1582,92 @@ mod tests {
     fn c_typedef_is_the_only_return_type() {
         let symbols = scan("typedef int RESULT_CALL;\nRESULT_CALL outcome(void);", "c").unwrap();
         assert_eq!(symbols[0].return_type.as_deref(), Some("RESULT_CALL"));
+    }
+
+    #[test]
+    fn c_raw_strings_are_masked_as_literals() {
+        let src = "constexpr char sample[] = R\"cpp(// 5\" panel\nint draw(int n);\n)cpp\";\nstatic_assert(sizeof(sample) == 30, \"literal changed\");\n";
+        assert!(scan(src, "c").unwrap().is_empty());
+        let masked = mask(src, "c").unwrap();
+        assert!(!masked.contains("draw"));
+        assert!(masked.contains("static_assert"));
+    }
+
+    #[test]
+    fn cpp_direct_initialization_is_not_a_function() {
+        let src = "void process() {\n    int count(32);\n}\nstd::string name(\"x\");\n";
+        let found = scan(src, "c").unwrap();
+        assert_eq!(
+            found.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["process"]
+        );
+    }
+
+    #[test]
+    fn kotlin_backtick_parameters_and_destructured_patterns_keep_names() {
+        let found = scan("fun close(`when`: Int) = `when`", "kotlin").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "close");
+        assert_eq!(found[0].parameters, ["when"]);
+        let ts = scan(
+            "export function TakeoverButton({ loan, pending }: TakeoverButtonProps): ReactElement { return <button />; }",
+            "typescript",
+        )
+        .unwrap();
+        assert_eq!(ts.len(), 1);
+        assert!(ts[0].parameters.is_empty(), "{:?}", ts[0].parameters);
+        let rust = scan("pub fn pair((a, b): (u8, u8)) -> u8 { a + b }", "rust").unwrap();
+        assert_eq!(rust.len(), 1);
+        assert!(rust[0].parameters.is_empty(), "{:?}", rust[0].parameters);
+    }
+
+    #[test]
+    fn multiline_type_headers_keep_member_scope() {
+        let kotlin = "class DataStorePrefs @Inject constructor(\n    private val store: DataStore,\n) : PrefsRepo {\n    override suspend fun setTheme(mode: String) {}\n}";
+        let found = scan(kotlin, "kotlin").unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[1].kind, "method");
+        assert!(found[1].short_kdoc, "{found:?}");
+
+        let view_model = "class LoanViewModel @AssistedInject constructor(\n    private val repo: Repo,\n) : ViewModel() {\n    override fun onCleared() {}\n    fun onEvent() {}\n}";
+        let found = scan(view_model, "kotlin").unwrap();
+        assert_eq!(found[1].kind, "method");
+        assert_eq!(found[2].kind, "method");
+        assert!(!found[2].short_kdoc);
+
+        let wrapped = "class Loan(val id: String) : Predicate<String>,\n    Runnable {\n    override fun test(input: String): Boolean = true\n}";
+        let found = scan(wrapped, "kotlin").unwrap();
+        assert_eq!(found[1].kind, "method");
+        assert!(found[1].short_kdoc);
+
+        let multi = "class Multi :\n    RepoA,\n    RepoB {\n    override fun run() {}\n}";
+        let found = scan(multi, "kotlin").unwrap();
+        assert_eq!(found[1].kind, "method");
+
+        let rust = "pub trait LoanRepo<T>\nwhere\n    T: Send + Sync,\n{\n    fn save(&self, item: T) -> Result<(), Error>;\n}";
+        let found = scan(rust, "rust").unwrap();
+        assert_eq!(found[1].kind, "method");
+        assert_eq!(found[1].name, "save");
+
+        let swift = "public protocol Store<T>\nwhere T: Sendable {\n    func save(_ item: T) async throws -> Bool\n}";
+        let found = scan(swift, "swift").unwrap();
+        assert_eq!(found[1].kind, "method");
+        assert_eq!(found[1].name, "save");
+    }
+
+    #[test]
+    fn kotlin_helpers_are_recorded_as_throws() {
+        for body in [
+            "fun check(n: Int) { require(n > 0) }",
+            "fun check(n: Int) { check(n > 0) }",
+            "fun check(n: Int) { error(\"bad\") }",
+            "fun check(n: Int) = requireNotNull(n)",
+        ] {
+            let found = scan(body, "kotlin").unwrap();
+            assert!(found[0].throws, "{body}");
+        }
+        let plain = scan("fun check(n: Int) = n > 0", "kotlin").unwrap();
+        assert!(!plain[0].throws);
     }
 
     #[test]

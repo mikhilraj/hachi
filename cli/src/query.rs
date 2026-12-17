@@ -62,13 +62,60 @@ fn trailing_marker(item: &toml_edit::Item, text: &str) -> bool {
     })
 }
 
+fn unanswered_value(value: &str) -> bool {
+    matches!(value.trim(), "" | "?" | "TBD" | "TODO") || has_fill(value)
+}
+
+fn standalone_marker(item: &toml_edit::Item, text: &str) -> bool {
+    let Some(span) = item.span() else {
+        return false;
+    };
+    if span.end > text.len() {
+        return false;
+    }
+    let mut strings = Vec::new();
+    string_spans(item, &mut strings);
+    let mut offset = span.start;
+    for line in text[span.clone()].split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') && has_fill(trimmed.lines().next().unwrap_or_default()) {
+            let hash = offset + (line.len() - trimmed.len());
+            if !strings.iter().any(|r| r.start <= hash && hash < r.end) {
+                return true;
+            }
+        }
+        offset += line.len();
+    }
+    false
+}
+
+fn string_spans(item: &toml_edit::Item, out: &mut Vec<std::ops::Range<usize>>) {
+    if item.as_str().is_some() {
+        if let Some(span) = item.span() {
+            out.push(span);
+        }
+        return;
+    }
+    if item.is_array() || item.is_array_of_tables() {
+        let mut i = 0;
+        while let Some(child) = item.get(i) {
+            string_spans(child, out);
+            i += 1;
+        }
+    } else if let Some(table) = item.as_table_like() {
+        for (_, child) in table.iter() {
+            string_spans(child, out);
+        }
+    }
+}
+
 fn list_marker(list: &toml_edit::Item, text: &str) -> bool {
     trailing_marker(list, text)
         || list.is_array()
-            && list.span().is_some_and(|span| {
+            && (list.span().is_some_and(|span| {
                 let tail = text[span.start + 1..].trim_start_matches([' ', '\t']);
                 tail.starts_with('#') && has_fill(tail.lines().next().unwrap_or_default())
-            })
+            }) || standalone_marker(list, text))
 }
 
 fn marked(item: &toml_edit::Item, text: &str) -> bool {
@@ -94,6 +141,8 @@ pub struct ModuleSummary {
     pub(crate) invalid_phase: bool,
     #[serde(skip)]
     pub(crate) invalid_features: bool,
+    #[serde(skip)]
+    pub(crate) invalid_layers: bool,
     #[serde(skip)]
     pub(crate) pending_identity: bool,
     pub layers: Vec<String>,
@@ -934,6 +983,8 @@ struct ProductScope {
     registry_unreadable: bool,
     /// Filled only when asked for (see [`load_product_scope`]).
     modules: Vec<ModuleSummary>,
+    /// A `[[modules]]` row was not a table or had a non-string target.
+    invalid_modules: bool,
     warnings: Vec<String>,
 }
 
@@ -992,6 +1043,7 @@ fn load_scope_from(
     budget.insert(&mut seen, ARBITER.to_string())?;
     budget.charge(ARBITER.len())?;
     let mut modules = Vec::new();
+    let mut invalid_modules = false;
 
     let shown = ctx.app.as_ref().map_or_else(
         || ctx.resolved.app_root.join(product_rel),
@@ -1005,6 +1057,7 @@ fn load_scope_from(
         malformed_registry_targets: BTreeSet::new(),
         registry_unreadable: false,
         modules: Vec::new(),
+        invalid_modules: false,
         warnings: warnings.list,
     };
     let text = match ctx.app.as_ref().map(|app| app.read_optional(product_rel)) {
@@ -1108,11 +1161,22 @@ fn load_scope_from(
         )?;
     }
 
-    if with_modules && let Some(mod_arr) = parsed.get("modules").and_then(|v| v.as_array()) {
+    if with_modules
+        && let Some(modules_value) = parsed.get("modules")
+        && let Some(mod_arr) = modules_value.as_array()
+    {
         let syntax = toml_edit::ImDocument::parse(text.as_str())
             .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {product_rel}")))?;
+        let modules_marker = syntax
+            .get("modules")
+            .is_some_and(|list| list_marker(list, &text));
         for (index, item) in mod_arr.iter().enumerate() {
             let Some(tbl) = item.as_table() else {
+                warnings.push(
+                    budget,
+                    format!("ignoring non-table module row in {product_rel} [[modules]]"),
+                )?;
+                invalid_modules = true;
                 continue;
             };
             // Every row costs its record, and every list element its own string, besides the
@@ -1134,6 +1198,7 @@ fn load_scope_from(
                         budget,
                         format!("ignoring module '{name}' with non-string target in {product_rel} [[modules]]"),
                     )?;
+                    invalid_modules = true;
                     continue;
                 }
             };
@@ -1144,8 +1209,21 @@ fn load_scope_from(
             };
             budget.charge_all([name.as_str(), &target, &phase])?;
             let row = &syntax["modules"][index];
+            let invalid_layers = row
+                .get("layers")
+                .is_some_and(|v| marked(v, &text) || list_marker(v, &text))
+                || tbl.get("layers").is_some_and(|v| {
+                    v.as_array().is_none_or(|layers| {
+                        layers.iter().any(|layer| {
+                            layer.as_str().is_none_or(|s| {
+                                unanswered_value(s) || s.is_empty() || s.trim() != s
+                            })
+                        })
+                    })
+                });
             let module = ModuleSummary {
-                pending_identity: trailing_marker(row, &text)
+                pending_identity: modules_marker
+                    || trailing_marker(row, &text)
                     || ["name", "target"]
                         .iter()
                         .any(|k| row.get(*k).is_some_and(|v| marked(v, &text))),
@@ -1161,12 +1239,12 @@ fn load_scope_from(
                         v.as_array().is_none_or(|ids| {
                             ids.is_empty()
                                 || ids.iter().any(|id| {
-                                    id.as_str().is_none_or(|s| {
-                                        s.trim().is_empty() || s.trim() != s || has_fill(s)
-                                    })
+                                    id.as_str()
+                                        .is_none_or(|s| s.trim() != s || unanswered_value(s))
                                 })
                         })
                     }),
+                invalid_layers,
                 layers: charged_strings(tbl, "layers", budget)?,
                 exports: tbl.get("exports").and_then(|v| v.as_bool()),
                 features: charged_strings(tbl, "features", budget)?,
@@ -1187,6 +1265,12 @@ fn load_scope_from(
             }
             modules.push(module);
         }
+    } else if with_modules && parsed.get("modules").is_some() {
+        warnings.push(
+            budget,
+            format!("ignoring non-array modules table in {product_rel}"),
+        )?;
+        invalid_modules = true;
     }
 
     Ok(ProductScope {
@@ -1195,6 +1279,7 @@ fn load_scope_from(
         malformed_registry_targets,
         registry_unreadable,
         modules,
+        invalid_modules,
         warnings: warnings.list,
     })
 }

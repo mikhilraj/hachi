@@ -343,3 +343,109 @@ fn primitive_wrappers_only_derive_copy_for_copy_payloads() {
     }
     session.finish();
 }
+
+#[test]
+fn skeleton_file_templates_render_their_body_not_a_fabricated_class() {
+    let templates = [
+        ("kotlin-sdk", "kotlin/build/gradle_build_file.toml"),
+        ("kotlin-sdk", "kotlin/build/catalog_fragment.toml"),
+    ];
+    let tmp = template_repo(&templates);
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let build = tool_payload(&session.call(
+        "hachi_render_artifact",
+        json!({"target":"kotlin-sdk","template_path":templates[0].1,"mode":"skeleton","output_path":"build.gradle.kts",
+            "substitutions":{"project":"library","kind":"jvm","dependency":"accession","exposed":"colophon"}}),
+    ));
+    let content = build["operations"][0]["content"].as_str().unwrap();
+    assert!(!content.contains("n/a class"), "{content}");
+    assert!(!content.contains("class build.gradle.kts"), "{content}");
+    assert!(content.contains("plugins {"), "{content}");
+    assert!(content.contains("id(\"library.sdk.jvm\")"), "{content}");
+    let catalog = tool_payload(&session.call(
+        "hachi_render_artifact",
+        json!({"target":"kotlin-sdk","template_path":templates[1].1,"mode":"skeleton","output_path":"libs.versions.toml",
+            "substitutions":{"alias":"coroutines","exact":"1.10.2","date":"1st-Jan-2026",
+                "alias-kebab":"coroutines","group":"org.jetbrains.kotlinx","artifact":"kotlinx-coroutines-core",
+                "id":"org.jetbrains.kotlinx.coroutines","version-alias":"kotlin"}}),
+    ));
+    let content = catalog["operations"][0]["content"].as_str().unwrap();
+    assert!(!content.contains("n/a class"), "{content}");
+    assert!(!content.contains("class libs.versions.toml"), "{content}");
+    content.parse::<toml::Value>().unwrap();
+    session.finish();
+}
+
+#[test]
+fn independent_kotlin_method_bodies_have_distinct_placeholders() {
+    let template = "kotlin/composition_root/bootstrap.toml";
+    let tmp = template_repo(&[("kotlin-sdk", template)]);
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let args = json!({"target":"kotlin-sdk","template_path":template,"mode":"complete","output_path":"Bootstrap.kt",
+        "substitutions":{"project":"library","Project":"Library","project_package":"example.library",
+            "team":"Library Team","body":"return startSdk(context, config)","body_2":"clearGraph()"}});
+    let plan = tool_payload(&session.call("hachi_render_artifact", args.clone()));
+    assert!(
+        !plan["next_questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["prompt"] == "body_2"),
+        "{plan}"
+    );
+    let content = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(content.contains("public fun start(context: Context, config: SdkConfig): SdkResult<Unit> { return startSdk(context, config) }"), "{content}");
+    assert!(
+        content.contains("public fun shutdown() { clearGraph() }"),
+        "{content}"
+    );
+    let mut missing = json!({"target":"kotlin-sdk","template_path":template,"mode":"complete","output_path":"Bootstrap.kt",
+        "substitutions":{"project":"library","Project":"Library","project_package":"example.library","team":"Library Team","body":"return startSdk(context, config)"}});
+    let plan = tool_payload(&session.call("hachi_render_artifact", missing.clone()));
+    assert!(
+        plan["next_questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["prompt"] == "body_2"),
+        "{plan}"
+    );
+    missing["substitutions"]["body_2"] = json!("clearGraph()");
+    session.finish();
+}
+
+#[test]
+fn kotlin_enum_entries_number_past_constructor_lambdas() {
+    let template = "kotlin/modules/_template/domain/models/types/enums.toml";
+    let tmp = template_repo(&[("kotlin-sdk", template)]);
+    let path = tmp
+        .path()
+        .join(".code-generation-config/stack/kotlin-sdk/code-structures")
+        .join(template);
+    write_file(
+        &path,
+        "[template]\nbody='enum class Status(val action: () -> Unit = {}) { {ENTRY}, {ENTRY}, UNKNOWN }'",
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    let plan = preview(
+        &mut session,
+        tmp.path(),
+        "hachi_render_artifact",
+        json!({"target":"kotlin-sdk","template_path":template,"mode":"complete","output_path":"Status.kt",
+            "substitutions":{"ENTRY":"A","ENTRY_2":"B"}}),
+    );
+    let content = plan["operations"][0]["content"].as_str().unwrap();
+    assert_eq!(
+        content,
+        "enum class Status(val action: () -> Unit = {}) { A, B, UNKNOWN }"
+    );
+    session.finish();
+}

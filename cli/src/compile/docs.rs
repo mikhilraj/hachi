@@ -24,6 +24,8 @@ struct Schema {
     sections: Vec<Section>,
     required: Vec<String>,
     sources: Vec<String>,
+    #[serde(skip)]
+    blank_line_between_sections: bool,
 }
 
 #[derive(Serialize)]
@@ -41,6 +43,12 @@ impl Compiler {
     fn schema(&mut self, source: &str, role: &str) -> Result<Schema> {
         let doc = self.metadata(source)?;
         let meta = doc.get("metadata").unwrap_or(&doc);
+        let blank_line_between_sections = doc
+            .get("format")
+            .and_then(|format| format.get("blank_line_between_sections"))
+            .or_else(|| doc.get("blank_line_between_sections"))
+            .and_then(Toml::as_bool)
+            .unwrap_or(false);
         let mut schema = Schema {
             path: source.into(),
             kind: file_stem_string(source),
@@ -48,6 +56,7 @@ impl Compiler {
             sections: vec![],
             required: vec![],
             sources: vec![source.into()],
+            blank_line_between_sections,
         };
         let mut sections = doc
             .get("sections")
@@ -73,17 +82,26 @@ impl Compiler {
             .get("role_requirements")
             .and_then(|rules| rules.get(role))
             .and_then(Toml::as_array);
+        let role_specific = !role.is_empty() && required_for_role.is_some();
+        let title_only = required_for_role
+            .is_some_and(|names| names.len() == 1 && names[0].as_str() == Some("Role Title"));
         for section in sections {
             let name = field(&section, "name");
             if name.is_empty() {
                 continue;
             }
-            let required = required_for_role
-                .is_some_and(|names| names.iter().any(|v| v.as_str() == Some(name)))
-                || section
-                    .get("required")
-                    .and_then(Toml::as_bool)
-                    .unwrap_or(false);
+            let listed = required_for_role
+                .is_some_and(|names| names.iter().any(|v| v.as_str() == Some(name)));
+            let stakeholder_metadata = field(&section, "type").contains("stakeholder_metadata");
+            let required = if role_specific {
+                listed || (!title_only && stakeholder_metadata)
+            } else {
+                listed
+                    || section
+                        .get("required")
+                        .and_then(Toml::as_bool)
+                        .unwrap_or(false)
+            };
             if required {
                 schema.required.push(name.into());
             }
@@ -395,6 +413,9 @@ fn verify_edits(
 
 fn file_role(path: &str) -> &'static str {
     let file = path.rsplit('/').next().unwrap_or(path);
+    if path.contains("/baselineprofile/") || path.starts_with("baselineprofile/") {
+        return "test_code";
+    }
     match file {
         "build.gradle.kts" => "gradle_build_file",
         "settings.gradle.kts" => "settings_includes",
@@ -486,10 +507,16 @@ fn signature(s: &Symbol) -> (Option<&str>, bool) {
 }
 
 fn absent(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "" | "none" | "n/a" | "void" | "()" | "unit"
-    )
+    let lower = value.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "" | "none" | "n/a" | "void" | "()" | "unit") {
+        return true;
+    }
+    ["none", "unit", "n/a", "void"].into_iter().any(|prefix| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            rest.trim_start()
+                .starts_with([':', ';', '.', ',', '(', '-'])
+        })
+    })
 }
 
 fn placeholder(value: &str) -> bool {
@@ -511,17 +538,17 @@ impl Section {
             if matches!(self.name.as_str(), "Created_on" | "Created_by") {
                 return Some("requires a value".into());
             }
-            let allowed = self
-                .rules
-                .get("allow_none")
-                .and_then(Toml::as_bool)
-                .unwrap_or(
-                    self.kind.contains("metadata")
+            let allow_none = self.rules.get("allow_none").and_then(Toml::as_bool);
+            let allow_na = self.rules.get("allow_na").and_then(Toml::as_bool);
+            let allowed = allow_none == Some(true)
+                || allow_na == Some(true)
+                || (allow_none.is_none()
+                    && allow_na.is_none()
+                    && (self.kind.contains("metadata")
                         || matches!(
                             section_key(&self.name).as_str(),
                             "parameters" | "errors" | "raises" | "returns"
-                        ),
-                );
+                        )));
             return (!allowed).then(|| "requires a value".into());
         }
         if field(&self.rules, "format") == "DD-MMM-YYYY" {
@@ -575,6 +602,20 @@ impl Section {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct LineFlag {
+    start: bool,
+    stakeholder: bool,
+}
+
+fn is_stakeholder_section(schema: Option<&Schema>, key: &str) -> bool {
+    schema.is_some_and(|schema| {
+        schema.sections.iter().any(|section| {
+            section_key(&section.name) == key && section.kind.contains("stakeholder_metadata")
+        })
+    })
+}
+
 #[derive(Default)]
 struct Part {
     label: String,
@@ -610,6 +651,26 @@ fn list_item(value: &str) -> Option<&str> {
         .map(str::trim_start)
 }
 
+fn single_colon(signature: &str) -> Option<usize> {
+    let bytes = signature.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let prev = i > 0 && bytes[i - 1] == b':';
+            let next = i + 1 < bytes.len() && bytes[i + 1] == b':';
+            if !prev && !next {
+                return Some(i);
+            }
+            if next {
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 // Keep the name separate from its description, including when a backticked
 // parameter contains a type or a Google-style argument has a type in parentheses.
 fn parameter_entry(value: &str, tagged: bool) -> Option<(&str, &str)> {
@@ -621,7 +682,12 @@ fn parameter_entry(value: &str, tagged: bool) -> Option<(&str, &str)> {
         bracketed.split_once(']')?
     } else if let Some(quoted) = bare.strip_prefix('`') {
         let (signature, rest) = quoted.split_once('`')?;
-        (signature.split([':', ' ']).next()?, rest.trim_start())
+        let annotated = single_colon(signature).map_or(signature, |i| &signature[..i]);
+        let name = annotated.split_whitespace().next()?;
+        if name.contains(':') || name.contains("::") {
+            return None;
+        }
+        (name, rest.trim_start())
     } else {
         let name = bare.split([':', ' ', '\t']).next()?;
         (name, bare[name.len()..].trim_start())
@@ -748,12 +814,13 @@ impl<'a> Comment<'a> {
         });
         let mut fenced = false;
         let block = lang != "python" && doc.trim_start().starts_with("/*");
+        let decorated = lang != "python" && doc.trim_start().starts_with("/**");
         let content = if block {
             let body = doc.trim().strip_suffix("*/").unwrap_or(doc.trim());
             body.strip_prefix("/**")
                 .or_else(|| body.strip_prefix("/*"))
                 .unwrap_or(body)
-                .trim_matches(['\r', '\n'])
+                .trim()
         } else {
             doc
         };
@@ -766,9 +833,13 @@ impl<'a> Comment<'a> {
             let body = if lang == "python" {
                 raw
             } else if block {
-                trimmed
-                    .strip_prefix('*')
-                    .map_or(raw, |s| s.strip_prefix(' ').unwrap_or(s))
+                if decorated {
+                    trimmed
+                        .strip_prefix('*')
+                        .map_or(raw, |s| s.strip_prefix(' ').unwrap_or(s))
+                } else {
+                    raw
+                }
             } else {
                 trimmed
                     .strip_prefix("///")
@@ -876,7 +947,8 @@ impl<'a> Comment<'a> {
                             .strip_prefix('`')
                             .and_then(|s| s.split_once('`'))
                             .is_some_and(|(signature, rest)| {
-                                signature.contains(':') || rest.trim_start().starts_with(':')
+                                single_colon(signature).is_some()
+                                    || rest.trim_start().starts_with(':')
                             })
                     });
                     if declared || !bare && !prose {
@@ -1082,8 +1154,22 @@ impl<'a> Comment<'a> {
 
         // Keep the original lines in place. Remove only obsolete parameter
         // entries and insert new entries within their existing section.
+        let spaced = schema.is_some_and(|schema| schema.blank_line_between_sections);
         let mut lines: Vec<_> = self.lines.iter().map(|l| Some(l.to_string())).collect();
-        let mut append = vec![];
+        let mut flags: Vec<LineFlag> = vec![LineFlag::default(); self.lines.len()];
+        for (key, part) in &self.parts {
+            if part.first < flags.len() {
+                flags[part.first] = LineFlag {
+                    start: true,
+                    stakeholder: is_stakeholder_section(schema, key),
+                };
+            }
+        }
+        let flag_for = |key: &str| LineFlag {
+            start: true,
+            stakeholder: is_stakeholder_section(schema, key),
+        };
+        let mut append: Vec<(String, LineFlag)> = vec![];
         let mut insert = vec![];
         for label in labels {
             let key = section_key(&label);
@@ -1145,15 +1231,15 @@ impl<'a> Comment<'a> {
                         }
                         insert.extend(missing);
                     } else if s.parameters.is_empty() {
-                        append.push(format!("{label}: None"));
+                        append.push((format!("{label}: None"), flag_for(&key)));
                     } else if missing.peek().is_some() {
-                        append.push(format!("{label}:"));
-                        append.extend(missing);
+                        append.push((format!("{label}:"), flag_for(&key)));
+                        append.extend(missing.map(|line| (line, LineFlag::default())));
                     }
                 }
                 "returns" if s.inferred_return => {
                     if existing.is_none() {
-                        append.push(format!("{label}: [description]"));
+                        append.push((format!("{label}: [description]"), flag_for(&key)));
                     }
                 }
                 "returns" | "errors" if callable(s) => {
@@ -1176,7 +1262,7 @@ impl<'a> Comment<'a> {
                             *line = line.replacen(&part.text, &value, 1);
                         }
                     } else {
-                        append.push(format!("{label}: {value}"));
+                        append.push((format!("{label}: {value}"), flag_for(&key)));
                     }
                 }
                 _ if existing.is_none() => {
@@ -1186,17 +1272,11 @@ impl<'a> Comment<'a> {
                     });
                     if heading && label == "Role Title" {
                         lines.insert(0, Some("# [description]".into()));
-                    } else if heading
-                        && !schema.is_some_and(|schema| {
-                            schema
-                                .sections
-                                .iter()
-                                .any(|s| s.name == label && s.kind == "stakeholder_metadata")
-                        })
-                    {
-                        append.push(format!("## {label}: [description]"));
+                        flags.insert(0, LineFlag::default());
+                    } else if heading && !is_stakeholder_section(schema, &key) {
+                        append.push((format!("## {label}: [description]"), flag_for(&key)));
                     } else {
-                        append.push(format!("{label}: [description]"));
+                        append.push((format!("{label}: [description]"), flag_for(&key)));
                     }
                 }
                 _ => {}
@@ -1204,14 +1284,47 @@ impl<'a> Comment<'a> {
         }
         if !insert.is_empty() {
             let i = self.parts["parameters"].last + 1;
+            let count = insert.len();
             lines.splice(i..i, insert.into_iter().map(Some));
+            flags.splice(i..i, vec![LineFlag::default(); count]);
         }
-        let mut lines: Vec<_> = lines.into_iter().flatten().collect();
-        lines.extend(append);
-        if lines.iter().all(|l| l.trim().is_empty()) {
-            lines.push("Purpose: [description]".into());
+        let mut combined: Vec<(String, LineFlag)> = lines
+            .into_iter()
+            .zip(flags)
+            .filter_map(|(line, flag)| line.map(|line| (line, flag)))
+            .collect();
+        combined.extend(append);
+        if combined.iter().all(|(line, _)| line.trim().is_empty()) {
+            combined.push((
+                "Purpose: [description]".into(),
+                LineFlag {
+                    start: true,
+                    stakeholder: false,
+                },
+            ));
         }
-        if lines == self.lines {
+        let lines: Vec<String> = if spaced {
+            let mut out: Vec<String> = Vec::with_capacity(combined.len());
+            let mut stakeholder = false;
+            for (line, flag) in combined {
+                if flag.start {
+                    if !out.is_empty()
+                        && !out.last().is_some_and(|line| line.trim().is_empty())
+                        && !(flag.stakeholder && stakeholder)
+                    {
+                        out.push(String::new());
+                    }
+                    stakeholder = flag.stakeholder;
+                }
+                out.push(line);
+            }
+            out
+        } else {
+            combined.into_iter().map(|(line, _)| line).collect()
+        };
+        if lines.len() == self.lines.len()
+            && lines.iter().zip(self.lines.iter()).all(|(a, b)| a == b)
+        {
             return Ok(raw.into());
         }
         if let Some((prefix, quote)) = self.python_literal {
@@ -1271,12 +1384,15 @@ impl<'a> Comment<'a> {
             _ if lang == "rust" || s.kind == "file" => ("/*", "", "*/"),
             _ => ("/**", " * ", " */"),
         };
+        let block_comment = !close.is_empty();
         let mut out = String::new();
         if !open.is_empty() {
             out.push_str(&format!("{indent}{open}\n"));
         }
         for line in lines {
-            if line.contains(['\n', '\r']) || line.contains("*/") || line.contains("/*") {
+            if line.contains(['\n', '\r'])
+                || block_comment && (line.contains("*/") || line.contains("/*"))
+            {
                 return Err(invalid("unsafe comment content"));
             }
             if (out.len() + indent.len() + prefix.len() + line.len() + 1) as u64
@@ -1633,6 +1749,7 @@ mod tests {
                 .chain(["Role Title".into(), "Purpose".into()])
                 .collect(),
             sources: vec![],
+            blank_line_between_sections: false,
         };
         let mut raw = String::from(
             "/**\n * # Wiring: CirculationWiring\n * Builds the lending surfaces.\n *\n",
@@ -1653,6 +1770,140 @@ mod tests {
                 .unwrap(),
             raw
         );
+    }
+
+    #[test]
+    fn absent_accepts_explanatory_none_and_unit_prefixes() {
+        for value in [
+            "None",
+            "None: string comparisons cannot fail.",
+            "Unit; nothing is collected.",
+            "None (void): no return value.",
+            "N/A: not applicable",
+        ] {
+            assert!(absent(value), "{value}");
+        }
+        for value in ["None of the loans remain.", "Unit tests pass.", "Nonempty"] {
+            assert!(!absent(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn violation_respects_allow_na_on_non_metadata_sections() {
+        let rules: Toml = "allow_na = true".parse().unwrap();
+        let section = Section {
+            name: "Field Mapping".into(),
+            required: false,
+            kind: "list".into(),
+            validation: "min_items:1".into(),
+            rules,
+        };
+        assert!(section.violation("N/A").is_none());
+        assert!(section.violation("none").is_none());
+        let mut strict = section;
+        strict.rules = "allow_none = false".parse().unwrap();
+        assert!(strict.violation("N/A").is_some());
+    }
+
+    #[test]
+    fn line_comments_allow_comment_delimiters_and_bare_blocks_keep_bullets() {
+        let s = symbols::scan("fn glob(id: u32) {}", "rust")
+            .unwrap()
+            .remove(0);
+        let raw = "/// Matches paths under `src/**/*.rs` cleanly.\n";
+        let parsed = Comment::read(raw, "rust", None, &s);
+        let output = parsed.render(&s, None, "rust", "", raw).unwrap();
+        assert!(output.contains("`src/**/*.rs`"), "{output}");
+
+        let raw = "/*\n# Title\n* Implements KernelClock.\n*/\n";
+        let file = symbols::scan("package demo", "kotlin").unwrap().remove(0);
+        let schema = Schema {
+            path: String::new(),
+            kind: "file".into(),
+            format: "file_header".into(),
+            sections: vec![],
+            required: vec!["Purpose".into()],
+            sources: vec![],
+            blank_line_between_sections: false,
+        };
+        let parsed = Comment::read(raw, "kotlin", Some(&schema), &file);
+        let output = parsed
+            .render(&file, Some(&schema), "kotlin", "", raw)
+            .unwrap();
+        assert!(output.contains("\n* Implements KernelClock.\n"), "{output}");
+        assert!(output.contains("Purpose: [description]"), "{output}");
+    }
+
+    #[test]
+    fn kdoc_single_line_spacing_and_blank_lines_between_sections() {
+        let s = symbols::scan("class Sample", "kotlin").unwrap().remove(0);
+        let schema = Schema {
+            path: String::new(),
+            kind: "class".into(),
+            format: "kdoc_block".into(),
+            sections: vec![],
+            required: vec!["Purpose".into(), "Responsibilities".into()],
+            sources: vec![],
+            blank_line_between_sections: true,
+        };
+        let raw = "/** A quoted string whose delimiter is explicit. */\n";
+        let parsed = Comment::read(raw, "kotlin", Some(&schema), &s);
+        let output = parsed.render(&s, Some(&schema), "kotlin", "", raw).unwrap();
+        assert!(output.starts_with("/**\n * A quoted string whose delimiter is explicit.\n"));
+        assert!(!output.contains(" *  "), "{output}");
+        assert!(
+            output.contains(
+                "\n *\n * Purpose: [description]\n *\n * Responsibilities: [description]\n"
+            ),
+            "{output}"
+        );
+        let parsed = Comment::read(&output, "kotlin", Some(&schema), &s);
+        assert_eq!(
+            parsed
+                .render(&s, Some(&schema), "kotlin", "", &output)
+                .unwrap(),
+            output
+        );
+    }
+
+    #[test]
+    fn rust_path_prose_in_parameters_is_not_deleted() {
+        let s = symbols::scan("pub fn renew(id: u32) {}", "rust")
+            .unwrap()
+            .remove(0);
+        let raw = "/// Parameters:\n/// - `id`: ID of the loan.\n/// - `Loan::Closed` is rejected for renewals.\n";
+        let parsed = Comment::read(raw, "rust", None, &s);
+        assert!(
+            parsed.audit(&s, None).is_empty(),
+            "{:?}",
+            parsed.audit(&s, None)
+        );
+        assert_eq!(parsed.render(&s, None, "rust", "", raw).unwrap(), raw);
+    }
+
+    #[test]
+    fn kotlin_require_helpers_require_error_documentation() {
+        let raw = "/**\n * Returns: Unit; nothing is collected.\n * Exceptions: None: string comparisons cannot fail.\n */\n";
+        let throwing = symbols::scan("fun validate(n: Int) { require(n > 0) }", "kotlin")
+            .unwrap()
+            .remove(0);
+        assert!(throwing.throws);
+        let issues = Comment::read(raw, "kotlin", None, &throwing).audit(&throwing, None);
+        assert!(
+            issues.iter().any(|(code, _)| *code == "error_drift"),
+            "{issues:?}"
+        );
+        assert!(
+            !issues.iter().any(|(code, _)| *code == "return_drift"),
+            "{issues:?}"
+        );
+        let pure_fn = symbols::scan("fun compare(): Boolean = true", "kotlin")
+            .unwrap()
+            .remove(0);
+        assert!(!pure_fn.throws);
+        let pure_doc = "/**\n * Returns: True when equal.\n * Exceptions: None: string comparisons cannot fail.\n */\n";
+        let issues = Comment::read(pure_doc, "kotlin", None, &pure_fn).audit(&pure_fn, None);
+        assert!(issues.is_empty(), "{issues:?}");
     }
 
     #[test]

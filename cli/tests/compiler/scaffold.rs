@@ -733,11 +733,13 @@ fn disabled_resolver_requires_an_application_question() {
             json!({"kind":"feature","target":"kotlin-sdk","name":"Borrow","feature":"LF-02"}),
         ));
         assert_eq!(
-            plan["next_questions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|q| q["kind"] == "plugin" && q["source"] == "android/build.gradle.kts"),
+            plan["next_questions"].as_array().unwrap().iter().any(|q| {
+                q["kind"] == "plugin"
+                    && q["source"] == "android/build.gradle.kts"
+                    && q["prompt"]
+                        .as_str()
+                        .is_some_and(|p| p.starts_with("Apply "))
+            }),
             pending,
             "{line}"
         );
@@ -859,5 +861,247 @@ fn existing_settings_and_locks_require_classpath_state() {
     }
     let plan = tool_payload(&session.call("hachi_scaffold", args));
     assert_eq!(plan["next_questions"], json!([]));
+    session.finish();
+}
+
+#[test]
+fn settings_locking_requires_unconditional_final_strict_state() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let args = json!({"kind":"repo","target":"kotlin-sdk","name":"Borrow","feature":"LF-02"});
+    let initial = tool_payload(&session.call("hachi_scaffold", args.clone()));
+    let settings = "android/settings.gradle.kts";
+    let script = operation(&initial, settings);
+    for (label, modified) in [
+        (
+            "brace-less if false",
+            script.replace(
+                "    configurations.classpath { resolutionStrategy.activateDependencyLocking() }",
+                "    if (false)\n        configurations.classpath {\n            resolutionStrategy.activateDependencyLocking()\n        }",
+            ),
+        ),
+        (
+            "later deactivate",
+            script.replace(
+                "    dependencyLocking { lockMode.set(LockMode.STRICT) }",
+                "    dependencyLocking { lockMode.set(LockMode.STRICT) }\n    configurations.classpath { resolutionStrategy.deactivateDependencyLocking() }",
+            ),
+        ),
+        (
+            "later lenient",
+            script.replace(
+                "    dependencyLocking { lockMode.set(LockMode.STRICT) }",
+                "    dependencyLocking { lockMode.set(LockMode.STRICT) }\n    dependencyLocking { lockMode.set(LockMode.LENIENT) }",
+            ),
+        ),
+    ] {
+        assert_ne!(modified, script, "{label}");
+        write_file(&repo.join(settings), &modified);
+        let plan = tool_payload(&session.call("hachi_scaffold", args.clone()));
+        assert!(
+            plan["next_questions"].as_array().unwrap().iter().any(|q| {
+                q["source"] == settings
+                    && q["prompt"].as_str().unwrap_or_default().contains("locking")
+            }),
+            "{label} {plan}"
+        );
+    }
+    write_file(&repo.join(settings), script);
+    let plan = tool_payload(&session.call("hachi_scaffold", args));
+    assert!(
+        !plan["next_questions"].as_array().unwrap().iter().any(|q| {
+            q["source"] == settings && q["prompt"].as_str().unwrap_or_default().contains("locking")
+        }),
+        "{plan}"
+    );
+    session.finish();
+}
+
+#[test]
+fn root_build_requires_buildscript_locking_when_resolver_is_applied() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let args = json!({"kind":"repo","target":"kotlin-sdk","name":"Borrow","feature":"LF-02"});
+    let initial = tool_payload(&session.call("hachi_scaffold", args.clone()));
+    let root = "android/build.gradle.kts";
+    let generated = operation(&initial, root);
+    assert!(generated.contains("buildscript {"));
+    let unlocked = "plugins {\n    id(\"samplelib.sdk.resolve\")\n}\n";
+    for content in [
+        unlocked.to_owned(),
+        generated.replace(
+            "resolutionStrategy.activateDependencyLocking()",
+            "resolutionStrategy.deactivateDependencyLocking()",
+        ),
+    ] {
+        write_file(&repo.join(root), &content);
+        let plan = tool_payload(&session.call("hachi_scaffold", args.clone()));
+        assert!(
+            plan["next_questions"].as_array().unwrap().iter().any(|q| {
+                q["source"] == root && q["prompt"].as_str().unwrap_or_default().contains("locking")
+            }),
+            "{content} {plan}"
+        );
+    }
+    write_file(&repo.join(root), generated);
+    let plan = tool_payload(&session.call("hachi_scaffold", args));
+    assert!(
+        !plan["next_questions"].as_array().unwrap().iter().any(|q| {
+            q["source"] == root && q["prompt"].as_str().unwrap_or_default().contains("locking")
+        }),
+        "{plan}"
+    );
+    session.finish();
+}
+
+#[test]
+fn commented_or_disabled_includes_do_not_count_as_workspace_membership() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let args = json!({"kind":"repo","target":"kotlin-sdk","name":"Borrow","feature":"LF-02"});
+    let initial = tool_payload(&session.call("hachi_scaffold", args.clone()));
+    let settings = "android/settings.gradle.kts";
+    let script = operation(&initial, settings);
+    let line = script
+        .lines()
+        .find(|line| line.trim().starts_with("include(\":sdk:"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    for (label, wrapped) in [
+        ("block comment", format!("/*\n{line}\n*/")),
+        ("disabled block", format!("if (false) {{\n    {line}\n}}")),
+        ("disabled statement", format!("if (false)\n    {line}")),
+    ] {
+        let modified = script.replacen(&line, &wrapped, 1);
+        write_file(&repo.join(settings), &modified);
+        let plan = tool_payload(&session.call("hachi_scaffold", args.clone()));
+        let updated = operation(&plan, settings);
+        assert_eq!(updated.matches(&line).count(), 2, "{label} {updated}");
+        assert!(updated.trim_end().ends_with(&line), "{label} {updated}");
+    }
+    session.finish();
+}
+
+#[test]
+fn lockfile_configuration_lists_reject_whitespace() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let args = json!({"kind":"repo","target":"kotlin-sdk","name":"Borrow","feature":"LF-02"});
+    let lock = "android/settings-gradle.lockfile";
+    for invalid in [
+        "empty=other, classpath\n",
+        "empty=classpath, incomingCatalogForLibs0\n",
+        "empty=classpath,\n",
+    ] {
+        write_file(&repo.join(lock), invalid);
+        let plan = tool_payload(&session.call("hachi_scaffold", args.clone()));
+        assert!(
+            plan["next_questions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|q| q["source"] == lock),
+            "{invalid} {plan}"
+        );
+    }
+    write_file(
+        &repo.join(lock),
+        "empty=classpath,incomingCatalogForLibs0\n",
+    );
+    let plan = tool_payload(&session.call("hachi_scaffold", args));
+    assert!(
+        !plan["next_questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["source"] == lock),
+        "{plan}"
+    );
+    session.finish();
+}
+
+#[test]
+fn firewall_plugin_narrows_test_exemptions_and_keeps_android_rules_android_only() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let plan = tool_payload(&session.call(
+        "hachi_scaffold",
+        json!({"kind":"feature","target":"kotlin-sdk","name":"Borrow","feature":"LF-02"}),
+    ));
+    let firewall = operation(&plan, "sdk/SamplelibSdkFirewallPlugin.kt");
+    assert!(!firewall.contains(r#"name.contains("Test")"#), "{firewall}");
+    assert!(firewall.contains("isTest(name, android)"), "{firewall}");
+    assert!(
+        firewall.contains("private fun isTest(configuration: String, android: Boolean): Boolean"),
+        "{firewall}"
+    );
+    assert!(firewall.contains("isTest(name, android)"), "{firewall}");
+    assert!(
+        firewall.contains(
+            "(android && configuration.matches(Regex(\"androidTest(Debug|Release)?(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor|CompileClasspath|RuntimeClasspath)\")))"
+        ),
+        "{firewall}"
+    );
+    assert!(
+        firewall.contains(
+            "(android && configuration.matches(Regex(\"(debug|release)(UnitTest|AndroidTest)(Api|Implementation|CompileOnly|RuntimeOnly|AnnotationProcessor)\")))"
+        ),
+        "{firewall}"
+    );
+    assert!(
+        firewall.contains("isTest(configuration, android)"),
+        "{firewall}"
+    );
+    session.finish();
+}
+
+#[test]
+fn resolver_apply_boolean_expressions_match_gradle_evaluation() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for (line, pending) in [
+        (r#"id("samplelib.sdk.resolve").apply(apply = false)"#, true),
+        (r#"id("samplelib.sdk.resolve").apply(!true)"#, true),
+        (r#"id("samplelib.sdk.resolve").apply(false || true)"#, false),
+        (r#"id("samplelib.sdk.resolve").apply(true && false)"#, true),
+        (r#"id("samplelib.sdk.resolve").apply(!false)"#, false),
+        (r#"id("samplelib.sdk.resolve").apply(apply = true)"#, false),
+        (r#"id("samplelib.sdk.resolve").apply(false || false)"#, true),
+    ] {
+        write_file(
+            &repo.join("android/build.gradle.kts"),
+            &format!("plugins {{\n    {line}\n}}\n"),
+        );
+        let plan = tool_payload(&session.call(
+            "hachi_scaffold",
+            json!({"kind":"feature","target":"kotlin-sdk","name":"Borrow","feature":"LF-02"}),
+        ));
+        let apply_question = plan["next_questions"].as_array().unwrap().iter().any(|q| {
+            q["source"] == "android/build.gradle.kts"
+                && q["prompt"]
+                    .as_str()
+                    .is_some_and(|prompt| prompt.starts_with("Apply "))
+        });
+        assert_eq!(apply_question, pending, "{line} {plan}");
+    }
     session.finish();
 }

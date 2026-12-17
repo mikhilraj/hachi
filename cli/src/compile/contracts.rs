@@ -85,7 +85,7 @@ impl<'a> FeatureScope<'a> {
         &self,
         doc: &ImDocument<String>,
         id: &str,
-        modules: &[ModuleSummary],
+        modules: &[&ModuleSummary],
         plan: &mut ChangePlan,
     ) {
         let text = doc.raw();
@@ -148,6 +148,35 @@ impl<'a> FeatureScope<'a> {
                 }
             }
         }
+        if doc
+            .get("features")
+            .is_some_and(|list| list_marker(list, text))
+        {
+            let scope = if id.is_empty() { "the product" } else { id };
+            plan.issue(
+                "feature_scope",
+                FEATURES,
+                &format!("Confirm feature definitions for {scope}"),
+            );
+        }
+        for module in modules {
+            let relevant = id.is_empty() || module.features.iter().any(|f| f == id);
+            if !relevant {
+                continue;
+            }
+            for feature in &module.features {
+                if !id.is_empty() && feature == id {
+                    continue;
+                }
+                if unanswered(feature) || !known.contains(feature.as_str()) {
+                    plan.issue(
+                        "feature_scope",
+                        PRODUCT,
+                        &format!("Use a declared feature ID for module {}", module.name),
+                    );
+                }
+            }
+        }
         let mut seen = BTreeSet::new();
         for row in &self.rows {
             let id = row.get("id").and_then(Item::as_str).unwrap_or(id);
@@ -198,6 +227,7 @@ impl<'a> FeatureScope<'a> {
         !m.pending_identity
             && !m.invalid_phase
             && !m.invalid_features
+            && !m.invalid_layers
             && matches!(m.phase.as_str(), "" | "1")
             && !(m.target == "rust-backend" && self.deferred_backend.contains(m.name.as_str()))
             && (m.features.is_empty() || m.features.iter().any(|f| self.eligible(f)))
@@ -227,7 +257,7 @@ impl Compiler {
             .transpose()
     }
 
-    fn feature(&mut self, id: &str) -> Result<Bindings> {
+    fn feature(&mut self, id: &str, target_filter: &str) -> Result<Bindings> {
         if !id.is_empty() && unanswered(id) {
             self.plan
                 .issue("feature_scope", FEATURES, "Supply a feature ID");
@@ -235,9 +265,6 @@ impl Compiler {
         }
         let doc = self.feature_lock()?;
         let mut scope = FeatureScope::new(doc.as_ref(), id);
-        if let Some(doc) = &doc {
-            scope.check_decisions(doc, id, &self.graph.scope.modules, &mut self.plan);
-        }
         let app_modules = if scope.owners.values().any(|o| o.contains_key("kotlin-app")) {
             self.optional_metadata(scaffold::APP_MODULES)?
         } else {
@@ -248,14 +275,31 @@ impl Compiler {
             .scope
             .modules
             .iter()
-            .filter(|m| id.is_empty() || m.features.iter().any(|f| f == id))
+            .filter(|m| {
+                (id.is_empty() || m.features.iter().any(|f| f == id))
+                    && (target_filter.is_empty() || m.target == target_filter)
+            })
             .collect();
-        if self.graph.scope.modules.iter().any(|m| m.invalid_features) {
+        if let Some(doc) = &doc {
+            scope.check_decisions(doc, id, &modules, &mut self.plan);
+        }
+        if self.graph.scope.invalid_modules {
+            self.plan.issue(
+                "feature_scope",
+                PRODUCT,
+                "Supply a table module row with a string target",
+            );
+        }
+        if modules.iter().any(|m| m.invalid_features) {
             self.plan.issue(
                 "feature_scope",
                 PRODUCT,
                 "Supply a nonempty list of module feature IDs",
             );
+        }
+        if modules.iter().any(|m| m.invalid_layers) {
+            self.plan
+                .issue("feature_scope", PRODUCT, "Supply valid module layers");
         }
         if modules.iter().any(|m| m.pending_identity) {
             self.plan
@@ -278,7 +322,7 @@ impl Compiler {
             );
         }
         let mut memberships = BTreeMap::<&str, Vec<&ModuleSummary>>::new();
-        for m in modules {
+        for m in &modules {
             for feature in &m.features {
                 if id.is_empty() || feature == id {
                     memberships.entry(feature).or_default().push(m);
@@ -295,6 +339,9 @@ impl Compiler {
                 current.add(target, "binding", PRODUCT, "Declared");
             }
             for (target, owners) in declarations {
+                if !target_filter.is_empty() && target != target_filter {
+                    continue;
+                }
                 let [module] = owners.as_slice() else {
                     self.plan.issue(
                         "conflicting_owners",
@@ -347,6 +394,30 @@ impl Compiler {
                 return Ok(current);
             }
         }
+        if doc.is_some() && id.is_empty() {
+            let mut unknown = BTreeMap::<&str, BTreeSet<&str>>::new();
+            for m in &modules {
+                for feature in &m.features {
+                    if !unanswered(feature) && !scope.owners.contains_key(feature.as_str()) {
+                        unknown
+                            .entry(feature.as_str())
+                            .or_default()
+                            .insert(m.target.as_str());
+                    }
+                }
+            }
+            for (feature, targets) in unknown {
+                for target in targets {
+                    if target_filter.is_empty() || target == target_filter {
+                        self.plan.issue(
+                            "missing_owner",
+                            FEATURES,
+                            &format!("Choose the {target} owner of {feature}"),
+                        );
+                    }
+                }
+            }
+        }
         Ok(Bindings::default())
     }
 
@@ -361,7 +432,7 @@ impl Compiler {
                 "invalid TOML in {source}"
             )));
         }
-        let mut all = self.feature(feature)?;
+        let mut all = self.feature(feature, target)?;
         let feature_targets: BTreeSet<_> = all.0.iter().map(|b| b.target.clone()).collect();
         let graph = self.graph.clone();
         let mut contracts = vec![];
@@ -587,6 +658,9 @@ impl Compiler {
                     )
                 })
             {
+                let root_has_owner = doc.contains_key("owner")
+                    || doc.contains_key("owners")
+                    || doc.contains_key("canonical_owner");
                 let mut edit = doc.into_mut();
                 let table = if edit.contains_key("contract") {
                     edit["contract"].as_table_like_mut()
@@ -594,10 +668,15 @@ impl Compiler {
                     Some(edit.as_table_mut() as &mut dyn toml_edit::TableLike)
                 };
                 if let Some(table) = table {
-                    for (k, v) in [("id", id.as_str()), ("owner", owners.first().unwrap())] {
-                        if !table.contains_key(k) {
-                            table.insert(k, toml_edit::value(v));
-                        }
+                    if !table.contains_key("id") {
+                        table.insert("id", toml_edit::value(id.as_str()));
+                    }
+                    if !root_has_owner
+                        && !table.contains_key("owner")
+                        && !table.contains_key("owners")
+                        && !table.contains_key("canonical_owner")
+                    {
+                        table.insert("owner", toml_edit::value(owners.first().unwrap()));
                     }
                     for (k, role) in [("producers", "producer"), ("consumers", "consumer")] {
                         let names = bindings.names(role);

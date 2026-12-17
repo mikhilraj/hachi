@@ -50,7 +50,7 @@ impl ArchGraph {
             targets: selection.targets.len().saturating_sub(1),
             bindings_ok: true,
             contracts_ok: !self.invalid_contracts,
-            modules_ok: true,
+            modules_ok: !self.scope.invalid_modules,
             ..Default::default()
         };
         let mut modules = BTreeSet::new();
@@ -59,6 +59,7 @@ impl ArchGraph {
                 report.modules_ok &= !row.pending_identity
                     && !row.invalid_phase
                     && !row.invalid_features
+                    && !row.invalid_layers
                     && !row.name.trim().is_empty()
                     && modules.insert((row.target.as_str(), row.name.as_str()));
             }

@@ -388,3 +388,374 @@ fn gradle_and_plugin_headers_use_independent_file_requirements() {
     );
     session.finish();
 }
+
+#[test]
+fn c_raw_strings_and_direct_initializers_do_not_create_or_mutate_declarations() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let raw = "constexpr char sample[] = R\"cpp(// 5\" panel\nint draw(int n);\n)cpp\";\nstatic_assert(sizeof(sample) == 30, \"literal changed\");\nint run(int id);\n";
+    write_file(&repo.join("loan.cpp"), raw);
+    let symbols = inspect(&mut session, "loan.cpp");
+    assert!(
+        symbols
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["name"] != "draw"),
+        "{symbols}"
+    );
+    assert!(
+        symbols
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "run"),
+        "{symbols}"
+    );
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"rust-backend","paths":["loan.cpp"],"action":"repair-preview"}),
+    );
+    let output = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        output.contains("R\"cpp(// 5\" panel\nint draw(int n);\n)cpp\""),
+        "{output}"
+    );
+    assert!(
+        output.contains("static_assert(sizeof(sample) == 30, \"literal changed\");"),
+        "{output}"
+    );
+
+    let direct = "void process() {\n    int count(32);\n}\n";
+    write_file(&repo.join("init.cpp"), direct);
+    let symbols = inspect(&mut session, "init.cpp");
+    assert_eq!(
+        symbols
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["process"]
+    );
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"rust-backend","paths":["init.cpp"],"action":"repair-preview"}),
+    );
+    let output = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(output.contains(direct), "{output}");
+    session.finish();
+}
+
+#[test]
+fn rust_path_prose_and_kotlin_backtick_parameters_survive_docs_repair() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let rust = "/// Parameters:\n/// - `id`: ID of the loan.\n/// - `Loan::Closed` is rejected for renewals.\npub fn renew(id: u32) {}\n";
+    write_file(&repo.join("loans.rs"), rust);
+    let audit = tool_payload(&session.call(
+        "hachi_docs",
+        json!({"target":"rust-backend","paths":["loans.rs"],"action":"audit"}),
+    ));
+    assert!(
+        !audit["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "unknown_parameter"),
+        "{audit}"
+    );
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"rust-backend","paths":["loans.rs"],"action":"repair-preview"}),
+    );
+    let output = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        output.contains("`Loan::Closed` is rejected for renewals."),
+        "{output}"
+    );
+    assert!(!output.contains("/// - `Loan`"), "{output}");
+
+    let kotlin = "/**\n * @param [when] Date to close the loan.\n * @return `Int`\n */\nfun close(`when`: Int) = `when`\n";
+    write_file(&repo.join("close.kt"), kotlin);
+    let symbols = inspect(&mut session, "close.kt");
+    assert_eq!(symbols[0]["parameters"], json!(["when"]), "{symbols}");
+    let audit = tool_payload(&session.call(
+        "hachi_docs",
+        json!({"target":"rust-backend","paths":["close.kt"],"action":"audit"}),
+    ));
+    assert_eq!(audit["findings"], json!([]), "{audit}");
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"rust-backend","paths":["close.kt"],"action":"repair-preview"}),
+    );
+    assert_eq!(plan["operations"][0]["content"], kotlin);
+
+    let tmp = schema_repo(
+        "rust-backend",
+        "rust-backend/comment-structures/modules/_template/application/transformation/mappers/function.toml",
+    );
+    let repo = tmp.path();
+    let file = "backend/crates/loans/application/src/transformation/mappers/items.rs";
+    write_file(&repo.join(file), rust);
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let audit = tool_payload(&session.call(
+        "hachi_docs",
+        json!({"target":"rust-backend","paths":[file],"action":"audit"}),
+    ));
+    assert!(
+        !audit["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "unknown_parameter"),
+        "{audit}"
+    );
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"rust-backend","paths":[file],"action":"repair-preview"}),
+    );
+    let output = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        output.contains("`Loan::Closed` is rejected for renewals."),
+        "{output}"
+    );
+    session.finish();
+}
+
+#[test]
+fn destructured_parameters_and_multiline_type_headers_classify_members() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let tsx = "export function TakeoverButton({ loan, pending, disabled, onTakeOver }: TakeoverButtonProps): ReactElement {\n  return <button />;\n}\n";
+    write_file(&repo.join("TakeoverButton.tsx"), tsx);
+    let symbols = inspect(&mut session, "TakeoverButton.tsx");
+    assert_eq!(symbols[0]["parameters"], json!([]), "{symbols}");
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"rust-backend","paths":["TakeoverButton.tsx"],"action":"repair-preview"}),
+    );
+    let output = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(!output.contains("`}`"), "{output}");
+
+    write_file(
+        &repo.join("pair.rs"),
+        "pub fn pair((a, b): (u8, u8)) -> u8 { a + b }\n",
+    );
+    let symbols = inspect(&mut session, "pair.rs");
+    assert_eq!(symbols[0]["parameters"], json!([]), "{symbols}");
+
+    let kotlin = "class DataStorePrefs @Inject constructor(\n    private val store: DataStore,\n) : PrefsRepo {\n    override suspend fun setTheme(mode: String) {}\n}\nclass Multi :\n    RepoA,\n    RepoB {\n    override fun run() {}\n}\nclass Loan(val id: String) : Predicate<String>,\n    Runnable {\n    override fun test(input: String): Boolean = true\n}\n";
+    write_file(&repo.join("Store.kt"), kotlin);
+    let symbols = inspect(&mut session, "Store.kt");
+    for name in ["setTheme", "run", "test"] {
+        let symbol = symbols
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in {symbols}"));
+        assert_eq!(symbol["kind"], "method", "{name} {symbols}");
+    }
+    let rust = "pub trait LoanRepo<T>\nwhere\n    T: Send + Sync,\n{\n    fn save(&self, item: T) -> Result<(), Error>;\n}\n";
+    write_file(&repo.join("repo.rs"), rust);
+    let symbols = inspect(&mut session, "repo.rs");
+    assert_eq!(symbols[1]["name"], "save");
+    assert_eq!(symbols[1]["kind"], "method", "{symbols}");
+    let swift = "public protocol Store<T>\nwhere T: Sendable {\n    func save(_ item: T) async throws -> Bool\n}\n";
+    write_file(&repo.join("store.swift"), swift);
+    let symbols = inspect(&mut session, "store.swift");
+    assert_eq!(symbols[1]["name"], "save");
+    assert_eq!(symbols[1]["kind"], "method", "{symbols}");
+    session.finish();
+}
+
+#[test]
+fn allow_na_absent_explanations_and_kdoc_formatting_follow_schema() {
+    let tmp = schema_repo(
+        "kotlin-app",
+        "kotlin-app/comment-structures/composition_root/file.toml",
+    );
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let clock = "android/core/preferences/src/main/kotlin/example/JvmClock.kt";
+    write_file(
+        &repo.join(clock),
+        "/*\n# JvmClock\nPurpose: A technical clock adapter.\nImplements: KernelClock.\nThreading: Any thread.\n## Field Mapping: N/A\n## Architecture Layer: Composition Root (example)\n## Bounded Context: core\n## Team: Library Team\n*/\npackage example\n",
+    );
+    let audit = tool_payload(&session.call(
+        "hachi_docs",
+        json!({"target":"kotlin-app","paths":[clock],"symbol_kind":"file","action":"audit"}),
+    ));
+    assert!(
+        !audit["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "invalid_section"
+                && f["detail"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("Field Mapping")),
+        "{audit}"
+    );
+
+    let tmp = schema_repo(
+        "kotlin-sdk",
+        "kotlin-sdk/comment-structures/composition_root/class.toml",
+    );
+    let repo = tmp.path();
+    let plugin = "android/sdk/accession/domain/src/main/kotlin/example/Helper.kt";
+    write_file(
+        &repo.join(plugin),
+        "/** A quoted string whose delimiter is explicit. */\ninternal class Helper\n",
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"kotlin-sdk","paths":[plugin],"symbol_kind":"class","action":"repair-preview"}),
+    );
+    let output = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        output.starts_with("/**\n * A quoted string whose delimiter is explicit.\n"),
+        "{output}"
+    );
+    assert!(!output.contains(" *  "), "{output}");
+    assert!(
+        output
+            .contains("\n *\n * Purpose: [description]\n *\n * Responsibilities: [description]\n"),
+        "{output}"
+    );
+    session.finish();
+}
+
+#[test]
+fn baseline_profile_files_require_only_a_title() {
+    let tmp = schema_repo(
+        "kotlin-app",
+        "kotlin-app/comment-structures/composition_root/file.toml",
+    );
+    let repo = tmp.path();
+    let path = "android/baselineprofile/src/main/kotlin/example/StartupBenchmark.kt";
+    let content = "/*\n# StartupBenchmark\n*/\npackage example\n";
+    write_file(&repo.join(path), content);
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let audit = tool_payload(&session.call(
+        "hachi_docs",
+        json!({"target":"kotlin-app","paths":[path],"symbol_kind":"file","action":"audit"}),
+    ));
+    assert_eq!(audit["findings"], json!([]), "{audit}");
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"kotlin-app","paths":[path],"symbol_kind":"file","action":"repair-preview"}),
+    );
+    let output = plan["operations"][0]["content"].as_str().unwrap();
+    assert_eq!(output, content);
+    assert!(!output.contains("Created_on"));
+    session.finish();
+}
+
+#[test]
+fn kotlin_error_helpers_and_absent_sections_clear_drift() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let file = "helpers.kt";
+    let source = "/**\n * Returns: Unit; nothing is collected.\n * Exceptions: IllegalArgumentException for an invalid value.\n */\ninternal fun validate(n: Int) {\n    require(n > 0)\n}\n/**\n * Returns: True when equal.\n * Exceptions: None: string comparisons cannot fail.\n */\ninternal fun same(a: String, b: String): Boolean = a == b\n";
+    write_file(&repo.join(file), source);
+    let symbols = inspect(&mut session, file);
+    assert_eq!(symbols[0]["throws"], true, "{symbols}");
+    assert_eq!(symbols[1]["throws"], false, "{symbols}");
+    let audit = tool_payload(&session.call(
+        "hachi_docs",
+        json!({"target":"rust-backend","paths":[file],"action":"audit"}),
+    ));
+    assert!(
+        !audit["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| matches!(f["code"].as_str(), Some("return_drift" | "error_drift"))),
+        "{audit}"
+    );
+    session.finish();
+}
+
+#[test]
+fn line_comment_globs_and_bare_block_bullets_survive_repair() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let glob = "/// Matches paths under `src/**/*.rs` cleanly.\npub fn glob(id: u32) {}\n";
+    write_file(&repo.join("glob.rs"), glob);
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"rust-backend","paths":["glob.rs"],"action":"repair-preview"}),
+    );
+    let output = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(
+        output.starts_with("/// Matches paths under `src/**/*.rs` cleanly.\n"),
+        "{output}"
+    );
+    assert!(output.contains("`id`"), "{output}");
+
+    let tmp = schema_repo(
+        "kotlin-sdk",
+        "kotlin-sdk/comment-structures/composition_root/file.toml",
+    );
+    let repo = tmp.path();
+    let file = "android/build-logic/convention/src/main/kotlin/sdk/SamplelibSdkJvmPlugin.kt";
+    let header = "/*\n# SamplelibSdkJvmPlugin\nPurpose: Builds the plugin. * Implements KernelClock.\n* Implements KernelClock.\n## Architecture Layer: Composition Root\n## Bounded Context: sdk (convention)\n## Gradle Project: :build-logic:convention\n## Team: Library Team\nCreated_on: 22nd-Oct-2026\nCreated_by: Library Team\nUpdated_on: N/A\nUpdated_by: N/A\nReviewed_by: Tech Lead\nReview_date: N/A\nDomain_expert: Product Owner\nRelated_tickets: N/A\n*/\npackage sdk\n";
+    write_file(&repo.join(file), header);
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let plan = preview(
+        &mut session,
+        repo,
+        "hachi_docs",
+        json!({"target":"kotlin-sdk","paths":[file],"symbol_kind":"file","action":"repair-preview"}),
+    );
+    let output = plan["operations"][0]["content"].as_str().unwrap();
+    assert!(output.contains("\n* Implements KernelClock.\n"), "{output}");
+    session.finish();
+}
