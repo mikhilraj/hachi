@@ -5,12 +5,9 @@
 category = "composition_root"
 layer = "composition_root"
 description = """
-The `platform/` technical adapters the composition root owns: `JvmClock` (the kernel `Clock` over
-`System.currentTimeMillis()`), `LogcatLogger` (the debug `Logger`, the app's only `android.util.Log`
-call site) and `SdkForwardingLogger` (the release `Logger`, which forwards every `AppLogField` under
-its kernel `LogField` key and its `text` through `Diagnostics.log`, with no mapping table). They are
-the only classes in the app that implement a kernel or app port directly, and each is one expression
-per member: no policy, no buffering, no filtering.
+JvmClock implements the kernel clock. LogcatLogger owns android.util.Log. The release
+SdkForwardingLogger sends ordinary records to Diagnostics.log. During failed startup the
+SDK drops diagnostics, so only SDK_STARTUP_FAILED and its registry code go to LogcatLogger.
 """
 kotlin_type = "class"
 file_pattern = "JvmClock.kt, LogcatLogger.kt, SdkForwardingLogger.kt"
@@ -57,6 +54,7 @@ internal class LogcatLogger : Logger {
 
 internal class SdkForwardingLogger(
     private val diagnostics: Diagnostics,
+    private val startupLog: LogcatLogger,
 ) : Logger {
     override fun warn(event: LogEvents, vararg fields: AppLogField) {
         diagnostics.log(
@@ -70,15 +68,8 @@ internal class SdkForwardingLogger(
 }
 """
 notes = """
-One file per adapter. The forwarding logger's `[documentation]` section `Field Mapping` states the
-rule
-and stops: every field reaches `Diagnostics.log` under `AppLogField.key` with its `text`, so the
-adapter
-holds no map and a new field needs no change here. The Logcat logger's message is a developer
-diagnostic
-in a debug build, so it may concatenate the field key and text; the release path never does, because
-the
-SDK owns redaction.
+One file per adapter. Ordinary records use each field's own key and text. The release startup
+fallback accepts only the registry error code and never forwards a message or user data.
 """
 
 # ============================================================
@@ -103,19 +94,19 @@ choice in one place.
 [properties]
 visibility = "private"
 mutability = "val"
-diagnostics = "private val diagnostics: Diagnostics - the SDK surface the release logger forwards through; the only dependency"
+diagnostics = "private val diagnostics: Diagnostics - the SDK surface the release logger forwards through; startupLog is the code-only fallback"
 tag = "private const val TAG: String = \"{project}_app\" - the Logcat tag, a derived identifier, no product prose"
 notes = """
 The adapters hold no state beyond their dependency. The clock has no field at all; the Logcat logger
 has
-only the tag constant; the forwarder has the diagnostics surface.
+only the tag constant; the forwarder has the diagnostics surface and the startup fallback.
 """
 
 # ============================================================
 # METHODS
 # ============================================================
 [methods]
-constructor = "class JvmClock(); class LogcatLogger(); class SdkForwardingLogger(private val diagnostics: Diagnostics)"
+constructor = "class JvmClock(); class LogcatLogger(); class SdkForwardingLogger(private val diagnostics: Diagnostics, private val startupLog: LogcatLogger)"
 
 [[methods.common]]
 name = "now"
@@ -148,8 +139,7 @@ description = "Logcat: Log.e; forwarder: Diagnostics.log at ERROR"
 style = "constructed by :app/di/AppModule"
 notes = """
 `JvmClock` takes nothing, `LogcatLogger` takes nothing, `SdkForwardingLogger` takes the
-`Diagnostics`
-surface. `AppModule` chooses between the two loggers by `BuildConfig.DEBUG`; a test constructs
+`Diagnostics` surface and the code-only LogcatLogger fallback. `AppModule` chooses between the two loggers by `BuildConfig.DEBUG`; a test constructs
 `RecordingLogger` instead.
 """
 
@@ -368,10 +358,8 @@ internal class LogcatLogger : Logger {
 // android/app/src/main/kotlin/{project_package_path}/app/platform/SdkForwardingLogger.kt
 /*
 # Sdk Forwarding Logger
-The release logger. Every field is forwarded under its own kernel LogField key with its text through
-Diagnostics.log, so the SDK's redaction and its consent-gated batch are the only path a release log
-line
-takes. It holds no mapping table, because the key is the field's own `key`.
+The release logger forwards typed fields to Diagnostics.log. A startup failure uses the
+code-only LogcatLogger fallback because the SDK cannot accept a log until Ready.
 
 ## Provides
 - `SdkForwardingLogger`: Logger, implemented over Diagnostics.log
@@ -405,7 +393,7 @@ import {project_package}.sdk.lending.api.surface.Diagnostics
  * `(key, text)` pair by reading the field's own `key` and `text`, so a new field added to the
  * sealed set needs no edit here and no key is ever spelled in the app. The SDK's `Diagnostics.log`
  * redacts the pair, queues it in the consent-gated telemetry batch and writes it to the SDK log;
- * the app keeps no buffer of its own. `debug` is a no-op in release because debug logs are
+ * startup failures instead use LogcatLogger with only the registry code. `debug` is a no-op in release because debug logs are
  * Logcat-only (`logging.toml`).
  *
  * Implements: `Logger` from `core.common.logging`. Adds the SDK forward for info and above.
@@ -428,6 +416,7 @@ import {project_package}.sdk.lending.api.surface.Diagnostics
  */
 internal class SdkForwardingLogger(
     private val diagnostics: Diagnostics,
+    private val startupLog: LogcatLogger,
 ) : Logger {
     override fun debug(
         event: LogEvents,
@@ -454,6 +443,12 @@ internal class SdkForwardingLogger(
         event: LogEvents,
         vararg fields: AppLogField,
     ) {
+        if (event == LogEvents.SDK_STARTUP_FAILED) {
+            // Diagnostics drops calls outside Ready. Only the registry code may reach Logcat.
+            val code = fields.filterIsInstance<AppLogField.ErrorCodeField>().firstOrNull()
+            if (code == null) startupLog.error(event) else startupLog.error(event, code)
+            return
+        }
         forward(LogLevel.ERROR, event, fields)
     }
 

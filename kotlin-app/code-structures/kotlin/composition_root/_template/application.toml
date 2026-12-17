@@ -5,14 +5,12 @@
 category = "composition_root"
 layer = "composition_root"
 description = """
-The `Application` class: `@HiltAndroidApp` and the SDK's one initialisation call. `onCreate` calls
-`{Project}Sdk.initialize(this, SdkConfig(...))` and logs a synchronous `initialize` failure as a
-start-up failure; the shell's state holder logs the first `Ready` or `Failed` state. It does nothing
-else: no repository, no surface call, no preferences read, no notification channel, no background
-thread and no coroutine. It owns initialization, one of the four production wiring roles (§3.3).
+The Hilt Application subscribes SdkStartup before the single synchronous SDK initialization.
+The process owns the replay-zero update subscription and the first terminal diagnostic. No
+preferences, notifications or business operations are started here.
 """
 kotlin_type = "class (Application)"
-file_pattern = "{Project}Application.kt"
+file_pattern = "{Project}Application.kt, SdkStartup.kt"
 source_set = "main"
 
 # ============================================================
@@ -43,31 +41,21 @@ body = """
 public class {Project}Application : Application() {
 
     @Inject
-    internal lateinit var logger: Logger
+    internal lateinit var startup: SdkStartup
 
     override fun onCreate() {
         super.onCreate()
+        startup.observe()
         when (val result = {Project}Sdk.initialize(this, sdkConfig())) {
-            is Outcome.Ok -> logger.info(
-                LogEvents.SDK_STARTUP,
-                AppLogField.AppPackageField,
-            )
-            is Outcome.Err -> logger.error(
-                LogEvents.SDK_STARTUP_FAILED,
-                AppLogField.ErrorCodeField(result.error.code),
-            )
+            is Outcome.Ok -> startup.initialized()
+            is Outcome.Err -> startup.failed(result.error)
         }
     }
 }
 """
 notes = """
-The class extends `Application`, never a framework subclass with a lifecycle of its own.
-`@HiltAndroidApp` is the only class annotation; `@Inject lateinit var logger` is the one field,
-because
-Hilt injects an `Application` before `onCreate` and a constructor injection is impossible for a
-framework-instantiated class. `onCreate` calls `initialize` synchronously (the SDK requires
-`Application.onCreate`) and starts nothing else: the shell's state holder owns the one observer of
-`state`, and every other piece of work is opened by a screen or by the SDK's own bootstrap.
+Hilt injects SdkStartup during super.onCreate(). Only the Application starts its process observers.
+The observers subscribe before initialize, so no replay-zero event depends on a shell being mounted.
 """
 
 # ============================================================
@@ -76,7 +64,7 @@ framework-instantiated class. `onCreate` calls `initialize` synchronously (the S
 [annotations]
 standard = ["@HiltAndroidApp"]
 compose = []
-hilt = ["@HiltAndroidApp", "@Inject on the logger field"]
+hilt = ["@HiltAndroidApp", "@Inject on the startup field"]
 serialization = []
 opt_in = []
 notes = """
@@ -92,7 +80,7 @@ framework constructs the Application.
 [properties]
 visibility = "internal"
 mutability = "lateinit var"
-logger = "internal lateinit var logger: Logger - the only injected field; used in onCreate before any screen exists"
+startup = "internal lateinit var startup: SdkStartup - injected once by Hilt"
 notes = """
 The Application holds no other state. A property that a screen needs belongs to a ViewModel; a
 process-wide cache is a smell the SDK's store already covers. The field is `internal` so it is not
@@ -110,7 +98,7 @@ constructor = "framework constructor, no arguments"
 name = "onCreate"
 visibility = "public override"
 signature = "override fun onCreate()"
-description = "Initialises the SDK and logs a synchronous failure; starts no coroutine"
+description = "Subscribes SdkStartup, initializes the SDK and reports synchronous failures"
 
 [[methods.common]]
 name = "sdkConfig"
@@ -123,11 +111,10 @@ description = "Builds the config from BuildConfig (debug and nonMinifiedRelease 
 # ============================================================
 [dependency_injection]
 style = "field injection (the framework constructs the Application)"
-injected = ["Logger: the one injected field, so a start-up failure is logged before any screen exists"]
+injected = ["SdkStartup: subscribes to the SDK and records startup exactly once"]
 notes = """
-The Application injects nothing else. `SdkModule` provides the surfaces to screens; reading one here
-would initialise a surface before the app has a user. The logger is the exception because a start-up
-failure must be visible.
+The injected singleton observes events and state without calling business operations. Its dispatcher
+is the qualified main dispatcher from AppModule.
 """
 
 # ============================================================
@@ -138,6 +125,14 @@ stdlib = []
 compose = []
 first_party = [
     "{project_package}.app.BuildConfig",
+    "{project_package}.app.ui.SdkStartup",
+    "{project_package}.core.common.dispatchers.Dispatcher",
+    "{project_package}.core.common.dispatchers.{Project}Dispatchers",
+    "{project_package}.core.ui.components.UpdateRequirement",
+    "{project_package}.sdk.lending.api.models.AgentEvent",
+    "{project_package}.sdk.lending.api.surface.Circulation",
+    "{project_package}.sdk.shared.common.api.errors.SdkError",
+    "{project_package}.sdk.shared.common.api.models.SdkState",
     "{project_package}.core.common.logging.AppLogField",
     "{project_package}.core.common.logging.LogEvents",
     "{project_package}.core.common.logging.Logger",
@@ -187,13 +182,12 @@ sections = [
 ]
 notes = """
 `_cross_target` `observability-correlation` has no version field, so no version is logged. The
-application logs only the synchronous `SDK_STARTUP` or `SDK_STARTUP_FAILED` event; the shell's state
-holder logs `SDK_CORE_READY` on the first `Ready` and a `Failed` state's `error_code`, and About reads
-both version values from the SDK.
+process observer records SDK_STARTUP on accepted initialization and one terminal outcome,
+SDK_CORE_READY or SDK_STARTUP_FAILED with the registry code. About owns version display.
 
 `SDK Initialisation` and `Process Start-up` are the two sections §4.5 requires of the `application`
 role. The KDoc names what a synchronous `Err` means (it is not the asynchronous `Failed` state),
-that a second call is never made and that the application starts no coroutine. The stakeholder block
+that a second call is never made and that SdkStartup owns process subscriptions. The stakeholder block
 closes the file header.
 """
 
@@ -205,10 +199,7 @@ output_example = """
 // android/app/src/main/kotlin/{project_package_path}/app/{Project}Application.kt
 /*
 # {Project} Application
-The process entry point. It installs Hilt and initialises the SDK in onCreate as the SDK requires,
-and it logs a synchronous initialisation failure. It starts no work of its own: no coroutine, no
-surface call, no preferences read, no notification channel and no background job; the shell's state
-holder logs the first Ready or Failed state and About reads the version values from the SDK.
+The process entry point installs the SDK observers and initializes the SDK once in onCreate.
 
 ## Provides
 - `{Project}Application`: the Hilt root and the one SDK initialisation call
@@ -231,9 +222,7 @@ package {project_package}.app
 import android.app.Application
 import dagger.hilt.android.HiltAndroidApp
 import {project_package}.app.BuildConfig
-import {project_package}.core.common.logging.AppLogField
-import {project_package}.core.common.logging.LogEvents
-import {project_package}.core.common.logging.Logger
+import {project_package}.app.ui.SdkStartup
 import {project_package}.sdk.{Project}Sdk
 import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
 import {project_package}.sdk.kernel.models.types.results.Outcome
@@ -250,9 +239,7 @@ import javax.inject.Inject
  * The call is synchronous and returns before the native library has loaded; a synchronous `Err` is
  * a config failure (a start-up failure the logger records and the shell cannot recover from), while
  * the asynchronous outcome arrives on the injected `StateFlow<SdkState>` the shell's state holder
- * observes. The application logs the start-up event the SDK reports and starts no coroutine; the
- * state holder logs the first `Ready` or `Failed` and the application creates no notification
- * channel, because the SDK posts every notification (D34).
+ * observes. SdkStartup records the first terminal result across shell recreation.
  *
  * SDK Initialisation: `{Project}Sdk.initialize(this, SdkConfig(...))` runs the SDK's four
  * synchronous phases and launches its three asynchronous ones. A returned `Outcome.Err` is logged
@@ -260,13 +247,8 @@ import javax.inject.Inject
  * `SdkConfig` is built from `BuildConfig` and the catalog's environment with every required field,
  * so the app writes no URL, key or vendor name here.
  *
- * Process Start-up: Hilt injects the logger before `onCreate`; the SDK is initialised next and
- * nothing else starts with the process. The shell's state holder waits for the first terminal
- * `SdkState`, and the first screen opens the first surface call; a notification tap arrives through
- * `MainActivity`'s intent.
- *
- * Threading: main thread. `initialize` never blocks on the core, and the application starts no
- * collector, so it names no dispatcher.
+ * Process Start-up: subscribe on the injected main dispatcher before initialization.
+ * The process retains mandatory updates even while no Activity exists.
  *
  * Created_on: 23rd-Oct-2026
  * Created_by: Rusty
@@ -279,23 +261,16 @@ import javax.inject.Inject
  */
 @HiltAndroidApp
 public class {Project}Application : Application() {
-    /** The one injected field: a start-up failure must be logged before any screen exists. */
+    /** The process owns the update subscription and first startup diagnostic. */
     @Inject
-    internal lateinit var logger: Logger
+    internal lateinit var startup: SdkStartup
 
     override fun onCreate() {
         super.onCreate()
+        startup.observe()
         when (val result = {Project}Sdk.initialize(this, sdkConfig())) {
-            is Outcome.Ok ->
-                logger.info(
-                    LogEvents.SDK_STARTUP,
-                    AppLogField.AppPackageField,
-                )
-            is Outcome.Err ->
-                logger.error(
-                    LogEvents.SDK_STARTUP_FAILED,
-                    AppLogField.ErrorCodeField(result.error.code),
-                )
+            is Outcome.Ok -> startup.initialized()
+            is Outcome.Err -> startup.failed(result.error)
         }
     }
 
@@ -325,5 +300,77 @@ public class {Project}Application : Application() {
                 },
             logcat = BuildConfig.DEBUG,
         )
+}
+
+// android/app/src/main/kotlin/{project_package_path}/app/ui/SdkStartup.kt
+/*
+# SDK startup
+Observe process-wide compatibility events before the first Activity exists.
+*/
+package {project_package}.app.ui
+
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import {project_package}.core.common.dispatchers.Dispatcher
+import {project_package}.core.common.dispatchers.{Project}Dispatchers
+import {project_package}.core.common.logging.AppLogField
+import {project_package}.core.common.logging.LogEvents
+import {project_package}.core.common.logging.Logger
+import {project_package}.core.ui.components.UpdateRequirement
+import {project_package}.sdk.lending.api.models.AgentEvent
+import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.sdk.shared.common.api.errors.SdkError
+import {project_package}.sdk.shared.common.api.models.SdkState
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/** One instance per Application. A synchronous failure can also arrive on the state flow. */
+@Singleton
+internal class SdkStartup @Inject constructor(
+    private val agent: Circulation,
+    private val state: StateFlow<SdkState>,
+    private val updates: UpdateRequirement,
+    private val logger: Logger,
+    @Dispatcher({Project}Dispatchers.MAIN) private val main: CoroutineDispatcher,
+) {
+    private val terminalLogged = AtomicBoolean()
+
+    /** Called once in Application.onCreate. Tests cancel the returned job at teardown. */
+    fun observe(): Job {
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + main)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            agent.events.collect { event ->
+                if (event is AgentEvent.UpdateRequired) updates.requireUpdate(event.minAppVersion)
+            }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val first = state.first { it is SdkState.Ready || it is SdkState.Failed }
+            if (first is SdkState.Failed) {
+                failed(first.error)
+            } else if (terminalLogged.compareAndSet(false, true)) {
+                logger.info(LogEvents.SDK_CORE_READY)
+            }
+        }
+        return job
+    }
+
+    fun initialized() {
+        logger.info(LogEvents.SDK_STARTUP, AppLogField.AppPackageField)
+    }
+
+    fun failed(error: SdkError) {
+        updates.handle(error)
+        if (terminalLogged.compareAndSet(false, true)) {
+            logger.error(LogEvents.SDK_STARTUP_FAILED, AppLogField.ErrorCodeField(error.code))
+        }
+    }
 }
 """

@@ -1316,7 +1316,6 @@ import {project_package}.app.ui.{Project}AppState
 import {project_package}.app.ui.rememberAppState
 import {project_package}.app.ui.{Project}AppGate
 import {project_package}.core.ui.components.UpdateRequirement
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import {project_package}.core.preferences.contracts.PreferencesRepository
 import {project_package}.core.preferences.contracts.TopLevelDestination
@@ -1328,6 +1327,18 @@ import {project_package}.sdk.members.api.surface.Account
 import {project_package}.sdk.shared.common.api.models.SdkState
 import {project_package}.sdk.testing.surfaces.FakeAccount
 import org.junit.Before
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.test.runTest
+import {project_package}.app.ui.SdkStartup
+import {project_package}.feature.enrolment.presentation.navigation.EnrolmentKey
+import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
+import {project_package}.sdk.kernel.models.types.identifiers.LoanId
+import {project_package}.sdk.kernel.models.types.identifiers.RunId
+import {project_package}.sdk.lending.api.models.AgentEvent
+import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.sdk.shared.common.api.errors.SdkError
+import {project_package}.sdk.testing.surfaces.FakeCirculation
+import org.junit.After
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -1364,7 +1375,15 @@ internal class ColdStartRoutingTest {
     @Inject
     lateinit var updates: UpdateRequirement
 
-    private val generation = mutableStateOf(0)
+    @Inject
+    internal lateinit var startup: SdkStartup
+
+    @Inject
+    lateinit var agent: Circulation
+
+    private lateinit var observer: Job
+    private val mounted = mutableStateOf(true)
+    private val id = "00000000-0000-4000-8000-000000000010"
 
     // The shell state the composition builds; the test reads the back stack it owns.
     private var shellState: {Project}AppState? = null
@@ -1372,20 +1391,56 @@ internal class ColdStartRoutingTest {
     @Before
     fun setUp() {
         hiltRule.inject()
+        observer = startup.observe()
         composeRule.setContent {
-            key(generation.value) { shellState = rememberAppState() }
+            shellState = if (mounted.value) rememberAppState() else null
         }
     }
 
+    @After
+    fun tearDown() {
+        observer.cancel()
+    }
+
     @Test
-    fun `given a mandatory update when the shell is recreated then access stays blocked`() {
-        updates.requireUpdate("3")
+    fun `given a mandatory update between shells then the next shell stays blocked`() = runTest {
+        composeRule.runOnIdle { mounted.value = false }
         composeRule.waitForIdle()
-        val required = {Project}AppGate.UpdateRequired("3")
-        assertEquals(required, shellState?.gate)
-        composeRule.runOnIdle { generation.value++ }
+        assertNull(shellState)
+        (agent as FakeCirculation).emit(AgentEvent.UpdateRequired("3", CorrelationId(id)))
         composeRule.waitForIdle()
-        assertEquals(required, shellState?.gate)
+        assertEquals("3", updates.minAppVersion.value)
+        composeRule.runOnIdle { mounted.value = true }
+        composeRule.waitForIdle()
+        assertEquals({Project}AppGate.UpdateRequired("3"), shellState?.gate)
+    }
+
+    @Test
+    fun `given a compatibility refusal during run routing then the intent stays pending`() {
+        (agent as FakeCirculation).failNextWith(SdkError.CoreIncompatible)
+        composeRule.runOnIdle {
+            intentRouting.handle(Intent(Intent.ACTION_MAIN).putExtra(NotificationExtras.EXTRA_RUN_ID, id))
+        }
+        composeRule.waitForIdle()
+        assertEquals({Project}AppGate.UpdateRequired(""), shellState?.gate)
+        assertEquals(IntentDestination.Run(RunId(id)), intentRouting.pending.value)
+        assertEquals(TopLevelDestination.NOTICES, storedTab())
+    }
+
+    @Test
+    fun `given revoked enrolment then a previous callback cannot navigate the new stack`() = runTest {
+        val previous = composeRule.runOnIdle { checkNotNull(shellState) }
+        composeRule.runOnIdle { previous.navigateToLoan(LoanId(id)) }
+        preferences.setEnrolmentCompleted(false)
+        composeRule.waitForIdle()
+        composeRule.runOnIdle {
+            previous.navigateToLoan(LoanId(id))
+            previous.onTopLevelSelected(TopLevelDestination.LOANS)
+            checkNotNull(shellState).navigateToLoan(LoanId(id))
+        }
+        composeRule.waitForIdle()
+        assertEquals(listOf(EnrolmentKey), shellState?.backStack?.toList())
+        assertEquals(TopLevelDestination.NOTICES, storedTab())
     }
 
     @Test
@@ -1762,6 +1817,153 @@ internal class AppStateReentryTest {
         const val LOAN: String = "00000000-0000-4000-8000-000000000010"
     }
 }
+
+// android/app/src/test/kotlin/{project_package_path}/app/ui/ShellBoundaryTest.kt
+/*
+# Shell boundary tests
+*/
+package {project_package}.app.ui
+
+import android.app.Application
+import android.content.ContextWrapper
+import android.content.Intent
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
+import {project_package}.app.platform.LogcatLogger
+import {project_package}.app.platform.SdkForwardingLogger
+import {project_package}.core.common.logging.AppLogField
+import {project_package}.core.common.logging.LogEvents
+import {project_package}.core.testing.fakes.RecordingLogger
+import {project_package}.core.ui.components.UpdateRequirement
+import {project_package}.sdk.kernel.models.types.enums.PermissionKind
+import {project_package}.sdk.kernel.models.types.identifiers.RecordingId
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.shared.common.api.errors.SdkError
+import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
+import {project_package}.sdk.lending.api.models.AgentEvent
+import {project_package}.sdk.shared.common.api.models.SdkResult
+import {project_package}.sdk.shared.common.api.models.SdkState
+import {project_package}.sdk.testing.surfaces.FakeAccess
+import {project_package}.sdk.testing.surfaces.FakeCirculation
+import {project_package}.sdk.testing.surfaces.FakeDiagnostics
+import {project_package}.sdk.testing.surfaces.FakeNotices
+import {project_package}.sdk.testing.surfaces.FakeReceipts
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+internal class ShellBoundaryTest {
+    @Test
+    fun `given no browser then the update action reports failure`() {
+        val context = object : ContextWrapper(org.robolectric.RuntimeEnvironment.getApplication()) {
+            override fun startActivity(intent: Intent) {
+                throw android.content.ActivityNotFoundException()
+            }
+        }
+        assertFalse(openStoreListing(context))
+    }
+
+    @Test
+    fun `given failed startup then release diagnostics contain only the event and registry code`() {
+        org.robolectric.shadows.ShadowLog.clear()
+        val logger = SdkForwardingLogger(FakeDiagnostics(), LogcatLogger())
+        val code = AppLogField.ErrorCodeField(SdkError.CoreIncompatible.code)
+        logger.error(LogEvents.SDK_STARTUP_FAILED, AppLogField.AppPackageField, code)
+        val record = org.robolectric.shadows.ShadowLog.getLogsForTag("{project}_app").single()
+        assertEquals(LogEvents.SDK_STARTUP_FAILED.wireName + " " + code.key.name + "=" + code.text, record.msg)
+    }
+
+    @Test
+    fun `given a process without a mounted shell then updates survive and Ready logs once`() = runTest {
+        val logger = RecordingLogger()
+        val agent = FakeCirculation()
+        val state = MutableStateFlow<SdkState>(SdkState.Ready)
+        val updates = UpdateRequirement()
+        val startup = SdkStartup(agent, state, updates, logger, StandardTestDispatcher(testScheduler))
+        val observer = startup.observe()
+        try {
+            val id = CorrelationId("00000000-0000-4000-8000-000000000010")
+            agent.emit(AgentEvent.UpdateRequired("3", id))
+            testScheduler.runCurrent()
+            state.value = SdkState.Starting
+            testScheduler.runCurrent()
+            state.value = SdkState.Ready
+            testScheduler.runCurrent()
+            assertEquals("3", updates.minAppVersion.value)
+            assertEquals(LogEvents.SDK_CORE_READY, logger.entries().single().event)
+        } finally {
+            observer.cancel()
+        }
+    }
+
+    @Test
+    fun `given synchronous and asynchronous failure then startup logs once`() = runTest {
+        val logger = RecordingLogger()
+        val state = MutableStateFlow<SdkState>(SdkState.Starting)
+        val startup = SdkStartup(FakeCirculation(), state, UpdateRequirement(), logger,
+            StandardTestDispatcher(testScheduler))
+        val observer = startup.observe()
+        try {
+            startup.failed(SdkError.CoreIncompatible)
+            state.value = SdkState.Failed(SdkError.CoreIncompatible)
+            testScheduler.runCurrent()
+            assertEquals(LogEvents.SDK_STARTUP_FAILED, logger.entries().single().event)
+        } finally {
+            observer.cancel()
+        }
+    }
+
+    @Test
+    fun `given settings scripts then errors are consumed before constructing an intent`() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val access = FakeAccess()
+        fun request() = access.settingsIntent(context, PermissionKind.MICROPHONE)
+        assertEquals(Outcome.Err(SdkError.NotInitialised), request())
+        access.scriptSettingsIntent()
+        access.failNextWith(SdkError.ShutDown)
+        assertEquals(Outcome.Err(SdkError.ShutDown), request())
+        assertTrue(request() is Outcome.Ok)
+        assertEquals(Outcome.Err(SdkError.NotInitialised), request())
+        assertEquals(List(4) { PermissionKind.MICROPHONE }, access.settingsCalls)
+    }
+
+    @Test
+    fun `given replacement recordings then stale and opposite kind stops leave both active`() = runTest {
+        val notes = FakeNotices()
+        val receipts = FakeReceipts()
+        fun id(result: SdkResult<RecordingId>): RecordingId {
+            check(result is Outcome.Ok)
+            return result.value
+        }
+        val voice = id(notes.startVoiceNote())
+        val ordinary = id(receipts.start())
+        assertTrue(notes.stopVoiceNote(voice) is Outcome.Ok)
+        assertTrue(receipts.stop(ordinary) is Outcome.Ok)
+        val nextVoice = id(notes.startVoiceNote())
+        val nextOrdinary = id(receipts.start())
+        assertNotEquals(voice, nextVoice)
+        assertNotEquals(ordinary, nextOrdinary)
+        for (result in listOf(notes.stopVoiceNote(voice), receipts.stop(ordinary),
+            notes.stopVoiceNote(nextOrdinary), receipts.stop(nextVoice))) {
+            assertTrue(result is Outcome.Err && result.error is SdkError.NotFound)
+        }
+        assertEquals(nextVoice, notes.activeRecordingId.value)
+        assertEquals(nextOrdinary, receipts.activeRecordingId.value)
+        assertTrue(notes.stopVoiceNote(nextVoice) is Outcome.Ok)
+        assertTrue(receipts.stop(nextOrdinary) is Outcome.Ok)
+        assertNull(notes.activeRecordingId.value)
+        assertNull(receipts.activeRecordingId.value)
+    }
+}
 """
 
 # Verification inputs for the SDK's generated surface-fake family (see [test_sdk_module]).
@@ -1804,17 +2006,35 @@ import {project_package}.sdk.kernel.models.types.enums.PermissionKind
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.shared.common.api.models.SdkResult
 
+import {project_package}.sdk.shared.common.api.errors.SdkError
+
 public class FakeAccess : Access {
+    private var action: String? = null
+    private var failure: SdkError? = null
+    private val requests = mutableListOf<PermissionKind>()
+    public val settingsCalls: List<PermissionKind> get() = requests.toList()
+
+    public fun scriptSettingsIntent(action: String = Settings.ACTION_APPLICATION_DETAILS_SETTINGS) {
+        this.action = action
+    }
+
+    public fun failNextWith(error: SdkError) {
+        failure = error
+    }
+
     public override fun settingsIntent(
         context: Context,
         kind: PermissionKind,
-    ): SdkResult<Intent> =
-        Outcome.Ok(
-            Intent(
-                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.fromParts("package", context.packageName, null),
-            ),
-        )
+    ): SdkResult<Intent> {
+        requests.add(kind)
+        failure?.let {
+            failure = null
+            return Outcome.Err(it)
+        }
+        val next = action ?: return Outcome.Err(SdkError.NotInitialised)
+        action = null
+        return Outcome.Ok(Intent(next, Uri.fromParts("package", context.packageName, null)))
+    }
 }
 
 // android/sdk/testing-android/src/main/kotlin/{project_package_path}/sdk/testing/surfaces/FakeOverlay.kt
@@ -1856,6 +2076,10 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.shared.common.api.models.SdkResult
 import {project_package}.sdk.lending.api.surface.Notices
 
+import {project_package}.sdk.kernel.generated.ErrorCodes
+import {project_package}.sdk.shared.common.api.errors.SdkError
+import java.util.UUID
+
 public class FakeNotices : Notices {
     private val active = MutableStateFlow<RecordingId?>(null)
     public override val activeRecordingId: StateFlow<RecordingId?> = active.asStateFlow()
@@ -1864,14 +2088,19 @@ public class FakeNotices : Notices {
         Outcome.Ok(Unit)
 
     public override suspend fun startVoiceNote(): SdkResult<RecordingId> {
-        val id = RecordingId("00000000-0000-4000-8000-000000000001")
-        active.value = id
+        val id = RecordingId(UUID.randomUUID().toString())
+        if (!active.compareAndSet(null, id)) {
+            return Outcome.Err(SdkError.Unavailable(ErrorCodes.DEVICE_UNAVAILABLE))
+        }
         return Outcome.Ok(id)
     }
 
     public override suspend fun stopVoiceNote(recordingId: RecordingId): SdkResult<Unit> {
-        active.compareAndSet(recordingId, null)
-        return Outcome.Ok(Unit)
+        return if (active.compareAndSet(recordingId, null)) {
+            Outcome.Ok(Unit)
+        } else {
+            Outcome.Err(SdkError.NotFound(ErrorCodes.NOT_FOUND))
+        }
     }
 }
 
@@ -1895,19 +2124,28 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.shared.common.api.models.SdkResult
 import {project_package}.sdk.lending.api.surface.Receipts
 
+import {project_package}.sdk.kernel.generated.ErrorCodes
+import {project_package}.sdk.shared.common.api.errors.SdkError
+import java.util.UUID
+
 public class FakeReceipts : Receipts {
     private val active = MutableStateFlow<RecordingId?>(null)
     public override val activeRecordingId: StateFlow<RecordingId?> = active.asStateFlow()
 
     public override suspend fun start(): SdkResult<RecordingId> {
-        val id = RecordingId("00000000-0000-4000-8000-000000000002")
-        active.value = id
+        val id = RecordingId(UUID.randomUUID().toString())
+        if (!active.compareAndSet(null, id)) {
+            return Outcome.Err(SdkError.Unavailable(ErrorCodes.DEVICE_UNAVAILABLE))
+        }
         return Outcome.Ok(id)
     }
 
     public override suspend fun stop(recordingId: RecordingId): SdkResult<Unit> {
-        active.compareAndSet(recordingId, null)
-        return Outcome.Ok(Unit)
+        return if (active.compareAndSet(recordingId, null)) {
+            Outcome.Ok(Unit)
+        } else {
+            Outcome.Err(SdkError.NotFound(ErrorCodes.NOT_FOUND))
+        }
     }
 }
 """

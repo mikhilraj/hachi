@@ -107,7 +107,7 @@ no_modifier_composed = "Modifier.composed is avoided: a factory function or a Mo
 effects = "LaunchedEffect(Unit) for a one-shot, DisposableEffect for a registration, repeatOnLifecycle(STARTED) for a flow; no work in a composable body."
 sdk_flows = "collectAsStateWithLifecycle / stateIn(WhileSubscribed(5_000)): a flow stops when the screen is not visible."
 threads = "No blocking call on the main thread; the app's own CPU work takes the injected dispatcher; the SDK's surfaces are main-safe (sdk-access.toml)."
-startup = "No SDK surface, DataStore read or disk I/O in {Project}Application.onCreate beyond initialize and the two start-up logs; the shell reads preferences asynchronously."
+startup = "Application.onCreate starts SdkStartup observers and initializes the SDK once. Startup logging is non-blocking. The shell reads preferences asynchronously."
 
 # ============================================================
 # ENFORCEMENT
@@ -168,24 +168,64 @@ internal fun LoanList(
     }
 }
 
-// The one place a budget number is read: the expected values come from the record, not the app.
-// benchmark/src/main/kotlin/.../StartupBenchmark.kt
+// The benchmark and its report reader live in composition_root/_template/baseline_profile.toml.
+/*
+# Startup Benchmark
+The startup macrobenchmark: cold start with the committed profile. Test code.
+*/
+package {project_package}.baselineprofile
+
+import android.os.Environment
+import androidx.benchmark.macro.CompilationMode
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import androidx.benchmark.macro.StartupMode
+import androidx.benchmark.macro.StartupTimingMetric
+import androidx.benchmark.macro.junit4.MacrobenchmarkRule
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
 @RunWith(AndroidJUnit4::class)
-class StartupBenchmark {
+public class StartupBenchmark {
     @get:Rule
-    val rule: MacrobenchmarkRule = MacrobenchmarkRule()
+    public val rule: MacrobenchmarkRule = MacrobenchmarkRule()
 
     @Test
-    fun startup() = rule.measureRepeated(
-        packageName = "app package",
-        metrics = listOf(StartupTimingMetric()),
-        iterations = 5,
-        startupMode = StartupMode.COLD,
-    ) {
-        pressHome()
-        startActivityAndWait()
-        device.wait(Until.hasObject(By.text("Notices")), 5_000)
+    public fun startup() {
+        rule.measureRepeated(
+            packageName = "{project_package}.app",
+            metrics = listOf(StartupTimingMetric()),
+            compilationMode = CompilationMode.Partial(),
+            startupMode = StartupMode.COLD,
+            iterations = 5,
+            setupBlock = { pressHome() },
+        ) {
+            startActivityAndWait()
+        }
+        // measureRepeated returns Unit. AndroidX writes this invocation before returning.
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val output = InstrumentationRegistry.getArguments().getString("additionalTestOutputDir")
+        @Suppress("DEPRECATION")
+        val directory = output?.let { File(it) } ?: context.externalMediaDirs.first {
+            Environment.getExternalStorageState(it) == Environment.MEDIA_MOUNTED
+        }
+        val file = File(directory, "${context.packageName}-benchmarkData.json")
+        val results = org.json.JSONObject(file.readText()).getJSONArray("benchmarks")
+        val result = results.getJSONObject(results.length() - 1)
+        check(result.getString("className") == javaClass.name && result.getString("name") == "startup")
+        val runs = result.getJSONObject("metrics").getJSONObject("timeToInitialDisplayMs").getJSONArray("runs")
+        assertStartupBudget(List(runs.length()) { runs.getDouble(it) })
     }
+}
+
+internal fun assertStartupBudget(samples: List<Double>) {
+    check(samples.size == 5 && samples.all { it.isFinite() && it >= 0.0 }) {
+        "Expected five valid cold-start TTID samples"
+    }
+    val median = samples.sorted()[2]
+    check(median <= 1_500.0) { "Cold-start median TTID $median ms exceeds 1500 ms" }
 }
 '''
 

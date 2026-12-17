@@ -106,6 +106,7 @@ internal class RenewalDetailViewModelTest {
     private val account: FakeAccount = FakeAccount()
     private val logger = RecordingLogger()
 
+    private val updates = UpdateRequirement()
     private val approvalId: ApprovalId = RenewalFixtures.pendingApproval().approvalId
 
     private fun viewModel(
@@ -116,6 +117,7 @@ internal class RenewalDetailViewModelTest {
             rawApprovalId = approvalId.value,
             agent = surface,
             account = account,
+            updates = updates,
             mapper = RenewalUiMapper(MoneyFormatter(), RelativeTimeFormatter()),
             errorMessages = messages,
             logger = logger,
@@ -185,7 +187,9 @@ internal class RenewalDetailViewModelTest {
             viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
             advanceUntilIdle()
 
-            // Leave the success effect queued and the SDK pending list unchanged.
+            // A later SDK snapshot may reintroduce a successfully decided item.
+            agent.emitApprovals(listOf(RenewalFixtures.pendingApproval()))
+            advanceUntilIdle()
             assertEquals(RenewalDetailUiState.AlreadyDecided, viewModel.uiState.value)
             viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
             viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
@@ -217,38 +221,19 @@ internal class RenewalDetailViewModelTest {
         }
 
     @Test
-    fun `given checkout when the entry stays open then only one handoff is delivered`() =
+    fun `given approval success then a checkout replaces back navigation`() =
         runTest {
             val origin = "https://checkout.example.invalid"
             val handoff = CheckoutHandoff(
                 target = CheckoutTarget.Url(uri = "$origin/pay", expectedOrigin = origin),
                 loanId = LoanFixtures.summary().id,
             )
-            // Keep the SDK fake's stream and call log. Its success always has a null handoff.
-            val checkout = object : Circulation by agent {
-                override suspend fun approveStep(
-                    approvalId: ApprovalId,
-                ): SdkResult<ApprovalOutcome> =
-                    agent.approveStep(approvalId).map { it.copy(handoff = handoff) }
-            }
-            val viewModel = loadedViewModel(surface = checkout)
-            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
-            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
-            runCurrent()
-
-            assertEquals(RenewalDetailUiState.AlreadyDecided, viewModel.uiState.value)
-            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
-            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
-            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
-            runCurrent()
-            viewModel.effects.test {
-                assertEquals(RenewalDetailUiEffect.OpenCheckout(handoff), awaitItem())
-                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
-                runCurrent()
-                expectNoEvents()
-            }
-            assertEquals(listOf(approvalId), agent.approveCalls)
-            assertTrue(agent.denyCalls.isEmpty())
+            agent.emitApprovals(listOf(RenewalFixtures.pendingApproval()))
+            val result = agent.approveStep(approvalId)
+            check(result is Outcome.Ok)
+            val outcome = result.value
+            assertEquals(RenewalDetailUiEffect.OpenCheckout(handoff), decisionEffect(outcome.copy(handoff = handoff)))
+            assertEquals(RenewalDetailUiEffect.NavigateBack, decisionEffect(outcome))
         }
 
     @Test

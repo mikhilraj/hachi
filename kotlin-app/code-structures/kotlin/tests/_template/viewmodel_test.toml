@@ -175,12 +175,11 @@ first_party = [
     "{project_package}.feature.{feature}.presentation.viewmodels.{Screen}ViewModel",
     "{project_package}.sdk.kernel.generated.FeatureFlags",
     "{project_package}.sdk.kernel.models.types.primitives.DurationMillis",
-    "{project_package}.sdk.kernel.models.types.results.map",
-    "{project_package}.sdk.lending.api.models.ApprovalOutcome",
+    "{project_package}.sdk.kernel.models.types.results.Outcome",
+    "{project_package}.sdk.shared.common.api.errors.SdkError",
     "{project_package}.sdk.lending.api.surface.Circulation",
     "{project_package}.sdk.shared.common.api.models.CheckoutHandoff",
     "{project_package}.sdk.shared.common.api.models.CheckoutTarget",
-    "{project_package}.sdk.shared.common.api.models.SdkResult",
     "{project_package}.sdk.testing.surfaces.FakeAccount",
     "{project_package}.sdk.testing.surfaces.FakeCirculation",
 ]
@@ -281,12 +280,11 @@ import {project_package}.feature.renewals.presentation.state.canRetry
 import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
 import {project_package}.sdk.kernel.models.types.primitives.ErrorCode
 import {project_package}.sdk.kernel.models.types.primitives.DurationMillis
-import {project_package}.sdk.kernel.models.types.results.map
-import {project_package}.sdk.lending.api.models.ApprovalOutcome
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.shared.common.api.errors.SdkError
 import {project_package}.sdk.lending.api.surface.Circulation
 import {project_package}.sdk.shared.common.api.models.CheckoutHandoff
 import {project_package}.sdk.shared.common.api.models.CheckoutTarget
-import {project_package}.sdk.shared.common.api.models.SdkResult
 import {project_package}.sdk.testing.surfaces.FakeAccount
 import {project_package}.sdk.testing.surfaces.FakeCirculation
 import org.junit.Rule
@@ -385,7 +383,9 @@ internal class RenewalDetailViewModelTest {
             viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
             advanceUntilIdle()
 
-            // Leave the success effect queued and the SDK pending list unchanged.
+            // Success removes the item. A later snapshot can contain it again.
+            agent.emitApprovals(listOf(RenewalFixtures.pendingApproval()))
+            runCurrent()
             assertEquals(RenewalDetailUiState.AlreadyDecided, viewModel.uiState.value)
             viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
             viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
@@ -417,38 +417,19 @@ internal class RenewalDetailViewModelTest {
         }
 
     @Test
-    fun `given checkout when the entry stays open then only one handoff is delivered`() =
+    fun `given approval success then a checkout replaces back navigation`() =
         runTest {
             val origin = "https://checkout.example.invalid"
             val handoff = CheckoutHandoff(
                 target = CheckoutTarget.Url(uri = "$origin/pay", expectedOrigin = origin),
                 loanId = LoanFixtures.summary().id,
             )
-            // Keep the SDK fake's stream and call log. Its success always has a null handoff.
-            val checkout = object : Circulation by agent {
-                override suspend fun approveStep(
-                    approvalId: ApprovalId,
-                ): SdkResult<ApprovalOutcome> =
-                    agent.approveStep(approvalId).map { it.copy(handoff = handoff) }
-            }
-            val viewModel = loadedViewModel(surface = checkout)
-            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
-            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
-            runCurrent()
-
-            assertEquals(RenewalDetailUiState.AlreadyDecided, viewModel.uiState.value)
-            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
-            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
-            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
-            runCurrent()
-            viewModel.effects.test {
-                assertEquals(RenewalDetailUiEffect.OpenCheckout(handoff), awaitItem())
-                viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
-                runCurrent()
-                expectNoEvents()
-            }
-            assertEquals(listOf(approvalId), agent.approveCalls)
-            assertTrue(agent.denyCalls.isEmpty())
+            agent.emitApprovals(listOf(RenewalFixtures.pendingApproval()))
+            val result = agent.approveStep(approvalId)
+            check(result is Outcome.Ok)
+            val outcome = result.value
+            assertEquals(RenewalDetailUiEffect.OpenCheckout(handoff), decisionEffect(outcome.copy(handoff = handoff)))
+            assertEquals(RenewalDetailUiEffect.NavigateBack, decisionEffect(outcome))
         }
 
     @Test
@@ -759,6 +740,51 @@ internal class RenewalDetailViewModelTest {
         }
 
     @Test
+    fun `given a withdrawn approval then confirmation cannot outrun the projection`() = runTest {
+        val model = loadedViewModel()
+        model.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+        agent.emitApprovals(emptyList())
+        model.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+        runCurrent()
+        assertTrue(agent.approveCalls.isEmpty())
+    }
+
+    @Test
+    fun `given a changed approval then neither decision uses the previous review`() = runTest {
+        val model = loadedViewModel()
+        model.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+        agent.emitApprovals(listOf(RenewalFixtures.pendingApproval(summary = "Revised")))
+        model.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+        model.onEvent(RenewalDetailUiEvent.DenyClicked)
+        runCurrent()
+        assertTrue(agent.approveCalls.isEmpty() && agent.denyCalls.isEmpty())
+    }
+
+    @Test
+    fun `given an update before the queued decision executes then no approval is sent`() = runTest {
+        val model = loadedViewModel()
+        model.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+        model.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+        updates.requireUpdate("3")
+        runCurrent()
+        model.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+        runCurrent()
+        assertTrue(agent.approveCalls.isEmpty())
+    }
+
+    @Test
+    fun `given an incompatible core during a decision then the shell owns the error`() = runTest {
+        val model = loadedViewModel()
+        agent.failNextWith(SdkError.CoreIncompatible)
+        model.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+        model.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+        runCurrent()
+        assertEquals("", updates.minAppVersion.value)
+        assertEquals(RenewalDetailUiState.Unavailable, model.uiState.value)
+        model.effects.test { expectNoEvents() }
+    }
+
+    @Test
     fun `given a compatibility failure then the shell blocks further decisions`() =
         runTest {
             val viewModel = loadedViewModel()
@@ -815,6 +841,7 @@ import kotlinx.coroutines.test.runTest
 import {project_package}.core.common.logging.LogEvents
 import {project_package}.core.testing.fakes.RecordingLogger
 import {project_package}.core.testing.rules.MainDispatcherRule
+import {project_package}.core.ui.components.UpdateRequirement
 import {project_package}.feature.preferences.presentation.state.SupportUiState
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.shared.common.api.errors.SdkError
@@ -831,7 +858,7 @@ internal class SupportViewModelTest {
     @Test
     fun `given a support entry when local export succeeds then the report is ready`() =
         runTest {
-            val viewModel = SupportViewModel(FakeDiagnostics(), RecordingLogger())
+            val viewModel = SupportViewModel(FakeDiagnostics(), RecordingLogger(), UpdateRequirement())
             viewModel.uiState.test {
                 assertEquals(SupportUiState.Loading, awaitItem())
                 assertEquals(SupportUiState.Ready, awaitItem())
@@ -845,11 +872,20 @@ internal class SupportViewModelTest {
         }
 
     @Test
+    fun `given a compatibility failure during export then the process gate closes`() = runTest {
+        val updates = UpdateRequirement()
+        val report = SupportReport(this, RecordingLogger(), updates) { Outcome.Err(SdkError.CoreIncompatible) }
+        runCurrent()
+        assertEquals("", updates.minAppVersion.value)
+        assertEquals(SupportUiState.Unavailable, report.state.value)
+    }
+
+    @Test
     fun `given a failed export when collected again after five seconds then it stays failed`() =
         runTest {
             val logger = RecordingLogger()
             var exports = 0
-            val report = SupportReport(this, logger) {
+            val report = SupportReport(this, logger, UpdateRequirement()) {
                 exports++
                 Outcome.Err(SdkError.ShutDown)
             }

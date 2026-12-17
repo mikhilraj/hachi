@@ -15,7 +15,7 @@ reports its flag after the first terminal SDK state (a flag reads false until `R
 cold-start tap stays pending until then). It waits for the first stored preference value before it
 chooses a start key, keeps the back stack in a versioned saveable `NavBackStack` that restarts at
 the start key when a saved value is not a stack, is unreadable or belongs to the other shell,
-pushes a key only when it differs from the top entry, and logs the first terminal SDK state; a
+pushes a key only when it differs from the top entry, and reads the process update gate; a
 screen never reads it.
 """
 kotlin_type = "composable function + class + sealed interface"
@@ -54,10 +54,12 @@ public class {Project}AppState(
     val enrolmentCompleted: Boolean,
     val gate: {Project}AppGate,
     val darkTheme: Boolean,
-    val onTopLevelSelected: (TopLevelDestination) -> Unit,
+    onTopLevelSelected: (TopLevelDestination) -> Unit,
     private val canOpenRenewal: () -> Boolean,
     private val canOpenPlans: () -> Boolean,
     private val canOpenDesk: () -> Boolean,
+    private val onCheckout: (CheckoutHandoff) -> Unit = {},
+    private val stillEnrolled: () -> Boolean = { enrolmentCompleted },
 )
 
 public sealed interface {Project}AppGate {
@@ -78,8 +80,9 @@ returns `null` until the preference flow's first value arrives, then remembers t
 `rememberAppBackStack` (a `rememberSaveable` whose saver writes the layout version
 `APP_BACK_STACK_LAYOUT` beside the stack and drops a saved value that is not a `Bundle`, a stack of
 another layout, one it cannot decode or one the enrolment state rejects), collects the injected
-`StateFlow<SdkState>` and `Circulation.events` with `collectAsStateWithLifecycle`, logs the first
-terminal state, and writes `lastTopLevelDestination` on every tab move. After enrolment it collects
+`StateFlow<SdkState>` and the mandatory update retained by SdkStartup with
+`collectAsStateWithLifecycle`, and observes connectivity while mounted. Each enrolment transition
+replaces the saveable stack and invalidates old callbacks. After enrolment it collects
 `IntentRouting.pending` in a `LaunchedEffect`, resolves the typed destination (a flag-gated one
 after the first terminal SDK state), applies it and only then consumes it.
 """
@@ -123,8 +126,8 @@ property, not a parameter list, so a test builds one state.
 # METHODS
 # ============================================================
 [methods]
-constructor = "public class {Project}AppState(backStack, topLevelDestination, enrolmentCompleted, gate, darkTheme, onTopLevelSelected, canOpenRenewal, canOpenPlans, canOpenDesk)"
-constructor_pattern = "named parameters, all required"
+constructor = "public class {Project}AppState(backStack, topLevelDestination, enrolmentCompleted, gate, darkTheme, onTopLevelSelected, canOpenRenewal, canOpenPlans, canOpenDesk, onCheckout, stillEnrolled)"
+constructor_pattern = "named parameters. The shell supplies the checkout action and the live session predicate"
 
 [[methods.common]]
 name = "rememberAppState"
@@ -158,12 +161,12 @@ style = "reads the graph through Hilt-provided values in the composition"
 reads = [
     "PreferencesRepository: enrolmentCompleted, lastTopLevelDestination and themeMode",
     "StateFlow<SdkState> from SdkModule: the CoreIncompatible and update gates",
-    "Circulation.events: UpdateRequired and ConnectivityChanged",
+    "Circulation.events: ConnectivityChanged while mounted. SdkStartup retains UpdateRequired",
     "UpdateRequirement: the singleton minimum version from SDK events and feature decisions",
     "Circulation.status: resolve a run notification to its loan only",
     "Account.isEnabled: the feature flags of renewal sign-off and each DeskSurface, read after the first terminal SDK state, so a disabled desk route is never pushed and a cold-start tap is not misrouted",
     "IntentRouting: pending destinations received by MainActivity",
-    "Logger: the first terminal SDK state is logged once",
+    "Logger: tab write failures only. SdkStartup logs the first terminal state once",
 ]
 notes = """
 `rememberAppState()` obtains the preference port, the injected `StateFlow<SdkState>` and the logger
@@ -203,7 +206,7 @@ first_party = [
     "{project_package}.sdk.kernel.models.types.identifiers.CorrelationId",
     "{project_package}.app.navigation.IntentDestination",
     "{project_package}.app.navigation.IntentRouting",
-    "{project_package}.core.common.logging.AppLogField",
+    "{project_package}.core.ui.components.UpdateRequirement",
     "{project_package}.core.common.logging.LogEvents",
     "{project_package}.core.common.logging.Logger",
     "{project_package}.core.preferences.contracts.AppPreferences",
@@ -220,6 +223,8 @@ first_party = [
 ]
 external = [
     "androidx.compose.foundation.isSystemInDarkTheme",
+    "androidx.compose.runtime.key",
+    "androidx.compose.runtime.rememberUpdatedState",
     "androidx.compose.runtime.saveable.rememberSaveable",
     "androidx.navigation3.runtime.NavBackStack",
     "androidx.navigation3.runtime.NavKey",
@@ -277,9 +282,8 @@ output_example = """
 # {Project} App State
 The shell's one state holder. It owns the saveable app back stack and the current tab, waits for the
 first stored preference value before choosing the start key, writes the last tab back on every move,
-and derives the update, core-incompatible and offline gates from the injected SDK state and the
-agent's events. It survives a configuration change through the saveable back stack, and it logs the
-first Ready or Failed state once.
+and derives the gates from the injected SDK state, retained updates and connectivity events.
+The saveable stack survives configuration changes. SdkStartup records the first terminal result.
 
 ## Provides
 - `{Project}AppState`: the back stack, the current tab, the enrolment flag, the gate and the shell
@@ -310,6 +314,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -330,7 +336,7 @@ import kotlinx.coroutines.launch
 import java.io.IOException
 import {project_package}.app.navigation.DeskSurface
 import {project_package}.app.navigation.IntentDestination
-import {project_package}.core.common.logging.AppLogField
+import {project_package}.core.ui.components.UpdateRequirement
 import {project_package}.core.common.logging.LogEvents
 import {project_package}.core.preferences.contracts.AppPreferences
 import {project_package}.core.preferences.contracts.ThemeMode
@@ -439,14 +445,19 @@ public class {Project}AppState(
     /** The stored theme mode applied to the system setting */
     public val darkTheme: Boolean,
     /** The bar's click callback; the root never navigates itself */
-    public val onTopLevelSelected: (TopLevelDestination) -> Unit,
+    onTopLevelSelected: (TopLevelDestination) -> Unit,
     /** Reads the current SDK sign-off flag at the time of navigation. */
     private val canOpenRenewal: () -> Boolean,
     private val canOpenPlans: () -> Boolean,
     private val canOpenDesk: () -> Boolean,
     /** Launches an SDK checkout handoff through `:core:ui`'s CheckoutLauncher */
     private val onCheckout: (CheckoutHandoff) -> Unit = {},
+    private val stillEnrolled: () -> Boolean = { enrolmentCompleted },
 ) {
+    public val onTopLevelSelected: (TopLevelDestination) -> Unit = { destination ->
+        if (stillEnrolled()) onTopLevelSelected(destination)
+    }
+
     /** Pops one key; the system back gesture and the display both call it */
     public fun navigateBack() {
         if (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
@@ -459,16 +470,19 @@ public class {Project}AppState(
 
     /** Opens one renewal's detail on top of the stack; the renewal already on top is kept once */
     public fun navigateToRenewal(approvalId: ApprovalId) {
+        if (!stillEnrolled()) return
         if (canOpenRenewal()) backStack.push(RenewalDetailKey(approvalId.value))
     }
 
     /** Opens one loan's detail on top of the stack; the loan already on top is kept once */
     public fun navigateToLoan(loanId: LoanId) {
+        if (!stillEnrolled()) return
         backStack.push(LoanDetailKey(loanId.value))
     }
 
     /** Keep the blocked renewal on the stack while the user reviews consent or plan options. */
     public fun navigateToRecovery(action: ErrorMessageMapper.Recovery) {
+        if (!stillEnrolled()) return
         when (action) {
             is ErrorMessageMapper.Recovery.ReviewConsent ->
                 backStack.push(ConsentSettingsKey(action.purpose?.name))
@@ -478,11 +492,13 @@ public class {Project}AppState(
 
     /** A disabled desk falls back to the loans tab, just like a notification tap. */
     public fun navigateToDesk() {
+        if (!stillEnrolled()) return
         if (canOpenDesk()) backStack.push(DeskKey) else onTopLevelSelected(TopLevelDestination.LOANS)
     }
 
     /** Opens the holds list screen on top of the current back stack, once */
     public fun navigateToHolds() {
+        if (!stillEnrolled()) return
         backStack.push(HoldsKey)
     }
 
@@ -493,21 +509,25 @@ public class {Project}AppState(
 
     /** Opens the reading log screen from preferences, once */
     public fun navigateToReadingLog() {
+        if (!stillEnrolled()) return
         backStack.push(ReadingLogKey)
     }
 
     /** Report opens Support with the same full reference the ViewModel logged. */
     public fun navigateToSupport(correlationId: CorrelationId) {
+        if (!stillEnrolled()) return
         backStack.push(SupportKey(correlationId.value))
     }
 
     /** Opens the language picker screen, once */
     public fun navigateToLanguage() {
+        if (!stillEnrolled()) return
         backStack.push(LanguagePickerKey)
     }
 
     /** Hands an SDK checkout handoff to `:core:ui`'s CheckoutLauncher */
     public fun onOpenCheckout(handoff: CheckoutHandoff) {
+        if (!stillEnrolled()) return
         onCheckout(handoff)
     }
 }
@@ -531,16 +551,14 @@ public fun rememberAppState(): {Project}AppState? {
     val sdkState = remember(entryPoint) { entryPoint.sdkState() }
     val logger = remember(entryPoint) { entryPoint.logger() }
     val intentRouting = remember(entryPoint) { entryPoint.intentRouting() }
-    val scope = rememberCoroutineScope()
     val checkoutLauncher = rememberCheckoutLauncher()
     val stored by preferences.preferences.collectAsStateWithLifecycle<AppPreferences?>(
         initialValue = null,
     )
     var eventGate by remember(agent) { mutableStateOf<{Project}AppGate>({Project}AppGate.None) }
-    LaunchedEffect(agent, updates) {
+    LaunchedEffect(agent) {
         agent.events.collect { event ->
             when (event) {
-                is AgentEvent.UpdateRequired -> updates.requireUpdate(event.minAppVersion)
                 is AgentEvent.ConnectivityChanged ->
                     eventGate = if (event.online) {Project}AppGate.None else {Project}AppGate.Offline
                 else -> Unit
@@ -550,17 +568,11 @@ public fun rememberAppState(): {Project}AppState? {
     val loaded = stored ?: return null
     val backStack = rememberAppBackStack(loaded)
     val state by sdkState.collectAsStateWithLifecycle()
-    LaunchedEffect(sdkState) {
-        val terminal = sdkState.firstTerminal()
-        if (terminal is SdkState.Ready) {
-            logger.info(LogEvents.SDK_CORE_READY)
-        }
-        if (terminal is SdkState.Failed) {
-            logger.error(
-                LogEvents.SDK_STARTUP_FAILED,
-                AppLogField.ErrorCodeField(terminal.error.code),
-            )
-        }
+    val scope = key(loaded.enrolmentCompleted) { rememberCoroutineScope() }
+    val session = remember(loaded.enrolmentCompleted) { Any() }
+    val currentSession = rememberUpdatedState(session)
+    val stillEnrolled = remember(session) {
+        { loaded.enrolmentCompleted && currentSession.value === session }
     }
     val darkTheme =
         when (loaded.themeMode) {
@@ -569,8 +581,9 @@ public fun rememberAppState(): {Project}AppState? {
             ThemeMode.DARK -> true
         }
     val onTopLevelSelected: (TopLevelDestination) -> Unit =
-        remember(backStack, preferences, scope) {
-            { destination: TopLevelDestination ->
+        remember(session, backStack, preferences, scope) {
+            select@{ destination: TopLevelDestination ->
+                if (!stillEnrolled()) return@select
                 backStack.clear()
                 backStack.add(destination.key())
                 scope.launch {
@@ -583,15 +596,12 @@ public fun rememberAppState(): {Project}AppState? {
             }
         }
     LaunchedEffect(backStack, intentRouting, loaded.enrolmentCompleted) {
-        // An enrolment change can leave the live stack in the other shell's flow: restart it.
-        if (!accepts(loaded, backStack)) {
-            backStack.clear()
-            backStack.add(startKey(loaded))
-        }
         if (!loaded.enrolmentCompleted) return@LaunchedEffect
         intentRouting.pending.filterNotNull().collectLatest { destination ->
             // A flag-gated destination waits here for the SDK; until then it stays pending.
-            val key = destination.key(agent, account, sdkState)
+            if (updates.minAppVersion.value != null) return@collectLatest
+            val key = destination.key(agent, account, sdkState, updates) ?: return@collectLatest
+            if (!stillEnrolled() || updates.minAppVersion.value != null) return@collectLatest
             if (intentRouting.pending.value != destination) return@collectLatest
             val tab = TopLevelDestination.entries.firstOrNull { entry -> entry.key() == key }
             if (tab != null) {
@@ -615,6 +625,7 @@ public fun rememberAppState(): {Project}AppState? {
             gate = gateOf(state, eventGate, requiredVersion),
             darkTheme = darkTheme,
             onTopLevelSelected = onTopLevelSelected,
+            stillEnrolled = stillEnrolled,
             canOpenRenewal = { signOff.value },
             canOpenPlans = { plans.value },
             canOpenDesk = { desk.value },
@@ -633,7 +644,7 @@ private fun gateOf(
     val updateVersion =
         (failed as? SdkError.UpdateRequired)?.minAppVersion
             ?: (failed as? SdkError.ProtocolMismatch)?.minAppVersion
-            ?: requiredVersion
+            ?: requiredVersion?.takeUnless { it.isEmpty() && failed is SdkError.CoreIncompatible }
     return when {
         updateVersion != null -> {Project}AppGate.UpdateRequired(updateVersion)
         failed is SdkError.CoreIncompatible -> {Project}AppGate.CoreIncompatible
@@ -676,8 +687,10 @@ private val BACK_STACK_SERIALIZER: StackSerializer = StackSerializer(KeySerializ
  */
 @Composable
 internal fun rememberAppBackStack(preferences: AppPreferences): NavBackStack<NavKey> {
-    val saver = remember(preferences.enrolmentCompleted) { backStackSaver(preferences) }
-    return rememberSaveable(saver = saver) { NavBackStack(startKey(preferences)) }
+    return key(preferences.enrolmentCompleted) {
+        val saver = remember { backStackSaver(preferences) }
+        rememberSaveable(saver = saver) { NavBackStack(startKey(preferences)) }
+    }
 }
 
 /** The saved form of the stack: its layout version beside Navigation 3's encoding of the keys. */
@@ -743,7 +756,8 @@ private suspend fun IntentDestination.key(
     agent: Circulation,
     account: Account,
     sdkState: StateFlow<SdkState>,
-): NavKey =
+    updates: UpdateRequirement,
+): NavKey? =
     when (this) {
         is IntentDestination.Loan -> LoanDetailKey(loanId.value)
         is IntentDestination.Renewal -> {
@@ -757,7 +771,7 @@ private suspend fun IntentDestination.key(
         is IntentDestination.Run ->
             when (val result = agent.status(runId)) {
                 is Outcome.Ok -> LoanDetailKey(result.value.loanId.value)
-                is Outcome.Err -> LoanListKey
+                is Outcome.Err -> if (updates.handle(result.error)) null else LoanListKey
             }
         is IntentDestination.Alert -> DeskSurface.DESK.keyWhenSettled(account, sdkState)
         is IntentDestination.Surface -> surface.keyWhenSettled(account, sdkState)
@@ -776,7 +790,7 @@ private suspend fun DeskSurface.keyWhenSettled(
     return if (account.isEnabled(flag).value) key() else LoanListKey
 }
 
-/** The first Ready or Failed state; the start-up log and the flag-gated routing wait for it. */
+/** The first Ready or Failed state; flag-gated routing waits for it. */
 private suspend fun StateFlow<SdkState>.firstTerminal(): SdkState =
     first { state -> state is SdkState.Ready || state is SdkState.Failed }
 
@@ -883,7 +897,7 @@ internal interface AppStateEntryPoint {
     /** Process-wide gate shared with feature decisions. */
     fun updateRequirement(): UpdateRequirement
 
-    /** The app logger; the shell logs the first terminal SDK state once. */
+    /** The app logger for failed preference writes. SdkStartup owns terminal logging. */
     fun logger(): Logger
 
     /** The Activity's singleton router, which the shell consumes after enrolment. */
