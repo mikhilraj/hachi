@@ -207,7 +207,7 @@ impl GraphCache {
             json!({
                 "repo_dir":repo, "snapshot_id":arch.snapshot_id,"seeds":[],
                 "affected_targets":[],"affected_contracts":[],"affected_rules":[],"affected_templates":[],
-                "traced_files":[],"traced_symbols":[],"affected_folder_structures":[],
+                "affected_folder_structures":[],
                 "declared_impacts":[],"advisory_impacts":[],"recommended_gates":["check","boundaries"]
             }),
             max,
@@ -235,11 +235,13 @@ impl GraphCache {
             walk.visit(idx, "", Declared, 0);
             seeds.insert(&arch.graph[idx].path);
         }
+        let mut contracts = BTreeSet::new();
         if let Some(name) = filter.contract {
             let idx = arch
                 .contract_index(name)
                 .ok_or_else(|| HachiError::InvalidArgument(format!("unknown contract: {name}")))?;
             walk.visit(idx, "", Declared, 0);
+            contracts.insert(idx);
             seeds.insert(&arch.graph[idx].path);
         }
         for path in seeds {
@@ -249,6 +251,9 @@ impl GraphCache {
             check_cancelled()?;
             let owner = arch.ownership(&path, exists).unwrap_or_default();
             if let Some(i) = owner.document {
+                if arch.graph[i].kind == Kind::Contract {
+                    contracts.insert(i);
+                }
                 walk.visit(i, "", Declared, 0);
             } else if let Some(checklist) = owner.checklist {
                 walk.unexpanded_owners.insert((checklist.owner, Derived, 1));
@@ -283,8 +288,9 @@ impl GraphCache {
             .collect();
         // Explicit owners can exist without a producer edge. Include their
         // live sources without changing the historical dependency traversal.
-        if let Some(id) = filter.contract.and_then(|name| arch.contract_index(name))
-            && let Some(bindings) = arch.declarations.resolved.get(&id)
+        for bindings in contracts
+            .iter()
+            .filter_map(|id| arch.declarations.resolved.get(id))
         {
             targets.extend(
                 bindings
@@ -298,7 +304,19 @@ impl GraphCache {
         for warning in &arch.warnings {
             out.push("warnings", json!(warning));
         }
-        if let Err(e) = compile::trace::impact(&arch, root, &targets, filter, &mut out) {
+        let single_contract = filter.target.is_none()
+            && filter.rule.is_none()
+            && contracts.len() == 1
+            && filter.paths.len() + usize::from(filter.contract.is_some()) == 1;
+        let trace_filter = if single_contract {
+            ImpactFilter {
+                contract: Some(&arch.graph[*contracts.first().unwrap()].path),
+                ..Default::default()
+            }
+        } else {
+            ImpactFilter { ..*filter }
+        };
+        if let Err(e) = compile::trace::impact(&arch, root, &targets, &trace_filter, &mut out) {
             if matches!(e, HachiError::Cancelled) {
                 return Err(e);
             }

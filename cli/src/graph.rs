@@ -350,11 +350,59 @@ fn module_base(prefix: &str, module: &ModuleSummary) -> Option<String> {
         return None;
     }
     Some(match module.target.as_str() {
-        "rust-backend" | "rust-sdk" => format!("{prefix}/crates/{}", module.name),
+        "rust-backend" | "rust-sdk" | "desktop" => format!("{prefix}/crates/{}", module.name),
+        "react-web" if module.layers.iter().any(|l| l == "features") => {
+            format!("{prefix}/apps/{{app}}/src/features/{}", module.name)
+        }
+        "react-web" if module.layers.iter().any(|l| l == "entities") => {
+            format!("{prefix}/apps/{{app}}/src/entities/{}", module.name)
+        }
+        "react-web" => format!("{prefix}/apps/{}/src", module.name),
+        "swift-app" | "macos-app" => format!(
+            "{prefix}/Sources/{{Project}}Feature{}",
+            compile::scaffold::pascal(&module.name)
+        ),
+        "wear-app" if prefix.contains("/build-logic/") => return None,
+        "wear-app" => format!("{prefix}/feature/{}", module.name),
         "kotlin-app" if prefix != "android/feature" && prefix != "kotlin-app" => return None,
         "kotlin-sdk" if prefix.contains("/build-logic/") => return None,
         _ => format!("{prefix}/{}", module.name),
     })
+}
+
+fn separate_layer_dirs(module: &ModuleSummary) -> bool {
+    !matches!(
+        module.target.as_str(),
+        "swift-app" | "macos-app" | "wear-app" | "kotlin-app"
+    ) && !(module.target == "react-web"
+        && module
+            .layers
+            .iter()
+            .any(|l| matches!(l.as_str(), "features" | "entities")))
+}
+
+// Module templates can have a live app or project name. Match one
+// component only, including when selecting an ancestor for a path audit.
+fn module_matches(base: &str, path: &str, ancestors: bool) -> bool {
+    let mut parts = path.split('/');
+    for part in base.trim_end_matches('/').split('/') {
+        let Some(actual) = parts.next() else {
+            return ancestors;
+        };
+        if part == "{app}" && !actual.is_empty() {
+            continue;
+        }
+        if let Some(suffix) = part.strip_prefix("{Project}")
+            && actual.len() > suffix.len()
+            && actual.ends_with(suffix)
+        {
+            continue;
+        }
+        if actual != part {
+            return false;
+        }
+    }
+    true
 }
 
 fn key(kind: Kind, target: &str, path: &str) -> String {
@@ -935,11 +983,12 @@ impl Builder {
                 let Some(base) = module_base(prefix, module) else {
                     continue;
                 };
+                let separate = separate_layer_dirs(module);
                 for layer in module.layers.clone() {
                     if dir::component_problem(&layer).is_some() {
                         continue;
                     }
-                    let path = if target == "kotlin-app" {
+                    let path = if !separate {
                         base.clone()
                     } else {
                         format!("{base}/{layer}")
@@ -993,7 +1042,7 @@ impl Builder {
             &mut self.budget,
             &mut paths,
             0,
-            |_| true,
+            &|_| true,
             &mut |dir| watch.track_dir(dir),
         )?;
         for path in paths {

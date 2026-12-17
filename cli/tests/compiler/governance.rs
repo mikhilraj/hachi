@@ -117,7 +117,7 @@ fn audit_reports_layout_binding_phase_and_override_drift() {
     let app = root.join(".code-generation-config");
     write_file(
         &app.join("product/overrides").join(RULE),
-        "[metadata]\nrule_id='former'\n[obsolete]\nvalue=1\n",
+        "[metadata]\nrule_id='product-loan'\noverrides='former'\n[obsolete]\nvalue=1\n",
     );
     write_file(
         &app.join("product/overrides/rust-backend/design-rules/removed.toml"),
@@ -172,7 +172,9 @@ fn cli_audit_exit_codes_and_formats() {
         .contains("Architecture audit")
     );
     assert!(audit(&["--scope", "module"], 2).is_empty());
-    assert!(audit(&["--scope", "target", "--target", "inactive"], 2).is_empty());
+    for invalid in ["inactive", " rust-backend ", " ", ""] {
+        assert!(audit(&["--scope", "target", "--target", invalid], 2).is_empty());
+    }
     fs::remove_dir_all(root.join("backend")).unwrap();
     let result: Value = serde_json::from_str(&audit(&["--format", "sarif"], 1)).unwrap();
     assert_eq!(result["version"], "2.1.0");
@@ -327,6 +329,12 @@ fn approval_and_replay_preserve_preconditions() {
     plan["operations"][0]["expected_sha256"] = json!(format!("{:x}", Sha256::digest(b"def")));
     tool_payload(&apply(&mut s, &plan));
     assert!(!dest.exists());
+    failure(apply(&mut s, &plan), "PRECONDITION_FAILED");
+    plan["idempotent"] = json!(true);
+    assert_eq!(tool_payload(&apply(&mut s, &plan))["summary"]["noop"], 1);
+    write_file(&dest, "unrelated");
+    failure(apply(&mut s, &plan), "PRECONDITION_FAILED");
+    assert_eq!(fs::read(&dest).unwrap(), b"unrelated");
     s.finish();
 }
 
@@ -371,6 +379,18 @@ fn approved_previews_reject_changed_contracts_and_sources() {
         json!({"target":"rust-backend","action":"repair-preview","paths":[FILE]}),
     );
     tool_payload(&apply(&mut s, &fresh));
+    for approve in [false, true] {
+        let replay = call(
+            &mut s,
+            root,
+            "hachi_apply_plan",
+            json!({"approve":approve,"plan":fresh}),
+        );
+        assert_eq!(replay["summary"]["noop"], 1);
+    }
+    let mut corrupt = fresh.clone();
+    corrupt["operations"][0]["post_sha256"] = json!(format!("{:x}", Sha256::digest(b"different")));
+    failure(apply(&mut s, &corrupt), "PRECONDITION_FAILED");
     assert_eq!(fs::read_to_string(root.join(FILE)).unwrap(), op["content"]);
     s.finish();
 }
@@ -388,6 +408,11 @@ fn unsafe_paths_and_conflicting_destinations_fail_before_writes() {
         ".git",
         ".GIT/config",
         "sub/.git/config",
+        "GIT~1/config",
+        "nested/git~123/hooks",
+        "nested/.git./config",
+        "nested/.git   /config",
+        "nested/GiT~2. /config",
         "backend",
         "a/b",
         "A",
@@ -481,10 +506,16 @@ fn schemas_guidance_and_elicitation_follow_negotiation() {
     let tmp = repo();
     let root = tmp.path();
     for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
-        for advertised in [true, false] {
+        for (capability, advertised) in [
+            (json!({}), true),
+            (json!({"form":{}, "url":{}}), true),
+            (json!({"url":{}}), false),
+            (json!({"form":true}), false),
+            (Value::Null, false),
+        ] {
             let mut init = init_params(version);
-            if advertised {
-                init["capabilities"]["elicitation"] = json!({});
+            if !capability.is_null() {
+                init["capabilities"]["elicitation"] = capability;
             }
             let mut s = McpSession::spawn_uninitialized(|_| {});
             s.request(json!({"jsonrpc":"2.0","method":"initialize","id":0,"params":init}));
@@ -504,6 +535,18 @@ fn schemas_guidance_and_elicitation_follow_negotiation() {
                 ("hachi_apply_plan", json!({"plan":{"operations":[]}})),
             ] {
                 let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+                if name == "hachi_apply_plan" {
+                    assert_eq!(tool["annotations"]["destructiveHint"], true);
+                    let operation = &tool["inputSchema"]["properties"]["plan"]["properties"]["operations"]
+                        ["items"];
+                    assert_eq!(operation["properties"]["diff"]["type"], "string");
+                    assert!(
+                        !operation["required"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!("diff"))
+                    );
+                }
                 assert_eq!(tool["outputSchema"].is_object(), structured);
                 args["guide"] = json!(true);
                 args["token"] = start["token"].clone();
@@ -649,5 +692,623 @@ fn large_plans_do_not_retain_a_descriptor_per_file_or_directory() {
         tool_payload(&s.call("hachi_apply_plan", args))["summary"]["noop"],
         300
     );
+    s.finish();
+}
+
+#[test]
+fn overrides_distinguish_product_identity_from_explicit_stack_references() {
+    let tmp = repo();
+    let root = tmp.path();
+    let app = root.join(".code-generation-config");
+    write_file(&app.join("stack").join(RULE), "[policy]\nstrict=true\n");
+    let overrides = app.join("product/overrides/rust-backend/design-rules/domain");
+    write_file(
+        &overrides.join("loan.toml"),
+        "[metadata]\nrule_id='product-loan'\n[policy]\nstrict=false\n",
+    );
+    write_file(
+        &overrides.join("audit.toml"),
+        "[metadata]\nrule_id='product-audit-log'\n[rule]\nname='Audit log'\n",
+    );
+    write_file(
+        &overrides.join("other.toml"),
+        "[metadata]\nrule_id='other'\noverrides='loan'\nsection='policy'\n",
+    );
+    write_file(
+        &app.join("product/compliance/rust-backend.md"),
+        "| Rule ID | Description | Compliance Scan Prompt |\n|---|---|---|\n| product-audit-log | Log | Verify logging |\n| product-loan | Policy | Verify policy |\n| other | Other | Verify loans |\n",
+    );
+    let mut s = McpSession::spawn(|_| {});
+    let report = call(
+        &mut s,
+        root,
+        "hachi_audit",
+        json!({"scope":"target","target":"rust-backend"}),
+    );
+    assert_eq!(report["summary"]["by_category"]["override"], 0, "{report}");
+    write_file(&overrides.join("bad.toml"), "[broken toml ===");
+    let report = call(&mut s, root, "hachi_audit", json!({}));
+    assert!(has(&report, "invalid_override"), "{report}");
+    let out = hachi_cmd(root)
+        .args(["audit", "--fail-on", "none"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "invalid_override"
+                && f["severity"] == "error"
+                && f["path"].as_str().unwrap().ends_with("/bad.toml"))
+    );
+    s.finish();
+}
+
+#[test]
+fn feature_and_manifest_audits_include_unresolved_owners_without_source_roots() {
+    let tmp = repo();
+    let root = tmp.path();
+    let product = ".code-generation-config/product/product.toml";
+    let features = ".code-generation-config/product/features/feature-scope.toml";
+    let orphan = ".code-generation-config/product/contracts/orphan.toml";
+    let project = ".code-generation-config/config/project.toml";
+    write_file(&root.join(project), "[project]\nname='sample'\n");
+    write_file(
+        &root.join(features),
+        "[phases]\nphase_1=['LF-02']\n[[features]]\nid='LF-02'\n[features.owners]\nbackend='loans'\nrust_sdk='missing_mod'\n",
+    );
+    write_file(&root.join(orphan), "feature='LF-02'\nowners=['missing']\n");
+    let mut s = McpSession::spawn(|_| {});
+    for path in [product, features, project, orphan] {
+        let audit = call(
+            &mut s,
+            root,
+            "hachi_audit",
+            json!({"scope":"path","path":path}),
+        );
+        assert!(!has(&audit, "unowned_path"), "{audit}");
+        if path == orphan {
+            for code in ["missing_binding", "missing_owner", "undeclared_target"] {
+                assert!(has(&audit, code), "{audit}");
+            }
+        }
+        if path == features {
+            assert!(has(&audit, "missing_binding"));
+        }
+    }
+    for modules in [1, 0] {
+        if modules == 0 {
+            write_file(
+                &root.join(product),
+                "[targets]\nactive=['rust-backend','rust-sdk']\n",
+            );
+        }
+        let audit = call(
+            &mut s,
+            root,
+            "hachi_audit",
+            json!({"scope":"feature","feature":"LF-02"}),
+        );
+        let findings = audit["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| f["code"] == "missing_binding"
+                && f["path"] == features
+                && f["message"].as_str().unwrap().contains("rust-sdk")),
+            "{audit}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["path"] == orphan && f["code"] == "missing_owner"),
+            "{audit}"
+        );
+    }
+    write_file(
+        &root.join(product),
+        "[targets]\nactive=['rust-backennd']\n[[modules]]\nname='loans'\ntarget='rust-backennd'\nlayers=['domain']\n",
+    );
+    let report = call(&mut s, root, "hachi_audit", json!({}));
+    assert!(
+        has(&report, "unregistered_target") && has(&report, "inactive_module"),
+        "{report}"
+    );
+    s.finish();
+}
+
+#[test]
+fn shipped_feature_and_application_layouts_resolve_both_directions() {
+    let tmp = repo();
+    let root = tmp.path();
+    let app = root.join(".code-generation-config");
+    let stack = app.join("stack");
+    let registry = "_cross_target/folder-structures/repo.toml";
+    fs::copy(real_stack_root().join(registry), stack.join(registry)).unwrap();
+    let rows = [
+        (
+            "react-web",
+            "loans",
+            "features",
+            "components",
+            "web/apps/staff/src/features/loans/components/BorrowButton.tsx",
+            "export function borrow() {}",
+        ),
+        (
+            "react-web",
+            "web",
+            "app",
+            "errors",
+            "web/apps/web/src/app/errors/RootErrorBoundary.tsx",
+            "export function borrow() {}",
+        ),
+        (
+            "swift-app",
+            "Shelving",
+            "presentation",
+            "screens",
+            "ios/swift-app/Sources/AcmeFeatureShelving/Screens/DetailRoute.swift",
+            "func borrow() {}",
+        ),
+        (
+            "macos-app",
+            "Browsing",
+            "presentation",
+            "windows",
+            "macos/macos-app/Sources/AcmeFeatureBrowsing/Windows/DetailRoute.swift",
+            "func borrow() {}",
+        ),
+        (
+            "kotlin-app",
+            "loans",
+            "presentation",
+            "navigation",
+            "android/feature/loans/src/main/kotlin/com/acme/feature/loans/presentation/navigation/LoansNavigation.kt",
+            "fun borrow() {}",
+        ),
+        (
+            "wear-app",
+            "waiting",
+            "presentation",
+            "navigation",
+            "android/wear/feature/waiting/src/main/kotlin/com/acme/wear/feature/waiting/presentation/navigation/WaitingWearNavigation.kt",
+            "fun borrow() {}",
+        ),
+    ];
+    let mut manifest = "[targets]\nactive=['react-web','browser-extension','graphics','swift-app','macos-app','wear-app','kotlin-app']\n[[targets.exemptions]]\ntarget='graphics'\nreason='Shared rendering crates'\n".to_string();
+    for (target, module, layer, category, source, text) in rows {
+        manifest.push_str(&format!("[[modules]]\ntarget='{target}'\nname='{module}'\nlayers=['{layer}']\nfeatures=['LF-02']\n"));
+        let layout = format!("{target}/folder-structures/{layer}/{category}.toml");
+        write_file(
+            &stack.join(&layout),
+            &fs::read_to_string(real_stack_root().join(layout)).unwrap(),
+        );
+        write_file(&root.join(source), text);
+    }
+    write_file(&app.join("product/product.toml"), &manifest);
+    for (index, names) in [
+        (1, &["ErrorFallback.tsx", "logDevelopment.ts"][..]),
+        (4, &["LoansKey.kt", "LoansCallbacks.kt"][..]),
+    ] {
+        for name in names {
+            write_file(&root.join(rows[index].4).with_file_name(name), "");
+        }
+    }
+    write_file(
+        &root.join("graphics/crates/vulkan/infrastructure/src/vk/device.rs"),
+        "pub fn draw() {}",
+    );
+    let nested = "web/extensions/browser-extension/src/module.ts";
+    write_file(&root.join(nested), "export function extension() {}");
+    let mut s = McpSession::spawn(|_| {});
+    let report = call(&mut s, root, "hachi_audit", json!({}));
+    assert_eq!(
+        report["summary"]["by_category"]["structural"], 0,
+        "{}",
+        report["findings"]
+    );
+    let web = call(
+        &mut s,
+        root,
+        "hachi_audit",
+        json!({"scope":"path","path":"web"}),
+    );
+    assert!(
+        web["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == nested && f["code"] == "missing_comment"),
+        "{web}"
+    );
+    let feature = call(&mut s, root, "hachi_trace", json!({"feature":"LF-02"}));
+    for (target, module, layer, _, source, _) in rows {
+        let reverse = call(
+            &mut s,
+            root,
+            "hachi_trace",
+            json!({"path":source,"symbol":"borrow"}),
+        );
+        assert_eq!(reverse["files"][0]["module"], module, "{reverse}");
+        assert_eq!(reverse["files"][0]["layer"], layer);
+        let forward = call(
+            &mut s,
+            root,
+            "hachi_trace",
+            json!({"module":module,"target":target}),
+        );
+        for trace in [&feature, &forward] {
+            assert!(
+                trace["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f["path"] == source),
+                "{trace}"
+            );
+        }
+        let bad = root.join(source).with_file_name(format!(
+            "other/Unexpected.{}",
+            source.rsplit_once('.').unwrap().1
+        ));
+        write_file(&bad, "");
+        let audit = call(
+            &mut s,
+            root,
+            "hachi_audit",
+            json!({"scope":"path","path":bad.strip_prefix(root).unwrap()}),
+        );
+        assert!(has(&audit, "undeclared_file"), "{target} {audit}");
+    }
+    s.finish();
+}
+
+#[test]
+fn migrations_use_both_compared_revisions_and_stack_relative_sarif() {
+    let tmp = repo();
+    let root = tmp.path();
+    let shared = "_cross_target/design-rules/shared/loan.toml";
+    let moved = "_cross_target/design-rules/shared/moved.toml";
+    let backend = "[metadata]\nbinds=['rust-backend']\nlayer='domain'\n";
+    let sdk = "[metadata]\nbinds=['rust-sdk']\n";
+    write_file(
+        &root.join(".code-generation-config/stack").join(shared),
+        sdk,
+    );
+    run_git(root, &["init", "-q"]);
+    run_git(root, &["config", "user.email", "ci@example.invalid"]);
+    run_git(root, &["config", "user.name", "Hachi Test"]);
+    for (tag, dir, files) in [
+        ("before", "old", [(shared, backend), (moved, backend)]),
+        (
+            "after",
+            "new stack",
+            [
+                (shared, "[metadata]\nbinds=['rust-backend']\nversion='2'\n"),
+                (moved, sdk),
+            ],
+        ),
+    ] {
+        for (file, text) in files {
+            write_file(&root.join(dir).join(file), text);
+        }
+        tag_tree(root, tag, &files);
+    }
+    let mut s = McpSession::spawn(|_| {});
+    for (from, to) in [
+        ("old", "new stack"),
+        ("before", "after"),
+        ("old", "after"),
+        ("before", "new stack"),
+    ] {
+        let mut args = json!({"scope":"stack-upgrade","from":from,"to":to});
+        let report = call(&mut s, root, "hachi_audit", args.clone());
+        let tasks = report["migration_tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2, "{report}");
+        assert_eq!(tasks[0]["impacted_targets"], json!(["rust-backend"]));
+        assert_eq!(tasks[0]["impacted_modules"][0]["name"], "loans");
+        assert_eq!(tasks[0]["impacted_files"], json!([FILE]));
+        assert_eq!(
+            tasks[1]["impacted_targets"],
+            json!(["rust-backend", "rust-sdk"])
+        );
+        args["target"] = json!("rust-sdk");
+        let report = call(&mut s, root, "hachi_audit", args.clone());
+        assert_eq!(report["migration_tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(report["migration_tasks"][0]["path"], moved);
+        args["target"] = json!("rust-backend");
+        args["format"] = json!("sarif");
+        let sarif = call(&mut s, root, "hachi_audit", args);
+        let run = &sarif["runs"][0];
+        let uri = run["originalUriBaseIds"]["STACK_ROOT"]["uri"]
+            .as_str()
+            .unwrap();
+        assert!(uri.starts_with("file:///") && uri.ends_with('/'));
+        if to == "new stack" {
+            assert!(uri.ends_with("/new%20stack/"));
+        }
+        assert_eq!(run["results"].as_array().unwrap().len(), 2);
+        for item in run["results"].as_array().unwrap() {
+            let location = &item["locations"][0]["physicalLocation"]["artifactLocation"];
+            assert_eq!(location["uriBaseId"], "STACK_ROOT");
+            assert!(
+                location["uri"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("_cross_target/")
+            );
+        }
+    }
+    let cli = hachi_cmd(root)
+        .args([
+            "audit",
+            "--scope",
+            "stack-upgrade",
+            "--target",
+            "rust-backend",
+            "--from",
+            "old",
+            "--to",
+            "new stack",
+            "--format",
+            "sarif",
+            "--fail-on",
+            "warning",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli.status.code(), Some(1));
+    let sarif: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert!(sarif["runs"][0]["originalUriBaseIds"]["STACK_ROOT"]["uri"].is_string());
+    s.finish();
+}
+
+#[test]
+fn trace_and_audit_use_git_selection_and_stream_large_sources() {
+    let tmp = repo();
+    let root = tmp.path();
+    run_git(root, &["init", "-q"]);
+    write_file(&root.join(".gitignore"), ".build/\nbuild/\ntarget/\n");
+    let ignored = "backend/.build/checkouts/dep/src/lib.rs";
+    write_file(&root.join(ignored), "pub fn dependency() {}");
+    let dir = "backend/crates/loans/domain/src/models";
+    let mut s = McpSession::spawn(|_| {});
+    for name in ["target", "build"] {
+        let file = format!("{dir}/{name}/mod.rs");
+        write_file(&root.join(&file), "pub fn ship() {}");
+        run_git(root, &["add", "-f", &file]);
+        let report = call(
+            &mut s,
+            root,
+            "hachi_audit",
+            json!({"scope":"path","path":file}),
+        );
+        assert!(has(&report, "missing_comment"));
+        let trace = call(
+            &mut s,
+            root,
+            "hachi_trace",
+            json!({"path":file,"symbol":"ship"}),
+        );
+        assert_eq!(trace["files"][0]["path"], file);
+    }
+    for i in 0..5 {
+        let file = format!("{dir}/large{i}.rs");
+        write_file(
+            &root.join(&file),
+            &format!(
+                "// {}\n/// A documented item.\npub fn large{i}() {{}}\n",
+                "x".repeat(1_900_000)
+            ),
+        );
+        run_git(root, &["add", &file]);
+    }
+    let report = call(&mut s, root, "hachi_audit", json!({}));
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["path"] != ignored)
+    );
+    let trace = call(
+        &mut s,
+        root,
+        "hachi_trace",
+        json!({"target":"rust-backend"}),
+    );
+    assert_eq!(trace["files"].as_array().unwrap().len(), 8);
+    let symbols = trace["symbols"].as_array().unwrap();
+    assert_eq!(symbols.iter().filter(|s| s["name"] == "ship").count(), 2);
+    assert!(symbols.iter().any(|s| s["name"] == "large4"));
+    assert!(symbols.iter().all(|s| s["name"] != "dependency"));
+    let ops: Vec<_> = (0..5)
+        .map(|i| json!({"path":format!("{dir}/large{i}.rs"),"action":"update","content":"small"}))
+        .collect();
+    for approve in [false, true] {
+        let result = call(
+            &mut s,
+            root,
+            "hachi_apply_plan",
+            json!({"approve":approve,"plan":{"operations":ops}}),
+        );
+        assert_eq!(result["summary"]["update"], 5);
+    }
+    s.finish();
+}
+
+#[test]
+fn oversized_diffs_are_optional_and_previews_fit_an_apply_frame() {
+    let tmp = repo();
+    let root = tmp.path();
+    write_file(
+        &root.join(".code-generation-config/stack").join(TEMPLATE),
+        "[template]\nbody='{Body}'\n",
+    );
+    let mut s = McpSession::spawn(|_| {});
+    let output = "backend/notes.ts";
+    write_file(&root.join(output), &"a".repeat(1_500_000));
+    let plan = call(
+        &mut s,
+        root,
+        "hachi_render_artifact",
+        json!({"target":"rust-backend","mode":"skeleton","template_path":"rust/loan.toml","output_path":output,"substitutions":{"Body":"b".repeat(1_500_000)}}),
+    );
+    let op = &plan["operations"][0];
+    assert!(op.get("diff").is_none());
+    assert_eq!(op["content"].as_str().unwrap().len(), 1_500_000);
+    let result = call(&mut s, root, "hachi_apply_plan", json!({"plan":plan}));
+    assert_eq!(result["summary"]["update"], 1);
+    s.finish();
+}
+
+#[test]
+fn contract_path_and_id_share_live_owners_and_feature_filters() {
+    let tmp = repo();
+    let root = tmp.path();
+    write_file(
+        &root.join(CONTRACT),
+        "id='routes'\nowner='rust-backend'\nconsumers=['rust-sdk']\nfeature='LF-02'\n",
+    );
+    let manifest = root.join(".code-generation-config/product/product.toml");
+    writeln!(
+        fs::OpenOptions::new().append(true).open(manifest).unwrap(),
+        "[[modules]]\nname='other'\ntarget='rust-backend'\nlayers=['domain']\nfeatures=['OTHER']"
+    )
+    .unwrap();
+    write_file(
+        &root.join("backend/crates/other/domain/src/lib.rs"),
+        "fn other() {}",
+    );
+    let mut s = McpSession::spawn(|_| {});
+    let by_id = call(&mut s, root, "hachi_impact", json!({"contract":"routes"}));
+    assert_eq!(by_id["traced_files"][0]["path"], FILE);
+    assert_eq!(by_id["traced_files"].as_array().unwrap().len(), 1);
+    for path in ["product/contracts/routes.toml", CONTRACT] {
+        let by_path = call(&mut s, root, "hachi_impact", json!({"paths":[path]}));
+        for key in [
+            "traced_files",
+            "traced_symbols",
+            "declared_impacts",
+            "advisory_impacts",
+        ] {
+            assert_eq!(by_path[key], by_id[key], "{key}");
+        }
+    }
+    s.finish();
+}
+
+#[test]
+fn live_evidence_never_displaces_dependencies_warnings_or_its_own_file() {
+    let tmp = repo();
+    let root = tmp.path();
+    fs::remove_file(root.join(FILE)).unwrap();
+    write_file(
+        &root.join(".code-generation-config/product/contracts/bad.toml"),
+        "producer='nobody'\n",
+    );
+    let mut s = McpSession::spawn(|_| {});
+    let impact = |s: &mut McpSession, guide: bool, max: usize| {
+        call(
+            s,
+            root,
+            "hachi_impact",
+            json!({"contract":"routes","guide":guide,"max_bytes":max}),
+        )
+    };
+    let plain = impact(&mut s, false, 16384);
+    let guided = impact(&mut s, true, 16384);
+    for baseline in [&plain, &guided] {
+        assert!(baseline.get("traced_files").is_none() && baseline.get("traced_symbols").is_none());
+        assert!(!baseline["warnings"].as_array().unwrap().is_empty());
+    }
+    for i in 0..65 {
+        write_file(
+            &root.join(format!("backend/crates/loans/domain/src/models/item{i}.rs")),
+            "fn t() {}",
+        );
+    }
+    for (guide, baseline) in [(false, plain), (true, guided)] {
+        for limit in [1536, 1800, 2048, 2304, 4096, 16384] {
+            let result = impact(&mut s, guide, limit);
+            let len = result.to_string().len();
+            assert!(len <= limit);
+            assert_eq!(result["budget"]["used_bytes"], len);
+            if limit == 16384 {
+                for key in ["declared_impacts", "advisory_impacts", "warnings"] {
+                    assert_eq!(result[key], baseline[key]);
+                }
+                assert_eq!(result["budget"]["truncated"], false);
+                assert!(!result["traced_symbols"].as_array().unwrap().is_empty());
+            }
+            for symbol in result["traced_symbols"].as_array().into_iter().flatten() {
+                assert!(
+                    result["traced_files"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|f| f["path"] == symbol["path"])
+                );
+            }
+        }
+    }
+    // Leave just enough room for the exact dependency response, including
+    // its counters, without reserving even the two empty trace arrays.
+    let rules = root.join(".code-generation-config/stack/rust-backend/design-rules/domain");
+    for i in 1..=84 {
+        write_file(
+            &rules.join(format!("r{i}.toml")),
+            &format!("[metadata]\nrule_id='r{i}'\nlayer='domain'\n"),
+        );
+    }
+    let mut args = json!({"target":"rust-backend","max_bytes":65536});
+    let mut full = call(&mut s, root, "hachi_impact", args.clone());
+    for key in ["traced_files", "traced_symbols"] {
+        full.as_object_mut().unwrap().remove(key);
+    }
+    let limit = full.to_string().len();
+    args["max_bytes"] = json!(limit);
+    let tight = call(&mut s, root, "hachi_impact", args);
+    assert_eq!(tight["budget"]["truncated"], false);
+    assert_eq!(tight["declared_impacts"], full["declared_impacts"]);
+    assert!(tight["declared_impacts"].as_array().unwrap().len() >= 84);
+    assert!(tight.get("traced_files").is_none());
+    s.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelled_and_disconnected_apply_workers_release_their_slots_while_locked() {
+    use std::time::{Duration, Instant};
+    let tmp = repo();
+    let root = tmp.path();
+    let lock = fs::File::open(root).unwrap();
+    lock.lock().unwrap();
+    let mut s = McpSession::spawn(|_| {});
+    let plan = json!({"operations":[{"action":"create","path":"blocked","content":"new"}]});
+    // More requests than the worker pool holds. Each cancelled request has
+    // to release its slot even though the repository remains locked.
+    for id in 1..=12 {
+        let start = s.request(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"hachi_apply_plan","_meta":{"progressToken":id},"arguments":{"repo_dir":root,"approve":true,"plan":plan}}}));
+        assert_eq!(start["params"]["progress"], 0, "{start}");
+        std::thread::sleep(Duration::from_millis(35));
+        if id < 12 {
+            let stdin = s.child.stdin.as_mut().unwrap();
+            writeln!(stdin,"{}",json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})).unwrap();
+            stdin.flush().unwrap();
+        }
+    }
+    drop(s.child.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            s.child.kill().unwrap();
+            s.child.wait().unwrap();
+            panic!("server waited on a held repository after EOF");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!root.join("blocked").exists());
     s.finish();
 }

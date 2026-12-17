@@ -55,6 +55,32 @@ impl Output {
             self.value["budget"]["truncated"] = json!(true);
         }
     }
+    // Optional live evidence must not reserve space or change the historical
+    // dependency truncation flag. Include the key and brackets on first use.
+    pub(super) fn push_trace(&mut self, key: &str, item: Value) -> bool {
+        let overhead = if self.value.get(key).is_some() {
+            1
+        } else {
+            key.len() + 6
+        };
+        let Some(remaining) = self
+            .remaining
+            .checked_sub(item.to_string().len() + overhead)
+        else {
+            return false;
+        };
+        self.remaining = remaining;
+        self.value
+            .as_object_mut()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap()
+            .push(item);
+        true
+    }
+
     // Temporarily reclaim space for other sections, then restore as much
     // of this list as still fits. The deferred list is itself budget-bounded.
     pub(super) fn defer_tail(&mut self, name: &str, reserve: usize) -> Vec<Value> {
@@ -93,6 +119,9 @@ pub(crate) fn with_guidance(mut value: Value, guidance: Value) -> String {
     let max = value["budget"]["max_bytes"].as_u64().unwrap() as usize;
     value["budget"]["used_bytes"] = json!(max);
     value["guidance"] = guidance;
+    let object = value.as_object_mut().unwrap();
+    let files = object.remove("traced_files");
+    let symbols = object.remove("traced_symbols");
     let mut lists = Vec::new();
     for (name, item) in value.as_object_mut().unwrap() {
         if name != "recommended_gates"
@@ -125,6 +154,25 @@ pub(crate) fn with_guidance(mut value: Value, guidance: Value) -> String {
     for (name, list) in lists {
         for item in list {
             out.push(&name, item);
+        }
+    }
+    if let Some(Value::Array(files)) = files {
+        let mut retained = std::collections::BTreeSet::new();
+        for file in files {
+            let path = file["path"].as_str().unwrap().to_owned();
+            if !out.push_trace("traced_files", file) {
+                break;
+            }
+            retained.insert(path);
+        }
+        if let Some(Value::Array(symbols)) = symbols {
+            for symbol in symbols {
+                if retained.contains(symbol["path"].as_str().unwrap())
+                    && !out.push_trace("traced_symbols", symbol)
+                {
+                    break;
+                }
+            }
         }
     }
     if out.value["budget"].get("returned_rules").is_some() {

@@ -10,17 +10,51 @@ pub(super) struct Source<'a> {
     pub kind: &'static str,
 }
 
-fn source_entry(name: &str) -> bool {
-    !matches!(
-        name,
-        ".git"
-            | ".code-generation-config"
-            | "target"
-            | "build"
-            | "node_modules"
-            | ".gradle"
-            | ".venv"
-    )
+// Only use Git for selection. Files are still discovered and opened through
+// held repository handles, so a stale index cannot redirect a read.
+fn git_sources(root: &QueryRoot, roots: &BTreeSet<String>) -> Result<Option<BTreeSet<String>>> {
+    if roots.is_empty() || !root.path().ancestors().any(|p| p.join(".git").exists()) {
+        return Ok(None);
+    }
+    let mut args = vec![
+        "--literal-pathspecs",
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+    ];
+    args.extend(roots.iter().map(String::as_str));
+    let paths = crate::graph::diff::git(root.path(), &args, &BTreeSet::new())?;
+    Ok(Some(
+        paths.split_terminator('\0').map(str::to_owned).collect(),
+    ))
+}
+
+fn source_entry(file: &str, git: Option<&BTreeSet<String>>) -> bool {
+    if file
+        .split('/')
+        .any(|p| matches!(p, ".git" | ".code-generation-config"))
+    {
+        return false;
+    }
+    if let Some(paths) = git {
+        let prefix = format!("{file}/");
+        return paths.contains(file)
+            || paths
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|p| p.starts_with(&prefix));
+    }
+    // Without an index, avoid dependency caches but allow source modules
+    // named build or target below a source directory.
+    !file.split('/').take_while(|p| *p != "src").any(|p| {
+        matches!(
+            p,
+            "target" | "build" | ".build" | "node_modules" | ".gradle" | ".venv"
+        )
+    })
 }
 
 impl Source<'_> {
@@ -47,7 +81,6 @@ impl Source<'_> {
             return Ok(vec![]);
         };
         let text = root.read(&self.path)?;
-        budget.charge(text.len())?;
         let mut declarations = vec![];
         for s in symbols::scan(&text, lang)? {
             if name.is_empty() || s.name == name {
@@ -95,14 +128,16 @@ impl ArchGraph {
         } else {
             roots.extend(paths.iter().cloned());
         }
+        let tracked = git_sources(root, &roots)?;
+        let include = |file: &str| source_entry(file, tracked.as_ref());
         let mut files = BTreeSet::new();
         for raw in roots {
             let base = path(&raw)?;
-            if !base.split('/').all(source_entry) {
+            if !include(&base) {
                 continue;
             }
             if (raw.ends_with('/') || !paths.is_empty()) && root.is_dir(&base)? {
-                files.extend(root.list_filtered(&base, budget, source_entry)?);
+                files.extend(root.list_filtered(&base, budget, &include)?);
             } else if !raw.ends_with('/') && root.open_file(&base)?.is_some() {
                 files.insert(base);
             }
@@ -140,7 +175,8 @@ impl ArchGraph {
             for &target in owner.targets.keys().filter(|t| targets.contains(**t)) {
                 let module = modules
                     .iter()
-                    .find(|(base, m)| m.target == target && under(&file, base))
+                    .filter(|(base, m)| m.target == target && module_matches(base, &file, false))
+                    .max_by_key(|(base, _)| base.len())
                     .map(|(_, m)| *m);
                 budget.charge(file.len() + std::mem::size_of::<Source>())?;
                 result.push(Source {
@@ -202,13 +238,13 @@ pub(in crate::query::graph) fn impact(
         {
             continue;
         }
-        out.push("traced_files", source.record());
-        if out.remaining < 64 {
-            out.value["budget"]["truncated"] = json!(true);
+        if !out.push_trace("traced_files", source.record()) {
             break;
         }
         for symbol in source.symbols(&root, &mut budget, "")? {
-            out.push("traced_symbols", symbol);
+            if !out.push_trace("traced_symbols", symbol) {
+                break;
+            }
         }
     }
     Ok(())

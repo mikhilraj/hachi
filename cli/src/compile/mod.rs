@@ -48,7 +48,17 @@ fn invalid(reason: &str) -> HachiError {
 
 pub(crate) fn path(raw: &str) -> Result<String> {
     let path = relative(raw)?;
-    if path.contains(char::is_control) || path.split('/').any(|p| p.eq_ignore_ascii_case(".git")) {
+    if path.contains(char::is_control)
+        || path.split('/').any(|part| {
+            let name = part.trim_end_matches(['.', ' ']);
+            name.eq_ignore_ascii_case(".git")
+                || name.split_once('~').is_some_and(|(stem, digits)| {
+                    stem.eq_ignore_ascii_case("git")
+                        && !digits.is_empty()
+                        && digits.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
+    {
         return Err(invalid("invalid repository path"));
     }
     Ok(path)
@@ -72,7 +82,8 @@ struct PlannedFileOp {
     base_sha256: Option<String>,
     post_sha256: String,
     content: String,
-    diff: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff: Option<String>,
     provenance: BTreeSet<String>,
 }
 
@@ -187,10 +198,21 @@ struct Compiler {
     ctx: QueryContext,
     repo: QueryRoot,
     budget: ResponseBudget,
+    budget_reads: bool,
+    diff_bytes: usize,
     plan: ChangePlan,
 }
 
 impl Compiler {
+    // Audits and traces scan evidence one file at a time. Previews and
+    // artifact inspections retain their existing aggregate input bound.
+    fn charge_read(&mut self, text: &str) -> Result<()> {
+        if self.budget_reads {
+            self.budget.charge(text.len())?;
+        }
+        Ok(())
+    }
+
     fn source(&mut self, source: &str) -> Result<String> {
         check_cancelled()?;
         let root = if source.starts_with("product/") || source.starts_with("config/") {
@@ -202,7 +224,7 @@ impl Compiler {
             &self.ctx.stack
         };
         let text = root.read(source)?;
-        self.budget.charge(text.len())?;
+        self.charge_read(&text)?;
         Ok(text)
     }
 
@@ -215,11 +237,11 @@ impl Compiler {
         let Some(app) = &self.ctx.app else {
             return Ok(None);
         };
-        let Some(text) = app.read_optional(source)? else {
-            return Ok(None);
-        };
-        self.budget.charge(text.len())?;
-        Ok(Some(text))
+        let text = app.read_optional(source)?;
+        if let Some(text) = &text {
+            self.charge_read(text)?;
+        }
+        Ok(text)
     }
 
     fn optional_metadata(&mut self, source: &str) -> Result<Option<Toml>> {
@@ -251,7 +273,7 @@ impl Compiler {
             _ => return Err(HachiError::PathEscape(path)),
         }
         let text = self.repo.read(&path)?;
-        self.budget.charge(text.len())?;
+        self.charge_read(&text)?;
         if text.contains('\0') {
             return Err(invalid("expected text without NUL"));
         }
@@ -277,8 +299,14 @@ impl Compiler {
             Some(s) if s == content => "noop",
             _ => "update",
         };
+        // Optional hunks must never consume space needed for later edits.
         let diff = diff(&path, old, &content);
-        self.budget.charge(diff.len())?;
+        let diff = if self.diff_bytes + diff.len() <= MAX_QUERY_RESPONSE_BYTES as usize / 2 {
+            self.diff_bytes += diff.len();
+            Some(diff)
+        } else {
+            None
+        };
         let base_sha256 = old.map(hash);
         self.plan.operations.push(PlannedFileOp {
             path,
@@ -322,14 +350,23 @@ impl Compiler {
 }
 
 impl GraphCache {
-    pub(crate) fn compile_tool(&self, repo: &Path, name: &str, args: &Args) -> Result<Value> {
-        if name == "hachi_apply_plan" {
-            return apply::run(self, repo, args);
-        }
+    pub(crate) fn apply_plan(
+        &self,
+        repo: &Path,
+        args: &Args,
+        input_closed: &std::sync::atomic::AtomicBool,
+    ) -> Result<Value> {
+        apply::run(self, repo, args, input_closed)
+    }
+
+    fn compiler(&self, repo: &Path, name: &str, args: &Args) -> Result<Compiler> {
         let resolved = Self::resolve(repo)?;
         let graph = self.load(&resolved)?.0;
         let target = arg(args, "target");
-        if !target.is_empty() {
+        if args.contains_key("target") {
+            if target.trim() != target || target.is_empty() {
+                return Err(invalid("invalid target selector"));
+            }
             ensure_active_target(target, &graph.scope)?;
         }
         let scope = if !arg(args, "feature").is_empty() {
@@ -350,18 +387,24 @@ impl GraphCache {
             next_questions: vec![],
             warnings: vec![],
         };
-        let mut compiler = Compiler {
+        Ok(Compiler {
             graph,
             ctx: query_context(resolved)?,
             repo: QueryRoot {
                 dir: Dir::open(repo)?,
             },
             budget: ResponseBudget::new(),
+            budget_reads: !matches!(name, "hachi_audit" | "hachi_trace"),
+            diff_bytes: 0,
             plan,
-        };
+        })
+    }
+
+    pub(crate) fn compile_tool(&self, repo: &Path, name: &str, args: &Args) -> Result<Value> {
+        let mut compiler = self.compiler(repo, name, args)?;
         match name {
             "hachi_trace" => compiler.trace(args),
-            "hachi_audit" => compiler.audit(args),
+            "hachi_audit" => compiler.audit(args)?.format(arg(args, "format")),
             "hachi_resolve_contract" | "hachi_finalize_product" => {
                 compiler.contracts(args, name == "hachi_finalize_product")
             }
@@ -376,6 +419,16 @@ impl GraphCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn git_aliases_are_rejected_at_component_boundaries() {
+        for name in [".git.", ".GiT . ", "GIT~1", "git~007", "GiT~21.. "] {
+            assert!(path(&format!("src/{name}/file")).is_err());
+        }
+        for name in ["git", ".github", "git~", "git~1a", "legit~1"] {
+            assert!(path(&format!("src/{name}/file")).is_ok());
+        }
+    }
+
     #[test]
     fn unified_hunks_cover_empty_and_unterminated_files() {
         assert_eq!(

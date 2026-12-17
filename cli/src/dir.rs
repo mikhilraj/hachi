@@ -352,7 +352,21 @@ impl Dir {
     /// dropped (or the process ends).
     #[cfg(unix)]
     pub(crate) fn lock_exclusive(&self) -> Result<File> {
-        imp::lock_exclusive(self)
+        let file = imp::lock_handle(self)?;
+        file.lock().map_err(|e| HachiError::io(&self.path, e))?;
+        Ok(file)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn lock_exclusive_while(&self, wait: impl Fn() -> Result<()>) -> Result<File> {
+        let file = imp::lock_handle(self)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => wait()?,
+                Err(std::fs::TryLockError::Error(e)) => return Err(HachiError::io(&self.path, e)),
+            }
+        }
     }
 
     /// The directory's descriptor.
@@ -1200,7 +1214,7 @@ mod imp {
         }
     }
 
-    pub(super) fn lock_exclusive(dir: &Dir) -> Result<File> {
+    pub(super) fn lock_handle(dir: &Dir) -> Result<File> {
         let io_err = |e| HachiError::io(&dir.path, e);
         // A new open of the directory, so the lock belongs to this file alone.
         let file = open_at(
@@ -1211,7 +1225,6 @@ mod imp {
         )
         .map(File::from)
         .map_err(io_err)?;
-        file.lock().map_err(io_err)?;
         Ok(file)
     }
 

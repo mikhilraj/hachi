@@ -23,6 +23,13 @@ fn pattern(value: &str) -> Result<Regex> {
     Regex::new(&result).map_err(|_| invalid("invalid layout pattern"))
 }
 
+fn filenames(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(|c: char| !(c.is_alphanumeric() || "_-.{}".contains(c)))
+        .map(|word| word.trim_matches('.'))
+        .filter(|word| symbols::language(word).is_some())
+}
+
 struct Layout {
     folder: Regex,
     files: Vec<Regex>,
@@ -53,24 +60,20 @@ impl Compiler {
             if !declared.is_empty() && declared != layer {
                 continue;
             }
-            let folder = field(
-                paths,
-                if target == "kotlin-app" {
-                    "feature_path"
-                } else {
-                    "app_path"
-                },
-            );
-            if folder.is_empty() {
+            let Some(folder) = ["feature_path", "app_path"]
+                .into_iter()
+                .map(|key| field(paths, key))
+                .find(|v| !v.is_empty())
+            else {
                 continue;
-            }
+            };
             let files = doc
                 .get("files")
                 .and_then(Toml::as_table)
                 .into_iter()
                 .flat_map(|t| t.values())
                 .filter_map(Toml::as_str)
-                .filter(|v| symbols::language(v).is_some())
+                .flat_map(filenames)
                 .map(pattern)
                 .collect::<Result<Vec<_>>>()?;
             result.push(Layout {
@@ -81,6 +84,36 @@ impl Compiler {
         Ok(result)
     }
 
+    fn module_exists(&self, base: &str, paths: &[String]) -> Result<bool> {
+        let Some((parent, _)) = base.split_once("/{") else {
+            return self.repo.is_dir(base);
+        };
+        let Some(dir) = self.repo.dir.walk(&path_components(parent))? else {
+            return Ok(false);
+        };
+        let mut found = false;
+        dir.for_each_entry(&mut |name| {
+            check_cancelled()?;
+            if let Some(name) = name.to_str()
+                && !found
+                && dir::component_problem(name).is_none()
+                && dir.kind(name)? == Some(EntryKind::Dir)
+            {
+                let actual = if base.contains("{app}") {
+                    base.replace("{app}", name)
+                } else {
+                    format!("{parent}/{name}")
+                };
+                found = module_matches(base, &actual, false)
+                    && (paths.is_empty()
+                        || paths.iter().any(|p| under(&actual, p) || under(p, &actual)))
+                    && self.repo.is_dir(&actual)?;
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
     pub(super) fn structure(
         &mut self,
         modules: &[&ModuleSummary],
@@ -89,7 +122,7 @@ impl Compiler {
         report: &mut Report,
     ) -> Result<()> {
         let selected =
-            |base: &str| paths.is_empty() || paths.iter().any(|p| under(base, p) || under(p, base));
+            |base: &str| paths.is_empty() || paths.iter().any(|p| module_matches(base, p, true));
         for &m in modules {
             if m.phase == "2" || m.pending_identity {
                 continue;
@@ -97,11 +130,11 @@ impl Compiler {
             let bases = self.graph.module_paths(m);
             let mut found = false;
             for base in &bases {
-                if !selected(base) || !self.repo.is_dir(base)? {
+                if !selected(base) || !self.module_exists(base, paths)? {
                     continue;
                 }
                 found = true;
-                if m.target == "kotlin-app" {
+                if !separate_layer_dirs(m) {
                     continue;
                 }
                 for layer in &m.layers {
@@ -146,7 +179,8 @@ impl Compiler {
                     .iter()
                     .any(|m| m.target == target && rel.split('/').any(|part| part == m.name));
                 if misplaced
-                    || rel.starts_with("crates/")
+                    || matches!(target, "rust-backend" | "rust-sdk" | "desktop")
+                        && rel.starts_with("crates/")
                         && !rel.starts_with("crates/shared/")
                         && rel.split('/').count() >= 3
                 {
@@ -227,6 +261,22 @@ impl Compiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prose_extracts_each_file_template_and_preserves_compound_extensions() {
+        let names = filenames(
+            "{Feature}Navigation.kt holds the builder, {Screen}Key.kt and {Name}.test.tsx.",
+        )
+        .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "{Feature}Navigation.kt",
+                "{Screen}Key.kt",
+                "{Name}.test.tsx"
+            ]
+        );
+    }
 
     #[test]
     fn layout_slots_obey_directory_boundaries_and_literal_extensions() {

@@ -86,6 +86,7 @@ pub struct McpServer {
     workflows: Arc<workflow::Store>,
     offline: bool,
     elicitation: bool,
+    input_closed: Arc<AtomicBool>,
     /// Protocol revision agreed by this session's `initialize`; `None` until the session is
     /// initialized.
     protocol_version: Option<&'static str>,
@@ -98,6 +99,7 @@ impl McpServer {
             graphs: Arc::default(),
             workflows: Arc::default(),
             elicitation: false,
+            input_closed: Arc::default(),
             protocol_version: None,
         }
     }
@@ -121,12 +123,14 @@ impl McpServer {
         writer: W,
         hub: &InFlight,
     ) -> Result<()> {
+        self.input_closed.store(false, Ordering::SeqCst);
         let shared = SharedWriter {
             inner: Mutex::new(writer),
             hub,
         };
         let result = thread::scope(|scope| {
             let result = self.pump(&mut reader, &shared, scope);
+            self.input_closed.store(true, Ordering::SeqCst);
             if result.is_err() {
                 hub.active().cancel_all();
             }
@@ -153,6 +157,7 @@ impl McpServer {
             graphs: self.graphs.clone(),
             workflows: self.workflows.clone(),
             elicitation: self.elicitation,
+            input_closed: self.input_closed.clone(),
             protocol_version: self.protocol_version,
         }
     }
@@ -420,7 +425,11 @@ impl McpServer {
                     .unwrap_or(DEFAULT_PROTOCOL_VERSION);
                 self.protocol_version = Some(negotiated);
                 self.elicitation = self.structured_output()
-                    && msg["params"]["capabilities"]["elicitation"].is_object();
+                    && msg["params"]["capabilities"]["elicitation"]
+                        .as_object()
+                        .is_some_and(|caps| {
+                            caps.is_empty() || caps.get("form").is_some_and(Value::is_object)
+                        });
                 Some(jsonrpc_ok(
                     id,
                     json!({
@@ -694,12 +703,14 @@ impl McpServer {
     ) -> std::result::Result<ToolBody, ToolCallError> {
         if compiler::keys(name).is_some() {
             let repo = Path::new(args.get("repo_dir").and_then(Value::as_str).unwrap_or("."));
-            let mut result = self
-                .graphs
-                .compile_tool(repo, name, args)
-                .map_err(ToolCallError::ToolError)?;
+            let mut result = if name == "hachi_apply_plan" {
+                self.graphs.apply_plan(repo, args, &self.input_closed)
+            } else {
+                self.graphs.compile_tool(repo, name, args)
+            }
+            .map_err(ToolCallError::ToolError)?;
             compiler::elicitation(&mut result, self.elicitation);
-            let mut body = compiler::body(&result)?;
+            let mut body = compiler::body(&mut result)?;
             body.is_error = name == "hachi_apply_plan" && result["status"] == "error";
             return Ok(body);
         }
@@ -2158,7 +2169,12 @@ fn output_schema(name: &str) -> Option<Value> {
         };
         properties[field] = json!({"type":ty,"description":description});
     }
-    let required: Vec<_> = properties.as_object()?.keys().cloned().collect();
+    let required: Vec<_> = properties
+        .as_object()?
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "traced_files" | "traced_symbols"))
+        .cloned()
+        .collect();
     properties["guidance"] = workflow::guidance_schema();
     Some(json!({"type":"object","properties":properties,"required":required}))
 }

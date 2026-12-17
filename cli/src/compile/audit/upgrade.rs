@@ -1,10 +1,12 @@
-//! Git trees are compared by object ID without checkout. Only mixed
-//! directory/ref comparisons need the corresponding blob bytes.
+//! Git trees are compared by object ID without checkout. Read changed
+//! documents from their own revisions for migration attribution.
 use super::*;
 use crate::graph::diff::git;
 
 struct Tree {
-    git_root: Option<PathBuf>,
+    root: PathBuf,
+    nested: bool,
+    directory: Option<QueryRoot>,
     entries: BTreeMap<String, String>,
 }
 
@@ -44,7 +46,9 @@ impl Tree {
                 }
             }
             return Ok(Self {
-                git_root: None,
+                root: dir,
+                nested: false,
+                directory: Some(root),
                 entries,
             });
         }
@@ -78,6 +82,7 @@ impl Tree {
                 &filters,
             )?;
             let mut entries = BTreeMap::new();
+            let mut nested = false;
             for record in tree.split_terminator('\0') {
                 let (meta, raw) = record
                     .split_once('\t')
@@ -91,6 +96,7 @@ impl Tree {
                 if kind(file).is_none() || !targets.contains(file.split_once('/').unwrap().0) {
                     continue;
                 }
+                nested |= raw != file;
                 let oid = meta.split_ascii_whitespace().last().unwrap();
                 let file = path(file)?;
                 if entries.insert(file, oid.to_owned()).is_some() {
@@ -98,7 +104,11 @@ impl Tree {
                 }
             }
             let result = Self {
-                git_root: Some(root.to_owned()),
+                root: PathBuf::from(
+                    git(root, &["rev-parse", "--show-toplevel"], &filters)?.trim_end_matches('\n'),
+                ),
+                nested,
+                directory: None,
                 entries,
             };
             if !result.entries.is_empty() {
@@ -109,16 +119,35 @@ impl Tree {
         last.ok_or_else(|| invalid("stack revision or directory unavailable locally"))
     }
 
+    fn blob(&self, oid: &str) -> Result<String> {
+        git(&self.root, &["cat-file", "blob", oid], &BTreeSet::new())
+    }
+
+    fn metadata(&self, file: &str) -> Result<Option<Toml>> {
+        let Some(digest) = self.entries.get(file) else {
+            return Ok(None);
+        };
+        let text = if let Some(dir) = &self.directory {
+            let text = dir.read(file)?;
+            if hash(&text) != *digest {
+                return Err(invalid("stack changed during comparison"));
+            }
+            text
+        } else {
+            self.blob(digest)?
+        };
+        Ok(Some(
+            text.parse()
+                .unwrap_or_else(|_| Toml::Table(Default::default())),
+        ))
+    }
+
     fn digest(&self, key: &str, mixed: bool) -> Result<Option<String>> {
         let Some(value) = self.entries.get(key) else {
             return Ok(None);
         };
-        if mixed && let Some(root) = &self.git_root {
-            return Ok(Some(hash(&git(
-                root,
-                &["cat-file", "blob", value],
-                &BTreeSet::new(),
-            )?)));
+        if mixed && self.directory.is_none() {
+            return Ok(Some(hash(&self.blob(value)?)));
         }
         Ok(Some(value.clone()))
     }
@@ -130,12 +159,14 @@ pub(super) fn compare(
     targets: &BTreeSet<&str>,
     files: &[Source<'_>],
     report: &mut Report,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let from = arg(args, "from");
     let to = arg(args, "to");
-    let old = Tree::read(&compiler.ctx, from, targets)?;
-    let new = Tree::read(&compiler.ctx, to, targets)?;
-    let mixed = old.git_root.is_some() != new.git_root.is_some();
+    let mut roots = targets.clone();
+    roots.insert(ARBITER);
+    let old = Tree::read(&compiler.ctx, from, &roots)?;
+    let new = Tree::read(&compiler.ctx, to, &roots)?;
+    let mixed = old.directory.is_some() != new.directory.is_some();
     let keys: BTreeSet<_> = old.entries.keys().chain(new.entries.keys()).collect();
     let mut changes = vec![];
     for file in keys {
@@ -158,24 +189,30 @@ pub(super) fn compare(
     for (_, file, change, severity, before, after) in changes {
         let object = kind(file).unwrap();
         let (owner, _) = file.split_once('/').unwrap();
-        let node = compiler
-            .graph
-            .document_at(file)
-            .map(|i| &compiler.graph.graph[i]);
+        // Include both sides so a formerly bound target also sees removals.
+        let docs = [old.metadata(file)?, new.metadata(file)?];
         let affected: BTreeSet<_> = targets
             .iter()
             .copied()
             .filter(|t| {
-                if owner == ARBITER {
-                    node.is_none_or(|n| n.binds.is_empty() || n.binds.iter().any(|b| b == t))
-                } else {
-                    *t == owner
+                if owner != ARBITER {
+                    return *t == owner;
                 }
+                docs.iter().flatten().any(|doc| {
+                    let bindings = RuleBindings::read(owner, doc);
+                    matches!(bindings, RuleBindings::Unbound) || bindings.targets().any(|b| b == *t)
+                })
             })
             .collect();
-        let layer = node
-            .map(|n| n.layer.as_str())
-            .filter(|l| !l.is_empty())
+        if affected.is_empty() && !arg(args, "target").is_empty() {
+            continue;
+        }
+        let layer = docs
+            .iter()
+            .rev()
+            .flatten()
+            .map(|doc| field(doc.get("metadata").unwrap_or(doc), "layer"))
+            .find(|l| !l.is_empty())
             .or_else(|| {
                 file.split('/').find(|part| {
                     matches!(
@@ -227,5 +264,9 @@ pub(super) fn compare(
         compiler.budget.charge(task.to_string().len())?;
         report.tasks.push(task);
     }
-    Ok(())
+    Ok(if new.nested {
+        new.root.join(".code-generation-config/stack")
+    } else {
+        new.root
+    })
 }

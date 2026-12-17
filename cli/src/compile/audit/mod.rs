@@ -65,48 +65,76 @@ fn uri(path: &str) -> String {
     out
 }
 
-fn format_report(report: Value, format: &str) -> Result<Value> {
-    let findings = report["findings"].as_array().unwrap();
-    match format {
-        "" | "json" => Ok(report),
-        "sarif" => {
-            let results:Vec<_>=findings.iter().map(|f|{
-                let level=if f["severity"]=="info" {json!("note")}else{f["severity"].clone()};
-                json!({"ruleId":f["code"],"level":level,"message":{"text":f["message"]},
-                    "locations":[{"physicalLocation":{"artifactLocation":{"uri":uri(f["path"].as_str().unwrap())},
-                        "region":{"startLine":f["line"]}}}],"properties":{"category":f["category"]}})
-            }).collect();
-            Ok(
-                json!({"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0",
-                "runs":[{"tool":{"driver":{"name":"hachi","version":env!("CARGO_PKG_VERSION")}},
-                    "results":results,"properties":{"snapshot_id":report["snapshot_id"],"contract_fingerprint":report["contract_fingerprint"],"migration_tasks":report["migration_tasks"]}}]}),
-            )
-        }
-        "text" => {
-            use std::fmt::Write;
-            let counts = &report["summary"]["by_severity"];
-            let mut text = format!(
-                "Architecture audit ({}) — {} errors, {} warnings, {} informational",
-                report["scope"].as_str().unwrap(),
-                counts["error"],
-                counts["warning"],
-                counts["info"]
-            );
-            for f in findings {
-                write!(
-                    text,
-                    "\n{}:{} [{}] {} — {}",
-                    f["path"].as_str().unwrap(),
-                    f["line"],
-                    f["severity"].as_str().unwrap(),
-                    f["code"].as_str().unwrap(),
-                    f["message"].as_str().unwrap()
-                )
-                .unwrap();
+pub(super) struct Audit {
+    report: Value,
+    stack_root: Option<PathBuf>,
+}
+
+impl Audit {
+    pub(super) fn format(self, format: &str) -> Result<Value> {
+        let Self { report, stack_root } = self;
+        let findings = report["findings"].as_array().unwrap();
+        match format {
+            "" | "json" => Ok(report),
+            "sarif" => {
+                let results: Vec<_> = findings.iter().map(|f| {
+                    let level = if f["severity"] == "info" { json!("note") } else { f["severity"].clone() };
+                    let mut location = json!({"uri":uri(f["path"].as_str().unwrap())});
+                    if stack_root.is_some() {
+                        location["uriBaseId"] = json!("STACK_ROOT");
+                    }
+                    json!({
+                        "ruleId":f["code"], "level":level, "message":{"text":f["message"]},
+                        "locations":[{"physicalLocation":{"artifactLocation":location, "region":{"startLine":f["line"]}}}],
+                        "properties":{"category":f["category"]}
+                    })
+                }).collect();
+                let mut sarif = json!({
+                    "$schema":"https://json.schemastore.org/sarif-2.1.0.json", "version":"2.1.0",
+                    "runs":[{"tool":{"driver":{"name":"hachi","version":env!("CARGO_PKG_VERSION")}},
+                        "results":results,"properties":{"snapshot_id":report["snapshot_id"],
+                        "contract_fingerprint":report["contract_fingerprint"],"migration_tasks":report["migration_tasks"]}}]
+                });
+                if let Some(root) = stack_root {
+                    let root = root.to_string_lossy().replace('\\', "/");
+                    let path = uri(root.trim_end_matches('/'));
+                    let base = if path.starts_with('/') {
+                        format!("file://{path}/")
+                    } else {
+                        format!("file:///{}/", path.replacen("%3A", ":", 1))
+                    };
+                    sarif["runs"][0]["originalUriBaseIds"] = json!({"STACK_ROOT":{"uri":base}});
+                }
+                Ok(sarif)
             }
-            Ok(json!({"text":text,"snapshot_id":report["snapshot_id"],"status":report["status"]}))
+            "text" => {
+                use std::fmt::Write;
+                let counts = &report["summary"]["by_severity"];
+                let mut text = format!(
+                    "Architecture audit ({}) — {} errors, {} warnings, {} informational",
+                    report["scope"].as_str().unwrap(),
+                    counts["error"],
+                    counts["warning"],
+                    counts["info"]
+                );
+                for f in findings {
+                    write!(
+                        text,
+                        "\n{}:{} [{}] {} — {}",
+                        f["path"].as_str().unwrap(),
+                        f["line"],
+                        f["severity"].as_str().unwrap(),
+                        f["code"].as_str().unwrap(),
+                        f["message"].as_str().unwrap()
+                    )
+                    .unwrap();
+                }
+                Ok(
+                    json!({"text":text,"snapshot_id":report["snapshot_id"],"status":report["status"]}),
+                )
+            }
+            _ => Err(invalid("unknown audit format")),
         }
-        _ => Err(invalid("unknown audit format")),
     }
 }
 
@@ -119,15 +147,17 @@ pub fn audit_cli(
     use std::io::Write;
     args.retain(|_, v| !v.is_null());
     let repo = crate::pin::absolutize_path(repo)?;
-    let report = GraphCache::default().compile_tool(&repo, "hachi_audit", &args)?;
-    let counts = &report["summary"]["by_severity"];
+    let audit = GraphCache::default()
+        .compiler(&repo, "hachi_audit", &args)?
+        .audit(&args)?;
+    let counts = &audit.report["summary"]["by_severity"];
     let fail = match fail_on {
         "none" => false,
         "error" => counts["error"] != 0,
         "warning" => counts["error"] != 0 || counts["warning"] != 0,
         _ => return Err(invalid("unknown failure threshold")),
     };
-    let output = format_report(report, format)?;
+    let output = audit.format(format)?;
     let text = if format == "text" {
         output["text"].as_str().unwrap().to_owned()
     } else {
@@ -138,7 +168,7 @@ pub fn audit_cli(
 }
 
 impl Compiler {
-    pub(super) fn audit(mut self, args: &Args) -> Result<Value> {
+    pub(super) fn audit(mut self, args: &Args) -> Result<Audit> {
         let graph = self.graph.clone();
         let scope = match arg(args, "scope") {
             "" => "repo",
@@ -179,12 +209,49 @@ impl Compiler {
             .filter(|t| target.is_empty() || *t == target)
             .collect();
         let mut report = Report::default();
+        let product = self.product_path(PRODUCT);
+        let selects_product =
+            scope == "repo" || scope == "path" && paths.iter().any(|p| under(&product, p));
+        if selects_product {
+            for name in &graph.scope.listed_targets {
+                if !graph.active_targets().contains(name) {
+                    report.add(
+                        "structural",
+                        "error",
+                        "unregistered_target",
+                        &product,
+                        1,
+                        &format!("Active target {name} is not registered"),
+                    );
+                }
+            }
+            for (name, target) in &graph.scope.inactive_modules {
+                report.add(
+                    "structural",
+                    "error",
+                    "inactive_module",
+                    &product,
+                    1,
+                    &format!("Module {name} declares inactive target {target}"),
+                );
+            }
+        }
         if scope == "path" {
             let mut owners = BTreeSet::new();
             for file in &paths {
-                let exists = self.repo.is_dir(file)? || self.repo.open_file(file)?.is_some();
+                let directory = self.repo.is_dir(file)?;
+                let exists = directory || self.repo.open_file(file)?.is_some();
                 let owner = graph.ownership(file, exists).unwrap_or_default();
-                if !exists || owner.targets.is_empty() {
+                // A directory can contain more specific roots. A product
+                // document can describe bindings with no resolved owner yet.
+                let config = graph.physical_document_path(file).is_some_and(is_app_path);
+                let nested = |target: &&str| {
+                    directory
+                        && graph
+                            .declared_roots(target)
+                            .any(|r| under(r.trim_end_matches('/'), file))
+                };
+                if !exists || owner.targets.is_empty() && !config && !targets.iter().any(nested) {
                     report.add(
                         "structural",
                         "error",
@@ -203,6 +270,10 @@ impl Compiler {
                     );
                 }
                 owners.extend(owner.targets.keys().copied());
+                owners.extend(targets.iter().copied().filter(nested));
+                if config {
+                    owners.extend(targets.iter().copied());
+                }
             }
             targets.retain(|t| owners.contains(t));
         }
@@ -215,10 +286,11 @@ impl Compiler {
                     && (module.is_empty() || m.name == module)
                     && (feature.is_empty() || m.features.iter().any(|f| f == feature))
                     && (paths.is_empty()
+                        || selects_product
                         || graph
                             .module_paths(m)
                             .iter()
-                            .any(|base| paths.iter().any(|p| under(base, p) || under(p, base))))
+                            .any(|base| paths.iter().any(|p| module_matches(base, p, true))))
             })
             .collect();
         if matches!(scope, "module" | "feature") {
@@ -236,11 +308,11 @@ impl Compiler {
         }
         let mut files = graph.inventory(&self.repo, &targets, &paths, &mut self.budget)?;
         if scope == "stack-upgrade" {
-            upgrade::compare(&mut self, args, &targets, &files, &mut report)?;
-            return format_report(
-                report.finish(&graph, scope, Value::Null),
-                arg(args, "format"),
-            );
+            let root = upgrade::compare(&mut self, args, &targets, &files, &mut report)?;
+            return Ok(Audit {
+                report: report.finish(&graph, scope, Value::Null),
+                stack_root: Some(root),
+            });
         }
         if matches!(scope, "module" | "feature") {
             files.retain(|f| f.belongs_to(&modules));
@@ -249,7 +321,10 @@ impl Compiler {
         self.structure(&modules, &files, &paths, &mut report)?;
         self.overrides(&targets, &paths, &mut report)?;
         self.audit_documents(&files, &mut report)?;
-        format_report(report.finish(&graph, scope, plan), arg(args, "format"))
+        Ok(Audit {
+            report: report.finish(&graph, scope, plan),
+            stack_root: None,
+        })
     }
 
     fn audit_contracts(
@@ -309,10 +384,12 @@ impl Compiler {
             }
         }
         let mut local = args.clone();
-        if targets.len() == 1 && scope != "repo" && scope != "path" {
+        if targets.len() == 1 && scope == "module" {
             local.insert("target".into(), json!(targets.first()));
         }
-        let plan = if !targets.is_empty() && self.ctx.app.is_some() {
+        let plan = if self.ctx.app.is_some()
+            && (!targets.is_empty() || matches!(scope, "feature" | "path"))
+        {
             let finalize = matches!(scope, "repo" | "target" | "feature");
             let result = self.contracts(&local, finalize)?;
             for issue in result["warnings"].as_array().unwrap() {
@@ -369,7 +446,7 @@ impl Compiler {
             if !paths.is_empty() && !paths.iter().any(|p| under(&self.product_path(&n.path), p)) {
                 continue;
             }
-            if scope != "repo"
+            if (matches!(scope, "target" | "module") || !arg(args, "target").is_empty())
                 && !graph
                     .declarations
                     .resolved
@@ -450,10 +527,23 @@ impl Compiler {
                 if !is_toml(&file) || !paths.is_empty() && !paths.iter().any(|p| under(&dest, p)) {
                     continue;
                 }
-                let local = self.metadata(&file)?;
+                let local = match self.metadata(&file) {
+                    Ok(local) => local,
+                    Err(HachiError::InvalidManifest(_)) => {
+                        report.add(
+                            "override",
+                            "error",
+                            "invalid_override",
+                            &dest,
+                            1,
+                            "Correct malformed override TOML",
+                        );
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
                 let meta = local.get("metadata").unwrap_or(&local);
                 let base = rel_below(&file, "product/overrides");
-                let id = field(meta, "rule_id");
                 let section = field(meta, "section");
                 let reference = ["overrides", "base_rule", "stack_rule", "extends"]
                     .iter()
@@ -464,7 +554,8 @@ impl Compiler {
                         self.graph.graph.node_weights().find(|n| {
                             n.kind == Kind::Rule
                                 && !n.path.starts_with("product/")
-                                && (n.id == r && n.target == *target || n.path == r)
+                                && (n.id == r && (n.target == *target || n.target == ARBITER)
+                                    || n.path == r)
                         })
                     })
                     .map(|n| n.path.as_str())
@@ -474,7 +565,7 @@ impl Compiler {
                     .document_at(&file)
                     .is_some_and(|i| self.graph.unresolved(i));
                 let Some(text) = self.ctx.stack.read_optional(stack)? else {
-                    if reference.is_some() || !section.is_empty() || !id.is_empty() || unresolved {
+                    if reference.is_some() || !section.is_empty() || unresolved {
                         report.add(
                             "override",
                             "warning",
@@ -486,13 +577,11 @@ impl Compiler {
                     }
                     continue;
                 };
-                self.budget.charge(text.len())?;
                 let original = parse(&text, stack)?;
-                let current = field(original.get("metadata").unwrap_or(&original), "rule_id");
-                if unresolved
-                    || reference.is_some_and(|r| r != current && r != stack)
-                    || !id.is_empty() && !current.is_empty() && id != current && reference.is_none()
-                {
+                // The product rule has its own identity. Only an explicit
+                // reference names a required stack rule.
+                let (_, current) = effective_rule_id_from_toml(&original, &file_stem_string(stack));
+                if unresolved || reference.is_some_and(|r| r != current && r != stack) {
                     report.add(
                         "override",
                         "error",

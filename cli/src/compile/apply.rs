@@ -3,6 +3,7 @@
 use super::*;
 use crate::pin::{self, Publication};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Edit<'a> {
     path: String,
@@ -30,9 +31,11 @@ fn read(dir: &Dir, name: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn prepare<'a>(root: &Dir, operations: &'a [Value]) -> Result<Vec<Edit<'a>>> {
+fn prepare<'a>(root: &Dir, operations: &'a [Value], idempotent: bool) -> Result<Vec<Edit<'a>>> {
     let mut paths = BTreeSet::new();
-    let mut budget = ResponseBudget::new();
+    // Preimages survive until rollback or commit. Bound retained memory independently
+    // of both the per-file input limit and the much smaller response.
+    let mut remaining = 64usize * 1024 * 1024;
     let mut edits = Vec::new();
     for op in operations {
         check_cancelled()?;
@@ -63,7 +66,7 @@ fn prepare<'a>(root: &Dir, operations: &'a [Value]) -> Result<Vec<Edit<'a>>> {
         }
         let original = dir.as_ref().map(|d| read(d, name)).transpose()?.flatten();
         let before = original.as_deref();
-        budget.charge(before.map_or(0, <[u8]>::len))?;
+
         let action = op["action"]
             .as_str()
             .ok_or_else(|| invalid("missing action"))?;
@@ -76,6 +79,23 @@ fn prepare<'a>(root: &Dir, operations: &'a [Value]) -> Result<Vec<Edit<'a>>> {
             ("noop" | "delete", None) => &[][..],
             _ => return Err(invalid("invalid action or content")),
         };
+        if let Some(post) = op.get("post_sha256")
+            && post != &format!("{:x}", Sha256::digest(content))
+        {
+            return Err(invalid(&format!("post_sha256 mismatch for {path}")));
+        }
+        if idempotent
+            && (action == "update" && before == Some(content)
+                || action == "delete" && before.is_none())
+        {
+            edits.push(Edit {
+                path,
+                action: "noop",
+                original: None,
+                content,
+            });
+            continue;
+        }
         let digest = before.map(|bytes| format!("{:x}", Sha256::digest(bytes)));
         for key in ["expected_sha256", "base_sha256", "pre_sha256"] {
             if let Some(expected) = op.get(key) {
@@ -87,11 +107,6 @@ fn prepare<'a>(root: &Dir, operations: &'a [Value]) -> Result<Vec<Edit<'a>>> {
                 }
             }
         }
-        if let Some(post) = op.get("post_sha256")
-            && post != &format!("{:x}", Sha256::digest(content))
-        {
-            return Err(invalid(&format!("post_sha256 mismatch for {path}")));
-        }
         let action = match (action, before) {
             ("create" | "update", Some(bytes)) if bytes == content => "noop",
             ("create", Some(_)) => return Err(invalid(&format!("create would overwrite {path}"))),
@@ -101,6 +116,10 @@ fn prepare<'a>(root: &Dir, operations: &'a [Value]) -> Result<Vec<Edit<'a>>> {
             }
             _ => action,
         };
+        let original = original.filter(|_| action != "noop");
+        remaining = remaining
+            .checked_sub(original.as_ref().map_or(0, Vec::len))
+            .ok_or_else(|| invalid("rollback data exceeds 64 MiB, split the plan"))?;
         edits.push(Edit {
             path,
             action,
@@ -248,7 +267,12 @@ fn failure(code: &str, message: &str, rollback: &str) -> Value {
     json!({"status":"error","code":code,"message":message,"rollback":rollback})
 }
 
-pub(super) fn run(cache: &GraphCache, repo: &Path, args: &Args) -> Result<Value> {
+pub(super) fn run(
+    cache: &GraphCache,
+    repo: &Path,
+    args: &Args,
+    input_closed: &AtomicBool,
+) -> Result<Value> {
     let plan = &args["plan"];
     if plan
         .get("schema_version")
@@ -261,13 +285,30 @@ pub(super) fn run(cache: &GraphCache, repo: &Path, args: &Args) -> Result<Value>
         .ok_or_else(|| invalid("expected plan.operations"))?;
     let approved = args.get("approve") == Some(&Value::Bool(true));
     let root = Dir::open(repo)?;
+    // Clean EOF still drains admitted work, but cannot leave a worker
+    // waiting indefinitely for another process to release the repository.
+    let wait = || {
+        check_cancelled()?;
+        if input_closed.load(Ordering::SeqCst) {
+            return Err(HachiError::Cancelled);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        Ok(())
+    };
     #[cfg(unix)]
-    let _lock = root.lock_exclusive()?;
+    let _lock = root.lock_exclusive_while(wait)?;
     #[cfg(not(unix))]
     let _lock = {
         static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        loop {
+            match LOCK.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => wait()?,
+            }
+        }
     };
+    check_cancelled()?;
     let graph = cache.snapshot(repo)?;
     for (key, expected, live) in [
         ("snapshot_id", "expected_snapshot_id", &graph.snapshot_id),
@@ -289,7 +330,11 @@ pub(super) fn run(cache: &GraphCache, repo: &Path, args: &Args) -> Result<Value>
             ));
         }
     }
-    let edits = match prepare(&root, ops) {
+    let edits = match prepare(
+        &root,
+        ops,
+        plan["idempotent"] == true || plan["replayable"] == true,
+    ) {
         Ok(edits) => edits,
         Err(HachiError::Cancelled) => return Err(HachiError::Cancelled),
         Err(e) => return Ok(failure("PRECONDITION_FAILED", &e.to_string(), "not_needed")),
@@ -337,15 +382,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_replayable_operations_skip_obsolete_preimages() {
+        let dir = Dir::open(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let ops = [
+            json!({"path":"Cargo.toml","action":"update","content":include_str!("../../Cargo.toml"),"pre_sha256":hash("old")}),
+            json!({"path":"absent/file","action":"delete","expected_sha256":hash("old")}),
+        ];
+        for op in &ops {
+            assert!(prepare(&dir, std::slice::from_ref(op), false).is_err());
+        }
+        let edits = prepare(&dir, &ops, true).unwrap();
+        assert!(
+            edits
+                .iter()
+                .all(|e| e.action == "noop" && e.original.is_none())
+        );
+    }
+
+    #[test]
     fn preflight_rejects_aliases_and_hash_disagreements() {
         let dir = Dir::open(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
         let create = |name: &str| json!({"action":"create","path":name,"content":"x"});
-        assert!(prepare(&dir, &[create("résumé"), create("re\u{301}sume\u{301}")]).is_err());
-        assert!(prepare(&dir, &[create("foo/bar"), create("FOO")]).is_err());
+        assert!(
+            prepare(
+                &dir,
+                &[create("résumé"), create("re\u{301}sume\u{301}")],
+                false
+            )
+            .is_err()
+        );
+        assert!(prepare(&dir, &[create("foo/bar"), create("FOO")], false).is_err());
         let mut edit = json!({"path":"Cargo.toml","action":"update","content":"replacement",
             "expected_sha256":hash(include_str!("../../Cargo.toml")),"base_sha256":"stale"});
-        assert!(prepare(&dir, std::slice::from_ref(&edit)).is_err());
+        assert!(prepare(&dir, std::slice::from_ref(&edit), false).is_err());
         edit["base_sha256"] = edit["expected_sha256"].clone();
-        assert!(prepare(&dir, &[edit]).is_ok());
+        assert!(prepare(&dir, &[edit], false).is_ok());
     }
 }

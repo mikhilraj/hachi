@@ -201,7 +201,7 @@ pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<
             schema["then"]=json!({"required":["path"]});
         }
         let annotations=if t.name=="hachi_apply_plan" {
-            json!({"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false})
+            json!({"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false})
         } else {local.clone()};
         if t.name=="hachi_scaffold" {
             schema["if"]=json!({"properties":{"target":{"pattern":"^(kotlin-|wear-app$)"}}});
@@ -221,9 +221,9 @@ fn plan_input() -> Value {
     let s = json!({"type":"string"});
     let digest = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
     json!({"type":"object","required":["operations"],"properties":{
-        "expected_snapshot_id":s,"expected_contract_fingerprint":s,"snapshot_id":s,"contract_fingerprint":s,
+        "idempotent":{"type":"boolean"},"replayable":{"type":"boolean"},"expected_snapshot_id":s,"expected_contract_fingerprint":s,"snapshot_id":s,"contract_fingerprint":s,
         "operations":{"type":"array","items":{"type":"object","required":["path","action"],
-            "properties":{"path":s,"action":{"enum":["create","update","delete","noop"]},"content":s,
+            "properties":{"path":s,"action":{"enum":["create","update","delete","noop"]},"content":s,"diff":s,
             "base_sha256":{"type":["string","null"]},"pre_sha256":{"type":["string","null"]},
             "expected_sha256":digest,"post_sha256":digest},
             "if":{"properties":{"action":{"enum":["create","update"]}}},"then":{"required":["content"]}}}}})
@@ -350,8 +350,9 @@ pub(super) fn schema(name: &str) -> Value {
         ));
         props["operations"] = list(record(
             json!({"path":s,"action":{"type":"string","enum":["create","update","noop"]},"owner_target":s,
-            "pre_sha256":{"type":["string","null"]},"base_sha256":{"type":["string","null"]},"post_sha256":s,"content":s,"diff":s,"provenance":strings}),
+            "pre_sha256":{"type":["string","null"]},"base_sha256":{"type":["string","null"]},"post_sha256":s,"content":s,"provenance":strings}),
         ));
+        props["operations"]["items"]["properties"]["diff"] = s.clone();
     }
     if name == "hachi_resolve_contract" {
         props["contracts"] = list(record(
@@ -395,7 +396,27 @@ pub(super) fn schema(name: &str) -> Value {
     out
 }
 
-pub(super) fn body(value: &Value) -> std::result::Result<ToolBody, ToolCallError> {
+pub(super) fn body(value: &mut Value) -> std::result::Result<ToolBody, ToolCallError> {
+    // Leave room for the apply envelope and repository path. Diffs are
+    // presentation only. Never trim content, operations or preconditions.
+    let plan = if value["change_plan"].is_object() {
+        &mut value["change_plan"]
+    } else {
+        &mut *value
+    };
+    if plan["operations"].is_array() {
+        let limit = MAX_RPC_FRAME_BYTES - 32 * 1024;
+        if encode_within(plan, limit).is_none() {
+            for op in plan["operations"].as_array_mut().unwrap() {
+                op.as_object_mut().unwrap().remove("diff");
+            }
+            if encode_within(plan, limit).is_none() {
+                return Err(ToolCallError::ToolError(HachiError::InvalidArgument(
+                    "plan exceeds the apply request limit, narrow the request".into(),
+                )));
+            }
+        }
+    }
     let mut output = BoundedBuffer::new((MAX_RESPONSE_BYTES - 4096) / 3);
     serde_json::to_writer(&mut output, value).map_err(|_| {
         ToolCallError::ToolError(HachiError::InvalidArgument(

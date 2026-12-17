@@ -4941,7 +4941,7 @@ fn tool_annotations_match_what_the_tools_can_do() {
             } else if name.starts_with("hachi_workflow_") || name == "hachi_apply_plan" {
                 assert_eq!(
                     *ann,
-                    json!({"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false})
+                    json!({"readOnlyHint":false,"destructiveHint":name == "hachi_apply_plan","idempotentHint":false,"openWorldHint":false})
                 );
             } else {
                 // A query only reads; an online server may fetch a cold pin from its remote.
@@ -13108,7 +13108,25 @@ fn graph_review_protocol_revisions_and_strict_validation() {
                 let output = &definition["outputSchema"];
                 assert_eq!(output["type"], "object");
                 let properties = output["properties"].as_object().unwrap();
-                assert_eq!(properties.len(), payload.as_object().unwrap().len() + 1);
+                let optional = if *name == "hachi_impact" {
+                    for field in ["traced_files", "traced_symbols"] {
+                        assert_eq!(properties[field]["type"], "array");
+                        assert!(
+                            !output["required"]
+                                .as_array()
+                                .unwrap()
+                                .contains(&json!(field))
+                        );
+                        assert!(payload.get(field).is_none());
+                    }
+                    3
+                } else {
+                    1
+                };
+                assert_eq!(
+                    properties.len(),
+                    payload.as_object().unwrap().len() + optional
+                );
                 assert_eq!(properties["guidance"]["type"], "object");
                 assert!(
                     !output["required"]

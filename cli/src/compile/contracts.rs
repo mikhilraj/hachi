@@ -674,7 +674,10 @@ impl Compiler {
                     );
                 }
             }
-            if (explicit || row.get("consumers").is_some() || row.get("bindings").is_some())
+            if (explicit
+                || row.get("consumers").is_some()
+                || row.get("bindings").is_some()
+                || owners.is_empty() && row.get("owners").is_some())
                 && bindings.names("consumer").is_empty()
             {
                 self.plan

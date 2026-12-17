@@ -66,7 +66,7 @@ pub(crate) fn valid_name(name: &str, target: &str, module: bool) -> bool {
         || !reserved_names(false).is_match(name) && identifier(&pascal(name), false)
 }
 
-fn pascal(name: &str) -> String {
+pub(in crate::query::graph) fn pascal(name: &str) -> String {
     name.split(['-', '_'])
         .filter_map(|part| {
             let mut chars = part.chars();

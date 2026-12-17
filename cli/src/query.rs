@@ -417,7 +417,7 @@ impl ResponseBudget {
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         if self.used > MAX_QUERY_RESPONSE_BYTES {
             return Err(HachiError::InvalidArgument(format!(
-                "the result would exceed the {MAX_QUERY_RESPONSE_BYTES}-byte limit for one tool call; narrow the request (for example with `category`, one `rule_id` or one template `path`)"
+                "the result would exceed the {MAX_QUERY_RESPONSE_BYTES}-byte limit for one tool call; narrow the request"
             )));
         }
         Ok(())
@@ -520,14 +520,14 @@ impl QueryRoot {
     /// every level; none when the directory is missing. Every name is charged to `budget` as it
     /// is gathered.
     fn list_files(&self, rel_dir: &str, budget: &mut ResponseBudget) -> Result<Vec<String>> {
-        self.list_filtered(rel_dir, budget, |_| true)
+        self.list_filtered(rel_dir, budget, &|_| true)
     }
 
     fn list_filtered(
         &self,
         rel_dir: &str,
         budget: &mut ResponseBudget,
-        include: fn(&str) -> bool,
+        include: &dyn Fn(&str) -> bool,
     ) -> Result<Vec<String>> {
         let normalized = normalize_relative_input(rel_dir)?;
         let parts = path_components(&normalized);
@@ -583,7 +583,7 @@ fn collect_files(
     budget: &mut ResponseBudget,
     out: &mut Vec<String>,
     depth: usize,
-    include: fn(&str) -> bool,
+    include: &dyn Fn(&str) -> bool,
     visit_dir: &mut dyn FnMut(&Dir) -> Result<()>,
 ) -> Result<()> {
     crate::proc::check_cancelled()?;
@@ -605,7 +605,6 @@ fn collect_files(
     dir.for_each_entry(&mut |name| {
         budget.charge(name.len())?;
         if let Ok(name) = name.into_string()
-            && include(&name)
             && name != ".DS_Store"
             && name != "__pycache__"
             && !(in_overrides && is_init_artifact(&name))
@@ -622,6 +621,9 @@ fn collect_files(
         } else {
             format!("{rel_dir}/{name}")
         };
+        if !include(&rel) {
+            continue;
+        }
         match dir.kind(&name)? {
             Some(EntryKind::Dir) => {
                 if let Some(sub) = dir.open_dir(&name)? {
@@ -1017,6 +1019,7 @@ struct ProductScope {
     registry_unreadable: bool,
     /// Filled only when asked for (see [`load_product_scope`]).
     modules: Vec<ModuleSummary>,
+    inactive_modules: Vec<(String, String)>,
     /// A `[[modules]]` row was not a table or had a non-string target.
     invalid_modules: bool,
     pending_targets: bool,
@@ -1079,6 +1082,7 @@ fn load_scope_from(
     budget.charge(ARBITER.len())?;
     let mut modules = Vec::new();
     let mut invalid_modules = false;
+    let mut inactive_modules = Vec::new();
 
     let shown = ctx.app.as_ref().map_or_else(
         || ctx.resolved.app_root.join(product_rel),
@@ -1092,6 +1096,7 @@ fn load_scope_from(
         malformed_registry_targets: BTreeSet::new(),
         registry_unreadable: false,
         modules: Vec::new(),
+        inactive_modules: Vec::new(),
         invalid_modules: false,
         pending_targets: false,
         warnings: warnings.list,
@@ -1320,6 +1325,7 @@ fn load_scope_from(
                         module.name, module.target
                     ),
                 )?;
+                inactive_modules.push((module.name, module.target));
                 continue;
             }
             modules.push(module);
@@ -1338,6 +1344,7 @@ fn load_scope_from(
         malformed_registry_targets,
         registry_unreadable,
         modules,
+        inactive_modules,
         invalid_modules,
         pending_targets,
         warnings: warnings.list,

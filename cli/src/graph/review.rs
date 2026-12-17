@@ -164,7 +164,7 @@ impl ArchGraph {
     }
 
     // A physical path must be under the root that supplied that kind of document.
-    fn physical_document_path<'p>(&self, path: &'p str) -> Option<&'p str> {
+    pub(super) fn physical_document_path<'p>(&self, path: &'p str) -> Option<&'p str> {
         if let Some(relative) = under_root(path, self.app_prefix.as_deref())
             && (is_app_path(relative) || relative == "hachi.toml")
         {
@@ -343,7 +343,7 @@ impl ArchGraph {
                 if let Relation::OwnsPath { root, layer } = &edge.weight().relation
                     && edge.weight().provenance == Derived
                     && root.len() >= layer_len
-                    && matches(root)
+                    && module_matches(root, path, false)
                 {
                     layer_len = root.len();
                     result.layer = Some(layer);

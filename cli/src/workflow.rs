@@ -741,7 +741,7 @@ impl McpServer {
                 value["guidance"] = guidance;
             }
             if preview {
-                return compiler::body(&value);
+                return compiler::body(&mut value);
             }
             to_pretty_json(&value)?
         };
