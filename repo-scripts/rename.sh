@@ -880,6 +880,270 @@ if [ -s "$TMP/text.z" ]; then
       return $lines[$index] =~ /^[[:space:]]*"?ext(?:Short)?Name"?[[:space:]]*:[[:space:]]*\{[[:space:]]*$/;
     }
 
+    # Decode the body of one JSON string (between its quotes) to bytes. Invalid
+    # escapes return undef, so a malformed catalog never grants an exemption.
+    sub json_string_text {
+      my ($raw) = @_;
+      my $out = "";
+      my $i = 0;
+      while ($i < length $raw) {
+        my $c = substr($raw, $i, 1);
+        if ($c ne "\\") {
+          $out .= $c;
+          $i++;
+          next;
+        }
+        my $e = substr($raw, $i + 1, 1);
+        return undef unless length $e;
+        if ($e eq "u") {
+          my $hex = substr($raw, $i + 2, 4);
+          return undef unless $hex =~ /\A[0-9A-Fa-f]{4}\z/;
+          my $code = hex $hex;
+          $i += 6;
+          if ($code >= 0xD800 && $code <= 0xDBFF) {
+            return undef unless substr($raw, $i, 2) eq "\\u";
+            my $low = substr($raw, $i + 2, 4);
+            return undef unless $low =~ /\A[0-9A-Fa-f]{4}\z/;
+            my $low_code = hex $low;
+            return undef unless $low_code >= 0xDC00 && $low_code <= 0xDFFF;
+            $code = 0x10000 + (($code - 0xD800) << 10) + ($low_code - 0xDC00);
+            $i += 6;
+          } elsif ($code >= 0xDC00 && $code <= 0xDFFF) {
+            return undef;
+          }
+          $out .= utf8_char($code);
+          next;
+        }
+        if ($e eq "\"") {
+          $out .= "\"";
+        } elsif ($e eq "\\") {
+          $out .= "\\";
+        } elsif ($e eq "/") {
+          $out .= "/";
+        } elsif ($e eq "b") {
+          $out .= "\b";
+        } elsif ($e eq "f") {
+          $out .= "\f";
+        } elsif ($e eq "n") {
+          $out .= "\n";
+        } elsif ($e eq "r") {
+          $out .= "\r";
+        } elsif ($e eq "t") {
+          $out .= "\t";
+        } else {
+          return undef;
+        }
+        $i += 2;
+      }
+      return $out;
+    }
+
+    # The positions of the top-level app.name message defaultMessage value in a
+    # react-web FormatJS catalog (web/apps/*/messages/*.json), by line. Only that
+    # one JSON string value is recorded, decoded: another message key, the
+    # description of the entry or any other occurrence on the line is not allowed.
+    my %react_web_sites;
+    sub react_web_app_name_sites {
+      my ($file) = @_;
+      return $react_web_sites{$file} if $react_web_sites{$file};
+      my $empty = $react_web_sites{$file} = {};
+      my %sites;
+      open my $fh, "<", "$root/$file" or return $empty;
+      my $text = do { local $/; <$fh> };
+      close $fh;
+      return $empty unless defined $text;
+      my @tokens;
+      my ($i, $len, $line, $line_start) = (0, length($text), 1, 0);
+      while ($i < $len) {
+        my $c = substr($text, $i, 1);
+        if ($c eq " " || $c eq "\t" || $c eq "\r" || $c eq "\n") {
+          if ($c eq "\n") {
+            $line++;
+            $line_start = $i + 1;
+          }
+          $i++;
+          next;
+        }
+        if ($c eq "\"") {
+          my $content = $i + 1;
+          my $j = $content;
+          while ($j < $len) {
+            my $d = substr($text, $j, 1);
+            if ($d eq "\\") {
+              my $next = substr($text, $j + 1, 1);
+              return $empty if $next eq "" || $next eq "\n" || $next eq "\r";
+              $j += 2;
+              next;
+            }
+            if ($d eq "\"") {
+              last;
+            }
+            return $empty if $d eq "\n" || $d eq "\r";
+            $j++;
+          }
+          return $empty if $j >= $len || substr($text, $j, 1) ne "\"";
+          my $value = json_string_text(substr($text, $content, $j - $content));
+          return $empty unless defined $value;
+          push @tokens, ["string", $value, $line, $content - $line_start, $j - $content];
+          $i = $j + 1;
+          next;
+        }
+        if ($c eq "{" || $c eq "}" || $c eq "[" || $c eq "]" || $c eq ":" || $c eq ",") {
+          push @tokens, ["punct", $c, $line, 0, 0];
+          $i++;
+          next;
+        }
+        if ($c =~ /[-0-9]/) {
+          if (substr($text, $i) =~ /\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/) {
+            $i += length $&;
+            push @tokens, ["literal", "", $line, 0, 0];
+            next;
+          }
+          return $empty;
+        }
+        if ($c =~ /[A-Za-z]/) {
+          if (substr($text, $i) =~ /\A(?:true|false|null)(?![A-Za-z0-9_])/) {
+            $i += length $&;
+            push @tokens, ["literal", "", $line, 0, 0];
+            next;
+          }
+          return $empty;
+        }
+        return $empty;
+      }
+      my $pos = 0;
+      my $parse_value;
+      $parse_value = sub {
+        my $tok = $tokens[$pos];
+        return 0 unless $tok;
+        if ($tok->[0] eq "punct" && $tok->[1] eq "{") {
+          $pos++;
+          my $next = $tokens[$pos];
+          if ($next && $next->[0] eq "punct" && $next->[1] eq "}") {
+            $pos++;
+            return 1;
+          }
+          while (1) {
+            my $key = $tokens[$pos];
+            return 0 unless $key && $key->[0] eq "string";
+            $pos++;
+            my $colon = $tokens[$pos];
+            return 0 unless $colon && $colon->[0] eq "punct" && $colon->[1] eq ":";
+            $pos++;
+            return 0 unless $parse_value->();
+            my $sep = $tokens[$pos];
+            return 0 unless $sep && $sep->[0] eq "punct";
+            if ($sep->[1] eq ",") {
+              $pos++;
+              next;
+            }
+            if ($sep->[1] eq "}") {
+              $pos++;
+              return 1;
+            }
+            return 0;
+          }
+        }
+        if ($tok->[0] eq "punct" && $tok->[1] eq "[") {
+          $pos++;
+          my $next = $tokens[$pos];
+          if ($next && $next->[0] eq "punct" && $next->[1] eq "]") {
+            $pos++;
+            return 1;
+          }
+          while (1) {
+            return 0 unless $parse_value->();
+            my $sep = $tokens[$pos];
+            return 0 unless $sep && $sep->[0] eq "punct";
+            if ($sep->[1] eq ",") {
+              $pos++;
+              next;
+            }
+            if ($sep->[1] eq "]") {
+              $pos++;
+              return 1;
+            }
+            return 0;
+          }
+        }
+        if ($tok->[0] eq "string" || $tok->[0] eq "literal") {
+          $pos++;
+          return 1;
+        }
+        return 0;
+      };
+      my $parse_app_name = sub {
+        $pos++;
+        my $next = $tokens[$pos];
+        if ($next && $next->[0] eq "punct" && $next->[1] eq "}") {
+          $pos++;
+          return 1;
+        }
+        while (1) {
+          my $key = $tokens[$pos];
+          return 0 unless $key && $key->[0] eq "string";
+          $pos++;
+          my $colon = $tokens[$pos];
+          return 0 unless $colon && $colon->[0] eq "punct" && $colon->[1] eq ":";
+          $pos++;
+          my $tok = $tokens[$pos];
+          if ($key->[1] eq "defaultMessage" && $tok && $tok->[0] eq "string") {
+            if ($tok->[1] eq $display_name) {
+              push @{$sites{$tok->[2]}}, [$tok->[3], $tok->[3] + $tok->[4]];
+            }
+            $pos++;
+          } else {
+            return 0 unless $parse_value->();
+          }
+          my $sep = $tokens[$pos];
+          return 0 unless $sep && $sep->[0] eq "punct";
+          if ($sep->[1] eq ",") {
+            $pos++;
+            next;
+          }
+          if ($sep->[1] eq "}") {
+            $pos++;
+            return 1;
+          }
+          return 0;
+        }
+      };
+      my $first = $tokens[0];
+      return $empty unless $first && $first->[0] eq "punct" && $first->[1] eq "{";
+      $pos = 1;
+      my $next = $tokens[$pos];
+      if ($next && $next->[0] eq "punct" && $next->[1] eq "}") {
+        $pos++;
+      } else {
+        while (1) {
+          my $key = $tokens[$pos];
+          return $empty unless $key && $key->[0] eq "string";
+          $pos++;
+          my $colon = $tokens[$pos];
+          return $empty unless $colon && $colon->[0] eq "punct" && $colon->[1] eq ":";
+          $pos++;
+          my $tok = $tokens[$pos];
+          if ($key->[1] eq "app.name" && $tok && $tok->[0] eq "punct" && $tok->[1] eq "{") {
+            return $empty unless $parse_app_name->();
+          } else {
+            return $empty unless $parse_value->();
+          }
+          my $sep = $tokens[$pos];
+          return $empty unless $sep && $sep->[0] eq "punct";
+          if ($sep->[1] eq ",") {
+            $pos++;
+            next;
+          }
+          return $empty unless $sep->[1] eq "}";
+          $pos++;
+          last;
+        }
+      }
+      return $empty unless $pos == scalar @tokens;
+      $react_web_sites{$file} = \%sites;
+      return \%sites;
+    }
+
     # One match is allowed only when it is a derived identifier of one of the
     # fifteen [enforcement] positions, wherever it appears, comments included
     # (L-140), or when the whole line is the position. A bare product name in
@@ -944,6 +1208,19 @@ if [ -s "$TMP/text.z" ]; then
         if ($file =~ m{^web/extensions/browser-extension/packaging/listings/[^/]+\.json\z}
             && $line =~ /^[[:space:]]*"title"[[:space:]]*:[[:space:]]*"\Q$display_name\E"[[:space:]]*,?[[:space:]]*$/) {
           return 1;
+        }
+      }
+
+      # Position 9 on react-web: the defaultMessage value of the app.name message
+      # in a web app FormatJS catalog (web/apps/*/messages/*.json). Only the JSON
+      # string value of the top-level app.name entry defaultMessage is blanked;
+      # another message key, its description or another file still fails.
+      if (length($display_name) && $file =~ m{^web/apps/[^/]+/messages/[^/]+\.json\z}
+          && $lineno =~ /^[0-9]+$/) {
+        if (my $sites = react_web_app_name_sites($file)->{$lineno}) {
+          for my $site (sort { $b->[0] <=> $a->[0] } @$sites) {
+            substr($line, $site->[0], $site->[1] - $site->[0]) = " " x ($site->[1] - $site->[0]);
+          }
         }
       }
 

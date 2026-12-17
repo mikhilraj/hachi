@@ -363,5 +363,71 @@ class MigratePathsTests(unittest.TestCase):
             self.assertEqual((self.root / name).read_text(encoding="utf-8"), self.NEW_LINE)
 
 
+class RenameCatalogTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        config = self.root / ".code-generation-config" / "config" / "project.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text('name = "samplelib"\ndisplay_name = "Sample Library"\n'
+                          'env_prefix = "SAMPLELIB"\nc_prefix = "samplelib"\n', encoding="utf-8")
+
+    def run_rename_check(self):
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        stack = scripts_dir.parent
+        return subprocess.run(["bash", stack / "repo-scripts" / "rename.sh", "--check"],
+                              cwd=self.root, env={**os.environ, "HACHI_STACK_ROOT": str(stack)},
+                              text=True, capture_output=True)
+
+    def write_catalog(self, payload):
+        path = self.root / "web" / "apps" / "staff-console" / "messages" / "en-GB.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload, encoding="utf-8")
+        return path
+
+    def test_rename_check_accepts_react_web_app_name_message(self):
+        self.write_catalog(
+            '{\n'
+            '  "queue.title": {\n'
+            '    "defaultMessage": "Overdue queue",\n'
+            '    "description": "Heading of the staff console overdue loan queue page."\n'
+            '  },\n'
+            '  "app.name": {\n'
+            '    "defaultMessage": "Sample Library",\n'
+            '    "description": "The product name, the only message whose value expands the display name."\n'
+            '  }\n'
+            '}\n')
+        result = self.run_rename_check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(), "rename-check: OK")
+
+    def test_rename_check_rejects_display_name_outside_react_web_app_name(self):
+        cases = {
+            "other message key": (
+                '{\n'
+                '  "queue.title": {\n'
+                '    "defaultMessage": "Sample Library",\n'
+                '    "description": "Another message that names the product."\n'
+                '  }\n'
+                '}\n'),
+            "app.name description": (
+                '{\n'
+                '  "app.name": {\n'
+                '    "description": "Sample Library in a description.",\n'
+                '    "defaultMessage": "Sample Library"\n'
+                '  }\n'
+                '}\n'),
+        }
+        for label, payload in cases.items():
+            with self.subTest(case=label):
+                self.write_catalog(payload)
+                result = self.run_rename_check()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("web/apps/staff-console/messages/en-GB.json:", result.stdout)
+                self.assertIn("outside the derived-identifier positions", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
