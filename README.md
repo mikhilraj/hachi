@@ -6,7 +6,7 @@
 
 Created and maintained by **Rusty**.
 
-[![Release v0.13.0](https://img.shields.io/badge/release-v0.13.0-111827?style=flat-square)](https://github.com/mikhilraj/hachi/releases/tag/v0.13.0)
+[![Release v0.14.0](https://img.shields.io/badge/release-v0.14.0-111827?style=flat-square)](https://github.com/mikhilraj/hachi/releases/tag/v0.14.0)
 [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square)](LICENSE)
 [![Rust >= 1.89](https://img.shields.io/badge/rust-%3E%3D%201.89-dea584?style=flat-square)](cli/Cargo.toml)
 [![16 Targets](https://img.shields.io/badge/targets-16-059669?style=flat-square)](#supported-targets)
@@ -59,7 +59,7 @@ Inside a product repository:
 ```sh
 git init
 git commit --allow-empty -m "chore: start the app repository"
-hachi init --version v0.13.0
+hachi init --version v0.14.0
 ```
 
 `hachi init` caches the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/<version>-<hash>/stack/`, copies starter skeletons into `.code-generation-config/config/` and `.code-generation-config/product/`, and writes `.code-generation-config/hachi.toml`.
@@ -150,9 +150,9 @@ args = ["mcp"]
 </details>
 
 <details>
-<summary><strong>MCP tools &amp; protocol details (19 tools)</strong></summary>
+<summary><strong>MCP tools &amp; protocol details (22 tools)</strong></summary>
 
-`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 19 tools.
+`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 22 tools.
 
 | Tool | Read-Only | Purpose |
 |---|---|---|
@@ -175,6 +175,9 @@ args = ["mcp"]
 | `hachi_scaffold` | Yes | Previews repo, target, workspace, module, feature, layer, or artifact scaffolding and wiring plans |
 | `hachi_render_artifact` | Yes | Compiles `skeleton`, `stub`, or `complete` artifacts from typed template metadata |
 | `hachi_docs` | Yes | Runs comment-schema lookup, rendering, signature-vs-doc drift audit, and repair-preview |
+| `hachi_audit` | Yes | Audits structural, contract, override, documentation, and stack-upgrade drift (`json` or `sarif`) |
+| `hachi_trace` | Yes | Bidirectional source-aware traceability across contracts, rules, modules, features, files, and symbols |
+| `hachi_apply_plan` | No | Applies an explicitly approved preview change plan with path containment, SHA-256 preconditions, and rollback |
 
 ### Guided workflows
 
@@ -315,6 +318,7 @@ See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for t
 | `hachi module-files` | Run `check_module_files.sh` (L-148 module-file rule) |
 | `hachi rename [--check]` | Without `--check`, print the proposed project-identity rewrite plan and exit 2 without changing files; with `--check`, run `rename.sh` to enforce the identity conventions |
 | `hachi upgrade <version> [--sha256 <hash>] [--no-check]` | Bump `hachi.toml` to a new stack tag/commit, print `STACK.md` upgrade notes, and run `hachi check --todo` |
+| `hachi audit [--scope ...] [--from ...] [--to ...] [--format text\|json\|sarif] [--fail-on ...]` | Audit repo/local/stack-upgrade drift with CI-consumable JSON/SARIF reports and exit codes |
 | `hachi mcp` | Start the target-scoped stdio MCP JSON-RPC 2.0 server |
 
 **GitHub Actions offline gate example:**
