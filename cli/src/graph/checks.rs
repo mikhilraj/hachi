@@ -34,6 +34,15 @@ impl ArchGraph {
             .any(|e| e.weight().provenance == Unresolved)
     }
 
+    fn valid_membership(&self, row: &ModuleSummary) -> bool {
+        self.feature_ids.as_ref().is_none_or(|ids| {
+            row.features.iter().all(|id| {
+                ids.get(id)
+                    .is_some_and(|active| *active || row.phase == "2")
+            })
+        })
+    }
+
     pub(crate) fn inspect_scope(
         &self,
         target: Option<&str>,
@@ -50,21 +59,20 @@ impl ArchGraph {
             targets: selection.targets.len().saturating_sub(1),
             bindings_ok: true,
             contracts_ok: !self.invalid_contracts,
-            modules_ok: !self.scope.invalid_modules,
+            modules_ok: !self.scope.invalid_modules
+                && !self.scope.pending_targets
+                && !self.pending_phases,
             ..Default::default()
         };
         let mut modules = BTreeSet::new();
         for row in &self.scope.modules {
             if target.is_none_or(|t| t == row.target) {
-                report.modules_ok &= !row.pending_identity
+                report.modules_ok &= modules.insert((row.target.as_str(), row.name.as_str()))
+                    && !row.pending_identity
                     && !row.invalid_phase
                     && !row.invalid_features
                     && !row.invalid_layers
-                    && self
-                        .feature_ids
-                        .as_ref()
-                        .is_none_or(|ids| row.features.iter().all(|id| ids.contains(id)))
-                    && modules.insert((row.target.as_str(), row.name.as_str()));
+                    && self.valid_membership(row);
             }
         }
         report.module_found = match (target, module) {

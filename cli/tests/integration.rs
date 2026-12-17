@@ -15379,7 +15379,7 @@ fn workflow_repo() -> TempDir {
     let config = repo.join(".code-generation-config");
     write_file(
         &config.join("product/product.toml"),
-        "[targets]\nactive=['rust-backend']\n[[modules]]\nname='loans'\ntarget='rust-backend'",
+        "[targets]\nactive=['rust-backend']\n[[modules]]\nname='loans'\ntarget='rust-backend'\nlayers=['domain']",
     );
     write_file(
         &config.join("product/contracts/routes.toml"),

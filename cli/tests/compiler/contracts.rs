@@ -1144,7 +1144,7 @@ fn whole_product_checks_every_feature_without_merging_owners() {
     write_file(&dir.join("contracts/routes.toml"), &contract("routes"));
     write_file(
         &dir.join("product.toml"),
-        "[targets]\nactive=['rust-backend']\n[[modules]]\nname='loans'\ntarget='rust-backend'\nfeatures=['LF-02']",
+        "[targets]\nactive=['rust-backend']\n[[modules]]\nname='loans'\ntarget='rust-backend'\nfeatures=['LF-02']\nlayers=['domain']",
     );
     let mut session = McpSession::spawn(|cmd| {
         cmd.current_dir(tmp.path());
@@ -1546,10 +1546,20 @@ fn invalid_module_answers_block_planning_and_verification() {
         "name='TODO'",
         "name='TBD'",
         "name=' loans'",
+        "name='due back'",
+        "name='../x'",
+        "name='a/b'",
     ]
     .map(|answer| base.replace("name='loans'", answer))
     .into_iter()
-    .chain(["[]", "['domain','bogus']"].map(|answer| base.replace("['domain']", answer)))
+    .chain([
+        base.replace("layers=['domain']", ""),
+        format!("{base}{}", &base[base.find("[[modules]]").unwrap()..]),
+    ])
+    .chain(
+        ["[]", "['domain','domain']", "['domain','bogus']"]
+            .map(|answer| base.replace("['domain']", answer)),
+    )
     .chain(
         ["[]", "'LF-02'", "[123]", "['LF-02','LF-55']"]
             .map(|answer| base.replace("['LF-02']", answer)),
@@ -1659,5 +1669,125 @@ fn developer_identity_changes_invalidate_workflow_tokens() {
     );
     let status = workflow_event(&mut session, &start["token"], "status");
     assert_eq!(status["error_code"], "STALE_CONTRACT", "{status}");
+    session.finish();
+}
+
+#[test]
+fn product_decisions_block_planning_and_both_workflows() {
+    let tmp = workflow_repo();
+    let dir = tmp.path().join(".code-generation-config/product");
+    let mut session = McpSession::spawn(|c| {
+        c.current_dir(tmp.path());
+    });
+    let product = "[targets]\nactive=['rust-backend']\n[[modules]]\nname='loans'\ntarget='rust-backend'\nphase=1\nfeatures=['LF-02']\nlayers=['domain']\n[[modules]]\nname='renewals'\ntarget='rust-backend'\nphase=2\nfeatures=['LF-04']\nlayers=['domain']\n";
+    let features = "[phases]\nphase_1=['LF-02']\nphase_2=['LF-04']\n[[features]]\nid='LF-02'\nname='Borrow'\nowners={backend='loans'}\n[[features]]\nid='LF-04'\nname='Renew'\nphase=2\nowners={backend='renewals'}\n";
+    write_file(&dir.join("contracts/routes.toml"), &contract("routes"));
+    let marker = "confirm";
+    for (manifest, scope) in [
+        (
+            product.replace(
+                "active=['rust-backend']",
+                &format!("active=['rust-backend'] # [{marker}]"),
+            ),
+            features.to_owned(),
+        ),
+        (
+            product.replace(
+                "active=['rust-backend']",
+                "active=['rust-backend'] # [fill]",
+            ),
+            features.to_owned(),
+        ),
+        (
+            product.to_owned(),
+            features.replace(
+                "phase_1=['LF-02']",
+                &format!("phase_1=['LF-02'] # [{marker}]"),
+            ),
+        ),
+        (
+            product.replace("features=['LF-02']", "features=['LF-02','LF-04']"),
+            features.to_owned(),
+        ),
+    ] {
+        write_file(&dir.join("product.toml"), &manifest);
+        write_file(&dir.join("features/feature-scope.toml"), &scope);
+        for (tool, key) in [
+            ("hachi_resolve_contract", "conflicts"),
+            ("hachi_finalize_product", "next_questions"),
+        ] {
+            let report = tool_payload(&session.call(tool, json!({})));
+            assert!(has_issue(&report[key], "feature_scope"), "{report}");
+        }
+        let plan = tool_payload(&session.call(
+            "hachi_scaffold",
+            json!({"target":"rust-backend","kind":"artifact","name":"Borrow","feature":"LF-02"}),
+        ));
+        assert_eq!(plan["operations"], json!([]));
+        assert!(has_issue(&plan["next_questions"], "feature_scope"));
+        for (workflow, answer) in [
+            ("contracts", json!({"domain":"Loans"})),
+            ("scaffold", json!({"layout":"stub"})),
+        ] {
+            let result = verify_workflow(
+                &mut session,
+                tmp.path(),
+                json!({"workflow":workflow,"scope":"repository"}),
+                answer,
+            );
+            assert_eq!(result["status"], "failed", "{result}");
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn contract_selectors_and_root_fields_survive_finalization() {
+    let tmp = workflow_repo();
+    let dir = tmp.path().join(".code-generation-config/product");
+    let mut session = McpSession::spawn(|c| {
+        c.current_dir(tmp.path());
+    });
+    write_file(
+        &dir.join("features/feature-scope.toml"),
+        "[phases]\nphase_1=['LF-02']\n[[features]]\nid='LF-02'\nname='Borrow'\n",
+    );
+    let file = dir.join("contracts/routes.toml");
+    write_file(&file, &(contract("routes") + "feature='LF-29'\n"));
+    for (tool, key) in [
+        ("hachi_resolve_contract", "conflicts"),
+        ("hachi_finalize_product", "next_questions"),
+    ] {
+        let report = tool_payload(&session.call(tool, json!({})));
+        assert!(has_issue(&report[key], "feature_scope"), "{report}");
+    }
+    let result = verify_workflow(
+        &mut session,
+        tmp.path(),
+        json!({"workflow":"contracts","scope":"repository"}),
+        json!({"domain":"Loans"}),
+    );
+    assert_eq!(result["status"], "failed");
+    write_file(
+        &file,
+        "id='routes'\nproducers=['rust-backend']\nconsumers=['_cross_target']\n[contract]\ndomain='Loans'\n",
+    );
+    let plan = preview(
+        &mut session,
+        tmp.path(),
+        "hachi_finalize_product",
+        json!({"contract":"routes"}),
+    );
+    let doc: toml::Value = plan["operations"][0]["content"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    for key in ["id", "producers", "consumers"] {
+        assert!(
+            doc.get(key).is_some() && doc["contract"].get(key).is_none(),
+            "{doc}"
+        );
+    }
     session.finish();
 }

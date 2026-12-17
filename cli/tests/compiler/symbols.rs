@@ -783,6 +783,21 @@ fn repair_preserves_raw_delimiters_spliced_comments_and_nested_templates() {
     });
     for (path, protected, declaration) in [
         (
+            "separated.cpp",
+            "constexpr auto n = 1'000;\nconstexpr auto code = R\"(It's a demo:\nint draw(int n);\n)\";\n",
+            "int actual(int n);",
+        ),
+        (
+            "regex.ts",
+            "const apostrophe = /'/g;\nconst sample = `It's\nfunction draw(n: number): void {}\n`;\n",
+            "function actual() {}",
+        ),
+        (
+            "children.tsx",
+            "const View = <><code>\nfunction test()\n</code><p>The students' grades in the '90s</p></>;\n",
+            "function actual(n: number): void {}",
+        ),
+        (
             "literal.cpp",
             "constexpr auto code = R\"x\"z(\nint draw(int n);\n)x\"z\";\n",
             "int actual(int n);",
@@ -836,6 +851,16 @@ fn inline_docs_escaped_names_and_binding_descriptions_survive_repairs() {
             &["Doesn't lose names.", "Full given name.", "@param term"][..],
         ),
         (
+            "attributes.rs",
+            "/// Parameters:\n/// - `key`: Already documented key.\n/// - `query`: Filter.\npub fn list(#[allow(unused_variables)] key: u64, query: u64) -> u64 { query }\n",
+            &["Already documented key.", "Filter."][..],
+        ),
+        (
+            "patterns.rs",
+            "/// Parameters:\n/// - `user`: the user whose id is shown\npub fn display(User { id }: User) {}\n/// Parameters:\n/// - `pair`: the pair of values\npub fn add((a, b): (u8, u8)) {}\n",
+            &["the user whose id is shown", "the pair of values"][..],
+        ),
+        (
             "params.rs",
             "/// Parameters:\n/// - `state`: shared state\n/// - `query`: filters\n///   Loan::Closed is rejected.\npub async fn list(State(state): State<AppState>, Query(query): Query<Filter>, n: u8) {}\n",
             &["shared state", "filters", "Loan::Closed is rejected."][..],
@@ -872,6 +897,7 @@ fn inline_docs_escaped_names_and_binding_descriptions_survive_repairs() {
                 assert_eq!(symbols[1]["parameters"], json!(["first name", "term"]));
                 assert_eq!(symbols[2]["name"], "when");
             }
+            "attributes.rs" => assert_eq!(symbols[0]["parameters"], json!(["key", "query"])),
             "params.rs" => assert_eq!(symbols[0]["parameters"], json!(["state", "query", "n"])),
             _ => {}
         }
@@ -887,6 +913,59 @@ fn inline_docs_escaped_names_and_binding_descriptions_survive_repairs() {
         }
         if file == "inline.kt" {
             assert_eq!(output.matches("/**").count(), 2, "{output}");
+        }
+    }
+    session.finish();
+}
+
+#[test]
+fn multiline_doc_values_are_repaired_once_and_keep_their_prose() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut session = McpSession::spawn(|c| {
+        c.current_dir(repo);
+    });
+    for (file, source, expected) in [
+        (
+            "check.rs",
+            "/// Return Value:\n/// None.\n/// Never returns early.\n/// Errors:\n/// None.\n/// The caller checks the input.\npub fn check() -> Result<(), ()> { Ok(()) }\n",
+            &[
+                "`Result<(), ()>`",
+                "Never returns early.",
+                "[error conditions]",
+                "The caller checks the input.",
+            ][..],
+        ),
+        (
+            "get.kt",
+            "/**\n * Returns:\n * `Map<String,\n *   Int>`\n */\nprivate fun get(): Int = 1\n",
+            &["`Int`"][..],
+        ),
+    ] {
+        write_file(&repo.join(file), source);
+        let plan = preview(
+            &mut session,
+            repo,
+            "hachi_docs",
+            json!({"paths":[file],"target":"rust-backend","action":"repair-preview"}),
+        );
+        let output = plan["operations"][0]["content"].as_str().unwrap();
+        for text in expected {
+            assert!(output.contains(text), "{output}");
+        }
+        assert!(
+            !output.contains("Map<String,") && !output.contains("Int>`"),
+            "{output}"
+        );
+        let audit = tool_payload(&session.call(
+            "hachi_docs",
+            json!({"paths":[file],"target":"rust-backend","action":"audit"}),
+        ));
+        for issue in audit["findings"].as_array().unwrap() {
+            assert!(
+                !matches!(issue["code"].as_str(), Some("return_drift" | "error_drift")),
+                "{issue}"
+            );
         }
     }
     session.finish();

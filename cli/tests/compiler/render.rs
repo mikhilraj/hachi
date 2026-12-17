@@ -455,6 +455,10 @@ fn kotlin_file_patterns_use_the_shipped_skeleton_contents() {
     let templates = [
         (
             "wear-app",
+            "kotlin/features/_template/resources/resources.toml",
+        ),
+        (
+            "wear-app",
             "kotlin/composition_root/_template/module_build_script.toml",
         ),
         (
@@ -467,6 +471,7 @@ fn kotlin_file_patterns_use_the_shipped_skeleton_contents() {
         cmd.current_dir(tmp.path());
     });
     for ((target, template), (file, expected)) in templates.into_iter().zip([
+        ("strings.xml", "<string name=\"loan_title\">Loans</string>"),
         ("build.gradle.kts", "id(\"library.wear.application\")"),
         ("LoanNavigation.kt", "public data class LoanCallbacks("),
     ]) {

@@ -279,7 +279,14 @@ impl Builder {
                 }
                 let answered = |v: &Toml| {
                     v.as_str().is_some_and(|s| {
-                        !unanswered(s) && (matches!(field, "domain" | "id") || s.trim() == s)
+                        !unanswered(s)
+                            && (matches!(field, "domain" | "id")
+                                || s.trim() == s
+                                    && self
+                                        .arch
+                                        .feature_ids
+                                        .as_ref()
+                                        .is_none_or(|ids| ids.contains_key(s)))
                     })
                 };
                 let valid = if matches!(field, "features" | "feature_ids") {

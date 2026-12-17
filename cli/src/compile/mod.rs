@@ -10,6 +10,29 @@ mod render;
 pub(crate) mod scaffold;
 mod symbols;
 
+// Preserve both membership and eligibility for workflows and contract
+// selectors. The compiler and the graph use the same split-feature rules.
+pub(super) fn feature_index(
+    text: &str,
+    budget: &mut ResponseBudget,
+) -> Result<(BTreeMap<String, bool>, bool)> {
+    let mut active = BTreeMap::new();
+    let Ok(doc) = toml_edit::ImDocument::parse(text) else {
+        return Ok((active, true));
+    };
+    let pending = doc
+        .get("phases")
+        .is_none_or(|p| p.get("phase_1").is_none() || marked(p, text));
+    let features = contracts::FeatureScope::new(Some(&doc), "");
+    for row in &features.rows {
+        if let Some(id) = row.get("id").and_then(toml_edit::Item::as_str) {
+            budget.charge(id.len())?;
+            active.insert(id.to_owned(), features.eligible(id));
+        }
+    }
+    Ok((active, pending))
+}
+
 type Args = Map<String, Value>;
 
 fn arg<'a>(args: &'a Args, key: &str) -> &'a str {

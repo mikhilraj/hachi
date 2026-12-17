@@ -310,7 +310,9 @@ pub(crate) struct ArchGraph {
     graph: DiGraph<GraphNode, GraphEdge>,
     index: BTreeMap<String, NodeIndex>,
     scope: ProductScope,
-    feature_ids: Option<BTreeSet<String>>,
+    /// Declared feature IDs mapped to whether they are active.
+    feature_ids: Option<BTreeMap<String, bool>>,
+    pending_phases: bool,
     pub(crate) snapshot_id: String,
     pub(crate) contract_fingerprint: String,
     invalid_contracts: bool,
@@ -601,6 +603,7 @@ impl ArchGraph {
         // Domain and layout inputs participate in the same stale-token check
         // as the contracts they qualify, including creation of a missing file.
         let mut feature_ids = None;
+        let mut pending_phases = false;
         for path in [
             "product/features/feature-scope.toml",
             "config/project.toml",
@@ -610,16 +613,8 @@ impl ArchGraph {
                 && let Some(text) = watch.read(root, path)?
             {
                 if path == "product/features/feature-scope.toml" {
-                    let mut ids = BTreeSet::new();
-                    if let Ok(doc) = text.parse::<toml::Value>()
-                        && let Some(rows) = doc.get("features")
-                    {
-                        for row in entries(rows) {
-                            if let Some(id) = row.get("id").and_then(toml::Value::as_str) {
-                                budget.insert(&mut ids, id.to_owned())?;
-                            }
-                        }
-                    }
+                    let (ids, pending) = compile::feature_index(&text, &mut budget)?;
+                    pending_phases = pending;
                     feature_ids = Some(ids);
                 }
                 fingerprints.insert(path.into(), Sha256::digest(text).into());
@@ -656,6 +651,7 @@ impl ArchGraph {
                 index: BTreeMap::new(),
                 scope,
                 feature_ids,
+                pending_phases,
                 snapshot_id: String::new(),
                 contract_fingerprint: String::new(),
                 invalid_contracts: declarations.invalid_source.is_some(),

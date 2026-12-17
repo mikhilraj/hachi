@@ -394,7 +394,7 @@ impl Session {
         let (summary, ok) = match self.spec.workflow {
             "contracts" => (
                 "Contracts parse with unique IDs and resolved bindings",
-                r.contracts > 0 && r.contracts_ok,
+                r.contracts > 0 && r.contracts_ok && r.modules_ok,
             ),
             "scaffold" => (
                 "Layout or module present with unique module names",

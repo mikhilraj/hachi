@@ -80,6 +80,19 @@ fn artifact_owners_and_phase_selection() {
     );
     assert!(!plan["operations"].to_string().contains("accession"));
 
+    let blocked = tool_payload(&session.call(
+        "hachi_scaffold",
+        json!({"target":"rust-backend","kind":"target","name":"Library"}),
+    ));
+    assert_eq!(blocked["operations"], json!([]));
+    assert_eq!(blocked["next_questions"][0]["kind"], "feature_scope");
+    write_file(
+        &manifest,
+        &product.replace(
+            "name='future'\ntarget='rust-backend'\nphase=1",
+            "name='future'\ntarget='rust-backend'\nphase=2",
+        ),
+    );
     let plan = tool_payload(&session.call(
         "hachi_scaffold",
         json!({"target":"rust-backend","kind":"target","name":"Library"}),
@@ -565,6 +578,9 @@ fn sdk_conventions_enforce_custom_buckets_and_strict_root_resolution() {
         json!({"target":"kotlin-sdk","kind":"feature","name":"Borrow","feature":"LF-02"}),
     ));
     let firewall = operation(&plan, "sdk/SamplelibSdkFirewallPlugin.kt");
+    assert!(
+        firewall.contains("is ProjectDependency -> if (android && !configuration.isCanBeDeclared")
+    );
     assert!(firewall.contains("dependency.files.files.singleOrNull()"));
     assert!(firewall.contains(r#"else "android.jar""#));
     assert!(firewall.contains("jar.name == expected"));
@@ -725,6 +741,7 @@ fn disabled_resolver_requires_an_application_question() {
             "id(\"samplelib.sdk.resolve\").version(\n\"1.0\"\n).apply(true)",
             false,
         ),
+        (r#"if (false) id("samplelib.sdk.resolve")"#, true),
         ("// id(\"samplelib.sdk.resolve\")", true),
         ("id(\"samplelib.sdk.resolve\") apply false", true),
         ("id(\"samplelib.sdk.resolve\").apply(false)", true),
@@ -1194,5 +1211,38 @@ fn generated_conventions_repair_without_signature_or_section_errors() {
         .filter(|f| f["code"] != "placeholder")
         .collect();
     assert!(findings.is_empty(), "{findings:?}");
+    session.finish();
+}
+
+#[test]
+fn rust_artifact_requires_a_distinct_reachable_library() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    let root = "backend/crates/dueback/domain";
+    for config in [
+        "[lib]\npath='src/models.rs'",
+        "autolib=false\n[[bin]]\nname='dueback'\npath='src/main.rs'",
+    ] {
+        write_file(
+            &repo.join(root).join("Cargo.toml"),
+            &format!("[package]\nname='dueback'\nversion='0.1.0'\n{config}\n"),
+        );
+        let plan = tool_payload(&session.call(
+            "hachi_scaffold",
+            json!({"target":"rust-backend","kind":"artifact","name":"Borrow","feature":"LF-02"}),
+        ));
+        assert!(
+            plan["next_questions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|q| q["kind"] == "conflicting_module"),
+            "{plan}"
+        );
+        assert!(!plan["operations"].to_string().contains(root));
+    }
     session.finish();
 }

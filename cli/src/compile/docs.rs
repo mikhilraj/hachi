@@ -634,6 +634,7 @@ fn is_stakeholder_section(schema: Option<&Schema>, key: &str) -> bool {
 #[derive(Default)]
 struct Part {
     label: String,
+    value_start: Option<(usize, usize)>,
     text: String,
     first: usize,
     last: usize,
@@ -998,6 +999,9 @@ impl<'a> Comment<'a> {
                 indices.push(index);
             }
             if !value.is_empty() {
+                if part.value_start.is_none() {
+                    part.value_start = body.rfind(value).map(|column| (index, column));
+                }
                 if !part.text.is_empty() {
                     // Validate a wrapped list item as one entry. The original
                     // physical lines remain untouched for repair.
@@ -1263,7 +1267,7 @@ impl<'a> Comment<'a> {
                             lines[part.first] = Some(format!("{}:", part.label));
                         }
                         insert.extend(missing);
-                    } else if s.parameters.is_empty() {
+                    } else if s.parameters.is_empty() && !s.destructured {
                         append.push((format!("{label}: None"), flag_for(&key)));
                     } else if missing.peek().is_some() {
                         append.push((format!("{label}:"), flag_for(&key)));
@@ -1286,13 +1290,18 @@ impl<'a> Comment<'a> {
                     if let Some(part) = existing {
                         if part.text.is_empty() && !absent(&value) {
                             lines[part.first] = Some(format!("{}: {value}", part.label));
-                        } else if let Some(line) = &mut lines[part.last]
+                        } else if let Some((first, column)) = part.value_start
                             && ((absent(&part.text) && !absent(&value))
                                 || (key == "returns"
                                     && part.documented_type().is_some()
                                     && part.text != value))
                         {
-                            *line = line.replacen(&part.text, &value, 1);
+                            // The logical value can span several physical lines.
+                            // Keep explanatory prose following an absence marker.
+                            lines[first] = Some(format!("{}{value}", &self.lines[first][..column]));
+                            if part.documented_type().is_some() {
+                                lines[first + 1..=part.last].fill(None);
+                            }
                         }
                     } else {
                         append.push((format!("{label}: {value}"), flag_for(&key)));

@@ -23,7 +23,7 @@ pub(super) fn items(item: &Item) -> impl Iterator<Item = &Item> {
 }
 
 impl<'a> FeatureScope<'a> {
-    pub(super) fn new(lock: Option<&'a ImDocument<String>>, feature: &str) -> Self {
+    pub(super) fn new(lock: Option<&'a ImDocument<impl AsRef<str>>>, feature: &str) -> Self {
         let list = |key: &str| {
             lock?.get("phases")?.get(key)?.as_array().map(|values| {
                 values
@@ -160,19 +160,25 @@ impl<'a> FeatureScope<'a> {
             );
         }
         for module in modules {
-            let relevant = id.is_empty() || module.features.iter().any(|f| f == id);
-            if !relevant {
-                continue;
-            }
             for feature in &module.features {
-                if !id.is_empty() && feature == id {
-                    continue;
-                }
-                if unanswered(feature) || !known.contains(feature.as_str()) {
+                // A selected ID has its own missing-definition or out-of-scope
+                // diagnostic. Check the other memberships even in filtered plans.
+                if !known.contains(feature.as_str()) {
+                    if feature != id {
+                        plan.issue(
+                            "feature_scope",
+                            PRODUCT,
+                            &format!("Use a declared feature ID for module {}", module.name),
+                        );
+                    }
+                } else if module.phase != "2" && !self.eligible(feature) {
                     plan.issue(
                         "feature_scope",
                         PRODUCT,
-                        &format!("Use a declared feature ID for module {}", module.name),
+                        &format!(
+                            "Remove deferred feature {feature} from active module {}",
+                            module.name
+                        ),
                     );
                 }
             }
@@ -230,7 +236,7 @@ impl<'a> FeatureScope<'a> {
             && !m.invalid_layers
             && matches!(m.phase.as_str(), "" | "1")
             && !(m.target == "rust-backend" && self.deferred_backend.contains(m.name.as_str()))
-            && (m.features.is_empty() || m.features.iter().any(|f| self.eligible(f)))
+            && m.features.iter().all(|f| self.eligible(f))
     }
 }
 
@@ -258,6 +264,20 @@ impl Compiler {
     }
 
     pub(super) fn check_modules(&mut self, modules: &[&ModuleSummary]) {
+        if self.graph.scope.pending_targets {
+            self.plan
+                .issue("feature_scope", PRODUCT, "Confirm the active targets");
+        }
+        let mut identities = BTreeSet::new();
+        for m in modules {
+            if !identities.insert((&m.target, &m.name)) {
+                self.plan.issue(
+                    "feature_scope",
+                    PRODUCT,
+                    &format!("Declare {} on {} only once", m.name, m.target),
+                );
+            }
+        }
         if self.graph.scope.invalid_modules {
             self.plan.issue(
                 "feature_scope",
@@ -282,9 +302,12 @@ impl Compiler {
                 ),
             );
         }
-        if modules.iter().any(|m| m.pending_identity) {
-            self.plan
-                .issue("feature_scope", PRODUCT, "Confirm module name and target");
+        for m in modules.iter().filter(|m| m.pending_identity) {
+            self.plan.issue(
+                "feature_scope",
+                PRODUCT,
+                &format!("Confirm module name and target for {:?}", m.name),
+            );
         }
         if modules.iter().any(|m| m.invalid_phase) {
             self.plan.issue(
@@ -671,6 +694,14 @@ impl Compiler {
                     )
                 })
             {
+                let root_has_id = doc.contains_key("id");
+                let bindings_to_fill = [("producers", "producer"), ("consumers", "consumer")].map(
+                    |(plural, singular)| {
+                        let at_root = doc.contains_key("contract")
+                            && (doc.contains_key(plural) || doc.contains_key(singular));
+                        (plural, singular, at_root)
+                    },
+                );
                 let root_has_owner = doc.contains_key("owner")
                     || doc.contains_key("owners")
                     || doc.contains_key("canonical_owner");
@@ -681,7 +712,7 @@ impl Compiler {
                     Some(edit.as_table_mut() as &mut dyn toml_edit::TableLike)
                 };
                 if let Some(table) = table {
-                    if !table.contains_key("id") {
+                    if !root_has_id && !table.contains_key("id") {
                         table.insert("id", toml_edit::value(id.as_str()));
                     }
                     if !root_has_owner
@@ -691,9 +722,9 @@ impl Compiler {
                     {
                         table.insert("owner", toml_edit::value(owners.first().unwrap()));
                     }
-                    for (k, role) in [("producers", "producer"), ("consumers", "consumer")] {
+                    for (k, role, at_root) in bindings_to_fill {
                         let names = bindings.names(role);
-                        if names.is_empty() || table.contains_key(role) {
+                        if at_root || names.is_empty() || table.contains_key(role) {
                             continue;
                         }
                         if let Some(item) = table.get_mut(k) {

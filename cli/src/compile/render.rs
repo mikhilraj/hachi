@@ -20,200 +20,6 @@ pub(super) fn substitute(
     substitute_in(input, "", values, missing)
 }
 
-struct JsxTag<'a> {
-    start: usize,
-    end: usize,
-    closing: bool,
-    name: Option<&'a str>,
-    self_closing: bool,
-}
-
-fn skip_generic_arguments(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'<' => depth += 1,
-            b'>' => {
-                if i > 0 && matches!(bytes[i - 1], b'-' | b'=') {
-                    i += 1;
-                    continue;
-                }
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i + 1);
-                }
-            }
-            b'{' => {
-                let len = symbols::group_len(&text[i..])?;
-                i += len;
-                continue;
-            }
-            b'"' | b'\'' => {
-                let quote = bytes[i];
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j] != quote {
-                    if bytes[j] == b'\\' {
-                        j += 1;
-                    }
-                    j += 1;
-                }
-                if j >= bytes.len() {
-                    return None;
-                }
-                i = j + 1;
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn jsx_name_end(input: &str, mut pos: usize) -> Option<usize> {
-    let bytes = input.as_bytes();
-    if bytes.get(pos) == Some(&b'{') {
-        let close = input[pos + 1..].find('}')?;
-        let inner = &input[pos + 1..pos + 1 + close];
-        if inner.is_empty()
-            || !inner
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
-        {
-            return None;
-        }
-        pos = pos + 1 + close + 1;
-    } else if bytes.get(pos).is_some_and(|b| b.is_ascii_alphabetic()) {
-        while pos < bytes.len()
-            && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'$'))
-        {
-            pos += 1;
-        }
-    } else {
-        return None;
-    }
-    while pos < bytes.len()
-        && (bytes[pos].is_ascii_alphanumeric()
-            || matches!(bytes[pos], b'_' | b'$' | b'.' | b'-' | b':'))
-    {
-        pos += 1;
-    }
-    Some(pos)
-}
-
-fn jsx_tags(input: &str) -> Vec<JsxTag<'_>> {
-    let bytes = input.as_bytes();
-    let mut tags = vec![];
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut pos = i + 1;
-        let closing = bytes.get(pos) == Some(&b'/');
-        if closing {
-            pos += 1;
-        }
-        if bytes.get(pos) == Some(&b'>') {
-            tags.push(JsxTag {
-                start,
-                end: pos + 1,
-                closing,
-                name: None,
-                self_closing: false,
-            });
-            i = pos + 1;
-            continue;
-        }
-        let Some(name_end) = jsx_name_end(input, pos) else {
-            i += 1;
-            continue;
-        };
-        let name = &input[pos..name_end];
-        pos = name_end;
-        if bytes.get(pos) == Some(&b'<') {
-            let Some(len) = skip_generic_arguments(&input[pos..]) else {
-                i += 1;
-                continue;
-            };
-            pos += len;
-        }
-        if closing {
-            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if bytes.get(pos) != Some(&b'>') {
-                i += 1;
-                continue;
-            }
-            tags.push(JsxTag {
-                start,
-                end: pos + 1,
-                closing: true,
-                name: Some(name),
-                self_closing: false,
-            });
-            i = pos + 1;
-            continue;
-        }
-        let mut self_closing = false;
-        let mut end = None;
-        while pos < bytes.len() {
-            match bytes[pos] {
-                b'>' => {
-                    end = Some(pos + 1);
-                    break;
-                }
-                b'/' if bytes.get(pos + 1) == Some(&b'>') => {
-                    self_closing = true;
-                    end = Some(pos + 2);
-                    break;
-                }
-                b'<' => break,
-                b'"' | b'\'' => {
-                    let quote = bytes[pos];
-                    pos += 1;
-                    while pos < bytes.len() && bytes[pos] != quote {
-                        if bytes[pos] == b'\\' {
-                            pos += 1;
-                        }
-                        pos += 1;
-                    }
-                    if pos < bytes.len() {
-                        pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                b'{' => {
-                    let Some(len) = symbols::group_len(&input[pos..]) else {
-                        break;
-                    };
-                    pos += len;
-                }
-                _ => pos += 1,
-            }
-        }
-        let Some(end) = end else {
-            i += 1;
-            continue;
-        };
-        tags.push(JsxTag {
-            start,
-            end,
-            closing: false,
-            name: Some(name),
-            self_closing,
-        });
-        i = end;
-    }
-    tags
-}
-
 fn typescript_add_pattern<'a>(pattern: &'a str, names: &mut BTreeSet<&'a str>) {
     let pattern = pattern.trim();
     if !pattern.starts_with(['{', '[']) {
@@ -400,7 +206,7 @@ fn substitute_in(
         let mut open: Vec<Option<&str>> = Vec::new();
         let mut text_start = 0;
         let mut pending = Vec::new();
-        for tag in jsx_tags(input) {
+        for tag in symbols::jsx_tags(input) {
             if !tag.closing && code.as_bytes()[tag.start] == b'<' {
                 let opening = &input[tag.start..tag.end];
                 attributes.extend(
@@ -537,6 +343,7 @@ struct RustTypes<'a> {
     concrete: BTreeSet<String>,
     applied: BTreeSet<String>,
     objects: BTreeSet<String>,
+    crate_root: bool,
 }
 
 impl<'a> Visit<'a> for RustTypes<'a> {
@@ -615,7 +422,9 @@ impl<'a> Visit<'a> for RustTypes<'a> {
         for bound in &ty.bounds {
             if let syn::TypeParamBound::Trait(bound) = bound
                 && (bound.path.segments.len() == 1
-                    || bound.path.segments.len() == 2 && bound.path.segments[0].ident == "self")
+                    || bound.path.segments.len() == 2
+                        && (bound.path.segments[0].ident == "self"
+                            || self.crate_root && bound.path.segments[0].ident == "crate"))
                 && let Some(name) = bound.path.segments.last()
             {
                 self.objects.insert(name.ident.to_string());
@@ -629,15 +438,19 @@ fn sized_bound(bound: &syn::TypeParamBound) -> bool {
     matches!(bound, syn::TypeParamBound::Trait(t) if t.path.is_ident("Sized"))
 }
 
-fn dyn_method(sig: &syn::Signature) -> bool {
-    // Static constructors and other non-dispatchable methods may opt out.
-    if sig.generics.where_clause.as_ref().is_some_and(|clause| {
+fn requires_sized_self(generics: &syn::Generics) -> bool {
+    generics.where_clause.as_ref().is_some_and(|clause| {
         clause.predicates.iter().any(|predicate| {
             matches!(predicate, syn::WherePredicate::Type(ty)
                 if matches!(&ty.bounded_ty, syn::Type::Path(p) if p.path.is_ident("Self"))
                 && ty.bounds.iter().any(sized_bound))
         })
-    }) {
+    })
+}
+
+fn dyn_method(sig: &syn::Signature) -> bool {
+    // Static constructors and other non-dispatchable methods may opt out.
+    if requires_sized_self(&sig.generics) {
         return true;
     }
     // Only the receiver can name Self directly. Associated types such as
@@ -905,11 +718,15 @@ fn inherent_type(block: &syn::ItemImpl) -> Option<(String, Vec<Argument>)> {
     let syn::Type::Path(ty) = &*block.self_ty else {
         return None;
     };
-    if block.trait_.is_some() || ty.qself.is_some() || ty.path.segments.len() != 1 {
+    if block.trait_.is_some()
+        || ty.qself.is_some()
+        || !(ty.path.segments.len() == 1
+            || ty.path.segments.len() == 2 && ty.path.segments[0].ident == "self")
+    {
         return None;
     }
     match Argument::path(&ty.path, &block.generics)? {
-        Argument::Concrete(name, args) => Some((name, args)),
+        Argument::Concrete(name, args) => Some((name.trim_start_matches("self::").into(), args)),
         _ => None,
     }
 }
@@ -1027,10 +844,13 @@ fn check_associated_types(t: &syn::ItemTrait) -> Result<()> {
 
 fn rust_items(
     items: &[syn::Item],
-    parent: Option<&RustTypes<'_>>,
+    parent: Option<(&RustTypes<'_>, &[syn::Item])>,
     root: &[syn::Item],
 ) -> Result<()> {
-    let mut types = RustTypes::default();
+    let mut types = RustTypes {
+        crate_root: parent.is_none(),
+        ..Default::default()
+    };
     for item in items {
         types.visit_item(item);
     }
@@ -1051,7 +871,7 @@ fn rust_items(
     let imports_parent = items
         .iter()
         .any(|item| matches!(item, syn::Item::Use(import) if parent_glob(&import.tree)));
-    if imports_parent && let Some(parent) = parent {
+    if imports_parent && let Some((parent, _)) = parent {
         types.declared.extend(
             parent
                 .declared
@@ -1109,6 +929,12 @@ fn rust_items(
                 let (scope, segments) = match path.first().map(String::as_str) {
                     Some("self") => (items, &path[1..]),
                     Some("crate") => (root, &path[1..]),
+                    Some("super") => {
+                        let Some((_, parent_items)) = parent else {
+                            continue;
+                        };
+                        (parent_items, &path[1..])
+                    }
                     _ => (items, path.as_slice()),
                 };
                 // A glob exposes only immediate members of the named module.
@@ -1185,14 +1011,14 @@ fn rust_items(
             }
             syn::Item::Mod(module) => {
                 if let Some((_, contents)) = &module.content {
-                    rust_items(contents, Some(&types), root)?;
+                    rust_items(contents, Some((&types, items)), root)?;
                 }
             }
             syn::Item::Trait(t) => {
                 check_associated_types(t)?;
                 let dynamic = types.objects.contains(&t.ident.to_string());
                 if dynamic
-                    && (t.supertraits.iter().any(sized_bound) || t.items.iter().any(|m| {
+                    && (t.supertraits.iter().any(sized_bound) || requires_sized_self(&t.generics) || t.items.iter().any(|m| {
                         matches!(m, syn::TraitItem::Const(_))
                             || matches!(m, syn::TraitItem::Type(a) if !a.generics.params.is_empty())
                     }))
@@ -1678,8 +1504,7 @@ pub(super) fn template(
         && (mode != "skeleton"
             || field(t, "name_pattern").is_empty()
             || visibility == "n/a"
-            || name.ends_with(".kt")
-            || name.ends_with(".kts"))
+            || std::path::Path::new(name).extension().is_some())
     {
         return Ok(body.to_owned());
     }
@@ -1741,21 +1566,29 @@ fn body_slots(text: &str, language: &str, mode: &str) -> Result<String> {
     let mut result = String::new();
     let mut pos = 0;
     let mut index = 0usize;
-    static BLOCK: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\{\s*(?:\.\.\.|\{body(?:_\d+)?\})\s*\}").unwrap());
+    static BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{\s*\.\.\.\s*\}").unwrap());
+    let reserved: BTreeSet<_> = SLOT
+        .captures_iter(&code)
+        .filter_map(|slot| {
+            let key = slot.get(1).or_else(|| slot.get(2))?.as_str();
+            if key == "body" {
+                Some(1)
+            } else {
+                key.strip_prefix("body_")?.parse::<usize>().ok()
+            }
+        })
+        .collect();
     for matched in BLOCK.find_iter(&code) {
         let i = matched.start();
-        let pattern = matched.as_str();
-        if !pattern.contains("...") {
-            index += 1;
-            continue;
-        }
         result.push_str(&text[pos..i]);
         let slot = match (mode, language) {
             ("stub", "rust") => "{ todo!() }".to_string(),
             ("stub", _) => "{ TODO() }".to_string(),
             _ => {
                 index += 1;
+                while reserved.contains(&index) {
+                    index += 1;
+                }
                 let key = if index == 1 {
                     "body".to_string()
                 } else {
@@ -1765,7 +1598,7 @@ fn body_slots(text: &str, language: &str, mode: &str) -> Result<String> {
             }
         };
         result.push_str(&slot);
-        pos = i + pattern.len();
+        pos = matched.end();
     }
     result.push_str(&text[pos..]);
     Ok(result)
@@ -2416,6 +2249,16 @@ mod tests {
 
     #[test]
     fn body_slots_number_independent_method_bodies() {
+        for (src, expected) in [
+            ("{ {body_2} } { ... }", "{ {body_2} } { {body} }"),
+            ("{ ... } { {body} }", "{ {body_2} } { {body} }"),
+            (
+                "{ ... } { {body_2} } { ... }",
+                "{ {body} } { {body_2} } { {body_3} }",
+            ),
+        ] {
+            assert_eq!(body_slots(src, "kotlin", "complete").unwrap(), expected);
+        }
         let src = "public fun start() { ... }\npublic fun shutdown() { ... }\n";
         assert_eq!(
             body_slots(src, "kotlin", "complete").unwrap(),
@@ -2621,6 +2464,17 @@ mod tests {
 
     #[test]
     fn rust_globs_resolve_only_the_selected_module_and_self_qualifies_local_traits() {
+        rust_file(
+            "mod data { pub struct K; } mod sibling { use super::data::*; pub fn f(_: K) {} }",
+        )
+        .unwrap();
+        for src in [
+            "pub trait Loader { fn load(); } pub fn f(_: &dyn crate::Loader) {}",
+            "pub trait Loader where Self: Sized { fn load(&self); } pub fn f(_: &dyn Loader) {}",
+            "pub struct Record; impl Record { pub fn load() {} } impl self::Record { pub fn load() {} }",
+        ] {
+            assert!(rust_file(src).is_err(), "{src}");
+        }
         let text = "mod data { pub mod child { pub struct K; } } use data::*; fn f(_: K) {}";
         assert!(rust_file(text).is_err());
         rust_file(&text.replace("data::*", "data::child::*")).unwrap();
@@ -2631,5 +2485,38 @@ mod tests {
         assert!(
             rust_file("pub trait Loader { fn load(); } pub fn f(_: &dyn self::Loader) {}").is_err()
         );
+    }
+
+    #[test]
+    fn jsx_prose_and_regex_quotes_do_not_expose_later_expressions() {
+        for prefix in [
+            r#"s.replace(/'/g, "")"#,
+            r#"s.replace(/"/, "")"#,
+            "<p>Back in the '90s</p>",
+            "<span>The students' grades</span>",
+            "<span>Rock 'n roll</span>",
+        ] {
+            let input = format!(
+                r#"const sample = {prefix};
+const View = ({{name, title}}: Props) => <>
+  <span>{{name}} isn't available</span>
+  <Card title={{title}} />
+</>;
+path.replace?.("/{{id}}", ":id")"#
+            );
+            let values = json!({"name":"bad","title":"Broken","id":"42"});
+            let mut missing = BTreeSet::new();
+            assert_eq!(
+                substitute_in(
+                    &input,
+                    "typescript",
+                    values.as_object().unwrap(),
+                    &mut missing
+                )
+                .unwrap(),
+                input
+            );
+            assert!(missing.is_empty());
+        }
     }
 }

@@ -1002,6 +1002,7 @@ struct ProductScope {
     modules: Vec<ModuleSummary>,
     /// A `[[modules]]` row was not a table or had a non-string target.
     invalid_modules: bool,
+    pending_targets: bool,
     warnings: Vec<String>,
 }
 
@@ -1075,6 +1076,7 @@ fn load_scope_from(
         registry_unreadable: false,
         modules: Vec::new(),
         invalid_modules: false,
+        pending_targets: false,
         warnings: warnings.list,
     };
     let text = match ctx.app.as_ref().map(|app| app.read_optional(product_rel)) {
@@ -1178,12 +1180,22 @@ fn load_scope_from(
         )?;
     }
 
-    if with_modules
+    let syntax = with_modules
+        .then(|| toml_edit::ImDocument::parse(text.as_str()))
+        .transpose()
+        .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {product_rel}")))?;
+    let pending_targets = syntax
+        .as_ref()
+        .and_then(|doc| doc.get("targets"))
+        .is_some_and(|targets| {
+            trailing_marker(targets, &text)
+                || targets.get("active").is_some_and(|v| marked(v, &text))
+        });
+
+    if let Some(syntax) = &syntax
         && let Some(modules_value) = parsed.get("modules")
         && let Some(mod_arr) = modules_value.as_array()
     {
-        let syntax = toml_edit::ImDocument::parse(text.as_str())
-            .map_err(|_| HachiError::InvalidManifest(format!("invalid TOML in {product_rel}")))?;
         let modules_marker = syntax
             .get("modules")
             .is_some_and(|list| list_marker(list, &text));
@@ -1230,13 +1242,15 @@ fn load_scope_from(
             let invalid_layers = row
                 .get("layers")
                 .is_some_and(|v| marked(v, &text) || list_marker(v, &text))
-                || tbl.get("layers").is_some_and(|v| {
+                || tbl.get("layers").is_none_or(|v| {
                     v.as_array().is_none_or(|layers| {
+                        let mut seen = BTreeSet::new();
                         layers.is_empty()
                             || layers.iter().any(|layer| {
                                 layer.as_str().is_none_or(|s| {
                                     unanswered_value(s)
                                         || s.trim() != s
+                                        || !seen.insert(s)
                                         || !module_layer(&target, s)
                                 })
                             })
@@ -1244,7 +1258,8 @@ fn load_scope_from(
                 });
             let module = ModuleSummary {
                 pending_identity: unanswered_value(&name)
-                    || name.trim() != name
+                    || dir::component_problem(&name).is_some()
+                    || !graph::compile::scaffold::valid_name(&name, &target)
                     || modules_marker
                     || trailing_marker(row, &text)
                     || ["name", "target"]
@@ -1303,6 +1318,7 @@ fn load_scope_from(
         registry_unreadable,
         modules,
         invalid_modules,
+        pending_targets,
         warnings: warnings.list,
     })
 }

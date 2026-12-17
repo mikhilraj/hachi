@@ -1,6 +1,7 @@
 use super::*;
 use contracts::{FEATURES, FeatureScope, PRODUCT};
 use regex::Regex;
+use std::ops::Range;
 use std::sync::LazyLock;
 use toml_edit::{DocumentMut, Table, value};
 
@@ -559,12 +560,39 @@ fn sdk_class(example: &str, filename: &str, app: &Android, team: &str) -> Result
             .replace("isTest(name)", "isTest(name, android)")
             .replace("isTest(configuration)", "isTest(configuration, android)")
             .replace("(Compile|Runtime)Classpath", "(Compile|Runtime|LintChecks)Classpath")
+            .replace("val declared: Provider<List<String>> = provider {", r#"// AGP also creates declarable classpaths. Remember only its own
+            // test component edges, by identity, including their inherited copies.
+            val testedProjects = mutableMapOf<String, ProjectDependency>()
+            listOf("com.android.library", "com.android.application").forEach { plugin ->
+                pluginManager.withPlugin(plugin) {
+                    extensions.getByType(com.android.build.api.variant.AndroidComponentsExtension::class.java)
+                        .onVariants { variant ->
+                            variant.nestedComponents.forEach { component ->
+                                listOf(component.compileConfiguration, component.runtimeConfiguration)
+                                    .filter { ANDROID_TEST_CLASSPATH.matches(it.name) }
+                                    .forEach { input ->
+                                        input.dependencies.withType(ProjectDependency::class.java)
+                                            .firstOrNull { it.path == projectPath }
+                                            ?.let { testedProjects[input.name] = it }
+                                    }
+                            }
+                        }
+                }
+            }
+            val declared: Provider<List<String>> = provider {"#)
+            .replace("declaredDependencies(target, android.get())", "declaredDependencies(target, android.get(), testedProjects)")
+            .replace("declaredDependencies(project: Project, android: Boolean)", "declaredDependencies(project: Project, android: Boolean, testedProjects: Map<String, ProjectDependency>)")
             .replace("when (dependency) {", r#"if (configuration.isCanBeResolved) {
                     // Some AGP versions mark test classpaths declarable. Check every
                     // direct declaration, but count inherited test libraries at their source.
                     if (android && ANDROID_TEST_CLASSPATH.matches(name) &&
                         dependency is ExternalModuleDependency && dependency !in configuration.dependencies &&
                         configuration.hierarchy.any { isTest(it.name, android) && dependency in it.dependencies }
+                    ) return@mapNotNull null
+                    if (testedProjects[name] === dependency ||
+                        name.endsWith("LintChecksClasspath") && configuration.extendsFrom.any {
+                            testedProjects[it.name] === dependency
+                        }
                     ) return@mapNotNull null
                     val coordinate = "${dependency.group}:${dependency.name}"
                     val tool = when (name) {
@@ -594,7 +622,7 @@ fn sdk_class(example: &str, filename: &str, app: &Android, team: &str) -> Result
                     if (tool) return@mapNotNull null
                 }
                 when (dependency) {"#)
-            .replace("is ProjectDependency ->\n", "is ProjectDependency -> if (android && configuration.isCanBeResolved &&\n                        !outgoing && ANDROID_TEST_CLASSPATH.matches(name) && dependency.path == project.path) null else\n");
+            .replace("is ProjectDependency ->\n", "is ProjectDependency -> if (android && !configuration.isCanBeDeclared && configuration.isCanBeResolved &&\n                        !outgoing && ANDROID_TEST_CLASSPATH.matches(name) && dependency.path == project.path) null else\n");
     }
     source.push('\n');
     Ok(source)
@@ -826,10 +854,21 @@ fn apply_call_expression(rest: &str, visible: &str) -> Option<Bool3> {
 fn applies_plugin(script: &str, id: &str) -> Result<bool> {
     let code = symbols::mask(script, "kotlin")?;
     let visible = symbols::without_comments(script, "kotlin")?;
-    let call = Regex::new(&format!(r#"\bid\s*\(\s*"{}"\s*\)"#, regex::escape(id))).unwrap();
-    Ok(call.find_iter(&visible).any(|m| {
-        code[m.start()..].starts_with("id")
-            && apply_call_expression(&code[m.end()..], &visible[m.end()..]) == Some(Bool3::True)
+    let call = Regex::new(&format!(r#"^\s*id\s*\(\s*"{}"\s*\)"#, regex::escape(id))).unwrap();
+    Ok(gradle_blocks(&code, "plugins").any(|block| {
+        gradle_events(&code[block.clone()])
+            .into_iter()
+            .any(|event| {
+                let GradleEvent::Statement(range) = event else {
+                    return false;
+                };
+                let statement = block.start + range.start..block.start + range.end;
+                code[statement.clone()].trim_start().starts_with("id")
+                    && call.find(&visible[statement.clone()]).is_some_and(|m| {
+                        let end = statement.start + m.end();
+                        apply_call_expression(&code[end..], &visible[end..]) == Some(Bool3::True)
+                    })
+            })
     }))
 }
 
@@ -837,9 +876,9 @@ fn normalized_code(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-enum GradleEvent<'a> {
-    Block { head: String, body: &'a str },
-    Statement(std::ops::Range<usize>),
+enum GradleEvent {
+    Block { head: String, body: Range<usize> },
+    Statement(Range<usize>),
 }
 
 fn pending_guard(seg: &str) -> bool {
@@ -877,7 +916,7 @@ fn pending_guard(seg: &str) -> bool {
     false
 }
 
-fn gradle_events(code: &str) -> Vec<GradleEvent<'_>> {
+fn gradle_events(code: &str) -> Vec<GradleEvent> {
     let bytes = code.as_bytes();
     let mut events = Vec::new();
     let mut segment_start = 0usize;
@@ -909,7 +948,7 @@ fn gradle_events(code: &str) -> Vec<GradleEvent<'_>> {
                 let raw_head = code[segment_start..i].trim();
                 events.push(GradleEvent::Block {
                     head: normalized_code(raw_head),
-                    body: &code[i + 1..i + len - 1],
+                    body: i + 1..i + len - 1,
                 });
                 i += len;
                 segment_start = i;
@@ -962,8 +1001,7 @@ fn gradle_events(code: &str) -> Vec<GradleEvent<'_>> {
 
 // Only direct, unconditional blocks count as evidence. Skip the contents of
 // other blocks, including callbacks and conditional branches.
-fn gradle_blocks<'a>(code: &'a str, name: &str) -> impl Iterator<Item = &'a str> + 'a {
-    let name = name.to_owned();
+fn gradle_blocks(code: &str, name: &str) -> impl Iterator<Item = Range<usize>> {
     gradle_events(code)
         .into_iter()
         .filter_map(move |event| match event {
@@ -972,8 +1010,9 @@ fn gradle_blocks<'a>(code: &'a str, name: &str) -> impl Iterator<Item = &'a str>
         })
 }
 
-static DISABLE_LOCK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bdeactivateDependencyLocking\s*\(").unwrap());
+static DISABLE_LOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:(?:deactivateDependencyLocking|unlockAllConfigurations)\s*\(|LockMode\s*\.\s*(?:LENIENT|DEFAULT)\b)").unwrap()
+});
 
 // Descend only through unconditional DSL receivers. A reference to
 // LockMode.STRICT in another call does not set the property.
@@ -988,7 +1027,7 @@ fn locking_statements(code: &str, prefix: &str, activated: &mut bool, strict: &m
                         | "configurations.classpath.resolutionStrategy."
                         | "dependencyLocking."
                 ) {
-                    locking_statements(body, &receiver, activated, strict);
+                    locking_statements(&code[body], &receiver, activated, strict);
                 }
             }
             GradleEvent::Statement(range) => {
@@ -1009,13 +1048,13 @@ fn locking_statements(code: &str, prefix: &str, activated: &mut bool, strict: &m
 fn script_locking(code: &str) -> bool {
     let mut activated = false;
     let mut strict = false;
+    // A callback or conditional anywhere in the script can undo a direct
+    // activation. Only unconditional buildscript statements prove it.
+    if DISABLE_LOCK.is_match(code) {
+        return false;
+    }
     for body in gradle_blocks(code, "buildscript") {
-        // A callback or condition can undo a direct activation. Require
-        // reconciliation when we cannot prove the classpath stays locked.
-        if DISABLE_LOCK.is_match(body) {
-            return false;
-        }
-        locking_statements(body, "", &mut activated, &mut strict);
+        locking_statements(&code[body], "", &mut activated, &mut strict);
     }
     activated && strict
 }
@@ -1947,6 +1986,21 @@ impl Compiler {
                                 .as_deref()
                                 .map(|text| parse(text, &manifest_path))
                                 .transpose()?;
+                            if manifest_doc.as_ref().is_some_and(|doc| {
+                                doc.get("lib").is_none()
+                                    && doc
+                                        .get("package")
+                                        .and_then(|p| p.get("autolib"))
+                                        .and_then(Toml::as_bool)
+                                        == Some(false)
+                            }) {
+                                self.plan.issue(
+                                    "conflicting_module",
+                                    &manifest_path,
+                                    "Declare a library target or enable library discovery",
+                                );
+                                continue 'layers;
+                            }
                             let library = manifest_doc
                                 .as_ref()
                                 .and_then(|doc| doc.get("lib"))
@@ -1984,8 +2038,15 @@ impl Compiler {
                                 // declaring a module with both files present is an error.
                                 let flat = format!("{parent}.rs");
                                 let nested = format!("{parent}/mod.rs");
-                                let flat_exists = self.repo.open_file(&flat)?.is_some();
-                                let nested_exists = self.repo.open_file(&nested)?.is_some();
+                                let scheduled = |path: &str| {
+                                    indexes
+                                        .iter()
+                                        .any(|(index, _, _)| case_fold(index) == case_fold(path))
+                                };
+                                let flat_exists =
+                                    scheduled(&flat) || self.repo.open_file(&flat)?.is_some();
+                                let nested_exists =
+                                    scheduled(&nested) || self.repo.open_file(&nested)?.is_some();
                                 if flat_exists && nested_exists {
                                     self.plan.issue(
                                         "conflicting_module",
@@ -2001,10 +2062,7 @@ impl Compiler {
                                 } else {
                                     nested
                                 };
-                                if indexes
-                                    .iter()
-                                    .any(|(index, _, _)| case_fold(index) == case_fold(&dest))
-                                {
+                                if scheduled(&dest) {
                                     self.plan.issue(
                                         "conflicting_module",
                                         &dest,
@@ -2093,16 +2151,20 @@ fn active_settings_lines(content: &str) -> Result<BTreeSet<String>> {
     let code = symbols::settings_code(content)?;
     // Only unconditional top-level calls establish membership. Recover their
     // literal arguments from the offset-preserving, comment-free source.
+    static INCLUDE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\s*(includeBuild|include)\s*\(\s*("[^"]*")\s*,?\s*\)\s*$"#).unwrap()
+    });
     Ok(gradle_events(&code)
         .into_iter()
         .filter_map(|event| {
             let GradleEvent::Statement(statement) = event else {
                 return None;
             };
-            code[statement.clone()]
-                .trim_start()
-                .starts_with("include")
-                .then(|| visible[statement].trim().to_owned())
+            if !code[statement.clone()].trim_start().starts_with("include") {
+                return None;
+            }
+            let call = INCLUDE.captures(&visible[statement])?;
+            Some(format!("{}({})", &call[1], &call[2]))
         })
         .collect())
 }
@@ -2212,6 +2274,17 @@ pub mod models;"#;
         let text = "val name = \"Résumé\"\ninclude(\":one\")\nval greeting = \"\"\"café\ninclude(\":hidden\")\n\"\"\"\ninclude(\":two\")\n";
         let actual = active_settings_lines(text).unwrap();
         assert_eq!(
+            active_settings_lines(
+                r#"includeBuild ( "build-logic" )
+            include ( ":one" )"#
+            )
+            .unwrap(),
+            BTreeSet::from([
+                r#"includeBuild("build-logic")"#.into(),
+                r#"include(":one")"#.into()
+            ])
+        );
+        assert_eq!(
             actual,
             BTreeSet::from(["include(\":one\")".into(), "include(\":two\")".into()])
         );
@@ -2225,6 +2298,12 @@ pub mod models;"#;
         ));
         for statement in [
             r#"configurations.named("classpath") { resolutionStrategy.deactivateDependencyLocking() }"#,
+            "dependencyLocking { unlockAllConfigurations() }",
+            "this.dependencyLocking.lockMode.set(LockMode.LENIENT)",
+            "dependencyLocking { this.lockMode.set(LockMode.DEFAULT) }",
+            "if (true) { dependencyLocking { lockMode.set(LockMode.LENIENT) } }",
+            "dependencyLocking.apply { if (true) lockMode.set(LockMode.LENIENT) }",
+            "with(dependencyLocking) { run { lockMode.set(LockMode . DEFAULT) } }",
             "configurations.all { resolutionStrategy.deactivateDependencyLocking() }",
             r#"configurations.getByName("classpath").resolutionStrategy.deactivateDependencyLocking()"#,
             "if (true) { configurations.classpath { resolutionStrategy.deactivateDependencyLocking() } }",
