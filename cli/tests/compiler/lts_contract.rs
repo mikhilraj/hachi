@@ -442,3 +442,128 @@ fn upgrade_history_selects_each_transition_once() {
     assert_eq!(extract_upgrade_notes(stack, "v0.9.0", "v1.0.0"), expected);
     assert!(extract_upgrade_notes(stack, "v1.0.0", "v1.0.0").is_empty());
 }
+
+#[test]
+fn release_pin_selects_the_same_upgrade_notes_with_or_without_a_cached_stack() {
+    let tmp = TempDir::new("upgrade-cache");
+    let (url, _, _) = create_fixture_stack_repo(tmp.path(), "origin", "history");
+    let origin = tmp.path().join("origin");
+    for (tag, text) in [
+        ("v0.14.0", "# The reusable stack\n\nStack version 0.10.0.\n"),
+        ("v1.0.0", include_str!("../../../STACK.md")),
+    ] {
+        write_file(&origin.join("STACK.md"), text);
+        run_git(&origin, &["commit", "-q", "-am", tag]);
+        run_git(&origin, &["tag", tag]);
+    }
+    let upgrade = |warm: bool| {
+        let app = tmp.path().join("app");
+        write_pin(&app, &url, "v0.14.0");
+        let run = |args: &[&str]| {
+            let out = hachi_cmd(&app)
+                .env(
+                    "HACHI_CACHE_DIR",
+                    tmp.path().join(if warm { "warm" } else { "cold" }),
+                )
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        if warm {
+            run(&["fetch"]);
+        }
+        run(&["upgrade", "v1.0.0", "--no-check"])
+    };
+    let cold = upgrade(false);
+    assert_eq!(upgrade(true), cold);
+    assert!(
+        cold.contains("=== STACK.md upgrade notes (0.14.0 -> 1.0.0) ==="),
+        "{cold}"
+    );
+    assert_eq!(cold.matches("## Upgrading from ").count(), 1);
+    for term in [
+        "## Upgrading from 0.14.0",
+        "Swift",
+        "`skeleton`",
+        "`swift-sdk`",
+        "`missing_layer`",
+    ] {
+        assert!(cold.contains(term), "{cold}");
+    }
+}
+
+#[test]
+fn connection_retains_the_64_most_recently_used_workflows() {
+    let tmp = workflow_repo();
+    let mut s = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path());
+    });
+    let start = |s: &mut McpSession| {
+        tool_payload(&s.call(
+            "hachi_workflow_start",
+            json!({"workflow":"contracts","scope":"repository"}),
+        ))["token"]
+            .clone()
+    };
+    let tokens: Vec<_> = (0..64).map(|_| start(&mut s)).collect();
+    assert_eq!(
+        workflow_event(&mut s, &tokens[0], "status")["token"],
+        tokens[0]
+    );
+    let newest = start(&mut s);
+    let evicted = s.call(
+        "hachi_workflow_step",
+        json!({"event":"status","token":tokens[1]}),
+    );
+    assert_eq!(evicted["error"]["code"], -32602);
+    for token in [&tokens[0], &newest] {
+        assert_eq!(workflow_event(&mut s, token, "status")["token"], *token);
+    }
+    s.finish();
+}
+
+#[test]
+fn apply_checks_the_preconditions_supplied_by_the_caller() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let mut s = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let file = "rust-backend/src/lib.rs";
+    let plan = tool_payload(&s.call(
+        "hachi_docs",
+        json!({"action":"repair-preview","target":"rust-backend","paths":[file]}),
+    ));
+    assert!(plan["operations"][0]["pre_sha256"].is_string());
+    assert!(plan["snapshot_id"].is_string());
+    assert!(plan["contract_fingerprint"].is_string());
+    let mut apply = |plan: &Value, approve: bool| {
+        s.call("hachi_apply_plan", json!({"plan":plan,"approve":approve}))["result"]["structuredContent"].clone()
+    };
+    let custom =
+        json!({"operations":[{"action":"update","path":file,"content":"pub mod items;\n"}]});
+    assert_eq!(apply(&custom, false)["dry_run"], true);
+    write_file(&repo.join(file), "pub mod changed;\n");
+    assert_eq!(apply(&plan, true)["code"], "PRECONDITION_FAILED");
+    write_file(
+        &repo.join(".code-generation-config/product/contracts/routes.toml"),
+        "id='routes'\nproducer='rust-backend'\ndomain='Loans'\n",
+    );
+    assert_eq!(apply(&plan, true)["code"], "STALE_PLAN");
+    assert_eq!(
+        fs::read_to_string(repo.join(file)).unwrap(),
+        "pub mod changed;\n"
+    );
+    assert_eq!(apply(&custom, true)["status"], "applied");
+    assert_eq!(
+        fs::read_to_string(repo.join(file)).unwrap(),
+        "pub mod items;\n"
+    );
+    s.finish();
+}

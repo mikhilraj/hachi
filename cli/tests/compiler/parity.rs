@@ -47,12 +47,12 @@ const CASES: [(&str, &str, &str); 16] = [
     (
         "swift-sdk",
         "ios/swift-sdk/Sources/AcmeSdkCatalogDomain/Specifications/ItemSpec.swift",
-        "composition_root/struct",
+        "modules/_template/domain/specifications/struct",
     ),
     (
         "swift-app",
         "ios/swift-app/Sources/AcmeFeatureCatalog/UiModels/ItemUiModel.swift",
-        "extensions/struct",
+        "features/_template/presentation/ui_models/struct",
     ),
     (
         "browser-extension",
@@ -61,18 +61,18 @@ const CASES: [(&str, &str, &str); 16] = [
     ),
     (
         "desktop",
-        "desktop/crates/shell/domain/src/item.rs",
-        "modules/_template/core/callbacks/function",
+        "desktop/crates/shell/commands/src/item.rs",
+        "modules/_template/commands/command/function",
     ),
     (
         "macos-app",
         "macos/macos-app/Sources/AcmeFeatureCatalog/UiModels/ItemUiModel.swift",
-        "composition_root/struct",
+        "features/_template/presentation/ui_models/struct",
     ),
     (
         "watchos-app",
         "ios/watchos-app/Sources/AcmeWatchUI/Models/Item.swift",
-        "relay/struct",
+        "presentation/struct",
     ),
     (
         "wear-app",
@@ -146,8 +146,9 @@ fn fixture() -> TempDir {
             );
         }
         let layer = match target {
-            "rust-backend" | "rust-sdk" | "kotlin-sdk" | "swift-sdk" | "desktop" => "domain",
-            "swift-app" | "macos-app" | "wear-app" | "kotlin-app" => "presentation",
+            "rust-backend" | "rust-sdk" | "kotlin-sdk" | "swift-sdk" => "domain",
+            "desktop" => "commands",
+            "swift-app" | "macos-app" | "watchos-app" | "wear-app" | "kotlin-app" => "presentation",
             "react-web" => "features",
             "python-worker" => "api",
             _ => "",
@@ -162,19 +163,7 @@ fn fixture() -> TempDir {
                 "[[modules]]\nname='{module}'\ntarget='{target}'\nlayers=['{layer}']\n"
             ));
         }
-        let (lang, text) = source(path);
-        write_file(&repo.join(path), text);
-        let comment = if lang == "python" { "#" } else { "//" };
-        let mut template = String::from("[template]\n");
-        for mode in ["skeleton", "stub", "complete"] {
-            template.push_str(&format!("{mode}='''{comment} {mode} {{Name}}\n{text}'''\n"));
-        }
-        write_file(
-            &app.join(format!(
-                "product/overrides/{target}/code-structures/item.toml"
-            )),
-            &template,
-        );
+        write_file(&repo.join(path), source(path).1);
     }
     write_file(&app.join("product/product.toml"), &product);
     tmp
@@ -260,6 +249,20 @@ fn scoped_queries_graph_and_workflows() {
             "react-web"
         ])
     );
+    assert!(plan["next_questions"].as_array().unwrap().iter().any(|q| {
+        q["kind"] == "missing_layout"
+            && q["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("desktop shell/commands")
+    }));
+    assert!(
+        plan["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|op| !op["path"].as_str().unwrap().starts_with("desktop/"))
+    );
     for root in [
         "contracts/",
         "backend/",
@@ -342,6 +345,30 @@ fn render_modes_and_approved_application() {
     let repo = tmp.path();
     let mut s = open(repo);
     for (target, path, _) in CASES {
+        let code = format!("{target}/code-structures");
+        if target == "_cross_target" {
+            assert!(!real_stack_root().join(&code).exists());
+            let matrix = include_str!("../../../STACK.md");
+            let row = matrix
+                .lines()
+                .find(|line| line.starts_with("| `_cross_target` |"))
+                .unwrap();
+            assert_eq!(row.split('|').nth(6).unwrap().trim(), "—");
+            continue;
+        }
+        assert!(real_stack_root().join(&code).is_dir(), "{target}");
+        let (lang, text) = source(path);
+        let comment = if lang == "python" { "#" } else { "//" };
+        let mut template = String::from("[template]\n");
+        for mode in ["skeleton", "stub", "complete"] {
+            template.push_str(&format!("{mode}='''{comment} {mode} {{Name}}\n{text}'''\n"));
+        }
+        write_file(
+            &repo.join(format!(
+                ".code-generation-config/product/overrides/{code}/item.toml"
+            )),
+            &template,
+        );
         for mode in ["skeleton", "stub", "complete"] {
             let args = json!({"target":target,"template_path":"item.toml","mode":mode,"output_path":path,"substitutions":{"Name":"Catalog"}});
             let plan = tool_payload(&s.call("hachi_render_artifact", args.clone()));
@@ -526,16 +553,12 @@ fn shipped_mobile_scaffolds_round_trip_through_trace_and_audit() {
             ],
         ),
     ] {
-        let kind = if target == "watchos-app" {
-            "artifact"
-        } else {
-            "module"
-        };
-        let args = json!({"target":target,"kind":kind,"name":"catalog"});
+        let args = json!({"target":target,"kind":"module","name":"catalog"});
         let plan = preview(&mut s, repo, "hachi_scaffold", args.clone());
         assert_eq!(plan["next_questions"], json!([]), "{target} {plan}");
         assert_eq!(plan["summary"]["create"], paths.len(), "{target} {plan}");
-        let trace = tool_payload(&s.call("hachi_trace", json!({"target":target})));
+        let trace =
+            tool_payload(&s.call("hachi_trace", json!({"target":target,"module":"catalog"})));
         for path in paths {
             let name = Path::new(path).file_stem().unwrap().to_str().unwrap();
             let file = trace["files"]
@@ -544,8 +567,9 @@ fn shipped_mobile_scaffolds_round_trip_through_trace_and_audit() {
                 .iter()
                 .find(|f| f["path"] == *path)
                 .unwrap_or_else(|| panic!("{path} {trace}"));
-            if target != "watchos-app" {
-                assert_eq!(file["module"], "catalog");
+            assert_eq!(file["module"], "catalog");
+            if target == "watchos-app" {
+                assert_eq!(file["layer"], "presentation");
             }
             assert!(
                 trace["symbols"]
@@ -562,6 +586,35 @@ fn shipped_mobile_scaffolds_round_trip_through_trace_and_audit() {
             "{target} {}",
             audit["findings"]
         );
+        if target == "watchos-app" {
+            assert_eq!(audit["status"], "clean", "{}", audit["findings"]);
+            let wrong = "ios/watchos-app/Sources/AcmeWatchUI/Misplaced/CatalogViewModel.swift";
+            write_file(&repo.join(wrong), "final class CatalogViewModel {}\n");
+            let invalid =
+                tool_payload(&s.call("hachi_audit", json!({"scope":"path","path":wrong})));
+            assert!(
+                invalid["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f["code"] == "undeclared_file" && f["path"] == wrong)
+            );
+            fs::remove_file(repo.join(wrong)).unwrap();
+            product.push_str("[[modules]]\ntarget='watchos-app'\nname='catalog-detail'\nlayers=['presentation']\n");
+            write_file(&app.join("product/product.toml"), &product);
+            preview(
+                &mut s,
+                repo,
+                "hachi_scaffold",
+                json!({"target":target,"kind":"module","name":"catalog-detail"}),
+            );
+            for module in ["catalog", "catalog-detail"] {
+                let trace =
+                    tool_payload(&s.call("hachi_trace", json!({"target":target,"module":module})));
+                assert_eq!(trace["files"].as_array().unwrap().len(), 1, "{trace}");
+                assert_eq!(trace["files"][0]["path"] == paths[0], module == "catalog");
+            }
+        }
         if target == "swift-sdk" {
             let dir = repo.join("ios/swift-sdk/Sources/AcmeSdkCatalogApi");
             let saved = repo.join("saved");
@@ -586,6 +639,44 @@ fn shipped_mobile_scaffolds_round_trip_through_trace_and_audit() {
             "// Handwritten\n"
         );
     }
+    s.finish();
+}
+
+#[test]
+fn approved_watch_module_is_clean_with_all_shipped_schemas() {
+    let tmp = TempDir::new("watch");
+    let repo = tmp.path();
+    write_legacy_app(repo, &[]);
+    let app = repo.join(".code-generation-config");
+    write_file(&app.join("config/project.toml"), "[project]\nname='acme'\n");
+    write_file(
+        &app.join("config/developer.toml"),
+        "[developer]\nname='Dev Example'\n",
+    );
+    write_file(
+        &app.join("product/product.toml"),
+        "[targets]\nactive=['_cross_target','watchos-app']\n[[modules]]\ntarget='watchos-app'\nname='catalog'\nlayers=['presentation']\n",
+    );
+    let mut s = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo)
+            .env("HACHI_LOCAL_PATH", real_stack_root());
+    });
+    let target = "watchos-app";
+    let plan = tool_payload(&s.call(
+        "hachi_scaffold",
+        json!({"target":target,"kind":"module","name":"catalog"}),
+    ));
+    assert_eq!(plan["summary"]["create"], 1);
+    assert!(
+        plan["operations"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("/// Created_by: Dev Example\n")
+    );
+    let result = tool_payload(&s.call("hachi_apply_plan", json!({"plan":plan,"approve":true})));
+    assert_eq!(result["status"], "applied");
+    let audit = tool_payload(&s.call("hachi_audit", json!({"scope":"target","target":target})));
+    assert_eq!(audit["status"], "clean", "{}", audit["findings"]);
     s.finish();
 }
 
@@ -631,6 +722,260 @@ fn nested_package_tests_and_graphics_crates_have_module_owners() {
         assert_eq!(
             report["summary"]["by_category"]["structural"], 0,
             "{report}"
+        );
+    }
+    s.finish();
+}
+
+#[test]
+fn documentation_selects_shipped_schemas_by_source_directory_and_language() {
+    let tmp = fixture();
+    let repo = tmp.path();
+    let mut s = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo)
+            .env("HACHI_LOCAL_PATH", real_stack_root());
+    });
+    for (target, path, expected) in CASES
+        .into_iter()
+        .filter(|(t, _, _)| matches!(*t, "swift-app" | "macos-app" | "swift-sdk"))
+    {
+        let docs = tool_payload(&s.call(
+            "hachi_docs",
+            json!({"target":target, "paths":[path], "action":"schema"}),
+        ));
+        let schema = &docs["schemas"][0];
+        assert_eq!(
+            schema["path"],
+            format!("{target}/comment-structures/{expected}.toml")
+        );
+        if target == "swift-app" {
+            for section in ["Source Model", "Field Rules"] {
+                assert!(
+                    schema["required"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(section))
+                );
+            }
+        }
+    }
+    let path = "ios/swift-sdk/Sources/AcmeSdkCatalogDomain/Errors/CatalogError.swift";
+    write_file(&repo.join(path), "enum CatalogError: Error {}\n");
+    let docs = tool_payload(&s.call(
+        "hachi_docs",
+        json!({"target":"swift-sdk","paths":[path],"action":"schema"}),
+    ));
+    assert_eq!(
+        docs["schemas"][0]["path"],
+        "swift-sdk/comment-structures/modules/_template/domain/errors/enum.toml"
+    );
+    let path = "graphics/shaders/items.toml";
+    write_file(&repo.join(path), source(path).1);
+    let plan = tool_payload(&s.call(
+        "hachi_docs",
+        json!({"target":"graphics","paths":[path],"action":"repair-preview"}),
+    ));
+    assert_eq!(plan["schemas"], json!([]));
+    assert!(
+        plan["operations"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("# Purpose:")
+    );
+    s.finish();
+}
+
+#[test]
+fn file_header_repairs_preserve_blank_lines_and_are_idempotent() {
+    let tmp = fixture();
+    let repo = tmp.path();
+    shipped(
+        &repo.join(".code-generation-config/stack"),
+        "kotlin-app/comment-structures/composition_root/file.toml",
+    );
+    let mut s = open(repo);
+    for (target, path, header, body) in [
+        (
+            "graphics",
+            "graphics/shaders/compute/item.wgsl",
+            "// Pipeline: Compute(kind)\n",
+            "\n@compute @workgroup_size(1)\nfn item() {}\n",
+        ),
+        (
+            "graphics",
+            "graphics/shaders/items.toml",
+            "# Title: Items\n# Purpose: shader manifest.\n",
+            "\n[item]\nlabel='# retained'\n",
+        ),
+        (
+            "graphics",
+            "graphics/shaders/empty.toml",
+            "#\n",
+            "\n[item]\nlabel='test'\n",
+        ),
+        (
+            "graphics",
+            "graphics/shaders/blank.toml",
+            "",
+            "\n[item]\nlabel='test'\n",
+        ),
+        (
+            "kotlin-app",
+            "android/feature/catalog/build.gradle.kts",
+            "// Role Title: Catalog\n",
+            "\nplugins { }\n",
+        ),
+    ] {
+        write_file(&repo.join(path), &format!("{header}{body}"));
+        let args = json!({"target":target,"paths":[path],"action":"repair-preview"});
+        let plan = preview(&mut s, repo, "hachi_docs", args);
+        if header.starts_with("# Title") {
+            assert_eq!(plan["summary"]["noop"], 1, "{path}");
+        } else {
+            assert_eq!(plan["summary"]["update"], 1, "{path}");
+        }
+        let repaired = fs::read_to_string(repo.join(path)).unwrap();
+        assert!(repaired.ends_with(body), "{repaired}");
+        assert!(!repaired.starts_with('\n'), "{repaired}");
+        if !header.is_empty() && header != "#\n" {
+            assert_eq!(repaired.matches(header.trim()).count(), 1, "{repaired}");
+        }
+    }
+    s.finish();
+}
+
+#[test]
+fn wgsl_trace_skips_nested_block_comments() {
+    let tmp = fixture();
+    let path = "graphics/shaders/compute/item.wgsl";
+    write_file(
+        &tmp.path().join(path),
+        "/* outer /* inner */ fn ghost() {} */\nfn real() {}\n",
+    );
+    let mut s = open(tmp.path());
+    let trace = tool_payload(&s.call("hachi_trace", json!({"path":path})));
+    assert_eq!(trace["symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(trace["symbols"][0]["name"], "real");
+    assert_eq!(trace["symbols"][0]["line"], 2);
+    s.finish();
+}
+
+#[test]
+fn swift_sdk_module_names_are_matched_in_full() {
+    let tmp = fixture();
+    let repo = tmp.path();
+    let manifest = repo.join(".code-generation-config/product/product.toml");
+    let mut product = fs::read_to_string(&manifest).unwrap();
+    for name in ["orders", "back-orders"] {
+        product.push_str(&format!(
+            "[[modules]]\ntarget='swift-sdk'\nname='{name}'\nlayers=['domain','api']\n"
+        ));
+    }
+    write_file(&manifest, &product);
+    for name in [
+        "AcmeSdkOrdersDomain",
+        "AcmeSdkBackOrdersDomain",
+        "AcmeSdkBackOrdersApi",
+        "OtherSdkOrdersApi",
+    ] {
+        write_file(
+            &repo.join(format!("ios/swift-sdk/Sources/{name}/Item.swift")),
+            "struct Item {}\n",
+        );
+    }
+    let mut s = open(repo);
+    for (module, count) in [("orders", 1), ("back-orders", 2)] {
+        let trace =
+            tool_payload(&s.call("hachi_trace", json!({"target":"swift-sdk","module":module})));
+        assert_eq!(trace["files"].as_array().unwrap().len(), count, "{trace}");
+        assert!(
+            trace["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| f["module"] == module)
+        );
+    }
+    for args in [
+        json!({"scope":"target","target":"swift-sdk"}),
+        json!({"scope":"module","target":"swift-sdk","module":"orders"}),
+    ] {
+        let report = tool_payload(&s.call("hachi_audit", args));
+        assert_eq!(
+            report["summary"]["by_category"]["structural"], 1,
+            "{report}"
+        );
+        assert!(
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "missing_layer"
+                    && f["path"] == "ios/swift-sdk/Sources/AcmeSdkOrdersApi")
+        );
+    }
+    s.finish();
+}
+
+#[test]
+fn swift_skeletons_select_the_primary_declaration_through_modifiers_and_generics() {
+    let tmp = fixture();
+    let repo = tmp.path();
+    let stack = repo.join(".code-generation-config/stack");
+    let mut s = open(repo);
+    for (target, path, expected) in [
+        (
+            "swift-app",
+            "swift/features/_template/presentation/dependencies.toml",
+            "public struct LoansDependencies",
+        ),
+        (
+            "watchos-app",
+            "swift/presentation/_template/screens.toml",
+            "public struct RenewalsRoute",
+        ),
+        (
+            "macos-app",
+            "swift/features/_template/presentation/ui_text.toml",
+            "public enum UiText",
+        ),
+        (
+            "swift-app",
+            "swift/core/_template/designsystem/components.toml",
+            "public struct AcmeButton",
+        ),
+    ] {
+        shipped(&stack, &format!("{target}/code-structures/{path}"));
+        let args = json!({"target":target,"template_path":path,"mode":"skeleton","output_path":"Item.swift",
+            "substitutions":{"Feature":"Loans","Screen":"Renewals","Project":"Acme"}});
+        let plan = tool_payload(&s.call("hachi_render_artifact", args));
+        assert_eq!(
+            plan["operations"][0]["content"],
+            format!("{expected} {{}}\n"),
+            "{path}"
+        );
+        assert_eq!(plan["next_questions"], json!([]));
+    }
+    for access in [
+        "public",
+        "internal",
+        "package",
+        "private",
+        "fileprivate",
+        "open",
+    ] {
+        let kind = if access == "open" { "class" } else { "struct" };
+        let template = format!(
+            "[metadata]\nswift_type='{kind}'\n[template]\naccess='{access}'\nname_pattern='Item'\nbody='''{access} {kind} ItemDetail {{}}\n{access} {kind} Item<T> {{ let value: T }}\n'''\n"
+        );
+        write_file(
+            &stack.join("swift-app/code-structures/swift/item.toml"),
+            &template,
+        );
+        let plan = tool_payload(&s.call("hachi_render_artifact", json!({"target":"swift-app","template_path":"swift/item.toml","output_path":"Item.swift","mode":"skeleton"})));
+        assert_eq!(
+            plan["operations"][0]["content"],
+            format!("{access} {kind} Item {{}}\n")
         );
     }
     s.finish();

@@ -1382,7 +1382,14 @@ fn load_project_identity(
     else {
         return Ok(None);
     };
-    let Ok(val) = toml::from_str::<toml::Value>(&text) else {
+    project_identity(&text, budget)
+}
+
+fn project_identity(
+    text: &str,
+    budget: &mut ResponseBudget,
+) -> Result<Option<ProjectIdentitySummary>> {
+    let Ok(val) = toml::from_str::<toml::Value>(text) else {
         return Ok(None);
     };
     let Some(proj) = val.get("project").and_then(|p| p.as_table()) else {

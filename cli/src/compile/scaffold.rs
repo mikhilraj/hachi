@@ -1248,7 +1248,7 @@ struct LayerFiles {
     artifacts: Vec<(String, String)>,
 }
 
-fn swift_target(target: &str) -> bool {
+pub(super) fn swift_target(target: &str) -> bool {
     matches!(
         target,
         "swift-sdk" | "swift-app" | "macos-app" | "watchos-app"
@@ -1260,6 +1260,34 @@ fn default_layer(target: &str) -> &'static str {
         "kotlin-app" | "wear-app" | "swift-app" | "macos-app" | "watchos-app" => "presentation",
         _ => "domain",
     }
+}
+
+// UTC calendar date in the shared stakeholder metadata format.
+fn creation_date(mut days_since_epoch: u64) -> Result<String> {
+    for year in 1970..=9999 {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = if leap { 366 } else { 365 };
+        if days_since_epoch >= days {
+            days_since_epoch -= days;
+            continue;
+        }
+        let february = if leap { 29 } else { 28 };
+        let months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split_whitespace();
+        for (month, length) in months.zip([31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]) {
+            if days_since_epoch < length {
+                let day = days_since_epoch + 1;
+                let suffix = match day {
+                    1 | 21 | 31 => "st",
+                    2 | 22 => "nd",
+                    3 | 23 => "rd",
+                    _ => "th",
+                };
+                return Ok(format!("{day}{suffix}-{month}-{year}"));
+            }
+            days_since_epoch -= length;
+        }
+    }
+    Err(invalid("creation date outside the supported range"))
 }
 
 impl Compiler {
@@ -1379,7 +1407,36 @@ impl Compiler {
             if index > 0 && (!kotlin || file.is_empty()) {
                 continue;
             }
-            let raw = render::template(&template, "skeleton", index, &slots)?;
+            let mut raw = render::template(&template, "skeleton", index, &slots)?;
+            if target == "watchos-app"
+                && let Some(doc) = template
+                    .get("documentation")
+                    .and_then(|d| d.get("scaffold_doc"))
+                    .and_then(Toml::as_str)
+            {
+                let elapsed = std::time::SystemTime::UNIX_EPOCH
+                    .elapsed()
+                    .map_err(|_| invalid("system clock predates the Unix epoch"))?;
+                slots.insert(
+                    "Created_on".into(),
+                    json!(creation_date(elapsed.as_secs() / 86_400)?),
+                );
+                let developer = self.optional_metadata(DEVELOPER)?;
+                let author = developer
+                    .as_ref()
+                    .and_then(|doc| doc.get("developer"))
+                    .map(|dev| field(dev, "name").trim())
+                    .filter(|name| {
+                        !name.is_empty()
+                            && name
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || " ._-'’".contains(c))
+                    })
+                    .unwrap_or("hachi");
+                slots.insert("Created_by".into(), json!(author));
+                sources.push(DEVELOPER.into());
+                raw.insert_str(0, doc);
+            }
             let body = render::substitute(&raw, &slots, &mut missing)?;
             let file = render::substitute(file, &slots, &mut missing)?;
             if !missing.is_empty() {
@@ -1789,7 +1846,10 @@ impl Compiler {
             "swift-sdk" => "swift/modules/_template",
             "swift-app" | "macos-app" => "swift/features/_template",
             "watchos-app" => "swift/presentation/_template",
-            _ => "rust/modules/_template",
+            "rust-backend" | "rust-sdk" => "rust/modules/_template",
+            // Desktop's [paths].folder describes a fixed shell layout, not a
+            // parameterized Cargo module that this generator can register.
+            _ => return None,
         };
         let mut candidates = vec![];
         for n in self
@@ -2328,6 +2388,22 @@ fn manifest(package: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stakeholder_dates_use_calendar_days_and_ordinals() {
+        for (days, date) in [
+            (0, "1st-Jan-1970"),
+            (10, "11th-Jan-1970"),
+            (21, "22nd-Jan-1970"),
+            (22, "23rd-Jan-1970"),
+            (364, "31st-Dec-1970"),
+            (365, "1st-Jan-1971"),
+            (11016, "29th-Feb-2000"),
+            (47541, "1st-Mar-2100"),
+        ] {
+            assert_eq!(creation_date(days).unwrap(), date);
+        }
+    }
 
     #[test]
     fn module_declarations_are_scoped_and_visibility_is_preserved() {

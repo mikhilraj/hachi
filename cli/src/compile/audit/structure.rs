@@ -59,7 +59,7 @@ impl Compiler {
             if !declared.is_empty() && declared != layer {
                 continue;
             }
-            let Some(folder) = ["feature_path", "app_path", "sources_path"]
+            let Some(folder) = ["feature_path", "app_path", "sources_path", "ui_path"]
                 .into_iter()
                 .map(|key| field(paths, key))
                 .find(|v| !v.is_empty())

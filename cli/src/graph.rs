@@ -317,6 +317,7 @@ pub(crate) struct ArchGraph {
     graph: DiGraph<GraphNode, GraphEdge>,
     index: BTreeMap<String, NodeIndex>,
     scope: ProductScope,
+    project_name: Option<String>,
     /// Declared feature IDs mapped to whether they are active.
     feature_ids: Option<BTreeMap<String, bool>>,
     pending_feature_scope: bool,
@@ -611,6 +612,7 @@ impl ArchGraph {
         // Domain and layout inputs participate in the same stale-token check
         // as the contracts they qualify, including creation of a missing file.
         let mut feature_ids = None;
+        let mut project_name = None;
         let mut pending_feature_scope = false;
         for path in [
             "product/features/feature-scope.toml",
@@ -624,6 +626,8 @@ impl ArchGraph {
                     let (ids, pending) = compile::feature_index(&text, &mut budget)?;
                     pending_feature_scope = pending;
                     feature_ids = Some(ids);
+                } else if path == "config/project.toml" {
+                    project_name = project_identity(&text, &mut budget)?.and_then(|p| p.name);
                 }
                 fingerprints.insert(path.into(), Sha256::digest(text).into());
             }
@@ -658,6 +662,7 @@ impl ArchGraph {
                 graph: DiGraph::new(),
                 index: BTreeMap::new(),
                 scope,
+                project_name,
                 feature_ids,
                 pending_feature_scope,
                 snapshot_id: String::new(),

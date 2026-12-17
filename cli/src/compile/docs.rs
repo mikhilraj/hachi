@@ -337,8 +337,8 @@ impl Compiler {
                         } else {
                             &text[symbol.start..]
                         };
-                        let indent =
-                            &declaration[..declaration.len() - declaration.trim_start().len()];
+                        let indent = &declaration[..declaration.len()
+                            - declaration.trim_start_matches([' ', '\t']).len()];
                         let inline_suite = lang == "python"
                             && raw.trim().is_empty()
                             && text[..symbol.docs].ends_with(':');
@@ -478,6 +478,25 @@ fn file_role(path: &str) -> &'static str {
 }
 
 fn closest<'a>(paths: &[&'a str], file: &str) -> Option<&'a str> {
+    // TOML headers are opt-in and have no shared language-level file schema.
+    if file.ends_with(".toml") {
+        return None;
+    }
+    let swift = file.ends_with(".swift");
+    // A SwiftPM target encodes the layer in its name. Several layers share
+    // category directories such as Errors and Constants.
+    let swift_layer = if swift && let Some((_, path)) = file.split_once("/Sources/") {
+        let target = path.split('/').next().unwrap_or_default();
+        if target.ends_with("WatchUI") {
+            Some("Presentation")
+        } else {
+            ["Domain", "Application", "Infrastructure", "Api"]
+                .into_iter()
+                .find(|layer| target.ends_with(layer))
+        }
+    } else {
+        None
+    };
     let composition = file.contains("build-logic/convention/src/main/kotlin/")
         || file.ends_with(".gradle.kts")
         || file.contains("android/sdk/runtime/")
@@ -485,7 +504,14 @@ fn closest<'a>(paths: &[&'a str], file: &str) -> Option<&'a str> {
     paths.iter().copied().max_by_key(|p| {
         let overlap = p
             .split('/')
-            .filter(|s| file.split('/').any(|v| v == *s))
+            .filter(|s| {
+                // Swift emits category directories in PascalCase (UiModels
+                // for ui_models, Specifications for specifications).
+                let category = swift.then(|| scaffold::pascal(s));
+                file.split('/')
+                    .chain(swift_layer)
+                    .any(|v| v == *s || Some(v) == category.as_deref())
+            })
             .count();
         (
             composition && p.contains("/comment-structures/composition_root/"),

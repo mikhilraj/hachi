@@ -184,7 +184,7 @@ pub(super) fn under(file: &str, base: &str) -> bool {
 
 // Live module layouts refine registry ownership for audits and traces only.
 // Dependency provenance continues to come from the graph's literal roots.
-fn module_base(prefix: &str, module: &ModuleSummary) -> Option<String> {
+fn module_base(prefix: &str, module: &ModuleSummary, project: Option<&str>) -> Option<String> {
     if dir::component_problem(&module.name).is_some() {
         return None;
     }
@@ -202,10 +202,18 @@ fn module_base(prefix: &str, module: &ModuleSummary) -> Option<String> {
             format!("{prefix}/apps/{{app}}/src/entities/{}", module.name)
         }
         "react-web" => format!("{prefix}/apps/{}", module.name),
-        "swift-sdk" => format!(
-            "{prefix}/Sources/{{Project}}{}",
-            scaffold::pascal(&module.name)
-        ),
+        "swift-sdk" => {
+            // Resolve the entire SwiftPM name before testing either existence
+            // or ownership. A suffix alone cannot distinguish overlapping names.
+            let sdk = project
+                .filter(|name| scaffold::valid_name(name, "swift-sdk", false))
+                .map_or_else(
+                    || "{swift_module_prefix}".into(),
+                    |name| format!("{}Sdk", scaffold::pascal(name)),
+                );
+            format!("{prefix}/Sources/{sdk}{}", scaffold::pascal(&module.name))
+        }
+        "watchos-app" => format!("{prefix}/Sources/{{Project}}WatchUI"),
         "swift-app" | "macos-app" => format!(
             "{prefix}/Sources/{{Project}}Feature{}",
             scaffold::pascal(&module.name)
@@ -219,14 +227,13 @@ fn module_base(prefix: &str, module: &ModuleSummary) -> Option<String> {
 }
 
 pub(super) fn separate_layer_dirs(module: &ModuleSummary) -> bool {
-    !matches!(
-        module.target.as_str(),
-        "swift-sdk" | "swift-app" | "macos-app" | "wear-app" | "kotlin-app"
-    ) && !(module.target == "react-web"
-        && module
-            .layers
-            .iter()
-            .any(|l| matches!(l.as_str(), "features" | "entities")))
+    !scaffold::swift_target(&module.target)
+        && !matches!(module.target.as_str(), "wear-app" | "kotlin-app")
+        && !(module.target == "react-web"
+            && module
+                .layers
+                .iter()
+                .any(|l| matches!(l.as_str(), "features" | "entities")))
 }
 
 // Module templates can have a live app or project name. Match one
@@ -242,6 +249,18 @@ pub(super) fn module_matches(base: &str, path: &str, ancestors: bool) -> bool {
         };
         if part == "{app}" && !actual.is_empty() {
             app_selected = true;
+            continue;
+        }
+        // With no project metadata, the Sdk marker still fixes the module
+        // boundary. Older packages without that marker use a bare prefix.
+        if let Some(suffix) = part.strip_prefix("{swift_module_prefix}") {
+            if let Some((project, rest)) = actual.split_once("Sdk") {
+                if project.is_empty() || rest != suffix {
+                    return false;
+                }
+            } else if actual.len() <= suffix.len() || !actual.ends_with(suffix) {
+                return false;
+            }
             continue;
         }
         if let Some(suffix) = part.strip_prefix("{Project}")
@@ -265,7 +284,10 @@ impl ArchGraph {
             .peekable();
         let fallback = roots.peek().is_none().then_some(m.target.as_str());
         let mut paths = Vec::new();
-        for base in roots.chain(fallback).filter_map(|p| module_base(p, m)) {
+        for base in roots
+            .chain(fallback)
+            .filter_map(|p| module_base(p, m, self.project_name.as_deref()))
+        {
             if m.target == "swift-sdk" {
                 for layer in &m.layers {
                     if dir::component_problem(layer).is_none() {
@@ -332,7 +354,7 @@ impl ArchGraph {
                     budget.charge(tests.len())?;
                     modules.push((tests, m, layer));
                 }
-                if matches!(m.target.as_str(), "swift-app" | "macos-app" | "swift-sdk")
+                if scaffold::swift_target(&m.target)
                     && let Some((prefix, name)) = base.rsplit_once("/Sources/")
                 {
                     let tests = format!("{prefix}/Tests/{name}Tests");
@@ -343,6 +365,13 @@ impl ArchGraph {
                 modules.push((base, m, layer));
             }
         }
+        let shared_watch = self
+            .scope
+            .modules
+            .iter()
+            .filter(|m| m.target == "watchos-app")
+            .nth(1)
+            .is_some();
         let mut result = Vec::new();
         for file in files {
             check_cancelled()?;
@@ -365,7 +394,19 @@ impl ArchGraph {
                 let location = modules
                     .iter()
                     .filter(|(base, m, _)| m.target == target && module_matches(base, &file, false))
-                    .max_by_key(|(base, _, _)| base.len());
+                    .filter_map(|entry @ (base, m, _)| {
+                        // Watch screens share one SwiftPM target. A more specific
+                        // screen name owns its own view model and companion files.
+                        if shared_watch && target == "watchos-app" {
+                            let screen = scaffold::pascal(&m.name);
+                            let name = file.rsplit('/').next()?;
+                            name.starts_with(&screen).then_some((screen.len(), entry))
+                        } else {
+                            Some((base.len(), entry))
+                        }
+                    })
+                    .max_by_key(|(len, _)| *len)
+                    .map(|(_, entry)| entry);
                 let module = location.map(|(_, m, _)| *m);
                 let layer = location
                     .and_then(|(base, m, layer)| {

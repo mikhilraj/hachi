@@ -465,7 +465,7 @@ fn mask_source(text: &str, lang: &str, literal_fill: Option<u8>) -> Result<Strin
                 if bytes[i..].starts_with(b"*/") {
                     depth -= 1;
                     i += 2;
-                } else if matches!(lang, "rust" | "swift" | "kotlin")
+                } else if matches!(lang, "rust" | "swift" | "kotlin" | "wgsl")
                     && bytes[i..].starts_with(b"/*")
                 {
                     depth += 1;

@@ -1275,14 +1275,13 @@ pub fn cmd_upgrade(
 
 /// The stack version `old_pin` resolved to, when it can be determined.
 ///
-/// The cache is consulted first, without network access. A full commit-ID pin that is not cached
-/// is then resolved in the requested online/offline mode: its label says nothing about the stack
-/// version, and the commit it names is immutable. A cold branch pin is not fetched, because the
-/// branch tip fetched now need not be the tree the repository last used. Without a cached
-/// `STACK.md` the version is taken only from a strict release tag (`v0.9.0`, see
-/// [`parse_release_tag`]), never from a branch named like a version or a date (`2026.12.07`,
-/// `2026.12-maintenance`).
+/// A strict release tag takes precedence because historical releases can share
+/// a stale `STACK.md` header. For other pins consult the cache, fetching only
+/// immutable commit IDs on a miss. A branch tip may have moved since last use.
 fn previous_stack_version(old_pin: &HachiPin, offline: bool) -> Option<SemVer> {
+    if let Some(version) = parse_release_tag(&old_pin.version) {
+        return Some(version);
+    }
     let entry = ensure_cached(old_pin, true).or_else(|miss| {
         if pinned_commit_id(&old_pin.version).is_some() {
             ensure_cached(old_pin, offline)
@@ -1293,7 +1292,6 @@ fn previous_stack_version(old_pin: &HachiPin, offline: bool) -> Option<SemVer> {
     entry
         .ok()
         .and_then(|cached| stack_md_version(cached.lease.stack_dir()))
-        .or_else(|| parse_release_tag(&old_pin.version))
 }
 
 /// The `Stack version X.Y.Z` the opened stack root `stack` declares in its `STACK.md`.

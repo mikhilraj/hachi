@@ -16,8 +16,10 @@ version and migration notes. Pin a specific release and test upgrades against yo
 - **MCP.** The 22 tools and four prompts keep their names, arguments and effects. The
   `hachi.agent/v1` workflow envelope is additive only. Existing fields keep their types and
   meanings. Clients should ignore unknown response fields and send only advertised arguments.
-  Calls without `guide` or a workflow token retain their unguided response. Tokens live for
-  the server session and must be refreshed after a stale snapshot or contract.
+  Calls without `guide` or a workflow token retain their unguided response. Each MCP connection
+  retains up to 64 workflow tokens. Starting another workflow at capacity evicts the least
+  recently used token (LRU). Start a new workflow after eviction or reconnection. Refresh a
+  retained token when its snapshot or contract becomes stale.
 - **Negotiation.** All tools return text on `2024-11-05` and `2025-03-26`. On `2025-06-18` and
   `2025-11-25`, the four graph tools, nine compiler tools and two workflow tools also advertise
   `outputSchema` and return matching `structuredContent` on success. The six original queries
@@ -40,7 +42,7 @@ root wins, including the extension inside the web workspace.
 
 | Scope | Query | Graph | Workflow | Scaffold | Render | Docs | Audit | Trace | Apply |
 |---|---|---|---|---|---|---|---|---|---|
-| `_cross_target` | Yes | Yes | Yes | Contracts crate | Overlay | Generic | Yes | Yes | Yes |
+| `_cross_target` | Yes | Yes | Yes | Contracts crate | — | Generic | Yes | Yes | Yes |
 | `rust-backend` | Yes | Yes | Yes | Cargo | Yes | Rust | Yes | Yes | Yes |
 | `rust-sdk` | Yes | Yes | Yes | Cargo | Yes | Rust | Yes | Yes | Yes |
 | `kotlin-sdk` | Yes | Yes | Yes | Gradle | Yes | Kotlin | Yes | Yes | Yes |
@@ -63,13 +65,17 @@ root wins, including the extension inside the web workspace.
   and Wear OS build registration remain with the app. A dash means no built-in module generator.
 - **Render** supports `skeleton`, `stub` and `complete` for compatible templates. Some shipped
   specifications describe an artifact without supplying renderable code. **Overlay** means
-  supply a literal template under `product/overrides/<target>/code-structures/`. Unresolved
-  substitutions appear as questions.
+  supply a literal template under `product/overrides/<target>/code-structures/` for a target
+  that ships that directory. `_cross_target` ships no `code-structures/` templates, so Check 15
+  rejects rendering overrides for that scope. Unresolved substitutions appear as questions.
 - **Docs** covers inspection, schema lookup, audit and repair previews. Without an element
   schema the tool uses generic comment checks. WGSL uses its module header. Explicit TOML
   paths use leading `#` comments and are excluded from automatic source scans.
-- **Apply** validates a change plan by default. Writing requires `approve=true` and matching
-  file and repository preconditions. A successful preview does not certify a platform build.
+- **Apply** runs a dry run by default. Writing requires `approve=true`. Pass the complete plan
+  emitted by hachi to `hachi_apply_plan`. It checks supplied file hashes (`pre_sha256`) before
+  edits and rejects stale plans using the supplied `snapshot_id` and `contract_fingerprint`.
+  Omitting a precondition from a custom plan skips that check. A successful preview does not
+  certify a platform build.
 
 ## Layout
 
@@ -600,10 +606,11 @@ hachi upgrade <tag>
 `hachi upgrade` fetches and verifies the new version into the shared cache first, bumps
 `.code-generation-config/hachi.toml` (updating `sha256` when pinned), prints every `STACK.md`
 `## Upgrading from ...` section between the old and new versions, and runs `hachi check --todo`.
-When the old pin is a commit ID, its stack version is read from the cached copy, or fetched unless
-`--offline` is set. Without a cached copy, only a release tag of the exact form
-`vMAJOR.MINOR.PATCH` (`v0.9.0`, without leading zeros) names the old version; a branch such as
-`2026.12-maintenance` or `2026.12.07` does not. If the old version still cannot be determined,
+A previous release tag of the exact form `vMAJOR.MINOR.PATCH` (for example, `v0.14.0`, without
+leading zeros) takes precedence over the cached `STACK.md` header. For a commit ID, hachi reads
+the cached copy or fetches the commit unless `--offline` is set. For a branch such as
+`2026.12-maintenance` or `2026.12.07`, only a cached copy can establish the previous version.
+If the old version still cannot be determined,
 `hachi upgrade` says so, even when no section applies, and prints every section that may apply.
 The new version is the one its `STACK.md` declares (or, failing that, its release tag); when it
 cannot be determined either, every section from the old version on is listed, including the
@@ -891,8 +898,11 @@ and form elicitation are optional. Clients can continue to consume the final res
 
 ## Upgrading from 0.14.0
 
-v1.0.0 LTS preserves existing pins, product files, MCP tools and prompts. No schema conversion
-is required. Check the target capability matrix before generating Apple or Wear OS sources.
+v1.0.0 LTS preserves existing pins, product files, MCP tool signatures and prompts. No schema
+conversion is required. Check the target capability matrix before generating Apple or Wear OS sources.
+Swift `skeleton` mode now emits an empty declaration for matching primary types. Use `complete`
+for the template body. A `swift-sdk` audit now reports `missing_layer` when a module has some
+SwiftPM targets but lacks a declared sibling layer.
 Audits now include WGSL module headers and recognize the Python worker's nested package layout.
 Release archives include the CLI for macOS and Linux on Arm64 and x86-64. Verify the selected
 archive against the release's `SHA256SUMS` before installing.

@@ -1498,22 +1498,38 @@ pub(super) fn template(
         } else {
             visibility
         };
-        for kind in ["struct", "enum", "final class", "protocol", "actor"] {
+        const ACCESS: [&str; 6] = [
+            "public",
+            "internal",
+            "package",
+            "private",
+            "fileprivate",
+            "open",
+        ];
+        for kind in [
+            "struct",
+            "enum",
+            "final class",
+            "class",
+            "protocol",
+            "actor",
+        ] {
             let declaration = field(t, "declaration");
             let matches_body = declaration.is_empty()
                 && body.is_some_and(|source| {
                     let prefix = format!("{kind} {name}");
                     source.lines().any(|line| {
-                        let line = line.trim_start();
-                        line.strip_prefix("nonisolated ")
-                            .unwrap_or(line)
-                            .strip_prefix(&prefix)
-                            .is_some_and(|tail| tail.starts_with([':', ' ', '{']))
+                        let mut line = line.trim_start();
+                        while let Some((modifier, rest)) = line.split_once(char::is_whitespace)
+                            && (modifier == "nonisolated" || ACCESS.contains(&modifier))
+                        {
+                            line = rest.trim_start();
+                        }
+                        line.strip_prefix(&prefix)
+                            .is_some_and(|tail| tail.starts_with([':', ' ', '{', '<']))
                     })
                 });
-            if (declaration == kind || matches_body)
-                && matches!(access, "internal" | "public" | "package" | "private")
-            {
+            if (declaration == kind || matches_body) && ACCESS.contains(&access) {
                 return Ok(format!("{access} {kind} {name} {{}}\n"));
             }
         }
