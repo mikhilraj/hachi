@@ -194,7 +194,7 @@ impl Compiler {
         Ok(result)
     }
 
-    pub(super) fn docs(mut self, args: &Args) -> Result<Value> {
+    pub(super) fn docs(mut self, args: &Args, audit_sources: bool) -> Result<Value> {
         let action = arg(args, "action");
         let target = arg(args, "target");
         let kind = arg(args, "symbol_kind");
@@ -242,9 +242,22 @@ impl Compiler {
                     ownership.targets.keys().next().copied().unwrap_or(ARBITER)
                 };
                 let lang = symbols::language(&path).unwrap();
-                let text = self
-                    .existing(&path)?
-                    .ok_or_else(|| HachiError::NotFound(path.clone()))?;
+                let scanned = self.existing(&path).and_then(|text| {
+                    let text = text.ok_or_else(|| HachiError::NotFound(path.clone()))?;
+                    let declarations = symbols::scan(&text, lang)?;
+                    Ok((text, declarations))
+                });
+                let (text, declarations) = match scanned {
+                    Ok(file) => file,
+                    Err(HachiError::Cancelled) => return Err(HachiError::Cancelled),
+                    Err(e) if audit_sources || action == "audit" => {
+                        let detail = e.to_string();
+                        self.budget.charge(path.len() + detail.len() + 100)?;
+                        findings.push(json!({"path":path,"line":1,"symbol":"","code":"source_unavailable","detail":detail}));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 let mut output = String::new();
                 let mut edits = vec![];
                 let mut offset = 0;
@@ -255,7 +268,6 @@ impl Compiler {
                     files: 1,
                     ..Coverage::default()
                 };
-                let declarations = symbols::scan(&text, lang)?;
                 let header = (path.ends_with(".gradle.kts")
                     && !declarations.iter().any(|s| s.kind == "package"))
                 .then(|| symbols::script_header(&path, &text));

@@ -229,6 +229,12 @@ struct GraphNode {
 }
 
 impl GraphNode {
+    fn is_layout_rule(&self) -> bool {
+        self.kind == Kind::Rule
+            && rel_below(rel_below(&self.path, "product/overrides"), &self.target)
+                .starts_with("folder-structures/")
+    }
+
     // Nodes retain only active bindings. An empty list is unrestricted.
     fn shares_scope_with(&self, other: &Self) -> bool {
         self.binds.is_empty()
@@ -323,6 +329,7 @@ pub(crate) struct ArchGraph {
     registered_targets: BTreeSet<String>,
     inactive_roots: Vec<String>,
     rule_aliases: BTreeMap<String, NodeIndex>,
+    duplicate_rule_ids: BTreeMap<String, BTreeSet<String>>,
     // These paths resolve citations but have no traversable node.
     filtered_documents: BTreeSet<String>,
     checklists: BTreeMap<String, Checklist>,
@@ -343,66 +350,6 @@ impl std::fmt::Debug for ArchGraph {
             .field("snapshot_id", &self.snapshot_id)
             .finish_non_exhaustive()
     }
-}
-
-fn module_base(prefix: &str, module: &ModuleSummary) -> Option<String> {
-    if dir::component_problem(&module.name).is_some() {
-        return None;
-    }
-    Some(match module.target.as_str() {
-        "rust-backend" | "rust-sdk" | "desktop" => format!("{prefix}/crates/{}", module.name),
-        "react-web" if module.layers.iter().any(|l| l == "features") => {
-            format!("{prefix}/apps/{{app}}/src/features/{}", module.name)
-        }
-        "react-web" if module.layers.iter().any(|l| l == "entities") => {
-            format!("{prefix}/apps/{{app}}/src/entities/{}", module.name)
-        }
-        "react-web" => format!("{prefix}/apps/{}/src", module.name),
-        "swift-app" | "macos-app" => format!(
-            "{prefix}/Sources/{{Project}}Feature{}",
-            compile::scaffold::pascal(&module.name)
-        ),
-        "wear-app" if prefix.contains("/build-logic/") => return None,
-        "wear-app" => format!("{prefix}/feature/{}", module.name),
-        "kotlin-app" if prefix != "android/feature" && prefix != "kotlin-app" => return None,
-        "kotlin-sdk" if prefix.contains("/build-logic/") => return None,
-        _ => format!("{prefix}/{}", module.name),
-    })
-}
-
-fn separate_layer_dirs(module: &ModuleSummary) -> bool {
-    !matches!(
-        module.target.as_str(),
-        "swift-app" | "macos-app" | "wear-app" | "kotlin-app"
-    ) && !(module.target == "react-web"
-        && module
-            .layers
-            .iter()
-            .any(|l| matches!(l.as_str(), "features" | "entities")))
-}
-
-// Module templates can have a live app or project name. Match one
-// component only, including when selecting an ancestor for a path audit.
-fn module_matches(base: &str, path: &str, ancestors: bool) -> bool {
-    let mut parts = path.split('/');
-    for part in base.trim_end_matches('/').split('/') {
-        let Some(actual) = parts.next() else {
-            return ancestors;
-        };
-        if part == "{app}" && !actual.is_empty() {
-            continue;
-        }
-        if let Some(suffix) = part.strip_prefix("{Project}")
-            && actual.len() > suffix.len()
-            && actual.ends_with(suffix)
-        {
-            continue;
-        }
-        if actual != part {
-            return false;
-        }
-    }
-    true
 }
 
 fn key(kind: Kind, target: &str, path: &str) -> String {
@@ -722,6 +669,7 @@ impl ArchGraph {
                 registered_targets: BTreeSet::new(),
                 inactive_roots: Vec::new(),
                 rule_aliases: BTreeMap::new(),
+                duplicate_rule_ids: BTreeMap::new(),
                 filtered_documents: BTreeSet::new(),
                 checklists: BTreeMap::new(),
                 filtered_rows: BTreeSet::new(),
@@ -977,18 +925,19 @@ impl Builder {
             // more specific prefixes than the target-wide default.
             for i in 0..self.arch.scope.modules.len() {
                 let module = &self.arch.scope.modules[i];
-                if module.target != target {
+                if module.target != target || dir::component_problem(&module.name).is_some() {
                     continue;
                 }
-                let Some(base) = module_base(prefix, module) else {
-                    continue;
+                let base = match target {
+                    "rust-backend" | "rust-sdk" => format!("{prefix}/crates/{}", module.name),
+                    "kotlin-app" if prefix != "android/feature" => continue,
+                    _ => format!("{prefix}/{}", module.name),
                 };
-                let separate = separate_layer_dirs(module);
                 for layer in module.layers.clone() {
                     if dir::component_problem(&layer).is_some() {
                         continue;
                     }
-                    let path = if !separate {
+                    let path = if target == "kotlin-app" {
                         base.clone()
                     } else {
                         format!("{base}/{layer}")
@@ -1051,8 +1000,16 @@ impl Builder {
             if (row && !path.ends_with(".md")) || (!row && !is_toml(&path)) {
                 continue;
             }
-            let Some(text) = watch.read(root, &path)? else {
-                continue;
+            let text = match watch.read(root, &path) {
+                Ok(Some(text)) => text,
+                Ok(None) => continue,
+                // The product audit reports unreadable overrides at their own paths.
+                Err(HachiError::InvalidManifest(_) | HachiError::Io { .. })
+                    if path.starts_with("product/overrides/") =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
             self.fingerprint(&path, &text)?;
             if row {
@@ -1373,6 +1330,16 @@ impl Builder {
         rule: Option<NodeIndex>,
     ) -> Result<()> {
         let rules = self.checklist_rules.entry(target.to_owned()).or_default();
+        // Explicit IDs are unique per target, including shadowed and inactive
+        // overrides. A filename-derived ID does not count as a declaration.
+        if key == ChecklistKey::ExplicitId && rules.get(id).is_some_and(|r| r.key == key) {
+            self.budget.charge(target.len() + id.len())?;
+            self.arch
+                .duplicate_rule_ids
+                .entry(target.to_owned())
+                .or_default()
+                .insert(id.to_owned());
+        }
         let local = rel_below(rel_below(path, "product/overrides"), target);
         let folders = local
             .strip_prefix("design-rules/")

@@ -129,10 +129,17 @@ impl Watch {
         let Some(dir) = self.directory(root, folder)? else {
             return Ok(None);
         };
-        let Some((file, len)) = dir.open_file(name)? else {
+        let shown = dir.path().join(name);
+        let Some((file, len)) = dir.open_file(name).inspect_err(|_| {
+            // An unreadable override can be skipped by the graph. A later
+            // permission change need not modify its containing directory.
+            if let Ok(current) = stamp(&shown) {
+                self.stats.push((shown.clone(), current));
+            }
+        })?
+        else {
             return Ok(None);
         };
-        let shown = dir.path().join(name);
         #[cfg(target_os = "macos")]
         let tracked = self.events.add(std::os::fd::AsFd::as_fd(&file));
         #[cfg(not(target_os = "macos"))]

@@ -3,7 +3,7 @@
 use super::*;
 use crate::pin::{self, Publication};
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 struct Edit<'a> {
     path: String,
@@ -79,10 +79,15 @@ fn prepare<'a>(root: &Dir, operations: &'a [Value], idempotent: bool) -> Result<
             ("noop" | "delete", None) => &[][..],
             _ => return Err(invalid("invalid action or content")),
         };
-        if let Some(post) = op.get("post_sha256")
-            && post != &format!("{:x}", Sha256::digest(content))
-        {
-            return Err(invalid(&format!("post_sha256 mismatch for {path}")));
+        if let Some(post) = op.get("post_sha256") {
+            let image = if action == "noop" && op.get("content").is_none() {
+                before.ok_or_else(|| invalid(&format!("missing file {path}")))?
+            } else {
+                content
+            };
+            if post != &format!("{:x}", Sha256::digest(image)) {
+                return Err(invalid(&format!("post_sha256 mismatch for {path}")));
+            }
         }
         if idempotent
             && (action == "update" && before == Some(content)
@@ -267,11 +272,42 @@ fn failure(code: &str, message: &str, rollback: &str) -> Value {
     json!({"status":"error","code":code,"message":message,"rollback":rollback})
 }
 
+// Serialize local writers before taking the OS lock. A local owner will
+// always finish during a clean shutdown, while an external owner may not.
+static WRITERS: Mutex<Vec<dir::EntryIdentity>> = Mutex::new(Vec::new());
+
+struct Writer(dir::EntryIdentity);
+
+impl Writer {
+    fn acquire(root: &Dir) -> Result<Self> {
+        let id = root.identity()?;
+        loop {
+            check_cancelled()?;
+            let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+            if !writers.contains(&id) {
+                writers.push(id);
+                return Ok(Self(id));
+            }
+            drop(writers);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        WRITERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id| *id != self.0);
+    }
+}
+
 pub(super) fn run(
     cache: &GraphCache,
     repo: &Path,
     args: &Args,
-    input_closed: &AtomicBool,
+    _input_closed: &AtomicBool,
 ) -> Result<Value> {
     let plan = &args["plan"];
     if plan
@@ -285,31 +321,30 @@ pub(super) fn run(
         .ok_or_else(|| invalid("expected plan.operations"))?;
     let approved = args.get("approve") == Some(&Value::Bool(true));
     let root = Dir::open(repo)?;
-    // Clean EOF still drains admitted work, but cannot leave a worker
-    // waiting indefinitely for another process to release the repository.
-    let wait = || {
+    let _writer = Writer::acquire(&root)?;
+    #[cfg(unix)]
+    let _lock = root.lock_exclusive_while(|| {
         check_cancelled()?;
-        if input_closed.load(Ordering::SeqCst) {
+        if _input_closed.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(HachiError::Cancelled);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
         Ok(())
-    };
-    #[cfg(unix)]
-    let _lock = root.lock_exclusive_while(wait)?;
-    #[cfg(not(unix))]
-    let _lock = {
-        static LOCK: Mutex<()> = Mutex::new(());
-        loop {
-            match LOCK.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => wait()?,
-            }
-        }
-    };
+    })?;
     check_cancelled()?;
     let graph = cache.snapshot(repo)?;
+    let idempotent = plan["idempotent"] == true || plan["replayable"] == true;
+    let prepared = prepare(&root, ops, idempotent);
+    if matches!(prepared, Err(HachiError::Cancelled)) {
+        return Err(HachiError::Cancelled);
+    }
+    // A contract repair changes its own snapshot. Only bypass the embedded
+    // snapshot for a fully verified replay that cannot publish any edits.
+    let replay = idempotent
+        && !ops.is_empty()
+        && prepared
+            .as_ref()
+            .is_ok_and(|edits| edits.iter().all(|e| e.action == "noop"));
     for (key, expected, live) in [
         ("snapshot_id", "expected_snapshot_id", &graph.snapshot_id),
         (
@@ -318,10 +353,11 @@ pub(super) fn run(
             &graph.contract_fingerprint,
         ),
     ] {
-        if [plan.get(key), plan.get(expected), args.get(expected)]
-            .into_iter()
-            .flatten()
-            .any(|v| v != live)
+        if !replay && plan.get(key).is_some_and(|v| v != live)
+            || [plan.get(expected), args.get(expected)]
+                .into_iter()
+                .flatten()
+                .any(|v| v != live)
         {
             return Ok(failure(
                 "STALE_PLAN",
@@ -330,13 +366,8 @@ pub(super) fn run(
             ));
         }
     }
-    let edits = match prepare(
-        &root,
-        ops,
-        plan["idempotent"] == true || plan["replayable"] == true,
-    ) {
+    let edits = match prepared {
         Ok(edits) => edits,
-        Err(HachiError::Cancelled) => return Err(HachiError::Cancelled),
         Err(e) => return Ok(failure("PRECONDITION_FAILED", &e.to_string(), "not_needed")),
     };
     let mut summary = json!({"create":0,"update":0,"noop":0,"delete":0});

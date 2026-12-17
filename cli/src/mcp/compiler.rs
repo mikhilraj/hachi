@@ -404,7 +404,12 @@ pub(super) fn body(value: &mut Value) -> std::result::Result<ToolBody, ToolCallE
     } else {
         &mut *value
     };
-    if plan["operations"].is_array() {
+    // Read-only documentation responses also have an empty operations list.
+    if plan["schema_version"] == "hachi.change_plan/v1"
+        && plan["operations"]
+            .as_array()
+            .is_some_and(|ops| !ops.is_empty())
+    {
         let limit = MAX_RPC_FRAME_BYTES - 32 * 1024;
         if encode_within(plan, limit).is_none() {
             for op in plan["operations"].as_array_mut().unwrap() {
@@ -429,6 +434,20 @@ pub(super) fn body(value: &mut Value) -> std::result::Result<ToolBody, ToolCallE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_applicable_operations_need_to_fit_an_apply_request() {
+        let large = "x".repeat(MAX_RPC_FRAME_BYTES);
+        let mut audit =
+            json!({"schema_version":"hachi.change_plan/v1","operations":[],"findings":[large]});
+        assert!(body(&mut audit).is_ok());
+        let mut report = json!({"findings":[large],"change_plan":{"schema_version":"hachi.change_plan/v1","operations":[{"content":"x"}]}});
+        assert!(body(&mut report).is_ok());
+        let mut plan =
+            json!({"schema_version":"hachi.change_plan/v1","operations":[{"content":large}]});
+        assert!(body(&mut plan).is_err());
+        assert!(body(&mut json!({"change_plan":plan})).is_err());
+    }
 
     #[test]
     fn scaffold_schema_matches_identifier_checks() {

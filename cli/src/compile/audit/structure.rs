@@ -33,17 +33,16 @@ fn filenames(value: &str) -> impl Iterator<Item = &str> {
 struct Layout {
     folder: Regex,
     files: Vec<Regex>,
+    barrel: Option<Regex>,
 }
 
 impl Compiler {
     fn layouts(&mut self, target: &str, layer: &str) -> Result<Vec<Layout>> {
         let graph = self.graph.clone();
         let mut result = vec![];
-        for n in graph
-            .graph
-            .node_weights()
-            .filter(|n| n.kind == Kind::FolderStructure && n.target == target)
-        {
+        for n in graph.graph.node_weights().filter(|n| {
+            n.target == target && (n.kind == Kind::FolderStructure || n.is_layout_rule())
+        }) {
             let relative = rel_below(&n.path, "product/overrides");
             let directory = relative.split('/').nth(2).unwrap_or("");
             if !directory.ends_with(".toml") && directory != layer {
@@ -60,7 +59,7 @@ impl Compiler {
             if !declared.is_empty() && declared != layer {
                 continue;
             }
-            let Some(folder) = ["feature_path", "app_path"]
+            let Some(folder) = ["feature_path", "app_path", "sources_path"]
                 .into_iter()
                 .map(|key| field(paths, key))
                 .find(|v| !v.is_empty())
@@ -79,6 +78,12 @@ impl Compiler {
             result.push(Layout {
                 folder: pattern(&folder.replace("{layer}", layer))?,
                 files,
+                barrel: doc
+                    .get("barrel")
+                    .map(|b| field(b, "path"))
+                    .filter(|p| !p.is_empty())
+                    .map(pattern)
+                    .transpose()?,
             });
         }
         Ok(result)
@@ -129,7 +134,7 @@ impl Compiler {
             }
             let bases = self.graph.module_paths(m);
             let mut found = false;
-            for base in &bases {
+            for (base, _) in &bases {
                 if !selected(base) || !self.module_exists(base, paths)? {
                     continue;
                 }
@@ -141,7 +146,11 @@ impl Compiler {
                     if dir::component_problem(layer).is_some() {
                         continue;
                     }
-                    let dir = format!("{base}/{layer}");
+                    let dir = if m.target == "react-web" {
+                        format!("{base}/src/{layer}")
+                    } else {
+                        format!("{base}/{layer}")
+                    };
                     if selected(&dir) && !self.repo.is_dir(&dir)? {
                         report.add(
                             "structural",
@@ -154,7 +163,7 @@ impl Compiler {
                     }
                 }
             }
-            if !found && let Some(base) = bases.iter().find(|b| selected(b)) {
+            if !found && let Some((base, _)) = bases.iter().find(|(b, _)| selected(b)) {
                 report.add(
                     "structural",
                     "error",
@@ -240,8 +249,11 @@ impl Compiler {
             let local_dir = rel.rsplit_once('/').map_or("", |p| p.0);
             if !layouts.is_empty()
                 && !layouts.iter().any(|l| {
-                    (l.folder.is_match(dir) || l.folder.is_match(local_dir))
-                        && (l.files.is_empty() || l.files.iter().any(|p| p.is_match(name)))
+                    l.barrel
+                        .as_ref()
+                        .is_some_and(|b| b.is_match(rel) || b.is_match(&file.path))
+                        || (l.folder.is_match(dir) || l.folder.is_match(local_dir))
+                            && (l.files.is_empty() || l.files.iter().any(|p| p.is_match(name)))
                 })
             {
                 report.add(

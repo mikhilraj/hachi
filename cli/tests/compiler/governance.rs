@@ -172,6 +172,11 @@ fn cli_audit_exit_codes_and_formats() {
         .contains("Architecture audit")
     );
     assert!(audit(&["--scope", "module"], 2).is_empty());
+    for (scope, flag) in [("module", "--module"), ("feature", "--feature")] {
+        for blank in ["", " ", "\t"] {
+            assert!(audit(&["--scope", scope, flag, blank], 2).is_empty());
+        }
+    }
     for invalid in ["inactive", " rust-backend ", " ", ""] {
         assert!(audit(&["--scope", "target", "--target", invalid], 2).is_empty());
     }
@@ -370,6 +375,26 @@ fn approved_previews_reject_changed_contracts_and_sources() {
     fs::write(root.join(FILE), &original).unwrap();
     let result = tool_payload(&apply(&mut s, &report["change_plan"]));
     assert_eq!(result["summary"]["update"], 1);
+    let repaired = fs::read(root.join(CONTRACT)).unwrap();
+    for approve in [false, true] {
+        let result = call(
+            &mut s,
+            root,
+            "hachi_apply_plan",
+            json!({"plan":report["change_plan"],"approve":approve}),
+        );
+        assert_eq!(result["summary"]["noop"], 1);
+        assert_eq!(result["summary"]["update"], 0);
+        assert_ne!(result["snapshot_id"], report["snapshot_id"]);
+        assert_eq!(fs::read(root.join(CONTRACT)).unwrap(), repaired);
+    }
+    let mut partial = report["change_plan"].clone();
+    partial["operations"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"action":"create","path":"extra","content":"x"}));
+    failure(apply(&mut s, &partial), "STALE_PLAN");
+    assert!(!root.join("extra").exists());
     failure(apply(&mut s, &docs), "STALE_PLAN");
     assert_eq!(fs::read(root.join(FILE)).unwrap(), original);
     let fresh = call(
@@ -408,6 +433,9 @@ fn unsafe_paths_and_conflicting_destinations_fail_before_writes() {
         ".git",
         ".GIT/config",
         "sub/.git/config",
+        ".g\u{200c}it/hooks/pre-commit",
+        "sub/\u{feff}.git/config",
+        ".gi\u{200d}t/config",
         "GIT~1/config",
         "nested/git~123/hooks",
         "nested/.git./config",
@@ -1310,5 +1338,732 @@ fn cancelled_and_disconnected_apply_workers_release_their_slots_while_locked() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!root.join("blocked").exists());
+    s.finish();
+}
+
+#[test]
+fn content_free_noop_checks_the_live_postimage_before_any_write() {
+    let tmp = repo();
+    let root = tmp.path();
+    write_file(&root.join("existing"), "keep");
+    let mut s = McpSession::spawn(|_| {});
+    let mut apply = |approve, content: &str| {
+        let digest = format!("{:x}", Sha256::digest(content));
+        s.call(
+            "hachi_apply_plan",
+            json!({"repo_dir":root,"approve":approve,"plan":{
+            "idempotent":true,"operations":[
+                {"path":"created","action":"create","content":"new"},
+                {"path":"existing","action":"noop","post_sha256":digest}
+            ]}}),
+        )
+    };
+    for approve in [false, true] {
+        failure(apply(approve, ""), "PRECONDITION_FAILED");
+        assert!(!root.join("created").exists());
+        let result = tool_payload(&apply(approve, "keep"));
+        assert_eq!(result["summary"]["noop"], 1);
+        assert_eq!(result["summary"]["create"], 1);
+        assert_eq!(root.join("created").exists(), approve);
+    }
+    assert_eq!(fs::read(root.join("existing")).unwrap(), b"keep");
+    s.finish();
+}
+
+#[test]
+fn clean_eof_drains_simultaneous_approved_writers_and_their_replies() {
+    let tmp = repo();
+    let root = tmp.path();
+    let mut s = McpSession::spawn(|_| {});
+    let mut stdin = s.child.stdin.take().unwrap();
+    for id in 1..=4 {
+        let op = json!({"path":format!("created/{id}"),"action":"create","content":"ok"});
+        let frame = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"hachi_apply_plan","arguments":{"repo_dir":root,"approve":true,"plan":{"operations":[op]}}
+        }});
+        writeln!(stdin, "{frame}").unwrap();
+    }
+    drop(stdin);
+    let mut replies = Vec::new();
+    for line in (&mut s.reader).lines() {
+        let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        assert_eq!(tool_payload(&frame)["summary"]["create"], 1);
+        replies.push(frame["id"].as_u64().unwrap());
+    }
+    s.finish();
+    replies.sort();
+    assert_eq!(replies, [1, 2, 3, 4]);
+    for id in replies {
+        assert_eq!(fs::read(root.join(format!("created/{id}"))).unwrap(), b"ok");
+    }
+}
+
+#[test]
+fn nested_repository_indexes_select_tracked_and_unignored_sources() {
+    let tmp = repo();
+    let root = tmp.path();
+    let nested = root.join("backend");
+    run_git(root, &["init", "-q"]);
+    run_git(&nested, &["init", "-q"]);
+    run_git(&nested, &["config", "user.email", "ci@example.invalid"]);
+    run_git(&nested, &["config", "user.name", "Hachi Test"]);
+    let dir = root.join(FILE).parent().unwrap().to_owned();
+    write_file(&nested.join(".gitignore"), "*.rs\n!local.rs\n");
+    write_file(&dir.join("ignored.rs"), "fn ignored() {}");
+    run_git(
+        &nested,
+        &["add", "-f", "crates/loans/domain/src/models/loan.rs"],
+    );
+    run_git(&nested, &["commit", "-qm", "Add loan"]);
+    write_file(&dir.join("local.rs"), "fn local() {}");
+    let mut s = McpSession::spawn(|_| {});
+    for state in ["untracked", "embedded", "submodule"] {
+        match state {
+            "embedded" => {
+                run_git(root, &["add", "backend"]);
+            }
+            "submodule" => {
+                run_git(
+                    root,
+                    &[
+                        "config",
+                        "-f",
+                        ".gitmodules",
+                        "submodule.backend.path",
+                        "backend",
+                    ],
+                );
+                run_git(
+                    root,
+                    &[
+                        "config",
+                        "-f",
+                        ".gitmodules",
+                        "submodule.backend.url",
+                        "./backend",
+                    ],
+                );
+                run_git(root, &["add", ".gitmodules"]);
+                run_git(root, &["submodule", "absorbgitdirs", "backend"]);
+                assert!(nested.join(".git").is_file());
+            }
+            _ => (),
+        }
+        let audit = call(&mut s, root, "hachi_audit", json!({}));
+        assert!(has(&audit, "missing_parameter"), "{state} {audit}");
+        for (name, args, field) in [
+            ("hachi_trace", json!({"module":"loans"}), "files"),
+            ("hachi_impact", json!({"contract":"routes"}), "traced_files"),
+        ] {
+            let result = call(&mut s, root, name, args);
+            let files = result[field].as_array().unwrap();
+            assert_eq!(files.len(), 2, "{state} {result}");
+            assert!(files.iter().any(|f| f["path"] == FILE));
+            assert!(
+                files
+                    .iter()
+                    .any(|f| f["path"].as_str().unwrap().ends_with("/local.rs"))
+            );
+        }
+        let trace = call(
+            &mut s,
+            root,
+            "hachi_trace",
+            json!({"path":FILE,"symbol":"borrow"}),
+        );
+        assert_eq!(trace["files"][0]["module"], "loans");
+    }
+    s.finish();
+}
+
+#[test]
+fn unreadable_sources_are_local_findings_and_never_change_dependency_output() {
+    let tmp = repo();
+    let root = tmp.path();
+    run_git(root, &["init", "-q"]);
+    let mut s = McpSession::spawn(|_| {});
+    let dir = root.join(FILE).parent().unwrap().to_owned();
+    fs::remove_file(root.join(FILE)).unwrap();
+    let requests = [
+        json!({"contract":"routes","max_bytes":1115}),
+        json!({"contract":"routes","max_bytes":1300}),
+        json!({"target":"rust-backend","guide":true,"max_bytes":2200}),
+        json!({"target":"rust-backend","guide":true,"max_bytes":2250}),
+        json!({"contract":"routes"}),
+    ];
+    let baselines = requests
+        .each_ref()
+        .map(|args| call(&mut s, root, "hachi_impact", args.clone()));
+    write_file(&root.join(FILE), "pub fn borrow(id: u32) {}\n");
+    write_file(
+        &root.join("backend/crates/loans/application/src/lib.rs"),
+        "fn apply() {}",
+    );
+    fs::write(dir.join("a_latin1.rs"), [0xff, 0xfe]).unwrap();
+    write_file(&dir.join("b_big.rs"), &"a".repeat(2_097_153));
+    write_file(&dir.join("c_many.rs"), &"pub fn large() {}\n".repeat(4097));
+    run_git(root, &["add", "backend"]);
+    for args in [
+        json!({}),
+        json!({"scope":"module","module":"loans"}),
+        json!({"scope":"target","target":"rust-backend"}),
+    ] {
+        let audit = call(&mut s, root, "hachi_audit", args);
+        assert!(has(&audit, "missing_parameter"));
+        assert_eq!(
+            audit["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["code"] == "source_unavailable" && f["severity"] == "warning")
+                .count(),
+            3,
+            "{audit}"
+        );
+    }
+    let trace = call(&mut s, root, "hachi_trace", json!({"module":"loans"}));
+    assert!(
+        trace["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "borrow")
+    );
+    assert_eq!(
+        trace["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["code"] == "source_unavailable")
+            .count(),
+        3
+    );
+    let bad = dir.join("a_latin1.rs");
+    let trace = call(
+        &mut s,
+        root,
+        "hachi_trace",
+        json!({"path":bad.strip_prefix(root).unwrap(),"symbol":"borrow"}),
+    );
+    assert!(
+        trace["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "source_unavailable")
+    );
+    for (args, mut expected) in requests.into_iter().zip(baselines) {
+        let mut result = call(&mut s, root, "hachi_impact", args.clone());
+        assert_eq!(result["budget"]["used_bytes"], result.to_string().len());
+        if args.get("max_bytes").is_none() {
+            assert!(
+                result["traced_symbols"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["name"] == "borrow")
+            );
+        }
+        for v in [&mut expected, &mut result] {
+            v.as_object_mut().unwrap().remove("traced_files");
+            v.as_object_mut().unwrap().remove("traced_symbols");
+            v["budget"].as_object_mut().unwrap().remove("used_bytes");
+        }
+        assert_eq!(result, expected, "{args}");
+    }
+    s.finish();
+}
+
+#[test]
+fn override_identity_and_compliance_are_checked_across_the_entire_target() {
+    let tmp = repo();
+    let root = tmp.path();
+    let app = root.join(".code-generation-config");
+    let dir = app.join("product/overrides/rust-backend/design-rules/domain");
+    for name in ["a", "b"] {
+        write_file(
+            &dir.join(format!("{name}.toml")),
+            "[metadata]\nrule_id='product-loans'\n",
+        );
+    }
+    write_file(&dir.join("c.toml"), "[rule]\nname='New'\n");
+    let mut s = McpSession::spawn(|_| {});
+    let audit = call(&mut s, root, "hachi_audit", json!({}));
+    assert_eq!(audit["summary"]["by_category"]["override"], 5, "{audit}");
+    for (code, count) in [
+        ("duplicate_rule_id", 2),
+        ("missing_rule_id", 1),
+        ("missing_compliance_row", 2),
+    ] {
+        assert_eq!(
+            audit["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["code"] == code && f["severity"] == "error")
+                .count(),
+            count
+        );
+    }
+    let path = dir.join("a.toml");
+    let scoped = call(
+        &mut s,
+        root,
+        "hachi_audit",
+        json!({"scope":"path","path":path.strip_prefix(root).unwrap()}),
+    );
+    assert!(has(&scoped, "duplicate_rule_id"));
+    assert_eq!(scoped["summary"]["by_category"]["override"], 2);
+    write_file(&dir.join("b.toml"), "[metadata]\nrule_id='loan'\n");
+    write_file(
+        &app.join("product/compliance/rust-backend.md"),
+        "| Rule ID | Description | Compliance Scan Prompt |\n|---|---|---|\n| loan | Policy | Check loan |\n| product-loans | Loans | Check loans |\n",
+    );
+    let report = call(&mut s, root, "hachi_audit", json!({}));
+    assert!(has(&report, "duplicate_rule_id"));
+    assert!(!has(&report, "missing_compliance_row"));
+    s.finish();
+}
+
+#[test]
+fn configuration_parent_includes_nested_invalid_and_unreadable_overrides() {
+    let tmp = repo();
+    let root = tmp.path();
+    let dir =
+        root.join(".code-generation-config/product/overrides/rust-backend/design-rules/domain");
+    write_file(&dir.join("malformed.toml"), "[broken");
+    fs::write(dir.join("invalid.toml"), [0xff, 0xfe]).unwrap();
+    write_file(&dir.join("large.toml"), &" ".repeat(2_097_153));
+    let mut s = McpSession::spawn(|_| {});
+    for args in [
+        json!({}),
+        json!({"scope":"path","path":".code-generation-config"}),
+        json!({"scope":"path","path":".code-generation-config/product"}),
+    ] {
+        let result = call(&mut s, root, "hachi_audit", args);
+        assert!(!has(&result, "unowned_path"), "{result}");
+        assert_eq!(
+            result["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["code"] == "invalid_override")
+                .count(),
+            3,
+            "{result}"
+        );
+    }
+    let result = call(
+        &mut s,
+        root,
+        "hachi_audit",
+        json!({"scope":"target","target":"rust-sdk"}),
+    );
+    assert!(!has(&result, "invalid_override"));
+    let trace = call(&mut s, root, "hachi_trace", json!({"module":"loans"}));
+    assert_eq!(trace["files"][0]["path"], FILE);
+    let impact = call(&mut s, root, "hachi_impact", json!({"contract":"routes"}));
+    assert_eq!(impact["traced_symbols"][0]["name"], "borrow");
+    s.finish();
+}
+
+#[test]
+fn product_layout_with_a_rule_id_supplies_files_and_governs_checks() {
+    let tmp = repo();
+    let root = tmp.path();
+    let app = root.join(".code-generation-config");
+    let layout = "product/overrides/rust-backend/folder-structures/domain/custom.toml";
+    write_file(
+        &app.join(layout),
+        "[metadata]\nrule_id='product-layout'\n[paths]\napp_path='crates/{module}/domain/src/custom'\n[files]\nmain_file='{name}.rs'\n",
+    );
+    write_file(
+        &app.join("product/compliance/rust-backend.md"),
+        "| Rule ID | Description | Compliance Scan Prompt |\n|---|---|---|\n| product-layout | Custom | Check files |\n",
+    );
+    let path = "backend/crates/loans/domain/src/custom/todo.rs";
+    write_file(&root.join(path), "");
+    let mut s = McpSession::spawn(|_| {});
+    for args in [json!({}), json!({"scope":"path","path":path})] {
+        let report = call(&mut s, root, "hachi_audit", args);
+        assert!(!has(&report, "undeclared_file"), "{report}");
+        assert_eq!(report["summary"]["by_category"]["override"], 0);
+    }
+    let trace = call(
+        &mut s,
+        root,
+        "hachi_trace",
+        json!({"rule":"product-layout"}),
+    );
+    assert_eq!(trace["rules"][0]["path"], layout);
+    s.finish();
+}
+
+#[test]
+fn swift_package_layers_and_test_targets_resolve_in_both_directions() {
+    let tmp = repo();
+    let root = tmp.path();
+    let app = root.join(".code-generation-config");
+    let mut manifest = "[targets]\nactive=['swift-sdk','swift-app','macos-app']\n".to_string();
+    let sdk = "ios/swift-sdk/Sources/AcmeLoans";
+    let mut files = Vec::new();
+    for (layer, tail) in [
+        ("domain", "Domain/Errors/LoanError.swift"),
+        ("application", "Application/UseCases/Borrow.swift"),
+        ("infrastructure", "Infrastructure/Storage/Store.swift"),
+        ("api", "Api/Models/Loan.swift"),
+    ] {
+        files.push(("swift-sdk", layer, format!("{sdk}{tail}")));
+    }
+    for (target, prefix, layers) in [
+        (
+            "swift-sdk",
+            "ios",
+            "'domain','application','infrastructure','api'",
+        ),
+        ("swift-app", "ios", "'presentation'"),
+        ("macos-app", "macos", "'presentation'"),
+    ] {
+        manifest.push_str(&format!(
+            "[[modules]]\nname='loans'\ntarget='{target}'\nlayers=[{layers}]\nfeatures=['LF-02']\n"
+        ));
+        if target != "swift-sdk" {
+            files.push((
+                target,
+                "presentation",
+                format!("{prefix}/{target}/Sources/AcmeFeatureLoans/Screens/Detail.swift"),
+            ));
+            files.push((target,"presentation",format!("{prefix}/{target}/Tests/AcmeFeatureLoansTests/ViewModels/DetailViewModelTests.swift")));
+        }
+    }
+    for rel in [
+        "_cross_target/folder-structures/repo.toml",
+        "swift-sdk/folder-structures/domain/errors.toml",
+    ] {
+        write_file(
+            &app.join("stack").join(rel),
+            &fs::read_to_string(real_stack_root().join(rel)).unwrap(),
+        );
+    }
+    write_file(&app.join("product/product.toml"), &manifest);
+    for (_, _, file) in &files {
+        write_file(&root.join(file), "");
+    }
+    let mut s = McpSession::spawn(|_| {});
+    let feature = call(&mut s, root, "hachi_trace", json!({"feature":"LF-02"}));
+    assert_eq!(feature["tests"].as_array().unwrap().len(), 2);
+    for (target, layer, path) in files {
+        let reverse = call(&mut s, root, "hachi_trace", json!({"path":path}));
+        let module = call(
+            &mut s,
+            root,
+            "hachi_trace",
+            json!({"module":"loans","target":target}),
+        );
+        for trace in [&reverse, &module, &feature] {
+            assert!(
+                trace["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f["path"] == path && f["module"] == "loans" && f["layer"] == layer),
+                "{trace}"
+            );
+            if path.contains("/Tests/") {
+                assert!(trace["tests"].as_array().unwrap().contains(&json!(path)));
+            }
+        }
+        assert_eq!(reverse["features"], json!(["LF-02"]));
+    }
+    for args in [
+        json!({}),
+        json!({"scope":"module","module":"loans"}),
+        json!({"scope":"target","target":"swift-sdk"}),
+    ] {
+        let audit = call(&mut s, root, "hachi_audit", args);
+        assert_eq!(audit["summary"]["by_category"]["structural"], 0, "{audit}");
+    }
+    s.finish();
+}
+
+#[test]
+fn web_apps_share_slice_declarations_without_requiring_sibling_files() {
+    let tmp = repo();
+    let root = tmp.path();
+    let app = root.join(".code-generation-config");
+    for rel in [
+        "_cross_target/folder-structures/repo.toml",
+        "react-web/folder-structures/features/components.toml",
+        "react-web/folder-structures/entities/components.toml",
+        "react-web/folder-structures/security-headers.toml",
+    ] {
+        write_file(
+            &app.join("stack").join(rel),
+            &fs::read_to_string(real_stack_root().join(rel)).unwrap(),
+        );
+    }
+    let mut manifest = "[targets]\nactive=['react-web']\n".to_string();
+    for (name, layer) in [("loans", "features"), ("loan", "entities"), ("web", "app")] {
+        manifest.push_str(&format!(
+            "[[modules]]\nname='{name}'\ntarget='react-web'\nlayers=['{layer}']\n"
+        ));
+    }
+    write_file(&app.join("product/product.toml"), &manifest);
+    let source = "web/apps/staff/src/features/loans/components/BorrowButton.tsx";
+    write_file(&root.join(source), "");
+    fs::create_dir_all(root.join("web/apps/web/src/app")).unwrap();
+    let security = "web/apps/web/security-headers.ts";
+    write_file(&root.join(security), "");
+    for slice in ["features/loans", "entities/loan"] {
+        write_file(
+            &root.join(format!("web/apps/staff/src/{slice}/index.ts")),
+            "export { BorrowButton } from './components/BorrowButton';",
+        );
+    }
+    let mut s = McpSession::spawn(|_| {});
+    for args in [
+        json!({}),
+        json!({"scope":"path","path":"web/apps/web"}),
+        json!({"scope":"path","path":security}),
+    ] {
+        let audit = call(&mut s, root, "hachi_audit", args);
+        assert_eq!(audit["summary"]["by_category"]["structural"], 0, "{audit}");
+    }
+    let web = call(&mut s, root, "hachi_trace", json!({"path":security}));
+    assert_eq!(web["files"][0]["module"], "web");
+    let result = call(&mut s, root, "hachi_impact", json!({"paths":[source]}));
+    for key in ["affected_targets", "declared_impacts"] {
+        assert!(
+            result[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["target"] == "react-web"
+                    && r["role"] == "owner"
+                    && r["provenance"] == "Declared"),
+            "{result}"
+        );
+    }
+    assert_eq!(result["traced_files"][0]["layer"], "features");
+    let invalid = "web/apps/staff/src/features/loans/misplaced/index.ts";
+    write_file(&root.join(invalid), "");
+    let result = call(
+        &mut s,
+        root,
+        "hachi_audit",
+        json!({"scope":"path","path":invalid}),
+    );
+    assert!(has(&result, "undeclared_file"));
+    s.finish();
+}
+
+#[test]
+fn rule_scope_matches_module_layers_features_and_contracts_in_both_directions() {
+    let tmp = repo();
+    let root = tmp.path();
+    let app = root.join(".code-generation-config");
+    write_file(
+        &app.join("product/product.toml"),
+        "[targets]\nactive=['rust-backend','rust-sdk']\n[[modules]]\nname='loans'\ntarget='rust-backend'\nlayers=['domain','application']\nfeatures=['LF-02']\n[[modules]]\nname='accounts'\ntarget='rust-backend'\nlayers=['domain']\nfeatures=['AF-01']\n",
+    );
+    write_file(
+        &app.join("product/features/feature-scope.toml"),
+        "[phases]\nphase_1=['LF-02','AF-01']\n[[features]]\nid='LF-02'\n[[features]]\nid='AF-01'\n",
+    );
+    let rule = "rust-backend/design-rules/application/service.toml";
+    write_file(
+        &app.join("stack").join(rule),
+        "[metadata]\nrule_id='service'\nlayer='application'\n",
+    );
+    write_file(
+        &app.join("product/contracts/accounts.toml"),
+        "id='accounts'\nproducer='rust-backend'\nfeature='AF-01'\n",
+    );
+    let account = "backend/crates/accounts/domain/src/lib.rs";
+    let service = "backend/crates/loans/application/src/lib.rs";
+    write_file(&root.join(account), "fn account() {}");
+    write_file(&root.join(service), "fn service() {}");
+    let mut s = McpSession::spawn(|_| {});
+    for tool in ["hachi_trace", "hachi_impact"] {
+        let plain = call(&mut s, root, tool, json!({"rule":rule}));
+        let prefixed = call(&mut s, root, tool, json!({"rule":format!("./{rule}")}));
+        assert_eq!(plain, prefixed);
+        let files = if tool == "hachi_trace" {
+            "files"
+        } else {
+            "traced_files"
+        };
+        assert_eq!(plain[files].as_array().unwrap().len(), 1, "{plain}");
+        assert_eq!(plain[files][0]["path"], service);
+    }
+    let trace = call(&mut s, root, "hachi_trace", json!({"rule":"service"}));
+    assert_eq!(trace["modules"].as_array().unwrap().len(), 1);
+    assert_eq!(trace["modules"][0]["name"], "loans");
+    assert_eq!(trace["features"], json!(["LF-02"]));
+    assert_eq!(trace["contracts"].as_array().unwrap().len(), 1);
+    assert_eq!(trace["contracts"][0]["id"], "routes");
+    for args in [
+        json!({"module":"accounts"}),
+        json!({"path":account}),
+        json!({"feature":"AF-01"}),
+    ] {
+        let result = call(&mut s, root, "hachi_trace", args);
+        assert_eq!(result["rules"].as_array().unwrap().len(), 1, "{result}");
+        assert_eq!(result["rules"][0]["path"], RULE);
+    }
+    s.finish();
+}
+
+#[test]
+fn migrations_resolve_layers_per_bound_target_and_skip_inactive_bindings() {
+    let tmp = repo();
+    let root = tmp.path();
+    let shared = "_cross_target/design-rules/shared/loans.toml";
+    let inactive = "_cross_target/design-rules/shared/desktop.toml";
+    for (dir, target, layer) in [
+        ("old", "rust-backend", "domain"),
+        ("new", "rust-sdk", "application"),
+    ] {
+        write_file(
+            &root.join(dir).join(shared),
+            &format!("[metadata]\nbinds=['{target}']\nlayer='{layer}'\n"),
+        );
+        write_file(
+            &root.join(dir).join(inactive),
+            &format!("[metadata]\nbinds=['desktop']\nlayer='{layer}'\n"),
+        );
+    }
+    let mut manifest = "[targets]\nactive=['rust-backend','rust-sdk']\n".to_string();
+    for (target, name, layer) in [
+        ("rust-backend", "loans", "domain"),
+        ("rust-backend", "other", "application"),
+        ("rust-sdk", "loans", "application"),
+        ("rust-sdk", "other", "domain"),
+    ] {
+        manifest.push_str(&format!(
+            "[[modules]]\nname='{name}'\ntarget='{target}'\nlayers=['{layer}']\n"
+        ));
+    }
+    write_file(
+        &root.join(".code-generation-config/product/product.toml"),
+        &manifest,
+    );
+    let sdk = "sdk/crates/loans/application/src/lib.rs";
+    for path in [
+        sdk,
+        "backend/crates/other/application/src/lib.rs",
+        "sdk/crates/other/domain/src/lib.rs",
+    ] {
+        write_file(&root.join(path), "");
+    }
+    let mut s = McpSession::spawn(|_| {});
+    for (target, files) in [
+        ("", json!([FILE, sdk])),
+        ("rust-backend", json!([FILE])),
+        ("rust-sdk", json!([sdk])),
+    ] {
+        let mut args = json!({"scope":"stack-upgrade","from":"old","to":"new"});
+        if !target.is_empty() {
+            args["target"] = json!(target);
+        }
+        let report = call(&mut s, root, "hachi_audit", args);
+        assert_eq!(report["summary"]["total"], 1, "{report}");
+        let tasks = report["migration_tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["path"], shared);
+        assert_eq!(tasks[0]["impacted_files"], files);
+        let modules = tasks[0]["impacted_modules"].as_array().unwrap();
+        assert_eq!(modules.len(), files.as_array().unwrap().len());
+        assert!(modules.iter().all(|m| m["name"] == "loans"));
+    }
+    s.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn denied_source_reads_warn_even_for_direct_path_queries() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = repo();
+    let root = tmp.path();
+    let file = root.join(FILE);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&file).is_ok() {
+        return;
+    }
+    let mut s = McpSession::spawn(|_| {});
+    for args in [json!({}), json!({"scope":"path","path":FILE})] {
+        let report = call(&mut s, root, "hachi_audit", args);
+        assert!(has(&report, "source_unavailable"), "{report}");
+    }
+    let trace = call(&mut s, root, "hachi_trace", json!({"path":FILE}));
+    assert!(
+        trace["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["source"] == FILE)
+    );
+    let impact = call(&mut s, root, "hachi_impact", json!({"paths":[FILE]}));
+    assert_eq!(impact["warnings"], json!([]));
+    assert_eq!(impact["budget"]["truncated"], false);
+    s.finish();
+}
+
+#[test]
+fn read_only_docs_can_return_more_than_one_apply_frame() {
+    let tmp = repo();
+    let root = tmp.path();
+    let mut s = McpSession::spawn(|_| {});
+    let body: String = (0..44)
+        .map(|n| format!("pub fn borrow{n}(a: u32, b: u32, c: u32) {{}}\n"))
+        .collect();
+    let paths: Vec<_> = (0..100).map(|n| format!("backend/file{n}.rs")).collect();
+    for path in &paths {
+        write_file(&root.join(path), &body);
+    }
+    let response = s.call(
+        "hachi_docs",
+        json!({"repo_dir":root,"action":"audit","target":"rust-backend","paths":paths}),
+    );
+    assert_eq!(
+        response["result"]["isError"],
+        false,
+        "{}",
+        tool_text(&response)
+    );
+    assert!(
+        tool_text(&response).len() > 4 * 1024 * 1024,
+        "{}",
+        tool_text(&response).len()
+    );
+    let audit = &response["result"]["structuredContent"];
+    assert_eq!(audit["operations"], json!([]));
+    assert_eq!(audit["findings"].as_array().unwrap().len(), 17_600);
+    s.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn inaccessible_overrides_are_reindexed_when_read_access_returns() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = repo();
+    let root = tmp.path();
+    let override_file = root.join(
+        ".code-generation-config/product/overrides/rust-backend/design-rules/domain/custom.toml",
+    );
+    write_file(
+        &override_file,
+        "[metadata]\nrule_id='custom-rule'\nlayer='domain'\n",
+    );
+    fs::set_permissions(&override_file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&override_file).is_ok() {
+        return;
+    }
+    let mut s = McpSession::spawn(|_| {});
+    let audit = call(&mut s, root, "hachi_audit", json!({}));
+    assert!(has(&audit, "invalid_override"));
+    fs::set_permissions(&override_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let trace = call(&mut s, root, "hachi_trace", json!({"rule":"custom-rule"}));
+    assert_eq!(trace["files"][0]["path"], FILE);
     s.finish();
 }

@@ -189,58 +189,63 @@ pub(super) fn compare(
     for (_, file, change, severity, before, after) in changes {
         let object = kind(file).unwrap();
         let (owner, _) = file.split_once('/').unwrap();
-        // Include both sides so a formerly bound target also sees removals.
-        let docs = [old.metadata(file)?, new.metadata(file)?];
-        let affected: BTreeSet<_> = targets
-            .iter()
-            .copied()
-            .filter(|t| {
+        // Each target uses its own most recent binding. A rule moved to
+        // another target can govern a different layer in the destination.
+        let docs = [new.metadata(file)?, old.metadata(file)?];
+        let mut layers = BTreeMap::new();
+        for &target in targets {
+            let Some(doc) = docs.iter().flatten().find(|doc| {
                 if owner != ARBITER {
-                    return *t == owner;
+                    return target == owner;
                 }
-                docs.iter().flatten().any(|doc| {
-                    let bindings = RuleBindings::read(owner, doc);
-                    matches!(bindings, RuleBindings::Unbound) || bindings.targets().any(|b| b == *t)
+                let bindings = RuleBindings::read(owner, doc);
+                matches!(bindings, RuleBindings::Unbound) || bindings.targets().any(|b| b == target)
+            }) else {
+                continue;
+            };
+            let layer = field(doc.get("metadata").unwrap_or(doc), "layer");
+            let layer = (!layer.is_empty())
+                .then_some(layer)
+                .or_else(|| {
+                    file.split('/').find(|part| {
+                        matches!(
+                            *part,
+                            "domain" | "application" | "infrastructure" | "presentation" | "api"
+                        )
+                    })
                 })
-            })
-            .collect();
-        if affected.is_empty() && !arg(args, "target").is_empty() {
+                .filter(|layer| {
+                    compiler
+                        .graph
+                        .scope
+                        .modules
+                        .iter()
+                        .any(|m| m.target == target && m.layers.iter().any(|l| l == layer))
+                });
+            layers.insert(target, layer);
+        }
+        if layers.is_empty() {
             continue;
         }
-        let layer = docs
-            .iter()
-            .rev()
-            .flatten()
-            .map(|doc| field(doc.get("metadata").unwrap_or(doc), "layer"))
-            .find(|l| !l.is_empty())
-            .or_else(|| {
-                file.split('/').find(|part| {
-                    matches!(
-                        *part,
-                        "domain" | "application" | "infrastructure" | "presentation" | "api"
-                    )
-                })
-            })
-            .filter(|layer| {
-                compiler.graph.scope.modules.iter().any(|m| {
-                    affected.contains(m.target.as_str()) && m.layers.iter().any(|l| l == layer)
-                })
-            });
+        let affected: Vec<_> = layers.keys().collect();
         let modules: Vec<_> = compiler
             .graph
             .scope
             .modules
             .iter()
             .filter(|m| {
-                affected.contains(m.target.as_str())
-                    && layer.is_none_or(|l| m.layers.iter().any(|v| v == l))
+                layers
+                    .get(m.target.as_str())
+                    .is_some_and(|layer| layer.is_none_or(|l| m.layers.iter().any(|v| v == l)))
             })
             .map(|m| json!({"target":m.target,"name":m.name}))
             .collect();
         let paths: BTreeSet<_> = files
             .iter()
             .filter(|f| {
-                affected.contains(f.target) && layer.is_none_or(|l| f.layer.is_none_or(|v| v == l))
+                layers
+                    .get(f.target)
+                    .is_some_and(|layer| layer.is_none_or(|l| f.layer.is_none_or(|v| v == l)))
             })
             .map(|f| &f.path)
             .collect();

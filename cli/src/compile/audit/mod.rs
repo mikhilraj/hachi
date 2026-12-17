@@ -1,5 +1,5 @@
 //! Compare live implementation evidence with one immutable architecture snapshot.
-use super::trace::{Source, under};
+use super::trace::{Source, module_matches, separate_layer_dirs, under};
 use super::*;
 use contracts::{FeatureScope, PRODUCT};
 
@@ -195,6 +195,9 @@ impl Compiler {
             _ => false,
         };
         if !valid
+            || ["module", "feature"]
+                .iter()
+                .any(|key| args.contains_key(*key) && arg(args, key).trim().is_empty())
             || (scope != "module" && !module.is_empty())
             || (scope != "feature" && !feature.is_empty())
             || (scope != "path" && !paths.is_empty())
@@ -240,11 +243,12 @@ impl Compiler {
             let mut owners = BTreeSet::new();
             for file in &paths {
                 let directory = self.repo.is_dir(file)?;
-                let exists = directory || self.repo.open_file(file)?.is_some();
+                let exists = directory || review::checked_path(&self.repo.dir, file)?.1;
                 let owner = graph.ownership(file, exists).unwrap_or_default();
                 // A directory can contain more specific roots. A product
                 // document can describe bindings with no resolved owner yet.
-                let config = graph.physical_document_path(file).is_some_and(is_app_path);
+                let config = graph.physical_document_path(file).is_some_and(is_app_path)
+                    || directory && under(&product, file);
                 let nested = |target: &&str| {
                     directory
                         && graph
@@ -290,7 +294,7 @@ impl Compiler {
                         || graph
                             .module_paths(m)
                             .iter()
-                            .any(|base| paths.iter().any(|p| module_matches(base, p, true))))
+                            .any(|(base, _)| paths.iter().any(|p| module_matches(base, p, true))))
             })
             .collect();
         if matches!(scope, "module" | "feature") {
@@ -485,19 +489,22 @@ impl Compiler {
             .collect();
         if !sources.is_empty() {
             let args = json!({"paths":sources,"include_comments":false,"include_symbols":false});
-            let docs = self.docs(args.as_object().unwrap())?;
+            let docs = self.docs(args.as_object().unwrap(), true)?;
             for f in docs["findings"].as_array().unwrap() {
+                let symbol = f["symbol"].as_str().unwrap();
+                let detail = f["detail"].as_str().unwrap();
+                let message = if symbol.is_empty() {
+                    detail.to_owned()
+                } else {
+                    format!("{symbol} — {detail}")
+                };
                 report.add(
                     "documentation",
                     "warning",
                     f["code"].as_str().unwrap(),
                     f["path"].as_str().unwrap(),
                     f["line"].as_u64().unwrap(),
-                    &format!(
-                        "{} — {}",
-                        f["symbol"].as_str().unwrap(),
-                        f["detail"].as_str().unwrap()
-                    ),
+                    &message,
                 );
             }
         }
@@ -517,33 +524,93 @@ impl Compiler {
         paths: &[String],
         report: &mut Report,
     ) -> Result<()> {
+        let graph = self.graph.clone();
         for target in targets {
+            let compliance = format!("product/compliance/{target}.md");
+            let rows: BTreeSet<_> = graph
+                .checklists
+                .get(&compliance)
+                .into_iter()
+                .flat_map(|c| &c.rows)
+                .map(|i| graph.graph[*i].id.as_str())
+                .collect();
+            let duplicates = graph.duplicate_rule_ids.get(*target);
             for file in list_files_in(
                 self.ctx.app.as_ref(),
                 &format!("product/overrides/{target}"),
                 &mut self.budget,
             )? {
                 let dest = self.product_path(&file);
-                if !is_toml(&file) || !paths.is_empty() && !paths.iter().any(|p| under(&dest, p)) {
+                if !paths.is_empty() && !paths.iter().any(|p| under(&dest, p)) {
+                    continue;
+                }
+                let base = rel_below(&file, "product/overrides");
+                let folder = base.split('/').nth(1).unwrap_or_default();
+                if !file.ends_with(".toml")
+                    || !(is_content_dir(folder) || folder == CHECKLIST)
+                    || !self.ctx.stack.is_dir(&format!("{target}/{folder}"))?
+                {
+                    report.add(
+                        "override",
+                        "error",
+                        "invalid_override",
+                        &dest,
+                        1,
+                        "Use a TOML file under a registered stack folder",
+                    );
                     continue;
                 }
                 let local = match self.metadata(&file) {
                     Ok(local) => local,
-                    Err(HachiError::InvalidManifest(_)) => {
+                    Err(HachiError::InvalidManifest(_) | HachiError::Io { .. }) => {
                         report.add(
                             "override",
                             "error",
                             "invalid_override",
                             &dest,
                             1,
-                            "Correct malformed override TOML",
+                            "Provide a readable UTF-8 TOML override of at most 2 MiB",
                         );
                         continue;
                     }
                     Err(err) => return Err(err),
                 };
+                let id = local
+                    .get("metadata")
+                    .map(|m| field(m, "rule_id"))
+                    .unwrap_or_default();
+                if id.is_empty() {
+                    report.add(
+                        "override",
+                        "error",
+                        "missing_rule_id",
+                        &dest,
+                        1,
+                        "Every override requires a non-empty [metadata] rule_id",
+                    );
+                } else {
+                    if duplicates.is_some_and(|ids| ids.contains(id)) {
+                        report.add(
+                            "override",
+                            "error",
+                            "duplicate_rule_id",
+                            &dest,
+                            1,
+                            &format!("Duplicate rule_id {id} in {target}"),
+                        );
+                    }
+                    if !rows.contains(id) {
+                        report.add(
+                            "override",
+                            "error",
+                            "missing_compliance_row",
+                            &dest,
+                            1,
+                            &format!("No row for {id} in {compliance}"),
+                        );
+                    }
+                }
                 let meta = local.get("metadata").unwrap_or(&local);
-                let base = rel_below(&file, "product/overrides");
                 let section = field(meta, "section");
                 let reference = ["overrides", "base_rule", "stack_rule", "extends"]
                     .iter()

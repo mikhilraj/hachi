@@ -122,10 +122,8 @@ impl Traversal {
         for ((i, role, p), depth) in hits {
             let n = &arch.graph[i];
             // An override with a rule ID governs checks as well as defining a layout.
-            let local = rel_below(&n.path, "product/overrides");
-            let layout_rule = n.kind == Kind::Rule
-                && rel_below(local, &n.target).starts_with("folder-structures/");
-            for kind in std::iter::once(n.kind).chain(layout_rule.then_some(Kind::FolderStructure))
+            for kind in
+                std::iter::once(n.kind).chain(n.is_layout_rule().then_some(Kind::FolderStructure))
             {
                 let (kind, field) = match kind {
                     Kind::Target => ("target", "affected_targets"),
@@ -224,9 +222,9 @@ impl GraphCache {
         }
         // An explicit document can share its name with an ordinary file in paths.
         let mut seeds: BTreeSet<_> = paths.iter().map(|(path, _)| path.as_str()).collect();
-        if let Some(path) = rule {
+        if let Some(path) = rule.as_deref() {
             let idx = arch
-                .reference_path(&path)
+                .reference_path(path)
                 .and_then(|document| arch.document_at(document))
                 .filter(|&i| arch.graph[i].kind == Kind::Rule)
                 .ok_or_else(|| {
@@ -314,13 +312,16 @@ impl GraphCache {
                 ..Default::default()
             }
         } else {
-            ImpactFilter { ..*filter }
-        };
-        if let Err(e) = compile::trace::impact(&arch, root, &targets, &trace_filter, &mut out) {
-            if matches!(e, HachiError::Cancelled) {
-                return Err(e);
+            ImpactFilter {
+                rule: rule.as_deref(),
+                ..*filter
             }
-            out.push("warnings", json!(format!("Source trace incomplete: {e}")));
+        };
+        // Optional evidence cannot add warnings or change the dependency budget.
+        if let Err(HachiError::Cancelled) =
+            compile::trace::impact(&arch, root, &targets, &trace_filter, &mut out)
+        {
+            return Err(HachiError::Cancelled);
         }
         Ok(out.finish())
     }

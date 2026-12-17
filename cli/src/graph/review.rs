@@ -343,7 +343,7 @@ impl ArchGraph {
                 if let Relation::OwnsPath { root, layer } = &edge.weight().relation
                     && edge.weight().provenance == Derived
                     && root.len() >= layer_len
-                    && module_matches(root, path, false)
+                    && matches(root)
                 {
                     layer_len = root.len();
                     result.layer = Some(layer);

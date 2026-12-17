@@ -10,26 +10,92 @@ pub(super) struct Source<'a> {
     pub kind: &'static str,
 }
 
+// Git cannot match a pathspec inside a nested repository. Select the
+// enclosing repository in this index and narrow the path in its own index.
+fn git_pathspec<'a>(dir: &Dir, local: &'a str) -> Result<&'a str> {
+    let mut parent = dir.try_clone()?;
+    for (i, _) in local.match_indices('/') {
+        let name = local[..i].rsplit('/').next().unwrap();
+        let Some(child) = parent.open_dir(name)? else {
+            break;
+        };
+        if child.kind(".git")?.is_some() {
+            return Ok(&local[..i]);
+        }
+        parent = child;
+    }
+    Ok(local)
+}
+
 // Only use Git for selection. Files are still discovered and opened through
 // held repository handles, so a stale index cannot redirect a read.
 fn git_sources(root: &QueryRoot, roots: &BTreeSet<String>) -> Result<Option<BTreeSet<String>>> {
     if roots.is_empty() || !root.path().ancestors().any(|p| p.join(".git").exists()) {
         return Ok(None);
     }
-    let mut args = vec![
-        "--literal-pathspecs",
-        "ls-files",
-        "-z",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "--",
-    ];
-    args.extend(roots.iter().map(String::as_str));
-    let paths = crate::graph::diff::git(root.path(), &args, &BTreeSet::new())?;
-    Ok(Some(
-        paths.split_terminator('\0').map(str::to_owned).collect(),
-    ))
+    let mut selected = BTreeSet::new();
+    let mut pending = vec![String::new()];
+    let mut budget = ResponseBudget::new();
+    while let Some(prefix) = pending.pop() {
+        check_cancelled()?;
+        let Some(dir) = root.dir.walk(&path_components(&prefix))? else {
+            continue;
+        };
+        if !prefix.is_empty()
+            && !matches!(dir.kind(".git")?, Some(EntryKind::File | EntryKind::Dir))
+        {
+            continue; // uninitialized submodule
+        }
+        let mut specs = BTreeSet::new();
+        for raw in roots {
+            let base = raw.trim_end_matches('/');
+            if !prefix.is_empty() && under(&prefix, base) {
+                specs.insert(".");
+                break;
+            }
+            if prefix.is_empty() || under(base, &prefix) {
+                specs.insert(git_pathspec(&dir, rel_below(base, &prefix))?);
+            }
+        }
+        if specs.is_empty() {
+            continue;
+        }
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-files",
+            "-z",
+            "--stage",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ];
+        args.extend(specs);
+        let paths = crate::graph::diff::git(dir.path(), &args, &BTreeSet::new())?;
+        budget.charge(paths.len())?;
+        for entry in paths.split_terminator('\0') {
+            let (meta, name) = entry.split_once('\t').unwrap_or(("", entry));
+            let nested = meta.starts_with("160000 ") || name.ends_with('/');
+            let name = name.trim_end_matches('/');
+            let file = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            // Cached gitlinks have mode 160000. Git lists untracked
+            // repositories with a trailing slash and no stage metadata.
+            if nested
+                && !selected.contains(&file)
+                && path(&file).is_ok_and(|p| p == file)
+                && !file.split('/').any(|p| p == ".code-generation-config")
+                && path_components(&file).len() <= MAX_QUERY_DIRECTORY_DEPTH
+            {
+                pending.push(file.clone());
+            }
+            selected.insert(file);
+        }
+    }
+    Ok(Some(selected))
 }
 
 fn source_entry(file: &str, git: Option<&BTreeSet<String>>) -> bool {
@@ -76,13 +142,32 @@ impl Source<'_> {
         root: &QueryRoot,
         budget: &mut ResponseBudget,
         name: &str,
+        warnings: Option<&mut Vec<Value>>,
     ) -> Result<Vec<Value>> {
         let Some(lang) = symbols::language(&self.path) else {
             return Ok(vec![]);
         };
-        let text = root.read(&self.path)?;
+        let symbols = match root.read(&self.path).and_then(|text| {
+            if text.contains('\0') {
+                return Err(invalid("expected text without NUL"));
+            }
+            symbols::scan(&text, lang)
+        }) {
+            Ok(symbols) => symbols,
+            Err(HachiError::Cancelled) => return Err(HachiError::Cancelled),
+            Err(e) => {
+                if let Some(warnings) = warnings {
+                    let message = e.to_string();
+                    budget.charge(self.path.len() + message.len() + 64)?;
+                    warnings.push(
+                        json!({"code":"source_unavailable","source":self.path,"message":message}),
+                    );
+                }
+                return Ok(vec![]);
+            }
+        };
         let mut declarations = vec![];
-        for s in symbols::scan(&text, lang)? {
+        for s in symbols {
             if name.is_empty() || s.name == name {
                 budget.charge(self.path.len() + s.name.len() + s.kind.len() + 64)?;
                 declarations
@@ -97,16 +182,101 @@ pub(super) fn under(file: &str, base: &str) -> bool {
     file == base || file.strip_prefix(base).is_some_and(|s| s.starts_with('/'))
 }
 
+// Live module layouts refine registry ownership for audits and traces only.
+// Dependency provenance continues to come from the graph's literal roots.
+fn module_base(prefix: &str, module: &ModuleSummary) -> Option<String> {
+    if dir::component_problem(&module.name).is_some() {
+        return None;
+    }
+    Some(match module.target.as_str() {
+        "rust-backend" | "rust-sdk" | "desktop" => format!("{prefix}/crates/{}", module.name),
+        "react-web" if module.layers.iter().any(|l| l == "features") => {
+            format!("{prefix}/apps/{{app}}/src/features/{}", module.name)
+        }
+        "react-web" if module.layers.iter().any(|l| l == "entities") => {
+            format!("{prefix}/apps/{{app}}/src/entities/{}", module.name)
+        }
+        "react-web" => format!("{prefix}/apps/{}", module.name),
+        "swift-sdk" => format!(
+            "{prefix}/Sources/{{Project}}{}",
+            scaffold::pascal(&module.name)
+        ),
+        "swift-app" | "macos-app" => format!(
+            "{prefix}/Sources/{{Project}}Feature{}",
+            scaffold::pascal(&module.name)
+        ),
+        "wear-app" if prefix.contains("/build-logic/") => return None,
+        "wear-app" => format!("{prefix}/feature/{}", module.name),
+        "kotlin-app" if prefix != "android/feature" && prefix != "kotlin-app" => return None,
+        "kotlin-sdk" if prefix.contains("/build-logic/") => return None,
+        _ => format!("{prefix}/{}", module.name),
+    })
+}
+
+pub(super) fn separate_layer_dirs(module: &ModuleSummary) -> bool {
+    !matches!(
+        module.target.as_str(),
+        "swift-sdk" | "swift-app" | "macos-app" | "wear-app" | "kotlin-app"
+    ) && !(module.target == "react-web"
+        && module
+            .layers
+            .iter()
+            .any(|l| matches!(l.as_str(), "features" | "entities")))
+}
+
+// Module templates can have a live app or project name. Match one
+// component only, including when selecting an ancestor for a path audit.
+pub(super) fn module_matches(base: &str, path: &str, ancestors: bool) -> bool {
+    let mut parts = path.split('/');
+    let mut app_selected = false;
+    for part in base.trim_end_matches('/').split('/') {
+        let Some(actual) = parts.next() else {
+            // A slice is declared once across apps. A particular app does
+            // not have to contain every slice declared by its siblings.
+            return ancestors && !app_selected;
+        };
+        if part == "{app}" && !actual.is_empty() {
+            app_selected = true;
+            continue;
+        }
+        if let Some(suffix) = part.strip_prefix("{Project}")
+            && actual.len() > suffix.len()
+            && actual.ends_with(suffix)
+        {
+            continue;
+        }
+        if actual != part {
+            return false;
+        }
+    }
+    true
+}
+
 impl ArchGraph {
-    pub(super) fn module_paths(&self, m: &ModuleSummary) -> Vec<String> {
+    pub(super) fn module_paths<'a>(&self, m: &'a ModuleSummary) -> Vec<(String, Option<&'a str>)> {
         let mut roots = self
             .declared_roots(&m.target)
             .filter_map(|p| p.strip_suffix('/'))
             .peekable();
-        if roots.peek().is_none() {
-            return module_base(&m.target, m).into_iter().collect();
+        let fallback = roots.peek().is_none().then_some(m.target.as_str());
+        let mut paths = Vec::new();
+        for base in roots.chain(fallback).filter_map(|p| module_base(p, m)) {
+            if m.target == "swift-sdk" {
+                for layer in &m.layers {
+                    if dir::component_problem(layer).is_none() {
+                        paths.push((
+                            format!("{base}{}", scaffold::pascal(layer)),
+                            Some(layer.as_str()),
+                        ));
+                    }
+                }
+            } else {
+                let layer =
+                    (!separate_layer_dirs(m) && m.layers.len() == 1).then(|| m.layers[0].as_str());
+                paths.push((base, layer));
+            }
         }
-        roots.filter_map(|p| module_base(p, m)).collect()
+        paths
     }
 
     pub(super) fn inventory<'a>(
@@ -138,7 +308,7 @@ impl ArchGraph {
             }
             if (raw.ends_with('/') || !paths.is_empty()) && root.is_dir(&base)? {
                 files.extend(root.list_filtered(&base, budget, &include)?);
-            } else if !raw.ends_with('/') && root.open_file(&base)?.is_some() {
+            } else if !raw.ends_with('/') && review::checked_path(&root.dir, &base)?.1 {
                 files.insert(base);
             }
         }
@@ -149,9 +319,16 @@ impl ArchGraph {
             .iter()
             .filter(|m| targets.contains(m.target.as_str()))
         {
-            for base in self.module_paths(m) {
+            for (base, layer) in self.module_paths(m) {
+                if matches!(m.target.as_str(), "swift-app" | "macos-app" | "swift-sdk")
+                    && let Some((prefix, name)) = base.rsplit_once("/Sources/")
+                {
+                    let tests = format!("{prefix}/Tests/{name}Tests");
+                    budget.charge(tests.len())?;
+                    modules.push((tests, m, layer));
+                }
                 budget.charge(base.len())?;
-                modules.push((base, m));
+                modules.push((base, m, layer));
             }
         }
         let mut result = Vec::new();
@@ -173,17 +350,32 @@ impl ArchGraph {
             };
             let owner = self.ownership(&file, true).unwrap_or_default();
             for &target in owner.targets.keys().filter(|t| targets.contains(**t)) {
-                let module = modules
+                let location = modules
                     .iter()
-                    .filter(|(base, m)| m.target == target && module_matches(base, &file, false))
-                    .max_by_key(|(base, _)| base.len())
-                    .map(|(_, m)| *m);
+                    .filter(|(base, m, _)| m.target == target && module_matches(base, &file, false))
+                    .max_by_key(|(base, _, _)| base.len());
+                let module = location.map(|(_, m, _)| *m);
+                let layer = location
+                    .and_then(|(base, m, layer)| {
+                        if layer.is_some() {
+                            return *layer;
+                        }
+                        let local = rel_below(&file, base);
+                        let local = if target == "react-web" {
+                            local.strip_prefix("src/")?
+                        } else {
+                            local
+                        };
+                        let (part, _) = local.split_once('/')?;
+                        m.layers.iter().find(|l| *l == part).map(String::as_str)
+                    })
+                    .or(owner.layer);
                 budget.charge(file.len() + std::mem::size_of::<Source>())?;
                 result.push(Source {
                     path: file.clone(),
                     target,
                     module,
-                    layer: owner.layer,
+                    layer,
                     kind,
                 });
             }
@@ -234,14 +426,19 @@ pub(in crate::query::graph) fn impact(
             source
                 .module
                 .is_some_and(|m| !m.features.iter().any(|id| ids.contains(id)))
-        }) || rule.is_some_and(|i| !governs(&graph.graph[i], source.layer))
-        {
+        }) || rule.is_some_and(|i| {
+            !graph.rule_targets(i).any(|t| t == source.target)
+                || !governs(&graph.graph[i], source.layer)
+                || source
+                    .module
+                    .is_some_and(|m| !governs_module(&graph.graph[i], m))
+        }) {
             continue;
         }
         if !out.push_trace("traced_files", source.record()) {
             break;
         }
-        for symbol in source.symbols(&root, &mut budget, "")? {
+        for symbol in source.symbols(&root, &mut budget, "", None)? {
             if !out.push_trace("traced_symbols", symbol) {
                 break;
             }
@@ -251,11 +448,14 @@ pub(in crate::query::graph) fn impact(
 }
 
 fn governs(rule: &GraphNode, layer: Option<&str>) -> bool {
-    rule.target == ARBITER
-        || rule.layer.is_empty()
+    rule.layer.is_empty()
         || rule.layer.starts_with('_')
         || matches!(rule.layer.as_str(), "cross_cutting" | "cross-cutting")
         || layer.is_none_or(|l| l == rule.layer)
+}
+
+fn governs_module(rule: &GraphNode, module: &ModuleSummary) -> bool {
+    module.layers.is_empty() || module.layers.iter().any(|layer| governs(rule, Some(layer)))
 }
 
 impl Compiler {
@@ -276,8 +476,10 @@ impl Compiler {
         let selected_rule = if rule.is_empty() {
             None
         } else {
-            let by_path = graph
-                .reference_path(rule)
+            let by_path = relative(rule)
+                .ok()
+                .as_deref()
+                .and_then(|path| graph.reference_path(path))
                 .and_then(|p| graph.document_at(p))
                 .filter(|&i| graph.graph[i].kind == Kind::Rule);
             let mut matches = graph.graph.node_indices().filter(|&i| {
@@ -295,8 +497,10 @@ impl Compiler {
         if !contract.is_empty() && graph.contract_index(contract).is_none() {
             return Err(invalid("unknown or ambiguous contract"));
         }
-        let resolution = self.contracts(args, false)?;
-        let mut contracts = resolution["contracts"].as_array().unwrap().clone();
+        let mut resolution = self.contracts(args, false)?;
+        let mut warnings = std::mem::take(resolution["warnings"].as_array_mut().unwrap());
+        let prior_warnings = warnings.len();
+        let mut contracts = std::mem::take(resolution["contracts"].as_array_mut().unwrap());
         let bound = |c: &Value, t: &str| {
             c["bindings"]
                 .as_array()
@@ -313,7 +517,7 @@ impl Compiler {
         let mut paths = vec![];
         if let Some(raw) = args.get("path").and_then(Value::as_str) {
             let file = path(raw)?;
-            if self.repo.open_file(&file)?.is_none() && !self.repo.is_dir(&file)? {
+            if !review::checked_path(&self.repo.dir, &file)?.1 && !self.repo.is_dir(&file)? {
                 return Err(HachiError::NotFound(file));
             }
             paths.push(file);
@@ -326,6 +530,7 @@ impl Compiler {
                 targets.contains(m.target.as_str())
                     && (module.is_empty() || m.name == module)
                     && (feature.is_empty() || m.features.iter().any(|f| f == feature))
+                    && selected_rule.is_none_or(|id| governs_module(&graph.graph[id], m))
                     && refs.is_none_or(|ids| m.features.iter().any(|f| ids.contains(f)))
             })
             .collect();
@@ -342,13 +547,14 @@ impl Compiler {
         for source in graph.inventory(&self.repo, &targets, &paths, &mut self.budget)? {
             if (!module.is_empty()
                 || !feature.is_empty()
-                || refs.is_some() && source.module.is_some())
+                || (refs.is_some() || selected_rule.is_some()) && source.module.is_some())
                 && !source.belongs_to(&modules)
                 || selected_rule.is_some_and(|id| !governs(&graph.graph[id], source.layer))
             {
                 continue;
             }
-            let found = source.symbols(&self.repo, &mut self.budget, symbol)?;
+            let found =
+                source.symbols(&self.repo, &mut self.budget, symbol, Some(&mut warnings))?;
             if !symbol.is_empty() && found.is_empty() {
                 continue;
             }
@@ -369,7 +575,7 @@ impl Compiler {
             files.push(record);
         }
         if !paths.is_empty() {
-            if !symbol.is_empty() && files.is_empty() {
+            if !symbol.is_empty() && files.is_empty() && warnings.len() == prior_warnings {
                 return Err(invalid("symbol not found at path"));
             }
             targets = owners;
@@ -384,10 +590,24 @@ impl Compiler {
             let ids = graph
                 .document_at(c["path"].as_str().unwrap())
                 .and_then(|i| graph.declarations.features.get(&i));
-            targets.iter().any(|t| bound(c, t))
-                && (!contract.is_empty()
+            targets.iter().any(|t| {
+                if !bound(c, t) {
+                    return false;
+                }
+                if selected_rule.is_some() {
+                    return ids.is_none_or(|ids| {
+                        modules.iter().any(|m| {
+                            m.target == *t
+                                && m.features
+                                    .iter()
+                                    .any(|id| features.contains(id) && ids.contains(id))
+                        })
+                    });
+                }
+                !contract.is_empty()
                     || features.is_empty()
-                    || ids.is_none_or(|ids| features.iter().any(|f| ids.contains(*f))))
+                    || ids.is_none_or(|ids| features.iter().any(|f| ids.contains(*f)))
+            })
         });
         let consumers: BTreeSet<_> = contracts
             .iter()
@@ -401,10 +621,17 @@ impl Compiler {
                 && selected_rule.is_none_or(|r| r == i)
                 && graph.rule_targets(i).any(|t| {
                     targets.contains(t)
-                        && (paths.is_empty()
-                            || layers
+                        && if !paths.is_empty() {
+                            layers
                                 .iter()
-                                .any(|(owner, l)| *owner == t && governs(n, *l)))
+                                .any(|(owner, l)| *owner == t && governs(n, *l))
+                        } else if !module.is_empty() || !feature.is_empty() || refs.is_some() {
+                            modules
+                                .iter()
+                                .any(|m| m.target == t && governs_module(n, m))
+                        } else {
+                            true
+                        }
                 })
             {
                 let row = json!({"id":n.id,"path":n.path,"layer":n.layer});
@@ -415,7 +642,7 @@ impl Compiler {
         Ok(
             json!({"snapshot_id":graph.snapshot_id,"contract_fingerprint":graph.contract_fingerprint,
             "targets":targets,"modules":modules,"features":features,"contracts":contracts,"consumers":consumers,
-            "rules":rules,"files":files,"symbols":declarations,"tests":tests,"docs":docs,"warnings":resolution["warnings"]}),
+            "rules":rules,"files":files,"symbols":declarations,"tests":tests,"docs":docs,"warnings":warnings}),
         )
     }
 }

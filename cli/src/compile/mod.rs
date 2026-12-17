@@ -46,11 +46,25 @@ fn invalid(reason: &str) -> HachiError {
     HachiError::InvalidArgument(reason.into())
 }
 
+// Git's core.protectHFS treats these characters as ignorable in a name.
+fn hfs_ignorable(c: char) -> bool {
+    matches!(c,
+        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+    )
+}
+
 pub(crate) fn path(raw: &str) -> Result<String> {
     let path = relative(raw)?;
     if path.contains(char::is_control)
         || path.split('/').any(|part| {
-            let name = part.trim_end_matches(['.', ' ']);
+            let folded;
+            let name = if part.is_ascii() {
+                part
+            } else {
+                folded = part.replace(hfs_ignorable, "");
+                &folded
+            };
+            let name = name.trim_end_matches(['.', ' ']);
             name.eq_ignore_ascii_case(".git")
                 || name.split_once('~').is_some_and(|(stem, digits)| {
                     stem.eq_ignore_ascii_case("git")
@@ -408,7 +422,7 @@ impl GraphCache {
             "hachi_resolve_contract" | "hachi_finalize_product" => {
                 compiler.contracts(args, name == "hachi_finalize_product")
             }
-            "hachi_inspect_artifacts" | "hachi_docs" => compiler.docs(args),
+            "hachi_inspect_artifacts" | "hachi_docs" => compiler.docs(args, false),
             "hachi_scaffold" => compiler.scaffold(args),
             "hachi_render_artifact" => compiler.render(args),
             _ => unreachable!(),
@@ -423,6 +437,15 @@ mod tests {
     fn git_aliases_are_rejected_at_component_boundaries() {
         for name in [".git.", ".GiT . ", "GIT~1", "git~007", "GiT~21.. "] {
             assert!(path(&format!("src/{name}/file")).is_err());
+        }
+        for c in ('\u{200c}'..='\u{200f}')
+            .chain('\u{202a}'..='\u{202e}')
+            .chain('\u{206a}'..='\u{206f}')
+            .chain(['\u{feff}'])
+        {
+            for alias in [format!(".g{c}it"), format!("{c}.GIT"), format!(".git{c}. ")] {
+                assert!(path(&format!("{alias}/config")).is_err());
+            }
         }
         for name in ["git", ".github", "git~", "git~1a", "legit~1"] {
             assert!(path(&format!("src/{name}/file")).is_ok());
