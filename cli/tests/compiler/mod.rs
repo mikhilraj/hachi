@@ -2,6 +2,8 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 mod contracts;
+mod lts_contract;
+mod parity;
 mod render;
 mod scaffold;
 mod symbols;

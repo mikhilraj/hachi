@@ -173,7 +173,9 @@ impl Compiler {
                     }
                 }
             } else if explicit {
-                if symbols::language(&path).is_none() {
+                // TOML headers are opt-in. A repository scan must not propose
+                // documentation for every dependency or workspace manifest.
+                if symbols::language(&path).is_none() && !path.ends_with(".toml") {
                     return Err(invalid("unsupported source file"));
                 }
                 result.insert(path);
@@ -241,10 +243,13 @@ impl Compiler {
                 } else {
                     ownership.targets.keys().next().copied().unwrap_or(ARBITER)
                 };
-                let lang = symbols::language(&path).unwrap();
+                let lang = symbols::language(&path).unwrap_or("toml");
                 let scanned = self.existing(&path).and_then(|text| {
                     let text = text.ok_or_else(|| HachiError::NotFound(path.clone()))?;
-                    let declarations = symbols::scan(&text, lang)?;
+                    let declarations = match lang {
+                        "wgsl" | "toml" => vec![symbols::script_header(&path, &text)],
+                        _ => symbols::scan(&text, lang)?,
+                    };
                     Ok((text, declarations))
                 });
                 let (text, declarations) = match scanned {
@@ -416,6 +421,11 @@ fn verify_edits(
     edits: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
 ) -> Result<()> {
     let tokens = |text: &str| -> Result<String> {
+        if lang == "toml" {
+            // Only the leading block of full-line comments can be edited.
+            let end = symbols::toml_header_len(text);
+            return Ok(" ".repeat(end) + &text[end..]);
+        }
         if lang == "python" {
             symbols::mask(text, lang)
         } else {
@@ -873,6 +883,8 @@ impl<'a> Comment<'a> {
             }
             let body = if lang == "python" {
                 raw
+            } else if lang == "toml" {
+                trimmed.strip_prefix('#').unwrap_or(trimmed).trim_start()
             } else if block {
                 if decorated {
                     trimmed
@@ -1446,6 +1458,8 @@ impl<'a> Comment<'a> {
             return Ok(out);
         }
         let (open, prefix, close) = match raw.trim_start() {
+            _ if lang == "wgsl" => ("", "// ", ""),
+            _ if lang == "toml" => ("", "# ", ""),
             _ if s.kind == "file" && s.name.ends_with(".gradle.kts") => ("", "// ", ""),
             text if text.starts_with("///") => ("", "/// ", ""),
             text if text.starts_with("/**") => ("/**", " * ", " */"),

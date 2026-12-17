@@ -1487,6 +1487,37 @@ pub(super) fn template(
     {
         return Ok(body.to_owned());
     }
+    if mode == "skeleton" && !pattern.is_empty() && !field(meta, "swift_type").is_empty() {
+        // SDK templates declare their type. App templates can contain multiple
+        // declarations, so use only the one matching the primary filename.
+        let access = if visibility.is_empty() {
+            field(t, "access")
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+        } else {
+            visibility
+        };
+        for kind in ["struct", "enum", "final class", "protocol", "actor"] {
+            let declaration = field(t, "declaration");
+            let matches_body = declaration.is_empty()
+                && body.is_some_and(|source| {
+                    let prefix = format!("{kind} {name}");
+                    source.lines().any(|line| {
+                        let line = line.trim_start();
+                        line.strip_prefix("nonisolated ")
+                            .unwrap_or(line)
+                            .strip_prefix(&prefix)
+                            .is_some_and(|tail| tail.starts_with([':', ' ', '{']))
+                    })
+                });
+            if (declaration == kind || matches_body)
+                && matches!(access, "internal" | "public" | "package" | "private")
+            {
+                return Ok(format!("{access} {kind} {name} {{}}\n"));
+            }
+        }
+    }
     let kind = field(meta, "rust_type");
     if !kind.is_empty() {
         return rust(doc, mode, name, kind, visibility, values);

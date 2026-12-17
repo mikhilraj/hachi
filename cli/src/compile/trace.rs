@@ -190,6 +190,11 @@ fn module_base(prefix: &str, module: &ModuleSummary) -> Option<String> {
     }
     Some(match module.target.as_str() {
         "rust-backend" | "rust-sdk" | "desktop" => format!("{prefix}/crates/{}", module.name),
+        "python-worker" => format!("{prefix}/{0}/src/{0}", module.name),
+        "graphics" if prefix != "android/graphics" && !prefix.contains("/build-logic/") => {
+            format!("{prefix}/crates/{}", module.name)
+        }
+        "graphics" => return None,
         "react-web" if module.layers.iter().any(|l| l == "features") => {
             format!("{prefix}/apps/{{app}}/src/features/{}", module.name)
         }
@@ -320,6 +325,13 @@ impl ArchGraph {
             .filter(|m| targets.contains(m.target.as_str()))
         {
             for (base, layer) in self.module_paths(m) {
+                if m.target == "python-worker"
+                    && let Some((prefix, _)) = base.rsplit_once("/src/")
+                {
+                    let tests = format!("{prefix}/tests");
+                    budget.charge(tests.len())?;
+                    modules.push((tests, m, layer));
+                }
                 if matches!(m.target.as_str(), "swift-app" | "macos-app" | "swift-sdk")
                     && let Some((prefix, name)) = base.rsplit_once("/Sources/")
                 {

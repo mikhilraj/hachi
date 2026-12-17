@@ -134,8 +134,17 @@ impl Compiler {
             }
             let bases = self.graph.module_paths(m);
             let mut found = false;
-            for (base, _) in &bases {
-                if !selected(base) || !self.module_exists(base, paths)? {
+            let mut missing = Vec::new();
+            for (base, layer) in &bases {
+                if !selected(base) {
+                    continue;
+                }
+                if !self.module_exists(base, paths)? {
+                    if m.target == "swift-sdk"
+                        && let Some(layer) = layer
+                    {
+                        missing.push((base, layer));
+                    }
                     continue;
                 }
                 found = true;
@@ -163,7 +172,20 @@ impl Compiler {
                     }
                 }
             }
-            if !found && let Some((base, _)) = bases.iter().find(|(b, _)| selected(b)) {
+            // Each Swift SDK layer is a sibling SwiftPM target. One existing
+            // target must not hide a missing sibling.
+            if found {
+                for (base, layer) in missing {
+                    report.add(
+                        "structural",
+                        "error",
+                        "missing_layer",
+                        base,
+                        1,
+                        &format!("Missing {layer} layer for {}", m.name),
+                    );
+                }
+            } else if let Some((base, _)) = bases.iter().find(|(b, _)| selected(b)) {
                 report.add(
                     "structural",
                     "error",

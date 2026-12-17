@@ -35,6 +35,7 @@ pub(super) fn language(path: &str) -> Option<&'static str> {
         "rs" => "rust",
         "kt" | "kts" => "kotlin",
         "swift" => "swift",
+        "wgsl" => "wgsl",
         "py" | "pyi" => "python",
         "ts" | "tsx" => "typescript",
         "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => "c",
@@ -1346,19 +1347,39 @@ fn c_body_end(rest: &str) -> Option<usize> {
     Some(rest.len() - tail.len() + open + group_len(&tail[open..]).unwrap_or(tail.len() - open))
 }
 
+pub(super) fn toml_header_len(text: &str) -> usize {
+    text.split_inclusive('\n')
+        .take_while(|line| line.trim_start().starts_with('#'))
+        .map(str::len)
+        .sum()
+}
+
 pub(super) fn script_header(path: &str, text: &str) -> Symbol {
-    let start = text
-        .strip_prefix("#!")
-        .map_or(0, |_| text.find('\n').map_or(text.len(), |i| i + 1));
-    let end = start
-        + text[start..]
-            .split_inclusive('\n')
-            .take_while(|l| l.trim_start().starts_with("//") && !l.trim_start().starts_with("///"))
-            .map(str::len)
-            .sum::<usize>();
+    let (start, end) = if path.ends_with(".toml") {
+        (0, toml_header_len(text))
+    } else {
+        let start = text
+            .strip_prefix("#!")
+            .map_or(0, |_| text.find('\n').map_or(text.len(), |i| i + 1));
+        let end = start
+            + text[start..]
+                .split_inclusive('\n')
+                .take_while(|line| {
+                    let line = line.trim_start();
+                    line.starts_with("//") && !line.starts_with("///")
+                })
+                .map(str::len)
+                .sum::<usize>();
+        (start, end)
+    };
     Symbol {
         name: path.rsplit('/').next().unwrap_or(path).to_owned(),
-        kind: "file".into(),
+        kind: if path.ends_with(".wgsl") {
+            "wgsl-module"
+        } else {
+            "file"
+        }
+        .into(),
         annotations: vec![],
         parameters: vec![],
         return_type: None,
@@ -1419,6 +1440,15 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             line_start
         };
         while !code.is_empty() {
+            if lang == "swift"
+                && let Some(rest) = code
+                    .strip_prefix("package")
+                    .and_then(|s| s.strip_prefix(char::is_whitespace))
+            {
+                attr.get_or_insert(declaration_start);
+                code = rest.trim_start();
+                continue;
+            }
             if lang == "kotlin"
                 && let Some(m) = KOTLIN_MODIFIER.find(code)
             {

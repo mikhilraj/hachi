@@ -246,7 +246,14 @@ For large inventories, pass `nextCursor` back as `cursor` to get the next page. 
 
 ## Supported Targets
 
-**16 stack scopes** (`_cross_target` arbiter + 15 target platforms):
+The upcoming **1.0.0 LTS** release keeps the 1.x MCP workflow contract and consumer TOML
+schemas backward compatible. Changes to `hachi.agent/v1` are additive. The 1.0.x track
+receives security, correctness and compatibility fixes.
+
+All **16 stack scopes** support queries, graph tools, workflows, artifact previews, documentation,
+audit, trace and approved plan application. Scaffolding ranges from Cargo and Gradle wiring
+to source-only generation. Some targets need product templates for rendering. See the
+[capability matrix](STACK.md#target-capability-matrix) and [LTS policy](STACK.md#1x-long-term-support).
 
 | Group | Target | Generated Workspace | Scope |
 |---|---|---|---|

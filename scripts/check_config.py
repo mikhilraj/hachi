@@ -257,6 +257,7 @@ ROOT_NON_TARGET_DIRS = (CONFIG_DIR, PRODUCT_DIR, "stack", "_blueprints")
 # repo-scripts/ ships the repo-root scripts (check 9 compares each root copy with its stack copy).
 # cli/ holds the standalone hachi CLI and MCP server; skills/ holds reusable agent skills (S-67).
 STACK_NON_TARGET_DIRS = (
+    ".github",
     "_blueprints",
     "scripts",
     "templates",

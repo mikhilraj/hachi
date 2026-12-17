@@ -1,11 +1,75 @@
 # The reusable stack
 
-Stack version 0.10.0. It covers the sixteen generated target folders, the `_cross_target` rules they
+Stack version 1.0.0 LTS. It covers the fifteen platform folders, the `_cross_target` rules they
 share, the checker, the standalone `hachi` CLI and scoped MCP server (S-67), the reusable agent
 skill, the bootstrap templates and one checked example. An app pins a release in
 `.code-generation-config/hachi.toml` backed by a shared read-only local cache (or, in legacy mode,
 vendors this folder as a pinned `git subtree`; see "Distribution"), writes its own `config/` and
 `product/`, and edits nothing here.
+
+## 1.x long-term support
+
+The 1.0.x maintenance track receives security, correctness and compatibility fixes. New
+capabilities belong in compatible minor releases. A breaking change requires a new major
+version and migration notes. Pin a specific release and test upgrades against your product.
+
+- **MCP.** The 22 tools and four prompts keep their names, arguments and effects. The
+  `hachi.agent/v1` workflow envelope is additive only. Existing fields keep their types and
+  meanings. Clients should ignore unknown response fields and send only advertised arguments.
+  Calls without `guide` or a workflow token retain their unguided response. Tokens live for
+  the server session and must be refreshed after a stale snapshot or contract.
+- **Negotiation.** All tools return text on `2024-11-05` and `2025-03-26`. On `2025-06-18` and
+  `2025-11-25`, the four graph tools, nine compiler tools and two workflow tools also advertise
+  `outputSchema` and return matching `structuredContent` on success. The six original queries
+  and gate runner remain text-only. Progress requires a string or integer `_meta.progressToken`.
+  Form-capable clients on the newer revisions can use the elicitation schema. Other clients,
+  including URL-only clients, can read `next_questions`.
+- **Consumer files.** Existing `hachi.toml` pins, `config/project.toml` identities,
+  `product/product.toml` target and module declarations, and `product/contracts/*.toml`
+  bindings keep their meaning. New optional fields require no migration. Unknown fields
+  do not relax validation of known keys, paths, digests or ownership. Upgrades leave the
+  app's identity and product files in place.
+
+## Target capability matrix
+
+Each row is an active registry scope. **Yes** means the operation is available for that
+scope. Query includes context, rules and checklists. Graph includes task packs and impact.
+Workflow includes guided target sessions. Audit covers repository, target and path selection.
+Trace follows a contract across the repository, a target or a path. The longest declared
+root wins, including the extension inside the web workspace.
+
+| Scope | Query | Graph | Workflow | Scaffold | Render | Docs | Audit | Trace | Apply |
+|---|---|---|---|---|---|---|---|---|---|
+| `_cross_target` | Yes | Yes | Yes | Contracts crate | Overlay | Generic | Yes | Yes | Yes |
+| `rust-backend` | Yes | Yes | Yes | Cargo | Yes | Rust | Yes | Yes | Yes |
+| `rust-sdk` | Yes | Yes | Yes | Cargo | Yes | Rust | Yes | Yes | Yes |
+| `kotlin-sdk` | Yes | Yes | Yes | Gradle | Yes | Kotlin | Yes | Yes | Yes |
+| `kotlin-app` | Yes | Yes | Yes | Gradle | Yes | Kotlin | Yes | Yes | Yes |
+| `c-lib` | Yes | Yes | Yes | — | Overlay | C/C++ | Yes | Yes | Yes |
+| `python-worker` | Yes | Yes | Yes | — | Overlay | Python | Yes | Yes | Yes |
+| `react-web` | Yes | Yes | Yes | — | Yes | TypeScript | Yes | Yes | Yes |
+| `graphics` | Yes | Yes | Yes | — | Overlay | Rust, Kotlin, WGSL | Yes | Yes | Yes |
+| `swift-sdk` | Yes | Yes | Yes | Layer sources | Yes | Swift | Yes | Yes | Yes |
+| `swift-app` | Yes | Yes | Yes | Feature sources | Yes | Swift | Yes | Yes | Yes |
+| `browser-extension` | Yes | Yes | Yes | — | Yes | TypeScript | Yes | Yes | Yes |
+| `desktop` | Yes | Yes | Yes | — | Yes | Rust | Yes | Yes | Yes |
+| `macos-app` | Yes | Yes | Yes | Feature sources | Yes | Swift | Yes | Yes | Yes |
+| `watchos-app` | Yes | Yes | Yes | Watch UI sources | Yes | Swift | Yes | Yes | Yes |
+| `wear-app` | Yes | Yes | Yes | Feature sources | Yes | Kotlin | Yes | Yes | Yes |
+
+- **Scaffold** previews Cargo workspace and module registration or Android Gradle wiring
+  where indicated. The Swift SDK uses one source target per declared layer. Apple apps and
+  Wear OS seed presentation files only. The watch uses its shared UI target. Package, Xcode
+  and Wear OS build registration remain with the app. A dash means no built-in module generator.
+- **Render** supports `skeleton`, `stub` and `complete` for compatible templates. Some shipped
+  specifications describe an artifact without supplying renderable code. **Overlay** means
+  supply a literal template under `product/overrides/<target>/code-structures/`. Unresolved
+  substitutions appear as questions.
+- **Docs** covers inspection, schema lookup, audit and repair previews. Without an element
+  schema the tool uses generic comment checks. WGSL uses its module header. Explicit TOML
+  paths use leading `#` comments and are excluded from automatic source scans.
+- **Apply** validates a change plan by default. Writing requires `approve=true` and matching
+  file and repository preconditions. A successful preview does not certify a platform build.
 
 ## Layout
 
@@ -334,7 +398,7 @@ cargo install --git https://github.com/mikhilraj/hachi.git --locked hachi
 ```sh
 git init
 git commit --allow-empty -m "chore: start the app repository"
-hachi init --version v0.10.0
+hachi init --version v1.0.0
 ```
 
 No `git subtree` and no copied `scripts/` files are required; only `.code-generation-config/hachi.toml`,
@@ -447,7 +511,7 @@ Each consumer repo commits `.code-generation-config/hachi.toml`:
 ```toml
 [hachi]
 repo = "https://github.com/mikhilraj/hachi.git"
-version = "v0.10.0"
+version = "v1.0.0"
 sha256 = "<optional 64-hex deterministic tree digest>"
 ```
 
@@ -793,3 +857,48 @@ trees migrating from 0.9.0 must update their `Justfile` / `sdk/xtask` Kotlin FFI
 `android/sdk/shared/ffi/infrastructure/`, rename the three flat shared modules in Gradle/SwiftPM,
 introduce `CoreFailure` in `shared:core:application` / `SharedCoreApplication`, and (in legacy
 subtree mode) recopy `repo-scripts/{check_boundaries,check_module_files,rename}.sh` into `scripts/`.
+
+## Upgrading from 0.10.0
+
+v0.10.1 hardens pin verification, cache access and gate execution. Rule lists support search
+and pagination, and checklists support filtering. Check any local rule overrides against the
+updated platform rules. Keep the kernel identifiers in the contract inventory aligned with
+the Kotlin kernel and the vocabulary file list.
+
+## Upgrading from 0.10.1
+
+v0.11.0 adds architecture snapshots, MCP resources and the task pack, file check, diff review
+and impact tools. Fetch the pinned stack before opening a session and pass an absolute
+`repo_dir` to graph tools. Existing query calls continue to use `repo_path`.
+
+## Upgrading from 0.11.0
+
+v0.12.0 introduces the four prompts and `hachi.agent/v1` workflows. To opt in, start a
+workflow and keep its token in the same session. Existing unguided calls need no changes.
+
+## Upgrading from 0.12.0
+
+v0.13.0 adds contract resolution, artifact inspection, product finalization, scaffolding,
+rendering and documentation tools. Review the proposed operations and resolve open questions
+before using generated files. Check module ownership and feature membership in the product
+manifest and contracts.
+
+## Upgrading from 0.13.0
+
+v0.14.0 adds audit, stack-upgrade planning, trace and change-plan application. Apply defaults
+to a dry run. Pass the complete plan and explicit approval to write. Progress notifications
+and form elicitation are optional. Clients can continue to consume the final response alone.
+
+## Upgrading from 0.14.0
+
+v1.0.0 LTS preserves existing pins, product files, MCP tools and prompts. No schema conversion
+is required. Check the target capability matrix before generating Apple or Wear OS sources.
+Audits now include WGSL module headers and recognize the Python worker's nested package layout.
+Release archives include the CLI for macOS and Linux on Arm64 and x86-64. Verify the selected
+archive against the release's `SHA256SUMS` before installing.
+
+## Upgrading from 1.0.0
+
+Stay on the 1.0.x maintenance track for security and correctness fixes. Pin the chosen patch,
+rerun the configuration checks and review any target-specific findings. Existing 1.x clients
+can ignore additional optional response fields.

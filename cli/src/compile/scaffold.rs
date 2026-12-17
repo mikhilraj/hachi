@@ -1248,6 +1248,20 @@ struct LayerFiles {
     artifacts: Vec<(String, String)>,
 }
 
+fn swift_target(target: &str) -> bool {
+    matches!(
+        target,
+        "swift-sdk" | "swift-app" | "macos-app" | "watchos-app"
+    )
+}
+
+fn default_layer(target: &str) -> &'static str {
+    match target {
+        "kotlin-app" | "wear-app" | "swift-app" | "macos-app" | "watchos-app" => "presentation",
+        _ => "domain",
+    }
+}
+
 impl Compiler {
     fn layer_files(
         &mut self,
@@ -1259,8 +1273,19 @@ impl Compiler {
         has_lock: bool,
     ) -> Result<Option<LayerFiles>> {
         let (kind, name, feature) = (arg(args, "kind"), arg(args, "name"), arg(args, "feature"));
-        let kotlin = android.is_some();
-        let (folder, code) = self.layout(target, layer)?;
+        let kotlin = android.is_some() || target == "wear-app";
+        let swift = swift_target(target);
+        let Some((folder, code)) = self.layout(target, layer) else {
+            if kind != "repo" {
+                return Err(invalid("no matching folder and code template for layer"));
+            }
+            self.plan.issue(
+                "missing_layout",
+                &format!("{target}/folder-structures"),
+                &format!("Choose a template and output path for {target} {module}/{layer}"),
+            );
+            return Ok(None);
+        };
         let layout = self.metadata(&folder)?;
         let template = self.metadata(&code)?;
         let mut sources = vec![folder, code.clone(), REGISTRY.into(), PRODUCT.into()];
@@ -1272,12 +1297,16 @@ impl Compiler {
             .ok_or_else(|| invalid("missing layout paths"))?;
         let pattern = field(
             paths,
-            if target == "kotlin-app" {
-                "feature_path"
-            } else {
-                "app_path"
+            match target {
+                "kotlin-app" | "wear-app" | "swift-app" | "macos-app" => "feature_path",
+                "swift-sdk" => "sources_path",
+                "watchos-app" => "ui_path",
+                _ => "app_path",
             },
         );
+        if pattern.is_empty() {
+            return Err(invalid("missing layer source path"));
+        }
         let artifact = if matches!(kind, "artifact" | "feature") {
             name
         } else {
@@ -1289,7 +1318,35 @@ impl Compiler {
             artifact,
             if kind == "feature" { name } else { feature },
         );
-        if let Some(app) = android {
+        if swift || target == "wear-app" {
+            let config = self.optional_metadata(PROJECT)?;
+            let project = config.as_ref().and_then(|v| v.get("project"));
+            sources.push(PROJECT.into());
+            if swift {
+                let project = project.map_or("", |p| field(p, "name"));
+                if !valid_name(project, target, false) {
+                    self.plan.question("project", PROJECT, "project.name");
+                    return Ok(None);
+                }
+                slots.insert("Project".into(), json!(pascal(project)));
+                slots.insert(
+                    "swift_module_prefix".into(),
+                    json!(format!("{}Sdk", pascal(project))),
+                );
+                slots.insert("Feature".into(), json!(pascal(module)));
+            } else {
+                let package = project.map_or("", |p| field(p, "kotlin_base_package"));
+                if !package.split('.').all(|part| identifier(part, true)) {
+                    self.plan
+                        .question("project", PROJECT, "project.kotlin_base_package");
+                    return Ok(None);
+                }
+                slots.insert(
+                    "project_package_path".into(),
+                    json!(package.replace('.', "/")),
+                );
+            }
+        } else if let Some(app) = android {
             sources.extend([PROJECT.into(), app.source.into()]);
             slots.insert(
                 "project_package_path".into(),
@@ -1300,6 +1357,14 @@ impl Compiler {
         }
         let mut missing = BTreeSet::new();
         let dir = render::substitute(pattern, &slots, &mut missing)?;
+        if (swift || target == "wear-app")
+            && !self
+                .roots(target)
+                .iter()
+                .any(|root| trace::under(&dir, root))
+        {
+            return Err(invalid("source path outside selected target"));
+        }
         let files = layout
             .get("files")
             .ok_or_else(|| invalid("missing layout files"))?;
@@ -1323,8 +1388,15 @@ impl Compiler {
                 }
                 return Ok(None);
             }
+            let extension = if kotlin {
+                ".kt"
+            } else if swift {
+                ".swift"
+            } else {
+                ".rs"
+            };
             let stem = file
-                .strip_suffix(if kotlin { ".kt" } else { ".rs" })
+                .strip_suffix(extension)
                 .ok_or_else(|| invalid("invalid artifact extension in layout"))?;
             if dir::component_problem(&file).is_some() || !identifier(stem, kotlin) {
                 return Err(invalid("invalid artifact identifier in layout"));
@@ -1415,11 +1487,7 @@ impl Compiler {
                 );
                 return vec![];
             }
-            let layer = if target == "kotlin-app" {
-                "presentation"
-            } else {
-                "domain"
-            };
+            let layer = default_layer(target);
             return vec![(name.to_owned(), vec![layer.into()])];
         }
         modules
@@ -1700,11 +1768,13 @@ impl Compiler {
         Ok(true)
     }
 
-    fn layout(&self, target: &str, layer: &str) -> Result<(String, String)> {
+    fn layout(&self, target: &str, layer: &str) -> Option<(String, String)> {
         let prefix = format!("{target}/folder-structures/{layer}/");
         let category = match (target, layer) {
-            ("kotlin-app", _) => "screens",
-            ("kotlin-sdk", "domain") => "specifications",
+            ("kotlin-app" | "wear-app", _) => "screens",
+            ("swift-app" | "macos-app", "presentation") => "ui_models",
+            ("watchos-app", "presentation") => "viewmodels",
+            ("kotlin-sdk" | "swift-sdk", "domain") => "specifications",
             (_, "domain") => "entities",
             (_, "application") => "dtos",
             ("rust-sdk", "presentation") => "callbacks",
@@ -1713,15 +1783,13 @@ impl Compiler {
             (_, "api") => "models",
             _ => "requests",
         };
-        let lang = if target.starts_with("kotlin") {
-            "kotlin"
-        } else {
-            "rust"
-        };
-        let section = if target == "kotlin-app" {
-            "features"
-        } else {
-            "modules"
+        let templates = match target {
+            "kotlin-app" | "wear-app" => "kotlin/features/_template",
+            "kotlin-sdk" => "kotlin/modules/_template",
+            "swift-sdk" => "swift/modules/_template",
+            "swift-app" | "macos-app" => "swift/features/_template",
+            "watchos-app" => "swift/presentation/_template",
+            _ => "rust/modules/_template",
         };
         let mut candidates = vec![];
         for n in self
@@ -1734,7 +1802,12 @@ impl Compiler {
             let Some(rel) = folder.strip_prefix(&prefix) else {
                 continue;
             };
-            let code = format!("{target}/code-structures/{lang}/{section}/_template/{layer}/{rel}");
+            let base = format!("{target}/code-structures/{templates}");
+            let code = if target == "watchos-app" && layer == "presentation" {
+                format!("{base}/{rel}")
+            } else {
+                format!("{base}/{layer}/{rel}")
+            };
             let over = format!("product/overrides/{code}");
             let code = if self.graph.document_at(&over).is_some() {
                 over
@@ -1749,7 +1822,6 @@ impl Compiler {
             .into_iter()
             .min()
             .map(|(_, _, folder, code)| (folder, code))
-            .ok_or_else(|| invalid("no matching folder and code template for layer"))
     }
 
     pub(super) fn scaffold(mut self, args: &Args) -> Result<Value> {
@@ -2009,10 +2081,16 @@ impl Compiler {
                         else {
                             continue;
                         };
+                        if swift_target(&t) {
+                            for (file, body) in artifacts {
+                                self.seed(&format!("{prefix}{dir}/{file}"), &t, body, &sources)?;
+                            }
+                            continue;
+                        }
                         let (project, tail) = dir
                             .split_once("/src/")
                             .ok_or_else(|| invalid("missing source directory"))?;
-                        if let Some(app) = &android {
+                        if kotlin || t == "wear-app" {
                             let namespace = tail
                                 .split_once("/kotlin/")
                                 .ok_or_else(|| invalid("missing Kotlin package"))?
@@ -2021,31 +2099,33 @@ impl Compiler {
                             if !namespace.split('.').all(|part| identifier(part, true)) {
                                 return Err(invalid("invalid Kotlin package"));
                             }
-                            let gradle_path = project
-                                .strip_prefix("android")
-                                .filter(|s| s.starts_with('/'))
-                                .ok_or_else(|| invalid("invalid Android root"))?
-                                .replace('/', ":");
-                            let Some(ids) =
-                                app.plugins(&gradle_path, &project_kind, &mut self.plan)
-                            else {
-                                continue;
-                            };
-                            let mut build = String::from("plugins {\n");
-                            for id in ids {
-                                if t != "kotlin-sdk" || !id.ends_with(".sdk.resolve") {
-                                    build.push_str(&format!("    id(\"{id}\")\n"));
+                            if let Some(app) = &android {
+                                let gradle_path = project
+                                    .strip_prefix("android")
+                                    .filter(|s| s.starts_with('/'))
+                                    .ok_or_else(|| invalid("invalid Android root"))?
+                                    .replace('/', ":");
+                                let Some(ids) =
+                                    app.plugins(&gradle_path, &project_kind, &mut self.plan)
+                                else {
+                                    continue;
+                                };
+                                let mut build = String::from("plugins {\n");
+                                for id in ids {
+                                    if t != "kotlin-sdk" || !id.ends_with(".sdk.resolve") {
+                                        build.push_str(&format!("    id(\"{id}\")\n"));
+                                    }
+                                    plugins.insert(id, t.clone());
                                 }
-                                plugins.insert(id, t.clone());
+                                build.push_str("}\n");
+                                settings.insert(gradle_path);
+                                self.seed(
+                                    &format!("{prefix}{project}/build.gradle.kts"),
+                                    &t,
+                                    build,
+                                    &sources,
+                                )?;
                             }
-                            build.push_str("}\n");
-                            settings.insert(gradle_path);
-                            self.seed(
-                                &format!("{prefix}{project}/build.gradle.kts"),
-                                &t,
-                                build,
-                                &sources,
-                            )?;
                             for (file, body) in artifacts {
                                 self.seed(
                                     &format!("{prefix}{dir}/{file}"),
