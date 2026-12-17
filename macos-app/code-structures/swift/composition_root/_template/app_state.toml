@@ -73,6 +73,8 @@ public final class AppState {
     private(set) var connectivity: ConnectivityState = .online
     /// Retains a notification destination until the shell can display it.
     private(set) var pendingNotification: AppRoute?
+    /// Changes the list identity when a notification targets the mounted desk.
+    private(set) var loansRefresh = 0
     /// Keeps a panel request until a window accepts it.
     private(set) var pendingPanel: AppPanel?
     /// Brings the main window forward through the installed scene action.
@@ -87,6 +89,7 @@ public final class AppState {
     var showMenuBarExtra: Bool {
         get { preferences.showMenuBarExtra }
         set {
+            guard let preferencesRepository else { return }
             applyPreferences(preferencesRepository.update { $0.with(showMenuBarExtra: newValue) })
         }
     }
@@ -105,7 +108,7 @@ public final class AppState {
     /// Tracks the pending notification authorization request.
     @ObservationIgnored private var authorizationTask: Task<Void, Never>?
     /// Reads and commits the window’s interface preferences.
-    @ObservationIgnored private var preferencesRepository: PreferencesRepository
+    @ObservationIgnored private var preferencesRepository: PreferencesRepository?
     /// Records typed events and their permitted fields.
     @ObservationIgnored private var logger: Logger
     /// Opens the configured destination for a required update.
@@ -139,10 +142,13 @@ public final class AppState {
         updateURL: URL? = AppInfo.updateURL,
     ) {
         let logger = logger ?? AppDependencies.preStartLogger()
-        let preferencesRepository = preferencesRepository ??
-            UserDefaultsPreferencesRepository(logger: logger)
-        self.preferencesRepository = preferencesRepository
-        self.preferences = preferencesRepository.value
+        // Even a failed fixture launch must never open the production store.
+        let store: PreferencesRepository? =
+            arguments?.fixture == nil
+            ? preferencesRepository ?? UserDefaultsPreferencesRepository(logger: logger)
+            : nil
+        self.preferencesRepository = store
+        self.preferences = store?.value ?? .defaults
         self.capability = .initial
         self.logger = logger
         self.sdkVersion = sdkVersion
@@ -247,7 +253,7 @@ public final class AppState {
     /// Subscribes before reading the snapshot, including when launch installs a new repository.
     private func startObservingPreferences() {
         preferenceTask?.cancel()
-        let repository = preferencesRepository
+        guard let repository = preferencesRepository else { return }
         let changes = repository.changes
         applyPreferences(repository.value)
         preferenceTask = Task { [weak self] in
@@ -400,6 +406,9 @@ public final class AppState {
     func consumePendingNotification() {
         guard isReady, let route = pendingNotification else { return }
         pendingNotification = nil
+        if route.available == .loans(.list), self.route == .loans(.list) {
+            loansRefresh += 1
+        }
         open(route)
     }
 
@@ -414,6 +423,7 @@ public final class AppState {
     func completeFirstRun() {
         guard gate == .firstRun, let request = dependencies?.requestNotificationAuthorization
         else { return }
+        guard let preferencesRepository else { return }
         applyPreferences(preferencesRepository.update { $0.with(firstRun: false) })
         authorizationTask?.cancel()
         authorizationTask = Task { [logger] in
@@ -453,12 +463,14 @@ public final class AppState {
 
     /// Resets preferences on explicit request outside an isolated fixture launch.
     private func apply(_ arguments: LaunchArguments) {
-        guard arguments.resetsPreferences, arguments.fixture == nil else { return }
+        guard arguments.resetsPreferences, let preferencesRepository else { return }
         applyPreferences(preferencesRepository.update { _ in .defaults })
     }
 
     /// Selects a route, saves its payload-free token and logs the navigation.
     func open(_ route: AppRoute) {
+        guard let preferencesRepository else { return }
+        let route = route.available
         hasRestoredRoute = true
         self.route = route
         let lastRoute = route.storageValue
@@ -729,7 +741,7 @@ name = "acceptDeviceControlConsent"
 visibility = "internal"
 signature = "func acceptDeviceControlConsent()"
 returns = "Void"
-notes = "Continue and Open Settings on the device-control consent call it: it records the consent for this launch, rebuilds the snapshot at once from the states the SDK already reported, so an earlier denial names its pane and an earlier grant opens the gate even when the probe has no answer, and then re-reads the permission, so the first permission read follows consent."
+notes = "Only Continue on the device-control sheet calls it: it records the consent for this launch, rebuilds the snapshot at once from the states the SDK already reported, so an earlier denial names its pane and an earlier grant opens the gate even when the probe has no answer, and then re-reads the permission, so the first permission read follows consent."
 
 [[methods.common]]
 name = "refreshDeviceControlPermission"
@@ -819,7 +831,7 @@ window closes.
 """
 
 [imports]
-ordering = "alphabetical; Foundation, Observation and UserNotifications, then the first-party modules and the SDK"
+ordering = "Sort regular imports alphabetically after substitution, followed by sorted @testable imports."
 notes = """
 `AppState` imports `Observation` for `@Observable` and `@ObservationIgnored` (because SwiftUI is
 forbidden here) and the SDK for `SdkState`, not for a surface. It never imports SwiftUI or AppKit:
@@ -842,7 +854,7 @@ use_comment_structure = true
 elements = ["file", "class", "enum", "method", "property", "case"]
 role = "app_state"
 sections = [
-    "Purpose (minimum 60 words)",
+    "Purpose (minimum 40 words)",
     "Gates (the gate cases and the resolve order)",
     "Window State (the route, the window id and the restoration rule)",
     "Capability Snapshot (the three inputs and who replaces it)",
@@ -913,7 +925,10 @@ The second is a notification route that opens a second window. Both are review f
 output_example = """
 //
 // # AppState.swift
-// Coordinates startup, the active route and requests waiting for a ready window.
+// Coordinates startup, the active route and requests waiting for a ready window. A single
+// observable state connects the delegate to every scene. The main window consumes queued work
+// only after the gate opens, while the separate Settings scene uses its own destination and close
+// action.
 //
 // ## Provides
 // - `AppState`: the gate, route, preferences, capability snapshot and pending notification
@@ -921,9 +936,8 @@ output_example = """
 // ## Related Files
 // - `AppDependencies.swift`: the graph it receives
 // - `RootScene.swift`: the scene that reads the gate
-// - `NotificationRouting.swift`: the ids-only route it consumes
 //
-// ## Architecture Layer: Composition root
+// ## Architecture Layer: Composition Root
 // ## Bounded Context: app shell
 // ## Swift Package: {Project}AppShell
 // ## Team: AI Developer
@@ -934,6 +948,7 @@ output_example = """
 //
 // ## Window State
 // The one window is `AppWindowID.main`; the route is persisted and restored once when ready.
+// The main window retains the current selection while Settings is open.
 //
 // ## Capability Snapshot
 // The app target's build-enabled set, the SDK's capability set, the permission state merged from
@@ -955,12 +970,12 @@ output_example = """
 //
 
 import Foundation
-import Observation
-import UserNotifications
 import {Project}CoreCommon
 import {Project}CorePreferences
 import {Project}CoreUI
 import {Project}Sdk
+import Observation
+import UserNotifications
 
 /// The app's one observable state.
 ///
@@ -1109,6 +1124,16 @@ public final class AppState {
     /// Domain_expert: macOS Platform Lead
     /// Related_tickets: N/A
     private(set) var pendingNotification: AppRoute?
+    /// Changes the list identity when a notification targets the mounted desk.
+    /// Created_on: 5th-Nov-2026
+    /// Created_by: Rusty
+    /// Updated_on: 11th-Dec-2026
+    /// Updated_by: Rusty
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: macOS Platform Lead
+    /// Related_tickets: N/A
+    private(set) var loansRefresh = 0
     /// Keeps a panel request until a window accepts it for the main window and its commands.
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1147,6 +1172,7 @@ public final class AppState {
     var showMenuBarExtra: Bool {
         get { preferences.showMenuBarExtra }
         set {
+            guard let preferencesRepository else { return }
             applyPreferences(preferencesRepository.update { $0.with(showMenuBarExtra: newValue) })
         }
     }
@@ -1174,7 +1200,7 @@ public final class AppState {
     /// Tracks the pending notification authorization request.
     @ObservationIgnored private var authorizationTask: Task<Void, Never>?
     /// Reads and commits the window’s interface preferences.
-    @ObservationIgnored private var preferencesRepository: PreferencesRepository
+    @ObservationIgnored private var preferencesRepository: PreferencesRepository?
     /// Records typed events and their permitted fields.
     @ObservationIgnored private var logger: Logger
     /// Opens the configured destination for a required update when one is available.
@@ -1210,17 +1236,23 @@ public final class AppState {
     /// Starts the shell with preferences and logging before the graph is available.
     ///
     /// Purpose: Bind the initial services and launch arguments before the window begins observing
-    /// changes to the active gate.
+    /// changes to the active gate. Create the observable state before starting the SDK. A
+    /// requested fixture waits for its isolated repository, including when the request is
+    /// malformed. A failed start can therefore leave the menu visible without granting it access
+    /// to the user's preferences.
     ///
     /// Parameters: `preferencesRepository: PreferencesRepository? = nil`, `logger: Logger? =
     /// nil`, `arguments: LaunchArguments? = nil`, `sdkVersion: String? = nil`, `updateURL: URL? =
     /// AppInfo.updateURL`.
     ///
-    /// Returns: `AppState`.
+    /// Returns: An instance of `AppState` initialized with the configuration supplied at this
+    /// call site.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1238,10 +1270,13 @@ public final class AppState {
         updateURL: URL? = AppInfo.updateURL,
     ) {
         let logger = logger ?? AppDependencies.preStartLogger()
-        let preferencesRepository = preferencesRepository ??
-            UserDefaultsPreferencesRepository(logger: logger)
-        self.preferencesRepository = preferencesRepository
-        self.preferences = preferencesRepository.value
+        // Even a failed fixture launch must never open the production store.
+        let store: PreferencesRepository? =
+            arguments?.fixture == nil
+            ? preferencesRepository ?? UserDefaultsPreferencesRepository(logger: logger)
+            : nil
+        self.preferencesRepository = store
+        self.preferences = store?.value ?? .defaults
         self.capability = .initial
         self.logger = logger
         self.sdkVersion = sdkVersion
@@ -1253,16 +1288,22 @@ public final class AppState {
     /// Starts the shell with a ready dependency graph.
     ///
     /// Purpose: Bind the initial services and launch arguments before the window begins observing
-    /// changes to the active gate.
+    /// changes to the active gate. Tests and previews supply the complete graph at construction
+    /// time. They exercise the same lifecycle and preference subscriptions as an attached live
+    /// graph while controlling which state the service reports first and which permissions the
+    /// build can offer.
     ///
     /// Parameters: `dependencies: AppDependencies`, `arguments: LaunchArguments? = nil`,
     /// `sdkVersion: String? = nil`, `updateURL: URL? = AppInfo.updateURL`.
     ///
-    /// Returns: `AppState`.
+    /// Returns: An instance of `AppState` initialized with the configuration supplied at this
+    /// call site.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1300,20 +1341,29 @@ public final class AppState {
     ///
     /// Purpose: Attaches the graph after SDK initialisation succeeds, with the SDK's capability
     /// set, the permission state derived from every report recorded so far and the consent.
+    /// Replace the startup repository and logger with the graph’s services before observing
+    /// further changes. Refresh the capability snapshot from the actual build and SDK so a window
+    /// cannot base its controls on outdated launch assumptions.
     ///
-    /// Parameters: `dependencies: AppDependencies`.
+    /// Parameters: `dependencies: AppDependencies`. The caller supplies this value when invoking
+    /// the operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Install the repository and logger, rebuild the permission snapshot and start
+    /// observation. The new subscriptions take ownership of subsequent state changes.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1349,20 +1399,29 @@ public final class AppState {
     ///
     /// Purpose: Resolves a launch failure without a dependency graph: an SDK refusal goes through
     /// the gate resolver, so an incompatible core or a required update renders its blocking gate.
+    /// A failure without an SDK code still has to survive subsequent preference changes. Keeping
+    /// that distinction in the lifecycle input prevents a later menu action from turning a failed
+    /// start back into an indefinite loading state.
     ///
-    /// Parameters: `_ error: SdkError?`.
+    /// Parameters: `_ error: SdkError?`. The caller supplies this value when invoking the
+    /// operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Log a safe failure event and retain the typed refusal when present. Recompute
+    /// the gate so the window displays the appropriate recovery instructions.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1386,21 +1445,30 @@ public final class AppState {
     /// restores the saved route once.
     ///
     /// Purpose: Resolves the gate from the SDK state and the latest connectivity; the first ready
-    /// gate restores the saved route once.
+    /// gate restores the saved route once. A restored route is eligible only on the first
+    /// transition to readiness. Applying later connectivity or preference updates must leave the
+    /// person’s current selection untouched, even when the initial destination remains in
+    /// storage.
     ///
-    /// Parameters: `_ sdkState: SdkState?`, `connectivity: ConnectivityState? = nil`.
+    /// Parameters: `_ sdkState: SdkState?`, `connectivity: ConnectivityState? = nil`. The caller
+    /// supplies these values when invoking the operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Update the lifecycle input and any reported connectivity change. Resolve the
+    /// visible gate and restore the saved route only on the first ready transition.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1445,7 +1513,7 @@ public final class AppState {
     /// The task follows the shell lifetime and reads the latest committed value on each change.
     private func startObservingPreferences() {
         preferenceTask?.cancel()
-        let repository = preferencesRepository
+        guard let repository = preferencesRepository else { return }
         let changes = repository.changes
         applyPreferences(repository.value)
         preferenceTask = Task { [weak self] in
@@ -1470,19 +1538,25 @@ public final class AppState {
     /// none, and rebuilds the capability snapshot from all of them, so one permission's grant
     /// never clears another's denial.
     ///
-    /// Parameters: `_ event: AppEvent`.
+    /// Parameters: `_ event: AppEvent`. The caller supplies this value when invoking the
+    /// operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Inspect the reported event. Reevaluate the gate for a connectivity change or
+    /// update the permission records and rebuild the capability snapshot for a permission change.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1570,19 +1644,24 @@ public final class AppState {
     /// earlier denial names its pane and an earlier grant opens the gate, then reads the
     /// permission the SDK reports, so the Settings row follows their choice.
     ///
-    /// Parameters: None.
+    /// Parameters: This operation takes no arguments from the caller.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Remember the explicit choice for this launch, combine it with the last reported
+    /// permission values and then request an updated reading from the configured probe.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1608,19 +1687,24 @@ public final class AppState {
     /// becomes active, such as on the return from System Settings. A newer report or SDK event
     /// wins over an older answer, and an empty answer keeps the snapshot as it is.
     ///
-    /// Parameters: None.
+    /// Parameters: This operation takes no arguments from the caller.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Check consent and availability before cancelling an earlier read. Apply the
+    /// result only when no later report has superseded the active request.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1649,21 +1733,29 @@ public final class AppState {
     /// dropped rather than the probe's return.
     ///
     /// Purpose: Awaits the permission read the shell started, so a caller observes the answer
-    /// applied or dropped rather than the probe's return.
+    /// applied or dropped rather than the probe's return. Tests can wait for a scripted report
+    /// without guessing how long the probe will take. The method observes the task already
+    /// selected by the shell and never starts another read or changes the current consent.
     ///
-    /// Parameters: None.
+    /// Parameters: This operation takes no arguments from the caller.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Apply the request on the shell actor before the next window update. Keep this
+    /// step on the same path for live data and scripted input so both callers observe the same
+    /// ordering.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1701,21 +1793,29 @@ public final class AppState {
 
     /// Requests the file picker.
     ///
-    /// Purpose: Asks the shell to present the file panel the Open command named.
+    /// Purpose: Asks the shell to present the file panel the Open command named. The command may
+    /// arrive before the main window is ready. Leaving the request with the shell lets the view
+    /// that owns the presentation choose the folder and return the selected grant to the bookmark
+    /// store.
     ///
-    /// Parameters: None.
+    /// Parameters: This operation takes no arguments from the caller.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Queue the open request, bring the desk forward and wait for its ready root to
+    /// present the folder chooser and process the resulting grant.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1731,21 +1831,28 @@ public final class AppState {
 
     /// Opens the pending notification route when ready.
     ///
-    /// Purpose: Called by the ready main window, including on its first appearance.
+    /// Purpose: Called by the ready main window, including on its first appearance. When the
+    /// target is the visible desk, changing its identity starts a fresh read. A second
+    /// observation of the cleared request must have no effect on the route or the list.
     ///
-    /// Parameters: None.
+    /// Parameters: This operation takes no arguments from the caller.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Check readiness and clear the pending request. Rebuild a repeated desk
+    /// destination before opening the route and saving its safe token.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1758,26 +1865,38 @@ public final class AppState {
     func consumePendingNotification() {
         guard isReady, let route = pendingNotification else { return }
         pendingNotification = nil
+        if route.available == .loans(.list), self.route == .loans(.list) {
+            loansRefresh += 1
+        }
         open(route)
     }
 
     /// Hands off a queued panel request.
     ///
-    /// Purpose: Clear before presentation so a reentrant request is retained.
+    /// Purpose: Clear before presentation so a reentrant request is retained. The presentation
+    /// callback can synchronously issue another command. Removing the original request before
+    /// calling it keeps the new request available to the next observation and prevents an
+    /// intervening Settings window from consuming it.
     ///
-    /// Parameters: `_ present: (AppPanel) -> Void`.
+    /// Parameters: `_ present: (AppPanel) -> Void`. The caller supplies this value when invoking
+    /// the operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Require a ready window and a queued panel, remove that panel from the queue and
+    /// hand the original value to the presentation callback.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1795,21 +1914,29 @@ public final class AppState {
 
     /// Commits completion of the first-run flow.
     ///
-    /// Purpose: Update the saved first-run flag so the shell can resolve the next gate.
+    /// Purpose: Update the saved first-run flag so the shell can resolve the next gate. Record
+    /// completion before awaiting the system authorization decision. The person can decline
+    /// notifications and continue to use the application, and a failure of the authorization
+    /// request must leave the completed setup intact on the next launch.
     ///
-    /// Parameters: None.
+    /// Parameters: This operation takes no arguments from the caller.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Commits completion of the first-run flow.
+    /// Workflow: Commit the first run preference, cancel any earlier authorization task and start
+    /// the request. Record a failure only while the task remains active.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1822,6 +1949,7 @@ public final class AppState {
     func completeFirstRun() {
         guard gate == .firstRun, let request = dependencies?.requestNotificationAuthorization
         else { return }
+        guard let preferencesRepository else { return }
         applyPreferences(preferencesRepository.update { $0.with(firstRun: false) })
         authorizationTask?.cancel()
         authorizationTask = Task { [logger] in
@@ -1836,21 +1964,29 @@ public final class AppState {
 
     /// Asks the shell to present the help destination.
     ///
-    /// Purpose: Queue a help panel for the active window.
+    /// Purpose: Queue a help panel for the active window. The person may choose Help while only
+    /// Settings is visible. Bringing the main window forward gives the sheet a valid host without
+    /// changing the feature selection. The pending request remains available until the gate
+    /// allows presentation.
     ///
-    /// Parameters: None.
+    /// Parameters: This operation takes no arguments from the caller.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Asks the shell to present the help destination.
+    /// Workflow: Ask for the help panel and activate the main window if needed. The ready root
+    /// consumes the request and presents the localized sheet.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1888,21 +2024,30 @@ public final class AppState {
 
     /// Queues a panel request if the current gate permits it.
     ///
-    /// Purpose: Retain the request until a ready window is able to present it.
+    /// Purpose: Retain the request until a ready window is able to present it. Export requires a
+    /// diagnostics service and a ready graph. Other panels can wait while startup finishes. The
+    /// opener brings the main window forward when necessary so the request always reaches the
+    /// view responsible for presentation.
     ///
-    /// Parameters: `_ panel: AppPanel`.
+    /// Parameters: `_ panel: AppPanel`. The caller supplies this value when invoking the
+    /// operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Queues a panel request if the current gate permits it.
+    /// Workflow: Check whether the current graph can support the request. Keep an eligible
+    /// request pending and ask the scene to open its main window.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1921,21 +2066,29 @@ public final class AppState {
     /// Registers the main window action.
     ///
     /// Purpose: Binds the scene's opener and replays a request that arrived before scene
-    /// installation.
+    /// installation. A notification can arrive before SwiftUI provides its environment action.
+    /// Replaying an outstanding request when the opener becomes available covers that ordering
+    /// without requiring a second notification or mounting another copy of the shell.
     ///
-    /// Parameters: `_ open: @MainActor () -> Void`.
+    /// Parameters: `_ open: @MainActor () -> Void`. The caller supplies this value when invoking
+    /// the operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Keep the first scene action and check whether any request arrived during
+    /// startup. Invoke the action immediately when a window is already needed.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1954,7 +2107,7 @@ public final class AppState {
     /// Applies the DEBUG launch switches. A fixture launch gets an emptied, isolated preference
     /// store from its graph, so the reset never touches the user's own store then.
     private func apply(_ arguments: LaunchArguments) {
-        guard arguments.resetsPreferences, arguments.fixture == nil else { return }
+        guard arguments.resetsPreferences, let preferencesRepository else { return }
         applyPreferences(preferencesRepository.update { _ in .defaults })
     }
 
@@ -1965,19 +2118,26 @@ public final class AppState {
     /// writer stored since this state last read the preferences is kept, never overwritten by a
     /// stale copy.
     ///
-    /// Parameters: `_ route: AppRoute`.
+    /// Parameters: `_ route: AppRoute`. The caller supplies this value when invoking the
+    /// operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Resolve unavailable destinations before changing the selection. Commit the safe
+    /// route token while preserving unrelated preference fields, then record the transition in
+    /// diagnostics.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1988,6 +2148,8 @@ public final class AppState {
     /// Domain_expert: macOS Platform Lead
     /// Related_tickets: N/A
     func open(_ route: AppRoute) {
+        guard let preferencesRepository else { return }
+        let route = route.available
         hasRestoredRoute = true
         self.route = route
         let lastRoute = route.storageValue
@@ -1999,21 +2161,30 @@ public final class AppState {
     ///
     /// Purpose: Hands a failure's full correlation reference to the support route: it is logged
     /// into the redacted diagnostics the Settings support export carries, then Settings opens at
-    /// its support section with the export focused.
+    /// its support section with the export focused. Reports from feature windows lead to the
+    /// support section. Keeping the reference in diagnostics avoids adding it to the destination
+    /// value, the window title or the preference used to restore the application on its next
+    /// launch.
     ///
-    /// Parameters: `_ reference: CorrelationId?`.
+    /// Parameters: `_ reference: CorrelationId?`. The caller supplies this value when invoking
+    /// the operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Record the support request with its optional reference and open the support
+    /// section of Settings through the same navigation path used by other features.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -2031,22 +2202,31 @@ public final class AppState {
     /// Records the support reference without changing the selected route.
     ///
     /// Purpose: Logs a failure's full correlation reference into the redacted diagnostics the
+    /// Settings can report an issue from either window. Recording the same event independently of
+    /// navigation keeps the active page visible and allows the person to continue correcting the
+    /// input that caused the failure.
     /// Settings support export carries and leaves the route as it is: the Settings page's own
     /// Report uses it, because that page already shows the support section it focuses.
     ///
-    /// Parameters: `_ reference: CorrelationId?`.
+    /// Parameters: `_ reference: CorrelationId?`. The caller supplies this value when invoking
+    /// the operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Convert an available reference into a typed log field. Write one support event
+    /// and leave the active window and its selection unchanged.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -2071,21 +2251,29 @@ public final class AppState {
     /// Processes a notification response.
     ///
     /// Purpose: Maps a notification response to a pending route; an unknown one is rejected and
-    /// logged.
+    /// logged. A rejected payload produces one event without any user supplied fields. A
+    /// recognized destination follows the same deferred path whether the application has just
+    /// started, the desk is already mounted or only Settings remains open.
     ///
-    /// Parameters: `_ response: UNNotificationResponse`.
+    /// Parameters: `_ response: UNNotificationResponse`. The caller supplies this value when
+    /// invoking the operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Apply the request on the shell actor before the next window update.
+    /// Workflow: Pass the response through the routing table. Queue a recognized destination or
+    /// record one rejection without copying the payload into the log.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -2105,21 +2293,30 @@ public final class AppState {
 
     /// Defers a notification route until the window is ready.
     ///
-    /// Purpose: Keep the typed route available for the next ready window.
+    /// Purpose: Keep the typed route available for the next ready window. The window opener may
+    /// consume the request immediately. Store it before invoking that callback and log only its
+    /// safe feature token so the operation works in either order without retaining any
+    /// notification payload in preferences.
     ///
-    /// Parameters: `_ route: AppRoute`.
+    /// Parameters: `_ route: AppRoute`. The caller supplies this value when invoking the
+    /// operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The shell publishes changes through its observable state for the active
+    /// scene.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Defers a notification route until the window is ready.
+    /// Workflow: Store the destination before invoking the opener. Record its feature token even
+    /// when the window consumes the request immediately during activation.
     ///
     /// Side Effects: Only the shell owns changes to the current gate, route and pending requests.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -2156,15 +2353,17 @@ public final class AppState {
 app_tags_output_example = """
 //
 // # AppTags.swift
-// Gives UI tests stable names for controls in the app shell.
+// Gives UI tests stable names for controls in the app shell. The identifiers distinguish a
+// loading window from a blocked or ready window without depending on translated copy. A test can
+// wait for a specific transition before interacting with controls owned by the mounted feature.
 //
 // ## Provides
-// - `AppTags`: the app shell's accessibility identifiers
+// - `AppTags`: the app shell's accessibility identifiers shared by commands and UI tests
 //
 // ## Related Files
 // - `BlockingGateView.swift`: labels the loading and startup failure states
 //
-// ## Architecture Layer: Composition root
+// ## Architecture Layer: Composition Root
 // ## Bounded Context: app shell
 // ## Swift Package: {Project}AppShell
 // ## Team: AI Developer
@@ -2266,7 +2465,10 @@ nonisolated enum AppTags {
 app_panel_output_example = """
 //
 // # AppPanel.swift
-// Identifies a pending panel request until a window can present it.
+// Identifies a pending panel request until a window can present it. Commands can arrive while the
+// main window is closed or startup is incomplete. The shell retains the requested action and
+// clears it before presentation so a second command issued during presentation survives the
+// first.
 //
 // ## Provides
 // - `AppPanel`: the one-shot open and help panel requests
@@ -2275,7 +2477,7 @@ app_panel_output_example = """
 // - `AppState.swift`: queues the pending request
 // - `RootView.swift`: presents the requested panel
 //
-// ## Architecture Layer: Composition root
+// ## Architecture Layer: Composition Root
 // ## Bounded Context: app shell
 // ## Swift Package: {Project}AppShell
 // ## Team: AI Developer
@@ -2380,7 +2582,9 @@ nonisolated enum AppPanel: Equatable, Sendable {
 connectivity_state_output_example = """
 //
 // # ConnectivityState.swift
-// Distinguishes a reported loss of connectivity from an available connection.
+// Distinguishes a reported loss of connectivity from an available connection. The shell combines
+// this signal with the SDK lifecycle and first run preference. Connectivity alone cannot unblock
+// a failed launch or make a service available before its graph has been attached to the window.
 //
 // ## Provides
 // - `ConnectivityState`: the online or offline input to the gate
@@ -2389,7 +2593,7 @@ connectivity_state_output_example = """
 // - `AppEvent.swift`: reports changes in connectivity
 // - `AppGate.swift`: selects the offline state
 //
-// ## Architecture Layer: Composition root
+// ## Architecture Layer: Composition Root
 // ## Bounded Context: app shell
 // ## Swift Package: {Project}AppShell
 // ## Team: AI Developer
@@ -2464,7 +2668,9 @@ nonisolated enum ConnectivityState: Equatable, Sendable {
 app_event_output_example = """
 //
 // # AppEvent.swift
-// Carries connectivity and permission changes from the SDK to the shell.
+// Carries connectivity and permission changes from the SDK to the shell. Each event contains the
+// value needed to update the current snapshot. The state owner combines successive reports rather
+// than asking the view to keep a separate history of changes or poll system settings.
 //
 // ## Provides
 // - `AppEvent`: the SDK-reported connectivity and permission facts the state applies
@@ -2473,7 +2679,7 @@ app_event_output_example = """
 // - `AppEventSource.swift`: maps SDK events to shell inputs
 // - `AppState.swift`: applies connectivity and permission changes
 //
-// ## Architecture Layer: Composition root
+// ## Architecture Layer: Composition Root
 // ## Bounded Context: app shell
 // ## Swift Package: {Project}AppShell
 // ## Team: AI Developer
@@ -2555,7 +2761,10 @@ nonisolated enum AppEvent: Equatable, Sendable {
 app_gate_output_example = """
 //
 // # AppGate.swift
-// Selects the content the window may show for the current launch and session state.
+// Selects the content the window may show for the current launch and session state. Resolution
+// gives startup failures priority over ordinary navigation. Once the SDK is ready, onboarding and
+// connectivity determine whether the person can enter a feature or needs to complete another step
+// first.
 //
 // ## Provides
 // - `AppGate`: the exclusive gate enum and its resolve order
@@ -2564,7 +2773,7 @@ app_gate_output_example = """
 // - `AppState.swift`: resolves the gate when launch inputs change
 // - `RootScene.swift`: displays the selected gate
 //
-// ## Architecture Layer: Composition root
+// ## Architecture Layer: Composition Root
 // ## Bounded Context: app shell
 // ## Swift Package: {Project}AppShell
 // ## Team: AI Developer
@@ -2712,22 +2921,32 @@ enum AppGate: Equatable, Sendable {
 
     /// Chooses which gate to present.
     ///
-    /// Purpose: Apply the startup, first-run and connectivity gates in priority order.
+    /// Purpose: Apply the startup, first-run and connectivity gates in priority order. Resolution
+    /// gives startup failures priority over ordinary navigation. Once the SDK is ready,
+    /// onboarding and connectivity determine whether the person can enter a feature or needs to
+    /// complete another step first.
     ///
     /// Parameters: `sdkState: SdkState?`, `connectivity: ConnectivityState`, `preferences:
     /// AppPreferences`, `sdkVersion: String?`.
     ///
-    /// Returns: The highest-priority applicable gate.
+    /// Returns: The highest-priority applicable gate. The caller can use this result directly
+    /// without a second lookup.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Workflow: Resolve the inputs in the current launch context before returning to the caller.
+    /// Keep this step on the same path for live data and scripted input so both callers observe
+    /// the same ordering.
     ///
-    /// Side Effects: No change to the current route or window selection.
+    /// Side Effects: No change to the current route or window selection. The active shell retains
+    /// the resulting state.
     ///
-    /// Lifecycle: The shell owns the operation for this application launch.
+    /// Lifecycle: The shell owns the operation for this application launch. A later launch starts
+    /// with a new graph.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty

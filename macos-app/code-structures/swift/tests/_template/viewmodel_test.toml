@@ -16,6 +16,9 @@ ViewModels/. Each test builds the model from {Project}CoreTesting fakes, calls o
 asserts the next state and the one effect. The model’s EffectQueue supplies the
 effects stream; TestLifetime owns the tasks and the clock. A view model test is the load-bearing
 test of a window; a snapshot alone does not replace it.
+The two AppKit integration examples, RenewalDetailRouteIdentityTests.swift and
+DecisionHoldControlTests.swift, exercise mounted windows and belong in the test target's
+Windows/ folder as specified by folder-structures/testing/unit_tests.toml.
 """
 swift_type = "Swift Testing @Suite with @Test functions"
 file_pattern = "{Screen}ViewModelTests.swift"
@@ -27,7 +30,7 @@ indent_style = "spaces"
 indent_size = 4
 max_line_length = 100
 trailing_commas = true
-blank_line_after_comment = true
+blank_line_after_comment = false
 blank_line_between_members = true
 one_member_per_line = true
 comment_style = "docc"
@@ -44,13 +47,14 @@ access = "internal"
 name_pattern = "{Screen}ViewModelTests"
 mutability = "immutable per test; the lifetime is per test"
 body = """
-@testable import {Project}Feature{Feature}
 import Foundation
-import SwiftUI
-import Testing
 import {Project}CoreTesting
 import {Project}CoreUI
 import {Project}Sdk
+import SwiftUI
+import Testing
+
+@testable import {Project}Feature{Feature}
 
 @Suite("Renewal detail view model")
 @MainActor
@@ -119,24 +123,27 @@ struct RenewalDetailViewModelTests {
         )
     }
 
-    private func model(_ source: RenewalDetailSource) -> RenewalDetailViewModel {
+    private func model(
+        _ source: RenewalDetailSource, logger: RecordingLogger = RecordingLogger(),
+    ) -> RenewalDetailViewModel {
         RenewalDetailViewModel(
             id: id,
             source: source,
             mapper: mapper(),
             messages: ErrorMessageMapper(),
-            logger: RecordingLogger(),
+            logger: logger,
         )
     }
 
     @Test("a prior approval and denial open distinct read-only renewal outcomes")
     func priorRenewalDecisions() {
         func loaded(_ status: RenewalStatusDisplay) -> RenewalDetailUiState {
-            .init(loaded: RenewalReviewUiModel(
-                kind: .renewal, title: .plain("Renewal"), checklist: .plain("Reviewed"),
-                summary: .plain("LN-1042"), amount: .plain("0"), requestedAt: .plain("1 Jan"),
-                status: status, identifier: id.rawValue,
-            ))
+            .init(
+                loaded: RenewalReviewUiModel(
+                    kind: .renewal, title: .plain("Renewal"), checklist: .plain("Reviewed"),
+                    summary: .plain("LN-1042"), amount: .plain("0"), requestedAt: .plain("1 Jan"),
+                    status: status, identifier: id.rawValue,
+                ))
         }
         let approved = loaded(.approved)
         let denied = loaded(.denied)
@@ -212,10 +219,12 @@ struct RenewalDetailViewModelTests {
         await surface.failNext(with: .unavailable(code: ErrorCodes.backendUnavailable))
         let model = model(RenewalDetailSource(approvals: surface))
         await model.onEvent(.appeared)
-        #expect(model.state == .failed(
-            message: UiText("error_backend_unavailable", bundle: CoreUIStrings.bundle),
-            retryable: true,
-        ))
+        #expect(
+            model.state
+                == .failed(
+                    message: UiText("error_backend_unavailable", bundle: CoreUIStrings.bundle),
+                    retryable: true,
+                ))
     }
 
     @Test(
@@ -228,7 +237,8 @@ struct RenewalDetailViewModelTests {
         await surface.failNext(with: .conflict(code: code))
         let model = try model(source(surface, kind: kind))
         let display: RenewalKindDisplay = kind == .renew ? .renewal : .fineWaiver
-        let expected: RenewalDetailUiState = code == ErrorCodes.renewalTimeBoxEnded
+        let expected: RenewalDetailUiState =
+            code == ErrorCodes.renewalTimeBoxEnded
             ? .expired(display) : .alreadyDecided(display)
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
@@ -262,6 +272,8 @@ struct RenewalDetailViewModelTests {
 
     @Test("a decision whose own task is cancelled still reconciles in the Route's live task")
     func cancelledDecisionTaskReconciles() async throws {
+        let started = AsyncStream<Void>.makeStream()
+        let waiting = AsyncStream<Void>.makeStream()
         let review = try review()
         let reads = ReadCount()
         let model = model(
@@ -271,7 +283,8 @@ struct RenewalDetailViewModelTests {
                     return review
                 },
                 approve: { _ in
-                    withUnsafeCurrentTask { $0?.cancel() }
+                    started.continuation.yield()
+                    for await _ in waiting.stream { break }
                     throw CancellationError()
                 },
                 deny: { _ in throw CancellationError() },
@@ -280,7 +293,10 @@ struct RenewalDetailViewModelTests {
         var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
-        await Task { await model.onEvent(.approveConfirmed) }.value
+        let request = Task { await model.onEvent(.approveConfirmed) }
+        for await _ in started.stream { break }
+        request.cancel()
+        await request.value
         #expect(model.state == .loading)
         #expect(await effects.next() == .reconcile)
 
@@ -323,17 +339,23 @@ struct RenewalDetailViewModelTests {
 
     @Test("a cancelled read that throws leaves the loading state")
     func cancelledReadKeepsLoading() async {
+        let started = AsyncStream<Void>.makeStream()
+        let waiting = AsyncStream<Void>.makeStream()
         let model = model(
             RenewalDetailSource(
                 read: { _ in
-                    withUnsafeCurrentTask { $0?.cancel() }
+                    started.continuation.yield()
+                    for await _ in waiting.stream { break }
                     throw SdkError.unavailable(code: ErrorCodes.backendUnavailable)
                 },
                 approve: { _ in throw CancellationError() },
                 deny: { _ in throw CancellationError() },
             )
         )
-        await Task { await model.onEvent(.appeared) }.value
+        let request = Task { await model.onEvent(.appeared) }
+        for await _ in started.stream { break }
+        request.cancel()
+        await request.value
         #expect(model.state == .loading)
     }
 
@@ -358,10 +380,9 @@ struct RenewalDetailViewModelTests {
         while await !gate.isHolding() {
             await Task.yield()
         }
-        await Task {
-            withUnsafeCurrentTask { $0?.cancel() }
-            await model.onEvent(.appeared)
-        }.value
+        let cancelled = Task { @MainActor in await model.onEvent(.appeared) }
+        cancelled.cancel()
+        await cancelled.value
         await gate.release()
         await live.value
         #expect(await reads.count == 1)
@@ -387,20 +408,24 @@ struct RenewalDetailViewModelTests {
         )
         var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
-        #expect(model.state == .failed(
-            message: CoreUIStrings.genericError,
-            retryable: false,
-            unknownCode: true,
-        ))
+        #expect(
+            model.state
+                == .failed(
+                    message: CoreUIStrings.genericError,
+                    retryable: false,
+                    unknownCode: true,
+                ))
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
         #expect(logger.entries.map(\\.fields) == [[.errorCode(ErrorCodes.internal)]])
         await model.onEvent(.reportClicked)
         #expect(await effects.next() == .report(nil))
     }
 
-    @Test("an authentication refusal raises sign-in", arguments: [
-        ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
-    ])
+    @Test(
+        "an authentication refusal raises sign-in",
+        arguments: [
+            ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
+        ])
     func unauthenticatedRaisesSignIn(code: ErrorCode) async throws {
         let surface = FakeApprovals()
         await surface.failNext(with: .codeRefused(code: code))
@@ -425,9 +450,11 @@ struct RenewalDetailViewModelTests {
         #expect(await effects.next() == .report(nil))
     }
 
-    @Test("an unknown retryable code offers Retry and Report", arguments: [
-        "CODE_FROM_A_NEWER_RELEASE", "GENERIC", "REFERENCE", "UNKNOWN", "offline",
-    ])
+    @Test(
+        "an unknown retryable code offers Retry and Report",
+        arguments: [
+            "CODE_FROM_A_NEWER_RELEASE", "GENERIC", "REFERENCE", "UNKNOWN", "offline",
+        ])
     func unknownRetryableCodeReports(raw: String) async throws {
         let surface = FakeApprovals()
         let unknown = ErrorCode(raw)
@@ -436,11 +463,13 @@ struct RenewalDetailViewModelTests {
         let model = model(RenewalDetailSource(approvals: surface))
         var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
-        #expect(model.state == .failed(
-            message: CoreUIStrings.genericError,
-            retryable: true,
-            unknownCode: true,
-        ))
+        #expect(
+            model.state
+                == .failed(
+                    message: CoreUIStrings.genericError,
+                    retryable: true,
+                    unknownCode: true,
+                ))
         await model.onEvent(.reportClicked)
         #expect(await effects.next() == .report(nil))
     }
@@ -460,12 +489,17 @@ struct RenewalDetailViewModelTests {
         let surface = FakeApprovals()
         let unknown = try review(kind: .unknown("kind_from_a_newer_release"))
         let live = RenewalDetailSource(approvals: surface)
+        let logger = RecordingLogger()
         let model = model(
-            RenewalDetailSource(read: { _ in unknown }, approve: live.approve, deny: live.deny)
+            RenewalDetailSource(read: { _ in unknown }, approve: live.approve, deny: live.deny),
+            logger: logger,
         )
         var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         #expect(model.state == .unsupported)
+        await model.onEvent(.appeared)
+        #expect(logger.entries.map { $0.event } == [.featureActionFailed])
+        #expect(logger.entries.first?.fields.isEmpty == true)
         await model.onEvent(.reviewAcknowledged)
         await model.onEvent(.approveConfirmed)
         #expect(await surface.approveCalls.isEmpty)
@@ -653,9 +687,11 @@ struct RenewalDetailViewModelTests {
         #expect(await reopened.next() == .dismiss)
     }
 
-    @Test("an unreadable payment URI or web origin raises the hand-off alert", arguments: [
-        true, false,
-    ])
+    @Test(
+        "an unreadable payment URI or web origin raises the hand-off alert",
+        arguments: [
+            true, false,
+        ])
     func malformedHandoffShowsFailure(web: Bool) async throws {
         let review = try review()
         let url = try #require(URL(string: "https://checkout.example/pay"))
@@ -930,7 +966,7 @@ the FakeClock is advanced explicitly when time matters.
 """
 
 [imports]
-ordering = "@testable import first, then alphabetical standard and first-party imports"
+ordering = "Sort regular imports alphabetically after substitution, followed by sorted @testable imports."
 notes = """
 Model transitions use Testing and CoreTesting fakes without views. Only RenewalDetailRouteIdentityTests
 and DecisionHoldControlTests may import AppKit here for their off-screen windows.
@@ -1008,7 +1044,10 @@ findings.
 output_example = """
 //
 // # Renewal Detail View Model Tests
-// The transitions, effects and error paths of the renewal detail model.
+// The transitions, effects and error paths of the renewal detail model. Scripted reads and
+// decisions exercise acknowledgement, duplicate submission, unsupported approval kinds and
+// cancellation. The suite checks both the resulting screen state and the calls that reached the
+// fake, including cases that must leave the approval untouched.
 //
 // ## Provides
 // - `RenewalDetailViewModelTests`: covers the acknowledged approve and deny, Close, the retryable
@@ -1019,9 +1058,11 @@ output_example = """
 //   collector, a payment-app hand-off and a collector cancelled while it performed an effect
 //
 // ## Related Files
-// - `../../../Sources/{Project}Feature{Feature}/ViewModels/RenewalDetailViewModel.swift`: the model
+// - `../../../Sources/{Project}Feature{Feature}/ViewModels/RenewalDetailViewModel.swift`: the
+//   model
 // - `../../../Sources/{Project}CoreTesting/Rules/TestLifetime.swift`: finishes each tracked test
-// - `../../../Sources/{Project}CoreTesting/Fixtures/RenewalFixtures.swift`: supplies test approvals
+// - `../../../Sources/{Project}CoreTesting/Fixtures/RenewalFixtures.swift`: supplies test
+//   approvals
 // - `../../../Sources/{Project}Feature{Feature}/Dependencies/RenewalDetailSource.swift`: the calls
 //   each test scripts or forwards to the SDK's fake
 //
@@ -1039,13 +1080,15 @@ output_example = """
 // Domain_expert: macOS Platform Lead
 // Related_tickets: N/A
 //
-@testable import {Project}Feature{Feature}
+
 import Foundation
-import SwiftUI
-import Testing
 import {Project}CoreTesting
 import {Project}CoreUI
 import {Project}Sdk
+import SwiftUI
+import Testing
+
+@testable import {Project}Feature{Feature}
 
 @Suite("Renewal detail view model")
 @MainActor
@@ -1114,24 +1157,27 @@ struct RenewalDetailViewModelTests {
         )
     }
 
-    private func model(_ source: RenewalDetailSource) -> RenewalDetailViewModel {
+    private func model(
+        _ source: RenewalDetailSource, logger: RecordingLogger = RecordingLogger(),
+    ) -> RenewalDetailViewModel {
         RenewalDetailViewModel(
             id: id,
             source: source,
             mapper: mapper(),
             messages: ErrorMessageMapper(),
-            logger: RecordingLogger(),
+            logger: logger,
         )
     }
 
     @Test("a prior approval and denial open distinct read-only renewal outcomes")
     func priorRenewalDecisions() {
         func loaded(_ status: RenewalStatusDisplay) -> RenewalDetailUiState {
-            .init(loaded: RenewalReviewUiModel(
-                kind: .renewal, title: .plain("Renewal"), checklist: .plain("Reviewed"),
-                summary: .plain("LN-1042"), amount: .plain("0"), requestedAt: .plain("1 Jan"),
-                status: status, identifier: id.rawValue,
-            ))
+            .init(
+                loaded: RenewalReviewUiModel(
+                    kind: .renewal, title: .plain("Renewal"), checklist: .plain("Reviewed"),
+                    summary: .plain("LN-1042"), amount: .plain("0"), requestedAt: .plain("1 Jan"),
+                    status: status, identifier: id.rawValue,
+                ))
         }
         let approved = loaded(.approved)
         let denied = loaded(.denied)
@@ -1207,10 +1253,12 @@ struct RenewalDetailViewModelTests {
         await surface.failNext(with: .unavailable(code: ErrorCodes.backendUnavailable))
         let model = model(RenewalDetailSource(approvals: surface))
         await model.onEvent(.appeared)
-        #expect(model.state == .failed(
-            message: UiText("error_backend_unavailable", bundle: CoreUIStrings.bundle),
-            retryable: true,
-        ))
+        #expect(
+            model.state
+                == .failed(
+                    message: UiText("error_backend_unavailable", bundle: CoreUIStrings.bundle),
+                    retryable: true,
+                ))
     }
 
     @Test(
@@ -1223,7 +1271,8 @@ struct RenewalDetailViewModelTests {
         await surface.failNext(with: .conflict(code: code))
         let model = try model(source(surface, kind: kind))
         let display: RenewalKindDisplay = kind == .renew ? .renewal : .fineWaiver
-        let expected: RenewalDetailUiState = code == ErrorCodes.renewalTimeBoxEnded
+        let expected: RenewalDetailUiState =
+            code == ErrorCodes.renewalTimeBoxEnded
             ? .expired(display) : .alreadyDecided(display)
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
@@ -1257,6 +1306,8 @@ struct RenewalDetailViewModelTests {
 
     @Test("a decision whose own task is cancelled still reconciles in the Route's live task")
     func cancelledDecisionTaskReconciles() async throws {
+        let started = AsyncStream<Void>.makeStream()
+        let waiting = AsyncStream<Void>.makeStream()
         let review = try review()
         let reads = ReadCount()
         let model = model(
@@ -1266,7 +1317,8 @@ struct RenewalDetailViewModelTests {
                     return review
                 },
                 approve: { _ in
-                    withUnsafeCurrentTask { $0?.cancel() }
+                    started.continuation.yield()
+                    for await _ in waiting.stream { break }
                     throw CancellationError()
                 },
                 deny: { _ in throw CancellationError() },
@@ -1275,7 +1327,10 @@ struct RenewalDetailViewModelTests {
         var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
-        await Task { await model.onEvent(.approveConfirmed) }.value
+        let request = Task { await model.onEvent(.approveConfirmed) }
+        for await _ in started.stream { break }
+        request.cancel()
+        await request.value
         #expect(model.state == .loading)
         #expect(await effects.next() == .reconcile)
 
@@ -1318,17 +1373,23 @@ struct RenewalDetailViewModelTests {
 
     @Test("a cancelled read that throws leaves the loading state")
     func cancelledReadKeepsLoading() async {
+        let started = AsyncStream<Void>.makeStream()
+        let waiting = AsyncStream<Void>.makeStream()
         let model = model(
             RenewalDetailSource(
                 read: { _ in
-                    withUnsafeCurrentTask { $0?.cancel() }
+                    started.continuation.yield()
+                    for await _ in waiting.stream { break }
                     throw SdkError.unavailable(code: ErrorCodes.backendUnavailable)
                 },
                 approve: { _ in throw CancellationError() },
                 deny: { _ in throw CancellationError() },
             )
         )
-        await Task { await model.onEvent(.appeared) }.value
+        let request = Task { await model.onEvent(.appeared) }
+        for await _ in started.stream { break }
+        request.cancel()
+        await request.value
         #expect(model.state == .loading)
     }
 
@@ -1353,10 +1414,9 @@ struct RenewalDetailViewModelTests {
         while await !gate.isHolding() {
             await Task.yield()
         }
-        await Task {
-            withUnsafeCurrentTask { $0?.cancel() }
-            await model.onEvent(.appeared)
-        }.value
+        let cancelled = Task { @MainActor in await model.onEvent(.appeared) }
+        cancelled.cancel()
+        await cancelled.value
         await gate.release()
         await live.value
         #expect(await reads.count == 1)
@@ -1382,20 +1442,24 @@ struct RenewalDetailViewModelTests {
         )
         var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
-        #expect(model.state == .failed(
-            message: CoreUIStrings.genericError,
-            retryable: false,
-            unknownCode: true,
-        ))
+        #expect(
+            model.state
+                == .failed(
+                    message: CoreUIStrings.genericError,
+                    retryable: false,
+                    unknownCode: true,
+                ))
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
         #expect(logger.entries.map(\\.fields) == [[.errorCode(ErrorCodes.internal)]])
         await model.onEvent(.reportClicked)
         #expect(await effects.next() == .report(nil))
     }
 
-    @Test("an authentication refusal raises sign-in", arguments: [
-        ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
-    ])
+    @Test(
+        "an authentication refusal raises sign-in",
+        arguments: [
+            ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
+        ])
     func unauthenticatedRaisesSignIn(code: ErrorCode) async throws {
         let surface = FakeApprovals()
         await surface.failNext(with: .codeRefused(code: code))
@@ -1420,9 +1484,11 @@ struct RenewalDetailViewModelTests {
         #expect(await effects.next() == .report(nil))
     }
 
-    @Test("an unknown retryable code offers Retry and Report", arguments: [
-        "CODE_FROM_A_NEWER_RELEASE", "GENERIC", "REFERENCE", "UNKNOWN", "offline",
-    ])
+    @Test(
+        "an unknown retryable code offers Retry and Report",
+        arguments: [
+            "CODE_FROM_A_NEWER_RELEASE", "GENERIC", "REFERENCE", "UNKNOWN", "offline",
+        ])
     func unknownRetryableCodeReports(raw: String) async throws {
         let surface = FakeApprovals()
         let unknown = ErrorCode(raw)
@@ -1431,11 +1497,13 @@ struct RenewalDetailViewModelTests {
         let model = model(RenewalDetailSource(approvals: surface))
         var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
-        #expect(model.state == .failed(
-            message: CoreUIStrings.genericError,
-            retryable: true,
-            unknownCode: true,
-        ))
+        #expect(
+            model.state
+                == .failed(
+                    message: CoreUIStrings.genericError,
+                    retryable: true,
+                    unknownCode: true,
+                ))
         await model.onEvent(.reportClicked)
         #expect(await effects.next() == .report(nil))
     }
@@ -1455,12 +1523,17 @@ struct RenewalDetailViewModelTests {
         let surface = FakeApprovals()
         let unknown = try review(kind: .unknown("kind_from_a_newer_release"))
         let live = RenewalDetailSource(approvals: surface)
+        let logger = RecordingLogger()
         let model = model(
-            RenewalDetailSource(read: { _ in unknown }, approve: live.approve, deny: live.deny)
+            RenewalDetailSource(read: { _ in unknown }, approve: live.approve, deny: live.deny),
+            logger: logger,
         )
         var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         #expect(model.state == .unsupported)
+        await model.onEvent(.appeared)
+        #expect(logger.entries.map { $0.event } == [.featureActionFailed])
+        #expect(logger.entries.first?.fields.isEmpty == true)
         await model.onEvent(.reviewAcknowledged)
         await model.onEvent(.approveConfirmed)
         #expect(await surface.approveCalls.isEmpty)
@@ -1648,9 +1721,11 @@ struct RenewalDetailViewModelTests {
         #expect(await reopened.next() == .dismiss)
     }
 
-    @Test("an unreadable payment URI or web origin raises the hand-off alert", arguments: [
-        true, false,
-    ])
+    @Test(
+        "an unreadable payment URI or web origin raises the hand-off alert",
+        arguments: [
+            true, false,
+        ])
     func malformedHandoffShowsFailure(web: Bool) async throws {
         let review = try review()
         let url = try #require(URL(string: "https://checkout.example/pay"))
@@ -1718,7 +1793,9 @@ struct RenewalDetailViewModelTests {
 history_tests_example = """
 //
 // # Renewal History View Model Tests
-// The read-only history window's states and its SDK error contract.
+// The read-only history window's states and its SDK error contract. The suite scripts desk
+// responses for a selected loan and checks how the model handles a missing entry, a failed read
+// and a cancelled request. Navigation effects must reflect only the current request.
 //
 // ## Provides
 // - `RenewalHistoryViewModelTests`: a count and Retry after an empty read. An `UNAUTHENTICATED` or
@@ -1746,17 +1823,19 @@ history_tests_example = """
 // Updated_by: Rusty
 // Reviewed_by: Tech Lead
 // Review_date: N/A
-// Domain_expert: Product Owner
+// Domain_expert: macOS Platform Lead
 // Related_tickets: N/A
 //
-@testable import {Project}Feature{Feature}
+
 import Foundation
-import Testing
 import {Project}CoreCommon
 import {Project}CorePreferences
 import {Project}CoreTesting
 import {Project}CoreUI
 import {Project}Sdk
+import Testing
+
+@testable import {Project}Feature{Feature}
 
 @Suite("Renewal history view model", .timeLimit(.minutes(1)))
 @MainActor
@@ -1787,10 +1866,11 @@ struct RenewalHistoryViewModelTests {
         await loaded.onEvent(.appeared)
         #expect(loaded.state == .loaded(count))
         var reads = 0
-        let empty = try model(read: { _ in
-            reads += 1
-            return reads == 1 ? nil : count
-        }, logger: RecordingLogger())
+        let empty = try model(
+            read: { _ in
+                reads += 1
+                return reads == 1 ? nil : count
+            }, logger: RecordingLogger())
         await empty.onEvent(.appeared)
         #expect(empty.state == .empty)
         await empty.onEvent(.retryClicked)
@@ -1799,9 +1879,11 @@ struct RenewalHistoryViewModelTests {
         #expect(reads == 2)
     }
 
-    @Test("an authentication refusal raises sign-in once and logs once", arguments: [
-        ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
-    ])
+    @Test(
+        "an authentication refusal raises sign-in once and logs once",
+        arguments: [
+            ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
+        ])
     func authenticationRefusalRaisesSignIn(code: ErrorCode) async throws {
         let logger = RecordingLogger()
         let model = try model(
@@ -1819,9 +1901,11 @@ struct RenewalHistoryViewModelTests {
         #expect(await effects.next() == .signInRequired)
     }
 
-    @Test("an unknown retryable code offers Retry and Report and logs once", arguments: [
-        "CODE_FROM_A_NEWER_RELEASE", "UNKNOWN", "offline",
-    ])
+    @Test(
+        "an unknown retryable code offers Retry and Report and logs once",
+        arguments: [
+            "CODE_FROM_A_NEWER_RELEASE", "UNKNOWN", "offline",
+        ])
     func unknownRetryableCodeReports(raw: String) async throws {
         let unknown = ErrorCode(raw)
         #expect(!ErrorMessageMapper().knows(unknown))
@@ -1831,11 +1915,13 @@ struct RenewalHistoryViewModelTests {
             logger: logger,
         )
         await model.onEvent(.appeared)
-        #expect(model.state == .failed(
-            message: CoreUIStrings.genericError,
-            retryable: true,
-            unknownCode: true,
-        ))
+        #expect(
+            model.state
+                == .failed(
+                    message: CoreUIStrings.genericError,
+                    retryable: true,
+                    unknownCode: true,
+                ))
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
         await model.onEvent(.reportClicked)
         var effects = model.effects().makeAsyncIterator()
@@ -1857,11 +1943,13 @@ struct RenewalHistoryViewModelTests {
             logger: RecordingLogger(),
         )
         await model.onEvent(.appeared)
-        #expect(model.state == .failed(
-            message: UiText("error_backend_unavailable", bundle: CoreUIStrings.bundle),
-            retryable: true,
-            unknownCode: false,
-        ))
+        #expect(
+            model.state
+                == .failed(
+                    message: UiText("error_backend_unavailable", bundle: CoreUIStrings.bundle),
+                    retryable: true,
+                    unknownCode: false,
+                ))
         #expect(!model.state.offersReport)
         await model.onEvent(.retryClicked)
         #expect(reads == 2)
@@ -1888,11 +1976,13 @@ struct RenewalHistoryViewModelTests {
             logger: logger,
         )
         await model.onEvent(.appeared)
-        #expect(model.state == .failed(
-            message: CoreUIStrings.genericError,
-            retryable: false,
-            unknownCode: true,
-        ))
+        #expect(
+            model.state
+                == .failed(
+                    message: CoreUIStrings.genericError,
+                    retryable: false,
+                    unknownCode: true,
+                ))
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
         #expect(logger.entries.map(\\.fields) == [[.errorCode(ErrorCodes.internal)]])
         await model.onEvent(.reportClicked)
@@ -1902,22 +1992,27 @@ struct RenewalHistoryViewModelTests {
 
     @Test("a cancelled read and a read from an already cancelled task change nothing")
     func cancelledReadsChangeNothing() async throws {
+        let started = AsyncStream<Void>.makeStream()
+        let waiting = AsyncStream<Void>.makeStream()
         let logger = RecordingLogger()
         var reads = 0
         let model = try model(
             read: { _ in
                 reads += 1
                 if reads > 1 { throw SdkError.codeRefused(code: ErrorCodes.storeLocked) }
-                withUnsafeCurrentTask { $0?.cancel() }
+                started.continuation.yield()
+                for await _ in waiting.stream { break }
                 throw SdkError.codeRefused(code: ErrorCodes.unauthenticated)
             },
             logger: logger,
         )
-        await Task { await model.onEvent(.appeared) }.value
-        await Task {
-            withUnsafeCurrentTask { $0?.cancel() }
-            await model.onEvent(.appeared)
-        }.value
+        let request = Task { await model.onEvent(.appeared) }
+        for await _ in started.stream { break }
+        request.cancel()
+        await request.value
+        let cancelled = Task { @MainActor in await model.onEvent(.appeared) }
+        cancelled.cancel()
+        await cancelled.value
         #expect(model.state == .loading)
         #expect(logger.entries.isEmpty)
         #expect(reads == 1)
@@ -1997,14 +2092,17 @@ struct RenewalHistoryViewModelTests {
 route_identity_example = """
 //
 // # RenewalDetailRouteIdentityTests.swift
-// Exercises renewal detail route identity in isolation.
+// Exercises renewal detail route identity in isolation. The test changes the selected approval
+// while keeping the surrounding window mounted. The replacement route must begin with a fresh
+// review so a person cannot submit a decision using acknowledgement or state retained from the
+// previous approval.
 //
 // ## Provides
 // - `RenewalDetailRouteIdentityTests`: switching approvals in a mounted window builds a model that
 //   reads, and therefore decides, the new approval
 //
 // ## Related Files
-// - `../../../Sources/{Project}Feature{Feature}/Navigation/RenewalsNavigation.swift`: the builder
+// - `../../../Sources/{Project}FeatureRenewals/Navigation/RenewalsNavigation.swift`: the builder
 //   that keys the Route with `.id(id)`
 // - `../../../Sources/{Project}Feature{Feature}/Windows/RenewalDetailRoute.swift`: the Route whose
 //   `@State` model the identity resets
@@ -2024,14 +2122,15 @@ route_identity_example = """
 // Related_tickets: N/A
 //
 
-@testable import {Project}Feature{Feature}
 import AppKit
 import Foundation
-import SwiftUI
-import Testing
 import {Project}CoreTesting
 import {Project}CoreUI
 import {Project}Sdk
+import SwiftUI
+import Testing
+
+@testable import {Project}Feature{Feature}
 
 @Suite("Renewal detail route identity")
 @MainActor
@@ -2097,9 +2196,11 @@ struct RenewalDetailRouteIdentityTests {
         )
     }
 
-    @Test("a mounted approval localizes its title and restores ordinary chrome", arguments: [
-        ("en_GB", "Renewal"), ("cy", "Adnewyddiad"),
-    ])
+    @Test(
+        "a mounted approval localizes its title and restores ordinary chrome",
+        arguments: [
+            ("en_GB", "Renewal"), ("cy", "Adnewyddiad"),
+        ])
     func approvalChromeEndsWithTheRoute(language: String, title: String) async throws {
         let dependencies = try dependencies(ReadLog())
         func content(id: ApprovalId?) -> some View {
@@ -2172,7 +2273,10 @@ struct RenewalDetailRouteIdentityTests {
 renewal_detail_focus_tests_output_example = """
 //
 // # RenewalDetailFocusTests.swift
-// Exercises renewal detail focus in isolation.
+// Exercises renewal detail focus in isolation. The suite maps representative screen states to the
+// appropriate keyboard or accessibility target. A transition from a pending request to a terminal
+// outcome should direct attention to the new information without leaving focus on a disabled
+// decision action.
 //
 // ## Provides
 // - `RenewalDetailFocusTests`: an unacknowledged review focuses the checkbox and a failure
@@ -2198,13 +2302,14 @@ renewal_detail_focus_tests_output_example = """
 // Related_tickets: N/A
 //
 
-@testable import {Project}Feature{Feature}
 import Foundation
-import SwiftUI
-import Testing
 import {Project}CoreTesting
 import {Project}CoreUI
 import {Project}Sdk
+import SwiftUI
+import Testing
+
+@testable import {Project}Feature{Feature}
 
 @Suite("Renewal detail focus")
 @MainActor
@@ -2229,7 +2334,8 @@ struct RenewalDetailFocusTests {
         #expect(announcements.isEmpty)
         let welsh = language == "cy"
         let expired = welsh ? "Wedi dod i ben" : "Expired"
-        let already = welsh
+        let already =
+            welsh
             ? "Mae penderfyniad eisoes ar yr adnewyddiad hwn."
             : "This renewal has already been decided."
         let cases: [(RenewalDetailUiState, String)] = [
@@ -2281,8 +2387,9 @@ struct RenewalDetailFocusTests {
 
         let english = Locale(identifier: "en_GB")
         let expired = RenewalDetailViewModel.outcomeAnnouncement(for: .expired(.renewal))
-        #expect(expired?.string(in: english)
-            == "Expired (\\(ErrorCodes.renewalTimeBoxEnded.rawValue))")
+        #expect(
+            expired?.string(in: english)
+                == "Expired (\\(ErrorCodes.renewalTimeBoxEnded.rawValue))")
         let quiet: [RenewalDetailUiState] = [
             .loading, .submitting, .unsupported, .empty,
             .failed(message: .plain("Failed"), retryable: true),
@@ -2297,12 +2404,18 @@ struct RenewalDetailFocusTests {
         let kind = RenewalKindDisplay.fineWaiver
         let welsh = language == "cy"
         let messages: [(UiText, String)] = [
-            (kind.expiredMessage, welsh
-                ? "Mae'r cais hwn i hepgor dirwy wedi dod i ben."
-                : "This fine waiver has expired."),
-            (kind.alreadyDecidedMessage, welsh
-                ? "Mae penderfyniad eisoes wedi'i wneud ar y cais hwn i hepgor dirwy."
-                : "This fine waiver has already been decided."),
+            (
+                kind.expiredMessage,
+                welsh
+                    ? "Mae'r cais hwn i hepgor dirwy wedi dod i ben."
+                    : "This fine waiver has expired."
+            ),
+            (
+                kind.alreadyDecidedMessage,
+                welsh
+                    ? "Mae penderfyniad eisoes wedi'i wneud ar y cais hwn i hepgor dirwy."
+                    : "This fine waiver has already been decided."
+            ),
         ]
         for (message, expected) in messages {
             guard case .resource(var resource) = message else {
@@ -2341,7 +2454,10 @@ struct RenewalDetailFocusTests {
 decision_hold_control_tests_output_example = """
 //
 // # DecisionHoldControlTests.swift
-// Exercises decision hold control in isolation.
+// Exercises decision hold control in isolation. The test drives a mounted decision control
+// through input and focus changes. Interrupted holds must leave the approval untouched, and an
+// eligible confirmation must reach the callback only once even if the control receives further
+// input during the transition.
 //
 // ## Provides
 // - `DecisionHoldControlTests`: a mounted Deny control whose Space release reaches another view
@@ -2350,7 +2466,8 @@ decision_hold_control_tests_output_example = """
 //
 // ## Related Files
 // - `../../../Sources/{Project}Feature{Feature}/Windows/DecisionHoldControl.swift`: hold feedback
-// - `../../../Sources/{Project}CoreUI/Components/HoldResponderView.swift`: keyboard events
+// - `../../../Sources/{Project}CoreUI/Components/HoldResponderView.swift`: delivers key events
+//   while the decision control has focus
 //
 // ## Architecture Layer: Testing (feature)
 // ## Bounded Context: renewals
@@ -2367,13 +2484,14 @@ decision_hold_control_tests_output_example = """
 // Related_tickets: N/A
 //
 
-@testable import {Project}Feature{Feature}
 import AppKit
 import Foundation
-import SwiftUI
-import Testing
 import {Project}CoreTesting
 import {Project}CoreUI
+import SwiftUI
+import Testing
+
+@testable import {Project}Feature{Feature}
 
 @Suite("Decision hold control", .serialized)
 @MainActor
@@ -2513,7 +2631,10 @@ struct DecisionHoldControlTests {
 sign_in_tests_example = """
 //
 // # SignInViewModelTests.swift
-// Exercises settings sign-in in isolation.
+// Exercises settings sign-in in isolation. Scripted challenges and verification failures exercise
+// both steps of the form. The suite checks validation, cancellation and reporting alongside the
+// calls recorded by the member service so a repeated tap cannot create another request while the
+// first is pending.
 //
 // ## Provides
 // - `SignInViewModelTests`: a valid number and code sign in; an invalid number or code makes no
@@ -2546,14 +2667,15 @@ sign_in_tests_example = """
 // Related_tickets: N/A
 //
 
-@testable import {Project}FeaturePreferences
 import Foundation
-import SwiftUI
-import Testing
 import {Project}CoreCommon
 import {Project}CoreTesting
 import {Project}CoreUI
 import {Project}Sdk
+import SwiftUI
+import Testing
+
+@testable import {Project}FeaturePreferences
 
 @Suite("Settings sign-in", .timeLimit(.minutes(1)))
 @MainActor
@@ -2619,9 +2741,11 @@ struct SignInViewModelTests {
         #expect(model.state.notice?.message == nil)
     }
 
-    @Test("Send code authentication refusals stay on the phone step", arguments: [
-        ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
-    ])
+    @Test(
+        "Send code authentication refusals stay on the phone step",
+        arguments: [
+            ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
+        ])
     func sendCodeRefused(code: ErrorCode) async {
         let members = FakeMembers()
         let logger = RecordingLogger()
@@ -2740,17 +2864,20 @@ struct SignInViewModelTests {
         } else {
             await model.onEvent(.sendCode("+447700900123"))
         }
-        #expect(model.state.notice == .failed(
-            message: verifying
-                ? UiText("core_ui_error_unknown", bundle: CoreUIStrings.bundle)
-                : CoreUIStrings.genericError,
-            retryable: true,
-            reference: reference,
-            unknownCode: true,
-        ))
+        #expect(
+            model.state.notice
+                == .failed(
+                    message: verifying
+                        ? UiText("core_ui_error_unknown", bundle: CoreUIStrings.bundle)
+                        : CoreUIStrings.genericError,
+                    retryable: true,
+                    reference: reference,
+                    unknownCode: true,
+                ))
         #expect(model.state.notice?.offersReport == true)
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
-        let fields: [AppLogField] = reference.map { [.correlationId($0), .errorCode(unknown)] }
+        let fields: [AppLogField] =
+            reference.map { [.correlationId($0), .errorCode(unknown)] }
             ?? [.errorCode(unknown)]
         #expect(logger.entries.map(\\.fields) == [fields])
         await model.onEvent(.reportClicked)
@@ -2783,22 +2910,26 @@ struct SignInViewModelTests {
         let unavailable = SdkError.unavailable(code: ErrorCodes.backendUnavailable)
         await members.failNext(with: unavailable)
         await model.onEvent(.sendCode("+447700900123"))
-        #expect(model.state.notice == .failed(
-            message: ErrorMessageMapper().map(unavailable),
-            retryable: true,
-            unknownCode: false,
-        ))
+        #expect(
+            model.state.notice
+                == .failed(
+                    message: ErrorMessageMapper().map(unavailable),
+                    retryable: true,
+                    unknownCode: false,
+                ))
         #expect(model.state.notice?.offersReport == false)
         await model.onEvent(.reportClicked)
 
         let storeLocked = SdkError.codeRefused(code: ErrorCodes.storeLocked)
         await members.failNext(with: storeLocked)
         await model.onEvent(.sendCode("+447700900123"))
-        #expect(model.state.notice == .failed(
-            message: ErrorMessageMapper().map(storeLocked),
-            retryable: false,
-            unknownCode: false,
-        ))
+        #expect(
+            model.state.notice
+                == .failed(
+                    message: ErrorMessageMapper().map(storeLocked),
+                    retryable: false,
+                    unknownCode: false,
+                ))
         await model.onEvent(.reportClicked)
 
         await model.onEvent(.sendCode("+447700900123"))
@@ -2809,10 +2940,11 @@ struct SignInViewModelTests {
 
         var effects = model.effects().makeAsyncIterator()
         #expect(await effects.next() == .report(nil))
-        #expect(logger.entries.map(\\.fields) == [
-            [.errorCode(ErrorCodes.backendUnavailable)],
-            [.errorCode(ErrorCodes.storeLocked)],
-        ])
+        #expect(
+            logger.entries.map(\\.fields) == [
+                [.errorCode(ErrorCodes.backendUnavailable)],
+                [.errorCode(ErrorCodes.storeLocked)],
+            ])
     }
 
     @Test(
@@ -2835,14 +2967,17 @@ struct SignInViewModelTests {
             reference = challenge.correlationId
             await model.onEvent(.verify("123456"))
         }
-        #expect(model.state.notice == .failed(
-            message: CoreUIStrings.genericError,
-            retryable: false,
-            reference: reference,
-            unknownCode: true,
-        ))
+        #expect(
+            model.state.notice
+                == .failed(
+                    message: CoreUIStrings.genericError,
+                    retryable: false,
+                    reference: reference,
+                    unknownCode: true,
+                ))
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
-        let fields: [AppLogField] = (reference.map { [.correlationId($0)] } ?? [])
+        let fields: [AppLogField] =
+            (reference.map { [.correlationId($0)] } ?? [])
             + [.errorCode(ErrorCodes.internal)]
         #expect(logger.entries.map(\\.fields) == [fields])
         await model.onEvent(.reportClicked)
@@ -2853,11 +2988,12 @@ struct SignInViewModelTests {
     @Test("the form renders Report only for a failure that offers it")
     func formRendersReportOnlyWhenOffered() {
         func height(_ notice: SignInNotice?) -> Int {
-            let renderer = ImageRenderer(content: SignInScreen(
-                state: .display(SignInUiState(notice: notice), phone: "", code: ""),
-                focus: .init(),
-                onEvent: { _ in },
-            ))
+            let renderer = ImageRenderer(
+                content: SignInScreen(
+                    state: .display(SignInUiState(notice: notice), phone: "", code: ""),
+                    focus: .init(),
+                    onEvent: { _ in },
+                ))
             return renderer.cgImage?.height ?? 0
         }
         let text = UiText.plain("The service is not available right now.")
@@ -3061,19 +3197,23 @@ struct SignInViewModelTests {
 device_control_tests_output_example = """
 //
 // # DeviceControlSettingsTests.swift
-// Exercises settings device control in isolation.
+// Exercises settings device control in isolation. The cases distinguish missing consent from a
+// denied permission and a capability unavailable in the current build. Each row must present the
+// relevant explanation and offer only the action that can change the reported condition for that
+// permission.
 //
 // ## Provides
-// - `DeviceControlSettingsTests`: the Settings device-control row for every gate state, no row in a
+// - `DeviceControlSettingsTests`: the Settings device-control row for every gate state, no row in
+//   a
 //   build or on a Mac without device control, the MAS build included, the consent row before
 //   consent whatever the SDK reported, each refused permission's own explanation and pane, both
 //   languages' rows and System Settings URLs
 //
 // ## Related Files
-// - `../../../Sources/{Project}FeaturePreferences/ViewModels/SignInViewModel.swift`: the model
-// - `../../../Sources/{Project}FeaturePreferences/Windows/SettingsRoute.swift`: event handling
-// - `../../../Sources/{Project}FeaturePreferences/State/SettingsUiState.swift`: the account
-//   projection and device-control row
+// - `../../../Sources/{Project}FeaturePreferences/Windows/DeviceControlSection.swift`
+//   displays the action available for the current permission.
+// - `../../../Sources/{Project}FeaturePreferences/State/DeviceControlSettingsRow.swift`
+//   selects the explanation and permission pane.
 //
 // ## Architecture Layer: Testing (feature)
 // ## Bounded Context: preferences
@@ -3090,14 +3230,15 @@ device_control_tests_output_example = """
 // Related_tickets: N/A
 //
 
-@testable import {Project}FeaturePreferences
 import Foundation
-import SwiftUI
-import Testing
 import {Project}CoreCommon
 import {Project}CoreTesting
 import {Project}CoreUI
 import {Project}Sdk
+import SwiftUI
+import Testing
+
+@testable import {Project}FeaturePreferences
 
 @Suite("Settings device control")
 @MainActor
@@ -3210,7 +3351,8 @@ struct DeviceControlSettingsTests {
             .consent, .denied(.accessibility), .denied(.screenRecording), .denied(.automation),
             .restricted, .enabled,
         ]
-        let texts = [DeviceControlSettingsRow.title] + rows.map(\\.message)
+        let texts =
+            [DeviceControlSettingsRow.title] + rows.map(\\.message)
             + rows.compactMap(\\.actionLabel)
         #expect(texts.count == 12)
         for text in texts {
@@ -3247,14 +3389,19 @@ struct DeviceControlSettingsTests {
 loans_list_tests_example = """
 //
 // # Loans List View Model Tests
-// Exercises successful reads, cancellation, authentication and recovery through typed events.
+// Exercises successful reads, cancellation, authentication and recovery through typed events. The
+// suite supplies individual desk snapshots and observes list state, log entries and navigation
+// effects together. A cancelled operation must leave the last visible result in place and avoid
+// reporting a failure from an obsolete read.
 //
 // ## Provides
-// - `LoansListViewModelTests`: desk transitions and navigation effects
+// - `LoansListViewModelTests`: desk transitions and navigation effects for the current window and
+//   its controls
 //
 // ## Related Files
 // - `../../../Sources/{Project}FeatureLoans/ViewModels/LoansListViewModel.swift`: the model
 // - `../../../Sources/{Project}FeatureLoans/Dependencies/LoansDependencies.swift`: the desk source
+//   injected for controlled reads and scripted failures
 //
 // ## Architecture Layer: Testing (feature)
 // ## Bounded Context: loans
@@ -3267,16 +3414,17 @@ loans_list_tests_example = """
 // Updated_by: N/A
 // Reviewed_by: Tech Lead
 // Review_date: N/A
-// Domain_expert: Product Owner
+// Domain_expert: macOS Platform Lead
 // Related_tickets: N/A
 //
-@testable import {Project}FeatureLoans
+
 import Foundation
-import Testing
-import {Project}CoreCommon
 import {Project}CoreTesting
 import {Project}CoreUI
 import {Project}Sdk
+import Testing
+
+@testable import {Project}FeatureLoans
 
 @Suite("Loans list view model", .timeLimit(.minutes(1)))
 @MainActor
@@ -3294,9 +3442,11 @@ struct LoansListViewModelTests {
         #expect(model.state == .loading)
         await loans.setDesk(.failed(.unavailable(code: code)))
         await model.onEvent(.appeared)
-        #expect(model.state == .failed(
-            message: CoreUIStrings.genericError, retryable: true, unknownCode: true,
-        ))
+        #expect(
+            model.state
+                == .failed(
+                    message: CoreUIStrings.genericError, retryable: true, unknownCode: true,
+                ))
         await model.onEvent(.reportClicked)
         var effects = model.effects().makeAsyncIterator()
         #expect(await effects.next() == .report(nil))
@@ -3306,14 +3456,17 @@ struct LoansListViewModelTests {
         await loans.setDesk(.failed(.codeRefused(code: ErrorCodes.tokenExpired)))
         await model.onEvent(.retryClicked)
         #expect(await effects.next() == .signInRequired)
-        #expect(logger.entries.map(\\.fields) == [
-            [.errorCode(code)], [.errorCode(ErrorCodes.tokenExpired)],
-        ])
+        #expect(
+            logger.entries.map(\\.fields) == [
+                [.errorCode(code)], [.errorCode(ErrorCodes.tokenExpired)],
+            ])
     }
 
-    @Test("Authentication opens sign-in without a failure banner", arguments: [
-        ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
-    ])
+    @Test(
+        "Authentication opens sign-in without a failure banner",
+        arguments: [
+            ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
+        ])
     func authentication(code: ErrorCode) async {
         let logger = RecordingLogger()
         let model = LoansListViewModel(
@@ -3351,17 +3504,21 @@ struct LoansListViewModelTests {
             loanId: try #require(LoanId(rawValue: "LN-1042")), memberReference: "M-1042",
         )
         actor Desk {
+            let started = AsyncStream<Void>.makeStream()
+            let waiting = AsyncStream<Void>.makeStream()
             var reads = 0
-            func read(_ row: LoansListSource.Row) throws -> [LoansListSource.Row] {
+            func read(_ row: LoansListSource.Row) async throws -> [LoansListSource.Row] {
                 reads += 1
                 if reads == 1 { return [row] }
                 if reads == 2 { throw CancellationError() }
                 if reads == 4 { throw SdkError.codeRefused(code: ErrorCodes.storeLocked) }
-                withUnsafeCurrentTask { $0?.cancel() }
+                started.continuation.yield()
+                for await _ in waiting.stream { break }
                 throw SdkError.codeRefused(code: ErrorCodes.tokenExpired)
             }
         }
         let desk = Desk()
+        let started = desk.started
         let logger = RecordingLogger()
         let model = LoansListViewModel(
             source: LoansListSource(read: { try await desk.read(row) }),
@@ -3372,7 +3529,10 @@ struct LoansListViewModelTests {
         #expect(model.state == .loaded([row]))
         await model.onEvent(.appeared)
         #expect(model.state == .loaded([row]))
-        await Task { await model.onEvent(.appeared) }.value
+        let request = Task { await model.onEvent(.appeared) }
+        for await _ in started.stream { break }
+        request.cancel()
+        await request.value
         #expect(model.state == .loaded([row]))
         #expect(logger.entries.isEmpty)
 

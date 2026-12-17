@@ -101,7 +101,7 @@ final class {Screen}ViewModel {
     /// Identifies the approval for both reads and decisions.
     private let id: {Arg}
     /// Reads the approval and submits decisions.
-    private let surface: {Surface}
+    private {SurfaceFields}
     /// Converts SDK values into display models and statuses.
     private let mapper: {Name}UiMapper
     /// Maps error codes to localized recovery text.
@@ -117,13 +117,13 @@ final class {Screen}ViewModel {
     /// Binds one approval to the injected surface, mapper, messages and logger.
     init(
         id: {Arg},
-        surface: {Surface},
+        {SurfaceInitParams}
         mapper: {Name}UiMapper,
         messages: ErrorMessageMapper,
         logger: Logger,
     ) {
         self.id = id
-        self.surface = surface
+        {SurfaceInitAssignments}
         self.mapper = mapper
         self.messages = messages
         self.logger = logger
@@ -190,6 +190,7 @@ final class {Screen}ViewModel {
             try Task.checkCancellation()
             guard isCurrentRead(generation) else { return }
             guard let uiModel = mapper.map(model) else {
+                if state != .unsupported { logger.log(.featureActionFailed, []) }
                 state = .unsupported
                 return
             }
@@ -227,7 +228,7 @@ final class {Screen}ViewModel {
             if let handoff = outcome.handoff {
                 emit(.init(handoff: handoff))
             }
-        } catch where Task.isCancelled || error is CancellationError {
+        } catch  where Task.isCancelled || error is CancellationError {
             return
         } catch let error as SdkError where error.code == ErrorCodes.renewalTimeBoxEnded {
             state = .expired(uiModel.kind)
@@ -637,7 +638,7 @@ would outlive the Route and could assign after disappear.
 """
 
 [imports]
-ordering = "alphabetical; @testable first in a test; no import groups. Foundation and Observation sort before the first-party modules and the SDK."
+ordering = "Sort regular imports alphabetically after substitution, followed by sorted @testable imports."
 notes = """
 The file imports `Observation` for `@Observable` and `@ObservationIgnored` (because SwiftUI is
 forbidden here), the SDK's public surface protocol and error type, the app's logger and error table,
@@ -731,7 +732,9 @@ output_example = """
 //
 // # RenewalDetailViewModel.swift
 // The state machine of the renewal detail window: loads one renewal, acknowledges the review and
-// submits one decision.
+// submits one decision. A read that finishes after a decision must leave the outcome intact. If
+// submission is interrupted the route requests reconciliation so the window can recover without
+// sending the same decision again.
 //
 // ## Provides
 // - `RenewalDetailViewModel`: the observable model the Route owns with `@State`
@@ -757,11 +760,12 @@ output_example = """
 // Domain_expert: Product Owner
 // Related_tickets: N/A
 //
+
 import Foundation
-import Observation
 import {Project}CoreCommon
 import {Project}CoreUI
 import {Project}Sdk
+import Observation
 
 /// The state machine of the renewal detail window.
 ///
@@ -890,7 +894,10 @@ final class RenewalDetailViewModel {
 
     /// Creates the model for one `RenewalDetailUiState`.
     ///
-    /// Purpose: Bind the window to its dependencies before it receives its first intent.
+    /// Purpose: Bind the window to its dependencies before it receives its first intent. The
+    /// route owns this instance across view updates. Construction installs the injected
+    /// operations without starting a request, so the first event can be tested independently of
+    /// view creation and a redraw cannot duplicate an operation already in progress.
     ///
     /// Parameters:
     /// - `id: ApprovalId` identifies the approval.
@@ -901,9 +908,11 @@ final class RenewalDetailViewModel {
     ///
     /// Returns: A model in the loading state, ready for its first read.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -929,25 +938,37 @@ final class RenewalDetailViewModel {
 
     /// Opens the effect stream for this window.
     ///
-    /// Purpose: Replace the previous subscriber while preserving every unclaimed action.
+    /// Purpose: Replace the previous subscriber while preserving every unclaimed action. A
+    /// collector that leaves the hierarchy must stop receiving actions. A new subscription takes
+    /// over pending deliveries in order, allowing the window to handle requests that arrived
+    /// between appearances without repeating an already claimed action.
     ///
-    /// Parameters: None.
+    /// Parameters: This operation takes no arguments from the caller.
     ///
-    /// Returns: An asynchronous stream of `RenewalDetailUiEffect` values.
+    /// Returns: An asynchronous stream of `RenewalDetailUiEffect` values. The caller can use this
+    /// result directly without a second lookup.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Replace the active subscription and keep unclaimed actions in order.
+    /// Workflow: Replace the active subscription and keep unclaimed actions in order. The route
+    /// observes the current model and handles any pending actions for the window while its
+    /// subscription remains active.
     ///
-    /// UI State Updates: None. Collection leaves the displayed state unchanged.
+    /// UI State Updates: None. Collection leaves the displayed state unchanged. The route reads
+    /// the latest state directly from its model whenever the screen redraws.
     ///
-    /// Effects Emitted: Deliver queued actions without synthesizing new events.
+    /// Effects Emitted: Deliver queued actions without synthesizing new events. The active route
+    /// handles delivery.
     ///
     /// Surfaces Used: None. The collector reads only the effect queue.
     ///
-    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions.
+    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions. The route
+    /// handles only the effects the model delivers and never retries an interrupted operation on
+    /// its own.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -963,26 +984,38 @@ final class RenewalDetailViewModel {
 
     /// Delivers queued actions to the active Route.
     ///
-    /// Purpose: Begin each action in the same actor turn that claims it from the shared queue.
+    /// Purpose: Begin each action in the same actor turn that claims it from the shared queue. A
+    /// collector that leaves the hierarchy must stop receiving actions. A new subscription takes
+    /// over pending deliveries in order, allowing the window to handle requests that arrived
+    /// between appearances without repeating an already claimed action.
     ///
     /// Parameters:
     /// - `perform` handles one `RenewalDetailUiEffect` asynchronously on the main actor.
     ///
-    /// Returns: Void when collection ends. Unclaimed actions remain queued.
+    /// Returns: Void when collection ends. Unclaimed actions remain queued. The caller can use
+    /// this result directly without a second lookup.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Claim one action and start the handler before awaiting the next action.
+    /// Workflow: Claim one action and start the handler before awaiting the next action. The
+    /// route observes the current model and handles any pending actions for the window while its
+    /// subscription remains active.
     ///
-    /// UI State Updates: None. Collection leaves the displayed state unchanged.
+    /// UI State Updates: None. Collection leaves the displayed state unchanged. The route reads
+    /// the latest state directly from its model whenever the screen redraws.
     ///
-    /// Effects Emitted: Deliver queued actions without synthesizing new events.
+    /// Effects Emitted: Deliver queued actions without synthesizing new events. The active route
+    /// handles delivery.
     ///
     /// Surfaces Used: None. The collector reads only the effect queue.
     ///
-    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions.
+    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions. The route
+    /// handles only the effects the model delivers and never retries an interrupted operation on
+    /// its own.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1010,27 +1043,35 @@ final class RenewalDetailViewModel {
 
     /// Selects the spoken text for an outcome.
     ///
-    /// Purpose: Include the SDK code with a terminal refusal so the Screen can announce it without
-    /// interpreting the error.
+    /// Purpose: Include the SDK code with a terminal refusal so the Screen can announce it
+    /// without interpreting the error. A read that finishes after a decision must leave the
+    /// outcome intact. If submission is interrupted the route requests reconciliation so the
+    /// window can recover without sending the same decision again.
     ///
     /// Parameters:
     /// - `state: RenewalDetailUiState` is the value about to appear.
     ///
     /// Returns: The decision label or coded refusal, or nil outside an outcome.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Match the terminal state to its localized announcement.
+    /// Workflow: Match the terminal state to its localized announcement. The route observes the
+    /// current model and handles any pending actions for the window while its subscription
+    /// remains active.
     ///
-    /// UI State Updates: None. The method only reads the supplied state.
+    /// UI State Updates: None. The method only reads the supplied state. The route reads the
+    /// latest state directly from its model whenever the screen redraws.
     ///
     /// Effects Emitted: None. The screen chooses when to announce the text.
     ///
-    /// Surfaces Used: None. Catalog lookup uses the local bundle.
+    /// Surfaces Used: None. Catalog lookup uses the local bundle. No service request is needed.
     ///
-    /// Error Handling: A nonterminal state returns nil.
+    /// Error Handling: A nonterminal state returns nil. The route handles only the effects the
+    /// model delivers and never retries an interrupted operation on its own.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1065,22 +1106,28 @@ final class RenewalDetailViewModel {
     /// Handles one intent from the window.
     ///
     /// Purpose: Keep the decision tied to the acknowledged approval until the person closes its
-    /// outcome.
+    /// outcome. A read that finishes after a decision must leave the outcome intact. If
+    /// submission is interrupted the route requests reconciliation so the window can recover
+    /// without sending the same decision again.
     ///
     /// Parameters:
     /// - `event: RenewalDetailUiEvent` is the intent raised by the Route or Screen.
     ///
     /// Returns: Void. The Route observes state changes and collects queued actions.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Workflow: Read on appearance or Retry, require acknowledgement before deciding and route
-    /// Report, Close or a banner to its handler.
+    /// Report, Close or a banner to its handler. The route observes the current model and handles
+    /// any pending actions for the window while its subscription remains active.
     ///
     /// UI State Updates: Replace the approval state on reads and decisions. A banner updates its
-    /// own text.
+    /// own text. The route reads the latest state directly from its model whenever the screen
+    /// redraws.
     ///
     /// Effects Emitted:
     /// - Dismissal, support, sign-in, checkout launch or failure, and reconciliation after
@@ -1089,7 +1136,9 @@ final class RenewalDetailViewModel {
     /// Surfaces Used:
     /// - The detail source reads, approves or denies the selected approval.
     ///
-    /// Error Handling: Keep terminal refusals visible. Log other failures and offer recovery.
+    /// Error Handling: Keep terminal refusals visible. Log other failures and offer recovery. The
+    /// route handles only the effects the model delivers and never retries an interrupted
+    /// operation on its own.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1121,19 +1170,24 @@ final class RenewalDetailViewModel {
     /// Reads the current approval.
     ///
     /// Purpose: Refresh the approval on appearance, Retry or reconciliation while protecting an
-    /// active decision and its outcome.
+    /// active decision and its outcome. A newer request or a submitted decision takes precedence
+    /// over an earlier read. Check the generation after suspension before assigning the result so
+    /// an obsolete response cannot replace an outcome the person has already seen.
     ///
-    /// Parameters: None.
+    /// Parameters: This operation takes no arguments from the caller.
     ///
     /// Returns: Void. A current read updates the window or requests sign-in. Cancelled and
     /// superseded reads leave the window unchanged.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Workflow: Ignore reads during submission or after an outcome. Accept only the latest
-    /// active read.
+    /// active read. The route observes the current model and handles any pending actions for the
+    /// window while its subscription remains active.
     ///
     /// UI State Updates: Show empty for a missing approval, unsupported for an unknown kind, or
     /// the mapped model and title for a supported approval.
@@ -1143,7 +1197,8 @@ final class RenewalDetailViewModel {
     /// Surfaces Used: The injected approval source reads the current id.
     ///
     /// Error Handling: Discard stale and cancelled results. Map and log other failures through
-    /// the shared handler.
+    /// the shared handler. The route handles only the effects the model delivers and never
+    /// retries an interrupted operation on its own.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1168,6 +1223,7 @@ final class RenewalDetailViewModel {
                 return
             }
             guard let model = mapper.map(review, id: id) else {
+                if state != .unsupported { logger.log(.featureActionFailed, []) }
                 state = .unsupported
                 return
             }
@@ -1209,7 +1265,7 @@ final class RenewalDetailViewModel {
             if let handoff = receipt.handoff {
                 emit(.init(handoff: handoff))
             }
-        } catch where Task.isCancelled || error is CancellationError {
+        } catch  where Task.isCancelled || error is CancellationError {
             return
         } catch let error as SdkError where error.code == ErrorCodes.renewalTimeBoxEnded {
             state = .expired(model.kind)
@@ -1274,10 +1330,13 @@ final class RenewalDetailViewModel {
 history_state_output_example = """
 //
 // # RenewalHistoryUiState.swift
-// Describes the renewal history values that the window can display after each transition.
+// Describes the renewal history values that the window can display after each transition. The
+// screen can distinguish a pending read from a missing loan, a formatted count or a failure.
+// Keeping recovery information with the failure lets the route offer the correct action for that
+// result.
 //
 // ## Provides
-// - `RenewalHistoryUiState`: the current window content
+// - `RenewalHistoryUiState`: the values shown after each transition in the model
 //
 // ## Related Files
 // - `../ViewModels/RenewalHistoryViewModel.swift`: handles intents and publishes each state
@@ -1411,10 +1470,13 @@ nonisolated enum RenewalHistoryUiState: Equatable, Sendable {
 history_event_output_example = """
 //
 // # RenewalHistoryUiEvent.swift
-// Names the renewal history actions that the window forwards to the model.
+// Names the renewal history actions that the window forwards to the model. Appearance and retry
+// request the current count for the selected loan. Recovery actions pass through the model so a
+// report can use the reference attached to the visible failure without exposing it to the screen.
 //
 // ## Provides
-// - `RenewalHistoryUiEvent`: the intents accepted by the model
+// - `RenewalHistoryUiEvent`: the intents accepted by the model for the current window and its
+//   controls
 //
 // ## Related Files
 // - `../ViewModels/RenewalHistoryViewModel.swift`: handles intents and publishes each state
@@ -1519,7 +1581,10 @@ nonisolated enum RenewalHistoryUiEvent: Equatable, Sendable {
 history_effect_output_example = """
 //
 // # RenewalHistoryUiEffect.swift
-// Carries one renewal history navigation request from the model to the active Route.
+// Carries one renewal history navigation request from the model to the active Route. The model
+// emits a request when a read requires authentication or a failure warrants a report. The route
+// supplies the host action, leaving the displayed count and the navigation request independent of
+// one another.
 //
 // ## Provides
 // - `RenewalHistoryUiEffect`: the requests delivered once to the Route
@@ -1620,7 +1685,9 @@ nonisolated enum RenewalHistoryUiEffect: Equatable, Sendable {
 history_output_example = """
 //
 // # RenewalHistoryViewModel.swift
-// Reads the renewal count for one loan and maps failed reads to recovery actions.
+// Reads the renewal count for one loan and maps failed reads to recovery actions. The model reads
+// the current desk and selects the requested loan. A missing entry leads to an empty state, while
+// an authentication failure asks the host to help restore the session.
 //
 // ## Provides
 // - `RenewalHistoryViewModel`: the observable model owned by the Route
@@ -1648,10 +1715,10 @@ history_output_example = """
 //
 
 import Foundation
-import Observation
 import {Project}CoreCommon
 import {Project}CoreUI
 import {Project}Sdk
+import Observation
 
 /// The read-only renewal history model.
 ///
@@ -1731,7 +1798,10 @@ final class RenewalHistoryViewModel {
 
     /// Creates the model for one `RenewalHistoryUiState`.
     ///
-    /// Purpose: Bind the window to its dependencies before it receives its first intent.
+    /// Purpose: Bind the window to its dependencies before it receives its first intent. The
+    /// route owns this instance across view updates. Construction installs the injected
+    /// operations without starting a request, so the first event can be tested independently of
+    /// view creation and a redraw cannot duplicate an operation already in progress.
     ///
     /// Parameters:
     /// - `loanId: LoanId` selects the loan.
@@ -1741,9 +1811,11 @@ final class RenewalHistoryViewModel {
     ///
     /// Returns: A model in the loading state, ready for its first read.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Created_on: 11th-Dec-2026
     /// Created_by: Rusty
@@ -1767,25 +1839,37 @@ final class RenewalHistoryViewModel {
 
     /// Opens the effect stream for this window.
     ///
-    /// Purpose: Replace the previous subscriber while preserving every unclaimed action.
+    /// Purpose: Replace the previous subscriber while preserving every unclaimed action. A
+    /// collector that leaves the hierarchy must stop receiving actions. A new subscription takes
+    /// over pending deliveries in order, allowing the window to handle requests that arrived
+    /// between appearances without repeating an already claimed action.
     ///
-    /// Parameters: None.
+    /// Parameters: This operation takes no arguments from the caller.
     ///
-    /// Returns: An asynchronous stream of `RenewalHistoryUiEffect` values.
+    /// Returns: An asynchronous stream of `RenewalHistoryUiEffect` values. The caller can use
+    /// this result directly without a second lookup.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Replace the active subscription and keep unclaimed actions in order.
+    /// Workflow: Replace the active subscription and keep unclaimed actions in order. The route
+    /// observes the current model and handles any pending actions for the window while its
+    /// subscription remains active.
     ///
-    /// UI State Updates: None. Collection leaves the displayed state unchanged.
+    /// UI State Updates: None. Collection leaves the displayed state unchanged. The route reads
+    /// the latest state directly from its model whenever the screen redraws.
     ///
-    /// Effects Emitted: Deliver queued actions without synthesizing new events.
+    /// Effects Emitted: Deliver queued actions without synthesizing new events. The active route
+    /// handles delivery.
     ///
     /// Surfaces Used: None. The collector reads only the effect queue.
     ///
-    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions.
+    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions. The route
+    /// handles only the effects the model delivers and never retries an interrupted operation on
+    /// its own.
     ///
     /// Created_on: 11th-Dec-2026
     /// Created_by: Rusty
@@ -1801,26 +1885,38 @@ final class RenewalHistoryViewModel {
 
     /// Delivers queued actions to the active Route.
     ///
-    /// Purpose: Begin each action in the same actor turn that claims it from the shared queue.
+    /// Purpose: Begin each action in the same actor turn that claims it from the shared queue. A
+    /// collector that leaves the hierarchy must stop receiving actions. A new subscription takes
+    /// over pending deliveries in order, allowing the window to handle requests that arrived
+    /// between appearances without repeating an already claimed action.
     ///
     /// Parameters:
     /// - `perform` handles one `RenewalHistoryUiEffect` asynchronously on the main actor.
     ///
-    /// Returns: Void when collection ends. Unclaimed actions remain queued.
+    /// Returns: Void when collection ends. Unclaimed actions remain queued. The caller can use
+    /// this result directly without a second lookup.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Claim one action and start the handler before awaiting the next action.
+    /// Workflow: Claim one action and start the handler before awaiting the next action. The
+    /// route observes the current model and handles any pending actions for the window while its
+    /// subscription remains active.
     ///
-    /// UI State Updates: None. Collection leaves the displayed state unchanged.
+    /// UI State Updates: None. Collection leaves the displayed state unchanged. The route reads
+    /// the latest state directly from its model whenever the screen redraws.
     ///
-    /// Effects Emitted: Deliver queued actions without synthesizing new events.
+    /// Effects Emitted: Deliver queued actions without synthesizing new events. The active route
+    /// handles delivery.
     ///
     /// Surfaces Used: None. The collector reads only the effect queue.
     ///
-    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions.
+    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions. The route
+    /// handles only the effects the model delivers and never retries an interrupted operation on
+    /// its own.
     ///
     /// Created_on: 11th-Dec-2026
     /// Created_by: Rusty
@@ -1837,20 +1933,26 @@ final class RenewalHistoryViewModel {
     /// Handles one intent from the window.
     ///
     /// Purpose: Read one loan's renewal count and allow recovery after an empty or failed read.
+    /// The model reads the current desk and selects the requested loan. A missing entry leads to
+    /// an empty state, while an authentication failure asks the host to help restore the session.
     ///
     /// Parameters:
     /// - `event: RenewalHistoryUiEvent` is the intent raised by the Route or Screen.
     ///
     /// Returns: Void. The Route observes state changes and collects queued actions.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Workflow: Read on appearance, retry only when eligible and forward Report for an eligible
-    /// failure.
+    /// failure. The route observes the current model and handles any pending actions for the
+    /// window while its subscription remains active.
     ///
     /// UI State Updates: Only the newest live read replaces the entire state on the main actor.
+    /// The route reads the latest state directly from its model whenever the screen redraws.
     ///
     /// Effects Emitted:
     /// - Request sign-in for authentication errors or support for an eligible Report.
@@ -1858,8 +1960,9 @@ final class RenewalHistoryViewModel {
     /// Surfaces Used:
     /// - The injected history read looks up the loan by identifier.
     ///
-    /// Error Handling: Log each live failure once. Map its code to recovery text or use the generic
-    /// fallback.
+    /// Error Handling: Log each live failure once. Map its code to recovery text or use the
+    /// generic fallback. The route handles only the effects the model delivers and never retries
+    /// an interrupted operation on its own.
     ///
     /// Created_on: 11th-Dec-2026
     /// Created_by: Rusty
@@ -1930,10 +2033,12 @@ final class RenewalHistoryViewModel {
 sign_in_step_output_example = """
 //
 // # SignInStep.swift
-// Tracks the active sign-in step and keeps the SDK challenge available for verification.
+// Tracks the active sign-in step and keeps the SDK challenge available for verification. The
+// challenge belongs to the request that produced it. Starting over discards that context so a
+// later submission cannot verify a code against an earlier phone number or an expired attempt.
 //
 // ## Provides
-// - `SignInStep`: phone entry, code entry and confirmation
+// - `SignInStep`: phone entry, code entry and confirmation in the active window
 //
 // ## Related Files
 // - `../ViewModels/SignInViewModel.swift`: handles intents and publishes each state
@@ -2042,10 +2147,14 @@ nonisolated enum SignInStep: Equatable, Sendable {
 sign_in_notice_output_example = """
 //
 // # SignInNotice.swift
-// Describes input hints and failed requests, including when the form can offer Report.
+// Describes input hints and failed requests, including when the form can offer Report. A person
+// can correct an invalid entry locally or request another code after a refusal. The notice
+// retains any support information separately from the message so the screen never has to display
+// a raw error.
 //
 // ## Provides
-// - `SignInNotice`: localized feedback and optional support reference
+// - `SignInNotice`: localized feedback and optional support reference for the current window and
+//   its controls
 //
 // ## Related Files
 // - `../ViewModels/SignInViewModel.swift`: handles intents and publishes each state
@@ -2206,10 +2315,12 @@ nonisolated enum SignInNotice: Equatable, Sendable {
 sign_in_state_output_example = """
 //
 // # SignInUiState.swift
-// Describes the sign-in values that the window can display after each transition.
+// Describes the sign-in values that the window can display after each transition. The active step
+// determines which input to show. Submission and recovery information travel with the step so
+// controls can stay disabled during a request and become usable again after a cancellation.
 //
 // ## Provides
-// - `SignInUiState`: the current window content
+// - `SignInUiState`: the values shown after each transition in the model
 //
 // ## Related Files
 // - `../ViewModels/SignInViewModel.swift`: handles intents and publishes each state
@@ -2303,7 +2414,9 @@ nonisolated struct SignInUiState: Equatable, Sendable {
     /// Creates one complete sign-in form value.
     ///
     /// Purpose: Keep the step, submission flag and feedback together when the model replaces the
-    /// form.
+    /// form. The active step determines which input to show. Submission and recovery information
+    /// travel with the step so controls can stay disabled during a request and become usable
+    /// again after a cancellation.
     ///
     /// Parameters:
     /// - `step: SignInStep` defaults to phone entry.
@@ -2312,9 +2425,11 @@ nonisolated struct SignInUiState: Equatable, Sendable {
     ///
     /// Returns: The initial phone form or the supplied step and feedback.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Nonisolated. The result depends only on the supplied values.
+    /// Isolation: Nonisolated. The result depends only on the supplied values. Callers remain
+    /// responsible for entering the main actor before applying the result to a window.
     ///
     /// Created_on: 9th-Dec-2026
     /// Created_by: Rusty
@@ -2335,10 +2450,12 @@ nonisolated struct SignInUiState: Equatable, Sendable {
 sign_in_event_output_example = """
 //
 // # SignInUiEvent.swift
-// Names the sign-in actions that the window forwards to the model.
+// Names the sign-in actions that the window forwards to the model. The model validates the
+// current step before sending a request or verifying a response. Starting over and reporting an
+// error follow the same entry point so neither action needs direct access to the member service.
 //
 // ## Provides
-// - `SignInUiEvent`: the intents accepted by the model
+// - `SignInUiEvent`: the intents accepted by the model in the active window
 //
 // ## Related Files
 // - `../ViewModels/SignInViewModel.swift`: handles intents and publishes each state
@@ -2454,7 +2571,10 @@ nonisolated enum SignInUiEvent: Equatable, Sendable {
 sign_in_effect_output_example = """
 //
 // # SignInUiEffect.swift
-// Carries one sign-in navigation request from the model to the active Route.
+// Carries one sign-in navigation request from the model to the active Route. A report may carry
+// an opaque reference associated with the failed verification. The host records it through the
+// support callback, keeping the entered phone number and verification code out of the navigation
+// request.
 //
 // ## Provides
 // - `SignInUiEffect`: the requests delivered once to the Route
@@ -2545,7 +2665,9 @@ nonisolated enum SignInUiEffect: Equatable, Sendable {
 sign_in_output_example = """
 //
 // # SignInViewModel.swift
-// Requests and verifies a one-time code so a person can sign in again from Settings.
+// Requests and verifies a one-time code so a person can sign in again from Settings. Only one
+// request may be active for the current step. A cancellation restores input without publishing a
+// failure, and the next attempt uses the challenge associated with the visible form.
 //
 // ## Provides
 // - `SignInViewModel`: the observable model owned by the Route
@@ -2573,10 +2695,10 @@ sign_in_output_example = """
 //
 
 import Foundation
-import Observation
 import {Project}CoreCommon
 import {Project}CoreUI
 import {Project}Sdk
+import Observation
 
 /// The Settings sign-in model.
 ///
@@ -2661,18 +2783,24 @@ final class SignInViewModel {
 
     /// Creates the model for one `SignInUiState`.
     ///
-    /// Purpose: Bind the window to its dependencies before it receives its first intent.
+    /// Purpose: Bind the window to its dependencies before it receives its first intent. The
+    /// route owns this instance across view updates. Construction installs the injected
+    /// operations without starting a request, so the first event can be tested independently of
+    /// view creation and a redraw cannot duplicate an operation already in progress.
     ///
     /// Parameters:
     /// - `members: Members` issues challenges and verifies codes.
     /// - `messages: ErrorMessageMapper` localizes SDK errors.
     /// - `logger: Logger` records failed operations.
     ///
-    /// Returns: An idle model on the phone step.
+    /// Returns: An instance of An idle model on the phone step initialized with the configuration
+    /// supplied at this call site.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Created_on: 9th-Dec-2026
     /// Created_by: Rusty
@@ -2694,25 +2822,37 @@ final class SignInViewModel {
 
     /// Opens the effect stream for this window.
     ///
-    /// Purpose: Replace the previous subscriber while preserving every unclaimed action.
+    /// Purpose: Replace the previous subscriber while preserving every unclaimed action. A
+    /// collector that leaves the hierarchy must stop receiving actions. A new subscription takes
+    /// over pending deliveries in order, allowing the window to handle requests that arrived
+    /// between appearances without repeating an already claimed action.
     ///
-    /// Parameters: None.
+    /// Parameters: This operation takes no arguments from the caller.
     ///
-    /// Returns: An asynchronous stream of `SignInUiEffect` values.
+    /// Returns: An asynchronous stream of `SignInUiEffect` values. The caller can use this result
+    /// directly without a second lookup.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Replace the active subscription and keep unclaimed actions in order.
+    /// Workflow: Replace the active subscription and keep unclaimed actions in order. The route
+    /// observes the current model and handles any pending actions for the window while its
+    /// subscription remains active.
     ///
-    /// UI State Updates: None. Collection leaves the displayed state unchanged.
+    /// UI State Updates: None. Collection leaves the displayed state unchanged. The route reads
+    /// the latest state directly from its model whenever the screen redraws.
     ///
-    /// Effects Emitted: Deliver queued actions without synthesizing new events.
+    /// Effects Emitted: Deliver queued actions without synthesizing new events. The active route
+    /// handles delivery.
     ///
     /// Surfaces Used: None. The collector reads only the effect queue.
     ///
-    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions.
+    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions. The route
+    /// handles only the effects the model delivers and never retries an interrupted operation on
+    /// its own.
     ///
     /// Created_on: 9th-Dec-2026
     /// Created_by: Rusty
@@ -2728,26 +2868,38 @@ final class SignInViewModel {
 
     /// Delivers queued actions to the active Route.
     ///
-    /// Purpose: Begin each action in the same actor turn that claims it from the shared queue.
+    /// Purpose: Begin each action in the same actor turn that claims it from the shared queue. A
+    /// collector that leaves the hierarchy must stop receiving actions. A new subscription takes
+    /// over pending deliveries in order, allowing the window to handle requests that arrived
+    /// between appearances without repeating an already claimed action.
     ///
     /// Parameters:
     /// - `perform` handles one `SignInUiEffect` asynchronously on the main actor.
     ///
-    /// Returns: Void when collection ends. Unclaimed actions remain queued.
+    /// Returns: Void when collection ends. Unclaimed actions remain queued. The caller can use
+    /// this result directly without a second lookup.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Claim one action and start the handler before awaiting the next action.
+    /// Workflow: Claim one action and start the handler before awaiting the next action. The
+    /// route observes the current model and handles any pending actions for the window while its
+    /// subscription remains active.
     ///
-    /// UI State Updates: None. Collection leaves the displayed state unchanged.
+    /// UI State Updates: None. Collection leaves the displayed state unchanged. The route reads
+    /// the latest state directly from its model whenever the screen redraws.
     ///
-    /// Effects Emitted: Deliver queued actions without synthesizing new events.
+    /// Effects Emitted: Deliver queued actions without synthesizing new events. The active route
+    /// handles delivery.
     ///
     /// Surfaces Used: None. The collector reads only the effect queue.
     ///
-    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions.
+    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions. The route
+    /// handles only the effects the model delivers and never retries an interrupted operation on
+    /// its own.
     ///
     /// Created_on: 9th-Dec-2026
     /// Created_by: Rusty
@@ -2764,30 +2916,38 @@ final class SignInViewModel {
     /// Handles one intent from the window.
     ///
     /// Purpose: Serialize sign-in attempts and keep the challenge with the step that owns it.
+    /// Only one request may be active for the current step. A cancellation restores input without
+    /// publishing a failure, and the next attempt uses the challenge associated with the visible
+    /// form.
     ///
     /// Parameters:
     /// - `event: SignInUiEvent` is the intent raised by the Route or Screen.
     ///
     /// Returns: Void. The Route observes state changes and collects queued actions.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Ignore cancelled or busy submissions, validate input and submit, restart or report
-    /// as requested.
+    /// Workflow: Ignore cancelled or busy submissions, validate input and submit, restart or
+    /// report as requested. The route observes the current model and handles any pending actions
+    /// for the window while its subscription remains active.
     ///
     /// UI State Updates: Replace the form on submission and completion. Cancellation restores the
-    /// prior form.
+    /// prior form. The route reads the latest state directly from its model whenever the screen
+    /// redraws.
     ///
-    /// Effects Emitted:
-    /// - Report carries the eligible failure's optional reference.
+    /// Effects Emitted: - Report carries the eligible failure's optional reference. The active
+    /// route handles delivery.
     ///
     /// Surfaces Used:
     /// - Members sends a code or verifies the current challenge.
     ///
     /// Error Handling: Show input and refusal hints inline. Log other failures once and map their
-    /// recovery text.
+    /// recovery text. The route handles only the effects the model delivers and never retries an
+    /// interrupted operation on its own.
     ///
     /// Created_on: 9th-Dec-2026
     /// Created_by: Rusty
@@ -2898,10 +3058,12 @@ final class SignInViewModel {
 loans_list_state_output_example = """
 //
 // # LoansListUiState.swift
-// Describes the loans list values that the window can display after each transition.
+// Describes the loans list values that the window can display after each transition. The screen
+// can distinguish a read in progress from an empty desk, a collection of rows or a failed
+// request. Recovery information stays with its failure so buttons reflect the current result.
 //
 // ## Provides
-// - `LoansListUiState`: the current window content
+// - `LoansListUiState`: the values shown after each transition in the model
 //
 // ## Related Files
 // - `../ViewModels/LoansListViewModel.swift`: handles intents and publishes each state
@@ -3031,7 +3193,8 @@ nonisolated enum LoansListUiState: Equatable, Sendable {
     }
 
     #if DEBUG
-    /// The synthetic row shared by all loaded desk previews without contacting a live service.
+    /// Supplies a fixed loan and member reference for the loaded desk.
+    /// Used by: desk previews and snapshot comparisons in both languages.
     /// Created_on: 14th-Dec-2026
     /// Created_by: Sample Developer
     /// Updated_on: N/A
@@ -3052,10 +3215,12 @@ nonisolated enum LoansListUiState: Equatable, Sendable {
 loans_list_event_output_example = """
 //
 // # LoansListUiEvent.swift
-// Names the loans list actions that the window forwards to the model.
+// Names the loans list actions that the window forwards to the model. Appearance and retry ask
+// for a fresh desk snapshot. Reporting an error remains a separate intent so the model can check
+// the current failure before forwarding a reference to the host.
 //
 // ## Provides
-// - `LoansListUiEvent`: the intents accepted by the model
+// - `LoansListUiEvent`: the intents accepted by the model in the active window
 //
 // ## Related Files
 // - `../ViewModels/LoansListViewModel.swift`: handles intents and publishes each state
@@ -3160,7 +3325,10 @@ nonisolated enum LoansListUiEvent: Equatable, Sendable {
 loans_list_effect_output_example = """
 //
 // # LoansListUiEffect.swift
-// Carries one loans list navigation request from the model to the active Route.
+// Carries one loans list navigation request from the model to the active Route. A read that needs
+// authentication and a request to report an error have different destinations. The active route
+// handles each effect through its own callbacks, independently of how often SwiftUI redraws the
+// list.
 //
 // ## Provides
 // - `LoansListUiEffect`: the requests delivered once to the Route
@@ -3261,7 +3429,9 @@ nonisolated enum LoansListUiEffect: Equatable, Sendable {
 loans_list_output_example = """
 //
 // # LoansListViewModel.swift
-// Reads the desk on appearance and on each eligible retry.
+// Reads the desk on appearance and on each eligible retry. The model turns the latest settled
+// snapshot into rows, an empty state or a recovery message. A cancellation must leave the
+// previous result intact and must never trigger a sign in request for an abandoned operation.
 //
 // ## Provides
 // - `LoansListViewModel`: the observable model owned by the Route
@@ -3289,10 +3459,10 @@ loans_list_output_example = """
 //
 
 import Foundation
-import Observation
 import {Project}CoreCommon
 import {Project}CoreUI
 import {Project}Sdk
+import Observation
 
 /// The loans list model.
 ///
@@ -3360,7 +3530,10 @@ final class LoansListViewModel {
 
     /// Creates the model for one `LoansListUiState`.
     ///
-    /// Purpose: Bind the window to its dependencies before it receives its first intent.
+    /// Purpose: Bind the window to its dependencies before it receives its first intent. The
+    /// route owns this instance across view updates. Construction installs the injected
+    /// operations without starting a request, so the first event can be tested independently of
+    /// view creation and a redraw cannot duplicate an operation already in progress.
     ///
     /// Parameters:
     /// - `source: LoansListSource` supplies the desk rows.
@@ -3369,9 +3542,11 @@ final class LoansListViewModel {
     ///
     /// Returns: A model in the loading state, ready for its first read.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Created_on: 14th-Dec-2026
     /// Created_by: Sample Developer
@@ -3393,25 +3568,37 @@ final class LoansListViewModel {
 
     /// Opens the effect stream for this window.
     ///
-    /// Purpose: Replace the previous subscriber while preserving every unclaimed action.
+    /// Purpose: Replace the previous subscriber while preserving every unclaimed action. A
+    /// collector that leaves the hierarchy must stop receiving actions. A new subscription takes
+    /// over pending deliveries in order, allowing the window to handle requests that arrived
+    /// between appearances without repeating an already claimed action.
     ///
-    /// Parameters: None.
+    /// Parameters: This operation takes no arguments from the caller.
     ///
-    /// Returns: An asynchronous stream of `LoansListUiEffect` values.
+    /// Returns: An asynchronous stream of `LoansListUiEffect` values. The caller can use this
+    /// result directly without a second lookup.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Replace the active subscription and keep unclaimed actions in order.
+    /// Workflow: Replace the active subscription and keep unclaimed actions in order. The route
+    /// observes the current model and handles any pending actions for the window while its
+    /// subscription remains active.
     ///
-    /// UI State Updates: None. Collection leaves the displayed state unchanged.
+    /// UI State Updates: None. Collection leaves the displayed state unchanged. The route reads
+    /// the latest state directly from its model whenever the screen redraws.
     ///
-    /// Effects Emitted: Deliver queued actions without synthesizing new events.
+    /// Effects Emitted: Deliver queued actions without synthesizing new events. The active route
+    /// handles delivery.
     ///
     /// Surfaces Used: None. The collector reads only the effect queue.
     ///
-    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions.
+    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions. The route
+    /// handles only the effects the model delivers and never retries an interrupted operation on
+    /// its own.
     ///
     /// Created_on: 14th-Dec-2026
     /// Created_by: Sample Developer
@@ -3427,26 +3614,38 @@ final class LoansListViewModel {
 
     /// Delivers queued actions to the active Route.
     ///
-    /// Purpose: Begin each action in the same actor turn that claims it from the shared queue.
+    /// Purpose: Begin each action in the same actor turn that claims it from the shared queue. A
+    /// collector that leaves the hierarchy must stop receiving actions. A new subscription takes
+    /// over pending deliveries in order, allowing the window to handle requests that arrived
+    /// between appearances without repeating an already claimed action.
     ///
     /// Parameters:
     /// - `perform` handles one `LoansListUiEffect` asynchronously on the main actor.
     ///
-    /// Returns: Void when collection ends. Unclaimed actions remain queued.
+    /// Returns: Void when collection ends. Unclaimed actions remain queued. The caller can use
+    /// this result directly without a second lookup.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Workflow: Claim one action and start the handler before awaiting the next action.
+    /// Workflow: Claim one action and start the handler before awaiting the next action. The
+    /// route observes the current model and handles any pending actions for the window while its
+    /// subscription remains active.
     ///
-    /// UI State Updates: None. Collection leaves the displayed state unchanged.
+    /// UI State Updates: None. Collection leaves the displayed state unchanged. The route reads
+    /// the latest state directly from its model whenever the screen redraws.
     ///
-    /// Effects Emitted: Deliver queued actions without synthesizing new events.
+    /// Effects Emitted: Deliver queued actions without synthesizing new events. The active route
+    /// handles delivery.
     ///
     /// Surfaces Used: None. The collector reads only the effect queue.
     ///
-    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions.
+    /// Error Handling: Cancellation stops delivery and preserves unclaimed actions. The route
+    /// handles only the effects the model delivers and never retries an interrupted operation on
+    /// its own.
     ///
     /// Created_on: 14th-Dec-2026
     /// Created_by: Sample Developer
@@ -3463,20 +3662,27 @@ final class LoansListViewModel {
     /// Handles one intent from the window.
     ///
     /// Purpose: Show the settled desk contents and allow recovery after an empty or failed read.
+    /// The model turns the latest settled snapshot into rows, an empty state or a recovery
+    /// message. A cancellation must leave the previous result intact and must never trigger a
+    /// sign in request for an abandoned operation.
     ///
     /// Parameters:
     /// - `event: LoansListUiEvent` is the intent raised by the Route or Screen.
     ///
     /// Returns: Void. The Route observes state changes and collects queued actions.
     ///
-    /// Throws: Does not throw.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: Main actor, alongside the window and its model.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Workflow: Read on appearance, retry only when eligible and forward Report for an eligible
-    /// failure.
+    /// failure. The route observes the current model and handles any pending actions for the
+    /// window while its subscription remains active.
     ///
     /// UI State Updates: Only the newest live read replaces the entire state on the main actor.
+    /// The route reads the latest state directly from its model whenever the screen redraws.
     ///
     /// Effects Emitted:
     /// - Request sign-in for authentication errors or support for an eligible Report.
@@ -3484,8 +3690,9 @@ final class LoansListViewModel {
     /// Surfaces Used:
     /// - The list source reads the current desk rows.
     ///
-    /// Error Handling: Log each live failure once. Map its code to recovery text or use the generic
-    /// fallback.
+    /// Error Handling: Log each live failure once. Map its code to recovery text or use the
+    /// generic fallback. The route handles only the effects the model delivers and never retries
+    /// an interrupted operation on its own.
     ///
     /// Created_on: 14th-Dec-2026
     /// Created_by: Sample Developer

@@ -112,7 +112,8 @@ public struct SnapshotHarness {
         filePath: StaticString = #filePath,
     ) throws -> SnapshotResult {
         let renderer = ImageRenderer(
-            content: view
+            content:
+                view
                 .environment(\\.colorScheme, cell.appearance)
                 .environment(\\.locale, cell.locale)
                 .controlSize(cell.controlSize)
@@ -170,6 +171,9 @@ public struct SnapshotHarness {
         guard let actualPixels = pixels(of: image), let expectedPixels = pixels(of: expected) else {
             throw SnapshotError.referenceMissing(cell: reference.lastPathComponent)
         }
+        if tolerance >= 0, actualPixels == expectedPixels {
+            return SnapshotResult(matchesReference: maximumDifferingPixels >= 0, differingPixels: 0)
+        }
         var differing = 0
         for offset in stride(from: 0, to: actualPixels.count, by: 4) {
             let rDelta = abs(Int(actualPixels[offset]) - Int(expectedPixels[offset]))
@@ -190,12 +194,14 @@ public struct SnapshotHarness {
     /// Writes the rendered image to the reference location.
     public func record(_ image: CGImage, to reference: URL) throws {
         guard ProcessInfo.processInfo.environment["SNAPSHOT_RECORD"] == "1" else { return }
-        guard let destination = CGImageDestinationCreateWithURL(
-            reference as CFURL,
-            "public.png" as CFString,
-            1,
-            nil,
-        ) else {
+        guard
+            let destination = CGImageDestinationCreateWithURL(
+                reference as CFURL,
+                "public.png" as CFString,
+                1,
+                nil,
+            )
+        else {
             throw SnapshotError.referenceMissing(cell: reference.lastPathComponent)
         }
         CGImageDestinationAddImage(destination, image, nil)
@@ -204,28 +210,24 @@ public struct SnapshotHarness {
         }
     }
 
-    /// Draws the image into RGBA bytes. The context and the draw stay inside
-    /// `withUnsafeMutableBytes`, the only scope in which the buffer's pointer is valid.
+    /// Copies the rendered pixels before releasing the context that owns the bitmap.
     private func pixels(of image: CGImage) -> [UInt8]? {
         let width = image.width
         let height = image.height
-        var data = [UInt8](repeating: 0, count: width * height * 4)
-        let drawn = data.withUnsafeMutableBytes { buffer -> Bool in
-            guard let context = CGContext(
-                data: buffer.baseAddress,
+        guard
+            let context = CGContext(
+                data: nil,
                 width: width,
                 height: height,
                 bitsPerComponent: 8,
                 bytesPerRow: width * 4,
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue,
-            ) else {
-                return false
-            }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        return drawn ? data : nil
+            )
+        else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let data = context.data else { return nil }
+        return Array(Data(bytes: data, count: context.bytesPerRow * height))
     }
 }
 
@@ -295,10 +297,11 @@ nonisolated public enum SnapshotMatrix {
             for language in ["en", "cy"] {
                 for control in [ControlSize.regular, .small] {
                     for wide in [true, false] {
-                        cells.append(SnapshotCell(
-                            appearance: appearance, language: language, controlSize: control,
-                            wide: wide,
-                        ))
+                        cells.append(
+                            SnapshotCell(
+                                appearance: appearance, language: language, controlSize: control,
+                                wide: wide,
+                            ))
                     }
                 }
             }
@@ -390,7 +393,7 @@ the preview's rule.
 """
 
 [imports]
-ordering = "alphabetical; CoreGraphics, Foundation, ImageIO and SwiftUI, then the first-party modules"
+ordering = "Sort regular imports alphabetically after substitution, followed by sorted @testable imports."
 notes = """
 The harness imports SwiftUI for `ImageRenderer` and CoreGraphics for the pixel buffer. It never
 imports AppKit: the renderer is SwiftUI's. It never imports a third-party snapshot package, because
@@ -467,10 +470,13 @@ disguise. The second is a tolerance raised to make a real diff pass. Both are re
 output_example = """
 //
 // # SnapshotResult.swift
-// Reports whether the image matched and how many pixels differed.
+// Reports whether the image matched and how many pixels differed. An individual cell can fail
+// even when every other rendering of the screen matches. The comparison result keeps the measured
+// difference available to the assertion so a failure can be traced to a specific rendering
+// condition.
 //
 // ## Provides
-// - `SnapshotResult`: the comparison result
+// - `SnapshotResult`: the comparison result for one rendered reference image
 //
 // ## Related Files
 // - `../Rules/TestLifetime.swift`: the lifetime helper the unit tests use
@@ -518,8 +524,8 @@ output_example = """
 /// difference.
 ///
 /// Isolation:
-/// None at the type level. Individual methods specify any actor requirements. The caller remains
-/// responsible for returning to its own actor before updating a window.
+/// The target isolates this declaration to the main actor. Callers outside that actor must
+/// cross the isolation boundary before invoking its isolated operations.
 ///
 /// Sendable:
 /// All stored values can cross isolation boundaries. Passing the value between tasks requires no
@@ -558,15 +564,21 @@ public struct SnapshotResult: Sendable, Equatable {
     /// Pairs the pass decision with the differing pixel count.
     ///
     /// Purpose: Initialize `SnapshotResult` from the supplied `matchesReference`,
-    /// `differingPixels`.
+    /// `differingPixels`. An individual cell can fail even when every other rendering of the
+    /// screen matches. The comparison result keeps the measured difference available to the
+    /// assertion so a failure can be traced to a specific rendering condition.
     ///
-    /// Parameters: `matchesReference: Bool`, `differingPixels: Int`.
+    /// Parameters: `matchesReference: Bool`, `differingPixels: Int`. The caller supplies these
+    /// values when invoking the operation.
     ///
-    /// Returns: `SnapshotResult`.
+    /// Returns: An instance of `SnapshotResult` initialized with the configuration supplied at
+    /// this call site.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: None. No actor hop is required.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -586,7 +598,10 @@ public struct SnapshotResult: Sendable, Equatable {
 snapshot_error_output_example = """
 //
 // # SnapshotError.swift
-// Identifies the cell whose image or reference could not be loaded.
+// Identifies the cell whose image or reference could not be loaded. The caller needs to
+// distinguish an absent baseline from a failed render or a mismatch. These errors preserve the
+// identity of the affected case so a test can report the problem without replacing an existing
+// reference.
 //
 // ## Provides
 // - `SnapshotError`: a failed render or missing reference image
@@ -668,10 +683,13 @@ public enum SnapshotError: Error, Equatable {
 snapshot_harness_output_example = """
 //
 // # SnapshotHarness.swift
-// Renders a view under fixed conditions and compares its pixels with a reference.
+// Renders a view under fixed conditions and compares its pixels with a reference. Each reference
+// belongs to a particular screen, state and matrix cell. Only an explicit recording run may write
+// it. Ordinary comparisons read the saved image and report differences using the configured scale
+// and tolerance.
 //
 // ## Provides
-// - `SnapshotHarness`: the renderer and the comparison
+// - `SnapshotHarness`: the renderer and the comparison for comparing each rendered matrix cell
 //
 // ## Related Files
 // - `../Rules/TestLifetime.swift`: the lifetime helper the unit tests use
@@ -722,8 +740,8 @@ import SwiftUI
 /// applying the allowed pixel count.
 ///
 /// Isolation:
-/// None at the type level. Individual methods specify any actor requirements. The caller remains
-/// responsible for returning to its own actor before updating a window.
+/// The target isolates this declaration to the main actor. Callers outside that actor must
+/// cross the isolation boundary before invoking its isolated operations.
 ///
 /// Sendable:
 /// The view remains on the main actor. Only its declared inputs and callbacks follow their own
@@ -772,15 +790,21 @@ public struct SnapshotHarness {
     /// Sets rendering scale, comparison tolerance and the allowed pixel count.
     ///
     /// Purpose: Use the same rendering scale and pixel thresholds across all cells in a suite.
+    /// Each reference belongs to a particular screen, state and matrix cell. Only an explicit
+    /// recording run may write it. Ordinary comparisons read the saved image and report
+    /// differences using the configured scale and tolerance.
     ///
     /// Parameters: `scale: CGFloat = 2`, `tolerance: Double = 0.02`, `maximumDifferingPixels: Int
     /// = 12`.
     ///
-    /// Returns: `SnapshotHarness`.
+    /// Returns: An instance of `SnapshotHarness` initialized with the configuration supplied at
+    /// this call site.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: None. No actor hop is required.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -799,18 +823,23 @@ public struct SnapshotHarness {
     /// Renders a snapshot at the requested dimensions.
     ///
     /// Purpose: Renders one cell, records it when SNAPSHOT_RECORD=1, or compares it with its
-    /// reference.
+    /// reference. Each reference belongs to a particular screen, state and matrix cell. Only an
+    /// explicit recording run may write it. Ordinary comparisons read the saved image and report
+    /// differences using the configured scale and tolerance.
     ///
     /// Parameters: `_ view: V`, `cell: SnapshotCell`, `named name: String`, `filePath:
     /// StaticString = #filePath`.
     ///
-    /// Returns: `SnapshotResult`.
+    /// Returns: `SnapshotResult`. The caller can use this result directly without a second
+    /// lookup.
     ///
     /// Throws: A rendering, reference or file error for the selected cell.
     ///
-    /// Isolation: Main actor.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Comparison: Compare the number of pixels beyond tolerance with the configured limit.
+    /// Comparison: Compare the number of pixels beyond tolerance with the configured limit. Use
+    /// the same component format for both inputs.
     ///
     /// Recording: Only the recording path writes a PNG. A normal comparison leaves the reference
     /// untouched.
@@ -831,7 +860,8 @@ public struct SnapshotHarness {
         filePath: StaticString = #filePath,
     ) throws -> SnapshotResult {
         let renderer = ImageRenderer(
-            content: view
+            content:
+                view
                 .environment(\\.colorScheme, cell.appearance)
                 .environment(\\.locale, cell.locale)
                 .controlSize(cell.controlSize)
@@ -857,18 +887,23 @@ public struct SnapshotHarness {
     /// caller `#filePath`.
     ///
     /// Purpose: Resolves `Tests/{Target}Tests/__Snapshots__/{Screen}/{State}/{Cell}@{scale}x.png`
-    /// from caller `#filePath`.
+    /// from caller `#filePath`. The calling test file anchors the path independently of the
+    /// process working directory. Including the screen, state and cell in the selection ensures
+    /// that a comparison never borrows an image recorded for another appearance or window size.
     ///
     /// Parameters: `for cell: SnapshotCell`, `named name: String`, `filePath: StaticString =
     /// #filePath`.
     ///
-    /// Returns: `URL`.
+    /// Returns: `URL`. The caller can use this result directly without a second lookup.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: None. No actor hop is required.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Comparison: Compare the number of pixels beyond tolerance with the configured limit.
+    /// Comparison: Compare the number of pixels beyond tolerance with the configured limit. Use
+    /// the same component format for both inputs.
     ///
     /// Recording: Only the recording path writes a PNG. A normal comparison leaves the reference
     /// untouched.
@@ -896,17 +931,25 @@ public struct SnapshotHarness {
 
     /// Checks an image against its reference.
     ///
-    /// Purpose: Compares rendered pixels with the reference using the supplied tolerance.
+    /// Purpose: Compares rendered pixels with the reference using the supplied tolerance. Decode
+    /// both images into the same component layout before measuring differences. The resulting
+    /// count lets the assertion distinguish an exact match from a comparison that succeeded only
+    /// because the configured tolerance allowed a small number of changed pixels.
     ///
-    /// Parameters: `_ image: CGImage`, `to reference: URL`, `tolerance: Double`.
+    /// Parameters: `_ image: CGImage`, `to reference: URL`, `tolerance: Double`. The caller
+    /// supplies these values when invoking the operation.
     ///
-    /// Returns: `SnapshotResult`.
+    /// Returns: `SnapshotResult`. The caller can use this result directly without a second
+    /// lookup.
     ///
-    /// Throws: SnapshotError if either image cannot be read for comparison.
+    /// Throws: SnapshotError if either image cannot be read for comparison. The caller must
+    /// handle this failure before using the result.
     ///
-    /// Isolation: None. No actor hop is required.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Comparison: Compare the number of pixels beyond tolerance with the configured limit.
+    /// Comparison: Compare the number of pixels beyond tolerance with the configured limit. Use
+    /// the same component format for both inputs.
     ///
     /// Recording: Only the recording path writes a PNG. A normal comparison leaves the reference
     /// untouched.
@@ -939,6 +982,9 @@ public struct SnapshotHarness {
         guard let actualPixels = pixels(of: image), let expectedPixels = pixels(of: expected) else {
             throw SnapshotError.referenceMissing(cell: reference.lastPathComponent)
         }
+        if tolerance >= 0, actualPixels == expectedPixels {
+            return SnapshotResult(matchesReference: maximumDifferingPixels >= 0, differingPixels: 0)
+        }
         var differing = 0
         for offset in stride(from: 0, to: actualPixels.count, by: 4) {
             let rDelta = abs(Int(actualPixels[offset]) - Int(expectedPixels[offset]))
@@ -958,17 +1004,25 @@ public struct SnapshotHarness {
 
     /// Stores a reference image.
     ///
-    /// Purpose: Writes the rendered image to the reference location.
+    /// Purpose: Writes the rendered image to the reference location. Recording requires an
+    /// explicit environment switch. A normal comparison must leave existing references untouched
+    /// even when a rendered image differs, so an accidental run cannot replace the evidence a
+    /// developer needs to investigate the failure.
     ///
-    /// Parameters: `_ image: CGImage`, `to reference: URL`.
+    /// Parameters: `_ image: CGImage`, `to reference: URL`. The caller supplies these values when
+    /// invoking the operation.
     ///
-    /// Returns: Void.
+    /// Returns: Void. The caller observes completion through the operation itself without
+    /// receiving a separate result value.
     ///
-    /// Throws: An error if the PNG cannot be written.
+    /// Throws: An error if the PNG cannot be written. The caller must handle this failure before
+    /// using the result.
     ///
-    /// Isolation: None. No actor hop is required.
+    /// Isolation: The main actor isolates this operation. A caller on another actor must await
+    /// access before using the isolated declaration.
     ///
-    /// Comparison: Compare the number of pixels beyond tolerance with the configured limit.
+    /// Comparison: Compare the number of pixels beyond tolerance with the configured limit. Use
+    /// the same component format for both inputs.
     ///
     /// Recording: Only the recording path writes a PNG. A normal comparison leaves the reference
     /// untouched.
@@ -983,12 +1037,14 @@ public struct SnapshotHarness {
     /// Related_tickets: N/A
     public func record(_ image: CGImage, to reference: URL) throws {
         guard ProcessInfo.processInfo.environment["SNAPSHOT_RECORD"] == "1" else { return }
-        guard let destination = CGImageDestinationCreateWithURL(
-            reference as CFURL,
-            "public.png" as CFString,
-            1,
-            nil,
-        ) else {
+        guard
+            let destination = CGImageDestinationCreateWithURL(
+                reference as CFURL,
+                "public.png" as CFString,
+                1,
+                nil,
+            )
+        else {
             throw SnapshotError.referenceMissing(cell: reference.lastPathComponent)
         }
         CGImageDestinationAddImage(destination, image, nil)
@@ -997,28 +1053,24 @@ public struct SnapshotHarness {
         }
     }
 
-    /// Draws the image into RGBA bytes. The context and the draw stay inside
-    /// `withUnsafeMutableBytes`, the only scope in which the buffer's pointer is valid.
+    /// Copies the rendered pixels before releasing the context that owns the bitmap.
     private func pixels(of image: CGImage) -> [UInt8]? {
         let width = image.width
         let height = image.height
-        var data = [UInt8](repeating: 0, count: width * height * 4)
-        let drawn = data.withUnsafeMutableBytes { buffer -> Bool in
-            guard let context = CGContext(
-                data: buffer.baseAddress,
+        guard
+            let context = CGContext(
+                data: nil,
                 width: width,
                 height: height,
                 bitsPerComponent: 8,
                 bytesPerRow: width * 4,
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue,
-            ) else {
-                return false
-            }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        return drawn ? data : nil
+            )
+        else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let data = context.data else { return nil }
+        return Array(Data(bytes: data, count: context.bytesPerRow * height))
     }
 }
 """
@@ -1026,7 +1078,10 @@ public struct SnapshotHarness {
 snapshot_cell_output_example = """
 //
 // # SnapshotCell.swift
-// Describes one combination of appearance, locale, control size and window size.
+// Describes one combination of appearance, locale, control size and window size. Each value
+// carries a stable name that the harness uses to locate the corresponding reference. The preview
+// and the snapshot assertion receive the same inputs so a visual difference can be reproduced
+// with the same settings.
 //
 // ## Provides
 // - `SnapshotCell`: one matrix cell's appearance, locale, control size and window size
@@ -1151,16 +1206,21 @@ nonisolated public struct SnapshotCell: Hashable, Sendable {
     /// Combines the rendering dimensions under a stable cell name.
     ///
     /// Purpose: Keep the cell name and its rendering environment together so the harness uses the
-    /// correct reference for this combination.
+    /// correct reference for this combination. Each value carries a stable name that the harness
+    /// uses to locate the corresponding reference. The preview and the snapshot assertion receive
+    /// the same inputs so a visual difference can be reproduced with the same settings.
     ///
     /// Parameters: `name: String`, `appearance: ColorScheme`, `locale: Locale`, `controlSize:
     /// ControlSize`, `size: CGSize`.
     ///
-    /// Returns: `SnapshotCell`.
+    /// Returns: An instance of `SnapshotCell` initialized with the configuration supplied at this
+    /// call site.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: None. No actor hop is required.
+    /// Isolation: None. No actor hop is required. Callers remain responsible for entering the
+    /// main actor before applying the result to a window.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1187,16 +1247,21 @@ nonisolated public struct SnapshotCell: Hashable, Sendable {
     /// Combines the rendering dimensions under a stable cell name.
     ///
     /// Purpose: Keep the cell name and its rendering environment together so the harness uses the
-    /// correct reference for this combination.
+    /// correct reference for this combination. Each value carries a stable name that the harness
+    /// uses to locate the corresponding reference. The preview and the snapshot assertion receive
+    /// the same inputs so a visual difference can be reproduced with the same settings.
     ///
     /// Parameters: `appearance: ColorScheme`, `language: String`, `controlSize: ControlSize`,
     /// `wide: Bool`.
     ///
-    /// Returns: `SnapshotCell`.
+    /// Returns: An instance of `SnapshotCell` initialized with the configuration supplied at this
+    /// call site.
     ///
-    /// Throws: None.
+    /// Throws: This operation has no throwing path and requires no error handler at the call
+    /// site.
     ///
-    /// Isolation: None. No actor hop is required.
+    /// Isolation: None. No actor hop is required. Callers remain responsible for entering the
+    /// main actor before applying the result to a window.
     ///
     /// Created_on: 5th-Nov-2026
     /// Created_by: Rusty
@@ -1254,7 +1319,10 @@ nonisolated public struct SnapshotCell: Hashable, Sendable {
 snapshot_matrix_output_example = """
 //
 // # SnapshotMatrix.swift
-// Enumerates the sixteen rendering conditions used for each screen state.
+// Enumerates the sixteen rendering conditions used for each screen state. The matrix varies
+// language, colour scheme, available space and control size independently. Presenting every
+// combination in a stable order makes it possible to identify a single missing baseline without
+// conflating it with another appearance or locale.
 //
 // ## Provides
 // - `SnapshotMatrix`: the sixteen cells used by each screen's snapshot suite
@@ -1338,10 +1406,11 @@ nonisolated public enum SnapshotMatrix {
             for language in ["en", "cy"] {
                 for control in [ControlSize.regular, .small] {
                     for wide in [true, false] {
-                        cells.append(SnapshotCell(
-                            appearance: appearance, language: language, controlSize: control,
-                            wide: wide,
-                        ))
+                        cells.append(
+                            SnapshotCell(
+                                appearance: appearance, language: language, controlSize: control,
+                                wide: wide,
+                            ))
                     }
                 }
             }
