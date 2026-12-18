@@ -59,6 +59,10 @@ fn git_with_stdout(
     if !out.status.success() {
         return Err(HachiError::Git(
             match args[0] {
+                "rev-parse" if args.contains(&"--end-of-options") => {
+                    "cannot resolve base_ref to a commit"
+                }
+                "log" => "cannot read commit history",
                 "rev-parse" => "repo_dir is not a Git working tree",
                 "diff" => "cannot compare base_ref with HEAD, check the ref and merge base",
                 _ => "cannot read working tree status",
@@ -256,6 +260,59 @@ pub(crate) fn validate_base(base: Option<&str>) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn resolve_commits(repo: &Path, base: Option<&str>) -> Result<(String, String)> {
+    let empty = BTreeSet::new();
+    let head = git(repo, RESOLVE_HEAD, &empty)?;
+    let Some(name) = base else {
+        return Ok((head, String::new()));
+    };
+    if head.is_empty() {
+        return Err(HachiError::Git("cannot compare an unborn HEAD".into()));
+    }
+    let base_oid = git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{name}^{{commit}}"),
+        ],
+        &empty,
+    )?;
+    Ok((head, base_oid))
+}
+
+/// Only pass resolved commit IDs to log. NUL delimits even multiline bodies.
+pub(crate) fn commit_log(repo: &Path, base: Option<&str>, count: u64) -> Result<String> {
+    validate_base(base)?;
+    let (head, base_oid) = resolve_commits(repo, base)?;
+    if head.is_empty() {
+        return Ok(head);
+    }
+    let revision = if base.is_some() {
+        format!("{}..{}", base_oid.trim(), head.trim())
+    } else {
+        head.trim().to_owned()
+    };
+    git(
+        repo,
+        &[
+            "log",
+            "--no-show-signature",
+            "--no-patch",
+            "--no-decorate",
+            "--no-notes",
+            "--no-color",
+            "-z",
+            "--format=%H%x00%an%x00%ae%x00%B",
+            &format!("--max-count={count}"),
+            &revision,
+            "--",
+        ],
+        &BTreeSet::new(),
+    )
 }
 
 fn change_list(
@@ -507,24 +564,7 @@ pub(super) fn inspect(
     base: Option<&str>,
 ) -> Result<checks::DiffInspection> {
     let repo = root.path();
-    let empty = BTreeSet::new();
-    let head = git(repo, RESOLVE_HEAD, &empty)?;
-    if base.is_some() && head.is_empty() {
-        return Err(HachiError::Git("cannot compare an unborn HEAD".into()));
-    }
-    let base_oid = match base {
-        Some(name) => git(
-            repo,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{name}^{{commit}}"),
-            ],
-            &empty,
-        )?,
-        None => String::new(),
-    };
+    let (head, base_oid) = resolve_commits(repo, base)?;
     let comparison = base.map(|_| (base_oid.trim(), head.trim()));
     let (prefix, data, filters) = change_list(repo, comparison, true)?;
     let changes = parse(&data, &prefix, base.is_some())?;

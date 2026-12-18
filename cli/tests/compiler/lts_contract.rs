@@ -78,12 +78,12 @@ fn tools_prompts_and_workflow_envelope() {
         }
         let list = s.request(request("tools/list", json!({})));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 23);
-        assert_eq!(tools[22]["name"], "hachi_export_clean");
+        assert_eq!(tools.len(), 24);
+        assert_eq!(tools[23]["annotations"]["openWorldHint"], false);
         assert_eq!(tools[22]["annotations"]["openWorldHint"], false);
         let mut token = Value::Null;
         // Required keys, optional keys (besides common guidance), and a successful call.
-        for (name, required, optional, mut args) in [
+        let cases = [
             (
                 "hachi_project_context",
                 "repo_path",
@@ -121,16 +121,16 @@ fn tools_prompts_and_workflow_envelope() {
                 json!({"repo_path":repo,"target":target}),
             ),
             (
-                "hachi_run_gates",
-                "repo_path gate",
-                "",
-                json!({"repo_path":repo,"gate":"boundaries"}),
-            ),
-            (
                 "hachi_task_pack",
                 "repo_dir task",
                 "category files max_bytes target",
                 json!({"repo_dir":repo,"task":"routes"}),
+            ),
+            (
+                "hachi_run_gates",
+                "repo_path gate",
+                "",
+                json!({"repo_path":repo,"gate":"boundaries"}),
             ),
             (
                 "hachi_check_file",
@@ -188,8 +188,8 @@ fn tools_prompts_and_workflow_envelope() {
             ),
             (
                 "hachi_scaffold",
-                "target kind name",
-                "feature output_dir repo_dir",
+                "kind",
+                "feature license name output_dir repo_dir target",
                 json!({"target":target,"kind":"module","name":"loans"}),
             ),
             (
@@ -205,12 +205,6 @@ fn tools_prompts_and_workflow_envelope() {
                 json!({"target":target,"action":"audit","paths":[path]}),
             ),
             (
-                "hachi_export_clean",
-                "repo_dir output_dir",
-                "approve author_email author_name git_init tag",
-                json!({"repo_dir":repo,"output_dir":repo.with_extension("export")}),
-            ),
-            (
                 "hachi_workflow_start",
                 "workflow scope",
                 "artifact_path base_ref goal max_bytes module repo_dir target",
@@ -222,11 +216,22 @@ fn tools_prompts_and_workflow_envelope() {
                 "base_ref inputs max_bytes",
                 json!({"event":"status"}),
             ),
-        ] {
-            let tool = tools
-                .iter()
-                .find(|t| t["name"] == name)
-                .unwrap_or_else(|| panic!("{version} missing {name}"));
+            (
+                "hachi_export_clean",
+                "repo_dir output_dir",
+                "approve author_email author_name git_init tag",
+                json!({"repo_dir":repo,"output_dir":repo.with_extension("export")}),
+            ),
+            (
+                "hachi_check_commits",
+                "repo_dir",
+                "action base_ref count message",
+                json!({"repo_dir":repo,"action":"guidelines"}),
+            ),
+        ];
+        assert_eq!(cases.len(), tools.len());
+        for (tool, (name, required, optional, mut args)) in tools.iter().zip(cases) {
+            assert_eq!(tool["name"], name, "{version} tool order");
             let workflow = name.starts_with("hachi_workflow_");
             let destructive = matches!(name, "hachi_run_gates" | "hachi_apply_plan");
             let read = !workflow && !destructive && name != "hachi_export_clean";

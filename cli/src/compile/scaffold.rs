@@ -5,6 +5,8 @@ use std::ops::Range;
 use std::sync::LazyLock;
 use toml_edit::{DocumentMut, Table, value};
 
+mod oss;
+
 const PROJECT: &str = "config/project.toml";
 pub(super) const APP_MODULES: &str = "product/contracts/kotlin-app-modules.toml";
 const SDK_SETUP: &str =
@@ -1262,6 +1264,13 @@ fn default_layer(target: &str) -> &'static str {
     }
 }
 
+fn today() -> Result<String> {
+    let elapsed = std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .map_err(|_| invalid("system clock predates the Unix epoch"))?;
+    creation_date(elapsed.as_secs() / 86_400)
+}
+
 // UTC calendar date in the shared stakeholder metadata format.
 fn creation_date(mut days_since_epoch: u64) -> Result<String> {
     for year in 1970..=9999 {
@@ -1414,13 +1423,7 @@ impl Compiler {
                     .and_then(|d| d.get("scaffold_doc"))
                     .and_then(Toml::as_str)
             {
-                let elapsed = std::time::SystemTime::UNIX_EPOCH
-                    .elapsed()
-                    .map_err(|_| invalid("system clock predates the Unix epoch"))?;
-                slots.insert(
-                    "Created_on".into(),
-                    json!(creation_date(elapsed.as_secs() / 86_400)?),
-                );
+                slots.insert("Created_on".into(), json!(today()?));
                 let developer = self.optional_metadata(DEVELOPER)?;
                 let author = developer
                     .as_ref()
@@ -1885,6 +1888,9 @@ impl Compiler {
     }
 
     pub(super) fn scaffold(mut self, args: &Args) -> Result<Value> {
+        if arg(args, "kind") == "oss" {
+            return self.oss(arg(args, "license"));
+        }
         let (target, kind, name, feature) = (
             arg(args, "target"),
             arg(args, "kind"),

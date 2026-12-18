@@ -550,7 +550,7 @@ fn schemas_guidance_and_elicitation_follow_negotiation() {
             let structured = version >= "2025-06-18";
             let listed = s.request(json!({"jsonrpc":"2.0","method":"tools/list","id":1}));
             let tools = listed["result"]["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 23);
+            assert_eq!(tools.len(), 24);
             let start = call(
                 &mut s,
                 root,

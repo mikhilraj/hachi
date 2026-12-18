@@ -361,7 +361,7 @@ fn protocol_and_token_validation() {
         let structured = version >= "2025-06-18";
         let list = session.request(request("tools/list", json!({})));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 23);
+        assert_eq!(tools.len(), 24);
         assert_eq!(
             session.request(request("prompts/list", json!({})))["result"]["prompts"]
                 .as_array()

@@ -90,6 +90,24 @@ enum Command {
         binds: Option<String>,
     },
 
+    /// Show Conventional Commits guidelines or validate a message or local Git history.
+    CheckCommits {
+        /// Print the effective rules for this repository.
+        #[arg(long, conflicts_with_all = ["message","base","count"])]
+        guidelines: bool,
+        /// Validate a proposed commit message, including any body and trailers.
+        #[arg(long, value_name = "MSG", conflicts_with_all = ["base","count"])]
+        message: Option<String>,
+        /// Check commits in REF..HEAD.
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+        /// Maximum number of recent commits to inspect.
+        #[arg(long, value_name = "N", default_value_t = 10)]
+        count: u64,
+        #[arg(long, default_value = "text", value_parser = ["json", "text"])]
+        format: String,
+    },
+
     /// Run check_boundaries.sh against the repository using HACHI_STACK_ROOT.
     Boundaries,
 
@@ -148,7 +166,7 @@ enum Command {
     /// Use `repo_path` or `repo_dir` on queries and a token for workflow steps. The server reads no
     /// repository at startup. The offline setting applies to the server's cache mode.
     ///
-    /// Use tools/list for the 23 tools, prompts/list for guided workflows and
+    /// Use tools/list for the 24 tools, prompts/list for guided workflows and
     /// resources/templates/list for the read-only
     /// summary, target and contract resources of the last eight graph snapshots.
     Mcp,
@@ -212,6 +230,20 @@ fn main() -> ExitCode {
         Command::Check { todo, all, binds } => {
             commands::cmd_check(&cli.repo_dir, todo, all, binds.as_deref(), offline)
         }
+        Command::CheckCommits {
+            guidelines,
+            message,
+            base,
+            count,
+            format,
+        } => commands::cmd_check_commits(
+            &cli.repo_dir,
+            guidelines,
+            message.as_deref(),
+            base.as_deref(),
+            count,
+            &format,
+        ),
         Command::Boundaries => commands::cmd_boundaries(&cli.repo_dir, offline),
         Command::ModuleFiles => commands::cmd_module_files(&cli.repo_dir, offline),
         Command::Rename { check } => commands::cmd_rename(&cli.repo_dir, check, offline),
@@ -288,6 +320,7 @@ mod tests {
             "init",
             "fetch",
             "check",
+            "check-commits",
             "boundaries",
             "module-files",
             "rename",
@@ -324,6 +357,7 @@ mod tests {
             "init",
             "fetch",
             "check",
+            "check-commits",
             "boundaries",
             "module-files",
             "rename",

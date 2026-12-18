@@ -707,6 +707,14 @@ impl McpServer {
                 serde_json::from_value::<crate::export::Export>(Value::Object(args.clone()))
                     .map_err(|e| HachiError::InvalidArgument(e.to_string()))
                     .and_then(|export| export.run())
+            } else if name == "hachi_check_commits" {
+                crate::commits::check(
+                    repo,
+                    args.get("action").and_then(Value::as_str) == Some("guidelines"),
+                    args.get("message").and_then(Value::as_str),
+                    args.get("base_ref").and_then(Value::as_str),
+                    args.get("count").and_then(Value::as_u64).unwrap_or(10),
+                )
             } else if name == "hachi_apply_plan" {
                 self.graphs.apply_plan(repo, args, &self.input_closed)
             } else {
@@ -2464,7 +2472,11 @@ pub fn tool_definitions(offline: bool) -> Value {
     }
     tools.extend(workflow::definitions(&repo, &bytes, &path));
     // Keep the 1.0 inventory in its original order, including the two workflow tools.
-    tools.sort_by_key(|tool| tool["name"] == "hachi_export_clean");
+    tools.sort_by_key(|tool| match tool["name"].as_str() {
+        Some("hachi_export_clean") => 1,
+        Some("hachi_check_commits") => 2,
+        _ => 0,
+    });
     definitions
 }
 

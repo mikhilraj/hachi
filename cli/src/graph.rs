@@ -30,7 +30,7 @@ mod output;
 mod resources;
 #[path = "graph/review.rs"]
 mod review;
-pub(crate) use diff::validate_base;
+pub(crate) use diff::{commit_log, validate_base};
 pub(crate) use impact::ImpactFilter;
 use output::Output;
 pub(crate) use output::{finish_budget, with_guidance};

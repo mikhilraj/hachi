@@ -227,3 +227,288 @@ fn rename_check_exempts_only_marked_lines_in_both_config_layouts() {
         );
     }
 }
+
+#[test]
+fn oss_preview_applies_cleanly_and_repeats_without_changes() {
+    let tmp = TempDir::new("oss");
+    let repo = tmp.path();
+    copy_dir_recursive(
+        &real_stack_root().join("examples/library"),
+        &repo.join(".hachi"),
+    );
+    let mut s = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", real_stack_root());
+    });
+    let args = json!({"repo_dir":repo,"kind":"oss"});
+    let plan = tool_payload(&s.call("hachi_scaffold", args.clone()));
+    assert_eq!(plan, tool_payload(&s.call("hachi_scaffold", args.clone())));
+    assert_eq!(plan["summary"]["create"], 7);
+    assert_eq!(plan["scope"]["kind"], "repository");
+    for op in plan["operations"].as_array().unwrap() {
+        assert!(!repo.join(op["path"].as_str().unwrap()).exists());
+        assert!(
+            !op["content"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("hachi")
+        );
+    }
+    let mit = tool_payload(&s.call(
+        "hachi_scaffold",
+        json!({"repo_dir":repo,"kind":"oss","license":"MIT"}),
+    ));
+    assert_eq!(mit["summary"]["create"], 6);
+    let ops = mit["operations"].as_array().unwrap();
+    assert!(!ops.iter().any(|op| op["path"] == "NOTICE"));
+    let text = ops.iter().find(|op| op["path"] == "LICENSE").unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("Permission is hereby granted") && text.contains("Sample Developer"));
+    let result = tool_payload(&s.call(
+        "hachi_apply_plan",
+        json!({"repo_dir":repo,"plan":plan,"approve":true}),
+    ));
+    assert_eq!(result["status"], "applied");
+    let read = |path: &str| fs::read_to_string(repo.join(path)).unwrap();
+    assert!(read("docs/assets/samplelib-banner.svg").contains("<svg"));
+    assert!(read("LICENSE").contains("END OF TERMS AND CONDITIONS"));
+    assert!(read("LICENSE").contains("Sample Developer"));
+    assert!(read("NOTICE").contains("Sample Library"));
+    assert!(read("NOTICE").contains("Sample Developer"));
+    assert!(read("SECURITY.md").contains("developer@example.invalid"));
+    assert!(read("CONTRIBUTING.md").contains("Conventional Commits"));
+    let readme = read("README.md");
+    for word in [
+        "# Sample Library",
+        "samplelib",
+        "holdings",
+        "rust-sdk",
+        "kotlin-app",
+        "Apache-2.0",
+    ] {
+        assert!(readme.contains(word), "{word}");
+    }
+    let ci = read(".github/workflows/ci.yml");
+    assert!(ci.contains("actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803"));
+    for dir in ["backend", "contracts", "sdk", "android"] {
+        assert_eq!(
+            ci.matches(&format!("working-directory: {dir}\n")).count(),
+            1
+        );
+    }
+    assert!(!ci.contains("pnpm"));
+    for cmd in [
+        "cargo fmt --check",
+        "cargo clippy --all-targets -- -D warnings",
+        "cargo test --workspace",
+        "./gradlew",
+    ] {
+        assert!(ci.contains(cmd) && readme.contains(cmd) && read("CONTRIBUTING.md").contains(cmd));
+    }
+    let repeated = tool_payload(&s.call("hachi_scaffold", args));
+    assert_eq!(repeated["summary"]["noop"], 7);
+    for bad in [
+        json!({"kind":"oss","license":"GPL"}),
+        json!({"kind":"module"}),
+        json!({"kind":"oss","output_dir":"subdir"}),
+    ] {
+        assert_eq!(s.call("hachi_scaffold", bad)["error"]["code"], -32602);
+    }
+    write_file(
+        &repo.join(".hachi/product/product.toml"),
+        "[targets]\nactive=['python-worker']",
+    );
+    write_file(
+        &repo.join(".hachi/config/developer.toml"),
+        "[developer]\nname='Test'\nemail='test@example.org'\nyear=2022",
+    );
+    let python = tool_payload(&s.call("hachi_scaffold", json!({"repo_dir":repo,"kind":"oss"})));
+    let content = |path: &str| {
+        python["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["path"] == path)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(content("LICENSE").contains("Copyright 2022 Test"));
+    let ci = content(".github/workflows/ci.yml");
+    assert!(ci.contains("workers/samplelib_worker") && ci.contains("pytest"));
+    assert!(!ci.contains("cargo") && !ci.contains("gradlew"));
+    s.finish();
+}
+
+#[test]
+fn export_cli_removes_whole_marker_lines_and_preserves_other_whitespace() {
+    let tmp = TempDir::new("standalone");
+    let repo = tmp.path().join("repo");
+    let out = tmp.path().join("clean");
+    write_file(
+        &repo.join("lib.rs"),
+        "fn main() {\r\n    // hachi:identity-literal  \r\n    run(); // hachi:identity-literal\r\n}\r\n",
+    );
+    write_file(
+        &repo.join("script.py"),
+        "\t# hachi:identity-literal\nprint(1)\n\n# hachi:identity-literal",
+    );
+    let result = hachi_cmd(&repo)
+        .args(["export", "--output"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::read_to_string(out.join("lib.rs")).unwrap(),
+        "fn main() {\r\n    run();\r\n}\r\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("script.py")).unwrap(),
+        "print(1)\n\n"
+    );
+}
+
+#[test]
+fn commit_messages_and_overrides_match_cli_and_mcp() {
+    let tmp = TempDir::new("commit-messages");
+    let repo = tmp.path();
+    let mut s = McpSession::spawn(|_| {});
+    let call = |s: &mut McpSession, msg: &str| {
+        tool_payload(&s.call(
+            "hachi_check_commits",
+            json!({"repo_dir":repo,"message":msg}),
+        ))
+    };
+    let guidelines = tool_payload(&s.call(
+        "hachi_check_commits",
+        json!({"repo_dir":repo,"action":"guidelines"}),
+    ));
+    let rule = include_str!("../../../_cross_target/design-rules/git/commit-guidelines.toml")
+        .parse::<toml::Value>()
+        .unwrap();
+    for key in ["allowed_types", "require_scope", "max_subject_length"] {
+        assert_eq!(guidelines["guidelines"][key], json!(rule["header"][key]));
+    }
+    assert_eq!(
+        guidelines["guidelines"]["header_pattern"],
+        json!(rule["header"]["pattern"])
+    );
+    for msg in [
+        "feat(core/v1)!: add events\n\nCo-Authored-By: Test <test@example.org>",
+        &format!("fix: {}", "a".repeat(67)),
+    ] {
+        assert_eq!(call(&mut s, msg)["valid"], true, "{msg}");
+    }
+    for msg in [
+        "fix: Add tests",
+        "docs: explain.",
+        "build: a",
+        "fix(UI): add tests",
+        "fix: add tests\n\nCo-authored-by: Codex <bot@example.org>",
+        "fix: add tests\n\nGenerated by tooling",
+        "fix: add tests\nAI-generated",
+        "chore: finish R12",
+        &format!("fix: {}", "a".repeat(68)),
+    ] {
+        let report = call(&mut s, msg);
+        assert_eq!(report["valid"], false, "{msg}");
+        assert!(!report["violations"].as_array().unwrap().is_empty());
+    }
+    let cli = |msg: &str| {
+        hachi_cmd(repo)
+            .args(["check-commits", "--message", msg, "--format", "json"])
+            .output()
+            .unwrap()
+    };
+    let invalid = cli("fix: bad.");
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&invalid.stdout).unwrap(),
+        call(&mut s, "fix: bad.")
+    );
+    write_file(
+        &repo.join(".code-generation-config/config/commits.toml"),
+        "allowed_types = ['legacy']",
+    );
+    assert_eq!(call(&mut s, "legacy: add tests")["valid"], true);
+    write_file(
+        &repo.join(".hachi/config/commits.toml"),
+        "[commits]\nallowed_types = ['ship']\nrequire_scope = true\nmax_subject_length = 20\nforbidden_patterns = ['(?i)private']",
+    );
+    assert!(cli("ship(api): add tests").status.success());
+    for msg in [
+        "ship: add tests",
+        "fix(api): add tests",
+        "ship(api): add tests!",
+        "ship(api): add tests\n\nPrivate",
+    ] {
+        assert_eq!(call(&mut s, msg)["valid"], false, "{msg}");
+    }
+    s.finish();
+}
+
+#[test]
+fn commit_history_checks_range_count_and_author() {
+    let tmp = TempDir::new("commit-history");
+    let repo = tmp.path();
+    init_review_repo(repo);
+    let base = review_revision(repo, None);
+    let tree = run_git(repo, &["write-tree"]);
+    for msg in [
+        "fix: repair tests\n\nCo-Authored-By: Claude",
+        "feat: add tests",
+    ] {
+        let id = run_git(repo, &["commit-tree", &tree, "-p", "HEAD", "-m", msg]);
+        run_git(repo, &["update-ref", "HEAD", &id]);
+    }
+    let developer = repo.join(".hachi/config/developer.toml");
+    write_file(
+        &developer,
+        "[developer]\nname='Test'\nemail='test@example.invalid'",
+    );
+    let mut s = McpSession::spawn(|_| {});
+    let args = json!({"repo_dir":repo,"base_ref":base,"action":"validate"});
+    let range = tool_payload(&s.call("hachi_check_commits", args.clone()));
+    assert_eq!(range["checked"], 2);
+    assert_eq!(range["violations"].as_array().unwrap().len(), 1, "{range}");
+    assert_eq!(
+        range["violations"][0]["commit"],
+        run_git(repo, &["rev-parse", "HEAD~1"])
+    );
+    let latest = json!({"repo_dir":repo,"count":1});
+    assert_eq!(
+        tool_payload(&s.call("hachi_check_commits", latest.clone()))["valid"],
+        true
+    );
+    let cli = hachi_cmd(repo)
+        .args([
+            "check-commits",
+            "--base",
+            &base,
+            "--count",
+            "2",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli.status.code(), Some(1));
+    assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), range);
+    write_file(
+        &developer,
+        "[developer]\nname='Other'\nemail='other@example.org'",
+    );
+    let report = tool_payload(&s.call("hachi_check_commits", latest));
+    assert_eq!(report["violations"].as_array().unwrap().len(), 2);
+    assert_eq!(report["violations"][0]["code"], "author");
+    assert_eq!(
+        s.call(
+            "hachi_check_commits",
+            json!({"repo_dir":repo,"base_ref":"--all"})
+        )["result"]["isError"],
+        true
+    );
+    s.finish();
+}

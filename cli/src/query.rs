@@ -449,14 +449,13 @@ impl ResponseBudget {
 /// each directory through its own handle (see [`Dir`]), so a directory on the path that is
 /// replaced by a symlink, or renamed, after the root was opened can never redirect a read or a
 /// listing outside the root.
-struct QueryRoot {
+pub(crate) struct QueryRoot {
     dir: Dir,
 }
 
 impl QueryRoot {
     /// Open `root`, refusing a symlink at the root itself.
-    #[cfg(all(test, unix))]
-    fn open(root: &Path) -> Result<Self> {
+    pub(crate) fn open(root: &Path) -> Result<Self> {
         Ok(Self {
             dir: Dir::open(root)?,
         })
@@ -493,7 +492,7 @@ impl QueryRoot {
 
     /// The text of the regular file at `rel` (at most `MAX_QUERY_FILE_BYTES`), or `Ok(None)` when
     /// no regular file is there.
-    fn read_optional(&self, rel: &str) -> Result<Option<String>> {
+    pub(crate) fn read_optional(&self, rel: &str) -> Result<Option<String>> {
         let Some((file, len)) = self.open_file(rel)? else {
             return Ok(None);
         };

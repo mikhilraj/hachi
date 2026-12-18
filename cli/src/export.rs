@@ -119,8 +119,10 @@ impl Report {
                 let body = body.strip_suffix(b"\r").unwrap_or(body);
                 if let Some(m) = MARKER.find(body) {
                     self.markers.push(json!({"path":path,"line":i+1}));
-                    clean.extend_from_slice(&body[..m.start()]);
-                    clean.extend_from_slice(&line[body.len()..]);
+                    if m.start() != 0 {
+                        clean.extend_from_slice(&body[..m.start()]);
+                        clean.extend_from_slice(&line[body.len()..]);
+                    }
                 } else {
                     clean.extend_from_slice(line);
                 }

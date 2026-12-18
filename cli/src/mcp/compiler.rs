@@ -67,7 +67,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "hachi_scaffold",
-        description: "Preview target layouts, module skeletons and workspace membership.",
+        description: "Preview target layouts, module skeletons and workspace membership. Use kind=oss for repository release files without a target or name.",
         keys: &[
             "repo_dir",
             "target",
@@ -75,8 +75,9 @@ const TOOLS: &[Tool] = &[
             "name",
             "feature",
             "output_dir",
+            "license",
         ],
-        required: &["target", "kind", "name"],
+        required: &["kind"],
     },
     Tool {
         name: "hachi_render_artifact",
@@ -111,15 +112,23 @@ const TOOLS: &[Tool] = &[
         ],
         required: &["repo_dir", "output_dir"],
     },
+    Tool {
+        name: "hachi_check_commits",
+        description: "Show local commit guidelines or validate a message or the latest commits in base_ref..HEAD. No stack fetch required.",
+        keys: &["repo_dir", "action", "message", "base_ref", "count"],
+        required: &["repo_dir"],
+    },
 ];
 
 pub(super) fn keys(name: &str) -> Option<&'static [&'static str]> {
     TOOLS.iter().find(|t| t.name == name).map(|t| t.keys)
 }
 
-fn choices(key: &str) -> Option<&'static [&'static str]> {
+fn choices(name: &str, key: &str) -> Option<&'static [&'static str]> {
     match key {
         "format" => Some(&["json", "sarif", "text"]),
+        "action" if name == "hachi_check_commits" => Some(&["validate", "guidelines"]),
+        "license" => Some(&["Apache-2.0", "MIT"]),
         "action" => Some(&["schema", "render", "audit", "repair-preview"]),
         "kind" => Some(&[
             "repo",
@@ -129,6 +138,7 @@ fn choices(key: &str) -> Option<&'static [&'static str]> {
             "feature",
             "layer",
             "artifact",
+            "oss",
         ]),
         "mode" => Some(&["skeleton", "stub", "complete"]),
         _ => None,
@@ -140,6 +150,20 @@ pub(super) fn validate(name: &str, args: &Map<String, Value>) -> std::result::Re
     for key in tool.required {
         if !args.contains_key(*key) {
             return Err(format!("missing argument '{key}'"));
+        }
+    }
+    if name == "hachi_scaffold" {
+        if args["kind"] == "oss" {
+            if args.contains_key("output_dir") || args.contains_key("feature") {
+                return Err("oss scaffolding always covers the repository root".into());
+            }
+        } else if !args.contains_key("target")
+            || !args.contains_key("name")
+            || args.contains_key("license")
+        {
+            return Err(
+                "non-oss scaffolding requires target and name and does not accept license".into(),
+            );
         }
     }
     if name == "hachi_trace"
@@ -157,6 +181,10 @@ pub(super) fn validate(name: &str, args: &Map<String, Value>) -> std::result::Re
     let relative = |v: &Value| string(v) && path(v.as_str().unwrap()).is_ok();
     for (key, v) in args {
         let valid = match key.as_str() {
+            "count" => v
+                .as_u64()
+                .is_some_and(|n| (1..=i32::MAX as u64).contains(&n)),
+            "message" => v.as_str().is_some_and(|s| !s.contains('\0')),
             "plan" => v.get("operations").is_some_and(Value::is_array),
             "approve" | "git_init" => v.is_boolean(),
             "output_dir" if name == "hachi_export_clean" => {
@@ -183,7 +211,10 @@ pub(super) fn validate(name: &str, args: &Map<String, Value>) -> std::result::Re
                     )
             }
             "target" => string(v) && v.as_str().is_some_and(|t| t == t.trim()),
-            _ => string(v) && choices(key).is_none_or(|list| list.contains(&v.as_str().unwrap())),
+            _ => {
+                string(v)
+                    && choices(name, key).is_none_or(|list| list.contains(&v.as_str().unwrap()))
+            }
         };
         if !valid {
             return Err(format!("invalid argument '{key}'"));
@@ -202,13 +233,17 @@ pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<
                 "path"=>relative.clone(),
                 "output_dir" if t.name=="hachi_export_clean"=>json!({"type":"string","description":"Absolute path outside repo_dir, absent or empty."}),
                 "approve"|"git_init"=>json!({"type":"boolean","default":false}),
+                "count"=>json!({"type":"integer","minimum":1,"maximum":i32::MAX,"default":10}),
+                "message"=>json!({"type":"string"}),
+                "action" if t.name=="hachi_check_commits"=>json!({"type":"string","enum":choices(t.name,key),"default":"validate"}),
+                "license"=>json!({"type":"string","enum":choices(t.name,key),"default":"Apache-2.0"}),
                 "plan"=>plan_input(),
                 "paths" => json!({"type":"array","items":relative,"minItems":1,"maxItems":512}),
                 "substitutions"=>json!({"type":"object","additionalProperties":{"type":"string"}}),
                 "include_symbols"|"include_comments"=>json!({"type":"boolean","default":true}),
                 "template_path"|"output_dir"|"output_path"=>relative.clone(),
                 "name"=>json!({"type":"string","pattern":scaffold::NAME_PATTERN,"maxLength":4096}),
-                _ if choices(key).is_some()=>json!({"type":"string","enum":choices(key)}),
+                _ if choices(t.name,key).is_some()=>json!({"type":"string","enum":choices(t.name,key)}),
                 _=>json!({"type":"string","minLength":1,"maxLength":4096}),
             };
         }
@@ -222,7 +257,11 @@ pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<
             json!({"readOnlyHint":false,"destructiveHint":t.name=="hachi_apply_plan","idempotentHint":false,"openWorldHint":false})
         } else {local.clone()};
         if t.name=="hachi_scaffold" {
-            schema["if"]=json!({"properties":{"target":{"pattern":"^(kotlin-|wear-app$)"}}});
+            schema["oneOf"]=json!([
+                {"properties":{"kind":{"const":"oss"},"output_dir":false,"feature":false}},
+                {"required":["target","name"],"properties":{"kind":{"not":{"const":"oss"}},"license":false}}
+            ]);
+            schema["if"]=json!({"required":["target"],"properties":{"target":{"pattern":"^(kotlin-|wear-app$)"}}});
             schema["then"]=json!({"properties":{"name":{"not":{"pattern":scaffold::reserved_names(true).as_str()}}}});
             schema["then"]["if"]=json!({"properties":{"kind":{"const":"module"}}});
             schema["then"]["then"]=json!({"properties":{"name":{"not":{"pattern":"-"}}}});
@@ -284,6 +323,14 @@ pub(super) fn schema(name: &str) -> Value {
     let n = json!({"type":"integer","minimum":0});
     let strings = json!({"type":"array","items":s});
     let list = |item: Value| json!({"type":"array","items":item});
+    if name == "hachi_check_commits" {
+        return json!({"type":"object","additionalProperties":false,"required":["action"],
+            "properties":{"action":{"enum":["guidelines","validate"]},"guidelines":{"type":"object"},
+                "valid":{"type":"boolean"},"checked":n,"violations":list(record(json!({
+                    "commit":{"type":["string","null"]},"code":s,"message":s
+                }))),"guidance":workflow::guidance_schema()},
+            "oneOf":[{"required":["guidelines"]},{"required":["valid","checked","violations"]}]});
+    }
     if name == "hachi_export_clean" {
         let mut out = record(json!({
             "dry_run":{"type":"boolean"},"output_dir":s,"git_init":{"type":"boolean"},"tag":{"type":["string","null"]},
@@ -536,10 +583,15 @@ mod tests {
         for tool in TOOLS {
             let mut args = json!({});
             for &key in tool.required {
-                args[key] = json!(choices(key).map_or("example", |choices| choices[0]));
+                args[key] = json!(choices(tool.name, key).map_or("example", |choices| choices[0]));
+            }
+            if tool.required.contains(&"repo_dir") {
+                args["repo_dir"] = json!(std::env::temp_dir());
+            }
+            if tool.name == "hachi_scaffold" {
+                args["kind"] = json!("oss");
             }
             if tool.name == "hachi_export_clean" {
-                args["repo_dir"] = json!(std::env::temp_dir());
                 args["output_dir"] = json!(std::env::temp_dir().join("example"));
             }
             if tool.name == "hachi_apply_plan" {

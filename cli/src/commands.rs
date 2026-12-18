@@ -1008,6 +1008,52 @@ fn lock_init_destination(repo: &Dir, repo_root: &Path) -> Result<InitLock> {
     }
 }
 
+/// Display the same local policy or findings that the MCP tool returns.
+pub fn cmd_check_commits(
+    repo: &Path,
+    guidelines: bool,
+    message: Option<&str>,
+    base: Option<&str>,
+    count: u64,
+    format: &str,
+) -> Result<i32> {
+    let root = discover_repo_root(repo)?;
+    let result = crate::commits::check(&root, guidelines, message, base, count)?;
+    write_output(&mut io::stdout().lock(), "stdout", |out| {
+        if format == "json" {
+            writeln!(out, "{result}")?;
+        } else if guidelines {
+            let rules = &result["guidelines"];
+            writeln!(out, "Conventional Commits")?;
+            for (key, value) in rules.as_object().unwrap() {
+                if let Some(text) = value.as_str() {
+                    writeln!(out, "{key} = {text}")?;
+                } else {
+                    writeln!(out, "{key} = {value}")?;
+                }
+            }
+        } else {
+            let violations = result["violations"].as_array().unwrap();
+            for v in violations {
+                writeln!(
+                    out,
+                    "{}  {}",
+                    v["commit"].as_str().unwrap_or("message"),
+                    v["message"].as_str().unwrap()
+                )?;
+            }
+            writeln!(
+                out,
+                "Checked {} commit messages, {} violations",
+                result["checked"],
+                violations.len()
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(i32::from(result["valid"] == false))
+}
+
 /// Export a product tree, or print the same report without publishing it.
 pub fn cmd_export(options: crate::export::Export) -> Result<i32> {
     let report = options.run()?;

@@ -6,7 +6,7 @@
 
 Created and maintained by **Rusty**.
 
-[![Release v1.0.0](https://img.shields.io/badge/release-v1.0.0%20LTS-111827?style=flat-square)](https://github.com/mikhilraj/hachi/releases/tag/v1.0.0)
+[![Release v1.2.0](https://img.shields.io/badge/release-v1.2.0%20LTS-111827?style=flat-square)](https://github.com/mikhilraj/hachi/releases/tag/v1.2.0)
 [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square)](LICENSE)
 [![Rust >= 1.89](https://img.shields.io/badge/rust-%3E%3D%201.89-dea584?style=flat-square)](cli/Cargo.toml)
 [![16 Targets](https://img.shields.io/badge/targets-16-059669?style=flat-square)](#supported-targets)
@@ -59,7 +59,7 @@ Inside a product repository:
 ```sh
 git init
 git commit --allow-empty -m "chore: start the app repository"
-hachi init --version v1.1.0
+hachi init --version v1.2.0
 ```
 
 `hachi init` caches the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/<version>-<hash>/stack/`, copies starter skeletons into `.hachi/config/` and `.hachi/product/`, and writes `.hachi/hachi.toml`.
@@ -152,9 +152,9 @@ args = ["mcp"]
 </details>
 
 <details>
-<summary><strong>MCP tools &amp; protocol details (23 tools)</strong></summary>
+<summary><strong>MCP tools &amp; protocol details (24 tools)</strong></summary>
 
-`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 23 tools.
+`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 24 tools.
 
 | Tool | Read-Only | Purpose |
 |---|---|---|
@@ -174,17 +174,28 @@ args = ["mcp"]
 | `hachi_resolve_contract` | Yes | Resolves canonical ownership, producers/consumers, missing bindings, and conflicts across product contracts |
 | `hachi_inspect_artifacts` | Yes | Inspects source symbols, signatures, and comment-schema bindings across active targets |
 | `hachi_finalize_product` | Yes | Validates cross-target `product/contracts/*.toml` bindings & owners and previews TOML finalisation patches |
-| `hachi_scaffold` | Yes | Previews repo, target, workspace, module, feature, layer, or artifact scaffolding and wiring plans |
+| `hachi_scaffold` | Yes | Previews repository release files (`kind: "oss"`), layouts, modules, features, layers and artifacts |
 | `hachi_render_artifact` | Yes | Compiles `skeleton`, `stub`, or `complete` artifacts from typed template metadata |
 | `hachi_docs` | Yes | Runs comment-schema lookup, rendering, signature-vs-doc drift audit, and repair-preview |
 | `hachi_audit` | Yes | Audits structural, contract, override, documentation, and stack-upgrade drift (`json` or `sarif`) |
 | `hachi_trace` | Yes | Bidirectional source-aware traceability across contracts, rules, modules, features, files, and symbols |
 | `hachi_apply_plan` | No | Applies an explicitly approved preview change plan with path containment, SHA-256 preconditions, and rollback |
 | `hachi_export_clean` | No | Previews files, removed markers and remaining traces. Only `approve: true` writes to an absolute `output_dir` outside `repo_dir`. |
+| `hachi_check_commits` | Yes | Shows local guidelines or validates a message or Git history with the same rules as `hachi check-commits` |
+
+### Prepare a release
+
+Call `hachi_scaffold` with `{"repo_dir":"/work/app","kind":"oss"}` to preview a root README, contribution guide, security policy, CI workflow, Apache-2.0 license and NOTICE. For MIT, add `"license":"MIT"`. The MIT plan omits NOTICE and leaves any existing notice untouched. The preview uses the project and developer identities, the active targets and their modules. The copyright year defaults to the current UTC year unless `[developer] year` is set.
+
+Review the diffs, including any updates to existing files. Pass the complete plan to `hachi_apply_plan` with `approve: true` to write it.
+
+### Check commits
+
+`hachi_check_commits` takes an absolute `repo_dir`. Set `action` to `guidelines` to see the effective rules. The default action, `validate`, checks a supplied `message` or the latest `count` commits (default 10) in `base_ref..HEAD`. Omit `base_ref` to walk back from HEAD. Validation returns `valid`, `checked` and `violations`. Only history checks compare the Git author with `config/developer.toml`.
 
 ### Guided workflows
 
-All 11 query and gate tools accept `guide: true` for a suggested start or `token` for session-specific `guidance` with the current status, staleness and next call. Omit both to keep the original payload. Guided calls use local stacks or cached pins. The two workflow tools never run gates, contact a remote or write repository files. Each connection retains the 64 most recently used workflow tokens in memory.
+Query, preview, commit and gate tools accept `guide: true` for a suggested start or `token` for session-specific `guidance` with the current status, staleness and next call. Omit both to keep the original payload. Guided calls use local stacks or cached pins. The two workflow tools never run gates, contact a remote or write repository files. Each connection retains the 64 most recently used workflow tokens in memory.
 
 For example, call `hachi_workflow_start` with these arguments.
 
@@ -326,6 +337,7 @@ See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for t
 | `hachi init [--version <tag>] [--repo <url>] [--force]` | Pin stack release in `.hachi/hachi.toml` and copy starter `config/` + `product/` templates |
 | `hachi fetch [--print-sha256 \| --print-root]` | Cache and verify the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/` |
 | `hachi check [--todo \| --all \| --binds <target>]` | Run all 19 `check_config.py` checks, guided onboarding todo list, or target bindings report |
+| `hachi check-commits [--guidelines] [--message <MSG>] [--base <REF>] [--count <N>] [--format json\|text]` | Print the guidelines or validate a proposed message or local history. Violations exit with code 1. |
 | `hachi boundaries` | Run `check_boundaries.sh` across tracked workspace files |
 | `hachi module-files` | Run `check_module_files.sh` (L-148 module-file rule) |
 | `hachi rename [--check]` | Without `--check`, print the proposed project-identity rewrite plan and exit 2 without changing files; with `--check`, run `rename.sh` to enforce the identity conventions |
@@ -334,7 +346,23 @@ See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for t
 | `hachi export --output <DIR> [--dry-run] [--git-init] [--tag <TAG>]` | Export product files outside the repository to a new or empty directory |
 | `hachi mcp` | Start the target-scoped stdio MCP JSON-RPC 2.0 server |
 
-Use `hachi export --output ../public --dry-run` to preview tracked and non-ignored files. The export omits both config trees, Git metadata, `target/` directories and symbolic links. Mark intentional protocol literals with a trailing `// hachi:identity-literal` or `# hachi:identity-literal`. The rename check skips those lines and export removes the markers. Review `remaining_traces` before sharing the result. `clean_export` covers references to Hachi and its configuration. Check for secrets separately.
+```sh
+hachi check-commits --guidelines
+hachi check-commits --message 'fix(api): reject empty requests'
+hachi check-commits --base main --count 50 --format json
+```
+
+The default policy limits the entire Conventional Commits header to 72 characters. Start the subject with a lowercase imperative verb and omit the final period. The checker scans the full message for automated co-author credits, generation notices and round labels. Add optional settings in `.hachi/config/commits.toml` (legacy `.code-generation-config/config/commits.toml`). Custom regular expressions extend the built-in checks.
+
+```toml
+[commits]
+allowed_types = ["feat", "fix", "docs", "test"]
+max_subject_length = 64
+require_scope = true
+forbidden_patterns = ['(?i)internal only']
+```
+
+Use `hachi export --output ../public --dry-run` to preview tracked and non-ignored files. The export omits both config trees, Git metadata, `target/` directories and symbolic links. Mark intentional protocol literals with a trailing `// hachi:identity-literal` or `# hachi:identity-literal`. The rename check skips those lines and export removes the markers. A standalone marker line is removed with its line ending. Review `remaining_traces` before sharing the result. `clean_export` covers references to Hachi and its configuration. Check for secrets separately.
 
 Omit `--dry-run` to write the tree. With `--git-init`, the export starts a new history on `main`. Use `--author-name` and `--author-email` to override the default `Project Authors <authors@example.invalid>` identity. The optional `--tag` creates an annotated tag.
 

@@ -683,7 +683,10 @@ impl McpServer {
                 .get("snapshot_id")
                 .unwrap_or(&value["runs"][0]["properties"]["snapshot_id"]);
             if preview
-                && !matches!(name, "hachi_apply_plan" | "hachi_export_clean")
+                && !matches!(
+                    name,
+                    "hachi_apply_plan" | "hachi_export_clean" | "hachi_check_commits"
+                )
                 && (session.state == State::Stale || *snapshot != session.live.snapshot)
             {
                 return Err(ToolCallError::ToolError(HachiError::InvalidArgument(
@@ -697,6 +700,7 @@ impl McpServer {
             let workflow = match name {
                 "hachi_check_file"
                 | "hachi_export_clean"
+                | "hachi_check_commits"
                 | "hachi_audit"
                 | "hachi_review_diff"
                 | "hachi_get_compliance_checklist"
