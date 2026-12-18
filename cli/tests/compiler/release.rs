@@ -276,6 +276,7 @@ fn oss_preview_applies_cleanly_and_repeats_without_changes() {
     assert!(read("LICENSE").contains("Sample Developer"));
     assert!(read("NOTICE").contains("Sample Library"));
     assert!(read("NOTICE").contains("Sample Developer"));
+    assert!(read("NOTICE").contains("Apache License 2.0 §4(b), §4(c) & §4(d)"));
     assert!(read("SECURITY.md").contains("developer@example.invalid"));
     assert!(read("CONTRIBUTING.md").contains("Conventional Commits"));
     let readme = read("README.md");
@@ -286,9 +287,19 @@ fn oss_preview_applies_cleanly_and_repeats_without_changes() {
         "rust-sdk",
         "kotlin-app",
         "Apache-2.0",
+        "(NOTICE)",
+        "```mermaid",
+        "\n---\n",
     ] {
         assert!(readme.contains(word), "{word}");
     }
+    let export_out = TempDir::new("oss-export-clean");
+    let clean_export = tool_payload(&s.call(
+        "hachi_export_clean",
+        json!({"repo_dir":repo,"output_dir":export_out.path().join("clean-out"),"approve":false}),
+    ));
+    assert_eq!(clean_export["clean_export"], true);
+    assert_eq!(clean_export["oss_hygiene"]["clean"], true);
     let ci = read(".github/workflows/ci.yml");
     assert!(ci.contains("actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803"));
     for dir in ["backend", "contracts", "sdk", "android"] {

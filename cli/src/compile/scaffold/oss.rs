@@ -112,6 +112,7 @@ impl Compiler {
         self.plan.scope = json!({"kind":"repository"});
         let project = self.metadata(PROJECT)?;
         let developer = self.metadata(DEVELOPER)?;
+        let product = self.metadata(PRODUCT).ok();
         let project = project.get("project").unwrap_or(&project);
         let developer = developer.get("developer").unwrap_or(&developer);
         let name = field(project, "name");
@@ -154,96 +155,211 @@ impl Compiler {
             None => today()?.rsplit('-').next().unwrap().to_owned(),
         };
         let copyright = format!("{year} {author}");
-        let mut architecture = String::new();
-        for target in targets {
+        let summary_raw = project
+            .get("summary")
+            .or_else(|| project.get("description"))
+            .or_else(|| {
+                product
+                    .as_ref()
+                    .and_then(|doc| doc.get("product").unwrap_or(doc).get("summary"))
+            })
+            .or_else(|| {
+                product
+                    .as_ref()
+                    .and_then(|doc| doc.get("product").unwrap_or(doc).get("description"))
+            })
+            .and_then(Toml::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("[fill]") && !s.contains(char::is_control));
+        let tagline = summary_raw.map(str::to_owned).unwrap_or_else(|| {
+            format!("Modular `{name}` platform with strict architectural boundaries and verified builds.")
+        });
+        let mut architecture_rows = String::new();
+        let mut mermaid_nodes = String::new();
+        let mut mermaid_edges = String::new();
+        let mut has_contracts = false;
+        for (idx, target) in targets.iter().enumerate() {
             let modules = scope
                 .modules
                 .iter()
                 .filter(|m| m.target == *target)
                 .map(|m| format!("`{}`", m.name))
                 .collect::<Vec<_>>();
-            architecture.push_str(&format!("- `{target}`"));
-            if !modules.is_empty() {
-                architecture.push_str(" — ");
-                architecture.push_str(&modules.join(", "));
+            let module_cell = if modules.is_empty() {
+                "—".to_owned()
+            } else {
+                modules.join(", ")
+            };
+            architecture_rows.push_str(&format!("| `{target}` | {module_cell} |\n"));
+            let node_id = format!("T{idx}");
+            mermaid_nodes.push_str(&format!("    {node_id}[\"{target}\"]\n"));
+            if target == ARBITER {
+                has_contracts = true;
+            } else if has_contracts {
+                mermaid_edges.push_str(&format!("    T0 --> {node_id}\n"));
             }
-            architecture.push('\n');
         }
         for module in scope.modules.iter().filter(|m| m.target.is_empty()) {
-            architecture.push_str(&format!("- Module `{}`\n", module.name));
+            architecture_rows.push_str(&format!("| `shared` | `{}` |\n", module.name));
         }
+        let mermaid_block = if mermaid_edges.is_empty() {
+            format!("```mermaid\nflowchart LR\n{mermaid_nodes}```")
+        } else {
+            format!("```mermaid\nflowchart LR\n{mermaid_nodes}{mermaid_edges}```")
+        };
         let (local, ci) = checks(targets, name)?;
         let badge = license.replace('-', "--");
         let banner_path = format!("docs/assets/{name}-banner.svg");
-        let svg_title = display
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;");
+        let escape_svg = |text: &str| {
+            text.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        };
+        let svg_title = escape_svg(display);
+        let svg_subtitle = escape_svg(&tagline.replace('`', ""));
+        let svg_subtitle_trimmed: String = if svg_subtitle.chars().count() > 68 {
+            let mut s: String = svg_subtitle.chars().take(65).collect();
+            s.push_str("...");
+            s
+        } else {
+            svg_subtitle
+        };
         let banner_svg = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 780 180\" width=\"780\" height=\"180\" role=\"img\" aria-label=\"{svg_title}\">\n\
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 840 200\" width=\"840\" height=\"200\" role=\"img\" aria-label=\"{svg_title}\">\n\
   <defs>\n\
     <linearGradient id=\"bg\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\">\n\
-      <stop offset=\"0%\" stop-color=\"#0f172a\"/>\n\
-      <stop offset=\"100%\" stop-color=\"#1e293b\"/>\n\
+      <stop offset=\"0%\" stop-color=\"#0b1120\"/>\n\
+      <stop offset=\"55%\" stop-color=\"#111c36\"/>\n\
+      <stop offset=\"100%\" stop-color=\"#1e1b4b\"/>\n\
     </linearGradient>\n\
     <linearGradient id=\"accent\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\">\n\
       <stop offset=\"0%\" stop-color=\"#38bdf8\"/>\n\
-      <stop offset=\"100%\" stop-color=\"#818cf8\"/>\n\
+      <stop offset=\"50%\" stop-color=\"#818cf8\"/>\n\
+      <stop offset=\"100%\" stop-color=\"#c084fc\"/>\n\
     </linearGradient>\n\
+    <radialGradient id=\"glow\" cx=\"82%\" cy=\"45%\" r=\"42%\">\n\
+      <stop offset=\"0%\" stop-color=\"#38bdf8\" stop-opacity=\"0.28\"/>\n\
+      <stop offset=\"100%\" stop-color=\"#38bdf8\" stop-opacity=\"0\"/>\n\
+    </radialGradient>\n\
+    <pattern id=\"dots\" width=\"24\" height=\"24\" patternUnits=\"userSpaceOnUse\">\n\
+      <circle cx=\"2\" cy=\"2\" r=\"1\" fill=\"#94a3b8\" fill-opacity=\"0.14\"/>\n\
+    </pattern>\n\
   </defs>\n\
-  <rect width=\"780\" height=\"180\" rx=\"16\" fill=\"url(#bg)\"/>\n\
-  <rect x=\"48\" y=\"128\" width=\"96\" height=\"4\" rx=\"2\" fill=\"url(#accent)\"/>\n\
-  <text x=\"48\" y=\"102\" fill=\"#f8fafc\" font-family=\"ui-sans-serif, system-ui, -apple-system, sans-serif\" font-size=\"52\" font-weight=\"700\" letter-spacing=\"-1\">{svg_title}</text>\n\
+  <rect width=\"840\" height=\"200\" rx=\"18\" fill=\"url(#bg)\"/>\n\
+  <rect width=\"840\" height=\"200\" rx=\"18\" fill=\"url(#dots)\"/>\n\
+  <rect width=\"840\" height=\"200\" rx=\"18\" fill=\"url(#glow)\"/>\n\
+  <g fill=\"none\" stroke=\"url(#accent)\" stroke-opacity=\"0.55\" stroke-width=\"2\">\n\
+    <circle cx=\"700\" cy=\"100\" r=\"26\"/>\n\
+    <circle cx=\"700\" cy=\"100\" r=\"50\" stroke-opacity=\"0.35\" stroke-dasharray=\"6 6\"/>\n\
+    <circle cx=\"700\" cy=\"100\" r=\"74\" stroke-opacity=\"0.18\"/>\n\
+    <line x1=\"626\" y1=\"100\" x2=\"674\" y2=\"100\" stroke-opacity=\"0.4\"/>\n\
+    <line x1=\"726\" y1=\"100\" x2=\"774\" y2=\"100\" stroke-opacity=\"0.4\"/>\n\
+  </g>\n\
+  <circle cx=\"700\" cy=\"100\" r=\"6\" fill=\"#38bdf8\"/>\n\
+  <circle cx=\"650\" cy=\"64\" r=\"4\" fill=\"#818cf8\"/>\n\
+  <circle cx=\"752\" cy=\"134\" r=\"4\" fill=\"#c084fc\"/>\n\
+  <rect x=\"52\" y=\"152\" width=\"112\" height=\"4\" rx=\"2\" fill=\"url(#accent)\"/>\n\
+  <text x=\"52\" y=\"96\" fill=\"#f8fafc\" font-family=\"ui-sans-serif, system-ui, -apple-system, sans-serif\" font-size=\"50\" font-weight=\"700\" letter-spacing=\"-1.2\">{svg_title}</text>\n\
+  <text x=\"52\" y=\"130\" fill=\"#cbd5e1\" font-family=\"ui-sans-serif, system-ui, -apple-system, sans-serif\" font-size=\"16\" font-weight=\"400\">{svg_subtitle_trimmed}</text>\n\
 </svg>\n"
         );
         let target_count = targets.iter().filter(|t| t.as_str() != ARBITER).count();
+        let notice_badge = if license == "Apache-2.0" {
+            "\n[![Notice](https://img.shields.io/badge/NOTICE-Apache%202.0%20%C2%A74-4f46e5?style=flat-square)](NOTICE)"
+        } else {
+            ""
+        };
+        let why_anchor = format!(
+            "why-{}",
+            display
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .trim_matches('-')
+        );
+        let license_section = if license == "Apache-2.0" {
+            format!(
+                "## License & Attribution\n\n\
+{display} is licensed under the **[Apache License, Version 2.0](LICENSE)**.\n\n\
+Forks and derivative works must retain the copyright, license, and attribution notices in **[NOTICE](NOTICE)** per Apache License 2.0 §4(b), §4(c), and §4(d).\n"
+            )
+        } else {
+            format!(
+                "## License\n\n{display} is available under the **[{license} License](LICENSE)**.\n"
+            )
+        };
+        let license_anchor = if license == "Apache-2.0" {
+            "#license--attribution"
+        } else {
+            "#license"
+        };
         let readme = format!(
             "<p align=\"center\">
-  <img src=\"{banner_path}\" alt=\"{display}\" width=\"780\">
+  <img src=\"{banner_path}\" alt=\"{display}\" width=\"840\">
 </p>
 
 <div align=\"center\">
 
+# {display}
+
+**{tagline}**
+
 [![Releases](https://img.shields.io/badge/release-view%20tags-111827?style=flat-square)](../../releases)
-[![License](https://img.shields.io/badge/license-{badge}-2563eb?style=flat-square)](LICENSE)
+[![License {license}](https://img.shields.io/badge/license-{badge}-2563eb?style=flat-square)](LICENSE){notice_badge}
 [![Targets](https://img.shields.io/badge/targets-{target_count}-059669?style=flat-square)](#architecture)
+
+[Why {display}](#{why_anchor}) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Contributing](#contributing) · [License]({license_anchor})
 
 </div>
 
-# {display}
-
-{display} (`{name}`) is a modular, contract-driven codebase organized across clean architectural boundaries.
-Every target shares explicit contracts, strict layer separation, and reproducible local and CI verification.
+---
 
 ## Why {display}
 
-| Goal | How {display} handles it |
-|:--|:--|
-| Clean boundaries | Separates pure domain logic from application orchestration and infrastructure adapters. |
-| Deterministic checks | Every target runs reproducible formatting, linting, and test gates locally and in CI. |
-| Safe evolution | Cross-target contracts and Conventional Commits keep changes reviewable and traceable. |
+> [!IMPORTANT]
+> Every target in `{name}` shares explicit contracts, strict layer isolation, and deterministic local and CI verification.
+
+- **Focused domain boundaries** — Core logic stays isolated from transport, storage, and presentation adapters.
+- **Explicit shared contracts** — Cross-target schemas and error codes keep every component in sync.
+- **Reproducible verification** — Local and CI commands validate formatting, linting, and tests identically.
+
+---
+
+## How It Works
+
+{mermaid_block}
+
+---
 
 ## Quick Start
 
+### Verify the Workspace
+
+<details open>
+<summary><strong>Build, lint, and test every target</strong></summary>
+
 {local}
+</details>
+
+---
+
 ## Architecture
 
-The `{name}` repository contains these targets and modules:
+| Target | Modules |
+|:--|:--|
+{architecture_rows}
+---
 
-{architecture}
-## Contributing
+## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for commit guidelines and pull-request checks.
+- **Contributing** — See [CONTRIBUTING.md](CONTRIBUTING.md) for Conventional Commits guidelines and pull-request checks.
+- **Security** — See [SECURITY.md](SECURITY.md) for private vulnerability reporting.
 
-## Security
+---
 
-See [SECURITY.md](SECURITY.md) for private vulnerability reporting.
-
-## License
-
-{display} is available under the [{license} license](LICENSE).
-"
+{license_section}"
         );
         let contributing = format!("# Contributing to {display}
 
@@ -275,10 +391,31 @@ Report suspected vulnerabilities in {display} privately to <{email}>. Include th
             (".github/workflows/ci.yml".into(), ci),
         ];
         if license == "Apache-2.0" {
-            files.push((
-                "NOTICE".into(),
-                format!("{display}\nCopyright {copyright}\n"),
-            ));
+            let notice = format!(
+                "{display}\n\
+Copyright {copyright}\n\n\
+This product includes software developed as part of {display} by {author},\n\
+licensed under the Apache License, Version 2.0 (the \"License\").\n\n\
+Multi-level Fork and Derivative Attribution (Apache License 2.0 §4(b), §4(c) & §4(d)):\n\
+  1. Any Derivative Work you distribute — a direct fork or any further\n\
+     downstream derivative — must include a readable copy of the attribution\n\
+     notices in this NOTICE file that pertain to it, in at least one of the\n\
+     places §4(d) allows: a NOTICE text file distributed as part of the\n\
+     Derivative Work, its Source form or documentation, or a display generated\n\
+     by it if and wherever such third-party notices normally appear. Notices\n\
+     that do not pertain to any part of the Derivative Work may be omitted.\n\
+  2. Any modified file must carry prominent notices stating that you changed\n\
+     the file (Apache License 2.0 §4(b)). In the Source form of any Derivative\n\
+     Work that you distribute, you must retain all copyright, patent,\n\
+     trademark, and attribution notices from the Source form of the Work,\n\
+     excluding those notices that do not pertain to any part of the Derivative\n\
+     Work (§4(c), which applies to the Source form of distributed Derivative\n\
+     Works).\n\
+  3. This NOTICE file is for informational purposes only and does not modify\n\
+     the License; the authoritative terms are the Apache License, Version 2.0\n\
+     (see LICENSE).\n"
+            );
+            files.push(("NOTICE".into(), notice));
         }
         for (path, content) in files {
             let lower = content.to_ascii_lowercase();

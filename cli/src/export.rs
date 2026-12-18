@@ -97,6 +97,9 @@ struct Report {
     stripped: BTreeSet<String>,
     markers: Vec<Value>,
     traces: Vec<Value>,
+    license_text: Option<String>,
+    notice_text: Option<String>,
+    readme_text: Option<String>,
 }
 
 impl Report {
@@ -136,6 +139,117 @@ impl Report {
                 }
             }
         }
+        match path {
+            "LICENSE" => self.license_text = std::str::from_utf8(bytes).ok().map(str::to_owned),
+            "NOTICE" => self.notice_text = std::str::from_utf8(bytes).ok().map(str::to_owned),
+            "README.md" => self.readme_text = std::str::from_utf8(bytes).ok().map(str::to_owned),
+            _ => {}
+        }
+    }
+
+    fn oss_hygiene(&self) -> Value {
+        let mut warnings = Vec::new();
+        let is_apache = self
+            .license_text
+            .as_deref()
+            .is_some_and(|text| text.contains("Apache License"));
+        if is_apache {
+            match self.notice_text.as_deref() {
+                None => warnings.push(json!({
+                    "code": "apache_missing_notice",
+                    "path": "NOTICE",
+                    "message": "Apache-2.0 repository is missing a root NOTICE file."
+                })),
+                Some(notice) => {
+                    if !notice.contains("Apache License") || !notice.contains("4(d)") {
+                        warnings.push(json!({
+                            "code": "notice_missing_attribution",
+                            "path": "NOTICE",
+                            "message": "NOTICE file should include Apache License 2.0 §4(b)/(c)/(d) derivative attribution."
+                        }));
+                    }
+                }
+            }
+            if let Some(readme) = self.readme_text.as_deref()
+                && !readme.contains("NOTICE")
+            {
+                warnings.push(json!({
+                    "code": "readme_missing_notice_link",
+                    "path": "README.md",
+                    "message": "Apache-2.0 README.md should link NOTICE in its License & Attribution section."
+                }));
+            }
+        }
+        if let Some(readme) = self.readme_text.as_deref() {
+            if readme.contains("is a modular, contract-driven codebase") {
+                warnings.push(json!({
+                    "code": "readme_generic_boilerplate",
+                    "path": "README.md",
+                    "message": "README.md contains generic scaffold filler; replace with concrete product copy."
+                }));
+            }
+            let h2_count = readme
+                .lines()
+                .filter(|line| line.starts_with("## "))
+                .count();
+            let has_divider = readme.lines().any(|line| line.trim() == "---");
+            if h2_count >= 3 && !has_divider {
+                warnings.push(json!({
+                    "code": "readme_missing_dividers",
+                    "path": "README.md",
+                    "message": "README.md has multiple sections without horizontal dividers (---) for visual separation."
+                }));
+            }
+            let has_visual =
+                readme.contains("```mermaid") || readme.contains("\n| ") || readme.contains("> [!");
+            if h2_count >= 3 && !has_visual {
+                warnings.push(json!({
+                    "code": "readme_missing_visuals",
+                    "path": "README.md",
+                    "message": "README.md should use GFM visuals (Mermaid diagram, Markdown table, or GitHub alert callout) to break up text."
+                }));
+            }
+            let mut in_fence = false;
+            let mut prose_run = 0usize;
+            let mut run_start = 0usize;
+            for (idx, line) in readme.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("```") {
+                    in_fence = !in_fence;
+                    prose_run = 0;
+                    continue;
+                }
+                if in_fence {
+                    continue;
+                }
+                let is_prose = !trimmed.is_empty()
+                    && !trimmed.starts_with('#')
+                    && !trimmed.starts_with('-')
+                    && !trimmed.starts_with('*')
+                    && !trimmed.starts_with('|')
+                    && !trimmed.starts_with('>')
+                    && !trimmed.starts_with('<')
+                    && !trimmed.starts_with('[')
+                    && !trimmed.chars().next().is_some_and(|c| c.is_ascii_digit());
+                if is_prose {
+                    if prose_run == 0 {
+                        run_start = idx + 1;
+                    }
+                    prose_run += 1;
+                    if prose_run == 7 {
+                        warnings.push(json!({
+                            "code": "readme_wall_of_text",
+                            "path": "README.md",
+                            "line": run_start,
+                            "message": "README.md has a dense paragraph (> 6 consecutive lines); split into shorter paragraphs, bullets, or tables."
+                        }));
+                    }
+                } else {
+                    prose_run = 0;
+                }
+            }
+        }
+        json!({"clean": warnings.is_empty(), "warnings": warnings})
     }
 
     fn copy(&mut self, source: &Dir, output: Option<&Dir>, path: String) -> Result<()> {
@@ -271,10 +385,12 @@ impl Export {
         {
             self.init_git(dir.path())?;
         }
+        let oss_hygiene = report.oss_hygiene();
         Ok(json!({"dry_run":!self.approve,"output_dir":self.output_dir,
             "files_to_export":report.files,"files_stripped":report.stripped,
             "markers_stripped":report.markers,"clean_export":report.traces.is_empty(),
-            "remaining_traces":report.traces,"git_init":self.git_init,"tag":self.tag}))
+            "remaining_traces":report.traces,"oss_hygiene":oss_hygiene,
+            "git_init":self.git_init,"tag":self.tag}))
     }
 
     pub fn run(&self) -> Result<Value> {
