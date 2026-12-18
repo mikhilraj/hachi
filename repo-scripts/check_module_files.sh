@@ -747,7 +747,7 @@ while IFS= read -r -d '' file; do
     # take ./$file, so a name such as a=b.kt or -x.kt stays a file operand.
     [[ -f "$file" ]] || continue
     case "$file" in
-        .code-generation-config/*)
+        .hachi/*|.code-generation-config/*)
             continue
             ;;
         mod.rs|*/mod.rs)

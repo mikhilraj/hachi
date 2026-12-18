@@ -78,7 +78,10 @@ require_unlinked_path() {
   done
 }
 
-CFG=".code-generation-config"
+CFG=".hachi"
+if [[ ! -e "$CFG" && ! -L "$CFG" && ( -e .code-generation-config || -L .code-generation-config ) ]]; then
+  CFG=".code-generation-config"
+fi
 STACK="${STACK:-$CFG/stack}"
 PROJECT_TOML="$CFG/config/project.toml"
 IDENTITY_TOML="$STACK/_cross_target/design-rules/naming/project-identity.toml"
@@ -422,8 +425,9 @@ fi
 : > "$TMP/files.z"
 while IFS= read -r -d '' file; do
   require_unlinked_path "$file"
-  case "$file" in
-    "$CFG"/config/*|"$CFG"/hachi.toml|"$CFG"/_blueprints/*|"$CFG"/stack/_blueprints/*|"$CFG"/stack/scripts/*|"$CFG"/stack/cli/*|"$CFG"/stack/skills/*|"$CFG"/product/DECISIONS.md|CLAUDE.md|REASONIX.md|README.md)
+  # Apply the same exclusions to both spellings, even when both trees exist.
+  case "${file/#.code-generation-config\//.hachi/}" in
+    ".hachi"/config/*|".hachi"/hachi.toml|".hachi"/_blueprints/*|".hachi"/stack/_blueprints/*|".hachi"/stack/scripts/*|".hachi"/stack/cli/*|".hachi"/stack/skills/*|".hachi"/product/DECISIONS.md|CLAUDE.md|REASONIX.md|README.md)
       continue
       ;;
   esac
@@ -1290,6 +1294,7 @@ if [ -s "$TMP/text.z" ]; then
         my ($file, $lineno, $text) = ($1, $2, $3);
         # A report stays one line: a newline in the file name is shown as \n.
         (my $shown = $file) =~ s/\n/\\n/g;
+        next if index($text, "hachi:identity-literal") >= 0;
         if (match_is_allowed($file, $lineno, $text, $value)) {
           print STDERR "allowed $shown:$lineno\n" if $debug;
         } else {

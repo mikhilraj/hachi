@@ -180,11 +180,9 @@ fn mixed_revision(
     stack_prefix: Option<&str>,
     filters: &BTreeSet<String>,
 ) -> Result<bool> {
-    let mut inputs = vec![
-        ".code-generation-config/hachi.toml",
-        ".code-generation-config/product",
-        ".code-generation-config/config",
-    ];
+    let config = crate::pin::config_dir_name(repo.path());
+    let paths = ["hachi.toml", "product", "config"].map(|name| format!("{config}/{name}"));
+    let mut inputs: Vec<_> = paths.iter().map(String::as_str).collect();
     // Include the configuration root so a gitlink above an application input
     // is visible before passing paths to status.
     let mut index = vec![
@@ -194,7 +192,7 @@ fn mixed_revision(
         "--stage",
         "-z",
         "--",
-        ".code-generation-config",
+        config,
     ];
     if mode != ResolutionMode::CachedPin {
         let Some(relative) = stack_prefix else {
@@ -572,10 +570,9 @@ impl GraphCache {
         let (prefix, data, filters) =
             change_list(repo, base.map(|name| (name, "HEAD")), untracked)?;
         let changes = parse(&data, &prefix, base.is_some())?;
-        let resolved = Self::resolve(repo)?;
-        let arch = self.load(&resolved)?.0;
-        let mode = resolved.mode;
-        drop(resolved);
+        let mut compiler = self.compiler(repo, "hachi_review_diff", &Default::default())?;
+        let arch = compiler.graph.clone();
+        let mode = compiler.ctx.resolved.mode;
         let mixed =
             base.is_some() && mixed_revision(&root, mode, arch.stack_prefix.as_deref(), &filters)?;
         let warnings = if mixed {
@@ -590,7 +587,7 @@ impl GraphCache {
                 "snapshot_id":arch.snapshot_id,"repo_dir":repo,"base_ref":base,
                 "warnings":warnings, "mode":if base.is_some() {"base_ref"} else {"working_tree"},
                 "changed_files":[],"affected_targets":[],"findings":[],"rules":[],"compliance":[],
-                "recommended_gates":["check","boundaries"]
+                "recommended_gates":["check","boundaries"],"recommended_commands":[]
             }),
             max,
         );
@@ -598,9 +595,16 @@ impl GraphCache {
             out.push("warnings", json!("Git clean filters were disabled for read-only review. Filtered files may appear modified."));
         }
         let mut review = review::Review::default();
+        let mut paths = BTreeSet::new();
         for change in changes {
             check_cancelled()?;
             let owner = review.add(&arch, change.path, change.status.contains('D'));
+            if !change.status.contains('D')
+                && !owner.targets.is_empty()
+                && arch.physical_document_path(change.path).is_none()
+            {
+                paths.insert(change.path.to_owned());
+            }
             let old = change
                 .old_path
                 .map(|path| review.add(&arch, path, change.status.contains('R')));
@@ -614,6 +618,12 @@ impl GraphCache {
             out.push("changed_files", item);
         }
         let tail = out.defer_tail("changed_files", max / 2);
+        if !paths.is_empty() {
+            for mut finding in compiler.diff_layouts(paths)? {
+                finding["provenance"] = json!(Derived.label());
+                out.push("findings", finding);
+            }
+        }
         review.complete(&arch, true, &mut out)?;
         for item in tail.into_iter().rev() {
             out.push("changed_files", item);

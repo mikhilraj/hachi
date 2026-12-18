@@ -18,9 +18,36 @@ use crate::error::{HachiError, Result};
 pub const DEFAULT_STACK_REPO: &str = "https://github.com/mikhilraj/hachi.git";
 
 /// Consumer configuration directory at the root of an application repository.
-pub const CONFIG_DIR_NAME: &str = ".code-generation-config";
+pub const CONFIG_DIR_NAME: &str = ".hachi";
+pub const LEGACY_CONFIG_DIR_NAME: &str = ".code-generation-config";
 
-/// Per-repo stack pin manifest filename inside `.code-generation-config/`.
+pub fn is_config_dir_name(name: &str) -> bool {
+    matches!(name, CONFIG_DIR_NAME | LEGACY_CONFIG_DIR_NAME)
+}
+
+pub(crate) fn strip_config_prefix(path: &str) -> Option<&str> {
+    let (name, tail) = path.split_once('/')?;
+    is_config_dir_name(name).then_some(tail)
+}
+
+// A dangling link or inaccessible .hachi must not silently redirect a read or
+// write to the legacy tree. Callers still open the selected entry without following links.
+pub(crate) fn config_dir_name(repo_root: &Path) -> &'static str {
+    if fs::symlink_metadata(repo_root.join(CONFIG_DIR_NAME))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && fs::symlink_metadata(repo_root.join(LEGACY_CONFIG_DIR_NAME)).is_ok()
+    {
+        LEGACY_CONFIG_DIR_NAME
+    } else {
+        CONFIG_DIR_NAME
+    }
+}
+
+pub fn resolve_config_dir(repo_root: &Path) -> PathBuf {
+    repo_root.join(config_dir_name(repo_root))
+}
+
+/// Per-repo stack pin manifest filename inside the configuration directory.
 pub const MANIFEST_FILE_NAME: &str = "hachi.toml";
 
 /// Environment variable that points directly to a local uncommitted `hachi` checkout.
@@ -29,7 +56,7 @@ pub const ENV_LOCAL_PATH: &str = "HACHI_LOCAL_PATH";
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
-/// Parsed `.code-generation-config/hachi.toml`.
+/// Parsed `hachi.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HachiManifest {
     #[serde(deserialize_with = "deserialize_pin_table")]
@@ -63,7 +90,7 @@ where
     deserializer.deserialize_map(PinTable)
 }
 
-/// `[hachi]` table inside `.code-generation-config/hachi.toml`.
+/// `[hachi]` table inside `hachi.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HachiPin {
     pub repo: String,
@@ -90,16 +117,16 @@ pub(crate) enum PinSource {
         stack: Dir,
         manifest: Option<HachiPin>,
     },
-    /// The pin of `.code-generation-config/hachi.toml`.
+    /// The pin of `hachi.toml`.
     Manifest { pin: HachiPin },
-    /// The vendored `.code-generation-config/stack/` at `stack_root`, opened as `stack`.
+    /// The vendored `stack/` at `stack_root`, opened as `stack`.
     LegacySubtree { stack_root: PathBuf, stack: Dir },
 }
 
 /// A [`PinSource`] with the repository's configuration directory as it was opened to find it.
 #[derive(Debug)]
 pub(crate) struct PinLookup {
-    /// `.code-generation-config/`, opened once from the repository root without following a
+    /// The selected config directory, opened once from the repository root without following a
     /// symlink; `None` when the repository has none.
     pub(crate) config: Option<Dir>,
     pub(crate) source: PinSource,
@@ -122,7 +149,7 @@ pub struct ResolvedStack {
     /// and opened `stack/` directory) until this resolution, and every clone, is dropped.
     pub cache_lease: Option<CacheLease>,
     /// `app_root` as opened once while resolving: every product and configuration read goes
-    /// through this handle. `None` when the repository has no `.code-generation-config/`.
+    /// through this handle. `None` when the repository has no config directory.
     pub(crate) app_dir: Option<Arc<Dir>>,
     /// `stack_root` as opened while resolving (for a cached pin, the verified `stack/` directory
     /// of its lease): every stack read goes through this handle.
@@ -592,9 +619,9 @@ pub fn confine_repo_subpath(repo_root: &Path, components: &[&str]) -> Result<Pat
 
 /// Walk upward from `start` to locate the consumer repository root.
 ///
-/// Prefers `.code-generation-config/` (refusing a symlinked `.code-generation-config`) and stops
+/// Prefers `.hachi/` then `.code-generation-config/` (refusing symlinks) and stops
 /// at the nearest `.git` repository boundary so an unconfigured nested git repo never climbs out
-/// to an enclosing ancestor's `.code-generation-config/`. Fails with `NotFound` if `start` does
+/// to an enclosing ancestor's configuration directory. Fails with `NotFound` if `start` does
 /// not exist.
 pub fn discover_repo_root(start: &Path) -> Result<PathBuf> {
     let abs = absolutize_path(start)?;
@@ -620,7 +647,7 @@ pub fn discover_repo_root(start: &Path) -> Result<PathBuf> {
 
     let mut cur = start_dir.clone();
     loop {
-        let cfg_candidate = cur.join(CONFIG_DIR_NAME);
+        let cfg_candidate = resolve_config_dir(&cur);
         if let Ok(meta) = fs::symlink_metadata(&cfg_candidate) {
             if meta.file_type().is_symlink() {
                 return Err(HachiError::PathEscape(format!(
@@ -655,9 +682,9 @@ pub fn absolutize_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Path to `.code-generation-config/hachi.toml` under `repo_root`.
+/// Path to the selected `hachi.toml` under `repo_root`.
 pub fn manifest_path(repo_root: &Path) -> PathBuf {
-    repo_root.join(CONFIG_DIR_NAME).join(MANIFEST_FILE_NAME)
+    resolve_config_dir(repo_root).join(MANIFEST_FILE_NAME)
 }
 
 /// Read the UTF-8 text of an opened regular file of `len` bytes, refusing more than `max_bytes`.
@@ -1627,17 +1654,17 @@ fn toml_quote(value: &str) -> String {
 
 /// Determine how `repo_root` locates its stack tree:
 /// 1. `HACHI_LOCAL_PATH` environment override (for testing local uncommitted stack changes).
-/// 2. `.code-generation-config/hachi.toml` pinned manifest.
-/// 3. Legacy `.code-generation-config/stack/` subtree fallback.
+/// 2. The selected config directory’s `hachi.toml` pin.
+/// 3. Its vendored `stack/` subtree fallback.
 ///
-/// The repository root is opened once, and `.code-generation-config/` once below it, without
+/// The repository root is opened once, and its config directory once below it, without
 /// following a symlink. The manifest and the legacy `stack/` are then found through that
 /// configuration directory's handle, which the lookup returns for every later product and
 /// configuration read: nothing is reopened by path, so a query reads exactly the roots checked
 /// here.
 pub(crate) fn load_pin_source(repo_root: &Path) -> Result<PinLookup> {
     let repo = Dir::open(repo_root)?;
-    let config = repo.open_dir(CONFIG_DIR_NAME)?;
+    let config = repo.open_dir(config_dir_name(repo_root))?;
     let manifest = match &config {
         Some(cfg) => read_manifest_at(cfg, MANIFEST_FILE_NAME)?,
         None => None,
@@ -1689,7 +1716,7 @@ pub(crate) fn load_pin_source(repo_root: &Path) -> Result<PinLookup> {
     Err(HachiError::NotFound(format!(
         "neither {} nor {}/stack/ found under {}; run `hachi init` to configure this repository",
         manifest_path(repo_root).display(),
-        repo_root.join(CONFIG_DIR_NAME).display(),
+        resolve_config_dir(repo_root).display(),
         repo_root.display()
     )))
 }

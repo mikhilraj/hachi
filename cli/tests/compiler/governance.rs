@@ -550,7 +550,7 @@ fn schemas_guidance_and_elicitation_follow_negotiation() {
             let structured = version >= "2025-06-18";
             let listed = s.request(json!({"jsonrpc":"2.0","method":"tools/list","id":1}));
             let tools = listed["result"]["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 22);
+            assert_eq!(tools.len(), 23);
             let start = call(
                 &mut s,
                 root,
@@ -2065,5 +2065,98 @@ fn inaccessible_overrides_are_reindexed_when_read_access_returns() {
     fs::set_permissions(&override_file, fs::Permissions::from_mode(0o600)).unwrap();
     let trace = call(&mut s, root, "hachi_trace", json!({"rule":"custom-rule"}));
     assert_eq!(trace["files"][0]["path"], FILE);
+    s.finish();
+}
+
+#[test]
+fn diff_reuses_source_layout_findings_and_recommends_workspace_checks_once() {
+    let tmp = repo();
+    let root = tmp.path();
+    fs::rename(root.join(".code-generation-config"), root.join(".hachi")).unwrap();
+    init_review_repo(root);
+    review_revision(root, None);
+    let misplaced = "backend/crates/loans/domain/src/other/loan.rs";
+    let undeclared = "sdk/crates/unknown/src/lib.rs";
+    write_file(&root.join(misplaced), "pub fn other() {}");
+    write_file(&root.join(undeclared), "pub fn other() {}");
+    let mut s = McpSession::spawn(|_| {});
+    let audit = call(&mut s, root, "hachi_audit", json!({}));
+    let diff = call(
+        &mut s,
+        root,
+        "hachi_review_diff",
+        json!({"include_untracked":true}),
+    );
+    for path in [misplaced, undeclared] {
+        let expected = audit["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == path && f["category"] == "structural")
+            .unwrap();
+        assert!(
+            diff["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == expected["code"]
+                    && f["path"] == path
+                    && f["severity"] == expected["severity"]),
+            "{diff}"
+        );
+    }
+    assert_eq!(
+        diff["recommended_commands"],
+        json!([
+            "cargo fmt --check",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo test --workspace"
+        ])
+    );
+    review_revision(root, Some("HEAD"));
+    fs::remove_file(root.join(misplaced)).unwrap();
+    let diff = call(&mut s, root, "hachi_review_diff", json!({}));
+    assert!(!has(&diff, "undeclared_file"));
+    s.finish();
+}
+
+#[test]
+fn docs_schema_exposes_direct_and_included_constraints() {
+    let tmp = repo();
+    let root = tmp.path();
+    let stack = root.join(".code-generation-config/stack");
+    write_file(
+        &stack.join("rust-backend/comment-structures/domain/function.toml"),
+        r#"
+[[sections]]
+name="Summary"
+min_words=7
+[[sections]]
+name="Parameters"
+validation="min_length: 3"
+[[sections]]
+type="include"
+path=".hachi/stack/_cross_target/comment-structures/_stakeholder_metadata.toml"
+"#,
+    );
+    write_file(
+        &stack.join("_cross_target/comment-structures/_stakeholder_metadata.toml"),
+        "[[sections]]\nname='Created_on'\nformat='DD-MMM-YYYY'\nrequired=true\n",
+    );
+    let mut s = McpSession::spawn(|_| {});
+    let result = call(
+        &mut s,
+        root,
+        "hachi_docs",
+        json!({"target":"rust-backend","action":"schema"}),
+    );
+    let schema = &result["schemas"][0];
+    assert_eq!(
+        schema["section_min_words"],
+        json!({"Summary":7,"Parameters":3}),
+        "{result}"
+    );
+    assert_eq!(schema["date_format"], "DD-MMM-YYYY");
+    assert_eq!(schema["date_example"], "22nd-Oct-2026");
     s.finish();
 }

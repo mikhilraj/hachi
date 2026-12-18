@@ -406,7 +406,31 @@ impl Compiler {
         result["coverage"] = json!(coverage);
         result["findings"] = Value::Array(findings);
         result["renderings"] = Value::Array(renderings);
-        result["schemas"] = json!(schemas.values().collect::<Vec<_>>());
+        result["schemas"] = Value::Array(
+            schemas
+                .values()
+                .map(|schema| {
+                    let mut value = json!(schema);
+                    if action == "schema" {
+                        let minimums: BTreeMap<_, _> = schema
+                            .sections
+                            .iter()
+                            .filter_map(|s| s.min_words().map(|n| (&s.name, n)))
+                            .collect();
+                        value["section_min_words"] = json!(minimums);
+                        let date = schema
+                            .sections
+                            .iter()
+                            .any(|s| field(&s.rules, "format") == "DD-MMM-YYYY");
+                        value["date_format"] = json!(date.then_some("DD-MMM-YYYY"));
+                        if date {
+                            value["date_example"] = json!("22nd-Oct-2026");
+                        }
+                    }
+                    value
+                })
+                .collect(),
+        );
         Ok(result)
     }
 }
@@ -603,6 +627,21 @@ fn placeholder(value: &str) -> bool {
 }
 
 impl Section {
+    fn min_words(&self) -> Option<usize> {
+        let explicit = self
+            .rules
+            .get("min_words")
+            .and_then(Toml::as_integer)
+            .and_then(|n| usize::try_from(n).ok());
+        // min_length in validation counts words (per item for lists), while
+        // the numeric min_length key counts characters.
+        let validation = self
+            .validation
+            .strip_prefix("min_length:")
+            .and_then(|v| v.trim().parse().ok());
+        explicit.max(validation)
+    }
+
     fn violation(&self, value: &str) -> Option<String> {
         if value.is_empty() {
             return Some("empty section".into());

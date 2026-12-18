@@ -30,7 +30,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Create .code-generation-config/hachi.toml and copy starter config/ and product/ templates.
+    /// Create .hachi/hachi.toml and copy starter config/ and product/ templates.
     Init {
         /// Stack git tag, branch or full commit ID to pin (defaults to current hachi CLI version tag).
         #[arg(long)]
@@ -43,6 +43,25 @@ enum Command {
         /// Overwrite existing hachi.toml and template files.
         #[arg(long)]
         force: bool,
+    },
+
+    /// Export product files to a separate empty directory and report remaining traces.
+    Export {
+        #[arg(long, value_name = "DIR")]
+        output: PathBuf,
+        /// Initialize a new repository with one commit on main.
+        #[arg(long)]
+        git_init: bool,
+        /// Add an annotated tag to the initial commit.
+        #[arg(long, requires = "git_init")]
+        tag: Option<String>,
+        #[arg(long, requires = "git_init")]
+        author_name: Option<String>,
+        #[arg(long, requires = "git_init")]
+        author_email: Option<String>,
+        /// List changes without writing the export.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Ensure the pinned stack version is present and verified in the shared versioned cache.
@@ -129,7 +148,7 @@ enum Command {
     /// Use `repo_path` or `repo_dir` on queries and a token for workflow steps. The server reads no
     /// repository at startup. The offline setting applies to the server's cache mode.
     ///
-    /// Use tools/list for the 22 tools, prompts/list for guided workflows and
+    /// Use tools/list for the 23 tools, prompts/list for guided workflows and
     /// resources/templates/list for the read-only
     /// summary, target and contract resources of the last eight graph snapshots.
     Mcp,
@@ -170,6 +189,22 @@ fn main() -> ExitCode {
             repo,
             force,
         } => commands::cmd_init(&cli.repo_dir, version, repo, force, offline),
+        Command::Export {
+            output,
+            git_init,
+            tag,
+            author_name,
+            author_email,
+            dry_run,
+        } => commands::cmd_export(hachi::export::Export {
+            repo_dir: cli.repo_dir,
+            output_dir: output,
+            git_init,
+            tag,
+            author_name,
+            author_email,
+            approve: !dry_run,
+        }),
         Command::Fetch {
             print_sha256,
             print_root,

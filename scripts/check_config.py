@@ -177,6 +177,9 @@ from urllib.parse import urlparse  # noqa: E402
 CONFIG_DIR_NAME = ".code-generation-config"
 # A root-anchored path starts with the config folder's name and resolves from the repo root.
 ROOT_ANCHOR = CONFIG_DIR_NAME + "/"
+ROOT_ANCHORS = (".hachi/", ROOT_ANCHOR)
+ROOT_PATTERN = "|".join(map(re.escape, ROOT_ANCHORS))
+OVERRIDE_ANCHORS = tuple(anchor + "product/overrides/" for anchor in ROOT_ANCHORS)
 
 # Layout: config/ and product/ are per-app and stay at the config root. Every other
 # config-relative path (the target folders, stack/_blueprints/ and stack/scripts/) belongs to the reusable
@@ -203,8 +206,8 @@ def layer_path(relative):
     the config files (step 2) does not double the prefix. The single helper every config path and
     target-folder walk goes through."""
     value = str(relative)
-    if value.startswith(ROOT_ANCHOR):
-        value = value[len(ROOT_ANCHOR):]
+    if value.startswith(ROOT_ANCHORS):
+        value = value.split("/", 1)[1]
     first = value.split("/", 1)[0]
     if first in (CONFIG_DIR, PRODUCT_DIR):
         return value
@@ -372,7 +375,7 @@ MARKER_LEDGER_EXCLUDED = ("_blueprints/DECISIONS.md", PRODUCT_DIR + "/DECISIONS.
 # A product path written as prose in a stack file: product/contracts/<target>.toml. A value carrying
 # <...>, {...} or * is a template or a token, not a literal path.
 PROSE_PRODUCT_PATH = re.compile(
-    r"(?<![/A-Za-z0-9_.-])(?:\.code-generation-config/)?product/[A-Za-z0-9_./{}$*<>-]+"
+    r"(?<![/A-Za-z0-9_.-])(?:\.hachi/|\.code-generation-config/)?product/[A-Za-z0-9_./{}$*<>-]+"
 )
 PROSE_PATH_SKIP = ("<", ">", "{", "}", "*")
 # The one folder that exists only in the shared code-structures mirror.
@@ -908,8 +911,8 @@ class Context:
     def path(self, relative):
         """The physical path of a config-relative path, through the layout helper."""
         value = str(relative)
-        if value.startswith(ROOT_ANCHOR):
-            value = value[len(ROOT_ANCHOR):]
+        if value.startswith(ROOT_ANCHORS):
+            value = value.split("/", 1)[1]
         first = value.split("/", 1)[0]
         if first in (CONFIG_DIR, PRODUCT_DIR):
             return self.app_root / value
@@ -1157,7 +1160,7 @@ def walk_files(top, exclude=(), app=None):
 
 def resolve(ctx, base_dir, value):
     """Resolve a reference: root-anchored through the layout helper, otherwise from base_dir."""
-    if value.startswith(ROOT_ANCHOR):
+    if value.startswith(ROOT_ANCHORS):
         joined = str(ctx.path(value))
     else:
         joined = os.path.join(str(base_dir), value)
@@ -1253,7 +1256,7 @@ def check_citations(ctx):
                     state = ctx.classify(target, FILE)
                     if state == OK:
                         resolved += 1
-                    elif entry.startswith(ROOT_ANCHOR + PRODUCT_DIR + "/overrides/"):
+                    elif entry.startswith(OVERRIDE_ANCHORS):
                         # A stack rule may name the product's own override rule, but a new app
                         # need not have one: product/overrides/ is the product layer's and may be
                         # empty (check 15 passes with no overrides). The citation is optional.
@@ -1334,7 +1337,7 @@ def comment_ref_candidates(ctx, decl, value):
     owner, under = ctx.override_target_of(decl)
     target = owner or ctx.target_of(decl)
     target_dir = ctx.path(target)
-    if value.startswith(ROOT_ANCHOR):
+    if value.startswith(ROOT_ANCHORS):
         return [resolve(ctx, target_dir, value)]
     candidates = [resolve(ctx, target_dir, value)]
     parts = Path(under).parts if owner else decl.relative_to(target_dir).parts
@@ -1564,7 +1567,7 @@ def mention_state(ctx, target, mention):
     target_dir = ctx.path(target)
     arbiter_dir = ctx.path(ARBITER)
     candidates = []
-    if mention.startswith(ROOT_ANCHOR):
+    if mention.startswith(ROOT_ANCHORS):
         candidates.append(resolve(ctx, target_dir, mention))
     elif first in ctx.targets or first in (CONFIG_DIR, PRODUCT_DIR, STACK_DIR):
         # config/ and product/ are per-app layers at the config root; a product path in a
@@ -1586,7 +1589,7 @@ def mention_state(ctx, target, mention):
         return OK
     if name in REPO_TOML_NAMES or first in ctx.repo_top_dirs:
         return "skip"
-    if mention.startswith((ROOT_ANCHOR + PRODUCT_DIR + "/overrides/", PRODUCT_DIR + "/overrides/")):
+    if mention.startswith((*OVERRIDE_ANCHORS, PRODUCT_DIR + "/overrides/")):
         # A product override is optional: a new app may ship none (check 15), while the stack
         # prompt still names this app's file. It is not a missing stack file.
         return "skip"
@@ -13698,7 +13701,7 @@ def inventory(ctx, target):
 APP_FILE_NAME = re.compile(
     r"(?<![A-Za-z0-9_./-])(?:%s)?((?:%s|%s)/[A-Za-z0-9_./-]+"
     r"\.(?:toml|json|md|txt|ya?ml|kts?|rs|swift|py|sh|gitkeep))(?=$|[\s:;,'\"`)\]])"
-    % (re.escape(ROOT_ANCHOR), CONFIG_DIR, PRODUCT_DIR)
+    % (ROOT_PATTERN, CONFIG_DIR, PRODUCT_DIR)
 )
 
 
@@ -13740,7 +13743,7 @@ def todo_report(ctx):
     }
     paths = "|".join(map(re.escape, sorted(steps_by_file, key=len, reverse=True)))
     plan_path = re.compile(
-        r"(?<![\w./-])(?:%s)?(%s)(?=$|[\s:;,'\"`)\]])" % (re.escape(ROOT_ANCHOR), paths)
+        r"(?<![\w./-])(?:%s)?(%s)(?=$|[\s:;,'\"`)\]])" % (ROOT_PATTERN, paths)
     ) if paths else None
     companion_step = steps_by_file.get("product/_blueprints/_template.md")
     items = 0

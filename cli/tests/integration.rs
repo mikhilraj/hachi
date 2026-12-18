@@ -518,6 +518,7 @@ fn init_upgrade_local_override_and_legacy_subtree_fallback() {
     let app = tmp.path().join("demo-app");
     fs::create_dir_all(&app).expect("mkdir app");
     run_git(&app, &["init", "--quiet"]);
+    fs::create_dir(app.join(".code-generation-config")).expect("legacy config");
 
     let init_out = Command::new(hachi_bin())
         .args(["--repo-dir"])
@@ -643,7 +644,7 @@ fn closed_stdout_preserves_init_fetch_and_upgrade_results() {
     let tmp = TempDir::new("closed-stdout");
     let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "pipes");
     let app = tmp.path().join("app");
-    let manifest = app.join(".code-generation-config/hachi.toml");
+    let manifest = app.join(".hachi/hachi.toml");
     let run = |args: &[&str]| {
         let output = hachi_cmd(&app)
             .args(args)
@@ -664,10 +665,7 @@ fn closed_stdout_preserves_init_fetch_and_upgrade_results() {
         read_manifest(&manifest).expect("initial pin").version,
         "v0.8.0"
     );
-    assert!(
-        app.join(".code-generation-config/config/project.toml")
-            .is_file()
-    );
+    assert!(app.join(".hachi/config/project.toml").is_file());
     run(&["fetch"]);
     run(&["fetch", "--print-root"]);
     run(&["fetch", "--print-sha256"]);
@@ -972,14 +970,14 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
     );
     assert!(ping.get("result").is_some());
 
-    // 2. tools/list exposes all 22 tools.
+    // 2. tools/list exposes all 23 tools.
     let listed = send_rpc(
         &mut stdin,
         &mut reader,
         json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
     );
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 23);
 
     let repo_str = app_repo.display().to_string();
 
@@ -2633,7 +2631,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         assert_eq!(init["result"]["protocolVersion"], supported);
     }
 
-    // 2. Tool annotations are emitted on all 22 tools (their values are checked further below).
+    // 2. Tool annotations are emitted on all 23 tools (their values are checked further below).
     let mut server = initialized_server(true);
     let tools_resp = server
         .handle_message(
@@ -2642,7 +2640,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         .expect("tools/list");
     assert_eq!(tools_resp["id"], "tools-req");
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 23);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         for hint in [
@@ -4075,21 +4073,9 @@ fn init_validates_layer_symlinks_skips_ds_store_and_fetch_flags_conflict() {
         "init failed: {}",
         String::from_utf8_lossy(&init_ok.stderr)
     );
-    assert!(
-        clean_app
-            .join(".code-generation-config/config/project.toml")
-            .is_file()
-    );
-    assert!(
-        !clean_app
-            .join(".code-generation-config/config/.DS_Store")
-            .exists()
-    );
-    assert!(
-        !clean_app
-            .join(".code-generation-config/product/__pycache__")
-            .exists()
-    );
+    assert!(clean_app.join(".hachi/config/project.toml").is_file());
+    assert!(!clean_app.join(".hachi/config/.DS_Store").exists());
+    assert!(!clean_app.join(".hachi/product/__pycache__").exists());
 
     // Minor #3: Symlinked `config/` fails `hachi init` BEFORE writing `hachi.toml`!
     #[cfg(unix)]
@@ -4924,7 +4910,7 @@ fn tool_annotations_match_what_the_tools_can_do() {
 
     for offline in [false, true] {
         let tools = annotations(offline);
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         for (name, ann) in &tools {
             if name == "hachi_run_gates" {
                 // A gate runs stack and consumer scripts with the server's permissions.
@@ -4938,7 +4924,9 @@ fn tool_annotations_match_what_the_tools_can_do() {
                     }),
                     "gate annotations (offline={offline})"
                 );
-            } else if name.starts_with("hachi_workflow_") || name == "hachi_apply_plan" {
+            } else if name.starts_with("hachi_workflow_")
+                || matches!(name.as_str(), "hachi_apply_plan" | "hachi_export_clean")
+            {
                 assert_eq!(
                     *ann,
                     json!({"readOnlyHint":false,"destructiveHint":name == "hachi_apply_plan","idempotentHint":false,"openWorldHint":false})
@@ -5552,7 +5540,7 @@ fn batches_are_served_only_on_the_revision_that_requires_them() {
         "initialize must not be batched"
     );
     assert_eq!(entries[1]["id"], 8);
-    assert_eq!(entries[2]["result"]["tools"].as_array().unwrap().len(), 22);
+    assert_eq!(entries[2]["result"]["tools"].as_array().unwrap().len(), 23);
 
     // An empty or oversized batch is one invalid request.
     for invalid in [json!([]), Value::Array(vec![ping(json!(1)); 101])] {
@@ -6458,7 +6446,7 @@ fn file_authority_credentials_and_http_query_data_are_refused_and_never_echoed()
         assert!(!out.status.success(), "{url} was accepted");
         assert!(!String::from_utf8_lossy(&out.stdout).contains(SECRET));
         assert!(!String::from_utf8_lossy(&out.stderr).contains(SECRET));
-        assert!(!app.join(".code-generation-config/hachi.toml").exists());
+        assert!(!app.join(".hachi/hachi.toml").exists());
     }
 }
 
@@ -6683,7 +6671,7 @@ fn concurrent_plain_inits_never_mix_two_versions() {
             "attempt {attempt}: {stderrs:?}"
         );
 
-        let cfg = app.join(".code-generation-config");
+        let cfg = app.join(".hachi");
         let pin = read_manifest(&cfg.join("hachi.toml")).expect("manifest");
         let (_, _, winner) = stacks
             .iter()
@@ -6738,7 +6726,7 @@ fn forced_init_keeps_the_permissions_of_the_files_it_replaces() {
     };
     assert!(init(false).status.success());
 
-    let cfg = app.join(".code-generation-config");
+    let cfg = app.join(".hachi");
     let project = cfg.join("config/project.toml");
     let manifest = cfg.join("hachi.toml");
     let mode = |path: &Path| fs::metadata(path).expect("stat").permissions().mode() & 0o7777;
@@ -7317,7 +7305,7 @@ fn relative_repo_paths_and_unissued_cursors_are_invalid_params() {
         json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
     ] {
         let resp = server.handle_message(&frame).expect("response");
-        assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 22);
+        assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 23);
     }
 }
 
@@ -7353,7 +7341,7 @@ fn explicit_null_params_are_invalid_params() {
     let listed = session.request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        22
+        23
     );
     session.finish();
 }
@@ -7434,7 +7422,7 @@ fn the_session_lifecycle_is_enforced() {
     let listed = session.request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        22
+        23
     );
     session.finish();
 }
@@ -8510,7 +8498,7 @@ fn ssh_and_git_urls_with_ambiguous_authorities_are_refused_and_never_echoed() {
             !String::from_utf8_lossy(&out.stderr).contains(MARKER),
             "{url}"
         );
-        assert!(!app.join(".code-generation-config/hachi.toml").exists());
+        assert!(!app.join(".hachi/hachi.toml").exists());
     }
 
     // An accepted SSH URL is printed through the redacting renderer, and stored as given.
@@ -8531,7 +8519,7 @@ fn ssh_and_git_urls_with_ambiguous_authorities_are_refused_and_never_echoed() {
         stdout.contains("ssh://<redacted>@example.invalid:2222/team/hachi.git"),
         "{stdout}"
     );
-    let pin = read_manifest(&app.join(".code-generation-config/hachi.toml")).expect("pin");
+    let pin = read_manifest(&app.join(".hachi/hachi.toml")).expect("pin");
     assert_eq!(pin.repo, url);
 }
 
@@ -8570,7 +8558,7 @@ fn init_copies_templates_from_verified_regular_files_without_blocking() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let config = app.join(".code-generation-config");
+    let config = app.join(".hachi");
     assert_eq!(
         fs::read_to_string(config.join("config/project.toml")).expect("copied"),
         "[project]\nname = \"[fill]\"\n"
@@ -9276,8 +9264,7 @@ fn init_copies_a_large_template_byte_for_byte() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        fs::read_to_string(app.join(".code-generation-config/product/large.txt"))
-            .expect("copied template"),
+        fs::read_to_string(app.join(".hachi/product/large.txt")).expect("copied template"),
         large
     );
 }
@@ -9320,7 +9307,7 @@ fn forced_init_with_an_unreadable_template_does_not_touch_the_existing_config() 
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    let cfg = app.join(".code-generation-config");
+    let cfg = app.join(".hachi");
     let manifest = cfg.join("hachi.toml");
     let pin_before = fs::read_to_string(&manifest).expect("read pin");
     assert!(
@@ -9401,7 +9388,7 @@ fn a_failed_plain_init_leaves_no_v1_templates_for_a_v2_retry_to_mix_with() {
         "{}",
         String::from_utf8_lossy(&failed.stderr)
     );
-    let cfg = app.join(".code-generation-config");
+    let cfg = app.join(".hachi");
     assert!(
         !cfg.join("hachi.toml").exists(),
         "a failed init must not leave a pin behind"
@@ -10126,7 +10113,7 @@ fn init_copies_many_directories_under_a_small_descriptor_limit() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let cfg = app.join(".code-generation-config");
+    let cfg = app.join(".hachi");
     assert!(cfg.join("product/slot-00/file.txt").is_file());
     assert!(cfg.join("product/slot-79/file.txt").is_file());
     assert!(cfg.join("hachi.toml").is_file());
@@ -10581,7 +10568,7 @@ fn mcp_help_states_the_command_reads_no_repository_and_commands_keep_repo_dir() 
         assert!(help.status.success());
         let text = String::from_utf8_lossy(&help.stdout);
         assert!(text.contains("Usage: hachi mcp"), "{text}");
-        assert!(text.contains("22 tools"), "{text}");
+        assert!(text.contains("23 tools"), "{text}");
         assert!(!text.contains("--repo-dir"), "{text}");
         assert!(text.contains("--offline"), "{text}");
         assert!(text.contains("repo_path"), "{text}");
@@ -13073,13 +13060,13 @@ fn graph_review_protocol_revisions_and_strict_validation() {
         );
         let list = session.request(json!({"jsonrpc":"2.0","id":"list","method":"tools/list"}));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         assert_eq!(
             tools
                 .iter()
                 .filter(|t| t.get("outputSchema").is_some())
                 .count(),
-            if structured { 15 } else { 0 }
+            if structured { 16 } else { 0 }
         );
         let invalid = |session: &mut McpSession, name: &str, args: Value| {
             let resp = session.call(name, args.clone());

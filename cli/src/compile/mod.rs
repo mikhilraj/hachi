@@ -208,9 +208,9 @@ fn diff(path: &str, old: Option<&str>, new: &str) -> String {
     result
 }
 
-struct Compiler {
-    graph: Arc<ArchGraph>,
-    ctx: QueryContext,
+pub(super) struct Compiler {
+    pub(super) graph: Arc<ArchGraph>,
+    pub(super) ctx: QueryContext,
     repo: QueryRoot,
     budget: ResponseBudget,
     budget_reads: bool,
@@ -399,7 +399,7 @@ impl GraphCache {
         apply::run(self, repo, args, input_closed)
     }
 
-    fn compiler(&self, repo: &Path, name: &str, args: &Args) -> Result<Compiler> {
+    pub(super) fn compiler(&self, repo: &Path, name: &str, args: &Args) -> Result<Compiler> {
         let resolved = Self::resolve(repo)?;
         let graph = self.load(&resolved)?.0;
         let target = arg(args, "target");
@@ -434,7 +434,7 @@ impl GraphCache {
                 dir: Dir::open(repo)?,
             },
             budget: ResponseBudget::new(),
-            budget_reads: !matches!(name, "hachi_audit" | "hachi_trace"),
+            budget_reads: !matches!(name, "hachi_audit" | "hachi_trace" | "hachi_review_diff"),
             diff_bytes: 0,
             plan,
         })

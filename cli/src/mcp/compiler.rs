@@ -97,6 +97,20 @@ const TOOLS: &[Tool] = &[
         keys: &["repo_dir", "target", "action", "paths", "symbol_kind"],
         required: &["target", "action"],
     },
+    Tool {
+        name: "hachi_export_clean",
+        description: "Preview a standalone export outside the source repository. Only approve=true writes files. Optionally initialize main and create an annotated tag. Review remaining_traces before publishing.",
+        keys: &[
+            "repo_dir",
+            "output_dir",
+            "git_init",
+            "tag",
+            "author_name",
+            "author_email",
+            "approve",
+        ],
+        required: &["repo_dir", "output_dir"],
+    },
 ];
 
 pub(super) fn keys(name: &str) -> Option<&'static [&'static str]> {
@@ -144,7 +158,10 @@ pub(super) fn validate(name: &str, args: &Map<String, Value>) -> std::result::Re
     for (key, v) in args {
         let valid = match key.as_str() {
             "plan" => v.get("operations").is_some_and(Value::is_array),
-            "approve" => v.is_boolean(),
+            "approve" | "git_init" => v.is_boolean(),
+            "output_dir" if name == "hachi_export_clean" => {
+                string(v) && Path::new(v.as_str().unwrap()).is_absolute()
+            }
             "path" => relative(v),
             "guide" | "include_symbols" | "include_comments" => v.is_boolean(),
             "repo_dir" => string(v) && Path::new(v.as_str().unwrap()).is_absolute(),
@@ -183,7 +200,8 @@ pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<
                 "repo_dir" => repo.clone(),
                 "scope" if t.name=="hachi_audit"=>json!({"type":"string","enum":["repo","target","module","feature","path","stack-upgrade"],"default":"repo"}),
                 "path"=>relative.clone(),
-                "approve"=>json!({"type":"boolean","default":false}),
+                "output_dir" if t.name=="hachi_export_clean"=>json!({"type":"string","description":"Absolute path outside repo_dir, absent or empty."}),
+                "approve"|"git_init"=>json!({"type":"boolean","default":false}),
                 "plan"=>plan_input(),
                 "paths" => json!({"type":"array","items":relative,"minItems":1,"maxItems":512}),
                 "substitutions"=>json!({"type":"object","additionalProperties":{"type":"string"}}),
@@ -200,8 +218,8 @@ pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<
             schema["if"]=json!({"required":["symbol"]});
             schema["then"]=json!({"required":["path"]});
         }
-        let annotations=if t.name=="hachi_apply_plan" {
-            json!({"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false})
+        let annotations=if matches!(t.name,"hachi_apply_plan"|"hachi_export_clean") {
+            json!({"readOnlyHint":false,"destructiveHint":t.name=="hachi_apply_plan","idempotentHint":false,"openWorldHint":false})
         } else {local.clone()};
         if t.name=="hachi_scaffold" {
             schema["if"]=json!({"properties":{"target":{"pattern":"^(kotlin-|wear-app$)"}}});
@@ -266,6 +284,15 @@ pub(super) fn schema(name: &str) -> Value {
     let n = json!({"type":"integer","minimum":0});
     let strings = json!({"type":"array","items":s});
     let list = |item: Value| json!({"type":"array","items":item});
+    if name == "hachi_export_clean" {
+        let mut out = record(json!({
+            "dry_run":{"type":"boolean"},"output_dir":s,"git_init":{"type":"boolean"},"tag":{"type":["string","null"]},
+            "files_to_export":strings,"files_stripped":strings,"markers_stripped":list(record(json!({"path":s,"line":n}))),
+            "clean_export":{"type":"boolean"},"remaining_traces":list(json!({"type":"object"}))
+        }));
+        out["properties"]["guidance"] = workflow::guidance_schema();
+        return out;
+    }
     if matches!(name, "hachi_audit" | "hachi_trace" | "hachi_apply_plan") {
         let obj = json!({"type":"object"});
         let rows = list(obj.clone());
@@ -371,6 +398,10 @@ pub(super) fn schema(name: &str) -> Value {
         props["schemas"] = list(record(
             json!({"path":s,"kind":s,"format":s,"sections":list(section),"required":strings,"sources":strings}),
         ));
+        let fields = &mut props["schemas"]["items"]["properties"];
+        fields["section_min_words"] = json!({"type":"object","additionalProperties":n});
+        fields["date_format"] = json!({"type":["string","null"]});
+        fields["date_example"] = s.clone();
         let nullable = json!({"type":["string","null"]});
         let mut symbol = record(
             json!({"kind":s,"name":s,"parameters":strings,"return_type":nullable,"throws":{"type":"boolean"},"line":n,"schema":nullable}),
@@ -506,6 +537,10 @@ mod tests {
             let mut args = json!({});
             for &key in tool.required {
                 args[key] = json!(choices(key).map_or("example", |choices| choices[0]));
+            }
+            if tool.name == "hachi_export_clean" {
+                args["repo_dir"] = json!(std::env::temp_dir());
+                args["output_dir"] = json!(std::env::temp_dir().join("example"));
             }
             if tool.name == "hachi_apply_plan" {
                 args["plan"] = json!({"operations":[]});

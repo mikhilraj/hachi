@@ -47,6 +47,15 @@ class ProductConfigurationTests(unittest.TestCase):
             path.write_text(text, encoding="utf-8")
         return check_config.Context(app, stack_root=stack)
 
+    def test_config_anchors_resolve_to_the_same_stack_and_product(self):
+        ctx = self.fixture({})
+        for path in ("product/contracts/accounts.toml", "stack/rust-sdk/design-rules/api.toml"):
+            for anchor in (".hachi/", ".code-generation-config/"):
+                self.assertEqual(check_config.resolve(ctx, ctx.app_root, anchor + path), ctx.path(path))
+                self.assertEqual(check_config.layer_path(anchor + path), path)
+        self.assertEqual(check_config.failure_app_file(".hachi/product/product.toml: invalid"),
+                         "product/product.toml")
+
     def test_indented_and_detached_decision_rows_are_not_evidence(self):
         row = "| P-" + "9 | x | x | x | confirm-later |\n"
         for indent in ("    ", "\t", ""):

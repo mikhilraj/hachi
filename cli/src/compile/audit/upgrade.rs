@@ -5,8 +5,9 @@ use crate::graph::diff::git;
 
 struct Tree {
     root: PathBuf,
-    nested: bool,
+    nested: Option<&'static str>,
     directory: Option<QueryRoot>,
+    _lease: Option<crate::cache::CacheLease>,
     entries: BTreeMap<String, String>,
 }
 
@@ -22,35 +23,42 @@ fn kind(path: &str) -> Option<&'static str> {
 }
 
 impl Tree {
+    fn directory(
+        dir: Dir,
+        lease: Option<crate::cache::CacheLease>,
+        targets: &BTreeSet<&str>,
+    ) -> Result<Self> {
+        let root = QueryRoot { dir };
+        let mut budget = ResponseBudget::new();
+        let mut entries = BTreeMap::new();
+        for &target in targets {
+            for folder in [
+                "design-rules",
+                "folder-structures",
+                "code-structures",
+                "comment-structures",
+                "templates",
+            ] {
+                for file in root.list_files(&format!("{target}/{folder}"), &mut budget)? {
+                    check_cancelled()?;
+                    entries.insert(file.clone(), hash(&root.read(&file)?));
+                }
+            }
+        }
+        Ok(Self {
+            root: root.path().to_owned(),
+            nested: None,
+            directory: Some(root),
+            _lease: lease,
+            entries,
+        })
+    }
+
     fn read(ctx: &QueryContext, input: &str, targets: &BTreeSet<&str>) -> Result<Self> {
         let repo = &ctx.resolved.repo_root;
         let dir = repo.join(input);
         if dir.is_dir() {
-            let root = QueryRoot {
-                dir: Dir::open(&dir)?,
-            };
-            let mut budget = ResponseBudget::new();
-            let mut entries = BTreeMap::new();
-            for &target in targets {
-                for folder in [
-                    "design-rules",
-                    "folder-structures",
-                    "code-structures",
-                    "comment-structures",
-                    "templates",
-                ] {
-                    for file in root.list_files(&format!("{target}/{folder}"), &mut budget)? {
-                        check_cancelled()?;
-                        entries.insert(file.clone(), hash(&root.read(&file)?));
-                    }
-                }
-            }
-            return Ok(Self {
-                root: dir,
-                nested: false,
-                directory: Some(root),
-                entries,
-            });
+            return Self::directory(Dir::open(&dir)?, None, targets);
         }
         validate_base(Some(input))?;
         if !input
@@ -82,7 +90,16 @@ impl Tree {
                 &filters,
             )?;
             let mut entries = BTreeMap::new();
-            let mut nested = false;
+            let config = if tree.split_terminator('\0').any(|r| {
+                r.split_once('\t')
+                    .is_some_and(|(_, p)| Path::new(p).starts_with(crate::pin::CONFIG_DIR_NAME))
+            }) {
+                crate::pin::CONFIG_DIR_NAME
+            } else {
+                crate::pin::LEGACY_CONFIG_DIR_NAME
+            };
+            let prefix = format!("{config}/stack/");
+            let mut nested = None;
             for record in tree.split_terminator('\0') {
                 let (meta, raw) = record
                     .split_once('\t')
@@ -90,13 +107,13 @@ impl Tree {
                 if !meta.starts_with("100") {
                     continue;
                 }
-                let file = raw
-                    .strip_prefix(".code-generation-config/stack/")
-                    .unwrap_or(raw);
+                let file = raw.strip_prefix(&prefix).unwrap_or(raw);
                 if kind(file).is_none() || !targets.contains(file.split_once('/').unwrap().0) {
                     continue;
                 }
-                nested |= raw != file;
+                if raw != file {
+                    nested = Some(config);
+                }
                 let oid = meta.split_ascii_whitespace().last().unwrap();
                 let file = path(file)?;
                 if entries.insert(file, oid.to_owned()).is_some() {
@@ -109,12 +126,20 @@ impl Tree {
                 ),
                 nested,
                 directory: None,
+                _lease: None,
                 entries,
             };
             if !result.entries.is_empty() {
                 return Ok(result);
             }
             last = Some(result);
+        }
+        if last.is_none()
+            && crate::commands::is_release_tag(input)
+            && let Some((stack, lease)) =
+                crate::cache::cached_tag(ctx.resolved.repo_url.as_deref(), input)?
+        {
+            return Self::directory(stack, lease, targets);
         }
         last.ok_or_else(|| invalid("stack revision or directory unavailable locally"))
     }
@@ -269,8 +294,8 @@ pub(super) fn compare(
         compiler.budget.charge(task.to_string().len())?;
         report.tasks.push(task);
     }
-    Ok(if new.nested {
-        new.root.join(".code-generation-config/stack")
+    Ok(if let Some(config) = new.nested {
+        new.root.join(config).join("stack")
     } else {
         new.root
     })

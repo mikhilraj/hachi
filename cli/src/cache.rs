@@ -17,9 +17,9 @@ use crate::casefold::case_fold;
 use crate::dir::{self, Dir, EntryKind};
 use crate::error::{HachiError, Result};
 use crate::pin::{
-    self, CONFIG_DIR_NAME, HachiPin, PinLookup, PinSource, ResolutionMode, ResolvedStack,
-    absolutize_path, read_text_capped, redact_repo_url, replace_file, stack_version_in_dir,
-    validate_repo_url, validate_version_ref,
+    self, HachiPin, PinLookup, PinSource, ResolutionMode, ResolvedStack, absolutize_path,
+    read_text_capped, redact_repo_url, replace_file, stack_version_in_dir, validate_repo_url,
+    validate_version_ref,
 };
 use crate::proc::{
     CancelScope, DEFAULT_TIMEOUT_SECS, ENV_GIT_TIMEOUT_SECS, MAX_OUTPUT_BYTES, check_cancelled,
@@ -202,6 +202,63 @@ pub fn cache_entry_key(repo: &str, version: &str) -> Result<String> {
     hasher.update(ver_clean.as_bytes());
     let digest = hex_encode(&hasher.finalize());
     Ok(format!("{safe_prefix}-{}", &digest[..16]))
+}
+
+/// Resolve an offline audit input. Keep the same origin, verification and
+/// shared lock as a normal pin when the repository identifies a managed entry.
+/// For standalone stack trees without pin metadata require an unambiguous tag.
+pub(crate) fn cached_tag(
+    origin: Option<&str>,
+    tag: &str,
+) -> Result<Option<(Dir, Option<CacheLease>)>> {
+    let Ok(base) = cache_root() else {
+        return Ok(None);
+    };
+    if !base.is_dir() {
+        return Ok(None);
+    }
+    let cache = Dir::open(&base)?;
+    let meta = cache.open_dir(".meta")?;
+    let expected = origin.map(|url| cache_entry_key(url, tag)).transpose()?;
+    if let (Some(repo), Some(key)) = (origin, &expected)
+        && entry_or_lock_present(&base, key, &EntryPaths::new(&base, key))
+    {
+        let pin = HachiPin {
+            repo: repo.into(),
+            version: tag.into(),
+            sha256: None,
+        };
+        let cached = ensure_cached_with(&pin, true, true)?;
+        return Ok(Some((
+            cached.lease.stack_dir().try_clone()?,
+            Some(cached.lease),
+        )));
+    }
+    let prefix = format!("{tag}-");
+    let mut found = None;
+    for entry in cache.entry_names()? {
+        check_cancelled()?;
+        let Some(key) = entry.to_str().filter(|name| name.starts_with(&prefix)) else {
+            continue;
+        };
+        if cache.kind(key)? != Some(EntryKind::Dir) {
+            continue;
+        }
+        if origin.is_some()
+            && let Some(meta) = &meta
+            && meta.kind(&format!("{key}.json"))?.is_some()
+        {
+            continue;
+        }
+        if let Some(stack) = cache.walk(&[key, "stack"])?
+            && found.replace((stack, None)).is_some()
+        {
+            return Err(HachiError::InvalidArgument(format!(
+                "multiple cached stacks for {tag}, supply a local stack directory"
+            )));
+        }
+    }
+    Ok(found)
 }
 
 /// Compute a deterministic SHA-256 digest over all regular files of the working tree `root`.
@@ -998,7 +1055,7 @@ fn open_published_stack(entry: &EntryPaths) -> Result<Dir> {
 }
 
 /// Resolve a consumer repository's active stack tree (honoring `HACHI_LOCAL_PATH`,
-/// `.code-generation-config/hachi.toml`, and legacy `.code-generation-config/stack/`).
+/// `hachi.toml`, and legacy `stack/`).
 ///
 /// The resolution keeps the directories it opened (see `pin::load_pin_source`): the
 /// configuration directory every product and configuration read goes through, and the stack root
@@ -1013,14 +1070,23 @@ pub(crate) fn resolve_stack_read_only(repo_root: &Path) -> Result<ResolvedStack>
     resolve_stack_with(repo_root, true, true)
 }
 
+// Keep the caller's spelling of the repo root (for example /tmp on macOS).
+// The directory handle's diagnostic path canonicalizes the parent.
+fn app_path(repo_root: &Path, config: Option<&Dir>) -> PathBuf {
+    match config.and_then(|dir| dir.path().file_name()) {
+        Some(name) => repo_root.join(name),
+        None => pin::resolve_config_dir(repo_root),
+    }
+}
+
 fn resolve_stack_with(
     repo_root: &Path,
     offline_flag: bool,
     read_only: bool,
 ) -> Result<ResolvedStack> {
-    let app_root = repo_root.join(CONFIG_DIR_NAME);
     let PinLookup { config, source } = pin::load_pin_source(repo_root)?;
     let app_dir = config.map(Arc::new);
+    let app_root = app_path(repo_root, app_dir.as_deref());
     match source {
         PinSource::LocalOverride {
             path,
@@ -1085,7 +1151,7 @@ pub(crate) fn resolved_from_cached(
     let stack_dir = Arc::new(cached.lease.stack_dir().try_clone()?);
     Ok(ResolvedStack {
         repo_root: repo_root.to_path_buf(),
-        app_root: repo_root.join(CONFIG_DIR_NAME),
+        app_root: app_path(repo_root, app_dir.as_deref()),
         stack_root: cached.stack_root,
         mode: ResolutionMode::CachedPin,
         version: pin.version.clone(),

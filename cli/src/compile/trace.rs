@@ -29,7 +29,10 @@ fn git_pathspec<'a>(dir: &Dir, local: &'a str) -> Result<&'a str> {
 
 // Only use Git for selection. Files are still discovered and opened through
 // held repository handles, so a stale index cannot redirect a read.
-fn git_sources(root: &QueryRoot, roots: &BTreeSet<String>) -> Result<Option<BTreeSet<String>>> {
+pub(crate) fn git_sources(
+    root: &Dir,
+    roots: &BTreeSet<String>,
+) -> Result<Option<BTreeSet<String>>> {
     if roots.is_empty() || !root.path().ancestors().any(|p| p.join(".git").exists()) {
         return Ok(None);
     }
@@ -38,7 +41,7 @@ fn git_sources(root: &QueryRoot, roots: &BTreeSet<String>) -> Result<Option<BTre
     let mut budget = ResponseBudget::new();
     while let Some(prefix) = pending.pop() {
         check_cancelled()?;
-        let Some(dir) = root.dir.walk(&path_components(&prefix))? else {
+        let Some(dir) = root.walk(&path_components(&prefix))? else {
             continue;
         };
         if !prefix.is_empty()
@@ -49,7 +52,7 @@ fn git_sources(root: &QueryRoot, roots: &BTreeSet<String>) -> Result<Option<BTre
         let mut specs = BTreeSet::new();
         for raw in roots {
             let base = raw.trim_end_matches('/');
-            if !prefix.is_empty() && under(&prefix, base) {
+            if base == "." || !prefix.is_empty() && under(&prefix, base) {
                 specs.insert(".");
                 break;
             }
@@ -60,39 +63,40 @@ fn git_sources(root: &QueryRoot, roots: &BTreeSet<String>) -> Result<Option<BTre
         if specs.is_empty() {
             continue;
         }
-        let mut args = vec![
-            "--literal-pathspecs",
-            "ls-files",
-            "-z",
-            "--stage",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-        ];
-        args.extend(specs);
-        let paths = crate::graph::diff::git(dir.path(), &args, &BTreeSet::new())?;
-        budget.charge(paths.len())?;
-        for entry in paths.split_terminator('\0') {
-            let (meta, name) = entry.split_once('\t').unwrap_or(("", entry));
-            let nested = meta.starts_with("160000 ") || name.ends_with('/');
-            let name = name.trim_end_matches('/');
-            let file = if prefix.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            // Cached gitlinks have mode 160000. Git lists untracked
-            // repositories with a trailing slash and no stage metadata.
-            if nested
-                && !selected.contains(&file)
-                && path(&file).is_ok_and(|p| p == file)
-                && !file.split('/').any(|p| p == ".code-generation-config")
-                && path_components(&file).len() <= MAX_QUERY_DIRECTORY_DEPTH
-            {
-                pending.push(file.clone());
+        // Keep arbitrary untracked names separate from Git's stage records.
+        // A tab in a filename must never select a different (possibly ignored) file.
+        for (mode, flag) in [("--cached", "--stage"), ("--others", "--exclude-standard")] {
+            let mut args = vec!["--literal-pathspecs", "ls-files", "-z", mode, flag, "--"];
+            args.extend(&specs);
+            let paths = crate::graph::diff::git(dir.path(), &args, &BTreeSet::new())?;
+            budget.charge(paths.len())?;
+            for entry in paths.split_terminator('\0') {
+                let (meta, name) = if mode == "--cached" {
+                    entry
+                        .split_once('\t')
+                        .ok_or_else(|| invalid("invalid Git stage record"))?
+                } else {
+                    ("", entry)
+                };
+                let nested = meta.starts_with("160000 ") || name.ends_with('/');
+                let name = name.trim_end_matches('/');
+                let file = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                // Cached gitlinks have mode 160000. Git lists untracked
+                // repositories with a trailing slash and no stage metadata.
+                if nested
+                    && !selected.contains(&file)
+                    && path(&file).is_ok_and(|p| p == file)
+                    && !file.split('/').any(crate::pin::is_config_dir_name)
+                    && path_components(&file).len() <= MAX_QUERY_DIRECTORY_DEPTH
+                {
+                    pending.push(file.clone());
+                }
+                selected.insert(file);
             }
-            selected.insert(file);
         }
     }
     Ok(Some(selected))
@@ -101,7 +105,7 @@ fn git_sources(root: &QueryRoot, roots: &BTreeSet<String>) -> Result<Option<BTre
 fn source_entry(file: &str, git: Option<&BTreeSet<String>>) -> bool {
     if file
         .split('/')
-        .any(|p| matches!(p, ".git" | ".code-generation-config"))
+        .any(|p| p == ".git" || crate::pin::is_config_dir_name(p))
     {
         return false;
     }
@@ -325,7 +329,7 @@ impl ArchGraph {
         } else {
             roots.extend(paths.iter().cloned());
         }
-        let tracked = git_sources(root, &roots)?;
+        let tracked = git_sources(&root.dir, &roots)?;
         let include = |file: &str| source_entry(file, tracked.as_ref());
         let mut files = BTreeSet::new();
         for raw in roots {
@@ -339,6 +343,17 @@ impl ArchGraph {
                 files.insert(base);
             }
         }
+        self.classify_sources(targets, files, budget)
+    }
+
+    // A diff already has a Git-selected set of paths, including paths from HEAD
+    // which need not exist in the working tree.
+    pub(super) fn classify_sources<'a>(
+        &'a self,
+        targets: &BTreeSet<&str>,
+        files: BTreeSet<String>,
+        budget: &mut ResponseBudget,
+    ) -> Result<Vec<Source<'a>>> {
         let mut modules = Vec::new();
         for m in self
             .scope

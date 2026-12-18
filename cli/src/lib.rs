@@ -7,6 +7,7 @@ pub(crate) mod casefold;
 pub mod commands;
 pub(crate) mod dir;
 pub mod error;
+pub mod export;
 pub mod gates;
 pub mod mcp;
 pub mod pin;

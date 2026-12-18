@@ -17,6 +17,7 @@ mod checks;
 pub(crate) mod compile;
 pub(crate) use checks::Inspection;
 pub use compile::audit::audit_cli;
+pub(crate) use compile::trace::git_sources;
 #[path = "graph/comments.rs"]
 mod comments;
 #[path = "graph/diff.rs"]
@@ -1555,7 +1556,8 @@ impl Builder {
             }
             // Root-anchored product overrides are optional until the app supplies them.
             if matches!(kind, CitationKind::MustRead | CitationKind::InheritFrom)
-                && reference.starts_with(".code-generation-config/product/overrides/")
+                && crate::pin::strip_config_prefix(&reference)
+                    .is_some_and(|p| p.starts_with("product/overrides/"))
                 && path.starts_with("product/overrides/")
                 && is_toml(&path)
                 && !self.fingerprints.contains_key(&path)
@@ -1738,7 +1740,7 @@ fn resolve_path(
         return None;
     }
     // Match the checker's literal anchor before interpreting native path separators.
-    let resolved = match reference.strip_prefix(".code-generation-config/") {
+    let resolved = match crate::pin::strip_config_prefix(reference) {
         Some(tail) => roots.anchored(tail),
         None => roots.relative(source, reference),
     };

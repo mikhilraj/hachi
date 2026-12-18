@@ -445,7 +445,7 @@ impl McpServer {
                             "name": "hachi",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. Queries and preview tools are read-only. hachi_apply_plan writes only with explicit approval. Workflow tools keep session state in memory. hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
+                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. Queries and preview tools are read-only. hachi_apply_plan and hachi_export_clean write only with explicit approval. Workflow tools keep session state in memory. hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
                     }),
                 ))
             }
@@ -703,7 +703,11 @@ impl McpServer {
     ) -> std::result::Result<ToolBody, ToolCallError> {
         if compiler::keys(name).is_some() {
             let repo = Path::new(args.get("repo_dir").and_then(Value::as_str).unwrap_or("."));
-            let mut result = if name == "hachi_apply_plan" {
+            let mut result = if name == "hachi_export_clean" {
+                serde_json::from_value::<crate::export::Export>(Value::Object(args.clone()))
+                    .map_err(|e| HachiError::InvalidArgument(e.to_string()))
+                    .and_then(|export| export.run())
+            } else if name == "hachi_apply_plan" {
                 self.graphs.apply_plan(repo, args, &self.input_closed)
             } else {
                 self.graphs.compile_tool(repo, name, args)
@@ -2115,6 +2119,11 @@ fn graph_fields(name: &str) -> Option<&'static [(&'static str, &'static str, &'s
             ("rules", "array", "Applicable rule pointers."),
             ("compliance", "array", "Relevant checklist rows."),
             ("recommended_gates", "array", "Suggested mechanical checks."),
+            (
+                "recommended_commands",
+                "array",
+                "Target-native lint and test commands.",
+            ),
         ],
         "hachi_impact" => &[
             ("seeds", "array", "Starting paths and targets."),
@@ -2454,6 +2463,8 @@ pub fn tool_definitions(offline: bool) -> Value {
             json!({"type":"boolean","description":"Include a suggested workflow start."});
     }
     tools.extend(workflow::definitions(&repo, &bytes, &path));
+    // Keep the 1.0 inventory in its original order, including the two workflow tools.
+    tools.sort_by_key(|tool| tool["name"] == "hachi_export_clean");
     definitions
 }
 

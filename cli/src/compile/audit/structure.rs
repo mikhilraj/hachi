@@ -196,6 +196,28 @@ impl Compiler {
                 );
             }
         }
+        self.file_layouts(modules, files, report)
+    }
+
+    pub(in crate::query::graph) fn diff_layouts(
+        &mut self,
+        paths: BTreeSet<String>,
+    ) -> Result<Vec<Value>> {
+        let graph = self.graph.clone();
+        let targets = graph.active_targets().iter().map(String::as_str).collect();
+        let files = graph.classify_sources(&targets, paths, &mut self.budget)?;
+        let modules: Vec<_> = graph.scope.modules.iter().collect();
+        let mut report = Report::default();
+        self.file_layouts(&modules, &files, &mut report)?;
+        Ok(report.findings)
+    }
+
+    fn file_layouts(
+        &mut self,
+        modules: &[&ModuleSummary],
+        files: &[Source<'_>],
+        report: &mut Report,
+    ) -> Result<()> {
         let mut cache = BTreeMap::new();
         for file in files.iter().filter(|f| f.kind == "source") {
             let target = file.target;

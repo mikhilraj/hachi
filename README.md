@@ -20,7 +20,7 @@ Created and maintained by **Rusty**.
 
 ## Why `hachi`?
 
-- **Versioned architectural source of truth**: Consumer repositories pin a stack release in `.code-generation-config/hachi.toml` (backed by a shared, read-only local cache) or vendor it via `git subtree`, keeping `config/` and `product/` cleanly separated from stack upgrades.
+- **Versioned architectural source of truth**: Consumer repositories pin a stack release in `.hachi/hachi.toml` (backed by a shared, read-only local cache) or vendor it via `git subtree`, keeping `config/` and `product/` cleanly separated from stack upgrades.
 - **Target-scoped MCP context**: Instead of loading every platform rule into an agent's context window, `hachi mcp` filters rules, templates, folder maps, and checklists strictly to `product/product.toml [targets] active` (plus `_cross_target`).
 - **Unified cross-target contracts**: `_cross_target/` acts as the single arbiter for wire schemas, error codes, C ABI / UniFFI boundaries, naming, observability, security, and comment rendering across all 15 platforms.
 - **Four mechanical gates**: Architecture drift is blocked before review by deterministic checks across configuration consistency (`hachi check`), dependency boundaries (`hachi boundaries`), module-file hygiene (`hachi module-files`), and project naming (`hachi rename --check`).
@@ -59,10 +59,12 @@ Inside a product repository:
 ```sh
 git init
 git commit --allow-empty -m "chore: start the app repository"
-hachi init --version v1.0.0
+hachi init --version v1.1.0
 ```
 
-`hachi init` caches the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/<version>-<hash>/stack/`, copies starter skeletons into `.code-generation-config/config/` and `.code-generation-config/product/`, and writes `.code-generation-config/hachi.toml`.
+`hachi init` caches the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/<version>-<hash>/stack/`, copies starter skeletons into `.hachi/config/` and `.hachi/product/`, and writes `.hachi/hachi.toml`.
+
+Starting with CLI 1.1, existing repositories keep `.code-generation-config/` automatically. If both directories exist, `.hachi/` takes precedence. Stack rules can use either spelling for root-anchored references.
 
 Work through the guided onboarding checklist until zero `[fill]` markers remain:
 
@@ -150,9 +152,9 @@ args = ["mcp"]
 </details>
 
 <details>
-<summary><strong>MCP tools &amp; protocol details (22 tools)</strong></summary>
+<summary><strong>MCP tools &amp; protocol details (23 tools)</strong></summary>
 
-`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 22 tools.
+`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 23 tools.
 
 | Tool | Read-Only | Purpose |
 |---|---|---|
@@ -178,6 +180,7 @@ args = ["mcp"]
 | `hachi_audit` | Yes | Audits structural, contract, override, documentation, and stack-upgrade drift (`json` or `sarif`) |
 | `hachi_trace` | Yes | Bidirectional source-aware traceability across contracts, rules, modules, features, files, and symbols |
 | `hachi_apply_plan` | No | Applies an explicitly approved preview change plan with path containment, SHA-256 preconditions, and rollback |
+| `hachi_export_clean` | No | Previews files, removed markers and remaining traces. Only `approve: true` writes to an absolute `output_dir` outside `repo_dir`. |
 
 ### Guided workflows
 
@@ -216,6 +219,8 @@ Discover four prompts with `prompts/list` and fetch one with `prompts/get`. Each
 
 The four graph tools take an absolute `repo_dir` and use a local stack or an already cached pin. Graph and workflow results default to 16,384 bytes. `budget.used_bytes` counts the exact UTF-8 JSON bytes including any guidance. Set `max_bytes` from 1,024 to 65,536 and check `budget.truncated` for omissions. File and diff reviews also flag truncation when selection limits omit guidance. They return up to 24 rules and 10 checks, with up to 8 shared rules when product targets are present. File reviews can also return up to 10 templates.
 
+Diff reviews include source layout findings and suggested target checks in `recommended_commands`. The server never executes those suggestions. Documentation schemas include `section_min_words`, `date_format` and an example when a date is required. Stack-upgrade audits can compare cached release tags offline when no local directory or Git ref resolves.
+
 Working-tree status preserves Git’s two columns for staged and unstaged changes. Branch reviews use Git’s name-status codes for `base_ref...HEAD` and evaluate ownership against local configuration. A `mixed_revision` warning indicates local architecture changes, configuration files skipped by Git (including sparse checkout), or a stack outside the checkout. In that case, ownership and findings may differ from a clean checkout of `HEAD`.
 
 Bare contract references select a declared ID first, then a unique filename stem anywhere under `product/contracts/`. Use `invoice.toml` to bypass a matching declared ID. If several files share a stem, use a path such as `billing/invoice.toml` or `product/contracts/billing/invoice.toml`.
@@ -246,7 +251,7 @@ For large inventories, pass `nextCursor` back as `cursor` to get the next page. 
 
 ## Supported Targets
 
-The upcoming **1.0.0 LTS** release keeps the 1.x MCP workflow contract and consumer TOML
+The **1.x LTS** series keeps the 1.x MCP workflow contract and consumer TOML
 schemas backward compatible. Changes to `hachi.agent/v1` are additive. The 1.0.x track
 receives security, correctness and compatibility fixes.
 
@@ -318,7 +323,7 @@ See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for t
 
 | Command | Purpose |
 |---|---|
-| `hachi init [--version <tag>] [--repo <url>] [--force]` | Pin stack release in `.code-generation-config/hachi.toml` and copy starter `config/` + `product/` templates |
+| `hachi init [--version <tag>] [--repo <url>] [--force]` | Pin stack release in `.hachi/hachi.toml` and copy starter `config/` + `product/` templates |
 | `hachi fetch [--print-sha256 \| --print-root]` | Cache and verify the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/` |
 | `hachi check [--todo \| --all \| --binds <target>]` | Run all 19 `check_config.py` checks, guided onboarding todo list, or target bindings report |
 | `hachi boundaries` | Run `check_boundaries.sh` across tracked workspace files |
@@ -326,7 +331,12 @@ See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for t
 | `hachi rename [--check]` | Without `--check`, print the proposed project-identity rewrite plan and exit 2 without changing files; with `--check`, run `rename.sh` to enforce the identity conventions |
 | `hachi upgrade <version> [--sha256 <hash>] [--no-check]` | Bump `hachi.toml` to a new stack tag/commit, print `STACK.md` upgrade notes, and run `hachi check --todo` |
 | `hachi audit [--scope ...] [--from ...] [--to ...] [--format text\|json\|sarif] [--fail-on ...]` | Audit repo/local/stack-upgrade drift with CI-consumable JSON/SARIF reports and exit codes |
+| `hachi export --output <DIR> [--dry-run] [--git-init] [--tag <TAG>]` | Export product files outside the repository to a new or empty directory |
 | `hachi mcp` | Start the target-scoped stdio MCP JSON-RPC 2.0 server |
+
+Use `hachi export --output ../public --dry-run` to preview tracked and non-ignored files. The export omits both config trees, Git metadata, `target/` directories and symbolic links. Mark intentional protocol literals with a trailing `// hachi:identity-literal` or `# hachi:identity-literal`. The rename check skips those lines and export removes the markers. Review `remaining_traces` before sharing the result. `clean_export` covers references to Hachi and its configuration. Check for secrets separately.
+
+Omit `--dry-run` to write the tree. With `--git-init`, the export starts a new history on `main`. Use `--author-name` and `--author-email` to override the default `Project Authors <authors@example.invalid>` identity. The optional `--tag` creates an annotated tag.
 
 **GitHub Actions offline gate example:**
 
@@ -335,7 +345,7 @@ See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for t
   uses: actions/cache@v4
   with:
     path: ~/.cache/hachi
-    key: hachi-${{ hashFiles('.code-generation-config/hachi.toml') }}
+    key: hachi-${{ hashFiles('.hachi/hachi.toml', '.code-generation-config/hachi.toml') }}
 
 - name: Fetch pinned stack and run gates
   run: |

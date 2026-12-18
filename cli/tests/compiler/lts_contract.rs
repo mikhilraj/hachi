@@ -78,7 +78,9 @@ fn tools_prompts_and_workflow_envelope() {
         }
         let list = s.request(request("tools/list", json!({})));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
+        assert_eq!(tools[22]["name"], "hachi_export_clean");
+        assert_eq!(tools[22]["annotations"]["openWorldHint"], false);
         let mut token = Value::Null;
         // Required keys, optional keys (besides common guidance), and a successful call.
         for (name, required, optional, mut args) in [
@@ -203,6 +205,12 @@ fn tools_prompts_and_workflow_envelope() {
                 json!({"target":target,"action":"audit","paths":[path]}),
             ),
             (
+                "hachi_export_clean",
+                "repo_dir output_dir",
+                "approve author_email author_name git_init tag",
+                json!({"repo_dir":repo,"output_dir":repo.with_extension("export")}),
+            ),
+            (
                 "hachi_workflow_start",
                 "workflow scope",
                 "artifact_path base_ref goal max_bytes module repo_dir target",
@@ -221,7 +229,7 @@ fn tools_prompts_and_workflow_envelope() {
                 .unwrap_or_else(|| panic!("{version} missing {name}"));
             let workflow = name.starts_with("hachi_workflow_");
             let destructive = matches!(name, "hachi_run_gates" | "hachi_apply_plan");
-            let read = !workflow && !destructive;
+            let read = !workflow && !destructive && name != "hachi_export_clean";
             for (key, want) in [
                 ("readOnlyHint", read),
                 ("destructiveHint", destructive),

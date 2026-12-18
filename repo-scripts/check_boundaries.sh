@@ -110,7 +110,10 @@ require_unlinked_path() {
   done
 }
 
-CFG=".code-generation-config"
+CFG=".hachi"
+if [[ ! -e "$CFG" && ! -L "$CFG" && ( -e .code-generation-config || -L .code-generation-config ) ]]; then
+  CFG=".code-generation-config"
+fi
 STACK="${STACK:-$ROOT_ABS/$CFG/stack}"
 REPO_TOML="$STACK/_cross_target/folder-structures/repo.toml"
 LAYOUT_TOML="$STACK/_cross_target/design-rules/organization/monorepo-layout.toml"
@@ -264,7 +267,7 @@ done < "$TMP/targets"
 
 section_array "$REPO_TOML" tree root_entries > "$TMP/root_entries"
 section_array "$REPO_TOML" tree reserved > "$TMP/reserved"
-: > "$TMP/root_entries_norm"
+printf '%s\n' .hachi .code-generation-config > "$TMP/root_entries_norm"
 while IFS= read -r entry; do
   [ -n "$entry" ] || continue
   printf '%s\n' "${entry%/}" >> "$TMP/root_entries_norm"
@@ -522,9 +525,9 @@ self_test() {
         exit
       }
     }
-  ' "$ROOT/.code-generation-config/config/project.toml" 2>/dev/null || true)"
+  ' "$ROOT/$CFG/config/project.toml" 2>/dev/null || true)"
   ST_CASES=$((ST_CASES + 1))
-  if [ ! -f "$ROOT/.code-generation-config/config/project.toml" ]; then
+  if [ ! -f "$ROOT/$CFG/config/project.toml" ]; then
     printf 'PASS  the self-test fixtures carry no product-name literal (MF-3; standalone stack repo)\n'
   elif [ -n "$product_name" ] && ! grep -Fiq -- "$product_name" "$SCRIPT_PATH"; then
     printf 'PASS  the self-test fixtures carry no product-name literal (MF-3)\n'
@@ -5947,7 +5950,7 @@ done < "$TMP/reserved"
 while IFS= read -r file; do
   [ -n "$file" ] || continue
   case "$file" in
-    "$CFG"/*) continue ;;
+    .hachi/*|.code-generation-config/*) continue ;;
   esac
   if [ ! -r "$file" ]; then
     violation "cannot read tracked file '$file'"
@@ -5982,7 +5985,7 @@ matching_files '(^|/)Cargo\.toml$'
 while IFS= read -r manifest; do
   [ -n "$manifest" ] || continue
   case "$manifest" in
-    "$CFG"/*) continue ;;
+    .hachi/*|.code-generation-config/*) continue ;;
     # The cargo-fuzz package is its own workspace and is excluded from the firewall scan
     # (rust-sdk folder-structure-rules [fuzz]).
     sdk/fuzz/*) continue ;;
@@ -9333,7 +9336,7 @@ while IFS=$'\t' read -r root target; do
     */) printf '%s\n' "$root" ;;
   esac
 done < "$TMP/roots" > "$TMP/include_prefixes"
-printf '%s/\n' "$CFG" >> "$TMP/include_prefixes"
+printf '%s/\n' .hachi .code-generation-config >> "$TMP/include_prefixes"
 
 # A repo-root path is tracked or lies under an include prefix, so a header that a build
 # generates there (an untracked file) still counts.
@@ -9730,6 +9733,7 @@ web_check_relative() {
     web/ios|web/ios/*) root_name="ios" ;;
     web/macos|web/macos/*) root_name="macos" ;;
     web/scripts|web/scripts/*) root_name="scripts" ;;
+    web/.hachi|web/.hachi/*) root_name=".hachi" ;;
     web/.code-generation-config|web/.code-generation-config/*)
       root_name=".code-generation-config"
       ;;

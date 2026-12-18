@@ -207,7 +207,7 @@ impl Builder {
             };
             if self.target(target).is_some() {
                 let overrides = ctx.app.as_ref().filter(|_| {
-                    !reference.starts_with(".code-generation-config/") && !is_app_path(&folder)
+                    crate::pin::strip_config_prefix(reference).is_none() && !is_app_path(&folder)
                 });
                 let direct = watch.tracked_directory(root, &folder);
                 if !direct {
@@ -291,7 +291,7 @@ impl Builder {
 
 impl CitationRoots<'_> {
     fn comment_folders(&self, source: &str, reference: &str) -> [Option<String>; 2] {
-        if let Some(tail) = reference.strip_prefix(".code-generation-config/") {
+        if let Some(tail) = crate::pin::strip_config_prefix(reference) {
             return [self.anchored(tail), None];
         }
         if reference.starts_with(['/', '\\']) {

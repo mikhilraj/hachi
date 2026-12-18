@@ -444,7 +444,7 @@ impl ResponseBudget {
 /// The root directory is the one the stack resolution opened (from its parent and without
 /// following a symlink) and held: for a cached pin the very `stack/` directory whose digest was
 /// verified (see [`crate::cache::CacheLease`]), and for the application root the
-/// `.code-generation-config/` directory the pin itself was read through. Every read walks its
+/// config directory the pin itself was read through. Every read walks its
 /// relative path one validated component at a time from that handle, and every listing enumerates
 /// each directory through its own handle (see [`Dir`]), so a directory on the path that is
 /// replaced by a symlink, or renamed, after the root was opened can never redirect a read or a
@@ -813,7 +813,10 @@ fn library_example(path: &Path) -> Result<Option<ResolvedStack>> {
     let Some(product) = app.open_dir("product")? else {
         return Ok(None);
     };
-    if app.kind(crate::pin::CONFIG_DIR_NAME)?.is_some() || !product.is_file("product.toml")? {
+    if app.kind(crate::pin::CONFIG_DIR_NAME)?.is_some()
+        || app.kind(crate::pin::LEGACY_CONFIG_DIR_NAME)?.is_some()
+        || !product.is_file("product.toml")?
+    {
         return Ok(None);
     }
     Ok(Some(ResolvedStack {
@@ -834,7 +837,7 @@ fn library_example(path: &Path) -> Result<Option<ResolvedStack>> {
 fn query_context(resolved: ResolvedStack) -> Result<QueryContext> {
     // Both roots are the directories the resolution opened and checked: a cached pin's very
     // `stack/` directory its digest was verified on (while the resolution keeps the entry's shared
-    // lock), and the `.code-generation-config/` directory the pin was read through.
+    // lock), and the config directory the pin was read through.
     let stack = QueryRoot {
         dir: resolved.stack_dir.try_clone()?,
     };
@@ -1007,6 +1010,7 @@ fn load_registry_targets(
 
 /// What `product/product.toml` scopes a query to.
 struct ProductScope {
+    config_name: &'static str,
     active_targets: Vec<String>,
     /// Every valid ID `product/product.toml [targets] active` named, registered or not: kept
     /// so an error about a listed-but-inactive target can say it is already listed.
@@ -1090,7 +1094,17 @@ fn load_scope_from(
     );
     // No product file could be read, so no target is known to be listed: the registry
     // details below only matter for a target the product file did list.
+    let config_name = if ctx
+        .resolved
+        .app_root
+        .ends_with(crate::pin::LEGACY_CONFIG_DIR_NAME)
+    {
+        crate::pin::LEGACY_CONFIG_DIR_NAME
+    } else {
+        crate::pin::CONFIG_DIR_NAME
+    };
     let unscoped = |warnings: Warnings, active_targets: Vec<String>| ProductScope {
+        config_name,
         active_targets,
         listed_targets: BTreeSet::new(),
         malformed_registry_targets: BTreeSet::new(),
@@ -1339,6 +1353,7 @@ fn load_scope_from(
     }
 
     Ok(ProductScope {
+        config_name,
         active_targets: active_set,
         listed_targets,
         malformed_registry_targets,
@@ -1448,25 +1463,25 @@ fn ensure_active_target(target: &str, scope: &ProductScope) -> Result<()> {
 /// file never listed gets the product activation list; one it already lists is inactive
 /// because of its registry entry, so the registry is where the fix belongs.
 fn inactive_target_remediation(target: &str, scope: &ProductScope) -> String {
+    let config_name = scope.config_name;
     if aliases_arbiter(target) {
         return format!("use the reserved target's exact spelling '{ARBITER}'");
     }
     if !scope.listed_targets.contains(target) {
-        return "edit .code-generation-config/product/product.toml [targets] active to enable it"
-            .to_string();
+        return format!("edit {config_name}/product/product.toml [targets] active to enable it");
     }
     let registry = format!("{ARBITER}/folder-structures/repo.toml");
     if scope.malformed_registry_targets.contains(target) {
         format!(
-            "it is already listed in .code-generation-config/product/product.toml [targets] active, but its registry entry in the stack's {registry} [targets.{target}] is malformed (expected a table with status = \"active\" or \"later\"); fix that registry entry"
+            "it is already listed in {config_name}/product/product.toml [targets] active, but its registry entry in the stack's {registry} [targets.{target}] is malformed (expected a table with status = \"active\" or \"later\"); fix that registry entry"
         )
     } else if scope.registry_unreadable {
         format!(
-            "it is already listed in .code-generation-config/product/product.toml [targets] active, but the stack's target registry {registry} could not be read or parsed, so no target it names could be activated; fix that registry file"
+            "it is already listed in {config_name}/product/product.toml [targets] active, but the stack's target registry {registry} could not be read or parsed, so no target it names could be activated; fix that registry file"
         )
     } else {
         format!(
-            "it is already listed in .code-generation-config/product/product.toml [targets] active, but it is not registered as active in the stack's {registry} [targets.{target}]; fix that registry entry (status = \"active\")"
+            "it is already listed in {config_name}/product/product.toml [targets] active, but it is not registered as active in the stack's {registry} [targets.{target}]; fix that registry entry (status = \"active\")"
         )
     }
 }
@@ -1475,6 +1490,7 @@ fn inactive_target_remediation(target: &str, scope: &ProductScope) -> String {
 /// rules with valid bindings, check reserved spellings and registry entries before
 /// suggesting a product change.
 fn inactive_rule_remediation(binds: &[String], scope: &ProductScope) -> String {
+    let config_name = scope.config_name;
     if let Some(bind) = binds.iter().find(|bind| aliases_arbiter(bind)).or_else(|| {
         binds
             .iter()
@@ -1489,7 +1505,7 @@ fn inactive_rule_remediation(binds: &[String], scope: &ProductScope) -> String {
         MALFORMED_BINDS.to_string()
     } else {
         format!(
-            "enable one of the targets the rule binds ({}) in .code-generation-config/product/product.toml [targets] active, or fix the rule's [metadata] binds",
+            "enable one of the targets the rule binds ({}) in {config_name}/product/product.toml [targets] active, or fix the rule's [metadata] binds",
             binds.join(", ")
         )
     }
@@ -1712,6 +1728,7 @@ pub fn project_context(repo_path: &Path, offline: bool) -> Result<ProjectContext
     let ctx = open_query(repo_path, offline)?;
     let mut budget = ResponseBudget::new();
     let ProductScope {
+        config_name,
         active_targets,
         modules,
         warnings,
@@ -1727,8 +1744,8 @@ pub fn project_context(repo_path: &Path, offline: bool) -> Result<ProjectContext
     budget.charge_all(stack_version.as_deref())?;
 
     let mut reading_order = vec![
-        ".code-generation-config/config/project.toml".to_string(),
-        ".code-generation-config/product/product.toml".to_string(),
+        format!("{config_name}/config/project.toml"),
+        format!("{config_name}/product/product.toml"),
         format!("stack/{ARBITER}/ (arbiter — wins over every target it binds)"),
     ];
     for t in &active_targets {
@@ -1738,9 +1755,9 @@ pub fn project_context(repo_path: &Path, offline: bool) -> Result<ProjectContext
             ));
         }
     }
-    reading_order.push(
-        ".code-generation-config/product/overrides/ (product-specific overrides)".to_string(),
-    );
+    reading_order.push(format!(
+        "{config_name}/product/overrides/ (product-specific overrides)"
+    ));
     budget.charge_all(reading_order.iter().map(String::as_str))?;
 
     let resolved = ctx.resolved;

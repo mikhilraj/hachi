@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::pin::{
-    CONFIG_DIR_NAME, DEFAULT_STACK_REPO, ENV_LOCAL_PATH, HachiPin, MANIFEST_FILE_NAME, Publication,
-    absolutize_path, create_manifest_in, discover_repo_root, local_path_override, normalize_sha256,
+    DEFAULT_STACK_REPO, ENV_LOCAL_PATH, HachiPin, MANIFEST_FILE_NAME, Publication, absolutize_path,
+    config_dir_name, create_manifest_in, discover_repo_root, local_path_override, normalize_sha256,
     publish_in, read_manifest_at, read_manifest_document_at, read_text_capped, redact_repo_url,
     stack_version_in_dir, temp_name, validate_repo_url, validate_version_ref, write_manifest_in,
     write_manifest_preserving_in,
@@ -25,7 +25,7 @@ use crate::pin::{
 /// Safety cap when reading a stack's `STACK.md` for upgrade notes.
 const MAX_STACK_MD_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Marker written inside `.code-generation-config/` before the first template of an `init` and
+/// Marker written inside the config directory before the first template of an `init` and
 /// removed only after its pin is published. Its presence without a completed pin means an
 /// earlier `init` ended (for example on a termination signal, which runs no rollback) with
 /// templates that may be partial, so a later plain `init` must not preserve them silently.
@@ -36,7 +36,7 @@ pub fn default_init_version() -> String {
     format!("v{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// Initialize `.code-generation-config/hachi.toml` and starter `config/` + `product/` templates.
+/// Initialize `hachi.toml` and starter `config/` + `product/` templates.
 ///
 /// The templates are read from the stack through directory handles (for a cached pin, the very
 /// tree whose digest the pin records), each file from a descriptor verified to be a regular
@@ -59,13 +59,14 @@ pub fn cmd_init(
     } else {
         abs_target
     };
-    let manifest_shown = repo_root.join(CONFIG_DIR_NAME).join(MANIFEST_FILE_NAME);
+    let config_name = config_dir_name(&repo_root);
+    let manifest_shown = repo_root.join(config_name).join(MANIFEST_FILE_NAME);
 
     // A symlink or other non-regular entry at the manifest path is refused even with `--force`.
     // This early check only avoids a needless fetch; it is repeated under the init lock below.
     if fs::symlink_metadata(&repo_root).is_ok() {
         let repo = Dir::open(&repo_root)?;
-        if manifest_exists_for_init(&repo, force)? && !force {
+        if manifest_exists_for_init(&repo, config_name, force)? && !force {
             return Err(HachiError::AlreadyExists(format!(
                 "{} already exists (pass --force to overwrite)",
                 manifest_shown.display()
@@ -144,7 +145,12 @@ pub fn cmd_init(
     // (for example of two versions) would otherwise both pass the manifest check and mix their
     // templates under one pin. The check is repeated under the lock.
     let _init_lock = lock_init_destination(&repo, &repo_root)?;
-    if manifest_exists_for_init(&repo, force)? && !force {
+    if config_name != config_dir_name(&repo_root) {
+        return Err(HachiError::InvalidManifest(
+            "configuration directory changed during init".into(),
+        ));
+    }
+    if manifest_exists_for_init(&repo, config_name, force)? && !force {
         return Err(HachiError::AlreadyExists(format!(
             "{} already exists (another `hachi init` published it first; pass --force to overwrite)",
             manifest_shown.display()
@@ -168,7 +174,7 @@ pub fn cmd_init(
     // removed or put back when any later step fails, so a failed `init` never leaves a mix of two
     // versions' templates behind either.
     for (layer, entries) in &staged_layers {
-        let config = destination_dir(&repo, CONFIG_DIR_NAME, TemplatePass::Preflight)?;
+        let config = destination_dir(&repo, config_name, TemplatePass::Preflight)?;
         let dst = match &config {
             Some(config) => destination_dir(&config.dir, layer, TemplatePass::Preflight)?,
             None => None,
@@ -179,16 +185,16 @@ pub fn cmd_init(
     let mut skipped_files = 0usize;
     let mut journal = InitJournal::new(repo.try_clone()?);
     let copied = (|| -> Result<()> {
-        let config_found = destination_dir(&repo, CONFIG_DIR_NAME, TemplatePass::Copy)?
-            .ok_or_else(|| {
+        let config_found =
+            destination_dir(&repo, config_name, TemplatePass::Copy)?.ok_or_else(|| {
                 HachiError::NotFound(format!(
                     "{} disappeared while `hachi init` wrote into it",
-                    repo_root.join(CONFIG_DIR_NAME).display()
+                    repo_root.join(config_name).display()
                 ))
             })?;
         let config_created = config_found.created;
         let config = config_found.dir;
-        let config_rel = vec![CONFIG_DIR_NAME.to_string()];
+        let config_rel = vec![config_name.to_string()];
         if config_created {
             journal.record_created_dir(&config_rel, &config)?;
         } else {
@@ -206,7 +212,7 @@ pub fn cmd_init(
                 })?;
             let dst_created = dst_found.created;
             let dst = dst_found.dir;
-            let mut layer_rel = vec![CONFIG_DIR_NAME.to_string(), (*layer).to_string()];
+            let mut layer_rel = vec![config_name.to_string(), (*layer).to_string()];
             if dst_created {
                 journal.record_created_dir(&layer_rel, &dst)?;
             } else {
@@ -271,23 +277,14 @@ pub fn cmd_init(
     Ok(0)
 }
 
-/// The pin manifest of the repository opened as `repo`, if there is one (opened through its
-/// `.code-generation-config/` handle; see [`read_manifest_at`]).
-fn manifest_in(repo: &Dir) -> Result<Option<HachiPin>> {
-    match repo.open_dir(CONFIG_DIR_NAME)? {
-        Some(config) => read_manifest_at(&config, MANIFEST_FILE_NAME),
-        None => Ok(None),
-    }
-}
-
 /// Check an existing init destination, parsing it only when its contents must be preserved.
-fn manifest_exists_for_init(repo: &Dir, force: bool) -> Result<bool> {
-    if !force {
-        return Ok(manifest_in(repo)?.is_some());
-    }
-    let Some(config) = repo.open_dir(CONFIG_DIR_NAME)? else {
+fn manifest_exists_for_init(repo: &Dir, config_name: &str, force: bool) -> Result<bool> {
+    let Some(config) = repo.open_dir(config_name)? else {
         return Ok(false);
     };
+    if !force {
+        return Ok(read_manifest_at(&config, MANIFEST_FILE_NAME)?.is_some());
+    }
     let path = config.path().join(MANIFEST_FILE_NAME);
     match config.kind(MANIFEST_FILE_NAME)? {
         None => Ok(false),
@@ -307,7 +304,7 @@ fn manifest_exists_for_init(repo: &Dir, force: bool) -> Result<bool> {
 /// [`INIT_IN_PROGRESS_FILE_NAME`]). With `force` every staged template is rewritten, so a
 /// leftover marker is the recovery path rather than a refusal.
 fn refuse_incomplete_init(repo: &Dir, force: bool) -> Result<()> {
-    let Some(config) = repo.open_dir(CONFIG_DIR_NAME)? else {
+    let Some(config) = repo.open_dir(config_dir_name(repo.path()))? else {
         return Ok(());
     };
     let path = config.path().join(INIT_IN_PROGRESS_FILE_NAME);
@@ -502,7 +499,8 @@ fn parse_init_marker(bytes: &[u8], path: &Path) -> Result<InitMarker> {
     for file in &mut marker.owned {
         let rel = &file.rel;
         if rel.len() < 3
-            || rel[0] != CONFIG_DIR_NAME
+            || path.parent().and_then(Path::file_name) != Some(rel[0].as_ref())
+            || !crate::pin::is_config_dir_name(&rel[0])
             || !matches!(rel[1].as_str(), "config" | "product")
             || rel
                 .iter()
@@ -819,13 +817,14 @@ fn write_marker_problems(out: &mut dyn Write, problems: &[String]) {
     }
 }
 
-/// The current `.code-generation-config/` to publish the pin into, after checking that every
+/// The current config directory to publish the pin into, after checking that every
 /// destination directory and every written or preserved template file `journal` recorded is
 /// still, by identity, the entry this run used. A directory or file replaced or removed while
 /// another layer copied fails here, before anything is published.
 fn revalidate_after_copy(repo: &Dir, journal: &InitJournal) -> Result<Dir> {
-    let shown = repo.path().join(CONFIG_DIR_NAME);
-    let current = repo.open_dir(CONFIG_DIR_NAME)?.ok_or_else(|| {
+    let config_name = journal.config_name();
+    let shown = repo.path().join(config_name);
+    let current = repo.open_dir(config_name)?.ok_or_else(|| {
         HachiError::NotFound(format!(
             "{} disappeared while `hachi init` wrote into it",
             shown.display()
@@ -990,7 +989,7 @@ const INIT_LOCK_FILE_NAME: &str = ".hachi-init.lock";
 /// whatever cache directory (`HACHI_CACHE_DIR`) each caller uses. On Unix the destination
 /// directory itself is locked (`flock` on a new open of the held directory), so nothing is
 /// written into the repository. Other platforms cannot lock a directory: there a persistent lock
-/// file, `.code-generation-config/.hachi-init.lock`, is created in the destination and locked.
+/// file, `.hachi-init.lock`, is created in the destination and locked.
 fn lock_init_destination(repo: &Dir, repo_root: &Path) -> Result<InitLock> {
     #[cfg(unix)]
     {
@@ -1000,12 +999,20 @@ fn lock_init_destination(repo: &Dir, repo_root: &Path) -> Result<InitLock> {
     #[cfg(not(unix))]
     {
         let _ = repo;
-        let cfg_dir = crate::pin::confine_repo_subpath(repo_root, &[CONFIG_DIR_NAME])?;
+        let config_name = config_dir_name(repo_root);
+        let cfg_dir = crate::pin::confine_repo_subpath(repo_root, &[config_name])?;
         fs::create_dir_all(&cfg_dir).map_err(|e| HachiError::io(&cfg_dir, e))?;
         let lock_path =
-            crate::pin::confine_repo_subpath(repo_root, &[CONFIG_DIR_NAME, INIT_LOCK_FILE_NAME])?;
+            crate::pin::confine_repo_subpath(repo_root, &[config_name, INIT_LOCK_FILE_NAME])?;
         crate::cache::lock_file_exclusive(&lock_path)
     }
+}
+
+/// Export a product tree, or print the same report without publishing it.
+pub fn cmd_export(options: crate::export::Export) -> Result<i32> {
+    let report = options.run()?;
+    writeln!(io::stdout().lock(), "{report}").map_err(|e| HachiError::io("stdout", e))?;
+    Ok(0)
 }
 
 /// Ensure the pinned stack version is cached locally (and print cache path + tree SHA-256).
@@ -1111,9 +1118,9 @@ pub fn cmd_rename(repo_dir: &Path, check: bool, offline: bool) -> Result<i32> {
     emit_gate_output(&out)
 }
 
-/// Upgrade `.code-generation-config/hachi.toml` to `target_version`, print upgrade notes, and run `--todo`.
+/// Upgrade `hachi.toml` to `target_version`, print upgrade notes, and run `--todo`.
 ///
-/// The manifest is read and rewritten through the repository's `.code-generation-config/`
+/// The manifest is read and rewritten through the repository's config
 /// directory, opened once without following a symlink. It is rewritten under the destination
 /// lock `hachi init` takes, and only when it still holds the pin read before the fetch.
 pub fn cmd_upgrade(
@@ -1124,7 +1131,8 @@ pub fn cmd_upgrade(
     offline: bool,
 ) -> Result<i32> {
     let repo_root = discover_repo_root(repo_dir)?;
-    let manifest_shown = repo_root.join(CONFIG_DIR_NAME).join(MANIFEST_FILE_NAME);
+    let config_name = config_dir_name(&repo_root);
+    let manifest_shown = repo_root.join(config_name).join(MANIFEST_FILE_NAME);
     let not_found = || {
         HachiError::NotFound(format!(
             "cannot upgrade: {} does not exist (legacy subtree repos should migrate via `hachi init`)",
@@ -1132,7 +1140,7 @@ pub fn cmd_upgrade(
         ))
     };
     let repo = Dir::open(&repo_root)?;
-    let config = repo.open_dir(CONFIG_DIR_NAME)?.ok_or_else(not_found)?;
+    let config = repo.open_dir(config_name)?.ok_or_else(not_found)?;
     let old_pin = read_manifest_at(&config, MANIFEST_FILE_NAME)?.ok_or_else(not_found)?;
     // Inspect the previously pinned stack directly (ignoring HACHI_LOCAL_PATH) so local dev
     // overrides never mask the real previous version when computing upgrade notes.
@@ -1170,8 +1178,8 @@ pub fn cmd_upgrade(
         // one put in its place while this upgrade waited for the lock. Open it again from the held
         // repository and check that it is still the directory the pin was read from; writing the
         // pin through the old handle would report success while the repository's current
-        // `.code-generation-config/` kept its own pin.
-        let current = repo.open_dir(CONFIG_DIR_NAME)?.ok_or_else(|| {
+        // config directory kept its own pin.
+        let current = repo.open_dir(config_name)?.ok_or_else(|| {
             HachiError::InvalidManifest(format!(
                 "{} disappeared while `hachi upgrade` fetched '{}'; nothing was written: rerun `hachi upgrade` against the pin now in place",
                 manifest_shown.display(),
@@ -1747,7 +1755,19 @@ impl JournalMarker {
     }
 }
 
+fn is_config_root(rel: &[String]) -> bool {
+    matches!(rel, [name] if crate::pin::is_config_dir_name(name))
+}
+
 impl InitJournal {
+    fn config_name(&self) -> &str {
+        &self
+            .dirs
+            .keys()
+            .find(|rel| is_config_root(rel))
+            .expect("recorded config root")[0]
+    }
+
     fn destinations(&self) -> impl Iterator<Item = (&Vec<String>, EntryIdentity)> {
         self.files
             .iter()
@@ -2083,7 +2103,7 @@ impl InitJournal {
         roll_back_file(
             self,
             &[
-                CONFIG_DIR_NAME.to_string(),
+                self.config_name().to_string(),
                 INIT_IN_PROGRESS_FILE_NAME.to_string(),
             ],
             &sha256_hex(&marker.written),
@@ -2180,14 +2200,14 @@ impl InitJournal {
         }
         let mut created = std::mem::take(&mut self.created_dirs);
         created.sort_by_key(|dir| std::cmp::Reverse(dir.rel.len()));
-        for dir in created.iter().filter(|dir| dir.rel != [CONFIG_DIR_NAME]) {
+        for dir in created.iter().filter(|dir| !is_config_root(&dir.rel)) {
             remove_created_dir(self, dir, &mut problems);
         }
         if problems.is_empty() {
             self.finish_marker(true, &mut problems);
         }
         if problems.is_empty()
-            && let Some(config) = created.iter().find(|dir| dir.rel == [CONFIG_DIR_NAME])
+            && let Some(config) = created.iter().find(|dir| is_config_root(&dir.rel))
         {
             remove_created_dir(self, config, &mut problems);
         }
@@ -2635,6 +2655,10 @@ fn parse_release_tag(label: &str) -> Option<SemVer> {
     label.strip_prefix('v').and_then(parse_numeric_version)
 }
 
+pub(crate) fn is_release_tag(label: &str) -> bool {
+    parse_release_tag(label).is_some()
+}
+
 /// A canonical numeric version, `MAJOR.MINOR.PATCH`, as `STACK.md` declares one: three decimal
 /// numbers without a sign or a leading zero (`0` itself excepted).
 fn parse_numeric_version(text: &str) -> Option<SemVer> {
@@ -2725,6 +2749,7 @@ fn parse_heading_version(raw: &str) -> Option<HeadingVersion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pin::CONFIG_DIR_NAME;
 
     #[cfg(unix)]
     #[test]

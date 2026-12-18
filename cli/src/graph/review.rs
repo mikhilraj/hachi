@@ -36,7 +36,7 @@ pub(super) fn is_contract(path: &str) -> bool {
 }
 
 fn is_reserved_config(path: &str) -> bool {
-    path.starts_with(".code-generation-config/")
+    crate::pin::strip_config_prefix(path).is_some()
 }
 
 fn is_resource_path(path: &str) -> bool {
@@ -182,7 +182,7 @@ impl ArchGraph {
     }
 
     fn shorthand_path(path: &str) -> Option<&str> {
-        let path = rel_below(path, ".code-generation-config");
+        let path = crate::pin::strip_config_prefix(path).unwrap_or(path);
         match path.strip_prefix("stack/") {
             Some(local) => (!is_app_path(local)).then_some(local),
             None => Some(path),
@@ -609,8 +609,29 @@ impl<'a> Review<'a> {
     }
 
     fn diff_summary(&self, arch: &ArchGraph, out: &mut Output) {
-        for target in &self.selection.targets {
+        let mut seen = BTreeSet::new();
+        for &target in &self.selection.targets {
             out.push("affected_targets", json!(target));
+            let commands: &[&str] = match target {
+                "rust-sdk" | "rust-backend" | "desktop" | "graphics" => &[
+                    "cargo fmt --check",
+                    "cargo clippy --all-targets -- -D warnings",
+                    "cargo test --workspace",
+                ],
+                "python-worker" => &["ruff format --check .", "ruff check .", "pytest"],
+                "react-web" | "browser-extension" => &["pnpm lint", "pnpm test"],
+                "kotlin-app" | "kotlin-sdk" | "wear-app" => &["./gradlew lint test"],
+                "swift-sdk" | "swift-app" | "macos-app" | "watchos-app" => {
+                    &["swiftlint", "swift test"]
+                }
+                "c-lib" => &["cmake --build build", "ctest --test-dir build"],
+                _ => &[],
+            };
+            for command in commands {
+                if seen.insert(command) {
+                    out.push("recommended_commands", json!(command));
+                }
+            }
         }
         for &i in &self.contracts {
             let contract = &arch.graph[i];
