@@ -373,7 +373,11 @@ impl Export {
         };
         git(&["init", "--template=", "--initial-branch=main"])?;
         git(&["add", "--force", "--all", "--", "."])?;
-        git(&["commit", "--allow-empty", "-m", "Initial commit"])?;
+        let message = match &self.tag {
+            Some(tag) => format!("feat: release {tag}"),
+            None => "chore: initial commit".to_owned(),
+        };
+        git(&["commit", "--allow-empty", "-m", &message])?;
         if let Some(tag) = &self.tag {
             git(&["tag", "-a", tag, "-m", tag])?;
         }

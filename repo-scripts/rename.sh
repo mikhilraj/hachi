@@ -17,7 +17,8 @@
 # the config-root _blueprints/ (the three history files), the stack subtrees
 # .code-generation-config/stack/{_blueprints,scripts,cli,skills}/, the product
 # ledger .code-generation-config/product/DECISIONS.md (it records the identity
-# values, L-01), and the repo-root CLAUDE.md, REASONIX.md and README.md (L-140).
+# values, L-01), and the repo-root CLAUDE.md, REASONIX.md, README.md, LICENSE,
+# NOTICE, CONTRIBUTING.md, SECURITY.md and docs/assets/* (L-140).
 # A tracked file that cannot be read stops the check with exit 2, since its
 # content was never scanned. A tracked file with a NUL byte in its first 8 KiB is
 # binary: its content is left out of the scan and counted in a warning on stderr,
@@ -427,7 +428,7 @@ while IFS= read -r -d '' file; do
   require_unlinked_path "$file"
   # Apply the same exclusions to both spellings, even when both trees exist.
   case "${file/#.code-generation-config\//.hachi/}" in
-    ".hachi"/config/*|".hachi"/hachi.toml|".hachi"/_blueprints/*|".hachi"/stack/_blueprints/*|".hachi"/stack/scripts/*|".hachi"/stack/cli/*|".hachi"/stack/skills/*|".hachi"/product/DECISIONS.md|CLAUDE.md|REASONIX.md|README.md)
+    ".hachi"/config/*|".hachi"/hachi.toml|".hachi"/_blueprints/*|".hachi"/stack/_blueprints/*|".hachi"/stack/scripts/*|".hachi"/stack/cli/*|".hachi"/stack/skills/*|".hachi"/product/DECISIONS.md|CLAUDE.md|REASONIX.md|README.md|LICENSE|NOTICE|CONTRIBUTING.md|SECURITY.md|docs/assets/*)
       continue
       ;;
   esac
