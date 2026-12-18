@@ -26,32 +26,55 @@ Created and maintained by **Rusty**.
 ## ◆ Why `hachi`?
 
 > [!IMPORTANT]
-> **One versioned source of truth across 16 targets.** Consumer repos pin a stack release in `.hachi/hachi.toml`, query only active targets via `hachi mcp`, and export zero-trace OSS repositories with `hachi export`.
+> **One versioned source of truth across 16 targets.** Consumer repos pin a stack release in `.hachi/hachi.toml`, query only active targets via `hachi mcp`, enforce four deterministic gates, and export zero-trace OSS repositories with `hachi export`.
 
-- **Versioned architectural source of truth**: Consumer repositories pin a stack release in `.hachi/hachi.toml` (backed by a shared, read-only local cache) or vendor it via `git subtree`, keeping `config/` and `product/` cleanly separated from stack upgrades.
-- **Target-scoped MCP context**: Instead of loading every platform rule into an agent's context window, `hachi mcp` filters rules, templates, folder maps, and checklists strictly to `product/product.toml [targets] active` (plus `_cross_target`).
-- **Unified cross-target contracts**: `_cross_target/` acts as the single arbiter for wire schemas, error codes, C ABI / UniFFI boundaries, naming, observability, security, and comment rendering across all 15 platforms.
-- **Four mechanical gates**: Architecture drift is blocked before review by deterministic checks across configuration consistency (`hachi check`), dependency boundaries (`hachi boundaries`), module-file hygiene (`hachi module-files`), and project naming (`hachi rename --check`).
+- **Versioned architectural source of truth** — Consumer repositories pin a stack release in `.hachi/hachi.toml` (backed by a shared, read-only local cache) or vendor it via `git subtree`, keeping `config/` and `product/` cleanly separated from stack upgrades.
+- **Target-scoped MCP context** — Instead of loading every platform rule into an agent's context window, `hachi mcp` filters rules, templates, folder maps, and checklists strictly to `product/product.toml [targets] active` (plus `_cross_target`).
+- **Unified cross-target contracts** — `_cross_target/` acts as the single arbiter for wire schemas, error codes, C ABI / UniFFI boundaries, naming, observability, security, commit guidelines, and OSS/README hygiene across all 15 platforms.
+- **Four mechanical gates** — Architecture drift is blocked before review by deterministic checks across configuration consistency (`hachi check`), dependency boundaries (`hachi boundaries`), module-file hygiene (`hachi module-files`), and project naming (`hachi rename --check`).
+- **Zero-trace OSS publishing** — `hachi_scaffold(kind="oss")` generates craft READMEs, SVG banners, CI workflows, and Apache-2.0 + §4 `NOTICE` files; `hachi export --git-init` strips `.hachi/` and inline markers, validates `oss_hygiene`, and initializes clean Conventional Commit releases.
 
 ---
 
 ## ◆ How It Works
 
+### ▸ Architecture & Gate Loop
+
 ```mermaid
 flowchart LR
-    S["hachi Release (16 Targets incl. _cross_target)"] --> C["Shared Cache (~/.cache/hachi)"]
-    C --> P["Consumer Repo (hachi.toml + product.toml)"]
-    P --> M["hachi mcp (Active-Target Scoped)"]
-    M --> A["Coding Agent (Claude · Codex · Cursor · agy)"]
-    A --> G["Mechanical Gates (check · boundaries · module-files · rename)"]
-    G --> P
+    S["hachi Release<br/>(16 Targets incl. _cross_target)"] --> C["Shared Cache<br/>(~/.cache/hachi)"]
+    C --> P["Consumer Repo<br/>(.hachi/hachi.toml + product.toml)"]
+    P --> M["hachi mcp<br/>(24 Scoped Tools)"]
+    M --> A["Coding Agents<br/>(Claude · Codex · Cursor · DSH · agy)"]
+    A --> G["4 Mechanical Gates<br/>(check · boundaries · module-files · rename)"]
+    G --> E["hachi export<br/>(Zero-Trace OSS + Hygiene)"]
+```
+
+### ▸ Agent-to-Release Workflow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Agent as Coding Agent
+    participant MCP as hachi mcp (stdio)
+    participant Repo as Consumer Repo
+    participant OSS as Clean OSS Export
+
+    Agent->>MCP: hachi_task_pack / hachi_get_rule (active targets only)
+    MCP-->>Agent: Scoped rules, contracts, templates & checks
+    Agent->>MCP: hachi_scaffold(kind="repo" | "oss") + hachi_apply_plan
+    MCP->>Repo: Write verified layout, craft README, SVG banner & NOTICE
+    Agent->>MCP: hachi_run_gates + hachi_check_commits
+    MCP-->>Agent: 4 mechanical gates + Conventional Commits PASS
+    Agent->>MCP: hachi_export_clean(git_init=true, tag="v0.1.0")
+    MCP->>OSS: Strip .hachi/ & markers · verify oss_hygiene · feat: release v0.1.0
 ```
 
 ---
 
 ## ◆ Quick Start
 
-### 1. Install the `hachi` CLI
+### ▸ 1. Install the `hachi` CLI
 
 Requires **Rust >= 1.89** (`2024` edition) and **Python >= 3.11** (only needed for `hachi check`, `hachi upgrade` unless `--no-check`, `hachi boundaries` on consumers that ship `ios/swift-sdk/Scripts/check_boundaries.py`, and `hachi_run_gates` `check`/`todo`).
 
@@ -60,7 +83,7 @@ cargo install --git https://github.com/mikhilraj/hachi.git --locked hachi
 hachi --version
 ```
 
-### 2. Initialize and Verify a Consumer Repository
+### ▸ 2. Initialize and Verify a Consumer Repository
 
 Inside a product repository:
 
@@ -97,9 +120,12 @@ hachi fetch
 hachi upgrade <tag>
 ```
 
+> [!TIP]
+> Ready to publish? Run `hachi export --output ../public --git-init --tag v0.1.0` to produce a standalone, zero-trace repository with `oss_hygiene` checks and a Conventional Commit release history.
+
 <a id="connect-your-coding-agent-hachi-mcp"></a>
 
-### 3. Connect Your Coding Agent (`hachi mcp`)
+### ▸ 3. Connect Your Coding Agent (`hachi mcp`)
 
 Register `hachi mcp` once per client. Use an absolute `repo_path` for classic queries and gates, `repo_dir` for graph queries and workflow starts, and the returned `token` for workflow steps.
 
@@ -268,7 +294,7 @@ For large inventories, pass `nextCursor` back as `cursor` to get the next page. 
 
 <a id="supported-targets"></a>
 
-## Supported Targets
+## ◆ Supported Targets
 
 The **1.x LTS** series keeps the 1.x MCP workflow contract and consumer TOML
 schemas backward compatible. Changes to `hachi.agent/v1` are additive. The 1.0.x track
@@ -304,7 +330,7 @@ See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for t
 
 <a id="documentation--explorers"></a>
 
-## Documentation & Explorers
+## ◆ Documentation & Explorers
 
 | Resource | Link |
 |---|---|
@@ -318,7 +344,7 @@ See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for t
 
 ---
 
-## Reference & Maintenance
+## ◆ Reference & Maintenance
 
 <details>
 <summary><strong>Repository Layout</strong></summary>
@@ -419,10 +445,17 @@ For testing uncommitted local stack changes against a consumer repository withou
 
 <a id="license--attribution"></a>
 
-## License & Attribution
+## ◆ License & Attribution
 
-`hachi` is licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE)), accompanied by [`NOTICE`](NOTICE):
+> [!NOTE]
+> **Apache License 2.0 + NOTICE** — Forks and derivative works must carry modification notices (§4(b)), retain source attribution notices (§4(c)), and include a readable copy of [`NOTICE`](NOTICE) (§4(d)).
 
-- **Personal & commercial use permitted**: Free to use in personal, open-source, and commercial projects.
-- **Forks & derivatives permitted with attribution**: Under Apache-2.0 §4(b), §4(c) and §4(d), each Derivative Work you distribute — a direct fork or any further downstream derivative — must carry prominent notices on the files you changed, retain in its Source form all copyright, patent, trademark, and attribution notices from the Source form of the Work, excluding those notices that do not pertain to any part of your Derivative Work (§4(c) applies to the Source form of distributed Derivative Works), and include a readable copy of the attribution notices from [`NOTICE`](NOTICE) that pertain to it, in at least one of the §4(d) places: a `NOTICE` text file distributed with the work, the Source form or documentation provided with it, or a display generated by it where such third-party notices normally appear. Notices that do not pertain to any part of your Derivative Work may be omitted; the `NOTICE` file is informational and does not modify the License.
-- **Attribution & documentation for projects built with `hachi`**: Applications, tools, and services built with or generated from `hachi` should credit `hachi` by **Rusty** (`https://github.com/mikhilraj/hachi`) and document its use in their README, documentation, and third-party / About notices.
+`hachi` is licensed under the **[Apache License, Version 2.0](LICENSE)**, accompanied by **[`NOTICE`](NOTICE)**:
+
+- **Personal & commercial use permitted** — Free to use in personal, open-source, and commercial projects.
+- **Forks & derivatives permitted with attribution** — Under Apache-2.0 §4(b), §4(c) and §4(d), each Derivative Work you distribute — a direct fork or any further downstream derivative — must carry prominent notices on the files you changed, retain in its Source form all copyright, patent, trademark, and attribution notices from the Source form of the Work, excluding those notices that do not pertain to any part of your Derivative Work (§4(c) applies to the Source form of distributed Derivative Works), and include a readable copy of the attribution notices from [`NOTICE`](NOTICE) that pertain to it, in at least one of the §4(d) places: a `NOTICE` text file distributed with the work, the Source form or documentation provided with it, or a display generated by it where such third-party notices normally appear. Notices that do not pertain to any part of your Derivative Work may be omitted; the `NOTICE` file is informational and does not modify the License.
+- **Attribution & documentation for projects built with `hachi`** — Applications, tools, and services built with or generated from `hachi` should credit `hachi` by **Rusty** (`https://github.com/mikhilraj/hachi`) and document its use in their README, documentation, and third-party / About notices.
+
+---
+
+<p align="center"><sub>hachi · Crafted by Rusty · Apache-2.0</sub></p>
