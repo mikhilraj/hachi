@@ -209,6 +209,29 @@ impl Report {
                     "message": "README.md should use GFM visuals (Mermaid diagram, Markdown table, or GitHub alert callout) to break up text."
                 }));
             }
+            let has_alert = readme.contains("> [!");
+            if h2_count >= 3 && !has_alert {
+                warnings.push(json!({
+                    "code": "readme_missing_callout",
+                    "path": "README.md",
+                    "message": "README.md should include at least one GitHub callout alert (> [!IMPORTANT] or > [!NOTE]) highlighting key invariants."
+                }));
+            }
+            let emoji_bullets = readme
+                .lines()
+                .filter(|line| {
+                    let t = line.trim_start();
+                    t.starts_with("- ")
+                        && t[2..].chars().next().is_some_and(|c| c as u32 >= 0x1F300)
+                })
+                .count();
+            if emoji_bullets >= 3 {
+                warnings.push(json!({
+                    "code": "readme_emoji_bullet_spam",
+                    "path": "README.md",
+                    "message": "Avoid emoji-spammed bullets; use bold-lead em-dash bullets ('- **Label** — detail.') and restrained geometric glyphs."
+                }));
+            }
             let mut in_fence = false;
             let mut prose_run = 0usize;
             let mut run_start = 0usize;

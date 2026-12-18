@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="_blueprints/hachi-banner.svg" alt="hachi — Multi-platform Hexagonal DDD stack, scoped MCP server, and mechanical gates" width="840">
+</p>
+
 <div align="center">
 
 # hachi
@@ -6,19 +10,23 @@
 
 Created and maintained by **Rusty**.
 
-[![Release v1.3.0](https://img.shields.io/badge/release-v1.3.0%20LTS-111827?style=flat-square)](https://github.com/mikhilraj/hachi/releases/tag/v1.3.0)
+[![Release v1.4.0](https://img.shields.io/badge/release-v1.4.0%20LTS-111827?style=flat-square)](https://github.com/mikhilraj/hachi/releases/tag/v1.4.0)
 [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square)](LICENSE)
+[![Notice Apache 2.0 §4](https://img.shields.io/badge/NOTICE-Apache%202.0%20%C2%A74-4f46e5?style=flat-square)](NOTICE)
 [![Rust >= 1.89](https://img.shields.io/badge/rust-%3E%3D%201.89-dea584?style=flat-square)](cli/Cargo.toml)
 [![16 Targets](https://img.shields.io/badge/targets-16-059669?style=flat-square)](#supported-targets)
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-7c3aed?style=flat-square)](#connect-your-coding-agent-hachi-mcp)
 
-[Why `hachi`](#why-hachi) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [MCP Setup](#connect-your-coding-agent-hachi-mcp) · [Targets](#supported-targets) · [Docs](#documentation--explorers) · [License](#license--attribution)
+[Why `hachi`](#-why-hachi) · [How It Works](#-how-it-works) · [Quick Start](#-quick-start) · [MCP Setup](#connect-your-coding-agent-hachi-mcp) · [Targets](#supported-targets) · [Docs](#documentation--explorers) · [License](#license--attribution)
 
 </div>
 
 ---
 
-## Why `hachi`?
+## ◆ Why `hachi`?
+
+> [!IMPORTANT]
+> **One versioned source of truth across 16 targets.** Consumer repos pin a stack release in `.hachi/hachi.toml`, query only active targets via `hachi mcp`, and export zero-trace OSS repositories with `hachi export`.
 
 - **Versioned architectural source of truth**: Consumer repositories pin a stack release in `.hachi/hachi.toml` (backed by a shared, read-only local cache) or vendor it via `git subtree`, keeping `config/` and `product/` cleanly separated from stack upgrades.
 - **Target-scoped MCP context**: Instead of loading every platform rule into an agent's context window, `hachi mcp` filters rules, templates, folder maps, and checklists strictly to `product/product.toml [targets] active` (plus `_cross_target`).
@@ -27,7 +35,7 @@ Created and maintained by **Rusty**.
 
 ---
 
-## How It Works
+## ◆ How It Works
 
 ```mermaid
 flowchart LR
@@ -41,7 +49,7 @@ flowchart LR
 
 ---
 
-## Quick Start
+## ◆ Quick Start
 
 ### 1. Install the `hachi` CLI
 
@@ -59,7 +67,7 @@ Inside a product repository:
 ```sh
 git init
 git commit --allow-empty -m "chore: start the app repository"
-hachi init --version v1.3.0
+hachi init --version v1.4.0
 ```
 
 `hachi init` caches the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/<version>-<hash>/stack/`, copies starter skeletons into `.hachi/config/` and `.hachi/product/`, and writes `.hachi/hachi.toml`.

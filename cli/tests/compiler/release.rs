@@ -290,6 +290,9 @@ fn oss_preview_applies_cleanly_and_repeats_without_changes() {
         "(NOTICE)",
         "```mermaid",
         "\n---\n",
+        "## ◆ Why Sample Library",
+        "> [!IMPORTANT]",
+        "Crafted by Sample Developer",
     ] {
         assert!(readme.contains(word), "{word}");
     }

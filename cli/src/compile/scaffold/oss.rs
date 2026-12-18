@@ -270,8 +270,19 @@ impl Compiler {
         } else {
             ""
         };
+        let readme_style = project
+            .get("readme")
+            .and_then(|r| r.get("style"))
+            .and_then(Toml::as_str)
+            .unwrap_or("craft");
+        let h2_prefix = if readme_style == "minimal" {
+            ""
+        } else {
+            "◆ "
+        };
         let why_anchor = format!(
-            "why-{}",
+            "{}why-{}",
+            if h2_prefix.is_empty() { "" } else { "-" },
             display
                 .to_ascii_lowercase()
                 .chars()
@@ -279,21 +290,53 @@ impl Compiler {
                 .collect::<String>()
                 .trim_matches('-')
         );
+        let how_anchor = if h2_prefix.is_empty() {
+            "#how-it-works"
+        } else {
+            "#-how-it-works"
+        };
+        let quick_anchor = if h2_prefix.is_empty() {
+            "#quick-start"
+        } else {
+            "#-quick-start"
+        };
+        let arch_anchor = if h2_prefix.is_empty() {
+            "#architecture"
+        } else {
+            "#-architecture"
+        };
+        let contrib_anchor = if h2_prefix.is_empty() {
+            "#contributing--security"
+        } else {
+            "#-contributing--security"
+        };
         let license_section = if license == "Apache-2.0" {
             format!(
-                "## License & Attribution\n\n\
-{display} is licensed under the **[Apache License, Version 2.0](LICENSE)**.\n\n\
-Forks and derivative works must retain the copyright, license, and attribution notices in **[NOTICE](NOTICE)** per Apache License 2.0 §4(b), §4(c), and §4(d).\n"
+                "## {h2_prefix}License & Attribution\n\n\
+> [!NOTE]\n\
+> **Apache License 2.0 + NOTICE** — Forks and derivative works must preserve the copyright, license, and attribution notices in **[NOTICE](NOTICE)** per Apache License 2.0 §4(b), §4(c), and §4(d).\n\n\
+{display} is licensed under the **[Apache License, Version 2.0](LICENSE)**. See **[NOTICE](NOTICE)** for full attribution terms.\n\n\
+---\n\n\
+<p align=\"center\"><sub>{display} · Crafted by {author} · Apache-2.0</sub></p>\n"
             )
         } else {
             format!(
-                "## License\n\n{display} is available under the **[{license} License](LICENSE)**.\n"
+                "## {h2_prefix}License\n\n\
+{display} is available under the **[{license} License](LICENSE)**.\n\n\
+---\n\n\
+<p align=\"center\"><sub>{display} · Crafted by {author} · {license}</sub></p>\n"
             )
         };
         let license_anchor = if license == "Apache-2.0" {
-            "#license--attribution"
-        } else {
+            if h2_prefix.is_empty() {
+                "#license--attribution"
+            } else {
+                "#-license--attribution"
+            }
+        } else if h2_prefix.is_empty() {
             "#license"
+        } else {
+            "#-license"
         };
         let readme = format!(
             "<p align=\"center\">
@@ -308,15 +351,15 @@ Forks and derivative works must retain the copyright, license, and attribution n
 
 [![Releases](https://img.shields.io/badge/release-view%20tags-111827?style=flat-square)](../../releases)
 [![License {license}](https://img.shields.io/badge/license-{badge}-2563eb?style=flat-square)](LICENSE){notice_badge}
-[![Targets](https://img.shields.io/badge/targets-{target_count}-059669?style=flat-square)](#architecture)
+[![Targets](https://img.shields.io/badge/targets-{target_count}-059669?style=flat-square)]({arch_anchor})
 
-[Why {display}](#{why_anchor}) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Contributing](#contributing) · [License]({license_anchor})
+[Why {display}](#{why_anchor}) · [How It Works]({how_anchor}) · [Quick Start]({quick_anchor}) · [Architecture]({arch_anchor}) · [Contributing]({contrib_anchor}) · [License]({license_anchor})
 
 </div>
 
 ---
 
-## Why {display}
+## {h2_prefix}Why {display}
 
 > [!IMPORTANT]
 > Every target in `{name}` shares explicit contracts, strict layer isolation, and deterministic local and CI verification.
@@ -327,15 +370,15 @@ Forks and derivative works must retain the copyright, license, and attribution n
 
 ---
 
-## How It Works
+## {h2_prefix}How It Works
 
 {mermaid_block}
 
 ---
 
-## Quick Start
+## {h2_prefix}Quick Start
 
-### Verify the Workspace
+### ▸ Verify the Workspace
 
 <details open>
 <summary><strong>Build, lint, and test every target</strong></summary>
@@ -345,14 +388,14 @@ Forks and derivative works must retain the copyright, license, and attribution n
 
 ---
 
-## Architecture
+## {h2_prefix}Architecture
 
 | Target | Modules |
 |:--|:--|
 {architecture_rows}
 ---
 
-## Contributing & Security
+## {h2_prefix}Contributing & Security
 
 - **Contributing** — See [CONTRIBUTING.md](CONTRIBUTING.md) for Conventional Commits guidelines and pull-request checks.
 - **Security** — See [SECURITY.md](SECURITY.md) for private vulnerability reporting.
