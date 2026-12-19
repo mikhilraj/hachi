@@ -1568,6 +1568,10 @@ fn unreadable_sources_are_local_findings_and_never_change_dependency_output() {
             v.as_object_mut().unwrap().remove("traced_files");
             v.as_object_mut().unwrap().remove("traced_symbols");
             v["budget"].as_object_mut().unwrap().remove("used_bytes");
+            v["budget"]
+                .as_object_mut()
+                .unwrap()
+                .remove("estimated_tokens");
         }
         assert_eq!(result, expected, "{args}");
     }

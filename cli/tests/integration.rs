@@ -4939,7 +4939,7 @@ fn tool_annotations_match_what_the_tools_can_do() {
                         "readOnlyHint": true,
                         "destructiveHint": false,
                         "idempotentHint": true,
-                        "openWorldHint": !offline && !matches!(name.as_str(), "hachi_task_pack" | "hachi_check_file" | "hachi_review_diff" | "hachi_impact" | "hachi_resolve_contract" | "hachi_inspect_artifacts" | "hachi_docs" | "hachi_finalize_product" | "hachi_scaffold" | "hachi_render_artifact" | "hachi_trace" | "hachi_audit" | "hachi_check_commits")
+                        "openWorldHint": !offline && !matches!(name.as_str(), "hachi_task_pack" | "hachi_expand_sections" | "hachi_check_file" | "hachi_review_diff" | "hachi_impact" | "hachi_resolve_contract" | "hachi_inspect_artifacts" | "hachi_docs" | "hachi_finalize_product" | "hachi_scaffold" | "hachi_render_artifact" | "hachi_trace" | "hachi_audit" | "hachi_check_commits")
                     }),
                     "{name} annotations (offline={offline})"
                 );
@@ -7341,7 +7341,7 @@ fn explicit_null_params_are_invalid_params() {
     let listed = session.request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        24
+        25
     );
     session.finish();
 }
@@ -7422,7 +7422,7 @@ fn the_session_lifecycle_is_enforced() {
     let listed = session.request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        24
+        25
     );
     session.finish();
 }
@@ -13079,7 +13079,7 @@ fn graph_review_protocol_revisions_and_strict_validation() {
                 .iter()
                 .filter(|t| t.get("outputSchema").is_some())
                 .count(),
-            if structured { 17 } else { 0 }
+            if structured { 18 } else { 0 }
         );
         let invalid = |session: &mut McpSession, name: &str, args: Value| {
             let resp = session.call(name, args.clone());
@@ -13122,7 +13122,23 @@ fn graph_review_protocol_revisions_and_strict_validation() {
                         );
                         assert!(payload.get(field).is_none());
                     }
-                    3
+                    assert_eq!(properties["code_intelligence"]["type"], "object");
+                    assert!(
+                        !output["required"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!("code_intelligence"))
+                    );
+                    4
+                } else if matches!(*name, "hachi_review_diff" | "hachi_task_pack") {
+                    assert_eq!(properties["code_intelligence"]["type"], "object");
+                    assert!(
+                        !output["required"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!("code_intelligence"))
+                    );
+                    2
                 } else {
                     1
                 };
@@ -14760,7 +14776,14 @@ fn review_diff_reads_both_git_formats_without_refreshing_the_index() {
         local["affected_targets"],
         json!(["_cross_target", "app", "rust-backend"])
     );
-    assert_eq!(local["rules"][0]["target"], "_cross_target");
+    assert!(
+        local["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["target"] == "_cross_target"),
+        "{local}"
+    );
     assert_eq!(local["compliance"].as_array().unwrap().len(), 10);
     assert_eq!(local["recommended_gates"], json!(["check", "boundaries"]));
     assert_eq!(local["findings"][0]["code"], "unowned_source");

@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 // Each path exercises the shipped registry, including the nested web and Android roots.
-const CASES: [(&str, &str, &str); 16] = [
+const CASES: [(&str, &str, &str); 19] = [
     ("_cross_target", "contracts/api/domain/src/item.rs", ""),
     (
         "rust-backend",
@@ -12,6 +12,11 @@ const CASES: [(&str, &str, &str); 16] = [
     (
         "rust-sdk",
         "sdk/crates/catalog/domain/src/item.rs",
+        "composition_root/function",
+    ),
+    (
+        "rust-runtime",
+        "runtime/crates/catalog/domain/src/item.rs",
         "composition_root/function",
     ),
     (
@@ -38,6 +43,16 @@ const CASES: [(&str, &str, &str); 16] = [
         "react-web",
         "web/apps/store/src/features/catalog/item.ts",
         "composition_root/function",
+    ),
+    (
+        "typescript-sdk",
+        "ts-sdk/src/modules/catalog/domain/models/item.ts",
+        "composition_root/function",
+    ),
+    (
+        "wasm-runtime",
+        "wasm/crates/catalog/application/src/item.rs",
+        "rust/application/function",
     ),
     (
         "graphics",
@@ -146,7 +161,9 @@ fn fixture() -> TempDir {
             );
         }
         let layer = match target {
-            "rust-backend" | "rust-sdk" | "kotlin-sdk" | "swift-sdk" => "domain",
+            "rust-backend" | "rust-sdk" | "rust-runtime" | "kotlin-sdk" | "swift-sdk"
+            | "typescript-sdk" => "domain",
+            "wasm-runtime" => "application",
             "desktop" => "commands",
             "swift-app" | "macos-app" | "watchos-app" | "wear-app" | "kotlin-app" => "presentation",
             "react-web" => "features",
@@ -246,7 +263,10 @@ fn scoped_queries_graph_and_workflows() {
             "desktop",
             "graphics",
             "python-worker",
-            "react-web"
+            "react-web",
+            "rust-runtime",
+            "typescript-sdk",
+            "wasm-runtime",
         ])
     );
     assert!(plan["next_questions"].as_array().unwrap().iter().any(|q| {

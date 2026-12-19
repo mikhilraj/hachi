@@ -415,8 +415,11 @@ impl ArchGraph {
             let layer_lc = node.layer.to_ascii_lowercase();
             let mut id_part_hits = 0usize;
             for term in terms {
-                if id_lc == *term || id_lc.replace('-', "_") == *term {
-                    score += 80;
+                if id_lc == *term
+                    || id_lc.replace('-', "_") == *term
+                    || (id_lc.len() > 4 && id_lc.strip_suffix('s') == Some(term.as_str()))
+                {
+                    score += 160;
                     why.push(format!("exact_id:{term}"));
                 } else if id_parts.iter().any(|p| p == term || p.strip_suffix('s') == Some(term.as_str())) {
                     id_part_hits += 1;
@@ -429,9 +432,11 @@ impl ArchGraph {
                     score += 36;
                     why.push(format!("layer:{term}"));
                 } else if node.search.contains(term) {
-                    let pts = if node.category.contains(term) || id_lc.contains(term) {
+                    let pts = if (term.len() >= 3 && (node.category.contains(term) || id_lc.contains(term)))
+                        || node.category == *term
+                    {
                         26
-                    } else if node.path.contains(term) {
+                    } else if term.len() >= 3 && node.path.contains(term) {
                         18
                     } else {
                         5
