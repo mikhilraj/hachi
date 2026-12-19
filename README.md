@@ -10,7 +10,7 @@
 
 Created and maintained by **Rusty**.
 
-[![Release v1.4.5](https://img.shields.io/badge/release-v1.4.5%20LTS-111827?style=flat-square)](https://github.com/mikhilraj/hachi/releases/tag/v1.4.5)
+[![Release v1.4.6](https://img.shields.io/badge/release-v1.4.6%20LTS-111827?style=flat-square)](https://github.com/mikhilraj/hachi/releases/tag/v1.4.6)
 [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square)](LICENSE)
 [![Notice Apache 2.0 §4](https://img.shields.io/badge/NOTICE-Apache%202.0%20%C2%A74-4f46e5?style=flat-square)](NOTICE)
 [![Rust >= 1.89](https://img.shields.io/badge/rust-%3E%3D%201.89-dea584?style=flat-square)](cli/Cargo.toml)
@@ -90,7 +90,7 @@ Inside a product repository:
 ```sh
 git init
 git commit --allow-empty -m "chore: start the app repository"
-hachi init --version v1.4.5
+hachi init --version v1.4.6
 ```
 
 `hachi init` caches the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/<version>-<hash>/stack/`, copies starter skeletons into `.hachi/config/` and `.hachi/product/`, and writes `.hachi/hachi.toml`.

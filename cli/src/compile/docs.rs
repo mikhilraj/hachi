@@ -233,6 +233,9 @@ impl Compiler {
                 self.plan.scope =
                     json!({"kind":"artifact","path":paths.first(),"target":args.get("target")});
             }
+            let mut mod_summaries: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+            let mut pending_mod_bullets: Vec<(String, usize, String, String, String, String)> =
+                vec![];
             for path in paths {
                 let ownership = graph.ownership(&path, true).unwrap_or_default();
                 let owner = if !target.is_empty() {
@@ -263,6 +266,12 @@ impl Compiler {
                     }
                     Err(e) => return Err(e),
                 };
+                let masked = (lang == "rust")
+                    .then(|| symbols::mask(&text, "rust").ok())
+                    .flatten();
+                let rust_ctx = (lang == "rust").then(|| {
+                    RustFileContext::build(&declarations, masked.as_deref().unwrap_or(&text))
+                });
                 let mut output = String::new();
                 let mut edits = vec![];
                 let mut offset = 0;
@@ -282,7 +291,9 @@ impl Compiler {
                     if !kind.is_empty() && symbol.kind != kind {
                         continue;
                     }
-                    if symbol.kind != "file" && is_exempt_test_symbol(&path, lang, &text, &symbol) {
+                    if symbol.kind != "file"
+                        && is_exempt_test_symbol(&path, lang, &text, masked.as_deref(), &symbol)
+                    {
                         continue;
                     }
                     let raw = &text[symbol.docs..symbol.doc_end];
@@ -313,9 +324,63 @@ impl Compiler {
                     if !doc.trim().is_empty() {
                         local.documented += 1;
                     }
+                    if lang == "rust"
+                        && !path.ends_with("/mod.rs")
+                        && path != "mod.rs"
+                        && let Some(first) = first_summary_sentence(&parsed)
+                    {
+                        mod_summaries
+                            .entry(symbol.name.clone())
+                            .or_default()
+                            .push((path.clone(), first));
+                    }
                     let mut issues = parsed.audit(&symbol, schema);
                     if symbol.kind != "file" && !raw.trim().is_empty() {
-                        issues.extend(honesty_issues(&path, &text, &symbol, raw));
+                        issues.extend(honesty_issues(
+                            &path,
+                            lang,
+                            &text,
+                            masked.as_deref(),
+                            &symbol,
+                            &parsed,
+                            raw,
+                            rust_ctx.as_ref(),
+                        ));
+                        if lang == "rust"
+                            && symbol.kind == "module"
+                            && (path.ends_with("/mod.rs") || path == "mod.rs")
+                        {
+                            let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+                            let sibling = if dir.is_empty() {
+                                format!("{}.rs", symbol.name)
+                            } else {
+                                format!("{dir}/{}.rs", symbol.name)
+                            };
+                            if let Ok(Some(sib_text)) = self.existing(&sibling) {
+                                let sib_masked = symbols::mask(&sib_text, "rust")
+                                    .unwrap_or_else(|_| sib_text.clone());
+                                let sib_decls = extract_rust_decl_names(&sib_masked);
+                                for (bullet_name, bullet_desc) in extract_mod_bullets(raw) {
+                                    if !sib_decls.contains(&bullet_name) {
+                                        issues.push((
+                                            "comment_unknown_mod_member",
+                                            format!(
+                                                "module bullet `{bullet_name}` is not declared in `{sibling}`"
+                                            ),
+                                        ));
+                                    } else {
+                                        pending_mod_bullets.push((
+                                            path.clone(),
+                                            symbol.line,
+                                            symbol.name.clone(),
+                                            sibling.clone(),
+                                            bullet_name,
+                                            bullet_desc,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
                     local.drift += issues.len();
                     for (code, detail) in &issues {
@@ -401,6 +466,44 @@ impl Compiler {
                 coverage.matched += local.matched;
                 coverage.drift += local.drift;
                 files.push(json!({"path":path,"owner_target":owner,"language":lang,"symbols":symbols,"comments":comments,"coverage":local}));
+            }
+            for (mod_path, line, mod_name, sibling, bullet_name, bullet_desc) in pending_mod_bullets
+            {
+                if let Some(entries) = mod_summaries.get(&bullet_name) {
+                    let sib_matches = entries
+                        .iter()
+                        .any(|(p, s)| p == &sibling && s == &bullet_desc);
+                    let sib_has_own = entries.iter().any(|(p, _)| p == &sibling);
+                    let copied_from = entries
+                        .iter()
+                        .find(|(p, s)| p != &sibling && s == &bullet_desc)
+                        .map(|(p, _)| p.as_str());
+                    if sib_has_own
+                        && !sib_matches
+                        && let Some(other_file) = copied_from
+                    {
+                        let detail = format!(
+                            "module bullet `{bullet_name}` copies the summary from `{other_file}` instead of `{sibling}`"
+                        );
+                        self.budget
+                            .charge(mod_path.len() + mod_name.len() + detail.len() + 100)?;
+                        coverage.drift += 1;
+                        findings.push(json!({
+                            "path": mod_path,
+                            "line": line,
+                            "symbol": mod_name,
+                            "code": "comment_mod_summary_drift",
+                            "detail": detail,
+                        }));
+                        if write || action == "audit" {
+                            self.plan.question(
+                                "comment_mod_summary_drift",
+                                &mod_path,
+                                &format!("{mod_name} (line {line}) — {detail}"),
+                            );
+                        }
+                    }
+                }
             }
         }
         let mut result = if action.is_empty() {
@@ -1568,43 +1671,184 @@ impl<'a> Comment<'a> {
     }
 }
 
-fn is_exempt_test_symbol(path: &str, lang: &str, text: &str, symbol: &Symbol) -> bool {
+struct RustFileContext {
+    types: BTreeSet<String>,
+    members: BTreeSet<String>,
+    infallible_new: bool,
+}
+
+impl RustFileContext {
+    fn build(declarations: &[Symbol], masked: &str) -> Self {
+        let mut types = BTreeSet::new();
+        let mut infallible_new = false;
+        for decl in declarations {
+            if matches!(decl.kind.as_str(), "struct" | "enum" | "trait") {
+                types.insert(decl.name.clone());
+            }
+            if matches!(decl.kind.as_str(), "function" | "method") && decl.name == "new" {
+                let (_, has_error) = signature(decl);
+                if !has_error {
+                    infallible_new = true;
+                }
+            }
+        }
+        let members = extract_rust_member_names(masked);
+        Self {
+            types,
+            members,
+            infallible_new,
+        }
+    }
+}
+
+fn extract_rust_decl_names(masked: &str) -> BTreeSet<String> {
+    static DECL_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:fn|struct|enum|trait|type|const|static|mod)\s+([A-Za-z_][A-Za-z0-9_]*)")
+            .unwrap()
+    });
+    DECL_NAME
+        .captures_iter(masked)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+        .collect()
+}
+
+fn extract_rust_member_names(masked: &str) -> BTreeSet<String> {
+    static MEMBER_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:fn|const|type|static)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+    MEMBER_NAME
+        .captures_iter(masked)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+        .collect()
+}
+
+fn extract_mod_bullets(raw: &str) -> Vec<(String, String)> {
+    static BULLET: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*-\s+`([A-Za-z_][A-Za-z0-9_]*)`:\s*(.+)$").unwrap());
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let cleaned = line.trim().trim_start_matches('*').trim_start_matches('/');
+        if let Some(c) = BULLET.captures(cleaned) {
+            out.push((c[1].to_owned(), c[2].trim().to_owned()));
+        }
+    }
+    out
+}
+
+fn first_summary_sentence(parsed: &Comment<'_>) -> Option<String> {
+    let raw = ["purpose", "description"]
+        .into_iter()
+        .map(|k| parsed.value(k))
+        .find(|v| !v.trim().is_empty())?;
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let bytes = collapsed.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'.' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) {
+            return Some(collapsed[..=i].to_owned());
+        }
+    }
+    Some(collapsed)
+}
+
+fn rust_item_body(masked: &str, start: usize) -> &str {
+    let tail = &masked[start.min(masked.len())..];
+    let mut depth = 0usize;
+    let mut opened = false;
+    for (idx, b) in tail.bytes().enumerate() {
+        match b {
+            b';' if !opened => return &tail[..=idx],
+            b'{' => {
+                depth += 1;
+                opened = true;
+            }
+            b'}' if opened => {
+                depth -= 1;
+                if depth == 0 {
+                    return &tail[..=idx];
+                }
+            }
+            _ => {}
+        }
+    }
+    tail
+}
+
+fn has_rust_test_attr(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("#[test]")
+        || t.starts_with("#[test(")
+        || t.starts_with("#[cfg(test)]")
+        || t.contains("cfg(all(test,")
+        || t.contains("cfg(any(test,")
+        || (t.starts_with("#[") && (t.contains("::test]") || t.contains("::test(")))
+}
+
+fn is_exempt_test_symbol(
+    path: &str,
+    lang: &str,
+    text: &str,
+    masked: Option<&str>,
+    symbol: &Symbol,
+) -> bool {
     if lang == "rust" {
         if path.starts_with("tests/") || path.contains("/tests/") {
             return true;
         }
-        let before = &text[..symbol.start.min(text.len())];
-        let attrs = before
-            .lines()
-            .rev()
-            .take_while(|l| {
-                let t = l.trim();
-                t.is_empty() || t.starts_with('#') || t.starts_with("//")
-            })
-            .collect::<Vec<_>>();
-        if attrs.iter().any(|l| {
+        let src = masked.unwrap_or(text);
+        let start = symbol.start.min(src.len());
+        // `symbols::scan` sets `symbol.start` at the first leading attribute
+        // (`#[cfg(test)]`, `#[test]`, etc.), so inspect both the leading
+        // attribute lines starting at `symbol.start` and any attributes right
+        // before `symbol.start` (e.g., when a doc comment sits between an
+        // attribute and the declaration).
+        let leading_attrs = src[start..].lines().take_while(|l| {
             let t = l.trim();
-            t.starts_with("#[test]")
-                || t.starts_with("#[cfg(test)]")
-                || (t.starts_with("#[") && t.contains("::test]"))
-        }) {
+            t.is_empty() || t.starts_with('#')
+        });
+        if leading_attrs.into_iter().any(has_rust_test_attr) {
             return true;
         }
-        if let Some(cfg_pos) = before.rfind("#[cfg(test)]") {
+        let before = &src[..start];
+        let preceding_attrs = before.lines().rev().take_while(|l| {
+            let t = l.trim();
+            t.is_empty() || t.starts_with('#')
+        });
+        if preceding_attrs.into_iter().any(has_rust_test_attr) {
+            return true;
+        }
+        // Check every enclosing `#[cfg(test)]` block in `before` using the
+        // literal-and-comment-masked source so braces inside strings/comments
+        // cannot break nesting, and stop on `;` before `{` so `#[cfg(test)]
+        // use ...;` or `mod tests;` never leaks into following production code.
+        for (cfg_pos, _) in before.match_indices("#[cfg(test)]") {
             let tail = &before[cfg_pos..];
             let mut depth = 0i32;
             let mut opened = false;
+            let mut closed = false;
             for b in tail.bytes() {
                 match b {
+                    b';' if !opened => {
+                        closed = true;
+                        break;
+                    }
                     b'{' => {
                         depth += 1;
                         opened = true;
                     }
-                    b'}' => depth -= 1,
+                    b'}' if opened => {
+                        depth -= 1;
+                        if depth == 0 {
+                            closed = true;
+                            break;
+                        }
+                    }
                     _ => {}
                 }
             }
-            if opened && depth > 0 {
+            if opened && !closed && depth > 0 {
                 return true;
             }
         }
@@ -1619,11 +1863,92 @@ fn is_exempt_test_symbol(path: &str, lang: &str, text: &str, symbol: &Symbol) ->
     false
 }
 
+fn section_text(parsed: &Comment<'_>, raw: &str, key: &str) -> String {
+    let val = parsed.value(key);
+    if !val.trim().is_empty() {
+        return val.to_owned();
+    }
+    let needle = format!("{key}:");
+    let mut collecting = false;
+    let mut buf = Vec::new();
+    for line in raw.lines() {
+        let cleaned = line
+            .trim()
+            .trim_start_matches("/**")
+            .trim_start_matches("/*")
+            .trim_end_matches("*/")
+            .trim_start_matches('*')
+            .trim_start_matches('/')
+            .trim();
+        if cleaned.is_empty() {
+            if collecting {
+                break;
+            }
+            continue;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        if !collecting {
+            if let Some(rest) = lower.strip_prefix(&needle) {
+                collecting = true;
+                let orig_rest = cleaned[needle.len()..].trim();
+                if !orig_rest.is_empty() {
+                    buf.push(orig_rest);
+                }
+                let _ = rest;
+            }
+        } else if let Some((head, _)) = cleaned.split_once(':')
+            && !head.is_empty()
+            && head.len() < 40
+            && head.chars().next().is_some_and(char::is_uppercase)
+            && head
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '/' | '-' | '&'))
+        {
+            break;
+        } else {
+            buf.push(cleaned);
+        }
+    }
+    buf.join(" ")
+}
+
+fn contains_positive_error_claim(section_lower: &str) -> bool {
+    for needle in ["returns an error", "returns err("] {
+        let mut search_from = 0;
+        while let Some(rel) = section_lower[search_from..].find(needle) {
+            let pos = search_from + rel;
+            let clause_start = section_lower[..pos]
+                .rfind(['.', ';'])
+                .map_or(0, |i| i + 1)
+                .max(pos.saturating_sub(48));
+            let prefix = &section_lower[clause_start..pos];
+            let negated = prefix.contains("not ")
+                || prefix.contains("never ")
+                || prefix.contains("no ")
+                || prefix.contains("cannot ")
+                || prefix.contains("can't ")
+                || prefix.contains("doesn't ")
+                || prefix.contains("none")
+                || prefix.contains("infallible");
+            if !negated {
+                return true;
+            }
+            search_from = pos + needle.len();
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn honesty_issues(
     path: &str,
+    lang: &str,
     text: &str,
+    masked: Option<&str>,
     symbol: &Symbol,
+    parsed: &Comment<'_>,
     raw: &str,
+    rust_ctx: Option<&RustFileContext>,
 ) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let lower = raw.to_ascii_lowercase();
@@ -1631,6 +1956,12 @@ fn honesty_issues(
         out.push((
             "comment_doubled_word",
             "comment contains a doubled word ('the the')".into(),
+        ));
+    }
+    if lower.contains("not applicable is returned") {
+        out.push((
+            "comment_not_applicable_none",
+            "comment says 'Not applicable is returned' where 'None is returned' is intended".into(),
         ));
     }
     if raw
@@ -1642,16 +1973,21 @@ fn honesty_issues(
             "parameter description swallowed a return type ('->')".into(),
         ));
     }
-    let claims_pure = lower.contains("no observable side effect")
-        || lower.contains("performs no i/o")
-        || lower.contains("is pure.");
-    if claims_pure {
+    let body = if lang == "rust" {
+        let src = masked.unwrap_or(text);
+        rust_item_body(src, symbol.start)
+    } else {
         let end = (symbol.start + 1200).min(text.len());
         let mut snippet_end = end;
         while !text.is_char_boundary(snippet_end) && snippet_end > symbol.start {
             snippet_end -= 1;
         }
-        let body = &text[symbol.start.min(text.len())..snippet_end];
+        &text[symbol.start.min(text.len())..snippet_end]
+    };
+    let claims_pure = lower.contains("no observable side effect")
+        || lower.contains("performs no i/o")
+        || lower.contains("is pure.");
+    if claims_pure {
         let does_io = path.contains("/infrastructure/")
             && [
                 "std::fs::",
@@ -1680,6 +2016,106 @@ fn honesty_issues(
                 "comment_false_purity",
                 "comment claims pure / no I/O, but function performs I/O, process, env, or clock access".into(),
             ));
+        }
+    }
+    if lang == "rust" && callable(symbol) {
+        let tx = section_text(parsed, raw, "transaction management").to_ascii_lowercase();
+        let tx_handling = section_text(parsed, raw, "transaction handling").to_ascii_lowercase();
+        let claims_readonly_tx = [tx.as_str(), tx_handling.as_str()].iter().any(|v| {
+            v.contains("only reads the log and changes nothing")
+                || v.contains("only reads") && v.contains("changes nothing")
+        });
+        if claims_readonly_tx
+            && [
+                ".append(",
+                ".rewrite(",
+                ".write_all(",
+                ".truncate(",
+                "fs::write(",
+                "fs::rename(",
+                "fs::remove_",
+            ]
+            .iter()
+            .any(|needle| body.contains(needle))
+        {
+            out.push((
+                "comment_false_purity",
+                "comment claims read-only / changes nothing, but method performs writes or mutations"
+                    .into(),
+            ));
+        }
+
+        if let Some(ret) = symbol.return_type.as_deref() {
+            let returns_borrow = ret.contains('&') || ret.contains("<'");
+            if returns_borrow {
+                let lifetimes = section_text(parsed, raw, "lifetimes").to_ascii_lowercase();
+                if lifetimes.contains("nothing borrowed is returned") {
+                    out.push((
+                        "comment_false_lifetime",
+                        format!(
+                            "Lifetimes claims nothing borrowed is returned, but return type `{ret}` borrows data"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let (_, has_error) = signature(symbol);
+        let returns_result_alias = symbol
+            .return_type
+            .as_deref()
+            .is_some_and(|r| r.contains("Result<") || r.ends_with("Result"));
+        if !has_error && !returns_result_alias {
+            for key in ["input validation", "error handling", "errors"] {
+                let section_lower = section_text(parsed, raw, key).to_ascii_lowercase();
+                if !section_lower.is_empty() && contains_positive_error_claim(&section_lower) {
+                    out.push((
+                        "comment_false_infallible_error",
+                        format!(
+                            "function `{}` is infallible, but `{key}` claims it returns an error",
+                            symbol.name
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    if lang == "rust"
+        && let Some(ctx) = rust_ctx
+    {
+        if matches!(symbol.kind.as_str(), "struct" | "enum" | "trait") && ctx.infallible_new {
+            let iv = section_text(parsed, raw, "input validation").to_ascii_lowercase();
+            let target_ref = format!("`{}::new`", symbol.name.to_ascii_lowercase());
+            if iv.contains(&target_ref) && contains_positive_error_claim(&iv) {
+                out.push((
+                    "comment_false_infallible_error",
+                    format!(
+                        "Input Validation claims `{}::new` returns an error, but `new` is infallible",
+                        symbol.name
+                    ),
+                ));
+            }
+        }
+        static MEMBER_REF: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"`([A-Z][A-Za-z0-9_]*)::([a-z_][a-z0-9_]*)`").unwrap());
+        const STANDARD_TRAIT_METHODS: &[&str] = &[
+            "default", "clone", "fmt", "eq", "cmp", "from", "into", "try_from", "as_ref", "drop",
+        ];
+        for cap in MEMBER_REF.captures_iter(raw) {
+            let ty = &cap[1];
+            let meth = &cap[2];
+            if ctx.types.contains(ty)
+                && !ctx.members.contains(meth)
+                && !STANDARD_TRAIT_METHODS.contains(&meth)
+            {
+                out.push((
+                    "comment_unknown_member_ref",
+                    format!(
+                        "comment references `{ty}::{meth}`, which is not declared in this file"
+                    ),
+                ));
+            }
         }
     }
     out
@@ -2239,5 +2675,178 @@ mod tests {
             assert_eq!(s.return_type.as_deref(), Some("void"));
             assert!(Comment::read(raw, "c", None, &s).audit(&s, None).is_empty());
         }
+    }
+
+    #[test]
+    fn cfg_test_module_and_braces_in_strings_are_exempted_accurately() {
+        let src = r##"#[cfg(test)]
+use std::io;
+
+pub fn prod_before() {}
+
+#[cfg(test)]
+mod tests {
+    fn first_test() {
+        let brace = "}";
+        let raw_brace = r#"}"#;
+        let _ = (brace, raw_brace);
+    }
+
+    #[test]
+    fn second_test() {}
+}
+
+pub fn prod_after() {}
+"##;
+        let masked = symbols::mask(src, "rust").unwrap();
+        let syms = symbols::scan(src, "rust").unwrap();
+        let by_name = |name: &str| syms.iter().find(|s| s.name == name).unwrap();
+        assert!(!is_exempt_test_symbol(
+            "src/lib.rs",
+            "rust",
+            src,
+            Some(&masked),
+            by_name("prod_before")
+        ));
+        assert!(is_exempt_test_symbol(
+            "src/lib.rs",
+            "rust",
+            src,
+            Some(&masked),
+            by_name("tests")
+        ));
+        assert!(is_exempt_test_symbol(
+            "src/lib.rs",
+            "rust",
+            src,
+            Some(&masked),
+            by_name("first_test")
+        ));
+        assert!(is_exempt_test_symbol(
+            "src/lib.rs",
+            "rust",
+            src,
+            Some(&masked),
+            by_name("second_test")
+        ));
+        assert!(!is_exempt_test_symbol(
+            "src/lib.rs",
+            "rust",
+            src,
+            Some(&masked),
+            by_name("prod_after")
+        ));
+    }
+
+    #[test]
+    fn honesty_checks_catch_lifetime_infallible_member_and_readonly_drift() {
+        let src = r#"/*
+Purpose: Policy service.
+Input Validation: Values are checked when built: `PolicyService::new` returns an error for invalid input.
+Domain Coordination: Delegates to `PolicyService::evaluate` and `PolicyService::admit`.
+*/
+pub struct PolicyService;
+
+impl PolicyService {
+    /*
+    Purpose: Builds the service.
+    Input Validation: Returns an error when invalid.
+    */
+    pub fn new() -> Self { Self }
+
+    /*
+    Purpose: Locks state.
+    Lifetimes: The anonymous lifetime '_ only marks a parameter; nothing borrowed is returned.
+    */
+    fn lock(&self) -> MutexGuard<'_, u32> { todo!() }
+
+    /*
+    Purpose: Reads state.
+    Transaction Management: Not applicable: read_only only reads the log and changes nothing.
+    Error Handling: Not applicable is returned when read_only finds nothing.
+    */
+    pub fn read_only(&self) -> Option<u32> { None }
+
+    /*
+    Purpose: Appends state.
+    Transaction Management: Not applicable: write_log only reads the log and changes nothing.
+    */
+    pub fn write_log(&self) { self.repo.append(1); }
+
+    /*
+    Purpose: Formats the service.
+    Error Handling: Returns an error if writing to the formatter fails.
+    Lifetimes: The anonymous lifetime '_ only marks a parameter; nothing borrowed is returned.
+    */
+    pub fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let _ = f; Ok(()) }
+
+    /*
+    Purpose: Safe helper.
+    Error Handling: `PolicyService::admit` has no failure path that returns an error.
+    */
+    pub fn admit(&self) {}
+}
+"#;
+        let masked = symbols::mask(src, "rust").unwrap();
+        let syms = symbols::scan(src, "rust").unwrap();
+        let ctx = RustFileContext::build(&syms, &masked);
+        let run = |name: &str| {
+            let s = syms.iter().find(|s| s.name == name).unwrap();
+            let raw = &src[s.docs..s.doc_end];
+            let parsed = Comment::read(raw, "rust", None, s);
+            honesty_issues(
+                "src/policy.rs",
+                "rust",
+                src,
+                Some(&masked),
+                s,
+                &parsed,
+                raw,
+                Some(&ctx),
+            )
+        };
+
+        let struct_codes: Vec<_> = run("PolicyService").into_iter().map(|(c, _)| c).collect();
+        assert!(
+            struct_codes.contains(&"comment_false_infallible_error"),
+            "{struct_codes:?}"
+        );
+        assert!(
+            struct_codes.contains(&"comment_unknown_member_ref"),
+            "{struct_codes:?}"
+        );
+
+        let new_codes: Vec<_> = run("new").into_iter().map(|(c, _)| c).collect();
+        assert!(
+            new_codes.contains(&"comment_false_infallible_error"),
+            "{new_codes:?}"
+        );
+
+        let lock_codes: Vec<_> = run("lock").into_iter().map(|(c, _)| c).collect();
+        assert!(
+            lock_codes.contains(&"comment_false_lifetime"),
+            "{lock_codes:?}"
+        );
+
+        // read_only must NOT be flagged as mutating even though write_log right below calls .append(),
+        // but MUST be flagged for "Not applicable is returned".
+        let read_codes: Vec<_> = run("read_only").into_iter().map(|(c, _)| c).collect();
+        assert!(
+            read_codes.contains(&"comment_not_applicable_none"),
+            "{read_codes:?}"
+        );
+        assert!(
+            !read_codes.contains(&"comment_false_purity"),
+            "{read_codes:?}"
+        );
+
+        let write_codes: Vec<_> = run("write_log").into_iter().map(|(c, _)| c).collect();
+        assert!(
+            write_codes.contains(&"comment_false_purity"),
+            "{write_codes:?}"
+        );
+
+        assert!(run("fmt").is_empty(), "{:?}", run("fmt"));
+        assert!(run("admit").is_empty(), "{:?}", run("admit"));
     }
 }
