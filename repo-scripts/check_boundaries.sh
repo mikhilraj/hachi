@@ -11485,6 +11485,84 @@ if [ -f "wasm/worker/tsconfig.worker.json" ] && is_tracked "wasm/worker/tsconfig
   fi
 fi
 
+# ------------------------------------ cpp-backend / cpp-sdk / cpp-runtime (S-75..S-77) ----
+# Strict 4-layer Hexagonal DDD #include edges, Drogon confinement, and cpp-runtime portability.
+CPP_TARGET_FILES=()
+for cpp_root in cpp-backend cpp-sdk cpp-runtime; do
+  if [ -d "$cpp_root" ]; then
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      if is_tracked "$f"; then
+        CPP_TARGET_FILES+=("$f")
+      fi
+    done < <(find "$cpp_root" -type f \( -name '*.hpp' -o -name '*.hh' -o -name '*.h' -o -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' \) ! -path '*/build/*' ! -path '*/out/*' | sort)
+  fi
+done
+if [ "${#CPP_TARGET_FILES[@]}" -gt 0 ]; then
+  awk '
+    function cpp_layer(p) {
+      if (p ~ /^cpp-(backend|sdk|runtime)\/modules\/shared\/[^\/]+\/(domain|application|infrastructure|presentation|api)\//) {
+        s = p
+        sub(/^cpp-(backend|sdk|runtime)\/modules\/shared\/[^\/]+\//, "", s)
+        sub(/\/.*$/, "", s)
+        return s
+      }
+      if (p ~ /^cpp-(backend|sdk|runtime)\/modules\/[^\/]+\/(domain|application|infrastructure|presentation|api)\//) {
+        s = p
+        sub(/^cpp-(backend|sdk|runtime)\/modules\/[^\/]+\//, "", s)
+        sub(/\/.*$/, "", s)
+        return s
+      }
+      return ""
+    }
+    function target_layer_from_inc(inc) {
+      if (inc ~ /(^|\/)(domain)\//) return "domain"
+      if (inc ~ /(^|\/)(application)\//) return "application"
+      if (inc ~ /(^|\/)(infrastructure)\//) return "infrastructure"
+      if (inc ~ /(^|\/)(presentation)\//) return "presentation"
+      if (inc ~ /(^|\/)(api)\//) return "api"
+      return ""
+    }
+    function check_cpp_edge(file, ln, sl, dl, inc) {
+      if (sl == "" || dl == "") return
+      if (sl == "domain" && (dl == "application" || dl == "infrastructure" || dl == "presentation" || dl == "api"))
+        print file ":" ln ": forbidden S-75/S-76/S-77 C++ layer edge " sl " -> " dl " via \047" inc "\047"
+      else if (sl == "application" && (dl == "infrastructure" || dl == "presentation" || dl == "api"))
+        print file ":" ln ": forbidden S-75/S-76/S-77 C++ layer edge " sl " -> " dl " via \047" inc "\047"
+      else if (sl == "infrastructure" && (dl == "presentation" || dl == "api"))
+        print file ":" ln ": forbidden S-75/S-76/S-77 C++ layer edge " sl " -> " dl " via \047" inc "\047"
+      else if ((sl == "presentation" || sl == "api") && (dl == "domain" || dl == "infrastructure"))
+        print file ":" ln ": forbidden S-75/S-76/S-77 C++ layer edge " sl " -> " dl " via \047" inc "\047"
+    }
+    {
+      f = FILENAME
+      sl = cpp_layer(f)
+      if ($0 ~ /^[ \t]*#[ \t]*include[ \t]*[<"][^>"]+[>"]/) {
+        inc = $0
+        sub(/^[ \t]*#[ \t]*include[ \t]*[<"]/, "", inc)
+        sub(/[>"].*$/, "", inc)
+        # Drogon / Trantor confined strictly to presentation/infrastructure (never domain/application, S-75)
+        if ((sl == "domain" || sl == "application") && inc ~ /^(drogon|trantor)\//) {
+          print f ":" FNR ": Drogon/Trantor header \047" inc "\047 forbidden in " sl " layer (S-75)"
+        }
+        # cpp-runtime domain/application portability ban (S-77)
+        if (f ~ /^cpp-runtime\// && (sl == "domain" || sl == "application") && inc ~ /^(boost\/asio|sys\/socket\.h|unistd\.h|windows\.h|winsock2\.h|pthread\.h)/) {
+          print f ":" FNR ": host OS/runtime header \047" inc "\047 forbidden in portable cpp-runtime " sl " layer (S-77)"
+        }
+        # Check relative or workspace layer includes (kernel/ headers outside modules/*/domain are exempt)
+        if (inc !~ /\/kernel\// && inc !~ /^kernel\//) {
+          dl = target_layer_from_inc(inc)
+          check_cpp_edge(f, FNR, sl, dl, inc)
+        }
+      }
+    }
+  ' "${CPP_TARGET_FILES[@]}" > "$TMP/cpp_edges"
+  while IFS= read -r msg; do
+    [ -n "$msg" ] || continue
+    violation "$msg"
+  done < "$TMP/cpp_edges"
+fi
+
 # --------------------------------------------------------------- verdict ----
 if [ "$VIOLATIONS" -gt 0 ]; then
   printf 'check-boundaries: %d violation(s)\n' "$VIOLATIONS"

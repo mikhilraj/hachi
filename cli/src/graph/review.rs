@@ -491,6 +491,7 @@ impl<'a> Review<'a> {
                             | "c"
                             | "h"
                             | "cpp"
+                            | "hpp"
                             | "go"
                     )
                 )
@@ -641,7 +642,9 @@ impl<'a> Review<'a> {
                 "swift-sdk" | "swift-app" | "macos-app" | "watchos-app" => {
                     &["swiftlint", "swift test"]
                 }
-                "c-lib" => &["cmake --build build", "ctest --test-dir build"],
+                "c-lib" | "cpp-backend" | "cpp-sdk" | "cpp-runtime" => {
+                    &["cmake --build build", "ctest --test-dir build"]
+                }
                 _ => &[],
             };
             for command in commands {

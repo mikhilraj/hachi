@@ -196,6 +196,7 @@ fn module_base(prefix: &str, module: &ModuleSummary, project: Option<&str>) -> O
         "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" | "desktop" => {
             format!("{prefix}/crates/{}", module.name)
         }
+        "cpp-backend" | "cpp-sdk" | "cpp-runtime" => format!("{prefix}/modules/{}", module.name),
         "typescript-sdk" => format!("{prefix}/src/modules/{}", module.name),
         "python-worker" => format!("{prefix}/{0}/src/{0}", module.name),
         "graphics" if prefix != "android/graphics" && !prefix.contains("/build-logic/") => {

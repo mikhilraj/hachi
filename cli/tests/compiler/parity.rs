@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 // Each path exercises the shipped registry, including the nested web and Android roots.
-const CASES: [(&str, &str, &str); 19] = [
+const CASES: [(&str, &str, &str); 22] = [
     ("_cross_target", "contracts/api/domain/src/item.rs", ""),
     (
         "rust-backend",
@@ -94,6 +94,21 @@ const CASES: [(&str, &str, &str); 19] = [
         "android/wear/feature/catalog/src/main/kotlin/org/example/Item.kt",
         "composition_root/class",
     ),
+    (
+        "cpp-backend",
+        "cpp-backend/modules/catalog/domain/src/item.cpp",
+        "composition_root/function",
+    ),
+    (
+        "cpp-sdk",
+        "cpp-sdk/modules/catalog/domain/src/item.cpp",
+        "composition_root/function",
+    ),
+    (
+        "cpp-runtime",
+        "cpp-runtime/modules/catalog/domain/src/item.cpp",
+        "composition_root/function",
+    ),
 ];
 
 fn source(path: &str) -> (&'static str, &'static str) {
@@ -162,7 +177,7 @@ fn fixture() -> TempDir {
         }
         let layer = match target {
             "rust-backend" | "rust-sdk" | "rust-runtime" | "kotlin-sdk" | "swift-sdk"
-            | "typescript-sdk" => "domain",
+            | "typescript-sdk" | "cpp-backend" | "cpp-sdk" | "cpp-runtime" => "domain",
             "wasm-runtime" => "application",
             "desktop" => "commands",
             "swift-app" | "macos-app" | "watchos-app" | "wear-app" | "kotlin-app" => "presentation",
@@ -267,6 +282,9 @@ fn scoped_queries_graph_and_workflows() {
             "rust-runtime",
             "typescript-sdk",
             "wasm-runtime",
+            "cpp-backend",
+            "cpp-sdk",
+            "cpp-runtime",
         ])
     );
     assert!(plan["next_questions"].as_array().unwrap().iter().any(|q| {

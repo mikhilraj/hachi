@@ -980,6 +980,9 @@ impl Builder {
                     "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" => {
                         format!("{prefix}/crates/{}", module.name)
                     }
+                    "cpp-backend" | "cpp-sdk" | "cpp-runtime" => {
+                        format!("{prefix}/modules/{}", module.name)
+                    }
                     "typescript-sdk" => format!("{prefix}/src/modules/{}", module.name),
                     "kotlin-app" if prefix != "android/feature" => continue,
                     _ => format!("{prefix}/{}", module.name),

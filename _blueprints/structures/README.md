@@ -39,8 +39,11 @@ python3 stack/scripts/make_explorer.py
 | [`rust-runtime`](rust-runtime.md) | 93 | 18 | 22 | 16 | 36 | 1 |
 | [`typescript-sdk`](typescript-sdk.md) | 99 | 19 | 22 | 17 | 40 | 1 |
 | [`wasm-runtime`](wasm-runtime.md) | 75 | 19 | 20 | 12 | 23 | 1 |
+| [`cpp-backend`](cpp-backend.md) | 105 | 18 | 22 | 20 | 44 | 1 |
+| [`cpp-sdk`](cpp-sdk.md) | 99 | 19 | 22 | 17 | 40 | 1 |
+| [`cpp-runtime`](cpp-runtime.md) | 93 | 18 | 22 | 16 | 36 | 1 |
 
-**4876 files across the 19 generated target folders.**
+**5173 files across the 22 generated target folders.**
 
 ## Planned repository layout
 

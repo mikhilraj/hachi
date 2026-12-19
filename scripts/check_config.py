@@ -4108,9 +4108,9 @@ def check_manifest(ctx):
                     % (label, exports, layers)
                 )
 
-        # Strict non-skipping 4-layer Hexagonal DDD for Rust DDD targets (S-65, S-70, S-72):
+        # Strict non-skipping 4-layer Hexagonal DDD for presentation-layered DDD targets (S-65, S-70, S-72, S-75, S-77):
         # unused outer layers may be omitted only in dependency order; never skip a middle layer.
-        if target in ("rust-backend", "rust-sdk", "rust-runtime", "wasm-runtime"):
+        if target in ("rust-backend", "rust-sdk", "rust-runtime", "wasm-runtime", "cpp-backend", "cpp-runtime"):
             layer_set = {v for v in layers if isinstance(v, str)}
             if not layer_set:
                 result.failures.append(
@@ -4127,7 +4127,7 @@ def check_manifest(ctx):
                     "%s: layers %r includes 'presentation' without 'application' (S-65)"
                     % (label, layers)
                 )
-        elif target in ("kotlin-sdk", "swift-sdk", "typescript-sdk"):
+        elif target in ("kotlin-sdk", "swift-sdk", "typescript-sdk", "cpp-sdk"):
             layer_set = {v for v in layers if isinstance(v, str)}
             if not layer_set:
                 result.failures.append(
@@ -5649,7 +5649,7 @@ DECLARATIONS_ALLOW_FILE = "scripts/declarations_allow.toml"
 # source (template, contract structure, product data or allow list) made it pass.
 DECLARATIONS_SHOW_ACCEPTED = False
 
-DECLARATIONS_LANGS = ("rust", "kotlin", "swift", "typescript", "c", "python")
+DECLARATIONS_LANGS = ("rust", "kotlin", "swift", "typescript", "c", "cpp", "python")
 # The one target whose `presentation/` templates are the UniFFI surface the host SDKs generate
 # their records, objects, enums and errors from (uniffi-contract.toml, D40).
 DECLARATIONS_UNIFFI_PRODUCER = "rust-sdk"
@@ -5707,6 +5707,13 @@ DECLARATIONS_PRIMITIVES = {
         "bool char double float int int8_t int16_t int32_t int64_t long short size_t ssize_t "
         "uint8_t uint16_t uint32_t uint64_t unsigned void".split()
     ),
+    "cpp": frozenset(
+        "bool char double float int int8_t int16_t int32_t int64_t long short size_t ssize_t "
+        "uint8_t uint16_t uint32_t uint64_t unsigned void auto string string_view vector span "
+        "optional expected unexpected unique_ptr shared_ptr weak_ptr variant tuple pair map "
+        "unordered_map set unordered_set array mutex atomic chrono duration time_point Task "
+        "HttpRequestPtr HttpResponsePtr HttpResponse DbClientPtr Error".split()
+    ),
     "python": frozenset(
         "Any AnyStr Awaitable Callable ClassVar Coroutine Dict ExceptionGroup Final FrozenSet Generic "
         "Iterable Iterator List Literal Mapping MutableMapping MutableSequence NamedTuple "
@@ -5722,6 +5729,7 @@ DECLARATIONS_FENCE_LANGS = {
     "swift": "swift",
     "ts": "typescript", "tsx": "typescript", "typescript": "typescript", "javascript": "typescript", "js": "typescript", "jsx": "typescript",
     "c": "c", "h": "c",
+    "cpp": "cpp", "cc": "cpp", "cxx": "cpp", "hpp": "cpp", "hh": "cpp", "c++": "cpp",
     "py": "python", "python": "python",
 }
 DECLARATIONS_LANG_MARKERS = {
@@ -5754,10 +5762,15 @@ DECLARATIONS_LANG_MARKERS = {
         (r"#include\s*[<\"]", 5), (r"\btypedef\b", 3), (r"\bstatic\s+(?:inline\s+)?\w+", 1),
         (r"\bstruct\s+\w+\s*\{", 1), (r"\bvoid\s+\w+\s*\(", 2),
     ],
+    "cpp": [
+        (r"\bnamespace\s+\w+", 4), (r"\bstd::\w+", 4), (r"\btemplate\s*<", 4),
+        (r"\bco_await\b|\bco_return\b", 4), (r"\bconstexpr\b|\bnoexcept\b", 3),
+        (r"#pragma\s+once\b", 4), (r"\bclass\s+[A-Z]\w*", 2),
+    ],
 }
 DECLARATIONS_QUOTES = {
     "rust": ('"',), "swift": ('"',), "kotlin": ('"',),
-    "typescript": ('"', "'", "`"), "c": ('"', "'"), "python": ('"', "'"),
+    "typescript": ('"', "'", "`"), "c": ('"', "'"), "cpp": ('"', "'"), "python": ('"', "'"),
 }
 DECLARATIONS_MANIFEST_SUFFIXES = (
     ".toml", ".yaml", ".yml", ".json", ".xml", ".plist", ".pbxproj", ".xcodeproj",
@@ -8974,8 +8987,10 @@ def _decl_parse(code, lang, *, file="", python=None, source=None):
         patterns.append(
             r"\b(?:pub(?:\([^)]*\))?\s+)?(?P<kind>struct|enum|trait|union|type)\s+(?P<name>[A-Z]\w*)"
         )
-    elif lang == "c":
-        patterns.append(r"\b(?P<kind>struct|enum|union)\s+(?P<name>[A-Z]\w*)")
+    elif lang in ("c", "cpp"):
+        patterns.append(r"\b(?P<kind>struct|class|enum(?:\s+class)?|union)\s+(?P<name>[A-Z]\w*)")
+        if lang == "cpp":
+            patterns.append(r"\busing\s+(?P<name>[A-Z]\w*)\s*=")
     elif lang == "python":
         # Retain the lexical fallback for incomplete snippets.
         patterns.append(r"\b(?P<kind>class)\s+(?P<name>" + _DECL_TYPE_NAME + ")")
@@ -12133,11 +12148,11 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
             if context == "call" and (position in method_names or skip_call(position)):
                 continue
             add(name, position, context)
-    elif lang == "c":
-        for match in re.finditer(r"\b(?:struct|enum|union)\s+([A-Za-z_]\w*)", cleaned):
+    elif lang in ("c", "cpp"):
+        for match in re.finditer(r"\b(?:struct|class|enum(?:\s+class)?|union)\s+([A-Za-z_]\w*)", cleaned):
             if _decl_type_ok(match.group(1), lang, extra=("FILE",)):
                 add(match.group(1), match.start(1), "tag")
-        for match in re.finditer(r"\b([A-Z]\w*)\s+\**\w+\s*[;=,)\[]", cleaned):
+        for match in re.finditer(r"\b([A-Z]\w*)\s+[*&]*\w+\s*[;=,)\[]", cleaned):
             add(match.group(1), match.start(1), "decl")
         for match in re.finditer(r"(?<!\.)\b([A-Z]\w*)\s*\(", cleaned):
             if not skip_call(match.start(1)):
