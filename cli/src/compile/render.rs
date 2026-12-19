@@ -265,7 +265,11 @@ fn substitute_in(
         let key = capture.get(1).or_else(|| capture.get(2)).unwrap().as_str();
         output.push_str(&input[pos..slot.start()]);
         pos = slot.end();
-        if language == "kotlin" && input[..slot.start()].ends_with('$') {
+        // C and C++ share the C scanner. A braced Boolean is an initializer.
+        // Double braces still opt in to explicit substitution.
+        if (language == "kotlin" && input[..slot.start()].ends_with('$'))
+            || (language == "c" && capture.get(2).is_some() && matches!(key, "true" | "false"))
+        {
             output.push_str(slot.as_str());
             continue;
         }
@@ -1734,6 +1738,26 @@ impl Compiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_boolean_initializers_are_not_template_questions() {
+        let values = json!({"project": "books", "false": "explicit"});
+        for path in ["item.hpp", "item.cpp", "item.h", "item.c"] {
+            let mut missing = BTreeSet::new();
+            let rendered = substitute_in(
+                "{project} bool enabled{true}, archived{false}; {{false}} {module}",
+                symbols::language(path).unwrap(),
+                values.as_object().unwrap(),
+                &mut missing,
+            )
+            .unwrap();
+            assert_eq!(
+                rendered,
+                "books bool enabled{true}, archived{false}; explicit {module}"
+            );
+            assert_eq!(missing, BTreeSet::from(["module".into()]));
+        }
+    }
 
     #[test]
     fn rust_checks_respect_declarations_and_trait_dispatch_exemptions() {
