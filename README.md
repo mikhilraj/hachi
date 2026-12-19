@@ -14,7 +14,7 @@ Created and maintained by **Rusty**.
 [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square)](LICENSE)
 [![Notice Apache 2.0 §4](https://img.shields.io/badge/NOTICE-Apache%202.0%20%C2%A74-4f46e5?style=flat-square)](NOTICE)
 [![Rust >= 1.89](https://img.shields.io/badge/rust-%3E%3D%201.89-dea584?style=flat-square)](cli/Cargo.toml)
-[![16 Targets](https://img.shields.io/badge/targets-16-059669?style=flat-square)](#supported-targets)
+[![19 Targets](https://img.shields.io/badge/targets-19-059669?style=flat-square)](#supported-targets)
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-7c3aed?style=flat-square)](#connect-your-coding-agent-hachi-mcp)
 
 [Why `hachi`](#-why-hachi) · [How It Works](#-how-it-works) · [Quick Start](#-quick-start) · [MCP Setup](#connect-your-coding-agent-hachi-mcp) · [Targets](#supported-targets) · [Docs](#documentation--explorers) · [License](#license--attribution)
@@ -26,7 +26,7 @@ Created and maintained by **Rusty**.
 ## ◆ Why `hachi`?
 
 > [!IMPORTANT]
-> **One versioned source of truth across 16 targets.** Consumer repos pin a stack release in `.hachi/hachi.toml`, query only active targets via `hachi mcp`, enforce four deterministic gates, and export zero-trace OSS repositories with `hachi export`.
+> **One versioned source of truth across 19 targets.** Consumer repos pin a stack release in `.hachi/hachi.toml`, query only active targets via `hachi mcp`, enforce architecture and contract gates, and export zero-trace OSS repositories with `hachi export`.
 
 - **Versioned architectural source of truth** — Consumer repositories pin a stack release in `.hachi/hachi.toml` (backed by a shared, read-only local cache) or vendor it via `git subtree`, keeping `config/` and `product/` cleanly separated from stack upgrades.
 - **Target-scoped MCP context** — Instead of loading every platform rule into an agent's context window, `hachi mcp` filters rules, templates, folder maps, and checklists strictly to `product/product.toml [targets] active` (plus `_cross_target`).
@@ -42,9 +42,9 @@ Created and maintained by **Rusty**.
 
 ```mermaid
 flowchart LR
-    S["hachi Release<br/>(16 Targets incl. _cross_target)"] --> C["Shared Cache<br/>(~/.cache/hachi)"]
+    S["hachi Release<br/>(19 Targets incl. _cross_target)"] --> C["Shared Cache<br/>(~/.cache/hachi)"]
     C --> P["Consumer Repo<br/>(.hachi/hachi.toml + product.toml)"]
-    P --> M["hachi mcp<br/>(24 Scoped Tools)"]
+    P --> M["hachi mcp<br/>(25 Scoped Tools)"]
     M --> A["Coding Agents<br/>(Claude · Codex · Cursor · DSH · agy)"]
     A --> G["4 Mechanical Gates<br/>(check · boundaries · module-files · rename)"]
     G --> E["hachi export<br/>(Zero-Trace OSS + Hygiene)"]
@@ -192,9 +192,9 @@ args = ["mcp"]
 </details>
 
 <details>
-<summary><strong>MCP tools &amp; protocol details (24 tools)</strong></summary>
+<summary><strong>MCP tools &amp; protocol details (25 tools)</strong></summary>
 
-`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 24 tools.
+`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 25 tools.
 
 | Tool | Read-Only | Purpose |
 |---|---|---|
@@ -205,10 +205,11 @@ args = ["mcp"]
 | `hachi_get_template` | Yes | Reads code-structure and comment-structure templates |
 | `hachi_get_compliance_checklist` | Yes | Reads compliance prompt checklists for active targets |
 | `hachi_task_pack` | Yes | Ranks rules, templates, checks, and contracts for a task |
+| `hachi_expand_sections` | Yes | Expands selected rule sections from a task pack using their section IDs and optional snapshot |
 | `hachi_check_file` | Yes | Checks ownership, layer, and applicable guidance for an existing or proposed relative path |
 | `hachi_review_diff` | Yes | Reviews staged, unstaged, and untracked files or compares `base_ref...HEAD` |
 | `hachi_impact` | Yes | Traces declared and advisory dependencies from paths, a contract, a rule, or a target |
-| `hachi_run_gates` | No | Runs `todo`, `check`, `boundaries`, `module-files`, or `rename-check` against `repo_path` |
+| `hachi_run_gates` | No | Runs `todo`, `check`, `boundaries`, `module-files`, `rename-check`, `contracts-verify`, or `contracts-drift` against `repo_path` |
 | `hachi_workflow_start` | Stateful | Opens a repository, target, module, artifact or diff workflow in memory |
 | `hachi_workflow_step` | Stateful | Inspects live evidence, accepts answers, verifies obligations, refreshes a stale session or reports status |
 | `hachi_resolve_contract` | Yes | Resolves canonical ownership, producers/consumers, missing bindings, and conflicts across product contracts |
@@ -268,7 +269,11 @@ Discover four prompts with `prompts/list` and fetch one with `prompts/get`. Each
 
 ### Graph results and resources
 
-The four graph tools take an absolute `repo_dir` and use a local stack or an already cached pin. Graph and workflow results default to 16,384 bytes. `budget.used_bytes` counts the exact UTF-8 JSON bytes including any guidance. Set `max_bytes` from 1,024 to 65,536 and check `budget.truncated` for omissions. File and diff reviews also flag truncation when selection limits omit guidance. They return up to 24 rules and 10 checks, with up to 8 shared rules when product targets are present. File reviews can also return up to 10 templates.
+A task pack separates required rules from optional results. Check `mandatory_context_complete` and `unresolved_mandatory` before relying on it. Optional results may be truncated even when every required rule fits. Pass the returned section IDs and snapshot to `hachi_expand_sections` to read the full text. A complete pack still requires the listed gates.
+
+Repositories with an existing Trakr index can receive local symbol and impact evidence. Set `HACHI_TRAKR=0` to disable it. Trakr currently omits the indexed commit, so clean worktrees get at most medium confidence. Changes in the working tree lower confidence. Architecture decisions always come from the pinned stack.
+
+The graph tools take an absolute `repo_dir` and use a local stack or an already cached pin. Graph and workflow results default to 16,384 bytes. `budget.used_bytes` counts the exact UTF-8 JSON bytes including any guidance. Set `max_bytes` from 1,024 to 65,536 and check `budget.truncated` for omissions. File and diff reviews also flag truncation when selection limits omit guidance. They return up to 24 rules and 10 checks, with up to 8 shared rules when product targets are present. File reviews can also return up to 10 templates.
 
 Diff reviews include source layout findings and suggested target checks in `recommended_commands`. The server never executes those suggestions. Documentation schemas include `section_min_words`, `date_format` and an example when a date is required. Stack-upgrade audits can compare cached release tags offline when no local directory or Git ref resolves.
 
@@ -306,7 +311,7 @@ The **1.x LTS** series keeps the 1.x MCP workflow contract and consumer TOML
 schemas backward compatible. Changes to `hachi.agent/v1` are additive. The 1.0.x track
 receives security, correctness and compatibility fixes.
 
-All **16 stack scopes** support queries, graph tools, workflows, artifact previews, documentation,
+All **19 stack scopes** support queries, graph tools, workflows, artifact previews, documentation,
 audit, trace and approved plan application. Scaffolding ranges from Cargo and Gradle wiring
 to source-only generation. Some targets need product templates for rendering. See the
 [capability matrix](STACK.md#target-capability-matrix) and [LTS policy](STACK.md#1x-long-term-support).
@@ -316,6 +321,9 @@ to source-only generation. Some targets need product templates for rendering. Se
 | **Arbiter** | [`_cross_target`](_cross_target/) | `contracts/` | Cross-target registry, wire/error/C-ABI/UniFFI contracts, naming, security, observability, comments |
 | **Backend &amp; Workers** | [`rust-backend`](rust-backend/) | `backend/` | Axum 4-layer DDD server (`domain`, `application`, `infrastructure`, `presentation`), shared capabilities, `xtask` |
 | | [`python-worker`](python-worker/) | `workers/` | Backend-owned Python media worker behind the internal worker contract |
+| **Runtime &amp; SDK** | [`rust-runtime`](rust-runtime/) | `runtime/` | Native Rust runtime and portable domain and application crates |
+| | [`wasm-runtime`](wasm-runtime/) | `wasm/` | Rust WebAssembly exports and isolated TypeScript Worker |
+| | [`typescript-sdk`](typescript-sdk/) | `ts-sdk/` | Standalone SDK with an optional versioned WebAssembly dependency |
 | **Native Core, C &amp; Graphics** | [`rust-sdk`](rust-sdk/) | `sdk/` | On-device Rust core library, UniFFI + C ABI + `wasm-bindgen` exports, SQLite/HTTP/crypto, `xtask` |
 | | [`c-lib`](c-lib/) | `c/` | Standalone C header (`#include`), C/C++ ABI layout verification suites, and host examples |
 | | [`graphics`](graphics/) | `graphics/`, `android/graphics/` | Heavy-graphics native runtime, shaders, and Android JNI graphics bridge |
@@ -372,11 +380,18 @@ See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for t
 <details>
 <summary><strong>CLI Command Reference &amp; CI Caching</strong></summary>
 
+Both `check` and `todo` run all 19 configuration checks and allow ten minutes by default. Binding queries and other gates default to two minutes. Set `HACHI_GATE_TIMEOUT_SECS` to override either timeout.
+
 | Command | Purpose |
 |---|---|
 | `hachi init [--version <tag>] [--repo <url>] [--force]` | Pin stack release in `.hachi/hachi.toml` and copy starter `config/` + `product/` templates |
 | `hachi fetch [--print-sha256 \| --print-root]` | Cache and verify the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/` |
 | `hachi check [--todo \| --all \| --binds <target>]` | Run all 19 `check_config.py` checks, guided onboarding todo list, or target bindings report |
+| `hachi expand --ids <ids>` | Read selected sections returned in a task pack |
+| `hachi contracts sync --strict-pin --write-lock` | Verify pinned bundles from `.hachi/contracts.toml`, populate `.contracts-cache/` and write the consumer lock. Downgrades require explicit permission. |
+| `hachi contracts verify --strict-pin` | Verify lock parity, artifact identities, upstream dependencies and compatibility |
+| `hachi contracts check-drift --strict-pin` | Verify generated files against the pinned bundles |
+| `hachi contracts check-compat` and `check-fixtures` | Compare release surfaces and verify consumer conformance receipts |
 | `hachi check-commits [--guidelines] [--message <MSG>] [--base <REF>] [--count <N>] [--format json\|text]` | Print the guidelines or validate a proposed message or local history. Violations exit with code 1. |
 | `hachi boundaries` | Run `check_boundaries.sh` across tracked workspace files |
 | `hachi module-files` | Run `check_module_files.sh` (L-148 module-file rule) |
@@ -433,17 +448,18 @@ When working inside a clone of this repository:
 
 ```sh
 # 1. Run all 19 stack, template, cross-reference, mirror, and declaration checks
-PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_config.py --stack-root . --app-root examples/library
+python3 -B scripts/check_config.py --stack-root . --app-root examples/library --all
 
 # 2. Run the boundary-checker self-test suite and module-file check
 HACHI_STACK_ROOT=. bash repo-scripts/check_boundaries.sh --self-test
 bash repo-scripts/check_module_files.sh
+(cd scripts && python3 -B -m unittest tests.test_declaration_lexer.RepositoryScriptTests)
 
 # 3. Run the hachi CLI & scoped MCP server unit/integration test suite
 cargo test --manifest-path cli/Cargo.toml
 ```
 
-For testing uncommitted local stack changes against a consumer repository without creating a tag, set `HACHI_LOCAL_PATH=/path/to/hachi` (see [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md)).
+The boundary self-test builds temporary consumer repositories. The plain boundary check expects a consumer's root layout. Run it in an application or SDK repository with `HACHI_LOCAL_PATH=/path/to/hachi hachi boundaries --offline` to test local stack changes without a tag (see [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md)).
 
 </details>
 

@@ -913,8 +913,7 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
     run_git(&app_repo, &["add", "-A"]);
 
     // Spawn the real `hachi mcp` stdio server using HACHI_LOCAL_PATH -> real stack root.
-    // `check_config.py` over the whole live stack can outlast the default 120 s gate timeout on
-    // a busy machine; this test is about results, not timeouts.
+    // Allow extra time for two full configuration scans on busy CI hosts.
     let mut child = Command::new(hachi_bin())
         .arg("mcp")
         .env("HACHI_LOCAL_PATH", &stack_root)
@@ -11637,11 +11636,15 @@ fn task_pack_protocol_validation_and_cache_across_stdio_workers() {
         assert_eq!(first["budget"]["used_bytes"], tool_text(&cold).len());
         let cold_rules = first["rules"].as_array().unwrap();
         assert!(
-            cold_rules.iter().any(|r| r["target"] == "_cross_target" && r["precedence"] == 0),
+            cold_rules
+                .iter()
+                .any(|r| r["target"] == "_cross_target" && r["precedence"] == 0),
             "{first}"
         );
         assert!(
-            cold_rules.iter().any(|r| r["target"] == "rust-backend" && r["precedence"] == 1),
+            cold_rules
+                .iter()
+                .any(|r| r["target"] == "rust-backend" && r["precedence"] == 1),
             "{first}"
         );
         let warm = session.call("hachi_task_pack", args.clone());

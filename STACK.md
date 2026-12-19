@@ -1,8 +1,8 @@
 # The reusable stack
 
-Stack version 1.0.0 LTS. It covers the fifteen platform folders, the `_cross_target` rules they
+The 1.x stack covers eighteen platform folders, the `_cross_target` rules they
 share, the checker, the standalone `hachi` CLI and scoped MCP server (S-67), the reusable agent
-skill, the bootstrap templates and one checked example. An app pins a release in
+skill, the bootstrap templates and checked examples. An app pins a release in
 `.code-generation-config/hachi.toml` backed by a shared read-only local cache (or, in legacy mode,
 vendors this folder as a pinned `git subtree`; see "Distribution"), writes its own `config/` and
 `product/`, and edits nothing here.
@@ -13,7 +13,7 @@ The 1.0.x maintenance track receives security, correctness and compatibility fix
 capabilities belong in compatible minor releases. A breaking change requires a new major
 version and migration notes. Pin a specific release and test upgrades against your product.
 
-- **MCP.** The 22 tools and four prompts keep their names, arguments and effects. The
+- **MCP.** The original 22 tools and four prompts keep their names, arguments and effects. The
   `hachi.agent/v1` workflow envelope is additive only. Existing fields keep their types and
   meanings. Clients should ignore unknown response fields and send only advertised arguments.
   Calls without `guide` or a workflow token retain their unguided response. Each MCP connection
@@ -21,7 +21,7 @@ version and migration notes. Pin a specific release and test upgrades against yo
   recently used token (LRU). Start a new workflow after eviction or reconnection. Refresh a
   retained token when its snapshot or contract becomes stale.
 - **Negotiation.** All tools return text on `2024-11-05` and `2025-03-26`. On `2025-06-18` and
-  `2025-11-25`, the four graph tools, nine compiler tools and two workflow tools also advertise
+  `2025-11-25`, the five graph tools, compiler tools and two workflow tools also advertise
   `outputSchema` and return matching `structuredContent` on success. The six original queries
   and gate runner remain text-only. Progress requires a string or integer `_meta.progressToken`.
   Form-capable clients on the newer revisions can use the elicitation schema. Other clients,
@@ -45,6 +45,9 @@ root wins, including the extension inside the web workspace.
 | `_cross_target` | Yes | Yes | Yes | Contracts crate | — | Generic | Yes | Yes | Yes |
 | `rust-backend` | Yes | Yes | Yes | Cargo | Yes | Rust | Yes | Yes | Yes |
 | `rust-sdk` | Yes | Yes | Yes | Cargo | Yes | Rust | Yes | Yes | Yes |
+| `rust-runtime` | Yes | Yes | Yes | Cargo | Yes | Rust | Yes | Yes | Yes |
+| `typescript-sdk` | Yes | Yes | Yes | Layer sources and barrels | Yes | TypeScript | Yes | Yes | Yes |
+| `wasm-runtime` | Yes | Yes | Yes | Cargo | Yes | Rust, TypeScript | Yes | Yes | Yes |
 | `kotlin-sdk` | Yes | Yes | Yes | Gradle | Yes | Kotlin | Yes | Yes | Yes |
 | `kotlin-app` | Yes | Yes | Yes | Gradle | Yes | Kotlin | Yes | Yes | Yes |
 | `c-lib` | Yes | Yes | Yes | — | Overlay | C/C++ | Yes | Yes | Yes |
@@ -84,6 +87,9 @@ One line per folder under `stack/`:
 - `_cross_target/` — the arbiter: rules two or more targets must agree on, the target registry,
   the contract and folder-structure rules, and the comment structures.
 - `rust-backend/` — the axum server: rules, templates and folder structures for `backend/`.
+- `rust-runtime/` — native runtime under `runtime/` with portable inner layers.
+- `typescript-sdk/` — independent package under `ts-sdk/` with public API barrels.
+- `wasm-runtime/` — WebAssembly crates and Web Worker host under `wasm/`.
 - `rust-sdk/` — the on-device core library: rules, templates and folder structures for `sdk/`.
 - `kotlin-sdk/` — the Android library around the core: rules for `android/sdk/`.
 - `kotlin-app/` — the Jetpack Compose app: rules for `android/app/`, `android/feature/`,

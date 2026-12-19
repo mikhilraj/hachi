@@ -512,7 +512,14 @@ pub fn run_check_config(
         args_display.push(target_id.to_string());
     }
 
-    let timeout = timeout_from_env(ENV_GATE_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS);
+    // Both check and todo run all 19 checks, including target declarations.
+    // Only the binding query returns before the full scan.
+    let default_secs = if binds.is_some() {
+        DEFAULT_TIMEOUT_SECS
+    } else {
+        600
+    };
+    let timeout = timeout_from_env(ENV_GATE_TIMEOUT_SECS, default_secs);
     let output = run_scoped_command(&mut cmd, timeout, MAX_OUTPUT_BYTES, |e| {
         HachiError::io(&script.shown, e)
     })?;
@@ -740,7 +747,7 @@ pub fn run_named_gate(resolved: &ResolvedStack, gate: &str, offline: bool) -> Re
             let report = crate::contracts_artifact::verify_contracts(
                 &resolved.repo_root,
                 offline,
-                false,
+                true,
                 None,
                 false,
             )?;
@@ -752,7 +759,7 @@ pub fn run_named_gate(resolved: &ResolvedStack, gate: &str, offline: bool) -> Re
                 passed: report.ok,
                 stack_version: resolved.version.clone(),
                 stack_root: resolved.stack_root.display().to_string(),
-                command: "hachi contracts verify".into(),
+                command: "hachi contracts verify --strict-pin".into(),
                 stdout,
                 stderr: String::new(),
                 stdout_truncated: false,
@@ -763,7 +770,7 @@ pub fn run_named_gate(resolved: &ResolvedStack, gate: &str, offline: bool) -> Re
         }
         "contracts-drift" => {
             let report =
-                crate::contracts_artifact::check_drift(&resolved.repo_root, offline, false)?;
+                crate::contracts_artifact::check_drift(&resolved.repo_root, offline, true)?;
             let stdout = serde_json::to_string_pretty(&report)
                 .map_err(|e| HachiError::InvalidManifest(e.to_string()))?;
             Ok(GateOutput {
@@ -772,7 +779,7 @@ pub fn run_named_gate(resolved: &ResolvedStack, gate: &str, offline: bool) -> Re
                 passed: report.ok,
                 stack_version: resolved.version.clone(),
                 stack_root: resolved.stack_root.display().to_string(),
-                command: "hachi contracts check-drift".into(),
+                command: "hachi contracts check-drift --strict-pin".into(),
                 stdout,
                 stderr: String::new(),
                 stdout_truncated: false,
