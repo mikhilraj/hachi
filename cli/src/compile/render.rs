@@ -1640,6 +1640,33 @@ fn body_slots(text: &str, language: &str, mode: &str) -> Result<String> {
     Ok(result)
 }
 
+// The C scanner also handles C++. An ellipsis can declare a catch-all
+// handler or a parameter pack, or expand a pack after its pattern.
+fn cpp_ellipsis(code: &str, start: usize) -> bool {
+    let before = code[..start].trim_end();
+    let after = code[start + 3..].trim_start();
+    fn ident(c: char) -> bool {
+        c == '_' || c.is_alphanumeric()
+    }
+    fn word(s: &str) -> &str {
+        s.rsplit(|c| !ident(c)).next().unwrap_or_default()
+    }
+    if let Some(prefix) = before.strip_suffix('(') {
+        return after.starts_with(')') && word(prefix.trim_end()) == "catch";
+    }
+    match word(before) {
+        "sizeof" => after.starts_with('('),
+        "return" | "co_return" | "throw" | "co_yield" | "case" => false,
+        _ => {
+            let declaration = after.starts_with(ident)
+                && (before.ends_with(ident) || before.ends_with(['&', '*', '>']));
+            let expansion = after.starts_with([',', ')', ']', '}', '>'])
+                && (before.ends_with(ident) || before.ends_with([')', ']', '}']));
+            declaration || expansion
+        }
+    }
+}
+
 // Give each omitted expression its own substitution, without treating prose or
 // string literals containing ellipses as code.
 fn expression_slots(text: &str, language: &str) -> Result<String> {
@@ -1653,7 +1680,7 @@ fn expression_slots(text: &str, language: &str) -> Result<String> {
         let after = text[start + 3..].trim_start();
         let no_rhs = after.is_empty() || after.starts_with([',', ')', ']', '}', ';']);
         match language {
-            "c" => !symbols::c_variadic(&masked, start),
+            "c" => !symbols::c_variadic(&masked, start) && !cpp_ellipsis(&masked, start),
             "typescript" => no_rhs,
             "swift" => {
                 let before = text[..start].trim_end();
@@ -1844,6 +1871,36 @@ mod tests {
         let mapped = expression_slots("({expression_1}, ...)", "rust").unwrap();
         assert_eq!(substitute(&mapped, values, &mut missing).unwrap(), "(1, 2)");
         assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn cpp_ellipses_keep_native_syntax_and_reserve_explicit_answers() {
+        let source = r#"template <typename... Args>
+void send(Args&&... args) {
+    try { log(sizeof...(Args), std::forward<Args>(args)...); }
+    catch /* any */ ( ... ) { record({{expression_1}}, ...); }
+    catch_all(...);
+    return ...;
+}"#;
+        for path in ["gateway.hpp", "gateway.cpp"] {
+            let lang = symbols::language(path).unwrap();
+            let mapped = expression_slots(source, lang).unwrap();
+            assert_eq!(
+                mapped,
+                source
+                    .replace(", ...);", ", {expression_2});")
+                    .replace("catch_all(...)", "catch_all({expression_3})")
+                    .replace("return ...;", "return {expression_4};")
+            );
+        }
+        assert_eq!(
+            expression_slots("try { run(); } catch (...) { recover(); }", "c").unwrap(),
+            "try { run(); } catch (...) { recover(); }"
+        );
+        assert_eq!(
+            expression_slots("catch(...)", "kotlin").unwrap(),
+            "catch({expression_1})"
+        );
     }
 
     #[test]
