@@ -137,11 +137,13 @@ fn marked(item: &toml_edit::Item, text: &str) -> bool {
 fn module_layer(target: &str, layer: &str) -> bool {
     match target {
         "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" | "cpp-backend"
-        | "cpp-runtime" | "c-backend" | "c-runtime" => matches!(
-            layer,
-            "domain" | "application" | "infrastructure" | "presentation"
-        ),
-        "kotlin-sdk" | "swift-sdk" | "typescript-sdk" | "cpp-sdk" | "c-sdk" => {
+        | "cpp-runtime" | "c-backend" | "c-runtime" | "goose-backend" | "goose-runtime" => {
+            matches!(
+                layer,
+                "domain" | "application" | "infrastructure" | "presentation"
+            )
+        }
+        "kotlin-sdk" | "swift-sdk" | "typescript-sdk" | "cpp-sdk" | "c-sdk" | "goose-sdk" => {
             matches!(layer, "domain" | "application" | "infrastructure" | "api")
         }
         "kotlin-app" => layer == "presentation",
@@ -403,15 +405,29 @@ pub struct ComplianceFilter<'a> {
     pub query: Option<&'a str>,
 }
 
-/// The running size of what one tool call gathers, refused once it passes
-/// `MAX_QUERY_RESPONSE_BYTES`.
+/// Cap on internal graph indexing across all active targets of a repository.
+/// Tool responses remain bounded by `MAX_QUERY_RESPONSE_BYTES` and `graph::MAX_BYTES`.
+pub(crate) const MAX_GRAPH_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The running size of what one tool call gathers, refused once it passes its limit.
 struct ResponseBudget {
     used: u64,
+    limit: u64,
 }
 
 impl ResponseBudget {
     fn new() -> Self {
-        Self { used: 0 }
+        Self {
+            used: 0,
+            limit: MAX_QUERY_RESPONSE_BYTES,
+        }
+    }
+
+    fn for_graph() -> Self {
+        Self {
+            used: 0,
+            limit: MAX_GRAPH_INDEX_BYTES,
+        }
     }
 
     /// Count `bytes` more toward the result.
@@ -419,9 +435,10 @@ impl ResponseBudget {
         self.used = self
             .used
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
-        if self.used > MAX_QUERY_RESPONSE_BYTES {
+        if self.used > self.limit {
             return Err(HachiError::InvalidArgument(format!(
-                "the result would exceed the {MAX_QUERY_RESPONSE_BYTES}-byte limit for one tool call; narrow the request"
+                "the result would exceed the {}-byte limit for one tool call; narrow the request",
+                self.limit
             )));
         }
         Ok(())
@@ -4942,6 +4959,7 @@ mod tests {
         }
         let mut spent = ResponseBudget {
             used: MAX_QUERY_RESPONSE_BYTES,
+            limit: MAX_QUERY_RESPONSE_BYTES,
         };
         let mut skipped = SkippedRules::default();
         assert!(
@@ -4959,7 +4977,8 @@ mod tests {
             Warnings::new()
                 .push(
                     &mut ResponseBudget {
-                        used: MAX_QUERY_RESPONSE_BYTES
+                        used: MAX_QUERY_RESPONSE_BYTES,
+                        limit: MAX_QUERY_RESPONSE_BYTES,
                     },
                     "error".into()
                 )

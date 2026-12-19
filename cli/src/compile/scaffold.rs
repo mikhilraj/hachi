@@ -1854,6 +1854,7 @@ impl Compiler {
             }
             "cpp-backend" | "cpp-sdk" | "cpp-runtime" => "cpp/modules/_template",
             "c-backend" | "c-sdk" | "c-runtime" => "c/modules/_template",
+            "goose-backend" | "goose-sdk" | "goose-runtime" => "goose/modules/_template",
             "typescript-sdk" => "typescript/modules/_template",
             // Desktop's [paths].folder describes a fixed shell layout, not a
             // parameterized Cargo module that this generator can register.

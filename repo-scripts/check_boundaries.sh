@@ -11691,6 +11691,131 @@ if [ "${#C_TARGET_FILES[@]}" -gt 0 ]; then
   done < "$TMP/c_edges"
 fi
 
+# ------------------------------------ goose-backend / goose-sdk / goose-runtime (S-81..S-83) ----
+# Strict 4-layer Hexagonal DDD import edges, extern fn & *.build FFI confinement, cross-module
+# isolation, kernel isolation, and goose-runtime portable core enforcement.
+GOOSE_TARGET_FILES=()
+for g_root in goose-backend goose-sdk goose-runtime; do
+  if [ -d "$g_root" ]; then
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      if is_tracked "$f"; then
+        GOOSE_TARGET_FILES+=("$f")
+      fi
+    done < <(find "$g_root" -type f \( -name '*.goose' -o -name '*.build' \) ! -path '*/build/*' ! -path '*/out/*' | sort)
+  fi
+done
+if [ "${#GOOSE_TARGET_FILES[@]}" -gt 0 ]; then
+  awk '
+    function g_target(p) {
+      if (p ~ /^goose-backend\//) return "goose-backend"
+      if (p ~ /^goose-sdk\//) return "goose-sdk"
+      if (p ~ /^goose-runtime\//) return "goose-runtime"
+      return ""
+    }
+    function g_layer(p) {
+      if (p ~ /^goose-sdk\/kernel\//) return "kernel"
+      if (p ~ /^goose-(backend|sdk|runtime)\/modules\/shared\/[^\/]+\/(domain|application|infrastructure|presentation|api)\//) {
+        s = p
+        sub(/^goose-(backend|sdk|runtime)\/modules\/shared\/[^\/]+\//, "", s)
+        sub(/\/.*$/, "", s)
+        return s
+      }
+      if (p ~ /^goose-(backend|sdk|runtime)\/modules\/[^\/]+\/(domain|application|infrastructure|presentation|api)\//) {
+        s = p
+        sub(/^goose-(backend|sdk|runtime)\/modules\/[^\/]+\//, "", s)
+        sub(/\/.*$/, "", s)
+        return s
+      }
+      return ""
+    }
+    function g_module(p) {
+      if (p ~ /^goose-(backend|sdk|runtime)\/modules\/shared\//) return "shared"
+      if (p ~ /^goose-(backend|sdk|runtime)\/modules\/[^\/]+\//) {
+        s = p
+        sub(/^goose-(backend|sdk|runtime)\/modules\//, "", s)
+        sub(/\/.*$/, "", s)
+        return s
+      }
+      return ""
+    }
+    function imp_module(imp) {
+      if (imp ~ /(^|\/|\.)modules(\/|\.)shared(\/|\.)/) return "shared"
+      if (imp ~ /(^|\/|\.)modules(\/|\.)[^\/.]+(\/|\.)/) {
+        s = imp
+        sub(/^.*modules[\/.]/, "", s)
+        sub(/[\/.].*$/, "", s)
+        return s
+      }
+      return ""
+    }
+    function target_layer_from_imp(imp) {
+      if (imp ~ /(^|\/|\.)domain(\/|\.|$)/) return "domain"
+      if (imp ~ /(^|\/|\.)application(\/|\.|$)/) return "application"
+      if (imp ~ /(^|\/|\.)infrastructure(\/|\.|$)/) return "infrastructure"
+      if (imp ~ /(^|\/|\.)presentation(\/|\.|$)/) return "presentation"
+      if (imp ~ /(^|\/|\.)api(\/|\.|$)/) return "api"
+      return ""
+    }
+    function check_g_edge(file, ln, sl, dl, imp) {
+      if (sl == "" || dl == "") return
+      if (sl == "domain" && (dl == "application" || dl == "infrastructure" || dl == "presentation" || dl == "api"))
+        print file ":" ln ": forbidden S-81/S-82/S-83 Goose layer edge " sl " -> " dl " via \047" imp "\047"
+      else if (sl == "application" && (dl == "infrastructure" || dl == "presentation" || dl == "api"))
+        print file ":" ln ": forbidden S-81/S-82/S-83 Goose layer edge " sl " -> " dl " via \047" imp "\047"
+      else if (sl == "infrastructure" && (dl == "presentation" || dl == "api"))
+        print file ":" ln ": forbidden S-81/S-82/S-83 Goose layer edge " sl " -> " dl " via \047" imp "\047"
+      else if ((sl == "presentation" || sl == "api") && (dl == "domain" || dl == "infrastructure"))
+        print file ":" ln ": forbidden S-81/S-82/S-83 Goose layer edge " sl " -> " dl " via \047" imp "\047"
+    }
+    FNR == 1 {
+      f = FILENAME
+      tgt = g_target(f)
+      sl = g_layer(f)
+      sm = g_module(f)
+      # Ban *.build C-interop sidecar files in pure Goose layers
+      if (f ~ /\.build$/) {
+        if (sl == "domain" || sl == "application" || sl == "kernel" || sl == "api" || (tgt == "goose-runtime" && sl == "presentation")) {
+          print f ":1: C-interop .build sidecar forbidden in pure Goose " tgt " " sl " layer (S-81..S-83)"
+        }
+      }
+    }
+    {
+      if (f ~ /\.build$/) next
+      # Ban extern fn FFI declarations in pure Goose layers
+      if ($0 ~ /^[ \t]*(pub[ \t]+)?extern[ \t]+fn[ \t]/) {
+        if (sl == "domain" || sl == "application" || sl == "kernel" || sl == "api" || (tgt == "goose-runtime" && sl == "presentation")) {
+          print f ":" FNR ": extern fn FFI declaration forbidden in pure Goose " tgt " " sl " layer (S-81..S-83)"
+        }
+      }
+      # Parse Goose import statements: import a.b; import a.b from "..."; or import "path";
+      if ($0 ~ /^[ \t]*import[ \t]+/) {
+        imp = $0
+        sub(/^[ \t]*import[ \t]+/, "", imp)
+        sub(/[ \t]+(from|as)[ \t]+.*$/, "", imp)
+        sub(/[ \t]*;.*$/, "", imp)
+        gsub(/"/, "", imp)
+        gsub(/[ \t]+$/, "", imp)
+        if (sl == "kernel" && imp ~ /(^|\/|\.)modules(\/|\.)/) {
+          print f ":" FNR ": goose-sdk/kernel must not import module \047" imp "\047 (S-82)"
+        }
+        dm = imp_module(imp)
+        if (sm != "" && sm != "shared" && dm != "" && dm != "shared" && sm != dm) {
+          print f ":" FNR ": forbidden cross-module Goose import " sm " -> " dm " via \047" imp "\047 (S-81..S-83)"
+        }
+        if (sl != "kernel" && imp !~ /(^|\/|\.)kernel(\/|\.|$)/) {
+          dl = target_layer_from_imp(imp)
+          check_g_edge(f, FNR, sl, dl, imp)
+        }
+      }
+    }
+  ' "${GOOSE_TARGET_FILES[@]}" > "$TMP/goose_edges"
+  while IFS= read -r msg; do
+    [ -n "$msg" ] || continue
+    violation "$msg"
+  done < "$TMP/goose_edges"
+fi
+
 # --------------------------------------------------------------- verdict ----
 if [ "$VIOLATIONS" -gt 0 ]; then
   printf 'check-boundaries: %d violation(s)\n' "$VIOLATIONS"

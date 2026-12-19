@@ -39,6 +39,7 @@ pub(super) fn language(path: &str) -> Option<&'static str> {
         "py" | "pyi" => "python",
         "ts" | "tsx" => "typescript",
         "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => "c",
+        "goose" => "goose",
         _ => return None,
     })
 }
@@ -465,7 +466,7 @@ fn mask_source(text: &str, lang: &str, literal_fill: Option<u8>) -> Result<Strin
                 if bytes[i..].starts_with(b"*/") {
                     depth -= 1;
                     i += 2;
-                } else if matches!(lang, "rust" | "swift" | "kotlin" | "wgsl")
+                } else if matches!(lang, "rust" | "swift" | "kotlin" | "wgsl" | "goose")
                     && bytes[i..].starts_with(b"/*")
                 {
                     depth += 1;
@@ -804,7 +805,7 @@ fn parameters(sig: &str, lang: &str, python_method: bool) -> Option<(Vec<String>
     }
 }
 
-fn preceding(text: &str, masked: &str, offset: usize) -> usize {
+fn preceding(text: &str, masked: &str, offset: usize, lang: &str) -> usize {
     let before = &text[..offset];
     let end = before.trim_end().len();
     if end == 0 {
@@ -826,7 +827,7 @@ fn preceding(text: &str, masked: &str, offset: usize) -> usize {
         for line in before.split_inclusive('\n').rev() {
             pos -= line.len();
             let l = line.trim_start();
-            if l.starts_with("///") {
+            if l.starts_with("///") || (lang == "goose" && l.starts_with("//")) {
                 start = pos;
             } else if !l.is_empty() || start != offset {
                 break;
@@ -1740,7 +1741,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 tail = tail[len..].trim_start();
             }
             let ty = match lang {
-                "python" | "rust" | "swift" | "c" => tail.strip_prefix("->"),
+                "python" | "rust" | "swift" | "c" | "goose" => tail.strip_prefix("->"),
                 _ => tail.strip_prefix(':'),
             };
             if let Some(t) = ty {
@@ -1787,7 +1788,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
                 None => (start, start, None),
             }
         } else {
-            (preceding(text, &masked, start), start, None)
+            (preceding(text, &masked, start, lang), start, None)
         };
         out.push(Symbol {
             name: if lang == "kotlin" {

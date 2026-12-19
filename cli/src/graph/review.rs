@@ -492,6 +492,7 @@ impl<'a> Review<'a> {
                             | "h"
                             | "cpp"
                             | "hpp"
+                            | "goose"
                             | "go"
                     )
                 )
@@ -645,6 +646,16 @@ impl<'a> Review<'a> {
                 "c-lib" | "cpp-backend" | "cpp-sdk" | "cpp-runtime" | "c-backend" | "c-sdk"
                 | "c-runtime" => {
                     &["cmake --build build", "ctest --test-dir build"]
+                }
+                "goose-backend" | "goose-runtime" => {
+                    &["goose format --check .", "goose check main.goose", "goose build main.goose"]
+                }
+                "goose-sdk" => {
+                    &[
+                        "goose format --check .",
+                        "goose check sdk.goose",
+                        "goose build --shared --header api/generated_sdk.h sdk.goose",
+                    ]
                 }
                 _ => &[],
             };

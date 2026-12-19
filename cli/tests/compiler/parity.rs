@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 // Each path exercises the shipped registry, including the nested web and Android roots.
-const CASES: [(&str, &str, &str); 25] = [
+const CASES: [(&str, &str, &str); 28] = [
     ("_cross_target", "contracts/api/domain/src/item.rs", ""),
     (
         "rust-backend",
@@ -124,6 +124,21 @@ const CASES: [(&str, &str, &str); 25] = [
         "c-runtime/modules/catalog/domain/src/item.c",
         "composition_root/function",
     ),
+    (
+        "goose-backend",
+        "goose-backend/modules/catalog/domain/src/item.goose",
+        "composition_root/function",
+    ),
+    (
+        "goose-sdk",
+        "goose-sdk/modules/catalog/domain/src/item.goose",
+        "composition_root/function",
+    ),
+    (
+        "goose-runtime",
+        "goose-runtime/modules/catalog/domain/src/item.goose",
+        "composition_root/function",
+    ),
 ];
 
 fn source(path: &str) -> (&'static str, &'static str) {
@@ -133,6 +148,7 @@ fn source(path: &str) -> (&'static str, &'static str) {
         "swift" => ("swift", "package struct Item {}\n"),
         "ts" => ("typescript", "export function item() {}\n"),
         "c" | "h" | "cpp" => ("c", "int item(void);\n"),
+        "goose" => ("goose", "fn item() -> i32 { return 0; }\n"),
         "py" => ("python", "class Item:\n    pass\n"),
         "wgsl" => ("wgsl", "@compute @workgroup_size(1)\nfn item() {}\n"),
         "toml" => ("toml", "[item]\nlabel = '# retained'\n"),
@@ -193,7 +209,7 @@ fn fixture() -> TempDir {
         let layer = match target {
             "rust-backend" | "rust-sdk" | "rust-runtime" | "kotlin-sdk" | "swift-sdk"
             | "typescript-sdk" | "cpp-backend" | "cpp-sdk" | "cpp-runtime" | "c-backend"
-            | "c-sdk" | "c-runtime" => "domain",
+            | "c-sdk" | "c-runtime" | "goose-backend" | "goose-sdk" | "goose-runtime" => "domain",
             "wasm-runtime" => "application",
             "desktop" => "commands",
             "swift-app" | "macos-app" | "watchos-app" | "wear-app" | "kotlin-app" => "presentation",
@@ -304,6 +320,9 @@ fn scoped_queries_graph_and_workflows() {
             "c-backend",
             "c-sdk",
             "c-runtime",
+            "goose-backend",
+            "goose-sdk",
+            "goose-runtime",
         ])
     );
     assert!(plan["next_questions"].as_array().unwrap().iter().any(|q| {

@@ -85,6 +85,18 @@ fn checks(
                 "c-runtime",
                 "cmake --preset test\ncmake --build --preset test\nctest --preset test --output-on-failure",
             ),
+            "goose-backend" => (
+                "goose-backend",
+                "goose format --check .\ngoose check main.goose\ngoose build main.goose\ngoose run tests/all_tests.goose",
+            ),
+            "goose-sdk" => (
+                "goose-sdk",
+                "goose format --check .\ngoose check sdk.goose\ngoose build --shared --header api/generated_sdk.h sdk.goose\ngoose run tests/all_tests.goose",
+            ),
+            "goose-runtime" => (
+                "goose-runtime",
+                "goose format --check .\ngoose check main.goose\ngoose build main.goose\ngoose run tests/all_tests.goose",
+            ),
             "swift-sdk" => ("ios/swift-sdk", "swift build\nswift test"),
             "swift-app" => (
                 "ios/swift-app",

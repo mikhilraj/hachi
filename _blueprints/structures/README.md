@@ -45,8 +45,11 @@ python3 stack/scripts/make_explorer.py
 | [`c-backend`](c-backend.md) | 105 | 18 | 22 | 20 | 44 | 1 |
 | [`c-sdk`](c-sdk.md) | 99 | 19 | 22 | 17 | 40 | 1 |
 | [`c-runtime`](c-runtime.md) | 93 | 18 | 22 | 16 | 36 | 1 |
+| [`goose-backend`](goose-backend.md) | 105 | 18 | 22 | 20 | 44 | 1 |
+| [`goose-sdk`](goose-sdk.md) | 99 | 19 | 22 | 17 | 40 | 1 |
+| [`goose-runtime`](goose-runtime.md) | 93 | 18 | 22 | 16 | 36 | 1 |
 
-**5470 files across the 25 generated target folders.**
+**5767 files across the 28 generated target folders.**
 
 ## Planned repository layout
 

@@ -17,6 +17,7 @@ FALLBACK_TARGETS = [
     "rust-runtime", "typescript-sdk", "wasm-runtime",
     "cpp-backend", "cpp-sdk", "cpp-runtime",
     "c-backend", "c-sdk", "c-runtime",
+    "goose-backend", "goose-sdk", "goose-runtime",
 ]
 
 

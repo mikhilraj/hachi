@@ -246,6 +246,9 @@ impl Compiler {
                             | "c-backend"
                             | "c-sdk"
                             | "c-runtime"
+                            | "goose-backend"
+                            | "goose-sdk"
+                            | "goose-runtime"
                     ) && rel.starts_with("modules/")
                         && !rel.starts_with("modules/shared/")
                         && rel.split('/').count() >= 3
