@@ -1,19 +1,20 @@
 # `cpp-backend/` — file structure
 
-Generated from the tree on disk. **105 files**: folder-structures 18, design-rules 22, code-structures 20, comment-structures 44, compliance 1.
+Generated from the tree on disk. **107 files**: folder-structures 18, design-rules 22, code-structures 22, comment-structures 44, compliance 1.
 
 ```text
-cpp-backend/ (105 files)
-├── code-structures/ (20 files)
-│   └── cpp/ (20 files)
+cpp-backend/ (107 files)
+├── code-structures/ (22 files)
+│   └── cpp/ (22 files)
 │       ├── composition_root/ (1 files)
 │       │   └── wiring.toml
-│       ├── modules/ (9 files)
-│       │   └── _template/ (9 files)
-│       │       ├── application/ (2 files)
+│       ├── modules/ (10 files)
+│       │   └── _template/ (10 files)
+│       │       ├── application/ (3 files)
 │       │       │   ├── errors/ (1 files)
 │       │       │   │   └── error.toml
-│       │       │   └── orchestration/ (1 files)
+│       │       │   └── orchestration/ (2 files)
+│       │       │       ├── archive_item.toml
 │       │       │       └── use_case.toml
 │       │       ├── domain/ (3 files)
 │       │       │   ├── errors/ (1 files)
@@ -32,12 +33,13 @@ cpp-backend/ (105 files)
 │       │           │   └── controller.toml
 │       │           └── errors/ (1 files)
 │       │               └── error_mapper.toml
-│       └── shared/ (10 files)
-│           └── _template/ (10 files)
-│               ├── application/ (2 files)
+│       └── shared/ (11 files)
+│           └── _template/ (11 files)
+│               ├── application/ (3 files)
 │               │   ├── errors/ (1 files)
 │               │   │   └── error.toml
-│               │   └── orchestration/ (1 files)
+│               │   └── orchestration/ (2 files)
+│               │       ├── archive_item.toml
 │               │       └── use_case.toml
 │               ├── dependency_owner/ (1 files)
 │               │   └── owner_target.toml

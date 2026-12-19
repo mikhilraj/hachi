@@ -1,24 +1,28 @@
 # `c-sdk/` — file structure
 
-Generated from the tree on disk. **99 files**: folder-structures 19, design-rules 22, code-structures 17, comment-structures 40, compliance 1.
+Generated from the tree on disk. **106 files**: folder-structures 19, design-rules 22, code-structures 24, comment-structures 40, compliance 1.
 
 ```text
-c-sdk/ (99 files)
-├── code-structures/ (17 files)
-│   └── c/ (17 files)
-│       ├── composition_root/ (1 files)
-│       │   └── composition.toml
+c-sdk/ (106 files)
+├── code-structures/ (24 files)
+│   └── c/ (24 files)
+│       ├── composition_root/ (2 files)
+│       │   ├── composition.toml
+│       │   └── composition_impl.toml
 │       ├── kernel/ (1 files)
 │       │   └── kernel_types.toml
-│       ├── modules/ (7 files)
-│       │   └── _template/ (7 files)
-│       │       ├── api/ (1 files)
-│       │       │   └── surfaces/ (1 files)
-│       │       │       └── surface.toml
-│       │       ├── application/ (2 files)
+│       ├── modules/ (10 files)
+│       │   └── _template/ (10 files)
+│       │       ├── api/ (3 files)
+│       │       │   └── surfaces/ (3 files)
+│       │       │       ├── surface.toml
+│       │       │       ├── surface_impl.toml
+│       │       │       └── surface_internal.toml
+│       │       ├── application/ (3 files)
 │       │       │   ├── errors/ (1 files)
 │       │       │   │   └── error.toml
-│       │       │   └── orchestration/ (1 files)
+│       │       │   └── orchestration/ (2 files)
+│       │       │       ├── load_resource.toml
 │       │       │       └── use_case.toml
 │       │       ├── domain/ (3 files)
 │       │       │   ├── errors/ (1 files)
@@ -30,15 +34,18 @@ c-sdk/ (99 files)
 │       │       └── infrastructure/ (1 files)
 │       │           └── adapters/ (1 files)
 │       │               └── adapter.toml
-│       └── shared/ (8 files)
-│           └── _template/ (8 files)
-│               ├── api/ (1 files)
-│               │   └── surfaces/ (1 files)
-│               │       └── surface.toml
-│               ├── application/ (2 files)
+│       └── shared/ (11 files)
+│           └── _template/ (11 files)
+│               ├── api/ (3 files)
+│               │   └── surfaces/ (3 files)
+│               │       ├── surface.toml
+│               │       ├── surface_impl.toml
+│               │       └── surface_internal.toml
+│               ├── application/ (3 files)
 │               │   ├── errors/ (1 files)
 │               │   │   └── error.toml
-│               │   └── orchestration/ (1 files)
+│               │   └── orchestration/ (2 files)
+│               │       ├── load_resource.toml
 │               │       └── use_case.toml
 │               ├── dependency_owner/ (1 files)
 │               │   └── owner_module.toml

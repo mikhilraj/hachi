@@ -2,41 +2,33 @@
 layer = "presentation"
 category = "endpoints"
 comment_structure_ref = "comment-structures/modules/_template/presentation/endpoints"
+file_name = "catalog_endpoint_controller.hpp"
 
 [template]
 code = """
 /*
- * Thin Drogon HTTP endpoint controller calling strictly {module}_application.
- * Captures owned values across async boundaries and embeds zero domain logic.
+ * Worker-side HTTP adapter. The shared Drogon route offloads the owned request here.
  * Created_on: {date}
  */
 #pragma once
 
-#include <cstdint>
-#include <expected>
+#include "{module}/application/orchestration/archive_item_use_case.hpp"
+#include "{module}/presentation/errors/map_application_error.hpp"
+
+#include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace {project}::{module}::presentation::endpoints {
 
-enum class EndpointAppError : std::uint16_t {
-    kNotFound = 1,
-    kConflict = 2,
-};
-
 struct EndpointResponse final {
-    int http_status{200};
-    std::string body;
-};
-
-struct ArchiveHandlerPort {
-    virtual ~ArchiveHandlerPort() = default;
-    [[nodiscard]] virtual auto archive_by_id(std::string item_id) noexcept
-        -> std::expected<std::string, EndpointAppError> = 0;
+    int http_status;
+    std::string_view registry_error_code;
 };
 
 /**
- * Thin presentation controller translating HTTP requests into application calls.
+ * Forward an owned path identifier and return a status for the shared response encoder.
  *
  * Created_on: {date}
  * Created_by: {author}
@@ -47,40 +39,31 @@ struct ArchiveHandlerPort {
  * Domain_expert: {domain_expert}
  */
 class CatalogEndpointController final {
-public:
-    explicit CatalogEndpointController(ArchiveHandlerPort& handler) noexcept : handler_(handler) {}
+    using Handler = application::orchestration::ArchiveItemUseCase;
 
-    /**
-     * Handle an archive request using owned input parameters safe across coroutine suspension.
-     *
-     * Parameters:
-     *   item_id - Owned path identifier parsed from the incoming HTTP route.
-     *
-     * Returns:
-     *   Wire-formatted EndpointResponse carrying HTTP status and serialized payload.
-     *
-     * Threading:
-     *   Executes on a Trantor event-loop thread without blocking I/O.
-     *
-     * Created_on: {date}
-     * Created_by: {author}
-     * Updated_on: {date}
-     * Updated_by: {author}
-     * Reviewed_by: {reviewer}
-     * Review_date: {date}
-     * Domain_expert: {domain_expert}
-     */
+public:
+    explicit CatalogEndpointController(std::unique_ptr<Handler> handler) noexcept
+        : handler_(std::move(handler)) {}
+
     [[nodiscard]] auto handle_archive(std::string item_id) noexcept -> EndpointResponse {
-        const auto outcome = handler_.archive_by_id(std::move(item_id));
-        if (!outcome.has_value()) {
-            const int status = outcome.error() == EndpointAppError::kNotFound ? 404 : 409;
-            return EndpointResponse{status, "{}"};
+        if (!handler_) {
+            return error_response(application::errors::CatalogAppError::kUnavailable);
         }
-        return EndpointResponse{200, *outcome};
+        const auto outcome = handler_->execute({std::move(item_id)});
+        if (!outcome) {
+            return error_response(outcome.error());
+        }
+        return EndpointResponse{204, {}};
     }
 
 private:
-    ArchiveHandlerPort& handler_;
+    [[nodiscard]] static auto error_response(application::errors::CatalogAppError error) noexcept
+        -> EndpointResponse {
+        const auto mapped = errors::map_application_error(error);
+        return EndpointResponse{mapped.status_code, mapped.registry_error_code};
+    }
+
+    std::unique_ptr<Handler> handler_;
 };
 
 }  // namespace {project}::{module}::presentation::endpoints

@@ -39,17 +39,17 @@ python3 stack/scripts/make_explorer.py
 | [`rust-runtime`](rust-runtime.md) | 93 | 18 | 22 | 16 | 36 | 1 |
 | [`typescript-sdk`](typescript-sdk.md) | 99 | 19 | 22 | 17 | 40 | 1 |
 | [`wasm-runtime`](wasm-runtime.md) | 75 | 19 | 20 | 12 | 23 | 1 |
-| [`cpp-backend`](cpp-backend.md) | 105 | 18 | 22 | 20 | 44 | 1 |
-| [`cpp-sdk`](cpp-sdk.md) | 99 | 19 | 22 | 17 | 40 | 1 |
-| [`cpp-runtime`](cpp-runtime.md) | 93 | 18 | 22 | 16 | 36 | 1 |
-| [`c-backend`](c-backend.md) | 105 | 18 | 22 | 20 | 44 | 1 |
-| [`c-sdk`](c-sdk.md) | 99 | 19 | 22 | 17 | 40 | 1 |
-| [`c-runtime`](c-runtime.md) | 93 | 18 | 22 | 16 | 36 | 1 |
-| [`goose-backend`](goose-backend.md) | 105 | 18 | 22 | 20 | 44 | 1 |
-| [`goose-sdk`](goose-sdk.md) | 99 | 19 | 22 | 17 | 40 | 1 |
+| [`cpp-backend`](cpp-backend.md) | 107 | 18 | 22 | 22 | 44 | 1 |
+| [`cpp-sdk`](cpp-sdk.md) | 103 | 19 | 22 | 21 | 40 | 1 |
+| [`cpp-runtime`](cpp-runtime.md) | 101 | 18 | 22 | 20 | 40 | 1 |
+| [`c-backend`](c-backend.md) | 107 | 18 | 22 | 22 | 44 | 1 |
+| [`c-sdk`](c-sdk.md) | 106 | 19 | 22 | 24 | 40 | 1 |
+| [`c-runtime`](c-runtime.md) | 95 | 18 | 22 | 18 | 36 | 1 |
+| [`goose-backend`](goose-backend.md) | 109 | 18 | 22 | 24 | 44 | 1 |
+| [`goose-sdk`](goose-sdk.md) | 100 | 19 | 22 | 18 | 40 | 1 |
 | [`goose-runtime`](goose-runtime.md) | 93 | 18 | 22 | 16 | 36 | 1 |
 
-**5767 files across the 28 generated target folders.**
+**5797 files across the 28 generated target folders.**
 
 ## Planned repository layout
 

@@ -1,11 +1,11 @@
 # `goose-sdk/` — file structure
 
-Generated from the tree on disk. **99 files**: folder-structures 19, design-rules 22, code-structures 17, comment-structures 40, compliance 1.
+Generated from the tree on disk. **100 files**: folder-structures 19, design-rules 22, code-structures 18, comment-structures 40, compliance 1.
 
 ```text
-goose-sdk/ (99 files)
-├── code-structures/ (17 files)
-│   └── goose/ (17 files)
+goose-sdk/ (100 files)
+├── code-structures/ (18 files)
+│   └── goose/ (18 files)
 │       ├── composition_root/ (1 files)
 │       │   └── composition.toml
 │       ├── kernel/ (1 files)
@@ -30,8 +30,8 @@ goose-sdk/ (99 files)
 │       │       └── infrastructure/ (1 files)
 │       │           └── adapters/ (1 files)
 │       │               └── adapter.toml
-│       └── shared/ (8 files)
-│           └── _template/ (8 files)
+│       └── shared/ (9 files)
+│           └── _template/ (9 files)
 │               ├── api/ (1 files)
 │               │   └── surfaces/ (1 files)
 │               │       └── surface.toml
@@ -40,8 +40,9 @@ goose-sdk/ (99 files)
 │               │   │   └── error.toml
 │               │   └── orchestration/ (1 files)
 │               │       └── use_case.toml
-│               ├── dependency_owner/ (1 files)
-│               │   └── owner_module.toml
+│               ├── dependency_owner/ (2 files)
+│               │   ├── owner_module.toml
+│               │   └── storage_owner.toml
 │               ├── domain/ (3 files)
 │               │   ├── errors/ (1 files)
 │               │   │   └── error.toml

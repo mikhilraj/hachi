@@ -1,19 +1,20 @@
 # `c-runtime/` — file structure
 
-Generated from the tree on disk. **93 files**: folder-structures 18, design-rules 22, code-structures 16, comment-structures 36, compliance 1.
+Generated from the tree on disk. **95 files**: folder-structures 18, design-rules 22, code-structures 18, comment-structures 36, compliance 1.
 
 ```text
-c-runtime/ (93 files)
-├── code-structures/ (16 files)
-│   └── c/ (16 files)
+c-runtime/ (95 files)
+├── code-structures/ (18 files)
+│   └── c/ (18 files)
 │       ├── composition_root/ (1 files)
 │       │   └── wiring.toml
-│       ├── modules/ (7 files)
-│       │   └── _template/ (7 files)
-│       │       ├── application/ (2 files)
+│       ├── modules/ (8 files)
+│       │   └── _template/ (8 files)
+│       │       ├── application/ (3 files)
 │       │       │   ├── errors/ (1 files)
 │       │       │   │   └── error.toml
-│       │       │   └── orchestration/ (1 files)
+│       │       │   └── orchestration/ (2 files)
+│       │       │       ├── handler.toml
 │       │       │       └── use_case.toml
 │       │       ├── domain/ (3 files)
 │       │       │   ├── errors/ (1 files)
@@ -28,12 +29,13 @@ c-runtime/ (93 files)
 │       │       └── presentation/ (1 files)
 │       │           └── exports/ (1 files)
 │       │               └── facade.toml
-│       └── shared/ (8 files)
-│           └── _template/ (8 files)
-│               ├── application/ (2 files)
+│       └── shared/ (9 files)
+│           └── _template/ (9 files)
+│               ├── application/ (3 files)
 │               │   ├── errors/ (1 files)
 │               │   │   └── error.toml
-│               │   └── orchestration/ (1 files)
+│               │   └── orchestration/ (2 files)
+│               │       ├── handler.toml
 │               │       └── use_case.toml
 │               ├── dependency_owner/ (1 files)
 │               │   └── owner_library.toml

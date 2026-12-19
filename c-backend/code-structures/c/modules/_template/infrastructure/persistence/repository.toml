@@ -2,6 +2,7 @@
 layer = "infrastructure"
 category = "persistence"
 comment_structure_ref = "comment-structures/modules/_template/infrastructure/persistence"
+file_name = "{c_prefix}_{module}_pg_repository.h"
 
 [template]
 code = """
@@ -10,9 +11,8 @@ code = """
  *
  * @brief Async libpq PostgreSQL repository behind modules/shared/db/infrastructure/.
  *
- * Executes strictly parameterized SQL statements via non-blocking libpq state machines with
- * explicit query timeouts, clears every PGresult on all exit paths, and translates SQLSTATE
- * failures into typed repository status codes without leaking SQL diagnostics.
+ * The shared DB owner handles non-blocking libpq, clears PGresult and translates SQLSTATE.
+ * Calls use a bound parameter and a positive timeout on a worker outside the HTTP event loop.
  *
  * Created_on: {date}
  * Created_by: {author}
@@ -29,16 +29,18 @@ code = """
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum {c_prefix}_{module}_repo_status {
-    {C_PREFIX}_{MODULE}_REPO_OK = 0,
-    {C_PREFIX}_{MODULE}_REPO_INVALID_ARGUMENT = 1,
-    {C_PREFIX}_{MODULE}_REPO_NOT_FOUND = 2,
-    {C_PREFIX}_{MODULE}_REPO_TIMEOUT = 3,
-    {C_PREFIX}_{MODULE}_REPO_UNAVAILABLE = 4,
-} {c_prefix}_{module}_repo_status_t;
+#include "{module}/domain/interfaces/{c_prefix}_{module}_repository_port.h"
 
+/** @brief Borrowed callbacks for the shared DB owner, used outside the event loop. */
 typedef struct {c_prefix}_{module}_db_vtable {
-    {c_prefix}_{module}_repo_status_t (*exec_param_update)(
+    {c_prefix}_{module}_domain_status_t (*query_archived)(
+        void *db_ctx,
+        const char *sql,
+        const char *param_value,
+        size_t param_len,
+        uint32_t timeout_ms,
+        bool *out_archived);
+    {c_prefix}_{module}_domain_status_t (*exec_param_update)(
         void *db_ctx,
         const char *sql,
         const char *param_value,
@@ -64,57 +66,56 @@ typedef struct {c_prefix}_{module}_db_vtable {
 typedef struct {c_prefix}_{module}_pg_repository {
     const {c_prefix}_{module}_db_vtable_t *db_vtable;
     void *db_ctx;
+    const {c_prefix}_arena_t *arena;
     uint32_t query_timeout_ms;
 } {c_prefix}_{module}_pg_repository_t;
 
-/**
- * @brief Mark a catalog item archived using a strictly parameterized PostgreSQL UPDATE.
- *
- * Passes the item identifier exclusively as a bound parameter ($1) with zero string
- * interpolation and maps zero affected rows to NOT_FOUND.
- *
- * @param[in] repo         Initialized PostgreSQL repository; never NULL.
- * @param[in] item_id      Borrowed identifier bytes; never NULL or empty.
- * @param[in] item_id_len  Identifier byte length; must be > 0.
- * @return {C_PREFIX}_{MODULE}_REPO_OK when one row was updated, or a typed status code.
- * @retval {C_PREFIX}_{MODULE}_REPO_OK                target row updated
- * @retval {C_PREFIX}_{MODULE}_REPO_INVALID_ARGUMENT  NULL argument or empty item_id
- * @retval {C_PREFIX}_{MODULE}_REPO_NOT_FOUND         no matching unarchived row
- * @retval {C_PREFIX}_{MODULE}_REPO_TIMEOUT           async libpq query exceeded timeout
- * @retval {C_PREFIX}_{MODULE}_REPO_UNAVAILABLE       database connection or pool failure
- *
- * Created_on: {date}
- * Created_by: {author}
- * Updated_on: {date}
- * Updated_by: {author}
- * Reviewed_by: {reviewer}
- * Review_date: {date}
- * Domain_expert: {domain_expert}
- * Related_tickets: N/A
- */
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((warn_unused_result))
-#endif
-static inline {c_prefix}_{module}_repo_status_t {c_prefix}_{module}_pg_mark_archived(
-    const {c_prefix}_{module}_pg_repository_t *repo,
-    const char *item_id,
-    size_t item_id_len) {
-    static const char k_sql[] =
-        "UPDATE catalog_items SET archived = TRUE WHERE id = $1 AND archived = FALSE";
-    uint64_t rows_affected = 0U;
-    {c_prefix}_{module}_repo_status_t status = {C_PREFIX}_{MODULE}_REPO_OK;
-
-    if (repo == NULL || repo->db_vtable == NULL || item_id == NULL || item_id_len == 0U) {
-        return {C_PREFIX}_{MODULE}_REPO_INVALID_ARGUMENT;
+/** @brief Reconstitute a validated item in the request arena on a successful query. */
+static inline {c_prefix}_{module}_domain_status_t {c_prefix}_{module}_pg_find_by_id(
+    void *ctx, const char *id, size_t len, {c_prefix}_{module}_item_t *out) {
+    const {c_prefix}_{module}_pg_repository_t *repo = ctx;
+    static const char sql[] = "SELECT archived FROM catalog_items WHERE id = $1 LIMIT 1";
+    bool archived = false;
+    if (repo == NULL || repo->db_vtable == NULL || repo->db_vtable->query_archived == NULL ||
+        repo->query_timeout_ms == 0U || repo->arena == NULL || out == NULL || id == NULL ||
+        len == 0U || len > 128U) {
+        return {C_PREFIX}_{MODULE}_DOMAIN_INVALID_ARGUMENT;
     }
-    status = repo->db_vtable->exec_param_update(
-        repo->db_ctx, k_sql, item_id, item_id_len, repo->query_timeout_ms, &rows_affected);
-    if (status != {C_PREFIX}_{MODULE}_REPO_OK) {
+    {c_prefix}_{module}_domain_status_t status = repo->db_vtable->query_archived(
+        repo->db_ctx, sql, id, len, repo->query_timeout_ms, &archived);
+    if (status != {C_PREFIX}_{MODULE}_DOMAIN_OK) {
         return status;
     }
-    return rows_affected == 0U ? {C_PREFIX}_{MODULE}_REPO_NOT_FOUND
-                               : {C_PREFIX}_{MODULE}_REPO_OK;
+    status = {c_prefix}_{module}_item_create(repo->arena, id, len, out);
+    if (status == {C_PREFIX}_{MODULE}_DOMAIN_OK) {
+        out->archived = archived;
+    }
+    return status;
 }
 
-#endif /* {C_PREFIX}_{MODULE}_INFRASTRUCTURE_PERSISTENCE_PG_REPOSITORY_H */
+/** @brief Only an unchanged, unarchived row may be updated. Zero rows signals a conflict. */
+static inline {c_prefix}_{module}_domain_status_t {c_prefix}_{module}_pg_save(
+    void *ctx, const {c_prefix}_{module}_item_t *item) {
+    const {c_prefix}_{module}_pg_repository_t *repo = ctx;
+    static const char sql[] =
+        "UPDATE catalog_items SET archived = TRUE WHERE id = $1 AND archived = FALSE";
+    uint64_t rows = 0U;
+    if (repo == NULL || repo->db_vtable == NULL || repo->db_vtable->exec_param_update == NULL ||
+        repo->query_timeout_ms == 0U || item == NULL || !item->archived || item->id == NULL ||
+        item->id_len == 0U || item->id_len > 128U) {
+        return {C_PREFIX}_{MODULE}_DOMAIN_INVALID_ARGUMENT;
+    }
+    const {c_prefix}_{module}_domain_status_t status = repo->db_vtable->exec_param_update(
+        repo->db_ctx, sql, item->id, item->id_len, repo->query_timeout_ms, &rows);
+    if (status != {C_PREFIX}_{MODULE}_DOMAIN_OK) {
+        return status;
+    }
+    if (rows == 0U) {
+        return {C_PREFIX}_{MODULE}_DOMAIN_ALREADY_ARCHIVED;
+    }
+    return rows == 1U ? {C_PREFIX}_{MODULE}_DOMAIN_OK
+                      : {C_PREFIX}_{MODULE}_DOMAIN_INVARIANT_VIOLATED;
+}
+
+#endif
 """

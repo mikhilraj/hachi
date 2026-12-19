@@ -1,19 +1,22 @@
 # `cpp-runtime/` — file structure
 
-Generated from the tree on disk. **93 files**: folder-structures 18, design-rules 22, code-structures 16, comment-structures 36, compliance 1.
+Generated from the tree on disk. **101 files**: folder-structures 18, design-rules 22, code-structures 20, comment-structures 40, compliance 1.
 
 ```text
-cpp-runtime/ (93 files)
-├── code-structures/ (16 files)
-│   └── cpp/ (16 files)
+cpp-runtime/ (101 files)
+├── code-structures/ (20 files)
+│   └── cpp/ (20 files)
 │       ├── composition_root/ (1 files)
 │       │   └── wiring.toml
-│       ├── modules/ (7 files)
-│       │   └── _template/ (7 files)
-│       │       ├── application/ (2 files)
+│       ├── modules/ (9 files)
+│       │   └── _template/ (9 files)
+│       │       ├── application/ (4 files)
+│       │       │   ├── dtos/ (1 files)
+│       │       │   │   └── view.toml
 │       │       │   ├── errors/ (1 files)
 │       │       │   │   └── error.toml
-│       │       │   └── orchestration/ (1 files)
+│       │       │   └── orchestration/ (2 files)
+│       │       │       ├── handler.toml
 │       │       │       └── use_case.toml
 │       │       ├── domain/ (3 files)
 │       │       │   ├── errors/ (1 files)
@@ -28,12 +31,15 @@ cpp-runtime/ (93 files)
 │       │       └── presentation/ (1 files)
 │       │           └── exports/ (1 files)
 │       │               └── facade.toml
-│       └── shared/ (8 files)
-│           └── _template/ (8 files)
-│               ├── application/ (2 files)
+│       └── shared/ (10 files)
+│           └── _template/ (10 files)
+│               ├── application/ (4 files)
+│               │   ├── dtos/ (1 files)
+│               │   │   └── view.toml
 │               │   ├── errors/ (1 files)
 │               │   │   └── error.toml
-│               │   └── orchestration/ (1 files)
+│               │   └── orchestration/ (2 files)
+│               │       ├── handler.toml
 │               │       └── use_case.toml
 │               ├── dependency_owner/ (1 files)
 │               │   └── owner_library.toml
@@ -50,16 +56,19 @@ cpp-runtime/ (93 files)
 │               └── presentation/ (1 files)
 │                   └── exports/ (1 files)
 │                       └── facade.toml
-├── comment-structures/ (36 files)
+├── comment-structures/ (40 files)
 │   ├── comment-conventions/ (2 files)
 │   │   ├── formatting.toml
 │   │   └── none-vs-na.toml
 │   ├── composition_root/ (2 files)
 │   │   ├── function.toml
 │   │   └── module.toml
-│   ├── modules/ (16 files)
-│   │   └── _template/ (16 files)
-│   │       ├── application/ (5 files)
+│   ├── modules/ (18 files)
+│   │   └── _template/ (18 files)
+│   │       ├── application/ (7 files)
+│   │       │   ├── dtos/ (2 files)
+│   │       │   │   ├── module.toml
+│   │       │   │   └── struct.toml
 │   │       │   ├── errors/ (2 files)
 │   │       │   │   ├── enum.toml
 │   │       │   │   └── module.toml
@@ -86,9 +95,12 @@ cpp-runtime/ (93 files)
 │   │               ├── class.toml
 │   │               ├── function.toml
 │   │               └── module.toml
-│   └── shared/ (16 files)
-│       └── _template/ (16 files)
-│           ├── application/ (5 files)
+│   └── shared/ (18 files)
+│       └── _template/ (18 files)
+│           ├── application/ (7 files)
+│           │   ├── dtos/ (2 files)
+│           │   │   ├── module.toml
+│           │   │   └── struct.toml
 │           │   ├── errors/ (2 files)
 │           │   │   ├── enum.toml
 │           │   │   └── module.toml

@@ -2142,6 +2142,11 @@ def compare_code_mirror(ctx, result, lang_dir):
         # short form "comment-structures/{layer}/{category}/"; both spellings compare equal.
         m_lines, m_wrong = normalise_refs(m_text, own=MODULES_SEGMENT, other=SHARED_SEGMENT)
         s_lines, s_wrong = normalise_refs(s_text, own=SHARED_SEGMENT, other=MODULES_SEGMENT)
+        if lang_dir.name == "goose":
+            # These imports resolve from the executable root. The shared
+            # twin must explicitly address its own module under shared/.
+            m_lines = [re.sub(r"^([ \t]*import[ \t]+modules\.)\{module\}\.",
+                              r"\g<1>shared.{module}.", line) for line in m_lines]
         for number in m_wrong:
             result.failures.append(
                 "%s: modules/_template/%s:%d comment_structure_ref names the shared mirror"
@@ -2154,7 +2159,7 @@ def compare_code_mirror(ctx, result, lang_dir):
             )
         if m_lines != s_lines:
             result.failures.append(
-                "%s: %s differs between the mirrors beyond comment_structure_ref (first at line %d)"
+                "%s: %s differs between the mirrors beyond mirror-specific references (first at line %d)"
                 % (label, name, first_difference(m_lines, s_lines))
             )
         elif not m_wrong and not s_wrong:
@@ -6615,7 +6620,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
             i += 1
             continue
         if triple:
-            if lang != "kotlin" and text[i] == "\\":
+            if lang not in ("kotlin", "goose") and text[i] == "\\":
                 blank(i, i + 2)
                 i += 2
                 continue
@@ -6681,7 +6686,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                 blank(i, cm.end())
                 i = cm.end()
                 continue
-        if (lang in ("python", "kotlin", "swift") and text.startswith('"""', i)) or (
+        if (lang in ("python", "kotlin", "swift", "goose") and text.startswith('"""', i)) or (
             lang == "python" and text.startswith("'''", i)
         ):
             triple = text[i:i + 3]
@@ -6703,7 +6708,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                     i += 1
                 continue
             if text.startswith("/*", i):
-                if lang in ("rust", "kotlin", "swift"):
+                if lang in ("rust", "kotlin", "swift", "goose"):
                     comment_depth, end_c = 1, n
                     for delimiter in _DECL_BLOCK_DELIMITER.finditer(text, i + 2):
                         comment_depth += 1 if delimiter.group() == "/*" else -1
@@ -8997,7 +9002,12 @@ def _decl_parse(code, lang, *, file="", python=None, source=None):
             r"\b(?:pub(?:\([^)]*\))?\s+)?(?P<kind>struct|enum|trait|union|type)\s+(?P<name>[A-Z]\w*)"
         )
     elif lang in ("c", "cpp"):
-        patterns.append(r"\b(?P<kind>struct|class|enum(?:\s+class)?|union)\s+(?P<name>[A-Z]\w*)")
+        # Export macros can sit between a C++ class key and its name. Require
+        # a following declaration so an upper-case tag still names itself.
+        visibility = (r"(?:[A-Z][A-Z0-9_]*_(?:API|PUBLIC|EXPORT)\s+"
+                      r"(?=[A-Z]\w*\s*(?:final\b|[:{;])))?" if lang == "cpp" else "")
+        patterns.append(r"\b(?P<kind>struct|class|enum(?:\s+class)?|union)\s+"
+                        + visibility + r"(?P<name>[A-Z]\w*)")
         if lang == "cpp":
             patterns.append(r"\busing\s+(?P<name>[A-Z]\w*)\s*=")
     elif lang == "goose":
@@ -12174,7 +12184,7 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
             _, opened, ended = _decl_brace_body(cleaned, enum_match.end() - 1)
             if opened is not None:
                 enum_ranges.append((opened, ended))
-        for match in re.finditer(r"(?<!:):(?!:)[ \t]*([A-Z]\w*)", cleaned):
+        for match in re.finditer(r"(?<!:):(?!:)\s*(?:const\s+)?([A-Z]\w*)", cleaned):
             add(match.group(1), match.start(1), "type")
         for match in re.finditer(r"->[ \t]*([A-Za-z0-9_ \t,&\[\]:.\n]+?)(?=[{;=])", cleaned):
             for tok in re.finditer(r"\b([A-Z]\w*)\b", match.group(1)):

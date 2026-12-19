@@ -16,7 +16,7 @@
 ```text
 cpp-sdk/
 ├── CMakeLists.txt                       # C++23 CMake + Ninja build, strict layer link graph, -Wall -Wextra -Werror
-├── CMakePresets.json                    # Presets for dev, release, asan-ubsan, and clang-tidy verification
+├── CMakePresets.json                    # lint, test, dev, release, asan-ubsan and clang-tidy
 ├── .clang-format                        # 100-column C++23 formatting standard
 ├── .clang-tidy                          # Static analysis and C++23 modernization checks
 ├── dependency-owners.toml               # Single-owner third-party C++ dependency registry
@@ -44,6 +44,13 @@ cpp-sdk/
 │       └── contracts/infrastructure/           # simdjson / glaze wire codec & schema boundary adapter
 └── tests/                               # Standalone CTest unit + conformance fixture tests with deterministic fakes
 ```
+
+The shared workspace commands and standalone CI use named presets in this package.
+Define both configure and build presets for `lint` and `test`, and a CTest preset
+named `test` with the same configure preset. The lint build runs Clang-Tidy.
+The test configuration can inherit `dev` with tests enabled. Ensure that
+`cmake --preset test`, `cmake --build --preset test` and
+`ctest --preset test --output-on-failure` run in sequence from the package root.
 
 ## 3. Strict Boundaries, ABI Stability & Performance Discipline
 

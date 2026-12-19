@@ -21,7 +21,7 @@ It preserves strict zero-exception 4-layer Hexagonal DDD (`presentation -> appli
 ```text
 cpp-runtime/
 ├── CMakeLists.txt               # Root CMake project ({project}_runtime lib + daemon bin + CTest)
-├── CMakePresets.json            # Presets: native-debug (ASan/UBSan), native-release, wasm32-emscripten
+├── CMakePresets.json            # lint, test, native-debug (ASan/UBSan), native-release, wasm32-emscripten
 ├── dependency-owners.toml       # Single-owner external C++ library registry + portable = true flags
 ├── .clang-tidy                  # Static analysis baseline (zero warnings, no raw owning new/delete)
 ├── .clang-format                # 100-column formatting baseline
@@ -47,6 +47,13 @@ cpp-runtime/
 │       └── storage/{domain,infrastructure}/
 └── tests/                       # CTest deterministic core suites, sanitizer runs, & conformance fixtures
 ```
+
+The shared workspace commands and standalone CI use named presets in this package.
+Define both configure and build presets for `lint` and `test`, and a CTest preset
+named `test` with the same configure preset. The lint build runs Clang-Tidy.
+The test configuration can inherit `native-debug` with tests enabled. Ensure that
+`cmake --preset test`, `cmake --build --preset test` and
+`ctest --preset test --output-on-failure` run in sequence from the package root.
 
 ## 3. Contract Consumption, Portability & Boundaries
 

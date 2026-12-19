@@ -475,6 +475,12 @@ fn mask_source(text: &str, lang: &str, literal_fill: Option<u8>) -> Result<Strin
                     i += 1;
                 }
             }
+        } else if lang == "goose" && rest.starts_with(b"\"\"\"") {
+            // Backslashes are ordinary data inside Goose raw strings.
+            i += rest[3..]
+                .windows(3)
+                .position(|part| part == b"\"\"\"")
+                .map_or(rest.len(), |end| end + 6);
         } else if lang == "kotlin" && bytes[i] == b'`' {
             // Escaped identifiers are visible tokens, including spaces and apostrophes.
             i += 1 + rest[1..]
@@ -815,7 +821,9 @@ fn preceding(text: &str, masked: &str, offset: usize, lang: &str) -> usize {
     if before[..end].ends_with("*/") {
         if let Some(i) = before[..end - 2].rfind("/*") {
             let line = before[..i].rfind('\n').map_or(0, |p| p + 1);
-            if before[line..i].trim().is_empty()
+            // A leading Goose block is the file header, even without imports.
+            if (lang != "goose" || !before[..line].trim().is_empty())
+                && before[line..i].trim().is_empty()
                 && masked[line..offset].trim().is_empty()
                 && !before[i + 2..end - 2].contains("*/")
             {
@@ -1592,7 +1600,7 @@ pub(super) fn scan(text: &str, lang: &str) -> Result<Vec<Symbol>> {
             let kind = match token.as_str() {
                 "actor" | "extension" if lang != "swift" => continue,
                 "typealias" if !matches!(lang, "kotlin" | "swift") => continue,
-                "type" if !matches!(lang, "rust" | "typescript") => continue,
+                "type" if !matches!(lang, "rust" | "typescript" | "goose") => continue,
                 "fn" | "fun" | "def" | "func" => "function",
                 "mod" | "namespace" => "module",
                 "enum class" => "enum",
@@ -2180,6 +2188,22 @@ mod tests {
     fn c_typedef_is_the_only_return_type() {
         let symbols = scan("typedef int RESULT_CALL;\nRESULT_CALL outcome(void);", "c").unwrap();
         assert_eq!(symbols[0].return_type.as_deref(), Some("RESULT_CALL"));
+    }
+
+    #[test]
+    fn goose_raw_strings_have_no_escapes_and_type_aliases_are_declarations() {
+        let src = r####"/* /* inner */ struct Ghost {} */
+type BookId = u32;
+fn main() {
+    let doc = """raw backslash \""";
+}
+fn next() {}
+"####;
+        let found = scan(src, "goose").unwrap();
+        assert_eq!(
+            found.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["BookId", "main", "next"]
+        );
     }
 
     #[test]

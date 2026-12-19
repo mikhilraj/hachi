@@ -1,11 +1,11 @@
 # `goose-backend/` — file structure
 
-Generated from the tree on disk. **105 files**: folder-structures 18, design-rules 22, code-structures 20, comment-structures 44, compliance 1.
+Generated from the tree on disk. **109 files**: folder-structures 18, design-rules 22, code-structures 24, comment-structures 44, compliance 1.
 
 ```text
-goose-backend/ (105 files)
-├── code-structures/ (20 files)
-│   └── goose/ (20 files)
+goose-backend/ (109 files)
+├── code-structures/ (24 files)
+│   └── goose/ (24 files)
 │       ├── composition_root/ (1 files)
 │       │   └── wiring.toml
 │       ├── modules/ (9 files)
@@ -32,15 +32,19 @@ goose-backend/ (105 files)
 │       │           │   └── controller.toml
 │       │           └── errors/ (1 files)
 │       │               └── error_mapper.toml
-│       └── shared/ (10 files)
-│           └── _template/ (10 files)
+│       └── shared/ (14 files)
+│           └── _template/ (14 files)
 │               ├── application/ (2 files)
 │               │   ├── errors/ (1 files)
 │               │   │   └── error.toml
 │               │   └── orchestration/ (1 files)
 │               │       └── use_case.toml
-│               ├── dependency_owner/ (1 files)
-│               │   └── owner_target.toml
+│               ├── dependency_owner/ (5 files)
+│               │   ├── db_owner.toml
+│               │   ├── json_codec_owner.toml
+│               │   ├── json_response_owner.toml
+│               │   ├── owner_target.toml
+│               │   └── web_owner.toml
 │               ├── domain/ (3 files)
 │               │   ├── errors/ (1 files)
 │               │   │   └── error.toml

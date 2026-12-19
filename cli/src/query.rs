@@ -436,6 +436,11 @@ impl ResponseBudget {
             .used
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         if self.used > self.limit {
+            if self.limit == MAX_GRAPH_INDEX_BYTES {
+                return Err(HachiError::InvalidArgument(format!(
+                    "the active target graph would exceed the {MAX_GRAPH_INDEX_BYTES}-byte index limit"
+                )));
+            }
             return Err(HachiError::InvalidArgument(format!(
                 "the result would exceed the {}-byte limit for one tool call; narrow the request",
                 self.limit
@@ -3491,6 +3496,21 @@ mod tests {
         swapper.join().expect("swapper");
         assert!(served > 0, "the real file was never read");
         fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn graph_index_and_query_results_have_separate_bounded_budgets() {
+        let mut query = ResponseBudget::new();
+        let mut graph = ResponseBudget::for_graph();
+        let eight_mib = 8 * 1024 * 1024;
+        query.charge(eight_mib).unwrap();
+        assert!(query.charge(1).is_err());
+        graph.charge(eight_mib + 1).unwrap();
+        graph
+            .charge(MAX_GRAPH_INDEX_BYTES as usize - eight_mib - 1)
+            .unwrap();
+        let error = graph.charge(1).unwrap_err();
+        assert!(error.to_string().contains("index limit"), "{error}");
     }
 
     #[test]

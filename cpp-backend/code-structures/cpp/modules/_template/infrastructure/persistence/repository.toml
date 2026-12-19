@@ -2,42 +2,40 @@
 layer = "infrastructure"
 category = "persistence"
 comment_structure_ref = "comment-structures/modules/_template/infrastructure/persistence"
+file_name = "postgres_catalog_repository.hpp"
 
 [template]
 code = """
 /*
- * Async PostgreSQL repository adapter behind modules/shared/db/infrastructure/.
- * Uses parameterized SQL exclusively and translates DB errors to std::expected.
+ * Parameterized database adapter for a worker dispatched by shared web presentation.
  * Created_on: {date}
  */
 #pragma once
 
-#include <cstdint>
-#include <exception>
-#include <expected>
+#include "{module}/domain/interfaces/catalog_repository.hpp"
+
+#include <chrono>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {project}::{module}::infrastructure::persistence {
 
-enum class RepositoryError : std::uint16_t {
-    kNotFound = 1,
-    kConnectionFailed = 2,
-};
-
-struct PersistedRow final {
-    std::string id;
-    bool archived{false};
-};
-
+// The shared database owner implements this interface off the Trantor event loop.
 struct ParameterizedDbClient {
     virtual ~ParameterizedDbClient() = default;
-    [[nodiscard]] virtual auto query_archived_state(std::string_view sql, std::string_view param)
-        const -> bool = 0;
+    [[nodiscard]] virtual auto query_archived_state(
+        std::string_view sql, std::string_view id, std::chrono::milliseconds timeout) const
+        -> std::optional<bool> = 0;
+    [[nodiscard]] virtual auto archive_if_active(
+        std::string_view sql, std::string_view id, std::chrono::milliseconds timeout) const
+        -> bool = 0;
 };
 
 /**
- * PostgreSQL repository implementing domain persistence with strictly parameterized SQL.
+ * Read validated domain objects and guard concurrent updates with a conditional write.
  *
  * Created_on: {date}
  * Created_by: {author}
@@ -47,25 +45,54 @@ struct ParameterizedDbClient {
  * Review_date: {date}
  * Domain_expert: {domain_expert}
  */
-class PostgresCatalogRepository final {
-public:
-    static constexpr std::string_view kSelectByIdSql =
+class PostgresCatalogRepository final : public domain::interfaces::CatalogRepository {
+    using Error = domain::errors::CatalogDomainError;
+    using Item = domain::models::CatalogItem;
+    static constexpr std::chrono::milliseconds kTimeout{2000};
+    static constexpr std::string_view kSelect =
         "SELECT archived FROM catalog_items WHERE id = $1 LIMIT 1";
+    static constexpr std::string_view kArchive =
+        "UPDATE catalog_items SET archived = TRUE WHERE id = $1 AND archived = FALSE";
 
-    explicit PostgresCatalogRepository(const ParameterizedDbClient& db) noexcept : db_(db) {}
+public:
+    explicit PostgresCatalogRepository(std::shared_ptr<const ParameterizedDbClient> db) noexcept
+        : db_(std::move(db)) {}
 
-    [[nodiscard]] auto fetch_row(std::string_view item_id) const noexcept
-        -> std::expected<PersistedRow, RepositoryError> {
+    [[nodiscard]] auto find_by_id(std::string_view id) const noexcept
+        -> std::expected<Item, Error> override {
+        if (id.empty()) {
+            return std::unexpected(Error::kInvalidIdentifier);
+        }
+        if (!db_) {
+            return std::unexpected(Error::kStorageFailure);
+        }
         try {
-            const bool archived = db_.query_archived_state(kSelectByIdSql, item_id);
-            return PersistedRow{std::string(item_id), archived};
-        } catch (const std::exception&) {
-            return std::unexpected(RepositoryError::kConnectionFailed);
+            const auto archived = db_->query_archived_state(kSelect, id, kTimeout);
+            if (!archived) {
+                return std::unexpected(Error::kNotFound);
+            }
+            return Item::create(std::string(id), *archived);
+        } catch (...) {
+            return std::unexpected(Error::kStorageFailure);
+        }
+    }
+
+    [[nodiscard]] auto save(const Item& item) noexcept -> std::expected<void, Error> override {
+        if (!db_ || !item.archived()) {
+            return std::unexpected(Error::kStorageFailure);
+        }
+        try {
+            if (!db_->archive_if_active(kArchive, item.id(), kTimeout)) {
+                return std::unexpected(Error::kAlreadyArchived);
+            }
+            return {};
+        } catch (...) {
+            return std::unexpected(Error::kStorageFailure);
         }
     }
 
 private:
-    const ParameterizedDbClient& db_;
+    std::shared_ptr<const ParameterizedDbClient> db_;
 };
 
 }  // namespace {project}::{module}::infrastructure::persistence

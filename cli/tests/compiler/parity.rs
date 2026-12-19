@@ -1056,3 +1056,38 @@ fn swift_skeletons_select_the_primary_declaration_through_modifiers_and_generics
     }
     s.finish();
 }
+
+#[test]
+fn goose_declaration_docs_preserve_the_module_header() {
+    let schema = "goose-backend/comment-structures/composition_root/function.toml";
+    let tmp = schema_repo("goose-backend", schema);
+    let repo = tmp.path();
+    let path = "goose-backend/main.goose";
+    let header = "/*\n# Catalog\n\n## Purpose\nKeep catalog operations separate.\n*/\n\n";
+    let first = "fn item() -> i32 { return 0; }\n";
+    let second = "fn count(id: i32) -> i32 { return id; }\n";
+    let summary = "// Purpose: Count the catalog items.\n";
+    write_file(
+        &repo.join(path),
+        &format!("{header}{first}{summary}{second}"),
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let mut args = json!({"target":"goose-backend","paths":[path],"action":"repair-preview"});
+    let plan = preview(&mut session, repo, "hachi_docs", args.clone());
+    assert_eq!(plan["schemas"][0]["path"], schema);
+    let output = fs::read_to_string(repo.join(path)).unwrap();
+    assert!(
+        output.starts_with(&format!("{header}// Purpose:")),
+        "{output}"
+    );
+    assert!(output.contains(&format!("{first}{summary}")), "{output}");
+    assert!(output.ends_with(second), "{output}");
+    assert_eq!(output.matches("// Purpose:").count(), 2, "{output}");
+    args["action"] = json!("audit");
+    let report = tool_payload(&session.call("hachi_docs", args));
+    assert_eq!(report["coverage"]["documented"], 2);
+    assert_eq!(report["coverage"]["matched"], 2);
+    session.finish();
+}

@@ -45,6 +45,10 @@ c-sdk/
 └── tests/                               # Standalone CTest unit + conformance fixture tests with deterministic fake port vtables
 ```
 
+Define configure and build presets for `lint` and `test`, and a matching CTest
+preset for `test`. Run `cmake --preset test`, `cmake --build --preset test` and
+`ctest --preset test --output-on-failure` from this package root.
+
 ## 3. Strict Boundaries, ABI Stability & Performance Discipline
 
 - **Zero `api -> */domain` and `api -> */infrastructure` skips:** `c-sdk/include/{project}/kernel/` sits outside `modules/shared/*/domain` (matching `:sdk:kernel`, `{Project}SdkKernel`, `ts-sdk/src/kernel/`, and `cpp-sdk/include/{project}/kernel/` under `S-68` and `S-79`), so `api` never includes any `*/domain` or `*/infrastructure` header.

@@ -1,24 +1,26 @@
 # `cpp-sdk/` — file structure
 
-Generated from the tree on disk. **99 files**: folder-structures 19, design-rules 22, code-structures 17, comment-structures 40, compliance 1.
+Generated from the tree on disk. **103 files**: folder-structures 19, design-rules 22, code-structures 21, comment-structures 40, compliance 1.
 
 ```text
-cpp-sdk/ (99 files)
-├── code-structures/ (17 files)
-│   └── cpp/ (17 files)
+cpp-sdk/ (103 files)
+├── code-structures/ (21 files)
+│   └── cpp/ (21 files)
 │       ├── composition_root/ (1 files)
 │       │   └── composition.toml
 │       ├── kernel/ (1 files)
 │       │   └── kernel_types.toml
-│       ├── modules/ (7 files)
-│       │   └── _template/ (7 files)
-│       │       ├── api/ (1 files)
-│       │       │   └── surfaces/ (1 files)
-│       │       │       └── surface.toml
-│       │       ├── application/ (2 files)
+│       ├── modules/ (9 files)
+│       │   └── _template/ (9 files)
+│       │       ├── api/ (2 files)
+│       │       │   └── surfaces/ (2 files)
+│       │       │       ├── surface.toml
+│       │       │       └── surface_impl.toml
+│       │       ├── application/ (3 files)
 │       │       │   ├── errors/ (1 files)
 │       │       │   │   └── error.toml
-│       │       │   └── orchestration/ (1 files)
+│       │       │   └── orchestration/ (2 files)
+│       │       │       ├── load_resource.toml
 │       │       │       └── use_case.toml
 │       │       ├── domain/ (3 files)
 │       │       │   ├── errors/ (1 files)
@@ -30,15 +32,17 @@ cpp-sdk/ (99 files)
 │       │       └── infrastructure/ (1 files)
 │       │           └── adapters/ (1 files)
 │       │               └── adapter.toml
-│       └── shared/ (8 files)
-│           └── _template/ (8 files)
-│               ├── api/ (1 files)
-│               │   └── surfaces/ (1 files)
-│               │       └── surface.toml
-│               ├── application/ (2 files)
+│       └── shared/ (10 files)
+│           └── _template/ (10 files)
+│               ├── api/ (2 files)
+│               │   └── surfaces/ (2 files)
+│               │       ├── surface.toml
+│               │       └── surface_impl.toml
+│               ├── application/ (3 files)
 │               │   ├── errors/ (1 files)
 │               │   │   └── error.toml
-│               │   └── orchestration/ (1 files)
+│               │   └── orchestration/ (2 files)
+│               │       ├── load_resource.toml
 │               │       └── use_case.toml
 │               ├── dependency_owner/ (1 files)
 │               │   └── owner_module.toml
