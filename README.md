@@ -140,6 +140,12 @@ codex mcp add hachi -- hachi mcp
 agy mcp add hachi -- hachi mcp
 ```
 
+**After an upgrade**, check `hachi --version` for the installed CLI. Restart the Hachi
+MCP server in each open client so it loads the new executable. In Antigravity, open
+`/mcp` and restart `hachi`. Then call `hachi_project_context` with the consumer's
+absolute `repo_path` and check `pinned_version`. Each repository keeps its own stack
+version until you run `hachi upgrade <tag>` there.
+
 Or edit your agent's MCP config file directly:
 
 - **Cursor**: `~/.cursor/mcp.json` (user) or `.cursor/mcp.json` (project)
