@@ -282,6 +282,9 @@ impl Compiler {
                     if !kind.is_empty() && symbol.kind != kind {
                         continue;
                     }
+                    if symbol.kind != "file" && is_exempt_test_symbol(&path, lang, &text, &symbol) {
+                        continue;
+                    }
                     let raw = &text[symbol.docs..symbol.doc_end];
                     let matched = candidates
                         .get(&(owner, symbol.kind.as_str()))
@@ -311,6 +314,9 @@ impl Compiler {
                         local.documented += 1;
                     }
                     let mut issues = parsed.audit(&symbol, schema);
+                    if symbol.kind != "file" && !raw.trim().is_empty() {
+                        issues.extend(honesty_issues(&path, &text, &symbol, raw));
+                    }
                     local.drift += issues.len();
                     for (code, detail) in &issues {
                         self.budget
@@ -1560,6 +1566,123 @@ impl<'a> Comment<'a> {
         }
         Ok(out)
     }
+}
+
+fn is_exempt_test_symbol(path: &str, lang: &str, text: &str, symbol: &Symbol) -> bool {
+    if lang == "rust" {
+        if path.starts_with("tests/") || path.contains("/tests/") {
+            return true;
+        }
+        let before = &text[..symbol.start.min(text.len())];
+        let attrs = before
+            .lines()
+            .rev()
+            .take_while(|l| {
+                let t = l.trim();
+                t.is_empty() || t.starts_with('#') || t.starts_with("//")
+            })
+            .collect::<Vec<_>>();
+        if attrs.iter().any(|l| {
+            let t = l.trim();
+            t.starts_with("#[test]")
+                || t.starts_with("#[cfg(test)]")
+                || (t.starts_with("#[") && t.contains("::test]"))
+        }) {
+            return true;
+        }
+        if let Some(cfg_pos) = before.rfind("#[cfg(test)]") {
+            let tail = &before[cfg_pos..];
+            let mut depth = 0i32;
+            let mut opened = false;
+            for b in tail.bytes() {
+                match b {
+                    b'{' => {
+                        depth += 1;
+                        opened = true;
+                    }
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if opened && depth > 0 {
+                return true;
+            }
+        }
+    }
+    if lang == "kotlin"
+        && (path.contains("/src/test/")
+            || path.contains("/src/androidTest/")
+            || path.starts_with("src/test/"))
+    {
+        return true;
+    }
+    false
+}
+
+fn honesty_issues(
+    path: &str,
+    text: &str,
+    symbol: &Symbol,
+    raw: &str,
+) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains(" the the ") {
+        out.push((
+            "comment_doubled_word",
+            "comment contains a doubled word ('the the')".into(),
+        ));
+    }
+    if raw
+        .lines()
+        .any(|l| l.trim_start().starts_with("- `") && l.contains(") -> "))
+    {
+        out.push((
+            "comment_broken_param",
+            "parameter description swallowed a return type ('->')".into(),
+        ));
+    }
+    let claims_pure = lower.contains("no observable side effect")
+        || lower.contains("performs no i/o")
+        || lower.contains("is pure.");
+    if claims_pure {
+        let end = (symbol.start + 1200).min(text.len());
+        let mut snippet_end = end;
+        while !text.is_char_boundary(snippet_end) && snippet_end > symbol.start {
+            snippet_end -= 1;
+        }
+        let body = &text[symbol.start.min(text.len())..snippet_end];
+        let does_io = path.contains("/infrastructure/")
+            && [
+                "std::fs::",
+                "File::",
+                "OpenOptions",
+                "UnixStream",
+                "UnixListener",
+                "Command::new",
+                "Connection::open",
+                "std::env::",
+                "SystemTime::now",
+                "std::process::exit",
+            ]
+            .iter()
+            .any(|needle| body.contains(needle))
+            || [
+                "std::process::exit",
+                "SystemTime::now",
+                "UnixListener::bind",
+                "Command::new",
+            ]
+            .iter()
+            .any(|needle| body.contains(needle));
+        if does_io {
+            out.push((
+                "comment_false_purity",
+                "comment claims pure / no I/O, but function performs I/O, process, env, or clock access".into(),
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
