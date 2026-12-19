@@ -119,7 +119,7 @@ src/
 | `@{project}/generated-types` | generated TypeScript only | nothing | the projection of `contracts/` and of the staff DTOs (§10.2) |
 | `@{project}/wasm-redactor` | lazy worker around the redactor; the one entry point `new RedactorClient({ expectedApiVersion })` — the package imports its worker as a Vite `?worker&url` entry and resolves it against the host's own origin, so the web app and the extension pass only the committed `EXPECTED_WASM_API_VERSION` and no `wasmUrl`, `workerUrl` or `workerFactory` (the optional `workerUrl` exists only for a test stub) | nothing in `web/` but its own `pkg/` | the user web app and the extension; the staff console and the desktop app do not load it |
 | `@{project}/audio` | Opus capture and the Ogg writer | `@{project}/generated-types` (for `MAX_AUDIO_CHUNK_BYTES` and `UploadAudioRequest`) | the user web app only; a package because it owns WebCodecs and a Worklet (§5.2) |
-| `@{project}/charts` | SVG / Canvas 2D charts | `@{project}/ui` (tokens) | created with the first chart (staff queue metrics are the expected first) |
+| `@{project}/charts` | SVG / Canvas 2D charts | `@{project}/ui` (tokens) | created with the first user web chart |
 | `@{project}/wasm-graphics` | optional heavy rendering (the web renderer of L-150) and the heavy compute of `graphics-core` behind a visual (§11.4) | nothing in `web/` but its own `pkg/` | created on first adoption, under the §11.4 rule |
 
 Packages never import an app; an app imports a package only through its `package.json` `exports` entry (`src/index.ts`), never a deep path. `apps/desktop` is the only app that imports `@tauri-apps/api`.
@@ -171,7 +171,7 @@ Enforced by `@{project}/eslint-config` (`eslint-plugin-boundaries` element types
 
 ### 3.3 Package graph
 
-`apps/*` → `ui`, `api-client`, `i18n`, `generated-types`, (`wasm-redactor`, `audio`: user web app only), (`charts`, `wasm-graphics`: by adoption). `ui` → `i18n`. `api-client` → `generated-types`. `i18n` → `generated-types`. `charts` → `ui`. `audio` → `generated-types`. `generated-types`, `wasm-redactor`, `wasm-graphics` → nothing in `web/`. No cycle; `tooling/*` are dev dependencies only. The graph is checked from `package.json` `dependencies` by `scripts/check_boundaries.sh` (change request X10) and from imports by ESLint.
+`apps/*` → `ui`, `api-client`, `i18n`, `generated-types`, (`wasm-redactor`, `audio`: user web app only), (`charts` for the user web app and `wasm-graphics` for non-desktop apps by adoption). `ui` → `i18n`. `api-client` → `generated-types`. `i18n` → `generated-types`. `charts` → `ui`. `audio` → `generated-types`. `generated-types`, `wasm-redactor`, `wasm-graphics` → nothing in `web/`. No cycle; `tooling/*` are dev dependencies only. The graph is checked from `package.json` `dependencies` by `scripts/check_boundaries.sh` (change request X10) and from imports by ESLint.
 
 ### 3.4 Composition root and the feature-versus-entity rule
 

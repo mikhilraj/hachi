@@ -13,6 +13,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from importlib.util import find_spec
+from itertools import permutations
 from pathlib import Path
 from unittest import mock
 
@@ -6082,6 +6083,40 @@ class RepositoryScriptTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source, encoding="utf-8")
 
+    def test_rust_and_typescript_layer_edges_agree(self):
+        layers = ("domain", "application", "infrastructure", "presentation")
+        allowed = {("application", "domain"), ("infrastructure", "domain"),
+                   ("infrastructure", "application"), ("presentation", "application")}
+        rust = ("backend", "sdk", "contracts", "desktop", "graphics", "runtime", "wasm")
+        typescript = (("ts-sdk/src/modules/orders", "api"), ("wasm/worker/src", "presentation"))
+        for source, target in permutations(layers, 2):
+            with self.subTest(source=source, target=target):
+                # Rewrite every layer so only the edge under test is present.
+                files, origins = {}, set()
+                for workspace in rust:
+                    for layer in layers:
+                        path = f"{workspace}/crates/orders/{layer}/Cargo.toml"
+                        files[path] = f'[package]\nname = "orders-{layer}"\nversion = "1.0.0"\n'
+                        if layer == source:
+                            origins.add(path)
+                            files[path] += f'[dependencies]\norders-{target} = {{ path = "../{target}" }}\n'
+                for root, facade in typescript:
+                    destination = facade if target == "presentation" else target
+                    for layer in layers:
+                        folder = facade if layer == "presentation" else layer
+                        path = f"{root}/{folder}/sample.ts"
+                        files[f"{root}/{folder}/index.ts"] = 'export * from "./sample.js";\n'
+                        files[path] = "export const value = 1;\n"
+                        if layer == source:
+                            origins.add(path)
+                            files[path] = f'export {{ value }} from\n  "../{destination}/index.js";\n'
+                self.write_files(files)
+                legal = (source, target) in allowed
+                output = self.check_script("check_boundaries.sh", 0 if legal else 1)
+                violations = {line.split(":")[1].strip() for line in output
+                              if line.startswith("VIOLATION:") and "layer edge" in line}
+                self.assertEqual(violations, set() if legal else origins, output)
+
     def test_apps_use_only_their_permitted_packages(self):
         for app, package in (("staff-console", "audio"), ("desktop", "wasm-redactor")):
             self.write_files({
@@ -6135,9 +6170,13 @@ class RepositoryScriptTests(unittest.TestCase):
     def test_swift_package_local_sdk_prefix(self):
         path = "ios/swift-sdk/Package.swift"
         self.write_files({path: 'let folder = "../sdk-baselines"'})
+        self.assertIn("requires a tracked Swift SDK graph checker",
+                      "\n".join(self.check_script("check_boundaries.sh", 1)))
+        self.write_files({"ios/swift-sdk/Scripts/check_boundaries.py": "raise SystemExit(0)\n"})
         self.check_script("check_boundaries.sh", 0)
         self.write_files({path: 'let folder = "../sdk/crates"'})
-        self.check_script("check_boundaries.sh", 1)
+        self.assertIn("reaches another workspace",
+                      "\n".join(self.check_script("check_boundaries.sh", 1)))
 
     def test_module_declarations_across_physical_lines(self):
         self.write_files({"sdk/src/mod.rs": "pub mod\nchild;\npub (crate) mod one;\n",
@@ -6181,6 +6220,30 @@ class RepositoryScriptTests(unittest.TestCase):
         self.check_script("rename.sh", 0, "--check")
         self.write_files({path: '<Task TaskId="acme" DisplayName="Acme Reader"/>'})
         self.check_script("rename.sh", 1, "--check")
+
+    def test_sdk_barrels_check_every_statement(self):
+        for name in ("ts-sdk/src/index.ts", "wasm/worker/src/domain/index.ts"):
+            with self.subTest(name=name):
+                valid = ("/* exports only */ export type {\n  Item,\n} from\n  './models'; "
+                         "export * from './with;semicolon';\nexport * as views from './views'\n")
+                self.write_files({name: valid})
+                self.check_script("check_module_files.sh", 0)
+                for bad in ("export * from './surface'; export const bad = 1;",
+                            "export {\n  Name\n} from './surface'; const bad = 1;"):
+                    self.write_files({name: bad})
+                    violations = self.check_script("check_module_files.sh", 1)
+                    self.assertEqual(len(violations), 1)
+                    self.assertIn("barrel index.ts", violations[0])
+                    self.assertIn("bad", violations[0])
+                self.write_files({name: valid})
+
+    def test_only_named_rust_capability_facades_are_exempt(self):
+        code = "pub fn helper() {}\n"
+        self.write_files({"sdk/crates/shared/http/infrastructure/src/lib.rs": code})
+        self.check_script("check_module_files.sh", 0)
+        gateway = "sdk/crates/shared/gateway/infrastructure/src/lib.rs"
+        self.write_files({gateway: code})
+        self.assertIn(gateway, self.check_script("check_module_files.sh", 1)[0])
 
     def test_rust_module_attribute_after_semicolon(self):
         self.write_files({"sdk/src/mod.rs": "mod x; #[cfg(test)] mod tests;"})

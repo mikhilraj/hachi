@@ -1461,6 +1461,7 @@ pub(super) fn template(
     if let Some(s) = literal(mode)
         .or_else(|| literal("content"))
         .or_else(|| literal("source"))
+        .or_else(|| literal("code"))
     {
         return Ok(s.into());
     }

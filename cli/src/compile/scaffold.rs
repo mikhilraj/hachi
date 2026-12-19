@@ -1312,7 +1312,7 @@ impl Compiler {
         let (kind, name, feature) = (arg(args, "kind"), arg(args, "name"), arg(args, "feature"));
         let kotlin = android.is_some() || target == "wear-app";
         let swift = swift_target(target);
-        let Some((folder, code)) = self.layout(target, layer) else {
+        let Some((folder, code)) = self.layout(target, layer)? else {
             if kind != "repo" {
                 return Err(invalid("no matching folder and code template for layer"));
             }
@@ -1394,7 +1394,11 @@ impl Compiler {
         }
         let mut missing = BTreeSet::new();
         let dir = render::substitute(pattern, &slots, &mut missing)?;
-        if (swift || target == "wear-app")
+        if (swift
+            || matches!(
+                target,
+                "wear-app" | "typescript-sdk" | "rust-runtime" | "wasm-runtime"
+            ))
             && !self
                 .roots(target)
                 .iter()
@@ -1416,7 +1420,16 @@ impl Compiler {
             if index > 0 && (!kotlin || file.is_empty()) {
                 continue;
             }
-            let mut raw = render::template(&template, "skeleton", index, &slots)?;
+            // A worked example may depend on sibling declarations. In a new
+            // module use its independently buildable scaffold when supplied.
+            let mut raw = match template
+                .get("template")
+                .and_then(|t| t.get("scaffold"))
+                .and_then(Toml::as_str)
+            {
+                Some(text) => text.to_owned(),
+                None => render::template(&template, "skeleton", index, &slots)?,
+            };
             if target == "watchos-app"
                 && let Some(doc) = template
                     .get("documentation")
@@ -1452,6 +1465,8 @@ impl Compiler {
                 ".kt"
             } else if swift {
                 ".swift"
+            } else if target == "typescript-sdk" {
+                ".ts"
             } else {
                 ".rs"
             };
@@ -1828,7 +1843,31 @@ impl Compiler {
         Ok(true)
     }
 
-    fn layout(&self, target: &str, layer: &str) -> Option<(String, String)> {
+    // Node ESM resolves TypeScript sources through their emitted .js names.
+    fn typescript_barrel(&mut self, dir: &str, file: &str, sources: &[String]) -> Result<()> {
+        let barrel = format!("{dir}/index.ts");
+        let old = self.existing(&barrel)?;
+        let mut content = old.clone().unwrap_or_default();
+        let stem = file.trim_end_matches(".ts");
+        let export = format!("export * from \"./{stem}.js\";");
+        let visible = symbols::without_comments(&content, "typescript")?;
+        if !visible.lines().any(|line| line.trim() == export) {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&export);
+            content.push('\n');
+        }
+        self.propose(
+            &barrel,
+            "typescript-sdk",
+            old.as_deref(),
+            content,
+            sources.iter().cloned(),
+        )
+    }
+
+    fn layout(&mut self, target: &str, layer: &str) -> Result<Option<(String, String)>> {
         let prefix = format!("{target}/folder-structures/{layer}/");
         let category = match (target, layer) {
             ("kotlin-app" | "wear-app", _) => "screens",
@@ -1855,11 +1894,11 @@ impl Compiler {
             "typescript-sdk" => "typescript/modules/_template",
             // Desktop's [paths].folder describes a fixed shell layout, not a
             // parameterized Cargo module that this generator can register.
-            _ => return None,
+            _ => return Ok(None),
         };
         let mut candidates = vec![];
-        for n in self
-            .graph
+        let graph = self.graph.clone();
+        for n in graph
             .graph
             .node_weights()
             .filter(|n| n.kind == Kind::FolderStructure)
@@ -1869,7 +1908,19 @@ impl Compiler {
                 continue;
             };
             let base = format!("{target}/code-structures/{templates}");
-            let code = if target == "watchos-app" && layer == "presentation" {
+            let code = if matches!(target, "rust-runtime" | "wasm-runtime" | "typescript-sdk") {
+                // These layouts point at a specific template within the
+                // category, relative to the module's layer.
+                let layout = self.metadata(&n.path)?;
+                let Some(template) = layout
+                    .get("files")
+                    .and_then(|f| f.get("template"))
+                    .and_then(Toml::as_str)
+                else {
+                    continue;
+                };
+                format!("{base}/{layer}/{}", path(template)?)
+            } else if target == "watchos-app" && layer == "presentation" {
                 format!("{base}/{rel}")
             } else {
                 format!("{base}/{layer}/{rel}")
@@ -1884,10 +1935,10 @@ impl Compiler {
                 candidates.push((n.id != category, folder == n.path, n.path.clone(), code));
             }
         }
-        candidates
+        Ok(candidates
             .into_iter()
             .min()
-            .map(|(_, _, folder, code)| (folder, code))
+            .map(|(_, _, folder, code)| (folder, code)))
     }
 
     pub(super) fn scaffold(mut self, args: &Args) -> Result<Value> {
@@ -2061,6 +2112,17 @@ impl Compiler {
                     .unwrap_or_else(|| t.clone()),
             };
             if t == ARBITER {
+                // Artifact consumers own the pin, never the producer workspace.
+                let artifact_mode = match self.optional_metadata("contracts.toml")? {
+                    Some(pin) => field(&pin, "mode") == "artifact",
+                    None => self
+                        .repo
+                        .dir
+                        .is_file(crate::contracts_artifact::NEUTRAL_LOCK_FILE)?,
+                };
+                if artifact_mode {
+                    continue;
+                }
                 let folder = "_cross_target/folder-structures/contracts/api_domain.toml";
                 let doc = self.metadata(folder)?;
                 let krate = doc
@@ -2150,9 +2212,16 @@ impl Compiler {
                         else {
                             continue;
                         };
-                        if swift_target(&t) {
+                        if swift_target(&t) || t == "typescript-sdk" {
                             for (file, body) in artifacts {
                                 self.seed(&format!("{prefix}{dir}/{file}"), &t, body, &sources)?;
+                                if t == "typescript-sdk" {
+                                    self.typescript_barrel(
+                                        &format!("{prefix}{dir}"),
+                                        &file,
+                                        &sources,
+                                    )?;
+                                }
                             }
                             continue;
                         }
@@ -2206,6 +2275,15 @@ impl Compiler {
                         } else {
                             let [(file, body)] = artifacts.as_slice() else {
                                 return Err(invalid("expected a single Rust artifact"));
+                            };
+                            // The runtime layouts use repo-relative app_path,
+                            // while older Rust layouts are workspace-relative.
+                            let project = if matches!(t.as_str(), "rust-runtime" | "wasm-runtime") {
+                                project.strip_prefix(&format!("{root}/")).ok_or_else(|| {
+                                    invalid("source path outside selected workspace")
+                                })?
+                            } else {
+                                project
                             };
                             let project_root = format!("{prefix}{root}/{project}");
                             let manifest_path = format!("{project_root}/Cargo.toml");

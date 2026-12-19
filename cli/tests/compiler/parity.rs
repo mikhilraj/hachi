@@ -176,8 +176,14 @@ fn fixture() -> TempDir {
             } else {
                 "catalog"
             };
+            let layers = if target == "wasm-runtime" {
+                fs::create_dir_all(repo.join("wasm/crates/catalog/domain")).unwrap();
+                "['domain','application']".to_owned()
+            } else {
+                format!("['{layer}']")
+            };
             product.push_str(&format!(
-                "[[modules]]\nname='{module}'\ntarget='{target}'\nlayers=['{layer}']\n"
+                "[[modules]]\nname='{module}'\ntarget='{target}'\nlayers={layers}\n"
             ));
         }
         write_file(&repo.join(path), source(path).1);
@@ -264,9 +270,6 @@ fn scoped_queries_graph_and_workflows() {
             "graphics",
             "python-worker",
             "react-web",
-            "rust-runtime",
-            "typescript-sdk",
-            "wasm-runtime",
         ])
     );
     assert!(plan["next_questions"].as_array().unwrap().iter().any(|q| {
@@ -287,6 +290,9 @@ fn scoped_queries_graph_and_workflows() {
         "contracts/",
         "backend/",
         "sdk/",
+        "runtime/",
+        "ts-sdk/",
+        "wasm/",
         "ios/swift-sdk/",
         "ios/swift-app/",
         "macos/macos-app/",
@@ -886,9 +892,15 @@ fn swift_sdk_module_names_are_matched_in_full() {
     let repo = tmp.path();
     let manifest = repo.join(".code-generation-config/product/product.toml");
     let mut product = fs::read_to_string(&manifest).unwrap();
+    for component in ["Orders", "BackOrders"] {
+        fs::create_dir_all(repo.join(format!(
+            "ios/swift-sdk/Sources/AcmeSdk{component}Application"
+        )))
+        .unwrap();
+    }
     for name in ["orders", "back-orders"] {
         product.push_str(&format!(
-            "[[modules]]\ntarget='swift-sdk'\nname='{name}'\nlayers=['domain','api']\n"
+            "[[modules]]\ntarget='swift-sdk'\nname='{name}'\nlayers=['domain','application','api']\n"
         ));
     }
     write_file(&manifest, &product);
@@ -999,4 +1011,170 @@ fn swift_skeletons_select_the_primary_declaration_through_modifiers_and_generics
         );
     }
     s.finish();
+}
+
+// Use the shipped application and templates. The compact parity fixture only
+// copies the registry and a few schemas and cannot exercise module generation.
+fn runtime_example() -> (TempDir, McpSession) {
+    let tmp = TempDir::new("runtime-example");
+    copy_dir_recursive(
+        &real_stack_root().join("examples/library-runtime"),
+        &tmp.path().join(".hachi"),
+    );
+    let session = McpSession::spawn(|cmd| {
+        cmd.current_dir(tmp.path())
+            .env("HACHI_LOCAL_PATH", real_stack_root());
+    });
+    (tmp, session)
+}
+
+#[test]
+fn runtime_module_previews_use_real_layers_and_respect_artifact_consumers() {
+    let (tmp, mut session) = runtime_example();
+    let repo = tmp.path();
+    for (target, root) in [
+        ("rust-runtime", "runtime"),
+        ("wasm-runtime", "wasm"),
+        ("typescript-sdk", "ts-sdk"),
+    ] {
+        let plan = preview(
+            &mut session,
+            repo,
+            "hachi_scaffold",
+            json!({"target":target,"kind":"module","name":"holdings"}),
+        );
+        assert_eq!(plan["next_questions"], json!([]));
+        let paths: BTreeSet<_> = plan["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| op["path"].as_str().unwrap())
+            .collect();
+        assert!(!paths.is_empty());
+        assert!(paths.iter().all(|p| p.starts_with(&format!("{root}/"))));
+        if target == "typescript-sdk" {
+            assert!(paths.iter().all(|p| p.ends_with(".ts")));
+            for (category, suffix) in [
+                ("domain/models", "model"),
+                ("application/orchestration", "use_case"),
+                ("infrastructure/adapters", "adapter"),
+                ("api/surfaces", "surface"),
+            ] {
+                let dir = repo.join("ts-sdk/src/modules/holdings").join(category);
+                let stem = format!("holdings_{suffix}");
+                assert!(
+                    fs::read_to_string(dir.join(format!("{stem}.ts")))
+                        .unwrap()
+                        .contains("Holdings")
+                );
+                assert_eq!(
+                    fs::read_to_string(dir.join("index.ts")).unwrap(),
+                    format!("export * from \"./{stem}.js\";\n")
+                );
+            }
+        } else {
+            let workspace = fs::read_to_string(repo.join(root).join("Cargo.toml"))
+                .unwrap()
+                .parse::<toml::Value>()
+                .unwrap();
+            for (layer, category) in [
+                ("domain", "models"),
+                ("application", "orchestration"),
+                ("infrastructure", "adapters"),
+                ("presentation", "exports"),
+            ] {
+                let member = format!("crates/holdings/{layer}");
+                assert!(
+                    workspace["workspace"]["members"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&toml::Value::String(member.clone()))
+                );
+                let src = repo.join(root).join(member).join("src");
+                assert_eq!(
+                    fs::read_to_string(src.join("lib.rs")).unwrap(),
+                    format!("pub mod {category};\n")
+                );
+                let file = fs::read_to_string(src.join(category).join("holdings.rs")).unwrap();
+                assert!(file.contains("Holdings"));
+                syn::parse_file(&file).unwrap();
+            }
+        }
+    }
+    let args = json!({"target":"_cross_target","kind":"repo","name":"samplelib"});
+    let paths = |session: &mut McpSession| {
+        let plan = tool_payload(&session.call("hachi_scaffold", args.clone()));
+        assert_eq!(plan["next_questions"], json!([]));
+        plan["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| op["path"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        paths(&mut session)
+            .iter()
+            .any(|p| p == "contracts/Cargo.toml")
+    );
+    write_file(
+        &repo.join(".hachi/contracts.toml"),
+        "schema_version=1\nmode='artifact'\n",
+    );
+    let independent = paths(&mut session);
+    assert!(independent.iter().any(|p| p == "wasm/Cargo.toml"));
+    assert!(!independent.iter().any(|p| p.starts_with("contracts/")));
+    session.finish();
+}
+
+#[test]
+fn runtime_templates_render_their_literal_code() {
+    let (_tmp, mut session) = runtime_example();
+    let root = real_stack_root();
+    for (target, dir, expected) in [
+        ("rust-runtime", "runtime", 16),
+        ("typescript-sdk", "ts-sdk", 17),
+        ("wasm-runtime", "wasm", 14),
+    ] {
+        let mut count = 0;
+        let mut pending = vec![root.join(target).join("code-structures")];
+        while let Some(parent) = pending.pop() {
+            for entry in fs::read_dir(parent).unwrap() {
+                let file = entry.unwrap().path();
+                if file.is_dir() {
+                    pending.push(file);
+                    continue;
+                }
+                if file.extension().is_none_or(|ext| ext != "toml") {
+                    continue;
+                }
+                let path = file.strip_prefix(&root).unwrap();
+                let ext = if path.starts_with(format!("{target}/code-structures/typescript")) {
+                    "ts"
+                } else {
+                    "rs"
+                };
+                let doc = fs::read_to_string(&file)
+                    .unwrap()
+                    .parse::<toml::Value>()
+                    .unwrap();
+                let args = json!({
+                    "target": target,
+                    "template_path": path,
+                    "mode": "skeleton",
+                    "output_path": format!("{dir}/src/preview.{ext}"),
+                });
+                let plan = tool_payload(&session.call("hachi_render_artifact", args));
+                assert_eq!(plan["next_questions"], json!([]), "{path:?}");
+                assert_eq!(
+                    plan["operations"][0]["content"],
+                    doc["template"]["code"].as_str().unwrap(),
+                    "{path:?}"
+                );
+                count += 1;
+            }
+        }
+        assert_eq!(count, expected);
+    }
+    session.finish();
 }

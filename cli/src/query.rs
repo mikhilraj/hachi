@@ -134,18 +134,20 @@ fn marked(item: &toml_edit::Item, text: &str) -> bool {
             && (0..).map_while(|i| item.get(i)).any(|v| marked(v, text))
 }
 
-fn module_layer(target: &str, layer: &str) -> bool {
-    match target {
-        "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" => matches!(
-            layer,
-            "domain" | "application" | "infrastructure" | "presentation"
-        ),
-        "kotlin-sdk" | "swift-sdk" | "typescript-sdk" => {
-            matches!(layer, "domain" | "application" | "infrastructure" | "api")
-        }
-        "kotlin-app" => layer == "presentation",
-        _ => true,
-    }
+// Product modules must include the inner layers their public surface needs.
+// Shared capability crates and presentation-only host features have separate layouts.
+fn valid_module_layers(target: &str, layers: &BTreeSet<&str>) -> bool {
+    let public = match target {
+        "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" => "presentation",
+        "kotlin-sdk" | "swift-sdk" | "typescript-sdk" => "api",
+        "kotlin-app" => return layers.len() == 1 && layers.contains("presentation"),
+        _ => return true,
+    };
+    layers.contains("domain")
+        && (!layers.contains(public) || layers.contains("application"))
+        && layers.iter().all(|&layer| {
+            matches!(layer, "domain" | "application" | "infrastructure") || layer == public
+        })
 }
 
 /// Summary of one `[[modules]]` row from `product/product.toml`.
@@ -1298,12 +1300,10 @@ fn load_scope_from(
                         layers.is_empty()
                             || layers.iter().any(|layer| {
                                 layer.as_str().is_none_or(|s| {
-                                    unanswered_value(s)
-                                        || s.trim() != s
-                                        || !seen.insert(s)
-                                        || !module_layer(&target, s)
+                                    unanswered_value(s) || s.trim() != s || !seen.insert(s)
                                 })
                             })
+                            || !valid_module_layers(&target, &seen)
                     })
                 });
             let module = ModuleSummary {
@@ -3373,6 +3373,36 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use super::*;
+
+    #[test]
+    fn module_layers_enforce_domain_and_no_public_skip() {
+        for (targets, public) in [
+            (
+                &["rust-sdk", "rust-backend", "rust-runtime", "wasm-runtime"][..],
+                "presentation",
+            ),
+            (&["kotlin-sdk", "swift-sdk", "typescript-sdk"][..], "api"),
+        ] {
+            for target in targets {
+                assert!(valid_module_layers(target, &["domain"].into()));
+                assert!(valid_module_layers(
+                    target,
+                    &["domain", "infrastructure"].into()
+                ));
+                assert!(valid_module_layers(
+                    target,
+                    &["domain", "application", public].into()
+                ));
+                assert!(!valid_module_layers(target, &["application"].into()));
+                assert!(!valid_module_layers(target, &["domain", public].into()));
+                assert!(!valid_module_layers(
+                    target,
+                    &["domain", "composition"].into()
+                ));
+            }
+        }
+        assert!(valid_module_layers("kotlin-app", &["presentation"].into()));
+    }
 
     fn scratch(label: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);

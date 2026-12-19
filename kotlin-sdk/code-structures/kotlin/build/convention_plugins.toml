@@ -1468,7 +1468,7 @@ private fun requiredPomValue(target: Project, key: String): Provider<String> {
  *
  * Mapping:
  * - :sdk:runtime, :sdk:kernel and :sdk:shared:common:api are public
- * - :sdk:{module}:api with exactly three colons is public
+ * - :sdk:{module}:api needs one nonblank, non-reserved module name
  * - Any other :sdk:shared: project and every domain, application, infrastructure, test or fixture
  *   project is not
  *
@@ -1476,7 +1476,7 @@ private fun requiredPomValue(target: Project, key: String): Provider<String> {
  *
  * Threading: Any thread; the publishing plugin calls it during configuration.
  *
- * Visibility: Internal to the build-logic module; only the publishing plugin calls it.
+ * Visibility: Internal to build logic, shared by publishing and the layer firewall.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -1489,8 +1489,7 @@ private fun requiredPomValue(target: Project, key: String): Provider<String> {
  */
 internal fun isPublicProject(path: String): Boolean =
     path == ":sdk:runtime" || path == ":sdk:kernel" || path == ":sdk:shared:common:api" ||
-        (path.startsWith(":sdk:") && !path.startsWith(":sdk:shared:") &&
-            path.endsWith(":api") && path.count { it == ':' } == 3)
+        (path.endsWith(":api") && !path.startsWith(":sdk:shared:") && sdkPathFailure(path) == null)
 
 /** KGP's ABI validation against the committed `api/` dump, with the internal-API marker excluded;
  * since KGP 2.4 configuring `abiValidation { }` is what turns it on, with no `enabled` flag. */
@@ -2291,7 +2290,7 @@ private class OwnerTomlReader(
     }
 }
 
-/** Edge failures of one project's production and test dependencies and of its own shared path, each
+/** Edge failures of one project's production and test dependencies and of its own SDK path, each
  * (configuration, edge) pair checked on its own and the list deduplicated. */
 private fun edgeFailures(
     projectPath: String,
@@ -2299,13 +2298,13 @@ private fun edgeFailures(
     android: Boolean,
 ): List<String> {
     val failures: MutableList<String> = mutableListOf()
-    sharedPathFailure(projectPath)?.let(failures::add)
+    sdkPathFailure(projectPath)?.let(failures::add)
     declared.map { it.split('|') }
         .filter { (_, kind, _) -> kind == "project" }
         .forEach { edge ->
             val (configuration, _, to) = edge
             val (test, exposed, outgoing) = edge.drop(3)
-            sharedPathFailure(to)?.let(failures::add)
+            sdkPathFailure(to)?.let(failures::add)
             val reason = layerEdgeFailure(
                 projectPath, to,
                 exposed = exposed.toBoolean(),
@@ -2324,14 +2323,47 @@ private fun layerOf(path: String): String? = path.substringAfterLast(':').takeIf
 /** The module part of a project path. */
 private fun moduleOf(path: String): String = path.substringBeforeLast(':')
 
-/** A code-bearing or depended-on :sdk:shared: project ends in a layer (S-68); checked for a project
- * and each project it depends on, so a flat path is reported where it is declared and used. */
-private fun sharedPathFailure(path: String): String? =
-    if (path.startsWith(":sdk:shared:") && layerOf(path) == null) {
-        "$path is a flat shared project; it must end in a layer (S-68)"
-    } else {
-        null
+/**
+ * Validate one endpoint of an SDK dependency before checking its layer (S-68).
+ *
+ * Purpose: Publishing and the dependency firewall must agree on valid project names. Checking
+ * only the layer suffix would accept nested projects, missing names and reserved module names.
+ * Validate both ends of each dependency so an invalid project is reported wherever it is used.
+ *
+ * Signature: internal fun sdkPathFailure(path: String): String? accepts one project path and
+ * returns a nullable diagnostic.
+ *
+ * Parameters:
+ * - path: The absolute Gradle project path of the source or destination project.
+ *
+ * Returns: A diagnostic naming the invalid project path, or null when the path is valid.
+ *
+ * Exceptions: None. The check uses only string comparisons and set membership.
+ *
+ * Mapping:
+ * - Accept the fixed runtime, kernel, fixture and test projects.
+ * - Require one nonblank, non-reserved module or shared capability name before the layer.
+ * - Reject every other project path with an S-68 diagnostic.
+ *
+ * Side Effects: None. The check reads immutable project names and layer definitions.
+ *
+ * Threading: Any thread can validate a path independently during Gradle configuration.
+ *
+ * Visibility: Internal to build logic, shared by publishing and the layer firewall.
+ */
+internal fun sdkPathFailure(path: String): String? {
+    if (path == RUNTIME || path == KERNEL || path == FIXTURE || path in TEST_PROJECTS) return null
+    val shared = path.startsWith(":sdk:shared:")
+    val prefix = if (shared) ":sdk:shared:" else ":sdk:"
+    val name = path.removePrefix(prefix).substringBefore(':')
+    if (!path.startsWith(prefix) || name.isBlank() || layerOf(path) == null ||
+        path.count { it == ':' } != (if (shared) 4 else 3) ||
+        name in setOf("shared", "kernel", "runtime", "fixture", "testing", "testing-android")
+    ) {
+        return "$path must be a fixed SDK project or :sdk:(shared:)<name>:<layer> (S-68)"
     }
+    return null
+}
 
 /** Null when layer-dependencies.toml allows `from -> to`; otherwise the reason it does not. The
  * special projects come first. Production `api` project edges must join two public projects. */
@@ -2353,6 +2385,7 @@ private fun layerEdgeFailure(
             "an api dependency is allowed only between public SDK projects"
         // JVM fakes export domain contracts onto the consumer's compile classpath.
         to == ":sdk:testing" && layerOf(from) == "api" -> "api tests cannot import domain fakes"
+        from in TEST_PROJECTS && to in TEST_PROJECTS -> "fake projects cannot depend on one another"
         test && to == ":sdk:testing" -> null
         test && android && to == ":sdk:testing-android" -> null
         to in TEST_PROJECTS -> "test-only dependency or Android fakes in a JVM project"
@@ -2369,8 +2402,9 @@ private fun layerEdgeFailure(
             if (to == ":sdk:shared:common:api" || (toLayer == "api" && !sharedTo)) null
             else "testing-android sees the kernel, shared:common:api and module api projects only"
         from == ":sdk:testing" ->
-            if (toLayer == "domain" && !to.startsWith(OBSERVABILITY)) null
-            else "testing sees the kernel and the domain contracts only"
+            if ((toLayer == "domain" && !sharedTo) ||
+                to == ":sdk:shared:core:domain" || to == ":sdk:shared:gate:domain") null
+            else "testing sees only the kernel, module domains and core and gate contracts"
         to == KEYSTORE_OWNER -> "only $RUNTIME reaches $KEYSTORE_OWNER"
         else -> layeredEdgeFailure(from, to)
     }
@@ -2404,7 +2438,7 @@ private fun layeredEdgeFailure(from: String, to: String): String? {
             to == ":sdk:shared:core:application" || to == OBSERVABILITY_APPLICATION
         "infrastructure" -> (sameModule && toLayer != "api") ||
             to == ":sdk:shared:core:domain" || to == ":sdk:shared:gate:domain" ||
-            to.startsWith(OBSERVABILITY)
+            (to.startsWith(OBSERVABILITY) && toLayer != "api")
         "api" -> (sameModule && toLayer == "application") || to == ":sdk:shared:common:api" ||
             to == ":sdk:shared:core:application" || to == OBSERVABILITY_APPLICATION
         else -> false

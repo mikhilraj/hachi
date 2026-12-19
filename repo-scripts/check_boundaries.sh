@@ -53,7 +53,7 @@
 # include in that target (c/src/graphics/x.h for "graphics/x.h" under -Ic/src); then, from the
 # including file's folder, a spelling whose .. climbs out of the repository root and a quoted
 # spelling found nowhere else. Any other angle spelling is a system or vendored header
-# (<android/log.h>, <ios/x.h>). An include from ios/swift-sdk/ into rust-sdk fails, because that
+# (<android/log.h>, <ios/x.h>). An include from ios/swift-sdk/ or c/ into rust-sdk fails. That
 # edge is artefact-only. Not read: a directive split by a backslash continuation,
 # a macro spelling (#include HEADER),
 # #include_next and #import, files ending .hh, .hxx, .inc, .ipp, .m or .mm, and a header reached
@@ -116,7 +116,7 @@ if [[ ! -e "$CFG" && ! -L "$CFG" && ( -e .code-generation-config || -L .code-gen
 fi
 CONTRACT_MODE="workspace"
 if [ -f "$ROOT_ABS/$CFG/contracts.toml" ] &&
-   grep -Eq '^[[:space:]]*mode[[:space:]]*=[[:space:]]*"artifact"' "$ROOT_ABS/$CFG/contracts.toml"; then
+   grep -Eq "^[[:space:]]*mode[[:space:]]*=[[:space:]]*(\"artifact\"|'artifact')" "$ROOT_ABS/$CFG/contracts.toml"; then
   CONTRACT_MODE="artifact"
 elif [ -f "$ROOT_ABS/contracts.lock.json" ]; then
   CONTRACT_MODE="artifact"
@@ -1713,27 +1713,32 @@ EOF
   self_test_add_file android/settings.gradle.kts <<'EOF'
 include(":sdk:kernel")
 include(":sdk:runtime")
-include(":sdk:shared:extra:api")
+include(":sdk:billing:api")
 include(":app")
 EOF
   self_test_add_file android/sdk/runtime/build.gradle.kts <<'EOF'
 dependencies {
     api(
-        project(":sdk:shared:extra:api")
+        project(":sdk:billing:api")
     )
 }
 EOF
-  self_test_add_file android/sdk/shared/extra/api/build.gradle.kts <<'EOF'
+  self_test_add_file android/sdk/billing/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:runtime"))
-    implementation(project(":sdk:shared:extra:api"))
+    implementation(project(":sdk:billing:api"))
 }
 EOF
   self_test_seal
   self_test_run "a multi-line runtime api(...) is in the public set" 0 "check-boundaries: OK"
+
+  self_test_one_file android/sdk/runtime/build.gradle.kts \
+    "runtime cannot expose a shared capability API other than common" 1 \
+    "may not expose internal project :sdk:shared:billing:api" \
+    <<< 'dependencies { api(project(":sdk:shared:billing:api")) }'
 
   # SF-4: project(path = ...) and more than one project(...) on a line.
   self_test_new_case gradle-project-path-arg
@@ -1902,27 +1907,27 @@ EOF
   self_test_add_file android/settings.gradle.kts <<'EOF'
 include(":sdk:kernel")
 include(":sdk:runtime")
-include(":sdk:shared:extra:api")
+include(":sdk:billing:api")
 include(":app")
 EOF
   self_test_add_file android/sdk/runtime/build.gradle.kts <<'EOF'
 dependencies {
     api( // public surface
-        project(":sdk:shared:extra:api")
+        project(":sdk:billing:api")
     )
 }
 EOF
-  self_test_add_file android/sdk/shared/extra/api/build.gradle.kts <<'EOF'
+  self_test_add_file android/sdk/billing/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:runtime"))
-    implementation(project(":sdk:shared:extra:api"))
+    implementation(project(":sdk:billing:api"))
 }
 EOF
   self_test_seal
-  self_test_run "api( // note still adds :sdk:shared:extra:api to the public set" 0 "check-boundaries: OK"
+  self_test_run "api( // note still adds :sdk:billing:api to the public set" 0 "check-boundaries: OK"
 
   self_test_new_case gradle-underivable-project-target
   self_test_add_file android/settings.gradle.kts <<'EOF'
@@ -1981,7 +1986,7 @@ EOF
   self_test_add_file android/settings.gradle.kts <<'EOF'
 include(":sdk:kernel")
 include(":sdk:runtime")
-include(":sdk:shared:extra:api")
+include(":sdk:billing:api")
 include(":app")
 EOF
   self_test_add_file android/sdk/runtime/build.gradle.kts <<'EOF'
@@ -1989,16 +1994,16 @@ dependencies {
     api(project(":sdk:kernel"))
 }
 EOF
-  self_test_add_file android/sdk/shared/extra/api/build.gradle.kts <<'EOF'
+  self_test_add_file android/sdk/billing/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
-    implementation(project(":sdk:shared:extra:api"))
+    implementation(project(":sdk:billing:api"))
 }
 EOF
   self_test_seal
-  self_test_run "an unlisted :sdk:shared:extra:api used by the app fails" 1 "not a public sdk project"
+  self_test_run "an unlisted :sdk:billing:api used by the app fails" 1 "not a public sdk project"
 
   self_test_new_case gradle-private-feature
   self_test_add_file android/settings.gradle.kts <<'EOF'
@@ -3092,6 +3097,35 @@ EOF
     "only :sdk:runtime may depend on :sdk:shared:keystore:infrastructure" <<'EOF'
 dependencies { testImplementation(project(":sdk:shared:keystore:infrastructure")) }
 EOF
+  self_test_one_file android/sdk/agent/application/build.gradle.kts "feature application rejects unrelated shared application" 1 \
+    ":sdk:agent:application may not depend on :sdk:shared:gate:application" <<'EOF'
+dependencies { implementation(project(":sdk:shared:gate:application")) }
+EOF
+  self_test_one_file android/sdk/agent/application/build.gradle.kts "feature application sees core and observability" 0 \
+    "check-boundaries: OK" <<'EOF'
+dependencies {
+    implementation(project(":sdk:shared:core:application"))
+    testImplementation(project(":sdk:shared:observability:application"))
+    testImplementation(project(":sdk:agent:domain"))
+    testImplementation(project(":sdk:testing"))
+}
+EOF
+  self_test_one_file android/sdk/agent/domain/build.gradle.kts "domain tests cannot depend on infrastructure" 1 \
+    "forbidden SDK DDD layer edge domain -> infrastructure" <<'EOF'
+dependencies { testImplementation(project(":sdk:agent:infrastructure")) }
+EOF
+  self_test_one_file android/sdk/agent/application/build.gradle.kts "tests cannot cross feature modules" 1 \
+    "cross-module SDK edge :sdk:agent:application -> :sdk:lending:domain" <<'EOF'
+dependencies { testImplementation(project(":sdk:lending:domain")) }
+EOF
+  self_test_one_file android/sdk/agent/domain/build.gradle.kts "JVM tests cannot import Android fakes" 1 \
+    "JVM SDK project :sdk:agent:domain" <<'EOF'
+dependencies { testImplementation(project(":sdk:testing-android")) }
+EOF
+  self_test_one_file android/sdk/agent/api/build.gradle.kts "Android API tests can import surface fakes" 0 \
+    "check-boundaries: OK" <<'EOF'
+dependencies { testImplementation(project(":sdk:testing-android")) }
+EOF
   for st_variant in gate:application util:api; do
     self_test_one_file android/sdk/agent/api/build.gradle.kts "feature API rejects shared:$st_variant" 1 \
       ":sdk:agent:api may not depend on :sdk:shared:$st_variant" <<EOF
@@ -3366,7 +3400,7 @@ dependencies {
 EOF
   self_test_seal
   self_test_run "S-68 :sdk:*:api testImplementation -> :sdk:*:domain fails" 1 \
-    "test configuration in :sdk:*:api may not depend on"
+    "forbidden SDK DDD layer edge api -> domain"
 
   self_test_new_case gradle-s68-non-ddd-feature-project-fails
   self_test_add_file android/settings.gradle.kts <<'EOF'
@@ -5573,13 +5607,17 @@ EOF
     "include edge c-lib -> rust-backend" <<'EOF'
 #include "../../backend/crates/x.h"
 EOF
-  self_test_one_file c/tests/a.c "angle include to permitted sdk passes" 0 \
-    "check-boundaries: OK" <<'EOF'
+  self_test_one_file c/tests/a.c "angle include to SDK source fails" 1 \
+    "reaches a rust-sdk source path" <<'EOF'
 #include <sdk/include/y.h>
 EOF
-  self_test_one_file c/tests/a.c "quoted repo-root include to permitted sdk passes" 0 \
-    "check-boundaries: OK" <<'EOF'
+  self_test_one_file c/examples/main.c "quoted repo-root include to SDK source fails" 1 \
+    "reaches a rust-sdk source path" <<'EOF'
 #include "sdk/include/y.h"
+EOF
+  self_test_one_file c/tests/abi/test_core.c "relative include to SDK source fails" 1 \
+    "reaches a rust-sdk source path" <<'EOF'
+#include "../../../sdk/crates/hidden.h"
 EOF
   self_test_one_file c/tests/a.c "system and own C includes pass" 0 \
     "check-boundaries: OK" <<'EOF'
@@ -5814,6 +5852,13 @@ more text )a"b";
 #include <backend/crates/x.h>
 EOF
 
+  self_test_one_file ios/swift-sdk/Package.swift "a Swift SDK manifest requires its graph checker" 1 \
+    "requires a tracked Swift SDK graph checker" <<< 'let package = Package(name: "Books")'
+  self_test_one_file macos/macos-app/Package.swift "macOS cannot import the native SDK directly" 1 \
+    "another workspace" <<< 'let sdk = .package(path: "../../sdk")'
+  self_test_one_file macos/macos-app/Package.swift "macOS can use the Swift SDK package" 0 \
+    "check-boundaries: OK" <<< 'let sdk = .package(path: "../../ios/swift-sdk")'
+
   # Only a tracked iOS helper runs: an untracked copy must not change the verdict.
   self_test_new_case ios-untracked-helper-ignored
   self_test_add_file ios/swift-sdk/Sources/CoreShim/shim.c <<'EOF'
@@ -5990,6 +6035,99 @@ EOF
   self_test_add_file wasm/worker/src/presentation/bad.ts <<< 'import { x } from "../../../ts-sdk/src/index"; export const h = window.location.href;'
   self_test_seal
   self_test_run "wasm-runtime worker DOM global and ts-sdk cycle fail (S-72)" 1 "DOM global forbidden"
+
+  # Independent S-69/S-71/S-72 regressions. Each failure requires its own diagnostic.
+  self_test_new_case s69-single-quoted-artifact
+  self_test_add_file .hachi/contracts.toml <<< "mode = 'artifact'"
+  self_test_add_file backend/Cargo.toml <<'EOF'
+[workspace.dependencies]
+shared-api-domain = { path = "../contracts/crates/shared/api/domain" }
+EOF
+  self_test_seal
+  self_test_run_with_stack_root "single-quoted artifact mode rejects a sibling path" 1 \
+    'mode = "artifact"' "$STACK"
+
+  self_test_one_file ts-sdk/src/modules/lending/api/surface.ts \
+    "multiline from retains its layer edge" 1 "layer edge api -> domain" <<'EOF'
+import type {
+  Loan
+} from /* heading */
+  "../domain/loan.js"
+EOF
+  self_test_one_file wasm/worker/src/domain/types.ts \
+    "worker comments and strings do not name globals or dependencies" 0 "check-boundaries: OK" <<'EOF'
+/* window.location
+   import "@demo/sdk" */
+const text = "document and localStorage";
+const matcher = /sessionStorage/;
+EOF
+  self_test_one_file wasm/worker/src/domain/types.ts \
+    "worker globals after block comments are checked" 1 "DOM global forbidden" \
+    <<< '/* ignored */ const href = window.location.href'
+  self_test_one_file wasm/worker/src/presentation/worker.ts \
+    "worker import from SDK is acyclic even without a DOM reference" 1 "cannot depend on typescript-sdk" \
+    <<< 'import "@demo/sdk/client"'
+  self_test_new_case s72-worker-domain-composition
+  self_test_add_file wasm/worker/src/domain/test.ts <<< 'import "../composition/main.js"'
+  self_test_add_file wasm/worker/src/composition/main.ts <<< 'export const value = 1'
+  self_test_seal
+  self_test_run "worker domain cannot depend on its composition root" 1 "layer edge domain -> composition"
+  self_test_one_file ts-sdk/src/modules/lending/api/surface.ts \
+    "SDK api cannot depend on composition" 1 "layer edge api -> composition" \
+    <<< 'import "../../../composition/main.js"'
+  self_test_one_file ts-sdk/src/modules/lending/application/orchestration/use.ts \
+    "SDK category consumers cannot bypass the barrel" 1 "bypasses index.ts barrel" \
+    <<< 'import "../../domain/models/item.js"'
+  self_test_new_case s71-sdk-barrel-imports
+  self_test_add_file ts-sdk/src/modules/lending/application/orchestration/use.ts \
+    <<< 'import "../../domain/models/index.js"'
+  self_test_add_file ts-sdk/src/modules/lending/domain/models/index.ts <<< 'export * from "./item.js"'
+  self_test_seal
+  self_test_run "SDK categories can re-export leaves and consume other barrels" 0 "check-boundaries: OK"
+
+  local sdk_dir dep
+  for sdk_dir in ts-sdk wasm/worker; do
+    for dep in file:../../../outside link:../../../outside ../../../outside; do
+      self_test_one_file "$sdk_dir/package.json" "$sdk_dir rejects dependency $dep" \
+        1 "resolves outside the repo" <<< "{\"dependencies\":{\"external\":\"$dep\"}}"
+    done
+    self_test_new_case "sdk-link-$ST_CASES"
+    self_test_add_file "$sdk_dir/package.json" <<< '{"devDependencies":{"local":"file:linked/pkg"}}'
+    self_test_seal
+    # Untracked build outputs can include symlinks absent from git ls-files.
+    ln -s "$ST_ROOT" "$ST_CASE/$sdk_dir/linked"
+    self_test_run "$sdk_dir rejects an external symlink dependency" 1 "resolves outside the repo"
+  done
+  self_test_one_file wasm/worker/package.json \
+    "worker cannot depend on an SDK package" 1 "cannot depend on typescript-sdk" \
+    <<< '{"peerDependencies":{"@demo/sdk":"1.0.0"}}'
+  self_test_one_file wasm/worker/package.json \
+    "worker cannot reach SDK by relative path" 1 "cannot depend on typescript-sdk" \
+    <<< '{"optionalDependencies":{"local":"link:../../ts-sdk"}}'
+  self_test_new_case s72-worker-package-alias
+  self_test_add_file ts-sdk/package.json <<< '{"name":"@demo/client"}'
+  self_test_add_file wasm/worker/package.json <<< '{"dependencies":{"alias":"npm:@demo/client@1.0.0"}}'
+  self_test_seal
+  self_test_run "worker cannot reach a renamed SDK through a package alias" 1 "cannot depend on typescript-sdk"
+  self_test_one_file ts-sdk/package.json \
+    "local package within the repository and ordinary versions are allowed" 0 "check-boundaries: OK" \
+    <<< '{"dependencies":{"helper":"file:./local","external":"1.2.3"}}'
+  self_test_one_file wasm/xtask/Cargo.toml \
+    "wasm xtask may not depend on wasm-bindgen" 1 "wasm-bindgen is confined" <<'EOF'
+[package]
+name = "xtask"
+version = "0.1.0"
+[dependencies]
+bindings = { package = "wasm-bindgen", version = "0.2" }
+EOF
+  self_test_one_file wasm/cdylib/Cargo.toml \
+    "wasm cdylib owns wasm-bindgen" 0 "check-boundaries: OK" <<'EOF'
+[package]
+name = "wasm-cdylib"
+version = "0.1.0"
+[dependencies]
+wasm-bindgen = "0.2"
+EOF
 
   # Inject a fatal expansion at the first fixture setup in a child shell. Bash
   # 3.2 used to exit 0 here after running the cleanup trap and skipping the suite.
@@ -7102,7 +7240,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
             if (kind != "ws" && is_api_infra && m != wasm_contracts_manifest) {
               print m ":" ln ": a wasm crate other than shared-contracts-infrastructure depends on shared-api-infrastructure (via \047" key "\047) ([forbidden_edges] wire_crate_importers)"
             }
-            if (kind != "ws" && eff_pkg_norm == "wasm-bindgen" && m != "wasm/crates/shared/wasm/presentation/Cargo.toml" && m != "wasm/cdylib/Cargo.toml" && m != "wasm/xtask/Cargo.toml") {
+            if (kind != "ws" && eff_pkg_norm == "wasm-bindgen" && m != "wasm/crates/shared/wasm/presentation/Cargo.toml" && m != "wasm/cdylib/Cargo.toml") {
               print m ":" ln ": wasm-bindgen is confined strictly to wasm/crates/shared/wasm/presentation and wasm/cdylib (S-72)"
             }
           } else if (src_target == "rust-backend") {
@@ -9037,12 +9175,8 @@ is_valid_sdk_proj() {
 
 is_sdk_internal_proj() {
   case "$1" in
-    :sdk:kernel|:sdk:runtime) return 1 ;;
+    :sdk:kernel|:sdk:runtime|:sdk:shared:common:api) return 1 ;;
   esac
-  if [[ "$1" =~ ^:sdk:shared:([^:]+):api$ ]]; then
-    ! is_reserved_sdk_mod "${BASH_REMATCH[1]}" && return 1
-    return 0
-  fi
   if [[ "$1" =~ ^:sdk:([^:]+):api$ ]]; then
     ! is_reserved_sdk_mod "${BASH_REMATCH[1]}" && return 1
   fi
@@ -9058,7 +9192,7 @@ shared_sdk_edge_allowed() {
     :sdk:shared:*:domain|:sdk:shared:common:api|:sdk:shared:common:infrastructure|\
     :sdk:shared:ffi:infrastructure|:sdk:shared:keystore:infrastructure)
       return 1 ;;
-    :sdk:shared:core:application|:sdk:shared:observability:application)
+    :sdk:shared:*:application)
       [ "$dep" = "${src%:application}:domain" ] ;;
     :sdk:shared:observability:infrastructure)
       [ "$dep" = ":sdk:shared:observability:domain" ] || [ "$dep" = ":sdk:shared:observability:application" ] ;;
@@ -9211,6 +9345,11 @@ while IFS=$'\t' read -r src_proj file; do
             *)
               if [[ "$proj" == :sdk:testing && "$src_proj" == :sdk:*:api ]]; then
                 violation "$file:$lineno: $src_proj may not depend on :sdk:testing even in tests (S-68)"
+              elif [[ "$proj" == :sdk:testing-android && "$is_test" == 1 &&
+                      ( "$src_proj" == :sdk:kernel || "$src_proj" == :sdk:*:domain ||
+                        "$src_proj" == :sdk:*:application || "$src_proj" == :sdk:shared:common:infrastructure ||
+                        "$src_proj" == :sdk:shared:observability:infrastructure ) ]]; then
+                violation "$file:$lineno: JVM SDK project $src_proj may not depend on :sdk:testing-android (S-68)"
               elif [ "$proj" = ":sdk:testing" ] && { [ "$src_target" = "kotlin-app" ] || [ "$src_target" = "wear-app" ]; }; then
                 violation "$file:$lineno: $proj is a test-only sdk project reserved for SDK tests, use :sdk:testing-android in $src_proj tests"
               elif [ "$is_test" -ne 1 ] || [[ "$cfg" != test* && "$cfg" != androidTest* ]]; then
@@ -9299,6 +9438,14 @@ while IFS=$'\t' read -r src_proj file; do
               *) violation "$file:$lineno: $src_proj may not depend on $proj" ;;
             esac
           fi
+          # Feature applications can reuse shared domain contracts, but only these
+          # two shared application projects are part of their dependency surface.
+          if [[ "$src_proj" =~ ^:sdk:[^:]+:application$ && "$proj" == :sdk:shared:*:application ]]; then
+            case "$proj" in
+              :sdk:shared:core:application|:sdk:shared:observability:application) ;;
+              *) violation "$file:$lineno: $src_proj may not depend on $proj" ;;
+            esac
+          fi
           # A feature API has a narrower set of peers than the general layer matrix.
           if [[ "$src_proj" =~ ^:sdk:[^:]+:api$ ]]; then
             case "$proj" in
@@ -9308,27 +9455,10 @@ while IFS=$'\t' read -r src_proj file; do
                 ;;
             esac
           fi
+          # Only the two fake projects get special test edges above. All other
+          # test dependencies must obey the same project and layer rules.
           if [ "$proj" = ":sdk:fixture" ]; then
             violation "$file:$lineno: $src_proj may never depend on :sdk:fixture (S-68)"
-          elif [ "$is_test" -eq 1 ]; then
-            # Even in test configurations, forbid :sdk:runtime leaks and :api -> :domain/:infrastructure skips.
-            src_is_api=0
-            if [[ "$src_proj" =~ ^:sdk:shared:([^:]+):api$ ]] && ! is_reserved_sdk_mod "${BASH_REMATCH[1]}"; then
-              src_is_api=1
-            elif [[ "$src_proj" =~ ^:sdk:([^:]+):api$ ]] && ! is_reserved_sdk_mod "${BASH_REMATCH[1]}"; then
-              src_is_api=1
-            fi
-            dep_is_dom_or_infra=0
-            if [[ "$proj" =~ ^:sdk:shared:([^:]+):(domain|infrastructure)$ ]] && ! is_reserved_sdk_mod "${BASH_REMATCH[1]}"; then
-              dep_is_dom_or_infra=1
-            elif [[ "$proj" =~ ^:sdk:([^:]+):(domain|infrastructure)$ ]] && ! is_reserved_sdk_mod "${BASH_REMATCH[1]}"; then
-              dep_is_dom_or_infra=1
-            fi
-            if [ "$proj" = ":sdk:runtime" ] && [ "$src_proj" != ":sdk:fixture" ] && [ "$src_proj" != ":sdk:runtime" ]; then
-              violation "$file:$lineno: test configuration in $src_proj may not depend on :sdk:runtime (S-68)"
-            elif [ "$src_is_api" -eq 1 ] && [ "$dep_is_dom_or_infra" -eq 1 ]; then
-              violation "$file:$lineno: test configuration in :sdk:*:api may not depend on $proj (S-68)"
-            fi
           elif [ "$src_proj" = ":sdk:kernel" ]; then
             violation "$file:$lineno: :sdk:kernel must have zero :sdk:* dependencies ($proj; S-68)"
           elif [ "$src_proj" = ":sdk:fixture" ]; then
@@ -9666,8 +9796,8 @@ while IFS= read -r file; do
     [ "$src_target" = "$dep_target" ] && continue
     if [ -z "$dep_target" ]; then
       violation "$file:$lineno: include '$inc' resolves under no registry root"
-    elif [ "$src_target" = "swift-sdk" ] && [ "$dep_target" = "rust-sdk" ]; then
-      violation "$file:$lineno: include '$inc' reaches a rust-sdk source path (the swift-sdk" \
+    elif { [ "$src_target" = "swift-sdk" ] || [ "$src_target" = "c-lib" ]; } && [ "$dep_target" = "rust-sdk" ]; then
+      violation "$file:$lineno: include '$inc' reaches a rust-sdk source path (the $src_target" \
         "edge is artefact-only: [dependency_flow.edges])"
     elif { [ "$src_target" = "swift-sdk" ] || [ "$src_target" = "kotlin-sdk" ]; } && [ "$dep_target" = "_cross_target" ]; then
       violation "$file:$lineno: include '$inc' reaches a _cross_target path (the $src_target -> _cross_target" \
@@ -10117,6 +10247,9 @@ if [ -d web ]; then
     done < "$TMP/web_rows"
   done < "$TMP/matches"
 
+fi
+
+if [ -d web ] || [ -d ts-sdk ] || [ -d wasm/worker ]; then
   # Imports and Vite aliases share one JS/TS lexer. Comments and whitespace do
   # not produce tokens, so property keys can be separated from their colons.
   web_js_paths() {
@@ -10511,7 +10644,12 @@ if [ -d web ]; then
         }
         if (kind == "string" && previous ~ /^(import|from)$/) asi_decl[depth] = "module"
         if (kind == "string" && previous == "module" && body[depth]) asi_decl[depth] = "ambient"
-        if (mode == "imports") {
+        if (mode == "imports" || mode == "worker") {
+          # A separate record identifies actual identifiers, excluding comments,
+          # literal text and property names following a dot.
+          if (mode == "worker" && kind == "word" && previous != "." &&
+              value ~ /^(window|document|localStorage|sessionStorage|cookieStore)$/)
+            print line "\t" value "\tdom"
           if ((expect_import && kind == "string") || (expect_import == "call" && kind == "static_template"))
             print line "\t" value
           if (kind == "word" && !(previous == "." && value == "import") && value ~ /^(from|import|require)$/) expect_import = value
@@ -11276,6 +11414,9 @@ if [ -d web ]; then
     ' "$2"
   }
 
+fi
+
+if [ -d web ]; then
   # Vite resolve.alias values: unified lexer tracking block comments, multi-line template
   # literals (with `${...}` expressions), regex literals, and balanced `alias:` objects.
   matching_files '^web/.*vite\.config\.[A-Za-z]+$'
@@ -11326,11 +11467,11 @@ if [ -d web ]; then
   done < "$TMP/web_cycles"
 fi
 
-# ------------------------------------------------------------- iOS package ----
+# ----------------------------------------------------------- Apple packages ----
 # [dependency_flow.edges] swift-sdk -> rust-sdk is artefact-only: the package consumes the built
 # XCFramework and the generated bindings, never a source path. The package-level checker reads
 # Package.swift through `swift package dump-package` and fails an edge the target table does not
-# allow; this loop fails a text reference to another workspace from an ios/ file, and the C
+# allow; this loop fails a text reference to another workspace from an Apple file, and the C
 # include scan above fails an include from ios/swift-sdk/ into rust-sdk. A quoted C include
 # that scan resolved beside the including header is package-local and is skipped here. A line
 # is a comment only by its own language's marker: // in .swift, .c and .h (where a # line is a directive such as
@@ -11340,10 +11481,12 @@ if [ -f "ios/swift-sdk/Scripts/check_boundaries.py" ] && is_tracked "ios/swift-s
   if ! python3 ios/swift-sdk/Scripts/check_boundaries.py; then
     violation "ios/swift-sdk/Scripts/check_boundaries.py failed (swift-sdk package graph)"
   fi
+elif [ -f ios/swift-sdk/Package.swift ] && is_tracked ios/swift-sdk/Package.swift; then
+  violation "ios/swift-sdk/Package.swift requires a tracked Swift SDK graph checker at ios/swift-sdk/Scripts/check_boundaries.py"
 fi
 
 utf8_bom="$(printf '\357\273\277')"
-matching_files '^ios/.*\.(swift|c|h|toml|py|sh)$'
+matching_files '^(ios|macos/macos-app)/.*\.(swift|c|h|toml|py|sh)$'
 while IFS= read -r file; do
   [ -n "$file" ] || continue
   [ -f "$file" ] || continue
@@ -11351,8 +11494,10 @@ while IFS= read -r file; do
     *.swift|*.c|*.h) comment_marker="//" ;;
     *) comment_marker="#" ;;
   esac
-  forbidden="backend|contracts|sdk|workers"
+  platform="ios"
+  forbidden="backend|contracts|sdk|workers|runtime|wasm|ts-sdk|web|android|graphics|desktop"
   case "$file" in
+    macos/macos-app/*) platform="macos"; forbidden="$forbidden|c|swift-app|watchos-app" ;;
     ios/watchos-app/*) forbidden="$forbidden|swift-sdk|swift-app" ;;
     ios/swift-sdk/*) forbidden="$forbidden|c" ;;
   esac
@@ -11372,7 +11517,7 @@ while IFS= read -r file; do
        LC_ALL=C grep -Fxq -- "$file:$lineno" "$TMP/c_local_includes"; then
       continue
     fi
-    violation "$file:$lineno: an ios file reaches another workspace" \
+    violation "$file:$lineno: an $platform file reaches another workspace" \
       "(the swift-sdk edge is artefact-only: [dependency_flow.edges])"
   done < "$TMP/ios_refs"
 done < "$TMP/matches"
@@ -11380,104 +11525,162 @@ done < "$TMP/matches"
 # -------------------------------------------- ts-sdk & wasm/worker (S-71/S-72) ----
 # Enforces strict 4-layer Hexagonal DDD, zero source escapes, acyclic wasm -> ts-sdk ban, and
 # zero-DOM Worker isolation for typescript-sdk (ts-sdk/) and wasm-runtime (wasm/worker/).
-TS_SDK_WASM_FILES=()
-matching_files '^(ts-sdk|wasm/worker)/src/.*\.(ts|mts|cts|js|mjs)$'
-while IFS= read -r ts_file; do
-  [ -n "$ts_file" ] || continue
-  [ -f "$ts_file" ] || continue
-  TS_SDK_WASM_FILES+=("$ts_file")
+# Resolve existing links component by component before walking "..". Missing
+# suffixes are legal for packages built later. BSD readlink has no -f.
+manifest_local_path() {
+  local rest="$1" path="" part dest links=0
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+    case "$part" in
+      ""|.) continue ;;
+      ..) path="${path%/*}"; continue ;;
+    esac
+    if [ -L "$path/$part" ]; then
+      links=$((links + 1))
+      [ "$links" -le 40 ] || return 1
+      dest="$(readlink "$path/$part")" || return 1
+      if [[ "$dest" == /* ]]; then path=""; fi
+      rest="$dest/$rest"
+    else
+      path="$path/$part"
+    fi
+  done
+  printf '%s\n' "${path:-/}"
+}
+
+# Resolve the declared package name as well as the conventional SDK names,
+# including subpath imports and npm/workspace package aliases.
+worker_sdk_reference() {
+  local ref="$1"
+  if [[ "$ref" =~ ^((@[^/]+/)?[^@/]+)($|@|/) ]]; then
+    local pkg="${BASH_REMATCH[1]}"
+    case "$pkg" in
+      sdk|*/sdk|ts-sdk|*/ts-sdk|typescript-sdk|*/typescript-sdk) return 0 ;;
+    esac
+    LC_ALL=C grep -Fxq -- "$pkg" "$TMP/ts_sdk_names" && return 0
+  fi
+  return 1
+}
+
+matching_files '^(ts-sdk|wasm/worker)/(.*/)?package\.json$'
+: > "$TMP/ts_sdk_names"
+while IFS= read -r file; do
+  [[ "$file" == ts-sdk/* ]] || continue
+  web_json_values name "$file" >> "$TMP/ts_sdk_names" || {
+    [ "$?" -eq 3 ] || exit 2
+    violation "$file: duplicate top-level name property (S-71)"
+  }
 done < "$TMP/matches"
 
-if [ "${#TS_SDK_WASM_FILES[@]}" -gt 0 ]; then
-  LC_ALL=C awk '
-    function dirname_of(p,   i) {
-      i = match(p, /\/[^\/]+$/)
-      return (i > 0 ? substr(p, 1, i - 1) : "")
-    }
-    function resolve_rel(base, rel,   n, parts, out, depth, k, seg) {
-      n = split(base "/" rel, parts, "/")
-      depth = 0
-      for (k = 1; k <= n; k++) {
-        seg = parts[k]
-        if (seg == "" || seg == ".") continue
-        if (seg == "..") {
-          if (depth == 0) return "!outside"
-          depth--
-        } else {
-          out[++depth] = seg
-        }
-      }
-      if (depth == 0) return ""
-      res = out[1]
-      for (k = 2; k <= depth; k++) res = res "/" out[k]
-      return res
-    }
-    function ts_layer(p) {
-      if (p ~ /^ts-sdk\/src\/(modules|shared)\/[^\/]+\/domain(\/|$)/) return "domain"
-      if (p ~ /^ts-sdk\/src\/(modules|shared)\/[^\/]+\/application(\/|$)/) return "application"
-      if (p ~ /^ts-sdk\/src\/(modules|shared)\/[^\/]+\/infrastructure(\/|$)/) return "infrastructure"
-      if (p ~ /^ts-sdk\/src\/(modules|shared)\/[^\/]+\/api(\/|$)/) return "api"
-      if (p ~ /^wasm\/worker\/src\/domain(\/|$)/) return "domain"
-      if (p ~ /^wasm\/worker\/src\/application(\/|$)/) return "application"
-      if (p ~ /^wasm\/worker\/src\/infrastructure(\/|$)/) return "infrastructure"
-      if (p ~ /^wasm\/worker\/src\/presentation(\/|$)/) return "presentation"
-      return ""
-    }
-    function check_ts_layer(file, ln, sl, dl, spec) {
-      if (sl == "" || dl == "") return
-      if (sl == "domain" && dl != "domain") {
-        print file ":" ln ": forbidden S-68/S-71/S-72 layer edge " sl " -> " dl " via \047" spec "\047"
-      } else if (sl == "application" && (dl == "infrastructure" || dl == "api" || dl == "presentation")) {
-        print file ":" ln ": forbidden S-68/S-71/S-72 layer edge " sl " -> " dl " via \047" spec "\047"
-      } else if (sl == "infrastructure" && (dl == "api" || dl == "presentation")) {
-        print file ":" ln ": forbidden S-68/S-71/S-72 layer edge " sl " -> " dl " via \047" spec "\047"
-      } else if ((sl == "api" || sl == "presentation") && (dl == "domain" || dl == "infrastructure")) {
-        print file ":" ln ": forbidden S-68/S-71/S-72 layer edge " sl " -> " dl " via \047" spec "\047"
-      }
-    }
-    {
-      f = FILENAME
-      line = $0
-      sub(/\/\/.*$/, "", line)
-      # Worker zero-DOM ban (S-72)
-      if (f ~ /^wasm\/worker\/src\// && line ~ /(^|[^A-Za-z0-9_$.])(window|document|localStorage|sessionStorage|cookieStore)([^A-Za-z0-9_$]|$)/) {
-        print f ":" FNR ": DOM global forbidden in wasm/worker/src (S-72 worker-isolation)"
-      }
-      # Extract import/export specifiers
-      rest = line
-      while (match(rest, /(from|import)[ \t]*\(?[ \t]*["\047][^"\047]+["\047]/)) {
-        seg = substr(rest, RSTART, RLENGTH)
-        rest = substr(rest, RSTART + RLENGTH)
-        if (match(seg, /["\047][^"\047]+["\047]/)) {
-          spec = substr(seg, RSTART + 1, RLENGTH - 2)
-          if (f ~ /^wasm\/worker\/src\// && (spec ~ /ts-sdk/ || spec ~ /\/sdk$/)) {
-            print f ":" FNR ": wasm-runtime cannot depend on typescript-sdk (\047" spec "\047; acyclic S-72)"
-          }
-          if (spec ~ /^\./) {
-            target = resolve_rel(dirname_of(f), spec)
-            if (f ~ /^ts-sdk\//) {
-              if (target == "!outside" || target !~ /^ts-sdk\//) {
-                print f ":" FNR ": ts-sdk import \047" spec "\047 escapes ts-sdk/ (S-71)"
-              } else {
-                check_ts_layer(f, FNR, ts_layer(f), ts_layer(target), spec)
-              }
-            } else if (f ~ /^wasm\/worker\//) {
-              if (target == "!outside" || target !~ /^wasm\/worker\//) {
-                print f ":" FNR ": wasm/worker import \047" spec "\047 escapes wasm/worker/ (S-72)"
-              } else {
-                check_ts_layer(f, FNR, ts_layer(f), ts_layer(target), spec)
-              }
-            }
-          }
-        }
-      }
-    }
-  ' "${TS_SDK_WASM_FILES[@]}" > "$TMP/ts_sdk_wasm_edges"
-  while IFS= read -r msg; do
-    [ -n "$msg" ] || continue
-    violation "$msg"
-  done < "$TMP/ts_sdk_wasm_edges"
-fi
+while IFS= read -r file; do
+  web_json_values deps "$file" > "$TMP/sdk_deps"
+  while IFS=$'\t' read -r lineno name spec section; do
+    case "$section" in
+      dependencies|peerDependencies|devDependencies|optionalDependencies) ;;
+      *) continue ;;
+    esac
+    printf -v spec '%b' "$spec"
+    local_path=""
+    case "$spec" in
+      file:*|link:*|workspace:./*|workspace:../*) local_path="${spec#*:}" ;;
+      .|..|./*|../*|/*|'~/'*) local_path="$spec" ;;
+    esac
+    target=""
+    if [ -n "$local_path" ]; then
+      case "$local_path" in
+        /*) ;;
+        '~/'*) local_path="${HOME:-}/${local_path#*/}" ;;
+        *) local_path="$ROOT_ABS/${file%/*}/$local_path" ;;
+      esac
+      if ! target="$(manifest_local_path "$local_path")" ||
+          [[ "$target" != "$ROOT_ABS" && "$target" != "$ROOT_ABS/"* ]]; then
+        violation "$file:$lineno: manifest dependency '$name' resolves outside the repo or through an invalid link (S-71/S-72)"
+        continue
+      fi
+    fi
+    if [[ "$file" == wasm/worker/* ]] && {
+      worker_sdk_reference "$name" ||
+      { [[ "$spec" == npm:* || "$spec" == workspace:* ]] && worker_sdk_reference "${spec#*:}"; } ||
+      [[ "$target" == "$ROOT_ABS/ts-sdk" || "$target" == "$ROOT_ABS/ts-sdk/"* ]];
+    }; then
+      violation "$file:$lineno: wasm-runtime cannot depend on typescript-sdk (manifest dependency '$name', acyclic S-72)"
+    fi
+  done < "$TMP/sdk_deps"
+done < "$TMP/matches"
+
+# Classify an emitted .js import and the corresponding .ts source identically.
+ts_layer() {
+  if [[ "$1" =~ ^ts-sdk/src/(modules|shared)/[^/]+/(domain|application|infrastructure|api)(/|$) ]]; then
+    printf '%s' "${BASH_REMATCH[2]}"
+  elif [[ "$1" =~ ^wasm/worker/src/(domain|application|infrastructure|presentation)(/|$) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  elif [[ "$1" =~ ^(wasm/worker|ts-sdk)/src/(composition(/|$)|index(\.[cm]?[tj]s)?$) ]]; then
+    printf 'composition'
+  fi
+}
+
+check_ts_edge() {
+  local file="$1" lineno="$2" spec="$3" target="$4" src dst
+  src="$(ts_layer "$file")"
+  dst="$(ts_layer "$target")"
+  case "$src:$dst" in
+    :*|*:|composition:*|domain:domain) ;;
+    *:composition|domain:*|application:infrastructure|application:api|application:presentation|\
+    infrastructure:api|infrastructure:presentation|api:domain|api:infrastructure|\
+    presentation:domain|presentation:infrastructure)
+      violation "$file:$lineno: forbidden S-68/S-71/S-72 layer edge $src -> $dst via '$spec'"
+      return ;;
+  esac
+  # Each SDK category exposes an index. Its own barrel and adjacent helpers
+  # may name leaf files, consumers outside that directory must use the barrel.
+  if [[ "$target" == ts-sdk/src/* && "$dst" != "" && "$dst" != composition &&
+        "${file%/*}" != "${target%/*}" && "${target##*/}" != index &&
+        ! "${target##*/}" =~ ^index\.[cm]?[tj]sx?$ && ! -d "$target" ]]; then
+    violation "$file:$lineno: deep internal import '$spec' bypasses index.ts barrel (S-71)"
+  fi
+}
+
+# Use the same token stream as web/ so a line break after "from" and a
+# comment between tokens cannot change an import or introduce a DOM global.
+matching_files '^(ts-sdk|wasm/worker)/src/.*\.(ts|tsx|mts|cts|js|jsx|cjs|mjs)$'
+while IFS= read -r file; do
+  [ -f "$file" ] || continue
+  case "$file" in
+    wasm/worker/*) mode=worker; scope=wasm/worker; rule=S-72 ;;
+    *) mode=imports; scope=ts-sdk; rule=S-71 ;;
+  esac
+  web_js_paths "$mode" "$file" > "$TMP/sdk_tokens"
+  while IFS=$'\t' read -r lineno spec kind; do
+    if [ "$kind" = dom ]; then
+      violation "$file:$lineno: DOM global forbidden in wasm/worker/src (S-72 worker-isolation)"
+      continue
+    fi
+    printf -v spec '%b' "$spec"
+    if [ "$mode" = worker ] && worker_sdk_reference "$spec"; then
+      violation "$file:$lineno: wasm-runtime cannot depend on typescript-sdk ('$spec', acyclic S-72)"
+    fi
+    case "$spec" in
+      /*) target="$spec" ;;
+      .|..|./*|../*) target="$ROOT_ABS/${file%/*}/$spec" ;;
+      *) continue ;;
+    esac
+    if ! target="$(manifest_local_path "$target")"; then
+      violation "$file:$lineno: unresolved symbolic link in import '$spec' ($rule)"
+      continue
+    fi
+    if [[ "$mode" == worker && "$target" == "$ROOT_ABS/ts-sdk/"* ]]; then
+      violation "$file:$lineno: wasm-runtime cannot depend on typescript-sdk ('$spec', acyclic S-72)"
+      continue
+    fi
+    if [[ "$target" != "$ROOT_ABS/$scope/"* ]]; then
+      violation "$file:$lineno: $scope import '$spec' escapes $scope/ ($rule)"
+      continue
+    fi
+    target="${target#"$ROOT_ABS"/}"
+    check_ts_edge "$file" "$lineno" "$spec" "$target"
+  done < "$TMP/sdk_tokens"
+done < "$TMP/matches"
 
 if [ -f "wasm/worker/tsconfig.worker.json" ] && is_tracked "wasm/worker/tsconfig.worker.json"; then
   if LC_ALL=C grep -qiE '"DOM(\.Iterable)?"' "wasm/worker/tsconfig.worker.json"; then

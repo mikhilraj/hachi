@@ -1,10 +1,10 @@
 # `wasm-runtime/` — file structure
 
-Generated from the tree on disk. **75 files**: folder-structures 19, design-rules 20, code-structures 12, comment-structures 23, compliance 1.
+Generated from the tree on disk. **77 files**: folder-structures 19, design-rules 20, code-structures 14, comment-structures 23, compliance 1.
 
 ```text
-wasm-runtime/ (75 files)
-├── code-structures/ (12 files)
+wasm-runtime/ (77 files)
+├── code-structures/ (14 files)
 │   ├── rust/ (6 files)
 │   │   ├── cdylib/ (1 files)
 │   │   │   └── lib.toml
@@ -19,13 +19,15 @@ wasm-runtime/ (75 files)
 │   │           │   └── adapter.toml
 │   │           └── presentation/ (1 files)
 │   │               └── wasm_export.toml
-│   └── typescript/ (6 files)
-│       └── worker/ (6 files)
+│   └── typescript/ (8 files)
+│       └── worker/ (8 files)
 │           ├── application_bridge.toml
 │           ├── composition.toml
+│           ├── domain_ports.toml
 │           ├── domain_version.toml
 │           ├── storage_adapter.toml
 │           ├── timer_adapter.toml
+│           ├── wasm_loader.toml
 │           └── worker_entry.toml
 ├── comment-structures/ (23 files)
 │   ├── comment-conventions/ (2 files)

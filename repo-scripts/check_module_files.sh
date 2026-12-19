@@ -732,42 +732,52 @@ check_ts_barrel() {
     local file=$1
     local out
     out=$(MODULE_FILE="$file" LC_ALL=C awk '
-        BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file); inblock = 0; inexport = 0 }
+        BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file) }
+        # Mask quoted specifiers before splitting statements. A semicolon or
+        # comment marker inside a module name cannot end a re-export.
+        function complete() {
+            return stmt ~ /^export([ \t]+type)?[ \t]*(\*([ \t]+as[ \t]+[A-Za-z_$][A-Za-z0-9_$]*)?|\{[^{};]*\})[ \t]*from[ \t]*\001[ \t]*$/
+        }
+        function finish() {
+            if (stmt != "" && !complete())
+                printf "%s:%d: barrel index.ts must hold only export / export type re-exports (L-148): %s\n", file, start, first
+            stmt = ""
+        }
         {
             sub(/\r$/, "")
-            if (FNR == 1) { sub(/^\357\273\277/, "") }
-            line = $0
-            out = ""
-            i = 1
-            n = length(line)
-            while (i <= n) {
-                two = substr(line, i, 2)
+            if (FNR == 1) sub(/^\357\273\277/, "")
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0, i, 1)
+                two = substr($0, i, 2)
                 if (inblock) {
-                    if (two == "*/") { inblock = 0; i += 2 }
-                    else { i++ }
+                    if (two == "*/") { inblock = 0; i++ }
                     continue
                 }
-                if (two == "/*") { inblock = 1; i += 2; continue }
-                if (two == "//") { break }
-                out = out substr(line, i, 1)
-                i++
-            }
-            gsub(/^[ \t]+|[ \t]+$/, "", out)
-            if (out == "") next
-            if (inexport) {
-                if (out ~ /;[ \t]*$/ || out ~ /\}[ \t]*from[ \t]+["\047][^"\047]+["\047][ \t]*;?[ \t]*$/) {
-                    inexport = 0
+                if (quote != "") {
+                    if (c == "\\") i++
+                    else if (c == quote) { quote = ""; stmt = stmt "\001" }
+                    continue
                 }
-                next
-            }
-            if (out ~ /^export([ \t]+type)?[ \t]+(\*|\{)/) {
-                if (out !~ /;[ \t]*$/ && out !~ /from[ \t]+["\047][^"\047]+["\047][ \t]*$/) {
-                    inexport = 1
+                if (two == "//") break
+                if (two == "/*") {
+                    if (stmt != "") stmt = stmt " "
+                    inblock = 1
+                    i++
+                    continue
                 }
-                next
+                if (c == ";") { finish(); continue }
+                if (stmt == "") {
+                    if (c ~ /[ \t]/) continue
+                    start = FNR
+                    first = substr($0, i)
+                }
+                if (c == "\"" || c == "\047") quote = c
+                else stmt = stmt c
             }
-            printf "%s:%d: barrel index.ts must hold only export / export type re-exports (L-148): %s\n", file, FNR, out
+            if (complete()) finish()
+            else if (stmt != "") stmt = stmt " "
         }
+        END { finish() }
     ' "./$file")
     if [[ -n "$out" ]]; then
         while IFS= read -r line; do
@@ -803,9 +813,9 @@ while IFS= read -r -d '' file; do
             check_rust "$file" mod
             ;;
         lib.rs|*/lib.rs)
-            # Thin single-file capability facade layer crates (strict 4-layer DDD, S-65, S-70, S-72)
+            # Thin single-file capability facade layer crates (strict 4-layer DDD, S-65)
             # may hold their facade re-exports/helpers directly in src/lib.rs (L-148).
-            if [[ "$file" =~ ^[^/]+/crates/shared/[a-z][a-z0-9_-]*/(domain|application|infrastructure|presentation)/src/lib\.rs$ ]]; then
+            if [[ "$file" =~ ^[^/]+/crates/shared/(serialization|web|tauri|json|id|time|persistence|http|async|observability|crypto|cache|regex|supervision|oidc|errors|sqlite|websocket|image|codec|hash|secrets|signature|native|platform|logging|math|testing)/(domain|application|infrastructure|presentation)/src/lib\.rs$ ]]; then
                 continue
             fi
             check_rust "$file" lib

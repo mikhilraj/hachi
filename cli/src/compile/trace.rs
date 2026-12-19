@@ -738,11 +738,9 @@ impl Compiler {
             if !contract.is_empty() {
                 query_terms.push(contract.to_owned());
             }
-            if let Some(intel) = crate::trakr_bridge::task_code_intelligence(
-                self.repo.path(),
-                &focus,
-                &query_terms,
-            ) {
+            if let Some(intel) =
+                crate::trakr_bridge::task_code_intelligence(self.repo.path(), &focus, &query_terms)
+            {
                 response["code_intelligence"] = intel;
             }
         }

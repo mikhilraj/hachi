@@ -38,9 +38,9 @@ python3 stack/scripts/make_explorer.py
 | [`wear-app`](wear-app.md) | 217 | 31 | 62 | 37 | 86 | 1 |
 | [`rust-runtime`](rust-runtime.md) | 93 | 18 | 22 | 16 | 36 | 1 |
 | [`typescript-sdk`](typescript-sdk.md) | 99 | 19 | 22 | 17 | 40 | 1 |
-| [`wasm-runtime`](wasm-runtime.md) | 75 | 19 | 20 | 12 | 23 | 1 |
+| [`wasm-runtime`](wasm-runtime.md) | 77 | 19 | 20 | 14 | 23 | 1 |
 
-**4876 files across the 19 generated target folders.**
+**4878 files across the 19 generated target folders.**
 
 ## Planned repository layout
 
