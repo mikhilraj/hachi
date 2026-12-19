@@ -4,9 +4,9 @@
 //! 1. Zero disk writes on unindexed repos (never creates `.trakr/` or `.trakr/index.db`).
 //! 2. Explicit opt-out (`HACHI_TRAKR=0`) and missing-binary (`unavailable`) resilience.
 //! 3. Bounded timeout handling without hanging.
-//! 4. All 5 live health states against the real local `trakr` binary (when installed):
-//!    - `available_fresh` (`confidence: "high"`, valid git `revision`, real symbols/impact)
-//!    - `stale` (`confidence: "low"` when modified file mtime > `.trakr/index.db`)
+//! 4. Live health states against the real local `trakr` binary (when installed):
+//!    - `available_unknown_freshness` (clean Git workspace without index provenance)
+//!    - `stale` (`confidence: "low"` on repeated probes of edits, deletions and renames)
 //!    - `available_unknown_freshness` (non-git workspace strictly capped at `confidence: "medium"`)
 //!    - `unindexed` (empty `.trakr/index.db` with `files == 0`)
 //!    - `read_only_unsupported` (empirical `chmod -R a-w` workspace -> zero writes, zero errors,
@@ -17,7 +17,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hachi::trakr_bridge::{
@@ -97,7 +96,11 @@ fn unindexed_repo_performs_zero_disk_writes_and_returns_none() {
 
     let repo = temp_dir("unindexed");
     fs::create_dir_all(repo.join("src")).unwrap();
-    fs::write(repo.join("src/lib.rs"), "pub fn borrow_book() -> bool { true }\n").unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn borrow_book() -> bool { true }\n",
+    )
+    .unwrap();
 
     assert!(!has_local_index(&repo));
     let probe = probe_health(&repo);
@@ -178,7 +181,7 @@ fn live_trakr_five_states_readonly_and_spill_free() {
         return;
     }
 
-    // --- Case A: Indexed Git repo -> available_fresh (confidence: high) ---
+    // --- Case A: Indexed clean Git repo, doctor has no indexed revision ---
     let repo = temp_dir("live-git");
     fs::create_dir_all(repo.join("src")).unwrap();
     fs::write(
@@ -201,8 +204,6 @@ fn test_checkout_book() {
     .unwrap();
     git_init_and_commit(&repo);
 
-    // Ensure index.db mtime is >= commit timestamp by waiting a moment before indexing.
-    thread::sleep(Duration::from_millis(1100));
     let idx_out = Command::new("trakr")
         .args(["--root"])
         .arg(&repo)
@@ -218,10 +219,10 @@ fn test_checkout_book() {
     let fresh = probe_health(&repo);
     assert_eq!(
         fresh.status,
-        TrakrHealth::AvailableFresh,
-        "expected AvailableFresh, got {fresh:?}"
+        TrakrHealth::AvailableUnknownFreshness,
+        "expected unknown freshness, got {fresh:?}"
     );
-    assert_eq!(fresh.confidence, TrakrConfidence::High);
+    assert_eq!(fresh.confidence, TrakrConfidence::Medium);
     assert!(fresh.revision.is_some());
     assert!(fresh.indexed_files >= 1);
     assert!(fresh.indexed_symbols >= 3);
@@ -230,9 +231,9 @@ fn test_checkout_book() {
     let task_intel = task_code_intelligence(&repo, &["src/lib.rs"], &["checkout".into()])
         .expect("indexed repo returns code_intelligence");
     assert_eq!(task_intel["source"], "trakr");
-    assert_eq!(task_intel["status"], "available_fresh");
-    assert_eq!(task_intel["provenance"], "Derived");
-    assert_eq!(task_intel["confidence"], "high");
+    assert_eq!(task_intel["status"], "available_unknown_freshness");
+    assert_eq!(task_intel["provenance"], "Inferred");
+    assert_eq!(task_intel["confidence"], "medium");
     let syms = task_intel["symbols"].as_array().unwrap();
     assert!(
         syms.iter().any(|s| s["name"] == "checkout_book"),
@@ -266,8 +267,7 @@ fn test_checkout_book() {
         chmod_recursive(&repo, "u+w");
     }
 
-    // --- Case C: Modified file newer than index.db -> stale (confidence: low) ---
-    thread::sleep(Duration::from_millis(1100));
+    // --- Case C: Modified file -> stale (confidence: low) ---
     fs::write(
         repo.join("src/lib.rs"),
         r#"
@@ -292,6 +292,8 @@ pub fn return_book(loan_id: u64) -> bool {
         "expected Stale after modifying tracked file: {stale:?}"
     );
     assert_eq!(stale.confidence, TrakrConfidence::Low);
+    assert_eq!(probe_health(&repo).status, TrakrHealth::Stale);
+    assert_eq!(probe_health(&repo).status, TrakrHealth::Stale);
 
     // Diff code intelligence runs cleanly on unstaged edit and reports changed symbols.
     let diff = diff_code_intelligence(&repo, None).expect("diff intel");
@@ -304,6 +306,26 @@ pub fn return_book(loan_id: u64) -> bool {
     );
     assert!(!repo.join(".trakr/spills").exists());
 
+    let source = repo.join("src/lib.rs");
+    let renamed = repo.join("src/new name.rs");
+    fs::remove_file(&source).unwrap();
+    assert_eq!(probe_health(&repo).status, TrakrHealth::Stale);
+    let original = Command::new("git")
+        .current_dir(&repo)
+        .args(["show", "HEAD:src/lib.rs"])
+        .output()
+        .unwrap();
+    assert!(original.status.success());
+    fs::write(&renamed, original.stdout).unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["add", "-A", "src"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(probe_health(&repo).status, TrakrHealth::Stale);
     let _ = fs::remove_dir_all(repo);
 
     // --- Case D: Non-Git directory -> available_unknown_freshness (capped at medium) ---

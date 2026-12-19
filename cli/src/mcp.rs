@@ -2156,8 +2156,16 @@ fn graph_fields(name: &str) -> Option<&'static [(&'static str, &'static str, &'s
             ),
         ],
         "hachi_expand_sections" => &[
-            ("sections", "array", "Expanded full section contents keyed by RFC-6901 section_id."),
-            ("missing_ids", "array", "Requested section_ids not found in the active snapshot."),
+            (
+                "sections",
+                "array",
+                "Expanded full section contents keyed by RFC-6901 section_id.",
+            ),
+            (
+                "missing_ids",
+                "array",
+                "Requested section_ids not found in the active snapshot.",
+            ),
         ],
         "hachi_check_file" => &[
             ("path", "string", "Repository-relative file path."),
@@ -2263,7 +2271,12 @@ fn output_schema(name: &str) -> Option<Value> {
     let required: Vec<_> = properties
         .as_object()?
         .keys()
-        .filter(|k| !matches!(k.as_str(), "traced_files" | "traced_symbols" | "code_intelligence"))
+        .filter(|k| {
+            !matches!(
+                k.as_str(),
+                "traced_files" | "traced_symbols" | "code_intelligence"
+            )
+        })
         .cloned()
         .collect();
     properties["guidance"] = workflow::guidance_schema();

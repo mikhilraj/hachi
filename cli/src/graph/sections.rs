@@ -274,7 +274,12 @@ impl SectionIndex {
         let list = self.by_node.get(&node)?;
         list.iter()
             .map(|&i| &self.sections[i])
-            .find(|s| matches!(s.table_path.as_str(), "rule" | "invariant" | "dependency_flow"))
+            .find(|s| {
+                matches!(
+                    s.table_path.as_str(),
+                    "rule" | "invariant" | "dependency_flow"
+                )
+            })
             .or_else(|| list.first().map(|&i| &self.sections[i]))
     }
 

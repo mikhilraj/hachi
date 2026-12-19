@@ -88,7 +88,16 @@ fn eval_case(c: &BenchCase<'_>) -> (f64, f64, f64, Option<usize>, usize, usize, 
         layer_dep_rank,
         elapsed_ms
     );
-    (r5, r10, mrr, layer_dep_rank, bytes, est_tokens, elapsed_ms, v)
+    (
+        r5,
+        r10,
+        mrr,
+        layer_dep_rank,
+        bytes,
+        est_tokens,
+        elapsed_ms,
+        v,
+    )
 }
 
 #[test]
@@ -196,6 +205,9 @@ fn retrieval_benchmark_suite_and_phase3_guarantees() {
 
         // Echo 4096B regression guarantee: layer-dependencies MUST be in top-3!
         if idx == 0 {
+            assert_eq!(v["budget"]["truncated"], true);
+            assert_eq!(v["mandatory_context_complete"], true);
+            assert_eq!(v["unresolved_mandatory"], serde_json::json!([]));
             assert!(
                 ld.is_some_and(|rank| rank <= 3),
                 "Echo 4096B query must rank layer-dependencies in top 3, got {:?}",
@@ -213,11 +225,17 @@ fn retrieval_benchmark_suite_and_phase3_guarantees() {
             let sec_id = v["sections"][0]["section_id"]
                 .as_str()
                 .expect("at least one folded section");
-            assert!(sec_id.contains("#/"), "section_id must use RFC-6901 pointer: {sec_id}");
+            assert!(
+                sec_id.contains("#/"),
+                "section_id must use RFC-6901 pointer: {sec_id}"
+            );
             let snap = v["snapshot_id"].as_str();
             let expanded_raw = expand_sections(
                 &stack_example(c.example),
-                &[sec_id.to_owned(), "nonexistent:missing.toml#/rule".to_owned()],
+                &[
+                    sec_id.to_owned(),
+                    "nonexistent:missing.toml#/rule".to_owned(),
+                ],
                 snap,
                 Some(4096),
             )
@@ -225,7 +243,12 @@ fn retrieval_benchmark_suite_and_phase3_guarantees() {
             let expanded: Value = serde_json::from_str(&expanded_raw).unwrap();
             assert_eq!(expanded["sections"].as_array().unwrap().len(), 1);
             assert_eq!(expanded["sections"][0]["section_id"].as_str(), Some(sec_id));
-            assert!(!expanded["sections"][0]["content"].as_str().unwrap().is_empty());
+            assert!(
+                !expanded["sections"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .is_empty()
+            );
             assert_eq!(expanded["missing_ids"].as_array().unwrap().len(), 1);
         }
     }
@@ -240,8 +263,14 @@ fn retrieval_benchmark_suite_and_phase3_guarantees() {
         mean_r10,
         mean_mrr
     );
-    assert!(mean_r5 >= 0.65, "mean Recall@5 should be >= 0.65, got {mean_r5:.3}");
-    assert!(mean_mrr >= 0.85, "mean MRR should be >= 0.85, got {mean_mrr:.3}");
+    assert!(
+        mean_r5 >= 0.65,
+        "mean Recall@5 should be >= 0.65, got {mean_r5:.3}"
+    );
+    assert!(
+        mean_mrr >= 0.85,
+        "mean MRR should be >= 0.85, got {mean_mrr:.3}"
+    );
 }
 
 #[test]

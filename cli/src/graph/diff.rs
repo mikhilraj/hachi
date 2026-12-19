@@ -694,13 +694,12 @@ impl GraphCache {
                 .iter()
                 .map(|p| map_path(p))
                 .collect();
-            let provenance = if diff_intel.probe.status
-                == crate::trakr_bridge::TrakrHealth::AvailableFresh
-            {
-                "Derived"
-            } else {
-                "Inferred"
-            };
+            let provenance =
+                if diff_intel.probe.status == crate::trakr_bridge::TrakrHealth::AvailableFresh {
+                    "Derived"
+                } else {
+                    "Inferred"
+                };
             let intel_val = json!({
                 "source": "trakr",
                 "status": diff_intel.probe.status.as_str(),

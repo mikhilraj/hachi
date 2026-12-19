@@ -38,7 +38,7 @@ pub(super) struct Watch {
     app: Option<EntryIdentity>,
     directories: BTreeSet<PathBuf>,
     stats: Vec<(PathBuf, Stamp)>,
-    file_hashes: BTreeMap<PathBuf, [u8; 32]>,
+    has_neutral_lock: bool,
     #[cfg(target_os = "macos")]
     events: darwin::Events,
 }
@@ -54,21 +54,13 @@ impl Watch {
                 .transpose()?,
             directories: BTreeSet::new(),
             stats: Vec::new(),
-            file_hashes: BTreeMap::new(),
+            has_neutral_lock: resolved.repo_root.join("contracts.lock.json").is_file(),
             #[cfg(target_os = "macos")]
             events: darwin::Events::new(),
         };
         watch.track_dir(&resolved.stack_dir)?;
         if let Some(app) = &resolved.app_dir {
             watch.track_dir(app)?;
-            let contracts_pin = app.path().join("contracts.toml");
-            if contracts_pin.is_file() {
-                watch.stats.push((contracts_pin.clone(), stamp(&contracts_pin)?));
-            }
-        }
-        let neutral_lock = resolved.repo_root.join("contracts.lock.json");
-        if neutral_lock.is_file() {
-            watch.stats.push((neutral_lock.clone(), stamp(&neutral_lock)?));
         }
         Ok(watch)
     }
@@ -84,13 +76,13 @@ impl Watch {
         {
             return Ok(false);
         }
+        if self.has_neutral_lock != resolved.repo_root.join("contracts.lock.json").is_file() {
+            return Ok(false);
+        }
         #[cfg(target_os = "macos")]
         if self.events.changed() {
-            // Confirm whether any watched directory or tracked file content actually changed
-            // (stat/hash incremental verification, S-73).
-            if self.any_tracked_content_changed()? {
-                return Ok(false);
-            }
+            // A directory event may represent a new file absent from the last snapshot.
+            return Ok(false);
         }
         for (path, old) in &self.stats {
             check_cancelled()?;
@@ -98,27 +90,6 @@ impl Watch {
                 return Ok(false);
             }
         }
-        Ok(true)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn any_tracked_content_changed(&self) -> Result<bool> {
-        for dir in &self.directories {
-            if !dir.is_dir() {
-                return Ok(true);
-            }
-        }
-        for (path, expected_hash) in &self.file_hashes {
-            check_cancelled()?;
-            let Ok(bytes) = fs::read(path) else {
-                return Ok(true);
-            };
-            let current: [u8; 32] = Sha256::digest(&bytes).into();
-            if current != *expected_hash {
-                return Ok(true);
-            }
-        }
-        // Directory entry count/membership could also change when new files appear.
         Ok(true)
     }
 
@@ -183,8 +154,6 @@ impl Watch {
             self.stats.push((shown.clone(), stamp(&shown)?));
         }
         let text = read_text_capped(file, len, &shown, MAX_QUERY_FILE_BYTES)?;
-        let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-        self.file_hashes.insert(shown, digest);
         Ok(Some(text))
     }
 }
@@ -230,6 +199,12 @@ mod darwin {
             let Ok(handle) = file.try_clone_to_owned() else {
                 return false;
             };
+            // Other graphs in this process share RLIMIT_NOFILE. Duplicates use
+            // the lowest free descriptor. Leave room for ordinary traversal even
+            // when two graphs are loading concurrently.
+            if handle.as_raw_fd() as usize >= self.limit {
+                return false;
+            }
             let change = libc::kevent {
                 ident: handle.as_raw_fd() as usize,
                 filter: libc::EVFILT_VNODE,

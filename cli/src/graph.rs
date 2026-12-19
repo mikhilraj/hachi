@@ -47,6 +47,37 @@ use watch::Watch;
 const REGISTRY: &str = "_cross_target/folder-structures/repo.toml";
 const CHECKLIST: &str = "compliance-test-prompts-for-llm-agent";
 
+// Keep exported CI, local instructions and diff recommendations in agreement.
+fn target_checks(target: &str) -> &'static [&'static str] {
+    match target {
+        "rust-runtime" => &[
+            "cargo fmt --all --check",
+            "cargo clippy --workspace --all-targets -- -D warnings",
+            "cargo xtask check",
+            "cargo test --workspace",
+        ],
+        "wasm-runtime" => &[
+            "cargo fmt --all --check",
+            "cargo clippy --workspace --all-targets -- -D warnings",
+            "cargo xtask check",
+            "pnpm --dir worker run lint",
+            "pnpm --dir worker run typecheck",
+            "cargo test --workspace",
+            "pnpm --dir worker test",
+            "cargo xtask build-wasm",
+        ],
+        "typescript-sdk" => &[
+            "pnpm run lint",
+            "pnpm run typecheck",
+            "node tooling/check_boundaries.mjs",
+            "pnpm test",
+            "pnpm run build",
+            "pnpm run api:check",
+        ],
+        _ => &[],
+    }
+}
+
 #[derive(Default)]
 pub struct TaskPackFilter<'a> {
     pub task: &'a str,
@@ -141,16 +172,22 @@ impl GraphCache {
             ));
         }
         let max = max_bytes.unwrap_or(DEFAULT_BYTES);
-        if let Some(snap) = snapshot_id
-            && let Some(graph) = self.resource_snapshot(snap)
-        {
-            return graph.expand_sections(ids, max);
-        }
         let resolved = match library_example(repo_dir)? {
             Some(example) => example,
             None => crate::cache::resolve_stack_read_only(&discover_repo_root(repo_dir)?)?,
         };
+        if let Some(snap) = snapshot_id
+            && let Some(graph) = self.resource_snapshot(snap)
+            && Path::new(&graph.repo_dir) == resolved.repo_root
+        {
+            return graph.expand_sections(ids, max);
+        }
         let (graph, _) = self.load(&resolved)?;
+        if snapshot_id.is_some_and(|id| id != graph.snapshot_id) {
+            return Err(HachiError::InvalidArgument(
+                "snapshot_id unavailable for this repository. Request a new task pack.".into(),
+            ));
+        }
         graph.expand_sections(ids, max)
     }
 
@@ -650,6 +687,10 @@ impl ArchGraph {
                 }
             }
         }
+        let repo = QueryRoot::open(&ctx.resolved.repo_root)?;
+        if let Some(text) = watch.read(&repo, "contracts.lock.json")? {
+            fingerprints.insert("contracts.lock.json".into(), Sha256::digest(text).into());
+        }
         // Domain and layout inputs participate in the same stale-token check
         // as the contracts they qualify, including creation of a missing file.
         let mut feature_ids = None;
@@ -659,6 +700,7 @@ impl ArchGraph {
             "product/features/feature-scope.toml",
             "config/project.toml",
             "config/developer.toml",
+            "contracts.toml",
         ] {
             if let Some(root) = ctx.app.as_ref()
                 && let Some(text) = watch.read(root, path)?

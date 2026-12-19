@@ -39,7 +39,7 @@ const AUTHORITATIVE_GATES: &[&str] = &[
     "hachi boundaries",
     "hachi module-files",
     "hachi audit",
-    "hachi contracts verify",
+    "hachi contracts verify --strict-pin",
 ];
 
 const SAFETY_CRITICAL_RULES: &[&str] = &[
@@ -230,7 +230,10 @@ impl ArchGraph {
         if node.kind == Kind::Contract {
             let dest = &mut ranks[i.index()];
             let priority = |r: &Rank| (r.provenance, Reverse(r.score), r.hop);
-            if dest.as_ref().is_none_or(|old| priority(&rank) < priority(old)) {
+            if dest
+                .as_ref()
+                .is_none_or(|old| priority(&rank) < priority(old))
+            {
                 *dest = Some(rank);
             }
             return;
@@ -248,7 +251,10 @@ impl ArchGraph {
             if dest.is_none() {
                 queue.push_back(j);
             }
-            if dest.as_ref().is_none_or(|old| priority(&rank) < priority(old)) {
+            if dest
+                .as_ref()
+                .is_none_or(|old| priority(&rank) < priority(old))
+            {
                 *dest = Some(rank.clone());
             }
         }
@@ -307,7 +313,11 @@ impl ArchGraph {
                         edge_label(&e.weight().relation)
                     ));
                     let mut why = parent.why.clone();
-                    why.push(format!("graph:{}:hop{}", edge_label(&e.weight().relation), depth + 1));
+                    why.push(format!(
+                        "graph:{}:hop{}",
+                        edge_label(&e.weight().relation),
+                        depth + 1
+                    ));
                     let rank = Rank {
                         score,
                         hop: depth + 1,
@@ -421,7 +431,10 @@ impl ArchGraph {
                 {
                     score += 160;
                     why.push(format!("exact_id:{term}"));
-                } else if id_parts.iter().any(|p| p == term || p.strip_suffix('s') == Some(term.as_str())) {
+                } else if id_parts
+                    .iter()
+                    .any(|p| p == term || p.strip_suffix('s') == Some(term.as_str()))
+                {
                     id_part_hits += 1;
                     score += 38;
                     why.push(format!("id_token:{term}"));
@@ -432,7 +445,8 @@ impl ArchGraph {
                     score += 36;
                     why.push(format!("layer:{term}"));
                 } else if node.search.contains(term) {
-                    let pts = if (term.len() >= 3 && (node.category.contains(term) || id_lc.contains(term)))
+                    let pts = if (term.len() >= 3
+                        && (node.category.contains(term) || id_lc.contains(term)))
                         || node.category == *term
                     {
                         26
@@ -523,11 +537,39 @@ impl ArchGraph {
             lists[3].retain(|(_, rank)| rank.score > 0 || rank.provenance == Declared);
         }
         // S-73: Separate authority (`precedence`) from search order for rules/compliance!
-        // Relevance score and hop proximity govern ordering; `target != ARBITER` is ONLY a tie-breaker.
-        lists[0].sort_by_key(|(n, r)| (Reverse(r.score), r.hop, n.target != ARBITER, &n.target, &n.path));
+        // A directly selected document or governing checklist rule outranks
+        // incidental keyword matches in a path such as "compliance".
+        lists[0].sort_by_cached_key(|(n, r)| {
+            (
+                !self
+                    .document_at(&n.path)
+                    .is_some_and(|node| selection.nodes.contains(&node)),
+                Reverse(r.score),
+                r.hop,
+                n.target != ARBITER,
+                &n.target,
+                &n.path,
+            )
+        });
         // Direct hop-0 template path matches rank ahead of transitive hop-1 templates.
-        lists[1].sort_by_key(|(n, r)| (r.hop, Reverse(r.score), n.target != ARBITER, &n.target, &n.path));
-        lists[2].sort_by_key(|(n, r)| (Reverse(r.score), r.hop, n.target != ARBITER, &n.target, &n.path));
+        lists[1].sort_by_key(|(n, r)| {
+            (
+                r.hop,
+                Reverse(r.score),
+                n.target != ARBITER,
+                &n.target,
+                &n.path,
+            )
+        });
+        lists[2].sort_by_key(|(n, r)| {
+            (
+                Reverse(r.score),
+                r.hop,
+                n.target != ARBITER,
+                &n.target,
+                &n.path,
+            )
+        });
         // Keep contracts deterministically ordered by score then canonical path.
         lists[3].sort_by_key(|(n, r)| (n.target != ARBITER, Reverse(r.score), &n.target, &n.path));
         Ok((lists, bm25_map))
@@ -627,7 +669,13 @@ impl ArchGraph {
                 "dependency_ownership" => 3,
                 _ => 4,
             };
-            (prio, Reverse(r.score), n.target != ARBITER, &n.target, &n.path)
+            (
+                prio,
+                Reverse(r.score),
+                n.target != ARBITER,
+                &n.target,
+                &n.path,
+            )
         });
 
         let ultra_compact = max <= MIN_BYTES;
@@ -683,22 +731,38 @@ impl ArchGraph {
         }
 
         // Helper to build a rule entry + folded section hit.
-        let build_rule_and_section = |n: &GraphNode, r: &Rank, mandatory: bool, m_reason: Option<&str>| -> (Value, Option<Value>) {
+        let build_rule_and_section = |n: &GraphNode,
+                                      r: &Rank,
+                                      mandatory: bool,
+                                      m_reason: Option<&str>|
+         -> (Value, Option<Value>) {
             let idx = self.index.get(&key(n.kind, &n.target, &n.path)).copied();
             let precedence = usize::from(n.target != ARBITER);
             let mut why = r.why.clone();
             if let Some(reason) = m_reason {
                 why.insert(0, format!("mandatory:{reason}"));
             }
-            why.truncate(if ultra_compact { 1 } else if compact_budget { 2 } else { 3 });
-            let top_sec = (!ultra_compact).then(|| {
-                idx.and_then(|ni| {
-                    bm25_map
-                        .get(&ni)
-                        .and_then(|b| b.top_sections.first().map(|&(si, _)| &self.sections.sections[si]))
-                        .or_else(|| self.sections.primary_section(ni))
+            why.truncate(if ultra_compact {
+                1
+            } else if compact_budget {
+                2
+            } else {
+                3
+            });
+            let top_sec = (!ultra_compact)
+                .then(|| {
+                    idx.and_then(|ni| {
+                        bm25_map
+                            .get(&ni)
+                            .and_then(|b| {
+                                b.top_sections
+                                    .first()
+                                    .map(|&(si, _)| &self.sections.sections[si])
+                            })
+                            .or_else(|| self.sections.primary_section(ni))
+                    })
                 })
-            }).flatten();
+                .flatten();
             let section_ids: Vec<&str> = if ultra_compact {
                 Vec::new()
             } else {
@@ -732,10 +796,7 @@ impl ArchGraph {
             } else {
                 n.summary.clone()
             };
-            let overrides_target = n
-                .path
-                .strip_prefix("product/overrides/")
-                .map(str::to_owned);
+            let overrides_target = n.path.strip_prefix("product/overrides/").map(str::to_owned);
             let mut rule_obj = if ultra_compact {
                 let mut obj = json!({
                     "rule_id": n.id,
@@ -747,6 +808,9 @@ impl ArchGraph {
                     "hop": r.hop,
                     "score": r.score,
                 });
+                if mandatory {
+                    obj["mandatory"] = json!(true);
+                }
                 if !summary.is_empty() {
                     obj["summary"] = json!(summary);
                 }
@@ -834,6 +898,7 @@ impl ArchGraph {
                     });
                     let _ = out.push("unresolved_mandatory", compact_notice);
                 }
+                out.value["budget"]["truncated"] = json!(true);
                 out.value["mandatory_context_complete"] = json!(false);
             }
         }

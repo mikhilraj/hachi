@@ -14,7 +14,7 @@ use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -44,12 +44,12 @@ const MAX_TRAKR_CAPTURE_BYTES: usize = 512 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrakrHealth {
-    /// Indexed (`files > 0`) and freshness positively verified against Git HEAD and mtimes.
+    /// Indexed (`files > 0`) and freshness positively verified by the index provider.
     AvailableFresh,
     /// Indexed (`files > 0`) but freshness could not be positively proven (e.g., non-Git repo).
     /// Confidence is capped at `"medium"`.
     AvailableUnknownFreshness,
-    /// Indexed (`files > 0`), but tracked modifications or commits are newer than `.trakr/index.db`.
+    /// Indexed (`files > 0`), but workspace changes make its evidence unreliable.
     Stale,
     /// No `.trakr/index.db` on disk or `index.files == 0`.
     Unindexed,
@@ -101,7 +101,7 @@ impl TrakrConfidence {
     }
 }
 
-/// Result of probing local Trakr availability and index freshness without mutating disk.
+/// Result of probing local Trakr availability and index freshness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrakrProbe {
     pub status: TrakrHealth,
@@ -251,7 +251,12 @@ fn run_git_readonly(repo_root: &Path, args: &[&str]) -> Option<String> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "submodule.recurse=false",
+        ])
         .args(args);
     let out = proc::run_scoped_command_with_stdout(
         &mut cmd,
@@ -267,90 +272,42 @@ fn run_git_readonly(repo_root: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
+// doctor opens SQLite read-write. Neither its mtime nor Git's commit date
+// identifies the source snapshot the index was built from.
 fn assess_freshness(
     repo_root: &Path,
-    index_mtime: Option<std::time::SystemTime>,
 ) -> (TrakrHealth, TrakrConfidence, Option<String>, Option<String>) {
-    let Some(head_raw) = run_git_readonly(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"])
-    else {
-        // Non-Git directory (or Git unavailable): freshness cannot be positively proven.
-        // Cap confidence strictly at "medium".
-        let rev = index_mtime
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| format!("mtime:{}", d.as_secs()));
+    let revision = run_git_readonly(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .map(|head| head.trim().chars().take(12).collect::<String>());
+    let status = revision.as_ref().and_then(|_| {
+        run_git_readonly(
+            repo_root,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "-unormal",
+                "--",
+                ".",
+                ":(exclude).trakr",
+                ":(exclude).hachi",
+                ":(exclude).code-generation-config",
+            ],
+        )
+    });
+    if status.is_some_and(|s| !s.is_empty()) {
         return (
-            TrakrHealth::AvailableUnknownFreshness,
-            TrakrConfidence::Medium,
-            rev,
-            Some("non-git workspace; index freshness unproven (confidence capped at medium)".into()),
+            TrakrHealth::Stale,
+            TrakrConfidence::Low,
+            revision,
+            Some("Workspace has changes. Indexed symbols may be stale.".into()),
         );
-    };
-    let head = head_raw.trim().to_owned();
-    let short_head = head.chars().take(12).collect::<String>();
-
-    // Compare latest commit timestamp against index.db mtime (if HEAD moved after indexing).
-    if let (Some(idx_time), Some(commit_ts_raw)) = (
-        index_mtime,
-        run_git_readonly(repo_root, &["log", "-1", "--format=%ct"]),
-    ) && let Ok(commit_secs) = commit_ts_raw.trim().parse::<u64>()
-    {
-        let commit_time = UNIX_EPOCH + Duration::from_secs(commit_secs);
-        if commit_time > idx_time + Duration::from_secs(1) {
-            return (
-                TrakrHealth::Stale,
-                TrakrConfidence::Low,
-                Some(short_head),
-                Some("HEAD commit timestamp is newer than .trakr/index.db".into()),
-            );
-        }
     }
-
-    // Check working-tree modified/untracked files against index.db mtime.
-    if let Some(status_raw) =
-        run_git_readonly(repo_root, &["status", "--porcelain=v1", "-unormal"])
-    {
-        let mut stale_files = Vec::new();
-        for line in status_raw.lines() {
-            if line.len() < 4 {
-                continue;
-            }
-            let rel = line[3..].trim();
-            // Skip .trakr or .hachi metadata changes.
-            if rel.starts_with(".trakr/")
-                || rel.starts_with(".hachi/")
-                || rel.starts_with(".code-generation-config/")
-            {
-                continue;
-            }
-            let abs = repo_root.join(rel);
-            if let (Some(idx_time), Ok(file_mtime)) =
-                (index_mtime, fs::metadata(&abs).and_then(|m| m.modified()))
-            {
-                if file_mtime > idx_time {
-                    stale_files.push(rel.to_owned());
-                }
-            } else if abs.is_file() {
-                stale_files.push(rel.to_owned());
-            }
-        }
-        if !stale_files.is_empty() {
-            return (
-                TrakrHealth::Stale,
-                TrakrConfidence::Low,
-                Some(short_head),
-                Some(format!(
-                    "{} modified file(s) are newer than .trakr/index.db; run `trakr index` to refresh",
-                    stale_files.len()
-                )),
-            );
-        }
-    }
-
     (
-        TrakrHealth::AvailableFresh,
-        TrakrConfidence::High,
-        Some(short_head),
-        None,
+        TrakrHealth::AvailableUnknownFreshness,
+        TrakrConfidence::Medium,
+        revision,
+        Some("Trakr reports no indexed revision. Any revision shown is workspace HEAD.".into()),
     )
 }
 
@@ -396,10 +353,6 @@ pub fn probe_health(repo_root: &Path) -> TrakrProbe {
         };
     }
 
-    // Capture index.db mtime BEFORE spawning `trakr doctor` because `trakr doctor` opens SQLite
-    // in read-write mode and can update the file's mtime without reindexing source files.
-    let pre_probe_index_mtime = fs::metadata(&index_db).and_then(|m| m.modified()).ok();
-
     let doc = match run_trakr_json(repo_root, &["doctor"]) {
         Ok(v) => v,
         Err(TrakrCallError::NotFound) => {
@@ -429,7 +382,9 @@ pub fn probe_health(repo_root: &Path) -> TrakrProbe {
                 revision: None,
                 indexed_files: 0,
                 indexed_symbols: 0,
-                note: Some("trakr reported read-only database; falling back to Hachi baseline".into()),
+                note: Some(
+                    "trakr reported read-only database; falling back to Hachi baseline".into(),
+                ),
             };
         }
         Err(TrakrCallError::Failed(msg)) => {
@@ -461,7 +416,7 @@ pub fn probe_health(repo_root: &Path) -> TrakrProbe {
         };
     }
 
-    let (status, confidence, revision, note) = assess_freshness(repo_root, pre_probe_index_mtime);
+    let (status, confidence, revision, note) = assess_freshness(repo_root);
     TrakrProbe {
         status,
         confidence,
@@ -690,7 +645,12 @@ pub fn status_only_payload(probe: &TrakrProbe) -> Value {
 
 /// Check if an optional JSON key/value pair fits inside remaining budget, inserting it without
 /// mutating truncation flags.
-pub fn insert_optional_field(target: &mut Value, remaining: &mut usize, key: &str, val: Value) -> bool {
+pub fn insert_optional_field(
+    target: &mut Value,
+    remaining: &mut usize,
+    key: &str,
+    val: Value,
+) -> bool {
     let encoded_len = key.len() + 4 + val.to_string().len();
     if encoded_len <= *remaining
         && let Some(obj) = target.as_object_mut()

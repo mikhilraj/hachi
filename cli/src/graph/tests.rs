@@ -201,6 +201,38 @@ fn snapshot_is_content_based_and_cache_detects_creation_edit_and_removal() {
 }
 
 #[test]
+fn contract_pins_bind_snapshots_and_expansion_respects_the_repository() {
+    let first = Repo::new();
+    let second = Repo::new();
+    let cache = GraphCache::default();
+    let original = cache.snapshot(&first.0).unwrap();
+    let lock = first.0.join("contracts.lock.json");
+    fs::write(&lock, "{}").unwrap();
+    let locked = cache.snapshot(&first.0).unwrap();
+    assert_ne!(locked.contract_fingerprint, original.contract_fingerprint);
+    first.write("contracts.toml", "mode = 'artifact'");
+    let pinned = cache.snapshot(&first.0).unwrap();
+    assert_ne!(locked.snapshot_id, pinned.snapshot_id);
+    let ids = ["api:design-rules/a.toml#/rule".to_owned()];
+    assert!(
+        cache
+            .expand_sections(&second.0, &ids, Some(&pinned.snapshot_id), None)
+            .is_err()
+    );
+    assert!(
+        cache
+            .expand_sections(&first.0, &ids, Some(&pinned.snapshot_id), None)
+            .is_ok()
+    );
+    fs::remove_file(lock).unwrap();
+    assert!(
+        GraphCache::default()
+            .expand_sections(&first.0, &ids, Some(&pinned.snapshot_id), None)
+            .is_err()
+    );
+}
+
+#[test]
 fn budgets_count_escaped_bytes_and_validation_precedes_resolution() {
     let repo = Repo::new();
     let cache = GraphCache::default();

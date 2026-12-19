@@ -118,14 +118,6 @@ impl Output {
 
 pub(crate) fn finish_budget(mut value: Value) -> String {
     for _ in 0..16 {
-        if value.get("mandatory_context_complete").is_some() {
-            let truncated = value["budget"]["truncated"].as_bool().unwrap_or(false);
-            let unresolved_empty = value
-                .get("unresolved_mandatory")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty);
-            value["mandatory_context_complete"] = json!(!truncated && unresolved_empty);
-        }
         let text = value.to_string();
         let bytes = text.len();
         let est_tokens = bytes.div_ceil(4);
@@ -178,17 +170,28 @@ pub(crate) fn with_guidance(mut value: Value, guidance: Value) -> String {
             next["rationale"] = json!("Supply the original repo_dir to start.");
         }
     }
-    // Preserve unresolved_mandatory, findings and explicit scope ahead of optional recommendations.
-    lists.sort_by_key(|(key, _)| {
-        !matches!(
-            key.as_str(),
-            "unresolved_mandatory" | "findings" | "targets" | "seeds"
-        )
+    // Task packs are ordered mandatory-first. Repack their rules ahead of
+    // optional sections and retain the original coverage flag on optional loss.
+    lists.sort_by_key(|(key, _)| match key.as_str() {
+        "unresolved_mandatory" | "findings" | "targets" | "seeds" => 0,
+        "rules" if value.get("mandatory_context_complete").is_some() => 1,
+        _ => 2,
     });
     let mut out = Output::new(value, max);
     for (name, list) in lists {
         for item in list {
-            out.push(&name, item);
+            if name == "rules"
+                && item["mandatory"] == true
+                && out.value.get("mandatory_context_complete").is_some()
+            {
+                let notice = json!({"rule_id": item["rule_id"], "target": item["target"]});
+                if !out.push(&name, item) {
+                    out.value["mandatory_context_complete"] = json!(false);
+                    out.push("unresolved_mandatory", notice);
+                }
+            } else {
+                out.push(&name, item);
+            }
         }
     }
     if let Some(Value::Array(files)) = files {
