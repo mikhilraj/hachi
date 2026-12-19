@@ -161,6 +161,12 @@ enum Command {
         fail_on: String,
     },
 
+    /// Manage and verify cross-repository versioned contract artifacts (S-69).
+    Contracts {
+        #[command(subcommand)]
+        action: ContractsAction,
+    },
+
     /// Start the scoped stdio MCP JSON-RPC 2.0 server.
     ///
     /// Use `repo_path` or `repo_dir` on queries and a token for workflow steps. The server reads no
@@ -170,6 +176,53 @@ enum Command {
     /// resources/templates/list for the read-only
     /// summary, target and contract resources of the last eight graph snapshots.
     Mcp,
+}
+
+#[derive(Debug, Subcommand)]
+enum ContractsAction {
+    /// Download and verify pinned contract and upstream artifact bundles into local cache.
+    Fetch {
+        #[arg(long)]
+        strict_pin: bool,
+    },
+    /// Fetch, verify, and sync contract bundles into neutral .contracts-cache/ (and optionally write contracts.lock.json).
+    Sync {
+        #[arg(long)]
+        strict_pin: bool,
+        #[arg(long)]
+        write_lock: bool,
+    },
+    /// Verify immutable contract pins, neutral lockfile parity, seam compatibility, and transitive digests.
+    Verify {
+        #[arg(long)]
+        strict_pin: bool,
+        #[arg(long)]
+        previous_version: Option<String>,
+        #[arg(long)]
+        allow_downgrade: bool,
+    },
+    /// Check bidirectional compatibility between two surface snapshots (open wire DTOs and closed ABI records).
+    #[command(name = "check-compat")]
+    CheckCompat {
+        #[arg(long)]
+        baseline: PathBuf,
+        #[arg(long)]
+        current: PathBuf,
+    },
+    /// Verify committed generated bindings and contract projections match pinned bundle SHA-256 digests.
+    #[command(name = "check-drift")]
+    CheckDrift {
+        #[arg(long)]
+        strict_pin: bool,
+    },
+    /// Verify a consumer conformance receipt covers 100% of applicable shared fixtures for the pinned bundle.
+    #[command(name = "check-fixtures")]
+    CheckFixtures {
+        #[arg(long)]
+        receipt: PathBuf,
+        #[arg(long)]
+        strict_pin: bool,
+    },
 }
 
 impl Cli {
@@ -277,6 +330,7 @@ fn main() -> ExitCode {
                 &fail_on,
             )
         }
+        Command::Contracts { action } => run_contracts_action(&cli.repo_dir, offline, action),
         Command::Mcp => match mcp::serve_stdio(offline) {
             Ok(()) => Ok(0),
             Err(err) => Err(err),
@@ -288,6 +342,67 @@ fn main() -> ExitCode {
         Err(err) => {
             let _ = writeln!(io::stderr(), "hachi: {err}");
             to_exit_code(err.exit_code())
+        }
+    }
+}
+
+fn run_contracts_action(
+    repo_dir: &std::path::Path,
+    offline: bool,
+    action: ContractsAction,
+) -> hachi::error::Result<i32> {
+    match action {
+        ContractsAction::Fetch { strict_pin } => {
+            let report = hachi::contracts_artifact::fetch_or_sync(
+                repo_dir, offline, strict_pin, false, false,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            Ok(if report.ok { 0 } else { 1 })
+        }
+        ContractsAction::Sync {
+            strict_pin,
+            write_lock,
+        } => {
+            let report = hachi::contracts_artifact::fetch_or_sync(
+                repo_dir, offline, strict_pin, true, write_lock,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            Ok(if report.ok { 0 } else { 1 })
+        }
+        ContractsAction::Verify {
+            strict_pin,
+            previous_version,
+            allow_downgrade,
+        } => {
+            let report = hachi::contracts_artifact::verify_contracts(
+                repo_dir,
+                offline,
+                strict_pin,
+                previous_version.as_deref(),
+                allow_downgrade,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            Ok(if report.ok { 0 } else { 1 })
+        }
+        ContractsAction::CheckCompat { baseline, current } => {
+            let report = hachi::contracts_artifact::check_compat(&baseline, &current)?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            Ok(if report.ok { 0 } else { 1 })
+        }
+        ContractsAction::CheckDrift { strict_pin } => {
+            let report = hachi::contracts_artifact::check_drift(repo_dir, offline, strict_pin)?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            Ok(if report.ok { 0 } else { 1 })
+        }
+        ContractsAction::CheckFixtures {
+            receipt,
+            strict_pin,
+        } => {
+            let report = hachi::contracts_artifact::check_fixtures(
+                repo_dir, &receipt, offline, strict_pin,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            Ok(if report.ok { 0 } else { 1 })
         }
     }
 }

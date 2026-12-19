@@ -114,6 +114,13 @@ CFG=".hachi"
 if [[ ! -e "$CFG" && ! -L "$CFG" && ( -e .code-generation-config || -L .code-generation-config ) ]]; then
   CFG=".code-generation-config"
 fi
+CONTRACT_MODE="workspace"
+if [ -f "$ROOT_ABS/$CFG/contracts.toml" ] &&
+   grep -Eq '^[[:space:]]*mode[[:space:]]*=[[:space:]]*"artifact"' "$ROOT_ABS/$CFG/contracts.toml"; then
+  CONTRACT_MODE="artifact"
+elif [ -f "$ROOT_ABS/contracts.lock.json" ]; then
+  CONTRACT_MODE="artifact"
+fi
 STACK="${STACK:-$ROOT_ABS/$CFG/stack}"
 REPO_TOML="$STACK/_cross_target/folder-structures/repo.toml"
 LAYOUT_TOML="$STACK/_cross_target/design-rules/organization/monorepo-layout.toml"
@@ -5900,6 +5907,53 @@ EOF
 
   self_test_lexer_cases
 
+  # S-69: cross-repository artifact mode and artefact-only C include guards.
+  self_test_new_case s69-artifact-sibling-path
+  self_test_add_file contracts.lock.json <<< '{"schema_version":1,"contract":{"id":"demo-contracts","version":"1.0.0"}}'
+  self_test_add_file backend/Cargo.toml <<'EOF'
+[workspace]
+members = ["crates/lending/domain"]
+[workspace.dependencies]
+shared-api-domain = { path = "../contracts/crates/shared/api/domain" }
+EOF
+  self_test_add_file backend/crates/lending/domain/Cargo.toml <<'EOF'
+[package]
+name = "lending-domain"
+version = "0.1.0"
+edition = "2024"
+EOF
+  self_test_seal
+  self_test_run "artifact mode rejects sibling contracts path dependency" 1 "mode = \"artifact\""
+
+  self_test_new_case s69-artifact-canonical-escape
+  self_test_add_file contracts.lock.json <<< '{"schema_version":1,"contract":{"id":"demo-contracts","version":"1.0.0"}}'
+  self_test_add_file backend/Cargo.toml <<'EOF'
+[workspace]
+members = ["crates/lending/domain"]
+[workspace.dependencies]
+shared-api-domain = { path = "../../other-repo/contracts/crates/shared/api/domain" }
+EOF
+  self_test_add_file backend/crates/lending/domain/Cargo.toml <<'EOF'
+[package]
+name = "lending-domain"
+version = "0.1.0"
+edition = "2024"
+EOF
+  self_test_seal
+  self_test_run "artifact mode rejects canonicalized cross-repo path escape" 1 "resolves outside the repo"
+
+  self_test_new_case s69-swift-sdk-cross-target-c-include
+  self_test_add_file contracts/include/wire.h <<< '/* wire */'
+  self_test_add_file ios/swift-sdk/Sources/DemoCoreFFI/shim.c <<< '#include <contracts/include/wire.h>'
+  self_test_seal
+  self_test_run "swift-sdk C include into _cross_target is rejected as artefact-only" 1 "artefact-only"
+
+  self_test_new_case s69-kotlin-sdk-cross-target-c-include
+  self_test_add_file contracts/include/wire.h <<< '/* wire */'
+  self_test_add_file android/sdk/shared/ffi/infrastructure/src/main/cpp/shim.c <<< '#include <contracts/include/wire.h>'
+  self_test_seal
+  self_test_run "kotlin-sdk C include into _cross_target is rejected as artefact-only" 1 "artefact-only"
+
   # Inject a fatal expansion at the first fixture setup in a child shell. Bash
   # 3.2 used to exit 0 here after running the cleanup trap and skipping the suite.
   cat > "$TMP/abort-setup.bash" <<'EOF'
@@ -6643,6 +6697,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
 
   awk -F '\t' \
     -v root_abs="$ROOT_ABS" \
+    -v contract_mode="$CONTRACT_MODE" \
     -v roots_file="$TMP/roots" \
     -v edges_file="$TMP/edges" \
     -v manifests_file="$TMP/cargo_manifests" \
@@ -6937,7 +6992,9 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
           } else {
             dep_target = target_for_path(direct_rel)
             if (src_target != dep_target) {
-              if (direct_rel ~ /^contracts\/crates\/shared\/[^\/]+\/(domain|application|infrastructure|presentation)$/) {
+              if (contract_mode == "artifact" && (direct_rel == "contracts" || direct_rel ~ /^contracts\//)) {
+                print m ":" ln ": sibling contracts path \047" pv "\047 is forbidden in mode = \"artifact\" (S-69; consume versioned contract artifacts)"
+              } else if (direct_rel ~ /^contracts\/crates\/shared\/[^\/]+\/(domain|application|infrastructure|presentation)$/) {
                 if (direct_rel !~ /^contracts\/crates\/shared\/(kernel\/domain|serialization\/(presentation|infrastructure)|api\/(domain|application|infrastructure|presentation))$/)
                   print m ":" ln ": unregistered contract crate " direct_rel " (S-65)"
                 # Sanctioned cross-workspace contracts path strictly in {backend,sdk}/Cargo.toml [workspace.dependencies] (monorepo-layout.toml, S-65/S-66).
@@ -9531,7 +9588,16 @@ while IFS= read -r file; do
     esac
     case "$resolved" in
       "$ROOT_ABS"/*) rel="${resolved#"$ROOT_ABS"/}" ;;
-      *) continue ;;
+      *)
+        if [ "$CONTRACT_MODE" = "artifact" ] && [ -n "$resolved" ]; then
+          case "$inc" in
+            ../*|*/../*|/*)
+              violation "$file:$lineno: include '$inc' resolves outside the repository root (forbidden in mode = \"artifact\", S-69)"
+              ;;
+          esac
+        fi
+        continue
+        ;;
     esac
     dep_target="$(target_for_path "$rel")"
     [ "$src_target" = "$dep_target" ] && continue
@@ -9540,6 +9606,9 @@ while IFS= read -r file; do
     elif [ "$src_target" = "swift-sdk" ] && [ "$dep_target" = "rust-sdk" ]; then
       violation "$file:$lineno: include '$inc' reaches a rust-sdk source path (the swift-sdk" \
         "edge is artefact-only: [dependency_flow.edges])"
+    elif { [ "$src_target" = "swift-sdk" ] || [ "$src_target" = "kotlin-sdk" ]; } && [ "$dep_target" = "_cross_target" ]; then
+      violation "$file:$lineno: include '$inc' reaches a _cross_target path (the $src_target -> _cross_target" \
+        "edge is artefact-only: [dependency_flow.edges], S-69)"
     elif ! edge_allowed "$src_target" "$dep_target"; then
       violation "$file:$lineno: include edge $src_target -> $dep_target is not in" \
         "[dependency_flow.edges]"

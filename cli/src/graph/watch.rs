@@ -59,6 +59,14 @@ impl Watch {
         watch.track_dir(&resolved.stack_dir)?;
         if let Some(app) = &resolved.app_dir {
             watch.track_dir(app)?;
+            let contracts_pin = app.path().join("contracts.toml");
+            if contracts_pin.is_file() {
+                watch.stats.push((contracts_pin.clone(), stamp(&contracts_pin)?));
+            }
+        }
+        let neutral_lock = resolved.repo_root.join("contracts.lock.json");
+        if neutral_lock.is_file() {
+            watch.stats.push((neutral_lock.clone(), stamp(&neutral_lock)?));
         }
         Ok(watch)
     }

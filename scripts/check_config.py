@@ -402,6 +402,7 @@ LITERAL_SCAN_EXCLUDED = (
     "cli",
     "skills",
     "hachi.toml",
+    "contracts.toml",
 )
 # Non-config stack tooling/agent-integration folders excluded from stack-wide content scans (S-67).
 STACK_TOOLING_DIRS = ("cli", "skills")
@@ -623,6 +624,8 @@ REPO_TOML_NAMES = frozenset({
     "pyproject.toml",
     "ruff.toml",
     "project-config.toml",
+    "hachi.toml",
+    "contracts.toml",
 })
 # First path segments that mark a repo path (code), not a config path.
 REPO_TOP_DIRS = frozenset({
@@ -2809,7 +2812,7 @@ def blueprint_scope_ids(cell):
     text = cell.strip()
     if "each `[[principles]]` row" in text:
         return None
-    if text.startswith("all sixteen"):
+    if re.match(r"^all\s+[a-z]+", text):
         return "all"
     ids = re.findall(r"`([a-z0-9_-]+)`", text)
     return set(ids) if ids else None
@@ -4231,6 +4234,11 @@ def check_manifest(ctx):
     checked_paths, path_notes = prose_product_paths(ctx, result)
     result.notes.extend(path_notes)
 
+    # S-69: optional polyrepo contract pin manifest (.hachi/contracts.toml) validation.
+    contracts_pin_path = ctx.app_root / "contracts.toml"
+    if contracts_pin_path.is_file():
+        _validate_contracts_pin(contracts_pin_path, result)
+
     if result.failures:
         result.summary = "%s in the module manifest" % plural(len(result.failures), "problem")
     else:
@@ -4252,6 +4260,99 @@ def check_manifest(ctx):
     if phase_2_rows:
         result.notes.append("phase-2 rows: " + ", ".join(phase_2_rows))
     return result
+
+
+_EXACT_SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _valid_https_bundle_url(url):
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return False
+    if url.startswith("-") or "@" in url or "?" in url or "#" in url or any(c.isspace() for c in url):
+        return False
+    rest = url[len("https://") :]
+    host = rest.split("/", 1)[0]
+    return bool(host) and "/" in rest
+
+
+def _validate_contracts_pin(pin_path, result):
+    """Validate optional .hachi/contracts.toml (S-69) and parity with contracts.lock.json."""
+    try:
+        data = tomllib.loads(pin_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        result.failures.append("contracts.toml: failed to parse TOML: %s" % exc)
+        return
+    if data.get("schema_version") != 1:
+        result.failures.append("contracts.toml: schema_version must be 1 (S-69)")
+    mode = data.get("mode", "workspace")
+    if mode not in ("workspace", "artifact"):
+        result.failures.append("contracts.toml: mode %r must be 'workspace' or 'artifact' (S-69)" % mode)
+        return
+    if mode == "workspace":
+        result.notes.append("contracts.toml: mode = workspace")
+        return
+
+    contract = data.get("contract")
+    if not isinstance(contract, dict):
+        result.failures.append("contracts.toml: mode = 'artifact' requires [contract] table (S-69)")
+        return
+    version = contract.get("version")
+    if not isinstance(version, str) or not _EXACT_SEMVER_RE.match(version):
+        result.failures.append("contracts.toml: [contract].version %r must be exact SemVer MAJOR.MINOR.PATCH (no ranges/latest; S-69)" % version)
+    commit = contract.get("git_commit")
+    if not isinstance(commit, str) or not _HEX40_RE.match(commit):
+        result.failures.append("contracts.toml: [contract].git_commit must be a 40-char lowercase hex SHA (S-69)")
+    for key in ("bundle_sha256", "manifest_sha256"):
+        val = contract.get(key)
+        if not isinstance(val, str) or not _SHA256_RE.match(val):
+            result.failures.append("contracts.toml: [contract].%s must match sha256:<64 hex> (S-69)" % key)
+    if not _valid_https_bundle_url(contract.get("bundle_url")):
+        result.failures.append("contracts.toml: [contract].bundle_url must be a clean HTTPS URL without credentials, query or fragment (S-69)")
+
+    upstream = data.get("upstream_artifacts", [])
+    if not isinstance(upstream, list):
+        result.failures.append("contracts.toml: [[upstream_artifacts]] must be a list of tables (S-69)")
+        upstream = []
+    for idx, item in enumerate(upstream):
+        if not isinstance(item, dict):
+            result.failures.append("contracts.toml: upstream_artifacts[%d] must be a table (S-69)" % idx)
+            continue
+        u_ver = item.get("version")
+        if not isinstance(u_ver, str) or not _EXACT_SEMVER_RE.match(u_ver):
+            result.failures.append("contracts.toml: upstream_artifacts[%d].version %r must be exact SemVer (S-69)" % (idx, u_ver))
+        u_commit = item.get("git_commit")
+        if not isinstance(u_commit, str) or not _HEX40_RE.match(u_commit):
+            result.failures.append("contracts.toml: upstream_artifacts[%d].git_commit must be 40-char lowercase hex SHA (S-69)" % idx)
+        for key in ("bundle_sha256", "manifest_sha256"):
+            val = item.get(key)
+            if not isinstance(val, str) or not _SHA256_RE.match(val):
+                result.failures.append("contracts.toml: upstream_artifacts[%d].%s must match sha256:<64 hex> (S-69)" % (idx, key))
+        if not _valid_https_bundle_url(item.get("bundle_url")):
+            result.failures.append("contracts.toml: upstream_artifacts[%d].bundle_url must be a clean HTTPS URL (S-69)" % idx)
+        if "contract_bundle_sha256" in item:
+            t_sha = item.get("contract_bundle_sha256")
+            if not isinstance(t_sha, str) or not _SHA256_RE.match(t_sha):
+                result.failures.append("contracts.toml: upstream_artifacts[%d].contract_bundle_sha256 must match sha256:<64 hex> (S-69)" % idx)
+            elif isinstance(contract.get("bundle_sha256"), str) and t_sha != contract.get("bundle_sha256"):
+                result.failures.append("contracts.toml: upstream_artifacts[%d].contract_bundle_sha256 disagrees with [contract].bundle_sha256 (diamond digest skew; S-69)" % idx)
+
+    # Check parity with neutral contracts.lock.json when present at repo root.
+    lock_path = pin_path.parent.parent / "contracts.lock.json"
+    if lock_path.is_file():
+        try:
+            lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            result.failures.append("contracts.lock.json: invalid JSON: %s" % exc)
+            return
+        lock_contract = lock.get("contract", {}) if isinstance(lock, dict) else {}
+        for key in ("id", "version", "git_commit", "bundle_url", "bundle_sha256", "manifest_sha256"):
+            if key in contract and lock_contract.get(key) != contract.get(key):
+                result.failures.append(
+                    "contracts.lock.json: contract.%s disagrees with .hachi/contracts.toml (S-69)" % key
+                )
+    result.notes.append("contracts.toml: mode = artifact (%s@%s)" % (contract.get("id", "?"), version))
 
 
 # ---------------------------------------------------------------------------

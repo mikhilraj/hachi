@@ -192,6 +192,7 @@ pub struct ProjectContext {
     pub reading_order: Vec<String>,
     pub modules: Vec<ModuleSummary>,
     pub identity: Option<ProjectIdentitySummary>,
+    pub contracts: crate::contracts_artifact::ContractSummary,
     pub warnings: Vec<String>,
 }
 
@@ -1760,6 +1761,7 @@ pub fn project_context(repo_path: &Path, offline: bool) -> Result<ProjectContext
     budget.charge_all(reading_order.iter().map(String::as_str))?;
 
     let resolved = ctx.resolved;
+    let contracts = crate::contracts_artifact::summarize_repo_contracts(&resolved.repo_root)?;
     Ok(ProjectContext {
         repo_root: resolved.repo_root.display().to_string(),
         resolution_mode: resolved.mode,
@@ -1772,6 +1774,7 @@ pub fn project_context(repo_path: &Path, offline: bool) -> Result<ProjectContext
         reading_order,
         modules,
         identity,
+        contracts,
         warnings,
     })
 }

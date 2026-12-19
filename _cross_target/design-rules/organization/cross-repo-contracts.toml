@@ -1,0 +1,139 @@
+# ============================================================
+# CROSS-TARGET RULE: Cross-repository versioned contract artifacts (S-69)
+# ============================================================
+# Binds: every active registry id that produces or consumes shared contracts
+# (identical exclusion set to contracts-workspace.toml; S-69).
+# Authoritative rule for polyrepo / cross-repository consumption of versioned,
+# digest-pinned contract release bundles and upstream release artifacts without
+# sibling source checkouts, while preserving same-repo workspace mode unchanged.
+
+[metadata]
+rule_id = "cross-repo-contracts"
+category = "cross-target"
+severity = "error"
+version = "1.0.0"
+binds = ["_cross_target", "rust-backend", "rust-sdk", "kotlin-sdk", "kotlin-app", "c-lib", "react-web", "swift-sdk", "swift-app", "browser-extension", "desktop", "macos-app", "wear-app"]
+
+[metadata.excludes]
+python-worker = "§11, L-92: the worker speaks only the backend's internal worker contract, never a cross-repo shared contract bundle"
+graphics = "L-154; graphics.md §2.2, §9.2: graphics/ declares no dependency on shared contracts or contract bundles"
+watchos-app = "S-20; §3.1: no shared contract bundle consumer under ios/watchos-app/"
+
+[rule]
+name = "Cross-repository contracts use immutable digest-pinned bundles, neutral locks, bidirectional compatibility checks and shared fixtures"
+description = """
+Repositories default to `mode = "workspace"` when `.hachi/contracts.toml` is absent, keeping
+all same-repo monorepo behaviour identical (`contracts-workspace.toml`). When a repository
+declares `mode = "artifact"` in `.hachi/contracts.toml` (mirrored to the Hachi-free root
+lockfile `contracts.lock.json`), it consumes immutable, SemVer-versioned, SHA-256-pinned
+contract release bundles and optional `[[upstream_artifacts]]` bundles with zero sibling
+source checkouts and independent CI. Every missing, mutated, floating, downgraded or
+incompatible artifact fails closed.
+"""
+
+# ============================================================
+# MODES & PINS
+# ============================================================
+
+[modes]
+default = "workspace"
+allowed = ["workspace", "artifact"]
+workspace_rule = "When `.hachi/contracts.toml` is absent or sets `mode = \"workspace\"`, sibling `contracts/` path rules from `contracts-workspace.toml` and `monorepo-layout.toml` govern unchanged."
+artifact_rule = "When `mode = \"artifact\"` is active, any canonicalized/resolved cross-repo path leaving the repository root (not merely literal `../contracts`, including symlinks, `../../...` and absolute paths outside the repository root) in Cargo, Gradle, SwiftPM, C includes or TypeScript manifests is an unconditional boundary violation."
+
+[pin_manifest]
+hachi_path = ".hachi/contracts.toml"
+neutral_lock_path = "contracts.lock.json"
+parity = "`hachi contracts verify` enforces exact parity between `.hachi/contracts.toml` and `contracts.lock.json` on version, git_commit, bundle_url, bundle_sha256, manifest_sha256, seam versions, direct and transitive upstream artifact digests, and required fixture suites."
+exact_version_only = "Floating versions (`^`, `~`, `*`, `latest`, pre-release ranges, branch names) are rejected. `[contract].version` and every `[[upstream_artifacts]].version` must be exact SemVer (`MAJOR.MINOR.PATCH`) paired with an exact 40-character lowercase hex `git_commit` and `sha256:` bundle and manifest digests."
+cache_and_sync = "Verified release archives are cached in `${HACHI_CACHE_DIR:-${XDG_CACHE_HOME:-~/.cache}/hachi}/contracts/<id>/<version>-<sha256>/` and materialized into the git-ignored, Hachi-free directory `.contracts-cache/` inside consumer repositories. Exported OSS code and CI workflows reference only `contracts.lock.json` and `.contracts-cache/`, never `.hachi/` or `~/.cache/hachi/`."
+local_override = "Local unreleased testing uses the uncommitted environment variable `HACHI_CONTRACT_BUNDLE_PATH=/abs/path`, which is hard-rejected whenever `CI=true` or `--strict-pin` is active."
+
+[upgrade_downgrade_policy]
+default_allow_downgrade = false
+rule = "Pinning a lower contract SemVer than the previous locked version fails closed unless `[policy].allow_downgrade = true` (or explicit `--allow-downgrade`) is set and the target version remains within `[policy].min_supported_contract_version` and seam compatibility bounds. Major SemVer upgrades require matching seam version pins and fail closed when `[compatibility]` disagrees with the bundle manifest."
+diamond_guard = "Every `[[upstream_artifacts]]` entry records its `contract_version` and transitive `contract_bundle_sha256`; verification fails closed if an upstream artifact's contract digest or major/seam compatibility disagrees with `[contract]`."
+
+# ============================================================
+# RELEASE BUNDLE & UPSTREAM ARTIFACT INTERFACES
+# ============================================================
+
+[release_bundle]
+manifest = "contract-manifest.json"
+producer_command = "cd contracts && cargo xtask package-release --version <X.Y.Z> --out dist/"
+deterministic = "Reproducible tar archive ordering and timestamps so bundle SHA-256 is deterministic."
+contents = [
+  "contract-manifest.json (schema_version, id, version, git_commit, seams, schemas, constants, host_only_surfaces_excluded, surface_baseline_sha256, fixtures, artifacts)",
+  "schemas/{action.schema.json, route_rosters.json, error_codes.json, vocabularies.json, feature_flags.json}",
+  "fixtures/manifest.json + language-neutral golden suites (wire/, errors/, vocab/, seams/)",
+  "rust/crates/*.crate (all 7 DDD contract crates; shared-api-infrastructure embeds ACTION_SCHEMA_JSON for polyrepo consumers)",
+  "kotlin/{ErrorCodes.kt, FeatureFlags.kt} and swift/{ErrorCodes.swift, FeatureFlags.swift}",
+  "typescript/ (standalone npm package tarball + raw .ts files for drift checking)",
+  "compat/baseline-surface.json (surface_kind = \"contracts\")",
+]
+rust_registry_resolution = "In `mode = \"artifact\"`, Rust consumers resolve contract crates through a dedicated named Cargo registry (`[registries.{project}-contracts]`) backed either by a hosted sparse registry or by the isolated air-gapped directory/sparse source synced to `.contracts-cache/rust/`. `[source.crates-io]` is never replaced globally, and `ts-rs`, `cbindgen` and `cc` remain strictly on crates.io."
+
+[upstream_artifacts]
+manifest = "upstream-artifact-manifest.json"
+producers = ["rust-sdk", "rust-runtime", "wasm-runtime"]
+contents = [
+  "schema_version, id, producer_target, version, git_commit, contract_version, contract_bundle_sha256, seam, seam_api_version, surface_kind, surface_baseline_sha256",
+  "bindings: deterministic per-file { relative_path -> sha256 } map for multi-file UniFFI (Kotlin/Swift + headers + modulemap), C header or WASM glue trees",
+  "binaries: per-ABI Android .so (sha256, size_bytes, max_budget_bytes, page_alignment_bytes = 16384, debug_assertions = false), Apple XCFramework (sha256, swiftpm_checksum, slices, release_core_attested = true), or WASM gzipped size gate",
+]
+
+[host_only_surfaces]
+rule = "Host-only surfaces (backend staff DTOs under `src/staff/`, backend-internal worker contracts such as `WORKER_PROTOCOL_VERSION`, and host-private callbacks) are never exported inside the public contract bundle (`host_only_surfaces_excluded = true`). Producer and consumer test suites test host-only and public SDK surfaces independently."
+
+# ============================================================
+# COMPATIBILITY, DRIFT, FIXTURES & INDEPENDENT CI
+# ============================================================
+
+[compatibility]
+command = "hachi contracts check-compat --baseline <prev-surface.json> --current <next-surface.json>"
+directions = "Checks BOTH directions: backward compatibility (old consumer reading new producer) and forward compatibility (new producer accepting old consumer)."
+open_wire_rules = "On open wire surfaces (`surface_kind = \"contracts\"`), adding optional response fields, new routes, new error codes, or new enum variants absorbed by `Unknown` (and appended to `route_rosters.json` <= 256) is additive (Minor). Removing/renaming fields or routes, changing types, adding required request fields, reordering/removing roster entries, or deleting error codes (instead of setting `retired = true`) is breaking (requires Major SemVer + seam version bump)."
+closed_record_rules = "On closed-record ABI surfaces (`surface_kind` in `uniffi`, `c-abi`, `wasm-runtime`), adding, removing, reordering or changing any field of a closed record, changing any closed enum variant, or adding/changing a method on a host-implemented `with_foreign` callback trait is breaking in BOTH directions and fails closed unless Major SemVer and `seam_api_version` bump together."
+
+[binding_drift]
+command = "hachi contracts check-drift"
+consumer_rule = "Compares every committed generated contract projection (`ErrorCodes.{kt,swift}`, `FeatureFlags.{kt,swift}`, TypeScript types, `CoreConstants.kt`) and upstream binding file (UniFFI `.kt`/`.swift`/`.h`/`module.modulemap`, C header, version constants) byte-for-byte against the SHA-256 digests in the pinned verified manifests, with zero sibling checkout required."
+
+[fixture_conformance]
+command = "hachi contracts check-fixtures --receipt <path>"
+rule = "Consumer repositories run language-native conformance tests against `.contracts-cache/fixtures/` and emit a JSON receipt bound to `contract_version`, `fixtures_sha256`, `language`, `suites`, and every executed `{ id, fixture_sha256, passed }`. Verification fails closed if the receipt is stale, omits any applicable fixture ID, or records any failure."
+
+[independent_ci]
+exported_ci = "Clean exported consumer CI resolves `contracts.lock.json` using standard POSIX/HTTPS + `sha256sum` tools into `.contracts-cache/` with zero `.hachi/`, zero prefilled cache, zero sibling repos and zero `hachi` binary installed."
+governance_ci = "Governance CI additionally runs `hachi contracts verify --strict-pin`, `hachi contracts check-drift`, `hachi contracts check-fixtures`, and (on producer repos) `hachi contracts check-compat`."
+
+[security]
+url_rules = "HTTPS only, no embedded credentials, no query (`?`) or fragment (`#`) tokens, no leading `-`."
+archive_rules = "SHA-256 verified before extraction; tar-slip (`..`), absolute paths, symlinks, hardlinks, device nodes and archive size/entry caps are rejected fail-closed."
+
+# ============================================================
+# ENFORCEMENT & CHECKLIST
+# ============================================================
+
+[enforcement]
+mechanical = "`hachi contracts verify --strict-pin`, `hachi contracts check-compat`, `hachi contracts check-drift`, `hachi contracts check-fixtures`, `hachi boundaries`, `hachi check`."
+
+[quick_checklist]
+checklist = """
+□ Same-repo monorepo without `.hachi/contracts.toml` stays on `mode = "workspace"` with zero regressions?
+□ Polyrepo consumer declares exact SemVer + 40-char `git_commit` + `sha256:` digests in `.hachi/contracts.toml` and mirrors them in Hachi-free `contracts.lock.json`?
+□ Zero canonicalized cross-repo paths escaping the repository root in `mode = "artifact"`?
+□ Direct AND transitive artifact digests (`contract_bundle_sha256`) verified; unauthorized downgrades rejected?
+□ Bidirectional compatibility checked for both open wire DTOs and closed ABI records?
+□ Committed generated bindings match pinned manifest SHA-256s with zero sibling checkout?
+□ Conformance receipt covers 100% of applicable shared fixtures for the pinned `fixtures_sha256`?
+□ Exported consumer CI runs cleanly with zero `.hachi/`, prefilled cache, sibling repos or `hachi` installed?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/contracts-workspace.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]

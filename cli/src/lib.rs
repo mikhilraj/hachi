@@ -6,6 +6,7 @@ pub mod cache;
 pub(crate) mod casefold;
 pub mod commands;
 mod commits;
+pub mod contracts_artifact;
 pub(crate) mod dir;
 pub mod error;
 pub mod export;

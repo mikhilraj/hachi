@@ -428,7 +428,7 @@ while IFS= read -r -d '' file; do
   require_unlinked_path "$file"
   # Apply the same exclusions to both spellings, even when both trees exist.
   case "${file/#.code-generation-config\//.hachi/}" in
-    ".hachi"/config/*|".hachi"/hachi.toml|".hachi"/_blueprints/*|".hachi"/stack/_blueprints/*|".hachi"/stack/scripts/*|".hachi"/stack/cli/*|".hachi"/stack/skills/*|".hachi"/product/DECISIONS.md|CLAUDE.md|REASONIX.md|README.md|LICENSE|NOTICE|CONTRIBUTING.md|SECURITY.md|docs/assets/*)
+    ".hachi"/config/*|".hachi"/hachi.toml|".hachi"/contracts.toml|contracts.lock.json|".hachi"/_blueprints/*|".hachi"/stack/_blueprints/*|".hachi"/stack/scripts/*|".hachi"/stack/cli/*|".hachi"/stack/skills/*|".hachi"/product/DECISIONS.md|CLAUDE.md|REASONIX.md|README.md|LICENSE|NOTICE|CONTRIBUTING.md|SECURITY.md|docs/assets/*)
       continue
       ;;
   esac

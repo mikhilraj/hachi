@@ -5,7 +5,12 @@ use super::*;
 const CARGO: &str =
     "cargo fmt --check\ncargo clippy --all-targets -- -D warnings\ncargo test --workspace";
 
-fn checks(targets: &BTreeSet<String>, name: &str) -> Result<(String, String)> {
+fn checks(
+    targets: &BTreeSet<String>,
+    name: &str,
+    has_local_contracts: bool,
+    has_neutral_contracts_lock: bool,
+) -> Result<(String, String)> {
     let mut steps = Vec::new();
     let apple = targets.iter().any(|target| swift_target(target));
     if !name
@@ -17,9 +22,10 @@ fn checks(targets: &BTreeSet<String>, name: &str) -> Result<(String, String)> {
             "invalid project identifier for the release workflow",
         ));
     }
-    if targets
-        .iter()
-        .any(|t| matches!(t.as_str(), ARBITER | "rust-sdk" | "rust-backend"))
+    if has_local_contracts
+        && targets
+            .iter()
+            .any(|t| matches!(t.as_str(), ARBITER | "rust-sdk" | "rust-backend"))
     {
         steps.push(("contracts", CARGO));
     }
@@ -81,6 +87,11 @@ jobs:
           persist-credentials: false
 "
     );
+    if has_neutral_contracts_lock {
+        ci.push_str(
+            "      - name: Fetch and verify pinned contract artifacts\n        run: |\n          python3 - <<'PY'\n          import hashlib, json, pathlib, subprocess, urllib.request\n          lock = json.loads(pathlib.Path(\"contracts.lock.json\").read_text())\n          cache = pathlib.Path(\".contracts-cache\")\n          cache.mkdir(exist_ok=True)\n          def fetch(entry, dest_name, manifest_name):\n              arc = cache / f\"{dest_name}.tar.gz\"\n              urllib.request.urlretrieve(entry[\"bundle_url\"], arc)\n              got = \"sha256:\" + hashlib.sha256(arc.read_bytes()).hexdigest()\n              assert got == entry[\"bundle_sha256\"], f\"bundle digest mismatch: {got}\"\n              out = cache / dest_name\n              out.mkdir(parents=True, exist_ok=True)\n              subprocess.run([\"tar\", \"-xzf\", str(arc), \"-C\", str(out)], check=True)\n              m_got = \"sha256:\" + hashlib.sha256((out / manifest_name).read_bytes()).hexdigest()\n              assert m_got == entry[\"manifest_sha256\"], f\"manifest digest mismatch: {m_got}\"\n              return json.loads((out / manifest_name).read_text())\n          c_manifest = fetch(lock[\"contract\"], \"contract\", \"contract-manifest.json\")\n          for local_rel, key in lock.get(\"generated_files\", {}).items():\n              got = \"sha256:\" + hashlib.sha256(pathlib.Path(local_rel).read_bytes()).hexdigest()\n              assert got == c_manifest[\"files\"][key], f\"stale generated file: {local_rel}\"\n          for idx, u in enumerate(lock.get(\"upstream_artifacts\", [])):\n              assert u[\"contract_bundle_sha256\"] == lock[\"contract\"][\"bundle_sha256\"], \"diamond digest skew\"\n              u_manifest = fetch(u, f\"upstream-{idx}\", \"upstream-artifact-manifest.json\")\n              for local_rel, key in u.get(\"generated_files\", {}).items():\n                  got = \"sha256:\" + hashlib.sha256(pathlib.Path(local_rel).read_bytes()).hexdigest()\n                  assert got == u_manifest[\"bindings\"][key], f\"stale binding: {local_rel}\"\n          PY\n",
+        );
+    }
     let mut local = String::from("Run these commands from the repository root.\n\n```sh\n");
     for (dir, commands) in steps {
         let dir = dir.replace("{project}", name);
@@ -207,7 +218,12 @@ impl Compiler {
         } else {
             format!("```mermaid\nflowchart LR\n{mermaid_nodes}{mermaid_edges}```")
         };
-        let (local, ci) = checks(targets, name)?;
+        let has_neutral_contracts_lock = self.repo.dir.is_file("contracts.lock.json")?;
+        let has_local_contracts = match self.repo.dir.walk(&["contracts"])? {
+            Some(dir) => dir.is_file("Cargo.toml")?,
+            None => !has_neutral_contracts_lock,
+        };
+        let (local, ci) = checks(targets, name, has_local_contracts, has_neutral_contracts_lock)?;
         let badge = license.replace('-', "--");
         let banner_path = format!("docs/assets/{name}-banner.svg");
         let escape_svg = |text: &str| {

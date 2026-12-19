@@ -166,7 +166,7 @@ impl ArchGraph {
     // A physical path must be under the root that supplied that kind of document.
     pub(super) fn physical_document_path<'p>(&self, path: &'p str) -> Option<&'p str> {
         if let Some(relative) = under_root(path, self.app_prefix.as_deref())
-            && (is_app_path(relative) || relative == "hachi.toml")
+            && (is_app_path(relative) || relative == "hachi.toml" || relative == "contracts.toml")
         {
             return Some(relative);
         }

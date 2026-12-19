@@ -727,7 +727,8 @@ fn build_gate_output(
     }
 }
 
-/// Dispatch one of the five named MCP gates (`check`, `todo`, `boundaries`, `module-files`, `rename-check`).
+/// Dispatch one of the named MCP gates (`check`, `todo`, `boundaries`, `module-files`,
+/// `rename-check`, `contracts-verify`, `contracts-drift`).
 pub fn run_named_gate(resolved: &ResolvedStack, gate: &str, offline: bool) -> Result<GateOutput> {
     match gate {
         "check" => run_check_config(resolved, false, false, None, offline),
@@ -735,8 +736,53 @@ pub fn run_named_gate(resolved: &ResolvedStack, gate: &str, offline: bool) -> Re
         "boundaries" => run_repo_script(resolved, "boundaries", "check_boundaries.sh", &[]),
         "module-files" => run_repo_script(resolved, "module-files", "check_module_files.sh", &[]),
         "rename-check" => run_repo_script(resolved, "rename-check", "rename.sh", &["--check"]),
+        "contracts-verify" => {
+            let report = crate::contracts_artifact::verify_contracts(
+                &resolved.repo_root,
+                offline,
+                false,
+                None,
+                false,
+            )?;
+            let stdout = serde_json::to_string_pretty(&report)
+                .map_err(|e| HachiError::InvalidManifest(e.to_string()))?;
+            Ok(GateOutput {
+                gate: "contracts-verify".into(),
+                exit_code: if report.ok { 0 } else { 1 },
+                passed: report.ok,
+                stack_version: resolved.version.clone(),
+                stack_root: resolved.stack_root.display().to_string(),
+                command: "hachi contracts verify".into(),
+                stdout,
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                truncated: false,
+                timed_out: false,
+            })
+        }
+        "contracts-drift" => {
+            let report =
+                crate::contracts_artifact::check_drift(&resolved.repo_root, offline, false)?;
+            let stdout = serde_json::to_string_pretty(&report)
+                .map_err(|e| HachiError::InvalidManifest(e.to_string()))?;
+            Ok(GateOutput {
+                gate: "contracts-drift".into(),
+                exit_code: if report.ok { 0 } else { 1 },
+                passed: report.ok,
+                stack_version: resolved.version.clone(),
+                stack_root: resolved.stack_root.display().to_string(),
+                command: "hachi contracts check-drift".into(),
+                stdout,
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                truncated: false,
+                timed_out: false,
+            })
+        }
         other => Err(HachiError::InvalidArgument(format!(
-            "unknown gate '{other}'; expected one of: check, todo, boundaries, module-files, rename-check"
+            "unknown gate '{other}'; expected one of: check, todo, boundaries, module-files, rename-check, contracts-verify, contracts-drift"
         ))),
     }
 }

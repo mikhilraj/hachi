@@ -51,6 +51,8 @@ const ALLOWED_GATES: &[&str] = &[
     "boundaries",
     "module-files",
     "rename-check",
+    "contracts-verify",
+    "contracts-drift",
 ];
 
 /// Maximum permitted size (4 MiB) of a single JSON-RPC line read from stdin.
@@ -2416,8 +2418,8 @@ pub fn tool_definitions(offline: bool) -> Value {
                     },
                     "gate": {
                         "type": "string",
-                        "enum": ["check", "todo", "boundaries", "module-files", "rename-check"],
-                        "description": "Gate to execute: 'check', 'todo', 'boundaries', 'module-files', or 'rename-check'."
+                        "enum": ["check", "todo", "boundaries", "module-files", "rename-check", "contracts-verify", "contracts-drift"],
+                        "description": "Gate to execute: 'check', 'todo', 'boundaries', 'module-files', 'rename-check', 'contracts-verify', or 'contracts-drift'."
                     }
                 },
                 "required": ["repo_path", "gate"],
