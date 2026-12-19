@@ -73,6 +73,18 @@ fn checks(
                 "cpp-runtime",
                 "cmake --preset test\ncmake --build --preset test\nctest --preset test --output-on-failure",
             ),
+            "c-backend" => (
+                "c-backend",
+                "cmake --preset test\ncmake --build --preset test\nctest --preset test --output-on-failure",
+            ),
+            "c-sdk" => (
+                "c-sdk",
+                "cmake --preset test\ncmake --build --preset test\nctest --preset test --output-on-failure",
+            ),
+            "c-runtime" => (
+                "c-runtime",
+                "cmake --preset test\ncmake --build --preset test\nctest --preset test --output-on-failure",
+            ),
             "swift-sdk" => ("ios/swift-sdk", "swift build\nswift test"),
             "swift-app" => (
                 "ios/swift-app",

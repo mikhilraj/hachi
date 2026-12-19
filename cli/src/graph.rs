@@ -980,7 +980,8 @@ impl Builder {
                     "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" => {
                         format!("{prefix}/crates/{}", module.name)
                     }
-                    "cpp-backend" | "cpp-sdk" | "cpp-runtime" => {
+                    "cpp-backend" | "cpp-sdk" | "cpp-runtime" | "c-backend" | "c-sdk"
+                    | "c-runtime" => {
                         format!("{prefix}/modules/{}", module.name)
                     }
                     "typescript-sdk" => format!("{prefix}/src/modules/{}", module.name),

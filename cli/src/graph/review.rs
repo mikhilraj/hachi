@@ -642,7 +642,8 @@ impl<'a> Review<'a> {
                 "swift-sdk" | "swift-app" | "macos-app" | "watchos-app" => {
                     &["swiftlint", "swift test"]
                 }
-                "c-lib" | "cpp-backend" | "cpp-sdk" | "cpp-runtime" => {
+                "c-lib" | "cpp-backend" | "cpp-sdk" | "cpp-runtime" | "c-backend" | "c-sdk"
+                | "c-runtime" => {
                     &["cmake --build build", "ctest --test-dir build"]
                 }
                 _ => &[],

@@ -19,6 +19,7 @@ FALLBACK_TARGETS = [
     "browser-extension", "desktop", "macos-app", "watchos-app", "wear-app",
     "rust-runtime", "typescript-sdk", "wasm-runtime",
     "cpp-backend", "cpp-sdk", "cpp-runtime",
+    "c-backend", "c-sdk", "c-runtime",
 ]
 
 

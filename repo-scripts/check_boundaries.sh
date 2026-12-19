@@ -11563,6 +11563,134 @@ if [ "${#CPP_TARGET_FILES[@]}" -gt 0 ]; then
   done < "$TMP/cpp_edges"
 fi
 
+# ------------------------------------ c-backend / c-sdk / c-runtime (S-78..S-80) ----
+# Strict 4-layer Hexagonal DDD #include edges, cross-module isolation, kernel isolation,
+# libh2o/libpq/libcurl/sqlite3/yyjson confinement, and c-runtime portability.
+C_TARGET_FILES=()
+for c_root in c-backend c-sdk c-runtime; do
+  if [ -d "$c_root" ]; then
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      if is_tracked "$f"; then
+        C_TARGET_FILES+=("$f")
+      fi
+    done < <(find "$c_root" -type f \( -name '*.h' -o -name '*.c' \) ! -path '*/build/*' ! -path '*/out/*' | sort)
+  fi
+done
+if [ "${#C_TARGET_FILES[@]}" -gt 0 ]; then
+  awk '
+    function c_target(p) {
+      if (p ~ /^c-backend\//) return "c-backend"
+      if (p ~ /^c-sdk\//) return "c-sdk"
+      if (p ~ /^c-runtime\//) return "c-runtime"
+      return ""
+    }
+    function c_layer(p) {
+      if (p ~ /^c-sdk\/kernel\//) return "kernel"
+      if (p ~ /^c-(backend|sdk|runtime)\/modules\/shared\/[^\/]+\/(domain|application|infrastructure|presentation|api)\//) {
+        s = p
+        sub(/^c-(backend|sdk|runtime)\/modules\/shared\/[^\/]+\//, "", s)
+        sub(/\/.*$/, "", s)
+        return s
+      }
+      if (p ~ /^c-(backend|sdk|runtime)\/modules\/[^\/]+\/(domain|application|infrastructure|presentation|api)\//) {
+        s = p
+        sub(/^c-(backend|sdk|runtime)\/modules\/[^\/]+\//, "", s)
+        sub(/\/.*$/, "", s)
+        return s
+      }
+      return ""
+    }
+    function c_module(p) {
+      if (p ~ /^c-(backend|sdk|runtime)\/modules\/shared\//) return "shared"
+      if (p ~ /^c-(backend|sdk|runtime)\/modules\/[^\/]+\//) {
+        s = p
+        sub(/^c-(backend|sdk|runtime)\/modules\//, "", s)
+        sub(/\/.*$/, "", s)
+        return s
+      }
+      return ""
+    }
+    function inc_module(inc) {
+      if (inc ~ /(^|\/)modules\/shared\//) return "shared"
+      if (inc ~ /(^|\/)modules\/[^\/]+\//) {
+        s = inc
+        sub(/^.*modules\//, "", s)
+        sub(/\/.*$/, "", s)
+        return s
+      }
+      return ""
+    }
+    function target_layer_from_inc(inc) {
+      if (inc ~ /(^|\/)(domain)\//) return "domain"
+      if (inc ~ /(^|\/)(application)\//) return "application"
+      if (inc ~ /(^|\/)(infrastructure)\//) return "infrastructure"
+      if (inc ~ /(^|\/)(presentation)\//) return "presentation"
+      if (inc ~ /(^|\/)(api)\//) return "api"
+      return ""
+    }
+    function check_c_edge(file, ln, sl, dl, inc) {
+      if (sl == "" || dl == "") return
+      if (sl == "domain" && (dl == "application" || dl == "infrastructure" || dl == "presentation" || dl == "api"))
+        print file ":" ln ": forbidden S-78/S-79/S-80 C layer edge " sl " -> " dl " via \047" inc "\047"
+      else if (sl == "application" && (dl == "infrastructure" || dl == "presentation" || dl == "api"))
+        print file ":" ln ": forbidden S-78/S-79/S-80 C layer edge " sl " -> " dl " via \047" inc "\047"
+      else if (sl == "infrastructure" && (dl == "presentation" || dl == "api"))
+        print file ":" ln ": forbidden S-78/S-79/S-80 C layer edge " sl " -> " dl " via \047" inc "\047"
+      else if ((sl == "presentation" || sl == "api") && (dl == "domain" || dl == "infrastructure"))
+        print file ":" ln ": forbidden S-78/S-79/S-80 C layer edge " sl " -> " dl " via \047" inc "\047"
+    }
+    {
+      f = FILENAME
+      tgt = c_target(f)
+      sl = c_layer(f)
+      sm = c_module(f)
+      if ($0 ~ /^[ \t]*#[ \t]*include[ \t]*[<"][^>"]+[>"]/) {
+        inc = $0
+        sub(/^[ \t]*#[ \t]*include[ \t]*[<"]/, "", inc)
+        sub(/[>"].*$/, "", inc)
+        # c-sdk/kernel/ must stay pure: no modules/ or third-party transport/storage headers (S-79)
+        if (sl == "kernel") {
+          if (inc ~ /(^|\/)modules\//) {
+            print f ":" FNR ": c-sdk/kernel must not include module header \047" inc "\047 (S-79)"
+          }
+          if (inc ~ /^(h2o\.h|h2o\/|libpq-fe\.h|curl\/|sqlite3\.h|yyjson\.h|uv\.h|uv\/)/) {
+            print f ":" FNR ": third-party header \047" inc "\047 forbidden in c-sdk/kernel (S-79)"
+          }
+        }
+        # Infrastructure-only adapter libraries forbidden in domain, application, presentation, and api (S-78..S-80)
+        if ((sl == "domain" || sl == "application" || sl == "presentation" || sl == "api") && inc ~ /^(libpq-fe\.h|curl\/|sqlite3\.h|yyjson\.h)/) {
+          print f ":" FNR ": infrastructure-only header \047" inc "\047 forbidden in " sl " layer (S-78..S-80)"
+        }
+        # libh2o confined to c-backend presentation/infrastructure only (never domain/application, never c-sdk/c-runtime)
+        if (inc ~ /^(h2o\.h|h2o\/)/) {
+          if (tgt != "c-backend" || sl == "domain" || sl == "application") {
+            print f ":" FNR ": framework/adapter header \047" inc "\047 forbidden in " tgt " " sl " layer (S-78..S-80)"
+          }
+        }
+        # c-runtime portable core ban: no libuv or OS/thread/socket headers in domain/application/presentation (S-80)
+        if (tgt == "c-runtime" && (sl == "domain" || sl == "application" || sl == "presentation") && inc ~ /^(uv\.h|uv\/|sys\/socket\.h|unistd\.h|windows\.h|winsock2\.h|pthread\.h)/) {
+          print f ":" FNR ": host OS/runtime header \047" inc "\047 forbidden in portable c-runtime " sl " layer (S-80)"
+        }
+        # Cross-module isolation: non-shared module A cannot include another non-shared module B (S-78..S-80)
+        dm = inc_module(inc)
+        if (sm != "" && sm != "shared" && dm != "" && dm != "shared" && sm != dm) {
+          print f ":" FNR ": forbidden cross-module include " sm " -> " dm " via \047" inc "\047 (S-78..S-80)"
+        }
+        # Check relative or workspace layer includes (kernel/ headers outside modules/*/domain are exempt)
+        if (sl != "kernel" && inc !~ /\/kernel\// && inc !~ /^kernel\//) {
+          dl = target_layer_from_inc(inc)
+          check_c_edge(f, FNR, sl, dl, inc)
+        }
+      }
+    }
+  ' "${C_TARGET_FILES[@]}" > "$TMP/c_edges"
+  while IFS= read -r msg; do
+    [ -n "$msg" ] || continue
+    violation "$msg"
+  done < "$TMP/c_edges"
+fi
+
 # --------------------------------------------------------------- verdict ----
 if [ "$VIOLATIONS" -gt 0 ]; then
   printf 'check-boundaries: %d violation(s)\n' "$VIOLATIONS"
