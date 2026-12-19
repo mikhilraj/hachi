@@ -710,10 +710,42 @@ impl Compiler {
                 rules.push(row);
             }
         }
-        Ok(
-            json!({"snapshot_id":graph.snapshot_id,"contract_fingerprint":graph.contract_fingerprint,
-            "targets":targets,"modules":modules,"features":features,"contracts":contracts,"consumers":consumers,
-            "rules":rules,"files":files,"symbols":declarations,"tests":tests,"docs":docs,"warnings":warnings}),
-        )
+        let mut response = json!({
+            "snapshot_id": graph.snapshot_id,
+            "contract_fingerprint": graph.contract_fingerprint,
+            "targets": targets,
+            "modules": modules,
+            "features": features,
+            "contracts": contracts,
+            "consumers": consumers,
+            "rules": rules,
+            "files": files,
+            "symbols": declarations,
+            "tests": tests,
+            "docs": docs,
+            "warnings": warnings,
+        });
+        // S-74: Optional local Trakr symbol intelligence when already indexed.
+        if crate::trakr_bridge::has_local_index(self.repo.path()) {
+            let focus: Vec<&str> = paths.iter().map(String::as_str).collect();
+            let mut query_terms = Vec::new();
+            if !symbol.is_empty() {
+                query_terms.push(symbol.to_owned());
+            }
+            if !module.is_empty() {
+                query_terms.push(module.to_owned());
+            }
+            if !contract.is_empty() {
+                query_terms.push(contract.to_owned());
+            }
+            if let Some(intel) = crate::trakr_bridge::task_code_intelligence(
+                self.repo.path(),
+                &focus,
+                &query_terms,
+            ) {
+                response["code_intelligence"] = intel;
+            }
+        }
+        Ok(response)
     }
 }

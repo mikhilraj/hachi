@@ -671,6 +671,55 @@ impl GraphCache {
         for warning in &arch.warnings {
             out.push("warnings", json!(warning));
         }
+        // S-74: Optional local Trakr diff blast-radius + affected tests mapped back through
+        // ArchGraph::ownership so every impacted file/test carries its architectural target & layer.
+        if crate::trakr_bridge::has_local_index(repo)
+            && let Some(diff_intel) = crate::trakr_bridge::diff_code_intelligence(repo, base)
+        {
+            let map_path = |p: &str| {
+                let owned = arch.ownership(p, true).unwrap_or_default();
+                json!({
+                    "path": p,
+                    "targets": owned.targets.keys().collect::<Vec<_>>(),
+                    "layer": owned.layer,
+                })
+            };
+            let impacted_files: Vec<serde_json::Value> = diff_intel
+                .impacted_files
+                .iter()
+                .map(|p| map_path(p))
+                .collect();
+            let affected_tests: Vec<serde_json::Value> = diff_intel
+                .affected_tests
+                .iter()
+                .map(|p| map_path(p))
+                .collect();
+            let provenance = if diff_intel.probe.status
+                == crate::trakr_bridge::TrakrHealth::AvailableFresh
+            {
+                "Derived"
+            } else {
+                "Inferred"
+            };
+            let intel_val = json!({
+                "source": "trakr",
+                "status": diff_intel.probe.status.as_str(),
+                "provenance": provenance,
+                "revision": diff_intel.probe.revision,
+                "confidence": diff_intel.probe.confidence.as_str(),
+                "changed_symbols": diff_intel.changed_symbols,
+                "impacted_symbols": diff_intel.impacted_symbols,
+                "impacted_files": impacted_files,
+                "affected_tests": affected_tests,
+                "note": diff_intel.probe.note,
+            });
+            crate::trakr_bridge::insert_optional_field(
+                &mut out.value,
+                &mut out.remaining,
+                "code_intelligence",
+                intel_val,
+            );
+        }
         Ok(out.finish())
     }
 }

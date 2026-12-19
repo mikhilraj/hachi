@@ -916,6 +916,22 @@ impl ArchGraph {
             }
         }
         out.count_rules();
+        // S-74: Optional local Trakr enrichment (zero disk writes on unindexed/read-only repos,
+        // never displaces rules/templates/compliance/contracts or mutates truncation flags).
+        let repo_path = Path::new(&self.repo_dir);
+        if !ultra_compact && crate::trakr_bridge::has_local_index(repo_path) {
+            let focus: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+            if let Some(intel) =
+                crate::trakr_bridge::task_code_intelligence(repo_path, &focus, &terms)
+            {
+                crate::trakr_bridge::insert_optional_field(
+                    &mut out.value,
+                    &mut out.remaining,
+                    "code_intelligence",
+                    intel,
+                );
+            }
+        }
         Ok(out.finish())
     }
 }

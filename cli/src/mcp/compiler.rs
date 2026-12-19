@@ -362,6 +362,7 @@ pub(super) fn schema(name: &str) -> Value {
                 ] {
                     properties[key] = rows.clone();
                 }
+                properties["code_intelligence"] = obj;
                 schema["required"] = json!([
                     "snapshot_id",
                     "contract_fingerprint",

@@ -16,6 +16,7 @@ pub mod pin;
 pub(crate) mod proc;
 pub mod python;
 pub mod query;
+pub mod trakr_bridge;
 
 pub use proc::install_termination_handling;
 pub use query::graph;

@@ -323,6 +323,26 @@ impl GraphCache {
         {
             return Err(HachiError::Cancelled);
         }
+        // S-74: Optional local Trakr symbol/map enrichment when already indexed.
+        if crate::trakr_bridge::has_local_index(repo) {
+            let mut terms: Vec<String> = Vec::new();
+            if let Some(c) = filter.contract {
+                terms.push(c.to_owned());
+            }
+            if let Some(r) = filter.rule {
+                terms.push(r.to_owned());
+            }
+            if let Some(intel) =
+                crate::trakr_bridge::task_code_intelligence(repo, filter.paths, &terms)
+            {
+                crate::trakr_bridge::insert_optional_field(
+                    &mut out.value,
+                    &mut out.remaining,
+                    "code_intelligence",
+                    intel,
+                );
+            }
+        }
         Ok(out.finish())
     }
 }

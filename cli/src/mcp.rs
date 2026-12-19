@@ -2145,6 +2145,11 @@ fn graph_fields(name: &str) -> Option<&'static [(&'static str, &'static str, &'s
             ("compliance", "array", "Matching checklist rows."),
             ("contracts", "array", "Relevant contracts and their owners."),
             (
+                "code_intelligence",
+                "object",
+                "Optional local Trakr code-intelligence evidence when .trakr/index.db exists.",
+            ),
+            (
                 "graph_stats",
                 "object",
                 "Node, edge and cycle counts and cache status.",
@@ -2185,6 +2190,11 @@ fn graph_fields(name: &str) -> Option<&'static [(&'static str, &'static str, &'s
                 "array",
                 "Target-native lint and test commands.",
             ),
+            (
+                "code_intelligence",
+                "object",
+                "Optional local Trakr diff blast-radius and affected tests mapped to architectural ownership.",
+            ),
         ],
         "hachi_impact" => &[
             ("seeds", "array", "Starting paths and targets."),
@@ -2218,6 +2228,11 @@ fn graph_fields(name: &str) -> Option<&'static [(&'static str, &'static str, &'s
             ),
             ("advisory_impacts", "array", "Inferred dependencies."),
             ("recommended_gates", "array", "Suggested mechanical checks."),
+            (
+                "code_intelligence",
+                "object",
+                "Optional local Trakr code-intelligence evidence when .trakr/index.db exists.",
+            ),
         ],
         _ => return None,
     })
@@ -2248,7 +2263,7 @@ fn output_schema(name: &str) -> Option<Value> {
     let required: Vec<_> = properties
         .as_object()?
         .keys()
-        .filter(|k| !matches!(k.as_str(), "traced_files" | "traced_symbols"))
+        .filter(|k| !matches!(k.as_str(), "traced_files" | "traced_symbols" | "code_intelligence"))
         .cloned()
         .collect();
     properties["guidance"] = workflow::guidance_schema();
