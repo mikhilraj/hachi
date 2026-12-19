@@ -413,11 +413,12 @@ impl Export {
             self.init_git(dir.path())?;
         }
         let oss_hygiene = report.oss_hygiene();
+        let audit_summary = graph::audit_summary(source.path());
         Ok(json!({"dry_run":!self.approve,"output_dir":self.output_dir,
             "files_to_export":report.files,"files_stripped":report.stripped,
             "markers_stripped":report.markers,"clean_export":report.traces.is_empty(),
             "remaining_traces":report.traces,"oss_hygiene":oss_hygiene,
-            "git_init":self.git_init,"tag":self.tag}))
+            "audit_summary":audit_summary,"git_init":self.git_init,"tag":self.tag}))
     }
 
     pub fn run(&self) -> Result<Value> {

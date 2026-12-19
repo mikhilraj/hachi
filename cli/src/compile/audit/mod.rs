@@ -167,6 +167,42 @@ pub fn audit_cli(
     Ok(i32::from(fail))
 }
 
+pub fn audit_summary(repo: &Path) -> Value {
+    let args = Map::from_iter([("scope".into(), json!("repo"))]);
+    match GraphCache::default()
+        .compiler(repo, "hachi_audit", &args)
+        .and_then(|c| c.audit(&args))
+    {
+        Ok(audit) => {
+            let summary = &audit.report["summary"];
+            let cats = &summary["by_category"];
+            let structural = cats["structural"].as_u64().unwrap_or(0);
+            let documentation = cats["documentation"].as_u64().unwrap_or(0);
+            let contract = cats["contract"].as_u64().unwrap_or(0);
+            let overrides = cats["override"].as_u64().unwrap_or(0);
+            let total = summary["total"].as_u64().unwrap_or(0);
+            json!({
+                "available": true,
+                "clean": total == 0,
+                "total": total,
+                "structural": structural,
+                "documentation": documentation,
+                "contract": contract,
+                "override": overrides
+            })
+        }
+        Err(_) => json!({
+            "available": false,
+            "clean": true,
+            "total": 0,
+            "structural": 0,
+            "documentation": 0,
+            "contract": 0,
+            "override": 0
+        }),
+    }
+}
+
 impl Compiler {
     pub(super) fn audit(mut self, args: &Args) -> Result<Audit> {
         let graph = self.graph.clone();

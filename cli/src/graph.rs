@@ -16,7 +16,7 @@ mod checks;
 #[path = "compile/mod.rs"]
 pub(crate) mod compile;
 pub(crate) use checks::Inspection;
-pub use compile::audit::audit_cli;
+pub use compile::audit::{audit_cli, audit_summary};
 pub(crate) use compile::trace::git_sources;
 #[path = "graph/comments.rs"]
 mod comments;

@@ -336,7 +336,8 @@ pub(super) fn schema(name: &str) -> Value {
             "dry_run":{"type":"boolean"},"output_dir":s,"git_init":{"type":"boolean"},"tag":{"type":["string","null"]},
             "files_to_export":strings,"files_stripped":strings,"markers_stripped":list(record(json!({"path":s,"line":n}))),
             "clean_export":{"type":"boolean"},"remaining_traces":list(json!({"type":"object"})),
-            "oss_hygiene":record(json!({"clean":{"type":"boolean"},"warnings":list(json!({"type":"object"}))}))
+            "oss_hygiene":record(json!({"clean":{"type":"boolean"},"warnings":list(json!({"type":"object"}))})),
+            "audit_summary":record(json!({"available":{"type":"boolean"},"clean":{"type":"boolean"},"total":n,"structural":n,"documentation":n,"contract":n,"override":n}))
         }));
         out["properties"]["guidance"] = workflow::guidance_schema();
         return out;
