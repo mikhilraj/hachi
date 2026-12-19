@@ -30,22 +30,19 @@ fn checks(
             )
         })
     {
-        steps.push(("contracts", CARGO));
+        steps.push(("contracts", CARGO, &[][..]));
     }
     for target in targets {
         let step = match target.as_str() {
             ARBITER => continue,
             "rust-sdk" => ("sdk", CARGO),
             "rust-backend" => ("backend", CARGO),
-            "rust-runtime" => ("runtime", CARGO),
+            "rust-runtime" => ("runtime", "rustup target add wasm32-unknown-unknown"),
             "wasm-runtime" => (
                 "wasm",
-                "cargo fmt --check\ncargo clippy --all-targets -- -D warnings\ncargo test --workspace\ncorepack enable\npnpm --dir worker install --frozen-lockfile\npnpm --dir worker run lint\npnpm --dir worker test",
+                "rustup target add wasm32-unknown-unknown\ncorepack enable\npnpm --dir worker install --frozen-lockfile",
             ),
-            "typescript-sdk" => (
-                "ts-sdk",
-                "corepack enable\npnpm install --frozen-lockfile\npnpm run lint\npnpm run typecheck\npnpm test\npnpm run build\npnpm run api:check",
-            ),
+            "typescript-sdk" => ("ts-sdk", "corepack enable\npnpm install --frozen-lockfile"),
             "desktop" => ("desktop", CARGO),
             "graphics" => ("graphics", CARGO),
             "kotlin-app" | "kotlin-sdk" | "wear-app" => ("android", "./gradlew build test"),
@@ -61,7 +58,10 @@ fn checks(
                 "c",
                 "cmake -S . -B build\ncmake --build build --config Release\nctest --test-dir build -C Release --output-on-failure",
             ),
-            "swift-sdk" => ("ios/swift-sdk", "swift build\nswift test"),
+            "swift-sdk" => (
+                "ios/swift-sdk",
+                "python3 Scripts/check_boundaries.py\nswift build\nswift test",
+            ),
             "swift-app" => (
                 "ios/swift-app",
                 "xcodebuild test -workspace {Project}.xcworkspace -scheme {project} -destination 'platform=iOS Simulator,name=iPhone 17'",
@@ -72,10 +72,11 @@ fn checks(
             ),
             "macos-app" => (
                 "macos/macos-app",
-                "xcodebuild test -workspace {Project}.xcworkspace -scheme {project} -destination 'platform=macOS'",
+                "./scripts/check-boundaries.sh\nxcodebuild test -workspace {Project}.xcworkspace -scheme {project} -destination 'platform=macOS'",
             ),
             _ => return Err(invalid("unknown release build target")),
         };
+        let step = (step.0, step.1, crate::query::graph::target_checks(target));
         if !steps.contains(&step) {
             steps.push(step);
         }
@@ -100,16 +101,22 @@ jobs:
 "
     );
     if has_neutral_contracts_lock {
-        ci.push_str(
-            "      - name: Fetch and verify pinned contract artifacts\n        run: |\n          python3 - <<'PY'\n          import hashlib, json, pathlib, subprocess, urllib.request\n          lock = json.loads(pathlib.Path(\"contracts.lock.json\").read_text())\n          cache = pathlib.Path(\".contracts-cache\")\n          cache.mkdir(exist_ok=True)\n          def fetch(entry, dest_name, manifest_name):\n              arc = cache / f\"{dest_name}.tar.gz\"\n              urllib.request.urlretrieve(entry[\"bundle_url\"], arc)\n              got = \"sha256:\" + hashlib.sha256(arc.read_bytes()).hexdigest()\n              assert got == entry[\"bundle_sha256\"], f\"bundle digest mismatch: {got}\"\n              out = cache / dest_name\n              out.mkdir(parents=True, exist_ok=True)\n              subprocess.run([\"tar\", \"-xzf\", str(arc), \"-C\", str(out)], check=True)\n              m_got = \"sha256:\" + hashlib.sha256((out / manifest_name).read_bytes()).hexdigest()\n              assert m_got == entry[\"manifest_sha256\"], f\"manifest digest mismatch: {m_got}\"\n              return json.loads((out / manifest_name).read_text())\n          c_manifest = fetch(lock[\"contract\"], \"contract\", \"contract-manifest.json\")\n          for local_rel, key in lock.get(\"generated_files\", {}).items():\n              got = \"sha256:\" + hashlib.sha256(pathlib.Path(local_rel).read_bytes()).hexdigest()\n              assert got == c_manifest[\"files\"][key], f\"stale generated file: {local_rel}\"\n          for idx, u in enumerate(lock.get(\"upstream_artifacts\", [])):\n              assert u[\"contract_bundle_sha256\"] == lock[\"contract\"][\"bundle_sha256\"], \"diamond digest skew\"\n              u_manifest = fetch(u, f\"upstream-{idx}\", \"upstream-artifact-manifest.json\")\n              for local_rel, key in u.get(\"generated_files\", {}).items():\n                  got = \"sha256:\" + hashlib.sha256(pathlib.Path(local_rel).read_bytes()).hexdigest()\n                  assert got == u_manifest[\"bindings\"][key], f\"stale binding: {local_rel}\"\n          PY\n",
-        );
+        ci.push_str("      - name: Fetch and verify pinned contract artifacts\n        run: |\n          python3 - <<'PY'\n");
+        for line in include_str!("verify_contracts.py").lines() {
+            ci.push_str(&format!("          {line}\n"));
+        }
+        ci.push_str("          PY\n");
     }
     let mut local = String::from("Run these commands from the repository root.\n\n```sh\n");
-    for (dir, commands) in steps {
+    for (dir, commands, checks) in steps {
         let dir = dir.replace("{project}", name);
         let commands = commands
             .replace("{project}", name)
             .replace("{Project}", &pascal(name));
+        let commands = std::iter::once(commands.as_str())
+            .chain(checks.iter().copied())
+            .collect::<Vec<_>>()
+            .join("\n");
         local.push_str(&format!(
             "(cd {dir} && {})\n",
             commands.replace('\n', " && ")
@@ -235,7 +242,12 @@ impl Compiler {
             Some(dir) => dir.is_file("Cargo.toml")?,
             None => !has_neutral_contracts_lock,
         };
-        let (local, ci) = checks(targets, name, has_local_contracts, has_neutral_contracts_lock)?;
+        let (local, ci) = checks(
+            targets,
+            name,
+            has_local_contracts,
+            has_neutral_contracts_lock,
+        )?;
         let badge = license.replace('-', "--");
         let banner_path = format!("docs/assets/{name}-banner.svg");
         let escape_svg = |text: &str| {
@@ -505,5 +517,45 @@ Multi-level Fork and Derivative Attribution (Apache License 2.0 §4(b), §4(c) &
             )?;
         }
         self.plan.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_release_commands_cover_workspace_worker_and_api_checks() {
+        let targets = ["rust-runtime", "wasm-runtime", "typescript-sdk"]
+            .map(str::to_string)
+            .into();
+        let (local, ci) = checks(&targets, "demo", false, true).unwrap();
+        for commands in [local, ci.clone()] {
+            for command in [
+                "cargo fmt --all --check",
+                "cargo clippy --workspace --all-targets -- -D warnings",
+                "cargo xtask check",
+                "rustup target add wasm32-unknown-unknown",
+            ] {
+                assert_eq!(commands.matches(command).count(), 2, "{command}");
+            }
+            assert!(commands.contains("node tooling/check_boundaries.mjs"));
+            assert!(commands.contains("cargo xtask build-wasm"));
+            assert!(
+                commands.find("pnpm --dir worker install").unwrap()
+                    < commands.find("pnpm --dir worker run typecheck").unwrap()
+            );
+        }
+        assert!(!ci.contains("working-directory: contracts"));
+        let (_, script) = ci.split_once("python3 - <<'PY'\n").unwrap();
+        let script = script
+            .split_once("          PY\n")
+            .unwrap()
+            .0
+            .lines()
+            .map(|line| line.strip_prefix("          ").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(script, include_str!("verify_contracts.py").trim_end());
     }
 }

@@ -204,6 +204,9 @@ enum ContractsAction {
         strict_pin: bool,
         #[arg(long)]
         write_lock: bool,
+        /// Permit a lower contract version when replacing the lock, subject to compatibility and policy minimums.
+        #[arg(long, requires = "write_lock")]
+        allow_downgrade: bool,
     },
     /// Verify immutable contract pins, neutral lockfile parity, seam compatibility, and transitive digests.
     Verify {
@@ -390,9 +393,15 @@ fn run_contracts_action(
         ContractsAction::Sync {
             strict_pin,
             write_lock,
+            allow_downgrade,
         } => {
-            let report = hachi::contracts_artifact::fetch_or_sync(
-                repo_dir, offline, strict_pin, true, write_lock,
+            let report = hachi::contracts_artifact::fetch_or_sync_with_options(
+                repo_dir,
+                offline,
+                strict_pin,
+                true,
+                write_lock,
+                allow_downgrade,
             )?;
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             Ok(if report.ok { 0 } else { 1 })

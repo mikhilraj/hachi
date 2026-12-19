@@ -57,6 +57,26 @@ fn cache_bundle(cache_root: &Path, id: &str, version: &str, archive: &Path) -> S
     sha
 }
 
+fn standalone_verifier(checkout: &Path, archives: &[(&str, &Path)]) -> std::process::Output {
+    let script = concat!(
+        r#"import sys, urllib.request, shutil
+def local_fixture(url, dest):
+    archive = dict(zip(sys.argv[1::2], sys.argv[2::2]))[url]
+    shutil.copyfile(archive, dest)
+urllib.request.urlretrieve = local_fixture
+"#,
+        include_str!("../src/compile/scaffold/verify_contracts.py")
+    );
+    let mut python = hachi::python::discover_python()
+        .unwrap()
+        .command_for_script(Path::new("-c"), true);
+    python.current_dir(checkout).arg(script);
+    for (url, archive) in archives {
+        python.arg(url).arg(archive);
+    }
+    python.output().unwrap()
+}
+
 #[test]
 fn workspace_mode_default_when_no_pin_exists() {
     let repo = temp_dir("workspace-default");
@@ -85,7 +105,11 @@ fn polyrepo_artifact_verify_sync_drift_and_fixtures_end_to_end() {
     fs::create_dir_all(bundle_src.join("fixtures/wire")).unwrap();
     fs::create_dir_all(bundle_src.join("kotlin")).unwrap();
     let ec_kt = bundle_src.join("kotlin/ErrorCodes.kt");
-    fs::write(&ec_kt, "object ErrorCodes { const val NOT_FOUND = \"NOT_FOUND\" }\n").unwrap();
+    fs::write(
+        &ec_kt,
+        "object ErrorCodes { const val NOT_FOUND = \"NOT_FOUND\" }\n",
+    )
+    .unwrap();
     let ec_sha = sha256_file(&ec_kt).unwrap();
 
     let fix_file = bundle_src.join("fixtures/wire/handshake_v2.json");
@@ -132,7 +156,11 @@ fn polyrepo_artifact_verify_sync_drift_and_fixtures_end_to_end() {
         files,
     };
     let manifest_path = bundle_src.join("contract-manifest.json");
-    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
     let manifest_sha = sha256_file(&manifest_path).unwrap();
 
     let bundle_tgz = work.join("demo-contracts-1.2.0.tar.gz");
@@ -243,23 +271,257 @@ seam_api_version = 1
         std::env::remove_var("HACHI_CONTRACT_BUNDLE_PATH");
     }
 
+    // An artifact consumer is never ready for release without the neutral lock.
+    let pin_path = repo.join(".hachi/contracts.toml");
+    let lock_path = repo.join("contracts.lock.json");
+    fs::create_dir_all(repo.join(".hachi/stack/_cross_target")).unwrap();
+    for name in ["contracts-verify", "contracts-drift"] {
+        let gate = hachi::query::run_gates(&repo, name, true).unwrap();
+        assert!(!gate.passed, "{name} passed without lock");
+        assert!(gate.command.ends_with("--strict-pin"));
+        assert!(gate.stdout.contains("missing_neutral_lock"));
+    }
+
     // 4. Sync to .contracts-cache/ + write neutral contracts.lock.json.
     let sync = fetch_or_sync(&repo, true, false, true, true).unwrap();
     assert!(sync.ok);
     assert!(sync.lock_written);
     assert!(repo.join("contracts.lock.json").is_file());
-    assert!(repo.join(".contracts-cache/contract/contract-manifest.json").is_file());
+    assert!(
+        repo.join(".contracts-cache/contract/contract-manifest.json")
+            .is_file()
+    );
+
+    // The exported workflow has the same lock, projections, and no prefilled cache or Hachi config.
+    let standalone = |name: &str, expected_api: u32| {
+        let checkout = work.join(name);
+        fs::create_dir_all(checkout.join("src/generated")).unwrap();
+        for file in ["src/generated/ErrorCodes.kt", "src/generated/demo_core.kt"] {
+            fs::copy(repo.join(file), checkout.join(file)).unwrap();
+        }
+        let mut lock: serde_json::Value =
+            serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+        lock["compatibility"]["uniffi_api_version"] = serde_json::json!(expected_api);
+        fs::write(checkout.join("contracts.lock.json"), lock.to_string()).unwrap();
+        let output = standalone_verifier(
+            &checkout,
+            &[
+                (
+                    lock["contract"]["bundle_url"].as_str().unwrap(),
+                    &bundle_tgz,
+                ),
+                (
+                    lock["upstream_artifacts"][0]["bundle_url"]
+                        .as_str()
+                        .unwrap(),
+                    &up_tgz,
+                ),
+            ],
+        );
+        (checkout, output)
+    };
+    let (checkout, ok) = standalone("exported", 1);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    for path in [
+        "contract/kotlin/ErrorCodes.kt",
+        "upstream/demo-core/demo_core.kt",
+    ] {
+        let path = Path::new(".contracts-cache").join(path);
+        assert_eq!(
+            fs::read(repo.join(&path)).unwrap(),
+            fs::read(checkout.join(&path)).unwrap()
+        );
+    }
+    let (_, bad) = standalone("incompatible", 9);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("incompatible seam version"));
 
     // 5. Verify strict-pin offline succeeds; unauthorized downgrade fails; authorized downgrade passes.
     let ok_verify = verify_contracts(&repo, true, true, Some("1.1.0"), false).unwrap();
-    assert!(ok_verify.ok, "unexpected findings: {:?}", ok_verify.findings);
+    assert!(
+        ok_verify.ok,
+        "unexpected findings: {:?}",
+        ok_verify.findings
+    );
 
     let bad_downgrade = verify_contracts(&repo, true, true, Some("1.3.0"), false).unwrap();
     assert!(!bad_downgrade.ok);
-    assert!(bad_downgrade.findings.iter().any(|f| f.code == "unauthorized_downgrade"));
+    assert!(
+        bad_downgrade
+            .findings
+            .iter()
+            .any(|f| f.code == "unauthorized_downgrade")
+    );
 
     let ok_downgrade = verify_contracts(&repo, true, true, Some("1.3.0"), true).unwrap();
     assert!(ok_downgrade.ok);
+
+    // Never overwrite a higher locked version without authorization. Simulate the
+    // previous release by changing only the lock, then allow an intentional downgrade.
+    let original_lock = fs::read_to_string(&lock_path).unwrap();
+    let higher = original_lock.replace("1.2.0", "1.3.0");
+    fs::write(&lock_path, &higher).unwrap();
+    let update = || fetch_or_sync(&repo, true, true, true, true);
+    assert!(update().unwrap_err().to_string().contains("downgrade"));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), higher);
+    let cli_sync = Command::new(env!("CARGO_BIN_EXE_hachi"))
+        .current_dir(&repo)
+        .args([
+            "--offline",
+            "contracts",
+            "sync",
+            "--strict-pin",
+            "--write-lock",
+            "--allow-downgrade",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_sync.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_sync.stderr)
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), original_lock);
+    fs::write(&lock_path, &higher).unwrap();
+    fs::write(
+        &pin_path,
+        pin_toml.replace("allow_downgrade = false", "allow_downgrade = true"),
+    )
+    .unwrap();
+    assert!(update().unwrap().ok);
+    fs::write(&pin_path, &pin_toml).unwrap();
+
+    // A major upgrade must declare the wire and the upstream seam explicitly.
+    let older = original_lock.replace("1.2.0", "0.9.0");
+    fs::write(&lock_path, &older).unwrap();
+    let major_pin = pin_toml.replace("[compatibility]", "[compatibility]\nuniffi_api_version = 1");
+    let require_note =
+        major_pin.replace("[policy]", "[policy]\nrequire_major_migration_note = true");
+    for (candidate, missing) in [
+        (pin_toml.clone(), "uniffi_api_version"),
+        (
+            major_pin.replace("wire_protocol_version = 2", ""),
+            "wire_protocol_version",
+        ),
+        (require_note.clone(), "major_migration_note"),
+        (
+            require_note.replace("[policy]", "[policy]\nmajor_migration_note = '   '"),
+            "major_migration_note",
+        ),
+    ] {
+        fs::write(&pin_path, candidate).unwrap();
+        assert!(update().unwrap_err().to_string().contains(missing));
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), older);
+    }
+    fs::write(
+        &pin_path,
+        require_note.replace("[policy]", "[policy]\nmajor_migration_note = 'Use wire v2'"),
+    )
+    .unwrap();
+    assert!(update().unwrap().ok);
+    assert!(
+        !fs::read_to_string(&lock_path)
+            .unwrap()
+            .contains("Use wire v2")
+    );
+    fs::write(&pin_path, &pin_toml).unwrap();
+    fs::write(&lock_path, &original_lock).unwrap();
+    let major = verify_contracts(&repo, true, true, Some("0.9.0"), false).unwrap();
+    assert!(
+        major
+            .findings
+            .iter()
+            .any(|f| f.code == "missing_major_seam_pin")
+    );
+
+    // Dropped projection mappings must fail before exporting a lock-only consumer.
+    let mut missing_map: serde_json::Value = serde_json::from_str(&original_lock).unwrap();
+    missing_map["generated_files"] = serde_json::json!({});
+    fs::write(&lock_path, missing_map.to_string()).unwrap();
+    assert!(!verify_contracts(&repo, true, true, None, false).unwrap().ok);
+    assert!(!check_drift(&repo, true, true).unwrap().ok);
+    fs::write(&lock_path, &original_lock).unwrap();
+    fs::remove_file(&pin_path).unwrap();
+    let exported = check_drift(&repo, true, true).unwrap();
+    assert!(exported.ok);
+    assert_eq!(exported.checked_files, 2);
+
+    // Neither a bad API expectation nor an invalid minimum can be synced.
+    for incompatible in [
+        pin_toml.replace("[compatibility]", "[compatibility]\nuniffi_api_version = 9"),
+        pin_toml
+            .replace("uniffi", "c-abi")
+            .replace("[compatibility]", "[compatibility]\nc_abi_version = 9"),
+        pin_toml.replace("uniffi", "wasm-runtime").replace(
+            "[compatibility]",
+            "[compatibility]\nwasm_runtime_api_version = 9",
+        ),
+        pin_toml.replace(
+            "min_wire_protocol_version = 1",
+            "min_wire_protocol_version = 3",
+        ),
+    ] {
+        fs::write(&pin_path, incompatible).unwrap();
+        assert!(update().unwrap_err().to_string().contains("incompatible"));
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), original_lock);
+    }
+
+    // Even a correctly pinned archive can contain an invalid binary attestation.
+    let mut invalid_binary = up_manifest.clone();
+    invalid_binary.binaries.get_mut("arm64-v8a").unwrap().sha256 = "missing".into();
+    fs::write(
+        &up_manifest_path,
+        serde_json::to_vec(&invalid_binary).unwrap(),
+    )
+    .unwrap();
+    make_tarball(&up_src, &up_tgz);
+    let invalid_sha = cache_bundle(&cache_root, "demo-core", "1.2.0", &up_tgz);
+    fs::write(
+        &pin_path,
+        pin_toml
+            .replace(&up_bundle_sha, &invalid_sha)
+            .replace(&up_manifest_sha, &sha256_file(&up_manifest_path).unwrap()),
+    )
+    .unwrap();
+    assert!(update().unwrap_err().to_string().contains("invalid sha256"));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), original_lock);
+
+    // A correctly hashed upstream archive may still target a different contract.
+    let mut skewed = up_manifest.clone();
+    skewed.contract_bundle_sha256 = format!("sha256:{}", "9".repeat(64));
+    fs::write(&up_manifest_path, serde_json::to_vec(&skewed).unwrap()).unwrap();
+    make_tarball(&up_src, &up_tgz);
+    let skewed_sha = cache_bundle(&cache_root, "demo-core", "1.2.0", &up_tgz);
+    fs::write(
+        &pin_path,
+        pin_toml
+            .replace(&up_bundle_sha, &skewed_sha)
+            .replace(&up_manifest_sha, &sha256_file(&up_manifest_path).unwrap()),
+    )
+    .unwrap();
+    assert!(
+        update()
+            .unwrap_err()
+            .to_string()
+            .contains("transitive contract digest")
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), original_lock);
+    fs::write(&pin_path, &pin_toml).unwrap();
+
+    // An intact manifest does not make a partially edited extraction valid.
+    let extracted = Path::new(&sync.cache_dir).join("kotlin/ErrorCodes.kt");
+    fs::write(&extracted, "incomplete").unwrap();
+    assert!(!verify_contracts(&repo, true, true, None, false).unwrap().ok);
+    assert!(update().is_err());
+    assert_eq!(
+        sha256_file(&repo.join(".contracts-cache/contract/kotlin/ErrorCodes.kt")).unwrap(),
+        ec_sha
+    );
+    fs::copy(&ec_kt, &extracted).unwrap();
 
     // 6. Drift check passes when synced, fails immediately on hand-edit!
     let drift_ok = check_drift(&repo, true, true).unwrap();
@@ -285,7 +547,11 @@ seam_api_version = 1
             passed: true,
         }],
     };
-    fs::write(&receipt_path, serde_json::to_string_pretty(&good_receipt).unwrap()).unwrap();
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&good_receipt).unwrap(),
+    )
+    .unwrap();
     let fix_ok = check_fixtures(&repo, &receipt_path, true, true).unwrap();
     assert!(fix_ok.ok);
     assert_eq!(fix_ok.passed_count, 1);
@@ -301,16 +567,30 @@ seam_api_version = 1
     .unwrap();
     let fix_missing = check_fixtures(&repo, &receipt_path, true, true).unwrap();
     assert!(!fix_missing.ok);
-    assert!(fix_missing.findings.iter().any(|f| f.code == "missing_fixture_result"));
+    assert!(
+        fix_missing
+            .findings
+            .iter()
+            .any(|f| f.code == "missing_fixture_result")
+    );
 
     let stale_receipt = ConformanceReceipt {
         contract_version: "1.1.0".into(),
         ..good_receipt
     };
-    fs::write(&receipt_path, serde_json::to_string_pretty(&stale_receipt).unwrap()).unwrap();
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&stale_receipt).unwrap(),
+    )
+    .unwrap();
     let fix_stale = check_fixtures(&repo, &receipt_path, true, true).unwrap();
     assert!(!fix_stale.ok);
-    assert!(fix_stale.findings.iter().any(|f| f.code == "stale_receipt_version"));
+    assert!(
+        fix_stale
+            .findings
+            .iter()
+            .any(|f| f.code == "stale_receipt_version")
+    );
 
     unsafe {
         std::env::remove_var("HACHI_CACHE_DIR");
@@ -431,7 +711,12 @@ seam_api_version = 1
     .unwrap();
     let diamond = verify_contracts(&repo, true, false, None, false).unwrap();
     assert!(!diamond.ok);
-    assert!(diamond.findings.iter().any(|f| f.code == "diamond_digest_skew"));
+    assert!(
+        diamond
+            .findings
+            .iter()
+            .any(|f| f.code == "diamond_digest_skew")
+    );
 
     unsafe {
         std::env::remove_var("HACHI_CACHE_DIR");
@@ -542,10 +827,18 @@ fn bidirectional_compat_checks_open_dtos_and_closed_records() {
                 required: true,
             },
         );
-    fs::write(&curr_path, serde_json::to_string_pretty(&req_break).unwrap()).unwrap();
+    fs::write(
+        &curr_path,
+        serde_json::to_string_pretty(&req_break).unwrap(),
+    )
+    .unwrap();
     let rep = check_compat(&base_path, &curr_path).unwrap();
     assert!(!rep.ok);
-    assert!(rep.findings.iter().any(|f| f.code == "required_request_field_added"));
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.code == "required_request_field_added")
+    );
 
     // 3. Closed record breaking: adding a field to a closed record breaks in BOTH directions!
     let mut closed_break = base.clone();
@@ -559,10 +852,18 @@ fn bidirectional_compat_checks_open_dtos_and_closed_records() {
             name: "due_ms".into(),
             ty: "Option<i64>".into(),
         });
-    fs::write(&curr_path, serde_json::to_string_pretty(&closed_break).unwrap()).unwrap();
+    fs::write(
+        &curr_path,
+        serde_json::to_string_pretty(&closed_break).unwrap(),
+    )
+    .unwrap();
     let rep = check_compat(&base_path, &curr_path).unwrap();
     assert!(!rep.ok);
-    assert!(rep.findings.iter().any(|f| f.code == "closed_record_layout_changed"));
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.code == "closed_record_layout_changed")
+    );
 
     // 4. Host-only route leak (/api/v1/staff/...) fails!
     let mut staff_leak = base.clone();
@@ -576,12 +877,297 @@ fn bidirectional_compat_checks_open_dtos_and_closed_records() {
             response_dto: None,
         },
     );
-    fs::write(&curr_path, serde_json::to_string_pretty(&staff_leak).unwrap()).unwrap();
+    fs::write(
+        &curr_path,
+        serde_json::to_string_pretty(&staff_leak).unwrap(),
+    )
+    .unwrap();
     let rep = check_compat(&base_path, &curr_path).unwrap();
     assert!(!rep.ok);
-    assert!(rep.findings.iter().any(|f| f.code == "host_only_route_leak"));
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.code == "host_only_route_leak")
+    );
+
+    // A major + seam bump authorizes a closed record change but never a host leak.
+    for (mut next, expected_ok) in [(closed_break, true), (staff_leak, false)] {
+        next.version = "2.0.0".into();
+        next.seam_version = 2;
+        fs::write(&curr_path, serde_json::to_vec(&next).unwrap()).unwrap();
+        assert_eq!(
+            check_compat(&base_path, &curr_path).unwrap().ok,
+            expected_ok
+        );
+    }
 
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn compatibility_enforces_minor_bumps_and_unconditional_publication_rules() {
+    use serde_json::json;
+    let dir = temp_dir("compat-rules");
+    let baseline = dir.join("prev.json");
+    let current = dir.join("next.json");
+    let base = json!({
+        "schema_version": 1, "surface_kind": "contracts", "version": "1.0.0",
+        "seam_version": 1, "host_only_surfaces_excluded": true,
+        "route_rosters": {"existing": ["first"]}
+    });
+    fs::write(&baseline, base.to_string()).unwrap();
+    let test = |change: serde_json::Value, version: &str, seam: u32| {
+        let mut next = base.clone();
+        next.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        next["version"] = json!(version);
+        next["seam_version"] = json!(seam);
+        fs::write(&current, next.to_string()).unwrap();
+        check_compat(&baseline, &current).unwrap()
+    };
+    for change in [
+        json!({"routes":{"orders":{"method":"GET","path":"/api/v1/orders"}}}),
+        json!({"open_enums":{"State":["Active","Unknown"]}}),
+        json!({"route_rosters":{"existing":["first"],"new":["second"]}}),
+    ] {
+        assert!(!test(change.clone(), "1.0.1", 1).ok);
+        assert!(test(change, "1.1.0", 1).ok);
+    }
+    let full: Vec<_> = (0..=255).map(|i| i.to_string()).collect();
+    assert!(
+        test(
+            json!({"route_rosters":{"existing":["first"], "new":full}}),
+            "1.1.0",
+            1
+        )
+        .ok
+    );
+    let overflow: Vec<_> = (0..=256).map(|i| i.to_string()).collect();
+    for (change, code) in [
+        (
+            json!({"host_only_surfaces_excluded": false}),
+            "host_only_surface_leak",
+        ),
+        (
+            json!({"route_rosters":{"existing":["first","first"]}}),
+            "roster_duplicate",
+        ),
+        (
+            json!({"route_rosters":{"existing":["first"],"new":["a","a"]}}),
+            "roster_duplicate",
+        ),
+        (
+            json!({"route_rosters":{"existing":["first"],"new":overflow}}),
+            "roster_overflow",
+        ),
+    ] {
+        let report = test(change, "2.0.0", 2);
+        assert!(!report.ok);
+        assert!(report.findings.iter().any(|f| f.code == code));
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn lock_only_drift_and_standalone_ci_agree_on_cache_mappings_and_fixture_metadata() {
+    use serde_json::json;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let work = temp_dir("standalone-parity");
+    let cache = work.join("cache");
+    let source = work.join("source");
+    fs::create_dir(&source).unwrap();
+    let projection = source.join("projection.txt");
+    fs::write(&projection, "generated").unwrap();
+    let manifest = source.join("contract-manifest.json");
+    let archive = work.join("bundle.tar.gz");
+    let url = "https://example.invalid/demo.tar.gz";
+    let commit = "a".repeat(40);
+    let tree = format!("sha256:{}", "b".repeat(64));
+    let check = |case: &str,
+                 patch: serde_json::Value,
+                 index: serde_json::Value,
+                 error: Option<&str>| {
+        let checkout = work.join(case);
+        fs::create_dir_all(checkout.join(".git")).unwrap();
+        fs::copy(&projection, checkout.join("projection.txt")).unwrap();
+        #[cfg(unix)]
+        if case == "cache-alias" {
+            std::os::unix::fs::symlink(".contracts-cache/contract", checkout.join("alias"))
+                .unwrap();
+        }
+        let data = json!({
+            "schema_version": 1, "id": "demo", "version": "1.0.0", "git_commit": commit,
+            "host_only_surfaces_excluded": true, "seams": {"wire": {"current": 1, "min_supported": 1}},
+            "fixtures": index, "files": {"projection.txt": sha256_file(&projection).unwrap()}
+        });
+        fs::write(&manifest, data.to_string()).unwrap();
+        make_tarball(&source, &archive);
+        let sha = cache_bundle(&cache, "demo", "1.0.0", &archive);
+        let mut lock = json!({
+            "schema_version": 1, "contract": {
+                "id": "demo", "version": "1.0.0", "git_commit": commit,
+                "bundle_url": url, "bundle_sha256": sha, "manifest_sha256": sha256_file(&manifest).unwrap()
+            },
+            "generated_files": {"projection.txt": "projection.txt"}
+        });
+        lock.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        fs::write(checkout.join("contracts.lock.json"), lock.to_string()).unwrap();
+        let drift = || {
+            let result = Command::new(env!("CARGO_BIN_EXE_hachi"))
+                .current_dir(&checkout)
+                .env("HACHI_CACHE_DIR", &cache)
+                .env_remove("HACHI_CONTRACT_BUNDLE_PATH")
+                .args(["--offline", "contracts", "check-drift", "--strict-pin"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.success(),
+                error.is_none(),
+                "{case}: {result:?}"
+            );
+        };
+        drift();
+        let ci = standalone_verifier(&checkout, &[(url, &archive)]);
+        assert_eq!(ci.status.success(), error.is_none(), "{case}: {ci:?}");
+        if let Some(message) = error {
+            assert!(
+                String::from_utf8_lossy(&ci.stderr).contains(message),
+                "{case}: {ci:?}"
+            );
+        }
+        // Materializing the archive must never turn a missing projection into a valid one.
+        drift();
+    };
+    let valid = json!({"tree_sha256": tree, "suites": {"wire": ["wire/v1"]}});
+    check("omitted", json!({}), json!(null), None);
+    check(
+        "normal",
+        json!({
+            "fixtures": {"fixtures_sha256": tree, "required_suites": ["wire"], "language": null},
+            "compatibility": {"wire_protocol_version": 1, "c_abi_version": null}
+        }),
+        valid.clone(),
+        None,
+    );
+    check(
+        "cache",
+        json!({"generated_files": {"./.contracts-cache/contract/projection.txt": "projection.txt"}}),
+        json!(null),
+        Some("generated file inside cache"),
+    );
+    #[cfg(unix)]
+    check(
+        "cache-alias",
+        json!({"generated_files": {"alias/projection.txt": "projection.txt"}}),
+        json!(null),
+        Some("generated file inside cache"),
+    );
+    check(
+        "bad-suites",
+        json!({"fixtures": {"required_suites": "wire"}}),
+        valid.clone(),
+        Some("invalid required suites"),
+    );
+    check(
+        "bad-language",
+        json!({"fixtures": {"language": 42}}),
+        valid.clone(),
+        Some("invalid fixture language"),
+    );
+    check(
+        "unused-seam",
+        json!({"compatibility": {"uniffi_api_version": "1"}}),
+        valid,
+        Some("invalid protocol version"),
+    );
+    check(
+        "bad-index-suites",
+        json!({}),
+        json!({"tree_sha256": tree, "suites": {"wire": "wire/v1"}}),
+        Some("invalid fixture suites"),
+    );
+    check(
+        "matching-malformed",
+        json!({"fixtures": {"fixtures_sha256": "bogus"}}),
+        json!({"tree_sha256": "bogus"}),
+        Some("invalid fixture digest"),
+    );
+    check(
+        "unbound-malformed",
+        json!({}),
+        json!({"tree_sha256": "bogus"}),
+        Some("invalid fixture digest"),
+    );
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
+fn sync_preserves_previous_tree_on_overlap_copy_or_lock_failure() {
+    let work = temp_dir("sync-rollback");
+    let repo = work.join("repo");
+    let old = repo.join(".contracts-cache/contract");
+    let source = work.join("source");
+    for path in [&old, &source, &repo.join(".hachi"), &repo.join(".git")] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let commit = "a".repeat(40);
+    let digest = format!("sha256:{}", "b".repeat(64));
+    let manifest = serde_json::json!({
+        "schema_version": 1, "id": "demo", "version": "1.0.0", "git_commit": commit,
+        "host_only_surfaces_excluded": true, "seams": {"wire": {"current": 1, "min_supported": 1}}
+    });
+    for dir in [&source, &old] {
+        fs::write(dir.join("contract-manifest.json"), manifest.to_string()).unwrap();
+    }
+    fs::write(old.join("previous"), "untouched").unwrap();
+    fs::write(
+        repo.join(".hachi/contracts.toml"),
+        format!(
+            r#"schema_version = 1
+mode = "artifact"
+[contract]
+id = "demo"
+version = "1.0.0"
+git_commit = "{commit}"
+bundle_url = "https://example.invalid/demo.tar.gz"
+bundle_sha256 = "{digest}"
+manifest_sha256 = "{digest}"
+"#
+        ),
+    )
+    .unwrap();
+    let run = |dir: &Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_hachi"))
+            .current_dir(&repo)
+            .env_remove("CI")
+            .env("HACHI_CONTRACT_BUNDLE_PATH", dir)
+            .args(["--offline", "contracts", "sync", "--write-lock"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(
+            fs::read_to_string(old.join("previous")).unwrap(),
+            "untouched"
+        );
+        assert!(!repo.join(".contracts-sync.tmp").exists());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    assert!(run(&old).contains("overlaps sync destination"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(source.join("contract-manifest.json"), source.join("link"))
+            .unwrap();
+        assert!(run(&source).contains("refusing symlink"));
+        fs::remove_file(source.join("link")).unwrap();
+    }
+    // Force lock publication to fail after staging and installing the new cache.
+    fs::create_dir(repo.join("contracts.lock.json")).unwrap();
+    assert!(run(&source).contains("contracts.lock.json"));
+    fs::remove_dir_all(work).unwrap();
 }
 
 #[test]
@@ -892,15 +1478,8 @@ fixtures_sha256 = "{tree_sha}"
     .unwrap();
     assert!(r5_ok.ok, "unexpected findings: {:?}", r5_ok.findings);
 
-    let r5_conflict = check_fixtures_with_options(
-        &repo,
-        &receipt_path,
-        true,
-        true,
-        Some("rust"),
-        &[],
-    )
-    .unwrap();
+    let r5_conflict =
+        check_fixtures_with_options(&repo, &receipt_path, true, true, Some("rust"), &[]).unwrap();
     assert!(!r5_conflict.ok);
     assert!(
         r5_conflict
@@ -932,4 +1511,3 @@ fixtures_sha256 = "{tree_sha}"
     }
     let _ = fs::remove_dir_all(work);
 }
-
