@@ -17,6 +17,7 @@ FALLBACK_TARGETS = [
     "_cross_target", "rust-backend", "rust-sdk", "kotlin-sdk", "kotlin-app", "c-lib",
     "python-worker", "react-web", "graphics", "swift-sdk", "swift-app",
     "browser-extension", "desktop", "macos-app", "watchos-app", "wear-app",
+    "rust-runtime", "typescript-sdk", "wasm-runtime",
 ]
 
 

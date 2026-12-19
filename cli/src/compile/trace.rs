@@ -193,7 +193,10 @@ fn module_base(prefix: &str, module: &ModuleSummary, project: Option<&str>) -> O
         return None;
     }
     Some(match module.target.as_str() {
-        "rust-backend" | "rust-sdk" | "desktop" => format!("{prefix}/crates/{}", module.name),
+        "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" | "desktop" => {
+            format!("{prefix}/crates/{}", module.name)
+        }
+        "typescript-sdk" => format!("{prefix}/src/modules/{}", module.name),
         "python-worker" => format!("{prefix}/{0}/src/{0}", module.name),
         "graphics" if prefix != "android/graphics" && !prefix.contains("/build-logic/") => {
             format!("{prefix}/crates/{}", module.name)

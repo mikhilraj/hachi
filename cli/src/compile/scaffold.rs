@@ -64,7 +64,7 @@ pub(crate) fn valid_name(name: &str, target: &str, module: bool) -> bool {
         // Feature IDs may contain a dash, but a module is a package segment.
         return !reserved_names(true).is_match(name) && (!module || identifier(name, true));
     }
-    !target.starts_with("rust-")
+    !(target.starts_with("rust-") || target == "wasm-runtime")
         || !reserved_names(false).is_match(name) && identifier(&pascal(name), false)
 }
 
@@ -1849,7 +1849,10 @@ impl Compiler {
             "swift-sdk" => "swift/modules/_template",
             "swift-app" | "macos-app" => "swift/features/_template",
             "watchos-app" => "swift/presentation/_template",
-            "rust-backend" | "rust-sdk" => "rust/modules/_template",
+            "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" => {
+                "rust/modules/_template"
+            }
+            "typescript-sdk" => "typescript/modules/_template",
             // Desktop's [paths].folder describes a fixed shell layout, not a
             // parameterized Cargo module that this generator can register.
             _ => return None,

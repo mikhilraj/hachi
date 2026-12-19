@@ -727,6 +727,55 @@ check_kotlin() {
     fi
 }
 
+# TypeScript barrel-only index.ts (L-148, S-71, S-72) under ts-sdk/src/ and wasm/worker/src/.
+check_ts_barrel() {
+    local file=$1
+    local out
+    out=$(MODULE_FILE="$file" LC_ALL=C awk '
+        BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file); inblock = 0; inexport = 0 }
+        {
+            sub(/\r$/, "")
+            if (FNR == 1) { sub(/^\357\273\277/, "") }
+            line = $0
+            out = ""
+            i = 1
+            n = length(line)
+            while (i <= n) {
+                two = substr(line, i, 2)
+                if (inblock) {
+                    if (two == "*/") { inblock = 0; i += 2 }
+                    else { i++ }
+                    continue
+                }
+                if (two == "/*") { inblock = 1; i += 2; continue }
+                if (two == "//") { break }
+                out = out substr(line, i, 1)
+                i++
+            }
+            gsub(/^[ \t]+|[ \t]+$/, "", out)
+            if (out == "") next
+            if (inexport) {
+                if (out ~ /;[ \t]*$/ || out ~ /\}[ \t]*from[ \t]+["\047][^"\047]+["\047][ \t]*;?[ \t]*$/) {
+                    inexport = 0
+                }
+                next
+            }
+            if (out ~ /^export([ \t]+type)?[ \t]+(\*|\{)/) {
+                if (out !~ /;[ \t]*$/ && out !~ /from[ \t]+["\047][^"\047]+["\047][ \t]*$/) {
+                    inexport = 1
+                }
+                next
+            }
+            printf "%s:%d: barrel index.ts must hold only export / export type re-exports (L-148): %s\n", file, FNR, out
+        }
+    ' "./$file")
+    if [[ -n "$out" ]]; then
+        while IFS= read -r line; do
+            report "$line"
+        done <<< "$out"
+    fi
+}
+
 # Read the list from a file, so a git failure stops the check instead of passing an
 # empty scan.
 tracked=$(mktemp "${TMPDIR:-/tmp}/check-module-files.XXXXXX")
@@ -754,12 +803,15 @@ while IFS= read -r -d '' file; do
             check_rust "$file" mod
             ;;
         lib.rs|*/lib.rs)
-            # Thin single-file capability facade layer crates (strict 4-layer DDD, S-65)
+            # Thin single-file capability facade layer crates (strict 4-layer DDD, S-65, S-70, S-72)
             # may hold their facade re-exports/helpers directly in src/lib.rs (L-148).
-            if [[ "$file" =~ ^[^/]+/crates/shared/(serialization|web|tauri|json|id|time|persistence|http|async|observability|crypto|cache|regex|supervision|oidc|errors|sqlite|websocket|image|codec|hash|secrets|signature|native|platform|logging|math|testing)/(domain|application|infrastructure|presentation)/src/lib\.rs$ ]]; then
+            if [[ "$file" =~ ^[^/]+/crates/shared/[a-z][a-z0-9_-]*/(domain|application|infrastructure|presentation)/src/lib\.rs$ ]]; then
                 continue
             fi
             check_rust "$file" lib
+            ;;
+        ts-sdk/src/index.ts|ts-sdk/src/*/index.ts|wasm/worker/src/index.ts|wasm/worker/src/*/index.ts)
+            check_ts_barrel "$file"
             ;;
         __init__.py|*/__init__.py)
             check_python "$file"

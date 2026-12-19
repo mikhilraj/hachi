@@ -4108,9 +4108,9 @@ def check_manifest(ctx):
                     % (label, exports, layers)
                 )
 
-        # Strict non-skipping 4-layer Hexagonal DDD for Rust DDD targets (S-65):
+        # Strict non-skipping 4-layer Hexagonal DDD for Rust DDD targets (S-65, S-70, S-72):
         # unused outer layers may be omitted only in dependency order; never skip a middle layer.
-        if target in ("rust-backend", "rust-sdk"):
+        if target in ("rust-backend", "rust-sdk", "rust-runtime", "wasm-runtime"):
             layer_set = {v for v in layers if isinstance(v, str)}
             if not layer_set:
                 result.failures.append(
@@ -4127,7 +4127,7 @@ def check_manifest(ctx):
                     "%s: layers %r includes 'presentation' without 'application' (S-65)"
                     % (label, layers)
                 )
-        elif target in ("kotlin-sdk", "swift-sdk"):
+        elif target in ("kotlin-sdk", "swift-sdk", "typescript-sdk"):
             layer_set = {v for v in layers if isinstance(v, str)}
             if not layer_set:
                 result.failures.append(

@@ -935,7 +935,10 @@ impl Builder {
                     continue;
                 }
                 let base = match target {
-                    "rust-backend" | "rust-sdk" => format!("{prefix}/crates/{}", module.name),
+                    "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" => {
+                        format!("{prefix}/crates/{}", module.name)
+                    }
+                    "typescript-sdk" => format!("{prefix}/src/modules/{}", module.name),
                     "kotlin-app" if prefix != "android/feature" => continue,
                     _ => format!("{prefix}/{}", module.name),
                 };

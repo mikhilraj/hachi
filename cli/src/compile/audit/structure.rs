@@ -232,8 +232,10 @@ impl Compiler {
                     .iter()
                     .any(|m| m.target == target && rel.split('/').any(|part| part == m.name));
                 if misplaced
-                    || matches!(target, "rust-backend" | "rust-sdk" | "desktop")
-                        && rel.starts_with("crates/")
+                    || matches!(
+                        target,
+                        "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" | "desktop"
+                    ) && rel.starts_with("crates/")
                         && !rel.starts_with("crates/shared/")
                         && rel.split('/').count() >= 3
                 {

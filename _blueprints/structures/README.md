@@ -20,7 +20,7 @@ python3 stack/scripts/make_explorer.py
 
 | Target | Total | folder-structures | design-rules | code-structures | comment-structures | compliance |
 |---|---:|---:|---:|---:|---:|---:|
-| [`_cross_target`](_cross_target.md) | 34 | 10 | 20 | 0 | 3 | 1 |
+| [`_cross_target`](_cross_target.md) | 37 | 10 | 23 | 0 | 3 | 1 |
 | [`rust-backend`](rust-backend.md) | 782 | 54 | 93 | 114 | 520 | 1 |
 | [`rust-sdk`](rust-sdk.md) | 614 | 38 | 88 | 79 | 408 | 1 |
 | [`kotlin-sdk`](kotlin-sdk.md) | 493 | 34 | 87 | 81 | 290 | 1 |
@@ -36,8 +36,11 @@ python3 stack/scripts/make_explorer.py
 | [`macos-app`](macos-app.md) | 287 | 41 | 79 | 49 | 117 | 1 |
 | [`watchos-app`](watchos-app.md) | 198 | 27 | 67 | 35 | 68 | 1 |
 | [`wear-app`](wear-app.md) | 217 | 31 | 62 | 37 | 86 | 1 |
+| [`rust-runtime`](rust-runtime.md) | 93 | 18 | 22 | 16 | 36 | 1 |
+| [`typescript-sdk`](typescript-sdk.md) | 99 | 19 | 22 | 17 | 40 | 1 |
+| [`wasm-runtime`](wasm-runtime.md) | 75 | 19 | 20 | 12 | 23 | 1 |
 
-**4606 files across the 16 generated target folders.**
+**4876 files across the 19 generated target folders.**
 
 ## Planned repository layout
 

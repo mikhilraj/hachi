@@ -1,16 +1,16 @@
 # `_cross_target/` — file structure
 
-Generated from the tree on disk. **34 files**: folder-structures 10, design-rules 20, code-structures 0, comment-structures 3, compliance 1.
+Generated from the tree on disk. **37 files**: folder-structures 10, design-rules 23, code-structures 0, comment-structures 3, compliance 1.
 
 ```text
-_cross_target/ (34 files)
+_cross_target/ (37 files)
 ├── comment-structures/ (3 files)
 │   ├── _element_map.toml
 │   ├── _rendering.toml
 │   └── _stakeholder_metadata.toml
 ├── compliance-test-prompts-for-llm-agent/ (1 files)
 │   └── design-rules-compliance-prompts.md
-├── design-rules/ (20 files)
+├── design-rules/ (23 files)
 │   ├── comments/ (1 files)
 │   │   └── cross-language-comments.toml
 │   ├── contracts/ (7 files)
@@ -21,13 +21,18 @@ _cross_target/ (34 files)
 │   │   ├── uniffi-contract.toml
 │   │   ├── versioning-compatibility.toml
 │   │   └── wire-contract.toml
+│   ├── docs/ (1 files)
+│   │   └── readme-oss-hygiene.toml
+│   ├── git/ (1 files)
+│   │   └── commit-guidelines.toml
 │   ├── naming/ (2 files)
 │   │   ├── naming-translation.toml
 │   │   └── project-identity.toml
 │   ├── observability/ (1 files)
 │   │   └── observability-correlation.toml
-│   ├── organization/ (4 files)
+│   ├── organization/ (5 files)
 │   │   ├── contracts-workspace.toml
+│   │   ├── cross-repo-contracts.toml
 │   │   ├── cross-workspace-owners.toml
 │   │   ├── generated-artefacts.toml
 │   │   └── monorepo-layout.toml

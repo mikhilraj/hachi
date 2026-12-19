@@ -5954,6 +5954,43 @@ EOF
   self_test_seal
   self_test_run "kotlin-sdk C include into _cross_target is rejected as artefact-only" 1 "artefact-only"
 
+  # S-70 / S-71 / S-72: generic rust-runtime, typescript-sdk, and wasm-runtime fixtures.
+  self_test_new_case s70-runtime-non-gateway-api-infra
+  self_test_add_file contracts/crates/shared/api/infrastructure/Cargo.toml <<'EOF'
+[package]
+name = "shared-api-infrastructure"
+version = "0.1.0"
+edition = "2024"
+EOF
+  self_test_add_file runtime/Cargo.toml <<'EOF'
+[workspace]
+members = ["crates/shared/clock/infrastructure"]
+[workspace.dependencies]
+shared-api-infrastructure = { path = "../contracts/crates/shared/api/infrastructure" }
+EOF
+  self_test_add_file runtime/crates/shared/clock/infrastructure/Cargo.toml <<'EOF'
+[package]
+name = "shared-clock-infrastructure"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+shared-api-infrastructure.workspace = true
+EOF
+  self_test_seal
+  self_test_run "rust-runtime non-gateway -> shared-api-infrastructure fails (S-70)" 1 "wire_crate_importers"
+
+  self_test_new_case s71-ts-sdk-api-to-domain
+  self_test_add_file ts-sdk/src/modules/lending/domain/loan.ts <<< 'export type Loan = { id: string };'
+  self_test_add_file ts-sdk/src/modules/lending/api/surface.ts <<< 'import type { Loan } from "../domain/loan"; export const x: Loan = { id: "1" };'
+  self_test_seal
+  self_test_run "typescript-sdk api -> domain fails (S-71)" 1 "forbidden S-68/S-71/S-72 layer edge api -> domain"
+
+  self_test_new_case s72-wasm-worker-dom-and-cycle
+  self_test_add_file wasm/worker/tsconfig.worker.json <<< '{"compilerOptions":{"lib":["ES2022","DOM"]}}'
+  self_test_add_file wasm/worker/src/presentation/bad.ts <<< 'import { x } from "../../../ts-sdk/src/index"; export const h = window.location.href;'
+  self_test_seal
+  self_test_run "wasm-runtime worker DOM global and ts-sdk cycle fail (S-72)" 1 "DOM global forbidden"
+
   # Inject a fatal expansion at the first fixture setup in a child shell. Bash
   # 3.2 used to exit 0 here after running the cleanup trap and skipping the suite.
   cat > "$TMP/abort-setup.bash" <<'EOF'
@@ -6879,9 +6916,11 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
         m = manifest_list[i]
         role = ""
         if (m == "backend/Cargo.toml" || m == "sdk/Cargo.toml" ||
+            m == "runtime/Cargo.toml" ||
             m == "desktop/src-tauri/Cargo.toml" ||
             m == "graphics/android-cdylib/Cargo.toml" ||
-            m == "graphics/webgpu-cdylib/Cargo.toml") {
+            m == "graphics/webgpu-cdylib/Cargo.toml" ||
+            m == "wasm/cdylib/Cargo.toml") {
           role = "composition root"
         } else if (m ~ /^[^\/]+\/xtask\/Cargo\.toml$/) {
           role = "xtask"
@@ -6919,6 +6958,8 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
 
       # Evaluate every dependency row against all Cargo policies.
       gateway_manifest = "sdk/crates/shared/gateway/infrastructure/Cargo.toml"
+      runtime_gateway_manifest = "runtime/crates/shared/gateway/infrastructure/Cargo.toml"
+      wasm_contracts_manifest = "wasm/crates/shared/contracts/infrastructure/Cargo.toml"
       llm_manifest = "backend/crates/shared/llm/infrastructure/Cargo.toml"
       desktop_shell_infra = "desktop/crates/shell/infrastructure/Cargo.toml"
 
@@ -6997,12 +7038,17 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
               } else if (direct_rel ~ /^contracts\/crates\/shared\/[^\/]+\/(domain|application|infrastructure|presentation)$/) {
                 if (direct_rel !~ /^contracts\/crates\/shared\/(kernel\/domain|serialization\/(presentation|infrastructure)|api\/(domain|application|infrastructure|presentation))$/)
                   print m ":" ln ": unregistered contract crate " direct_rel " (S-65)"
-                # Sanctioned cross-workspace contracts path strictly in {backend,sdk}/Cargo.toml [workspace.dependencies] (monorepo-layout.toml, S-65/S-66).
-                if (!((m == "backend/Cargo.toml" || m == "sdk/Cargo.toml") && kind == "ws")) {
-                  print m ":" ln ": cross-workspace contracts path \047" pv "\047 is allowed only in {backend,sdk}/Cargo.toml [workspace.dependencies] ([forbidden_edges] cross_workspace_path)"
+                # Sanctioned cross-workspace contracts path strictly in {backend,sdk,runtime,wasm}/Cargo.toml [workspace.dependencies] (monorepo-layout.toml, S-65/S-66/S-70/S-72).
+                if (!((m == "backend/Cargo.toml" || m == "sdk/Cargo.toml" || m == "runtime/Cargo.toml" || m == "wasm/Cargo.toml") && kind == "ws")) {
+                  print m ":" ln ": cross-workspace contracts path \047" pv "\047 is allowed only in {backend,sdk,runtime,wasm}/Cargo.toml [workspace.dependencies] ([forbidden_edges] cross_workspace_path)"
                 }
               } else if (direct_rel ~ /^contracts\/crates\/shared\//) {
                 print m ":" ln ": cross-workspace contracts path \047" pv "\047 is not strictly enclosed in <capability>/{domain, application, infrastructure, presentation} (S-65)"
+              } else if (m == "wasm/Cargo.toml" && kind == "ws" && (direct_rel ~ /^runtime\/crates\/[^\/]+\/(domain|application)$/ || direct_rel ~ /^runtime\/crates\/shared\/[^\/]+\/(domain|application)$/)) {
+                if (contract_mode == "artifact") {
+                  print m ":" ln ": sibling runtime path \047" pv "\047 is forbidden in mode = \"artifact\" (S-69/S-72; consume versioned upstream artifacts)"
+                }
+                # Sanctioned S-72 portable rust-runtime domain/application path in wasm/Cargo.toml [workspace.dependencies].
               } else if (((m == "desktop/Cargo.toml" && kind == "ws") || m == desktop_shell_infra) && direct_rel == "sdk") {
                 # Sanctioned S-18/S-66 desktop C-ABI link.
               } else if (m == "desktop/Cargo.toml" && direct_rel == "sdk") {
@@ -7030,8 +7076,8 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
           }
         }
 
-        # ---- 4. wire_crate_importers (sdk/ & backend/ S-66) ----
-        if (src_target == "rust-sdk" || src_target == "rust-backend") {
+        # ---- 4. wire_crate_importers (sdk/, runtime/, wasm/, backend/ S-66/S-70/S-72) ----
+        if (src_target == "rust-sdk" || src_target == "rust-backend" || src_target == "rust-runtime" || src_target == "wasm-runtime") {
           is_api_pres = (eff_pkg_norm == "shared-api-presentation" || eff_rel == "contracts/crates/shared/api/presentation")
           is_api_infra = (eff_pkg_norm == "shared-api-infrastructure" || eff_rel == "contracts/crates/shared/api/infrastructure")
 
@@ -7041,6 +7087,23 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
             }
             if (kind != "ws" && is_api_infra && m != gateway_manifest) {
               print m ":" ln ": an sdk crate other than shared-gateway-infrastructure depends on shared-api-infrastructure (via \047" key "\047) ([forbidden_edges] wire_crate_importers)"
+            }
+          } else if (src_target == "rust-runtime") {
+            if (is_api_pres) {
+              print m ":" ln ": runtime manifest references shared-api-presentation (via \047" key "\047) (forbidden everywhere in runtime/ under S-70; use shared-api-infrastructure in shared-gateway-infrastructure only) ([forbidden_edges] wire_crate_importers)"
+            }
+            if (kind != "ws" && is_api_infra && m != runtime_gateway_manifest) {
+              print m ":" ln ": a runtime crate other than shared-gateway-infrastructure depends on shared-api-infrastructure (via \047" key "\047) ([forbidden_edges] wire_crate_importers)"
+            }
+          } else if (src_target == "wasm-runtime") {
+            if (is_api_pres) {
+              print m ":" ln ": wasm manifest references shared-api-presentation (via \047" key "\047) (forbidden everywhere in wasm/ under S-72) ([forbidden_edges] wire_crate_importers)"
+            }
+            if (kind != "ws" && is_api_infra && m != wasm_contracts_manifest) {
+              print m ":" ln ": a wasm crate other than shared-contracts-infrastructure depends on shared-api-infrastructure (via \047" key "\047) ([forbidden_edges] wire_crate_importers)"
+            }
+            if (kind != "ws" && eff_pkg_norm == "wasm-bindgen" && m != "wasm/crates/shared/wasm/presentation/Cargo.toml" && m != "wasm/cdylib/Cargo.toml" && m != "wasm/xtask/Cargo.toml") {
+              print m ":" ln ": wasm-bindgen is confined strictly to wasm/crates/shared/wasm/presentation and wasm/cdylib (S-72)"
             }
           } else if (src_target == "rust-backend") {
             if (kind != "ws" && is_api_infra && m != llm_manifest && m != "backend/xtask/Cargo.toml") {
@@ -11313,6 +11376,114 @@ while IFS= read -r file; do
       "(the swift-sdk edge is artefact-only: [dependency_flow.edges])"
   done < "$TMP/ios_refs"
 done < "$TMP/matches"
+
+# -------------------------------------------- ts-sdk & wasm/worker (S-71/S-72) ----
+# Enforces strict 4-layer Hexagonal DDD, zero source escapes, acyclic wasm -> ts-sdk ban, and
+# zero-DOM Worker isolation for typescript-sdk (ts-sdk/) and wasm-runtime (wasm/worker/).
+TS_SDK_WASM_FILES=()
+matching_files '^(ts-sdk|wasm/worker)/src/.*\.(ts|mts|cts|js|mjs)$'
+while IFS= read -r ts_file; do
+  [ -n "$ts_file" ] || continue
+  [ -f "$ts_file" ] || continue
+  TS_SDK_WASM_FILES+=("$ts_file")
+done < "$TMP/matches"
+
+if [ "${#TS_SDK_WASM_FILES[@]}" -gt 0 ]; then
+  LC_ALL=C awk '
+    function dirname_of(p,   i) {
+      i = match(p, /\/[^\/]+$/)
+      return (i > 0 ? substr(p, 1, i - 1) : "")
+    }
+    function resolve_rel(base, rel,   n, parts, out, depth, k, seg) {
+      n = split(base "/" rel, parts, "/")
+      depth = 0
+      for (k = 1; k <= n; k++) {
+        seg = parts[k]
+        if (seg == "" || seg == ".") continue
+        if (seg == "..") {
+          if (depth == 0) return "!outside"
+          depth--
+        } else {
+          out[++depth] = seg
+        }
+      }
+      if (depth == 0) return ""
+      res = out[1]
+      for (k = 2; k <= depth; k++) res = res "/" out[k]
+      return res
+    }
+    function ts_layer(p) {
+      if (p ~ /^ts-sdk\/src\/(modules|shared)\/[^\/]+\/domain(\/|$)/) return "domain"
+      if (p ~ /^ts-sdk\/src\/(modules|shared)\/[^\/]+\/application(\/|$)/) return "application"
+      if (p ~ /^ts-sdk\/src\/(modules|shared)\/[^\/]+\/infrastructure(\/|$)/) return "infrastructure"
+      if (p ~ /^ts-sdk\/src\/(modules|shared)\/[^\/]+\/api(\/|$)/) return "api"
+      if (p ~ /^wasm\/worker\/src\/domain(\/|$)/) return "domain"
+      if (p ~ /^wasm\/worker\/src\/application(\/|$)/) return "application"
+      if (p ~ /^wasm\/worker\/src\/infrastructure(\/|$)/) return "infrastructure"
+      if (p ~ /^wasm\/worker\/src\/presentation(\/|$)/) return "presentation"
+      return ""
+    }
+    function check_ts_layer(file, ln, sl, dl, spec) {
+      if (sl == "" || dl == "") return
+      if (sl == "domain" && dl != "domain") {
+        print file ":" ln ": forbidden S-68/S-71/S-72 layer edge " sl " -> " dl " via \047" spec "\047"
+      } else if (sl == "application" && (dl == "infrastructure" || dl == "api" || dl == "presentation")) {
+        print file ":" ln ": forbidden S-68/S-71/S-72 layer edge " sl " -> " dl " via \047" spec "\047"
+      } else if (sl == "infrastructure" && (dl == "api" || dl == "presentation")) {
+        print file ":" ln ": forbidden S-68/S-71/S-72 layer edge " sl " -> " dl " via \047" spec "\047"
+      } else if ((sl == "api" || sl == "presentation") && (dl == "domain" || dl == "infrastructure")) {
+        print file ":" ln ": forbidden S-68/S-71/S-72 layer edge " sl " -> " dl " via \047" spec "\047"
+      }
+    }
+    {
+      f = FILENAME
+      line = $0
+      sub(/\/\/.*$/, "", line)
+      # Worker zero-DOM ban (S-72)
+      if (f ~ /^wasm\/worker\/src\// && line ~ /(^|[^A-Za-z0-9_$.])(window|document|localStorage|sessionStorage|cookieStore)([^A-Za-z0-9_$]|$)/) {
+        print f ":" FNR ": DOM global forbidden in wasm/worker/src (S-72 worker-isolation)"
+      }
+      # Extract import/export specifiers
+      rest = line
+      while (match(rest, /(from|import)[ \t]*\(?[ \t]*["\047][^"\047]+["\047]/)) {
+        seg = substr(rest, RSTART, RLENGTH)
+        rest = substr(rest, RSTART + RLENGTH)
+        if (match(seg, /["\047][^"\047]+["\047]/)) {
+          spec = substr(seg, RSTART + 1, RLENGTH - 2)
+          if (f ~ /^wasm\/worker\/src\// && (spec ~ /ts-sdk/ || spec ~ /\/sdk$/)) {
+            print f ":" FNR ": wasm-runtime cannot depend on typescript-sdk (\047" spec "\047; acyclic S-72)"
+          }
+          if (spec ~ /^\./) {
+            target = resolve_rel(dirname_of(f), spec)
+            if (f ~ /^ts-sdk\//) {
+              if (target == "!outside" || target !~ /^ts-sdk\//) {
+                print f ":" FNR ": ts-sdk import \047" spec "\047 escapes ts-sdk/ (S-71)"
+              } else {
+                check_ts_layer(f, FNR, ts_layer(f), ts_layer(target), spec)
+              }
+            } else if (f ~ /^wasm\/worker\//) {
+              if (target == "!outside" || target !~ /^wasm\/worker\//) {
+                print f ":" FNR ": wasm/worker import \047" spec "\047 escapes wasm/worker/ (S-72)"
+              } else {
+                check_ts_layer(f, FNR, ts_layer(f), ts_layer(target), spec)
+              }
+            }
+          }
+        }
+      }
+    }
+  ' "${TS_SDK_WASM_FILES[@]}" > "$TMP/ts_sdk_wasm_edges"
+  while IFS= read -r msg; do
+    [ -n "$msg" ] || continue
+    violation "$msg"
+  done < "$TMP/ts_sdk_wasm_edges"
+fi
+
+if [ -f "wasm/worker/tsconfig.worker.json" ] && is_tracked "wasm/worker/tsconfig.worker.json"; then
+  if LC_ALL=C grep -qiE '"DOM(\.Iterable)?"' "wasm/worker/tsconfig.worker.json"; then
+    violation "wasm/worker/tsconfig.worker.json: \"DOM\" lib is forbidden in Worker tsconfig (S-72 worker-isolation)"
+  fi
+fi
 
 # --------------------------------------------------------------- verdict ----
 if [ "$VIOLATIONS" -gt 0 ]; then

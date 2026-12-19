@@ -23,9 +23,12 @@ fn checks(
         ));
     }
     if has_local_contracts
-        && targets
-            .iter()
-            .any(|t| matches!(t.as_str(), ARBITER | "rust-sdk" | "rust-backend"))
+        && targets.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                ARBITER | "rust-sdk" | "rust-backend" | "rust-runtime" | "wasm-runtime"
+            )
+        })
     {
         steps.push(("contracts", CARGO));
     }
@@ -34,6 +37,15 @@ fn checks(
             ARBITER => continue,
             "rust-sdk" => ("sdk", CARGO),
             "rust-backend" => ("backend", CARGO),
+            "rust-runtime" => ("runtime", CARGO),
+            "wasm-runtime" => (
+                "wasm",
+                "cargo fmt --check\ncargo clippy --all-targets -- -D warnings\ncargo test --workspace\ncorepack enable\npnpm --dir worker install --frozen-lockfile\npnpm --dir worker run lint\npnpm --dir worker test",
+            ),
+            "typescript-sdk" => (
+                "ts-sdk",
+                "corepack enable\npnpm install --frozen-lockfile\npnpm run lint\npnpm run typecheck\npnpm test\npnpm run build\npnpm run api:check",
+            ),
             "desktop" => ("desktop", CARGO),
             "graphics" => ("graphics", CARGO),
             "kotlin-app" | "kotlin-sdk" | "wear-app" => ("android", "./gradlew build test"),

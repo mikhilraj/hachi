@@ -136,11 +136,13 @@ fn marked(item: &toml_edit::Item, text: &str) -> bool {
 
 fn module_layer(target: &str, layer: &str) -> bool {
     match target {
-        "rust-backend" | "rust-sdk" => matches!(
+        "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" => matches!(
             layer,
             "domain" | "application" | "infrastructure" | "presentation"
         ),
-        "kotlin-sdk" => matches!(layer, "domain" | "application" | "infrastructure" | "api"),
+        "kotlin-sdk" | "swift-sdk" | "typescript-sdk" => {
+            matches!(layer, "domain" | "application" | "infrastructure" | "api")
+        }
         "kotlin-app" => layer == "presentation",
         _ => true,
     }

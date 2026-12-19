@@ -613,13 +613,22 @@ impl<'a> Review<'a> {
         for &target in &self.selection.targets {
             out.push("affected_targets", json!(target));
             let commands: &[&str] = match target {
-                "rust-sdk" | "rust-backend" | "desktop" | "graphics" => &[
+                "rust-sdk" | "rust-backend" | "rust-runtime" | "desktop" | "graphics" => &[
                     "cargo fmt --check",
                     "cargo clippy --all-targets -- -D warnings",
                     "cargo test --workspace",
                 ],
+                "wasm-runtime" => &[
+                    "cargo fmt --check",
+                    "cargo clippy --all-targets -- -D warnings",
+                    "cargo test --workspace",
+                    "pnpm --dir worker run lint",
+                    "pnpm --dir worker test",
+                ],
                 "python-worker" => &["ruff format --check .", "ruff check .", "pytest"],
-                "react-web" | "browser-extension" => &["pnpm lint", "pnpm test"],
+                "react-web" | "browser-extension" | "typescript-sdk" => {
+                    &["pnpm lint", "pnpm test"]
+                }
                 "kotlin-app" | "kotlin-sdk" | "wear-app" => &["./gradlew lint test"],
                 "swift-sdk" | "swift-app" | "macos-app" | "watchos-app" => {
                     &["swiftlint", "swift test"]
