@@ -970,14 +970,14 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
     );
     assert!(ping.get("result").is_some());
 
-    // 2. tools/list exposes all 24 tools.
+    // 2. tools/list exposes all 25 tools.
     let listed = send_rpc(
         &mut stdin,
         &mut reader,
         json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
     );
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 25);
 
     let repo_str = app_repo.display().to_string();
 
@@ -2631,7 +2631,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         assert_eq!(init["result"]["protocolVersion"], supported);
     }
 
-    // 2. Tool annotations are emitted on all 24 tools (their values are checked further below).
+    // 2. Tool annotations are emitted on all 25 tools (their values are checked further below).
     let mut server = initialized_server(true);
     let tools_resp = server
         .handle_message(
@@ -2640,7 +2640,7 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         .expect("tools/list");
     assert_eq!(tools_resp["id"], "tools-req");
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 25);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         for hint in [
@@ -4910,7 +4910,7 @@ fn tool_annotations_match_what_the_tools_can_do() {
 
     for offline in [false, true] {
         let tools = annotations(offline);
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 25);
         for (name, ann) in &tools {
             if name == "hachi_run_gates" {
                 // A gate runs stack and consumer scripts with the server's permissions.
@@ -5540,7 +5540,7 @@ fn batches_are_served_only_on_the_revision_that_requires_them() {
         "initialize must not be batched"
     );
     assert_eq!(entries[1]["id"], 8);
-    assert_eq!(entries[2]["result"]["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(entries[2]["result"]["tools"].as_array().unwrap().len(), 25);
 
     // An empty or oversized batch is one invalid request.
     for invalid in [json!([]), Value::Array(vec![ping(json!(1)); 101])] {
@@ -7305,7 +7305,7 @@ fn relative_repo_paths_and_unissued_cursors_are_invalid_params() {
         json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
     ] {
         let resp = server.handle_message(&frame).expect("response");
-        assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 24);
+        assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 25);
     }
 }
 
@@ -10568,7 +10568,7 @@ fn mcp_help_states_the_command_reads_no_repository_and_commands_keep_repo_dir() 
         assert!(help.status.success());
         let text = String::from_utf8_lossy(&help.stdout);
         assert!(text.contains("Usage: hachi mcp"), "{text}");
-        assert!(text.contains("24 tools"), "{text}");
+        assert!(text.contains("25 tools"), "{text}");
         assert!(!text.contains("--repo-dir"), "{text}");
         assert!(text.contains("--offline"), "{text}");
         assert!(text.contains("repo_path"), "{text}");
@@ -11635,8 +11635,15 @@ fn task_pack_protocol_validation_and_cache_across_stdio_workers() {
         assert_eq!(first["graph_stats"]["cache_hit"], false);
         assert!(tool_text(&cold).len() <= 1024);
         assert_eq!(first["budget"]["used_bytes"], tool_text(&cold).len());
-        assert_eq!(first["rules"][0]["target"], "_cross_target");
-        assert_eq!(first["rules"][1]["target"], "rust-backend");
+        let cold_rules = first["rules"].as_array().unwrap();
+        assert!(
+            cold_rules.iter().any(|r| r["target"] == "_cross_target" && r["precedence"] == 0),
+            "{first}"
+        );
+        assert!(
+            cold_rules.iter().any(|r| r["target"] == "rust-backend" && r["precedence"] == 1),
+            "{first}"
+        );
         let warm = session.call("hachi_task_pack", args.clone());
         assert_eq!(tool_payload(&warm)["graph_stats"]["cache_hit"], true);
         assert_eq!(
@@ -12934,7 +12941,13 @@ fn task_pack_library_size_precedence_and_file_ownership() {
     assert_eq!(pack["budget"]["used_bytes"], bytes);
     assert!(bytes <= 16384);
     assert_eq!(pack["targets"], json!(["_cross_target", "rust-backend"]));
-    assert_eq!(pack["rules"][0]["target"], "_cross_target");
+    assert!(
+        pack["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["target"] == "_cross_target" && r["precedence"] == 0)
+    );
     assert!(
         pack["rules"]
             .as_array()
@@ -13060,7 +13073,7 @@ fn graph_review_protocol_revisions_and_strict_validation() {
         );
         let list = session.request(json!({"jsonrpc":"2.0","id":"list","method":"tools/list"}));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 25);
         assert_eq!(
             tools
                 .iter()

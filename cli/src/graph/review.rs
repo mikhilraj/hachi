@@ -568,10 +568,7 @@ impl<'a> Review<'a> {
         } else {
             RULE_LIMIT
         };
-        let shared = rules
-            .iter()
-            .take_while(|(n, _)| n.target == ARBITER)
-            .count();
+        let shared = rules.iter().filter(|(n, _)| n.target == ARBITER).count();
         if rules.len() > RULE_LIMIT
             || shared > shared_limit
             || checks.len() > CHECK_LIMIT
@@ -580,7 +577,18 @@ impl<'a> Review<'a> {
             out.value["budget"]["truncated"] = json!(true);
         }
         if shared > shared_limit {
-            rules.drain(shared_limit..shared);
+            let mut kept_shared = 0usize;
+            rules.retain(|(n, _)| {
+                if n.target != ARBITER {
+                    return true;
+                }
+                if kept_shared < shared_limit {
+                    kept_shared += 1;
+                    true
+                } else {
+                    false
+                }
+            });
         }
         let mut rules = rules.into_iter();
         let mut templates = templates

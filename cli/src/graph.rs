@@ -38,6 +38,8 @@ pub(crate) use review::relative;
 
 #[path = "graph/pack.rs"]
 mod pack;
+#[path = "graph/sections.rs"]
+mod sections;
 #[path = "graph/watch.rs"]
 mod watch;
 use watch::Watch;
@@ -62,6 +64,16 @@ pub(crate) const MAX_BYTES: usize = 65_536;
 /// Graph queries always use local data, regardless of the caller's offline flag.
 pub fn task_pack(repo_dir: &Path, filter: &TaskPackFilter<'_>, _offline: bool) -> Result<String> {
     GraphCache::default().pack(repo_dir, filter)
+}
+
+/// Expand specific RFC-6901 section IDs on demand under a byte budget (S-73).
+pub fn expand_sections(
+    repo_dir: &Path,
+    ids: &[String],
+    snapshot_id: Option<&str>,
+    max_bytes: Option<usize>,
+) -> Result<String> {
+    GraphCache::default().expand_sections(repo_dir, ids, snapshot_id, max_bytes)
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +125,33 @@ impl GraphCache {
         }
         let (graph, hit) = self.load(&resolved)?;
         graph.pack(filter, &files, hit)
+    }
+
+    pub(crate) fn expand_sections(
+        &self,
+        repo_dir: &Path,
+        ids: &[String],
+        snapshot_id: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<String> {
+        check_cancelled()?;
+        if ids.is_empty() {
+            return Err(HachiError::InvalidArgument(
+                "ids must contain at least one section_id".into(),
+            ));
+        }
+        let max = max_bytes.unwrap_or(DEFAULT_BYTES);
+        if let Some(snap) = snapshot_id
+            && let Some(graph) = self.resource_snapshot(snap)
+        {
+            return graph.expand_sections(ids, max);
+        }
+        let resolved = match library_example(repo_dir)? {
+            Some(example) => example,
+            None => crate::cache::resolve_stack_read_only(&discover_repo_root(repo_dir)?)?,
+        };
+        let (graph, _) = self.load(&resolved)?;
+        graph.expand_sections(ids, max)
     }
 
     // These queries are rooted at the supplied directory, even within a larger checkout.
@@ -342,6 +381,7 @@ pub(crate) struct ArchGraph {
     // None marks a shared stem, which requires an explicit contract path.
     contract_stems: BTreeMap<String, Option<NodeIndex>>,
     contract_resources: OnceLock<BTreeMap<String, NodeIndex>>,
+    sections: sections::SectionIndex,
     inherit_cycles: usize,
     warnings: Vec<String>,
 }
@@ -683,6 +723,7 @@ impl ArchGraph {
                 declarations,
                 contract_stems: BTreeMap::new(),
                 contract_resources: OnceLock::new(),
+                sections: sections::SectionIndex::default(),
                 inherit_cycles: 0,
                 warnings: Vec::new(),
             },
@@ -793,6 +834,7 @@ impl ArchGraph {
         let mut digest = Sha256::new();
         builder.connect(ctx, watch, &citation_roots, &mut digest)?;
         let mut arch = builder.arch;
+        arch.sections.finalize();
         arch.warnings = std::mem::take(&mut arch.scope.warnings);
         arch.warnings.extend(builder.warnings.list);
         digest.update([0]);
@@ -1166,6 +1208,10 @@ impl Builder {
             return self.citations(i, &Arc::from(path), doc, true);
         }
         let idx = self.node(node)?;
+        if kind == Kind::Rule {
+            let rid = self.arch.graph[idx].id.clone();
+            self.arch.sections.index_rule(idx, target, path, &rid, doc);
+        }
         if cites {
             self.citations(idx, &Arc::from(path), doc, true)?;
         }

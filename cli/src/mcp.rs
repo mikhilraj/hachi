@@ -889,6 +889,32 @@ impl McpServer {
                 filter.validate().map_err(invalid)?;
                 graph_result(self.graphs.pack(repo, &filter))
             }
+            "hachi_expand_sections" => {
+                let repo = repo_path()?;
+                let ids: Vec<String> = match args.get("ids") {
+                    Some(Value::Array(items)) if !items.is_empty() => items
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_owned)
+                                .ok_or_else(|| {
+                                    ToolCallError::InvalidParams(
+                                        "ids must be non-empty strings".into(),
+                                    )
+                                })
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                    _ => {
+                        return Err(ToolCallError::InvalidParams(
+                            "ids must be a non-empty array of section_id strings".into(),
+                        ));
+                    }
+                };
+                let snapshot = opt_str("snapshot_id")?;
+                let max = opt_uint("max_bytes", MIN_BYTES as u64)?;
+                graph_result(self.graphs.expand_sections(repo, &ids, snapshot, max))
+            }
             "hachi_check_file" => {
                 let path = exact("path")?;
                 crate::graph::relative(path).map_err(invalid)?;
@@ -2068,6 +2094,7 @@ fn allowed_keys_for_tool(name: &str) -> Option<&'static [&'static str]> {
             "category",
             "max_bytes",
         ]),
+        "hachi_expand_sections" => Some(&["repo_dir", "ids", "snapshot_id", "max_bytes"]),
         "hachi_check_file" => Some(&["repo_dir", "path", "max_bytes"]),
         "hachi_review_diff" => Some(&["repo_dir", "base_ref", "include_untracked", "max_bytes"]),
         "hachi_impact" => Some(&[
@@ -2094,6 +2121,26 @@ fn graph_fields(name: &str) -> Option<&'static [(&'static str, &'static str, &'s
         "hachi_task_pack" => &[
             ("targets", "array", "Selected targets in precedence order."),
             ("rules", "array", "Ranked rule summaries and paths."),
+            (
+                "sections",
+                "array",
+                "Folded RFC-6901 section hits expandable via hachi_expand_sections.",
+            ),
+            (
+                "unresolved_mandatory",
+                "array",
+                "Mandatory constraints that did not fit within the byte budget.",
+            ),
+            (
+                "mandatory_context_complete",
+                "boolean",
+                "True only when output is not truncated and unresolved_mandatory is empty (context retrieval coverage only; never replaces mechanical gates).",
+            ),
+            (
+                "authoritative_gates",
+                "array",
+                "Mechanical gates required to verify compliance.",
+            ),
             ("templates", "array", "Relevant template paths."),
             ("compliance", "array", "Matching checklist rows."),
             ("contracts", "array", "Relevant contracts and their owners."),
@@ -2102,6 +2149,10 @@ fn graph_fields(name: &str) -> Option<&'static [(&'static str, &'static str, &'s
                 "object",
                 "Node, edge and cycle counts and cache status.",
             ),
+        ],
+        "hachi_expand_sections" => &[
+            ("sections", "array", "Expanded full section contents keyed by RFC-6901 section_id."),
+            ("missing_ids", "array", "Requested section_ids not found in the active snapshot."),
         ],
         "hachi_check_file" => &[
             ("path", "string", "Repository-relative file path."),
@@ -2389,7 +2440,7 @@ pub fn tool_definitions(offline: bool) -> Value {
         },
         {
             "name":"hachi_task_pack",
-            "description":"Pack ranked rule summaries, templates, compliance rows and contracts for a task. Uses a local stack or an already cached pin. Inferred matches are advisory. The byte limit covers the compact JSON text.",
+            "description":"Pack ranked rule summaries, folded sections, templates, compliance rows and contracts for a task. Uses a local stack or an already cached pin. Inferred matches are advisory. The byte limit covers the compact JSON text.",
             "annotations": local,
             "inputSchema":{
                 "type":"object",
@@ -2402,6 +2453,22 @@ pub fn tool_definitions(offline: bool) -> Value {
                     "max_bytes":bytes
                 },
                 "required":["repo_dir","task"],
+                "additionalProperties":false
+            }
+        },
+        {
+            "name":"hachi_expand_sections",
+            "description":"Expand specific folded RFC-6901 section_ids returned by hachi_task_pack on demand under a byte budget and optional snapshot_id.",
+            "annotations": local,
+            "inputSchema":{
+                "type":"object",
+                "properties":{
+                    "repo_dir":repo,
+                    "ids":{"type":"array","minItems":1,"items":{"type":"string","minLength":1},"description":"Deterministic RFC-6901 section IDs (<target>:<rel_path>#/<seg>...)."},
+                    "snapshot_id":{"type":"string","minLength":1,"description":"Optional snapshot_id from hachi_task_pack for snapshot-consistent expansion."},
+                    "max_bytes":bytes
+                },
+                "required":["repo_dir","ids"],
                 "additionalProperties":false
             }
         },

@@ -9,7 +9,13 @@ pub(super) struct Output {
 
 impl Output {
     pub(super) fn response(mut value: Value, max: usize) -> Self {
-        value["budget"] = json!({"max_bytes": max, "used_bytes": max, "truncated": false});
+        value["budget"] = json!({
+            "max_bytes": max,
+            "used_bytes": max,
+            "estimated_tokens": max.div_ceil(4),
+            "token_estimator": "utf8_bytes_div_4_ceil",
+            "truncated": false
+        });
         if value.get("warnings").is_none() {
             value["warnings"] = json!([]);
         }
@@ -20,18 +26,23 @@ impl Output {
         // User paths, refs and ownership labels can each exceed even the entire budget.
         // Drop the largest variable field first and keep the response shape intact.
         while value.to_string().len() > max {
-            let field = [
+            let Some((field, _)) = [
                 "/repo_dir",
                 "/path",
                 "/base_ref",
                 "/ownership/targets",
                 "/ownership/layer",
+                "/authoritative_gates",
+                "/snapshot_id",
             ]
             .into_iter()
-            .filter_map(|p| Some((p, value.pointer(p)?.to_string().len())))
-            .max_by_key(|(_, len)| *len)
-            .unwrap()
-            .0;
+            .filter_map(|p| {
+                let len = value.pointer(p)?.to_string().len();
+                (len > 5).then_some((p, len))
+            })
+            .max_by_key(|(_, len)| *len) else {
+                break;
+            };
             let item = value.pointer_mut(field).unwrap();
             *item = if item.is_array() {
                 json!([])
@@ -41,18 +52,20 @@ impl Output {
             value["budget"]["truncated"] = json!(true);
         }
         Self {
-            remaining: max - value.to_string().len(),
+            remaining: max.saturating_sub(value.to_string().len()),
             value,
         }
     }
-    pub(super) fn push(&mut self, name: &str, item: Value) {
+    pub(super) fn push(&mut self, name: &str, item: Value) -> bool {
         let array = self.value[name].as_array_mut().unwrap();
         let cost = item.to_string().len() + usize::from(!array.is_empty());
         if cost <= self.remaining {
             self.remaining -= cost;
             array.push(item);
+            true
         } else {
             self.value["budget"]["truncated"] = json!(true);
+            false
         }
     }
     // Optional live evidence must not reserve space or change the historical
@@ -104,13 +117,30 @@ impl Output {
 }
 
 pub(crate) fn finish_budget(mut value: Value) -> String {
-    loop {
+    for _ in 0..16 {
+        if value.get("mandatory_context_complete").is_some() {
+            let truncated = value["budget"]["truncated"].as_bool().unwrap_or(false);
+            let unresolved_empty = value
+                .get("unresolved_mandatory")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            value["mandatory_context_complete"] = json!(!truncated && unresolved_empty);
+        }
         let text = value.to_string();
-        if value["budget"]["used_bytes"] == text.len() {
+        let bytes = text.len();
+        let est_tokens = bytes.div_ceil(4);
+        let bytes_ok = value["budget"]["used_bytes"] == bytes;
+        let tokens_ok = value["budget"].get("estimated_tokens").is_none()
+            || value["budget"]["estimated_tokens"] == est_tokens;
+        if bytes_ok && tokens_ok {
             return text;
         }
-        value["budget"]["used_bytes"] = json!(text.len());
+        value["budget"]["used_bytes"] = json!(bytes);
+        if value["budget"].get("estimated_tokens").is_some() {
+            value["budget"]["estimated_tokens"] = json!(est_tokens);
+        }
     }
+    value.to_string()
 }
 
 // Reserve guidance first. Reuse the graph writer's accounting for escaped
@@ -148,8 +178,13 @@ pub(crate) fn with_guidance(mut value: Value, guidance: Value) -> String {
             next["rationale"] = json!("Supply the original repo_dir to start.");
         }
     }
-    // Preserve findings and explicit scope ahead of optional recommendations.
-    lists.sort_by_key(|(key, _)| !matches!(key.as_str(), "findings" | "targets" | "seeds"));
+    // Preserve unresolved_mandatory, findings and explicit scope ahead of optional recommendations.
+    lists.sort_by_key(|(key, _)| {
+        !matches!(
+            key.as_str(),
+            "unresolved_mandatory" | "findings" | "targets" | "seeds"
+        )
+    });
     let mut out = Output::new(value, max);
     for (name, list) in lists {
         for item in list {

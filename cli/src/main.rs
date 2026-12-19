@@ -167,12 +167,25 @@ enum Command {
         action: ContractsAction,
     },
 
+    /// Expand specific folded RFC-6901 section IDs returned by task_pack (S-73).
+    Expand {
+        /// Comma-separated or repeated RFC-6901 section IDs (<target>:<rel_path>#/<seg>...).
+        #[arg(long, value_delimiter = ',', required = true)]
+        ids: Vec<String>,
+        /// Optional snapshot_id for snapshot-consistent expansion.
+        #[arg(long)]
+        snapshot: Option<String>,
+        /// Maximum UTF-8 byte budget for the JSON response.
+        #[arg(long)]
+        max_bytes: Option<usize>,
+    },
+
     /// Start the scoped stdio MCP JSON-RPC 2.0 server.
     ///
     /// Use `repo_path` or `repo_dir` on queries and a token for workflow steps. The server reads no
     /// repository at startup. The offline setting applies to the server's cache mode.
     ///
-    /// Use tools/list for the 24 tools, prompts/list for guided workflows and
+    /// Use tools/list for the 25 tools, prompts/list for guided workflows and
     /// resources/templates/list for the read-only
     /// summary, target and contract resources of the last eight graph snapshots.
     Mcp,
@@ -331,6 +344,15 @@ fn main() -> ExitCode {
             )
         }
         Command::Contracts { action } => run_contracts_action(&cli.repo_dir, offline, action),
+        Command::Expand {
+            ids,
+            snapshot,
+            max_bytes,
+        } => hachi::query::expand_sections(&cli.repo_dir, &ids, snapshot.as_deref(), max_bytes)
+            .map(|out| {
+                println!("{out}");
+                0
+            }),
         Command::Mcp => match mcp::serve_stdio(offline) {
             Ok(()) => Ok(0),
             Err(err) => Err(err),

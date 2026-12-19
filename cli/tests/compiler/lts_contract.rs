@@ -78,9 +78,9 @@ fn tools_prompts_and_workflow_envelope() {
         }
         let list = s.request(request("tools/list", json!({})));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 25);
+        assert_eq!(tools[24]["annotations"]["openWorldHint"], false);
         assert_eq!(tools[23]["annotations"]["openWorldHint"], false);
-        assert_eq!(tools[22]["annotations"]["openWorldHint"], false);
         let mut token = Value::Null;
         // Required keys, optional keys (besides common guidance), and a successful call.
         let cases = [
@@ -125,6 +125,12 @@ fn tools_prompts_and_workflow_envelope() {
                 "repo_dir task",
                 "category files max_bytes target",
                 json!({"repo_dir":repo,"task":"routes"}),
+            ),
+            (
+                "hachi_expand_sections",
+                "ids repo_dir",
+                "max_bytes snapshot_id",
+                json!({"repo_dir":repo,"ids":["rust-backend:design-rules/_cross_cutting/layer-dependencies.toml#/rule"]}),
             ),
             (
                 "hachi_run_gates",

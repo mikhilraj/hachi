@@ -16,7 +16,7 @@ use crate::pin::{
 
 #[path = "graph.rs"]
 pub mod graph;
-pub use graph::{TaskPackFilter, task_pack};
+pub use graph::{TaskPackFilter, expand_sections, task_pack};
 
 const ARBITER: &str = "_cross_target";
 
@@ -793,10 +793,18 @@ fn open_query(repo_path: &Path, offline: bool) -> Result<QueryContext> {
 /// from the same handle, without following links below the checkout.
 fn library_example(path: &Path) -> Result<Option<ResolvedStack>> {
     use std::sync::Arc;
-    if !path.ends_with("examples/library") {
+    let Some(example_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return Ok(None);
+    };
+    let Some(examples_dir) = path.parent() else {
+        return Ok(None);
+    };
+    if examples_dir.file_name().and_then(|s| s.to_str()) != Some("examples")
+        || dir::component_problem(example_name).is_some()
+    {
         return Ok(None);
     }
-    let Some(root) = path.parent().and_then(Path::parent) else {
+    let Some(root) = examples_dir.parent() else {
         return Ok(None);
     };
     let root = if root.as_os_str().is_empty() {
@@ -809,7 +817,7 @@ fn library_example(path: &Path) -> Result<Option<ResolvedStack>> {
     if stack.open_dir(ARBITER)?.is_none() {
         return Ok(None);
     }
-    let Some(app) = stack.walk(&["examples", "library"])? else {
+    let Some(app) = stack.walk(&["examples", example_name])? else {
         return Ok(None);
     };
     let Some(product) = app.open_dir("product")? else {

@@ -106,12 +106,17 @@ fn canonical_nodes_edges_provenance_and_two_hop_frontier() {
     let payload = repo.pack(&cache, MAX_BYTES);
     assert_eq!(payload["targets"], json!([ARBITER, "api"]));
     assert_eq!(payload["graph_stats"]["inherit_cycles"], 2);
-    assert_eq!(payload["rules"][0]["target"], ARBITER);
-    assert_eq!(payload["rules"][1]["hop"], 0);
-    assert_eq!(payload["rules"][2]["hop"], 1);
-    assert_eq!(payload["rules"][3]["hop"], 2);
-    assert_eq!(payload["rules"][3]["path"], "api/design-rules/c.toml");
-    assert_eq!(payload["rules"].as_array().unwrap().len(), 4);
+    let rules = payload["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 4);
+    // S-73 separates authority (`precedence`: 0 for _cross_target, 1 for target) from search order.
+    let arbiter_rule = rules.iter().find(|r| r["target"] == ARBITER).unwrap();
+    assert_eq!(arbiter_rule["precedence"], 0);
+    let api_rules: Vec<_> = rules.iter().filter(|r| r["target"] == "api").collect();
+    assert_eq!(api_rules.len(), 3);
+    assert_eq!(api_rules[0]["hop"], 0);
+    assert_eq!(api_rules[1]["hop"], 1);
+    assert_eq!(api_rules[2]["hop"], 2);
+    assert_eq!(api_rules[2]["path"], "api/design-rules/c.toml");
     assert_eq!(payload["templates"].as_array().unwrap().len(), 1);
     assert_eq!(payload["compliance"].as_array().unwrap().len(), 1);
     assert_eq!(payload["compliance"][0]["category"], "network");
@@ -311,8 +316,9 @@ fn file_review_uses_the_longest_layout_and_ranks_bound_rules() {
         full["ownership"],
         json!({"targets":["api"],"provenance":"Derived","layer":"domain","is_contract":false})
     );
-    assert_eq!(full["rules"][0]["target"], ARBITER);
-    assert_eq!(full["rules"][1]["target"], "api");
+    let review_rules = full["rules"].as_array().unwrap();
+    assert!(review_rules.iter().any(|r| r["target"] == ARBITER));
+    assert!(review_rules.iter().any(|r| r["target"] == "api"));
     assert!(full["templates"].to_string().contains("item.toml"));
     assert_eq!(full["compliance"].as_array().unwrap().len(), 10);
     assert_eq!(full["budget"]["truncated"], true);
@@ -580,10 +586,18 @@ fn task_pack_keeps_zero_score_contract_citations_within_two_hops() {
     );
     let contracts = pack["contracts"].as_array().unwrap();
     assert_eq!(contracts.len(), 2, "{pack}");
-    assert_eq!(contracts[0]["path"], "product/contracts/app-routes.toml");
-    assert_eq!(contracts[0]["provenance"], "inferred");
-    assert_eq!(contracts[1]["path"], "product/contracts/market.toml");
-    assert_eq!(contracts[1]["provenance"], "declared");
+    let market = contracts
+        .iter()
+        .find(|c| c["path"] == "product/contracts/market.toml")
+        .expect("declared 2-hop contract must be retained");
+    assert_eq!(market["provenance"], "declared");
+    let routes = contracts
+        .iter()
+        .find(|c| c["path"] == "product/contracts/app-routes.toml")
+        .expect("inferred target contract must be retained");
+    assert_eq!(routes["provenance"], "inferred");
+    // S-73: Declared contract on the matching rule outranks unrelated inferred target contract.
+    assert_eq!(contracts[0]["path"], "product/contracts/market.toml");
 }
 
 #[test]
