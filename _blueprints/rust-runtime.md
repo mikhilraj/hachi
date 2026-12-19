@@ -45,7 +45,7 @@ runtime/
 ## 3. Contract Consumption & Boundaries
 
 - **Workspace mode (`mode = "workspace"`):** Consumes the 6 client contract crates from `../contracts/crates/shared/...` (omitting `shared-api-presentation` unconditionally).
-- **Polyrepo mode (`mode = "artifact"`, `S-69`):** Consumes pinned contract crates from `[registries.{project}-contracts]` (never replacing `crates-io`) or `.contracts-cache/rust/` verified against `.hachi/contracts.toml` and `contracts.lock.json`, with zero canonicalized paths escaping the repository root.
+- **Polyrepo mode (`mode = "artifact"`, `S-69`):** Consumes pinned contract crates from `[registries.{project}-contracts]` (never replacing `crates-io`) or `.contracts-cache/contract/rust/` verified against `.hachi/contracts.toml` and `contracts.lock.json`, with zero canonicalized paths escaping the repository root.
 - **Unconditional bans:** `presentation -> *-domain` banned; `infrastructure -> *-presentation` banned; `shared-api-presentation` banned across all of `runtime/`; `shared-api-infrastructure` confined strictly to `runtime/crates/shared/gateway/infrastructure`.
 - **Portability gate:** Every crate tagged `portable = true` in `runtime/dependency-owners.toml` (all business `domain` and `application` crates by default) must compile cleanly for `wasm32-unknown-unknown` with zero OS/thread/async-runtime dependencies so `wasm-runtime` can reuse them directly or via versioned `[[upstream_artifacts]]`.
 

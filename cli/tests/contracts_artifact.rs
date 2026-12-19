@@ -10,8 +10,8 @@ use hachi::contracts_artifact::{
     ConformanceReceipt, ContractBundleManifest, ContractMode, ErrorCodeSurface, FieldSurface,
     FixtureEntry, FixtureResult, FixturesManifestFile, OpenDtoSurface, RouteSurface,
     SurfaceSnapshot, UpstreamArtifactManifest, WireSeamWindow, check_compat, check_drift,
-    check_fixtures, fetch_or_sync, sha256_file, summarize_repo_contracts,
-    validate_and_extract_tarball, verify_contracts,
+    check_fixtures, check_fixtures_with_options, fetch_or_sync, sha256_file,
+    summarize_repo_contracts, validate_and_extract_tarball, verify_contracts,
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -600,6 +600,336 @@ fn tarball_extraction_rejects_symlinks_fail_closed() {
         err.to_string().contains("forbidden tar entry type"),
         "unexpected error: {err}"
     );
+    let _ = fs::remove_dir_all(work);
+}
+
+#[test]
+fn check_fixtures_rejects_typo_language_duplicates_empty_suites_and_mismatches() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let work = temp_dir("fixtures-hardening");
+    let cache_root = work.join("cache");
+    let repo = work.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".hachi")).unwrap();
+
+    // Build a contract bundle with required suite "types" and two TypeScript-only fixtures.
+    let bundle_src = work.join("bundle-src");
+    fs::create_dir_all(bundle_src.join("fixtures/types")).unwrap();
+    let f1_path = bundle_src.join("fixtures/types/loan_state.json");
+    let f2_path = bundle_src.join("fixtures/types/error_envelope.json");
+    fs::write(&f1_path, br#"{"kind":"loan_state","expected":"active"}"#).unwrap();
+    fs::write(
+        &f2_path,
+        br#"{"kind":"error_envelope","expected":"LOAN_NOT_FOUND"}"#,
+    )
+    .unwrap();
+    let f1_sha = sha256_file(&f1_path).unwrap();
+    let f2_sha = sha256_file(&f2_path).unwrap();
+    let tree_sha = format!("sha256:{}", "b".repeat(64));
+    let fix_manifest = FixturesManifestFile {
+        schema_version: 1,
+        tree_sha256: tree_sha.clone(),
+        fixtures: vec![
+            FixtureEntry {
+                id: "types/loan_state".into(),
+                suite: "types".into(),
+                applies_to_languages: vec!["typescript".into()],
+                sha256: f1_sha.clone(),
+            },
+            FixtureEntry {
+                id: "types/error_envelope".into(),
+                suite: "types".into(),
+                applies_to_languages: vec!["typescript".into()],
+                sha256: f2_sha.clone(),
+            },
+        ],
+    };
+    fs::write(
+        bundle_src.join("fixtures/manifest.json"),
+        serde_json::to_string_pretty(&fix_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let contract_manifest = ContractBundleManifest {
+        schema_version: 1,
+        id: "demo-contracts".into(),
+        version: "1.0.0".into(),
+        git_commit: "0123456789abcdef0123456789abcdef01234567".into(),
+        seams: BundleSeams {
+            wire: WireSeamWindow {
+                current: 1,
+                min_supported: 1,
+            },
+        },
+        host_only_surfaces_excluded: true,
+        surface_baseline_sha256: String::new(),
+        files: BTreeMap::new(),
+        fixtures: Some(BundleFixturesIndex {
+            tree_sha256: tree_sha.clone(),
+            suites: BTreeMap::from([(
+                "types".into(),
+                vec!["types/loan_state".into(), "types/error_envelope".into()],
+            )]),
+        }),
+    };
+    let manifest_path = bundle_src.join("contract-manifest.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&contract_manifest).unwrap(),
+    )
+    .unwrap();
+    let manifest_sha = sha256_file(&manifest_path).unwrap();
+
+    let bundle_tar = work.join("demo-contracts-1.0.0.tar.gz");
+    make_tarball(&bundle_src, &bundle_tar);
+    let bundle_sha = cache_bundle(&cache_root, "demo-contracts", "1.0.0", &bundle_tar);
+
+    let write_pin = |lang_line: &str| {
+        fs::write(
+            repo.join(".hachi/contracts.toml"),
+            format!(
+                r#"schema_version = 1
+mode = "artifact"
+
+[contract]
+id = "demo-contracts"
+version = "1.0.0"
+git_commit = "0123456789abcdef0123456789abcdef01234567"
+bundle_url = "https://github.com/example/demo-contracts/releases/download/v1.0.0/bundle.tar.gz"
+bundle_sha256 = "{bundle_sha}"
+manifest_sha256 = "{manifest_sha}"
+
+[compatibility]
+wire_protocol_version = 1
+min_wire_protocol_version = 1
+
+[fixtures]
+{lang_line}required_suites = ["types"]
+fixtures_sha256 = "{tree_sha}"
+"#
+            ),
+        )
+        .unwrap();
+    };
+    write_pin("");
+
+    unsafe {
+        std::env::set_var("HACHI_CACHE_DIR", &cache_root);
+        std::env::remove_var("HACHI_CONTRACT_BUNDLE_PATH");
+    }
+
+    // Sync writes canonical neutral path `.contracts-cache/contract/fixtures/manifest.json` + lock.
+    let sync = fetch_or_sync(&repo, true, true, true, true).unwrap();
+    assert!(sync.ok);
+    assert!(
+        repo.join(".contracts-cache/contract/fixtures/manifest.json")
+            .is_file(),
+        "sync must materialize fixtures at .contracts-cache/contract/fixtures/manifest.json"
+    );
+
+    let receipt_path = work.join("receipt.json");
+    let valid_receipt = ConformanceReceipt {
+        schema_version: 1,
+        contract_version: "1.0.0".into(),
+        fixtures_sha256: tree_sha.clone(),
+        language: "typescript".into(),
+        suites: vec!["types".into()],
+        results: vec![
+            FixtureResult {
+                id: "types/loan_state".into(),
+                fixture_sha256: f1_sha.clone(),
+                passed: true,
+            },
+            FixtureResult {
+                id: "types/error_envelope".into(),
+                fixture_sha256: f2_sha.clone(),
+                passed: true,
+            },
+        ],
+    };
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&valid_receipt).unwrap(),
+    )
+    .unwrap();
+    let ok_rep = check_fixtures(&repo, &receipt_path, true, true).unwrap();
+    assert!(ok_rep.ok, "valid receipt failed: {:?}", ok_rep.findings);
+    assert_eq!(ok_rep.expected_count, 2);
+    assert_eq!(ok_rep.passed_count, 2);
+
+    // Regression (1): typo language "typescritp" with results: [] MUST FAIL (never 0/0 pass).
+    let typo_lang = ConformanceReceipt {
+        language: "typescritp".into(),
+        results: vec![],
+        ..valid_receipt.clone()
+    };
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&typo_lang).unwrap(),
+    )
+    .unwrap();
+    let r1 = check_fixtures(&repo, &receipt_path, true, true).unwrap();
+    assert!(!r1.ok, "typo language must fail closed");
+    assert!(
+        r1.findings
+            .iter()
+            .any(|f| f.code == "unknown_receipt_language")
+    );
+    assert!(
+        r1.findings
+            .iter()
+            .any(|f| f.code == "empty_required_suite_coverage")
+    );
+
+    // Regression (2): prepending a failed duplicate result MUST FAIL (no last-write-wins).
+    let mut dup_fail = valid_receipt.clone();
+    dup_fail.results.insert(
+        0,
+        FixtureResult {
+            id: "types/loan_state".into(),
+            fixture_sha256: f1_sha.clone(),
+            passed: false,
+        },
+    );
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&dup_fail).unwrap(),
+    )
+    .unwrap();
+    let r2 = check_fixtures(&repo, &receipt_path, true, true).unwrap();
+    assert!(!r2.ok, "prepended failed duplicate must fail closed");
+    assert!(
+        r2.findings
+            .iter()
+            .any(|f| f.code == "duplicate_fixture_result")
+    );
+    assert!(r2.findings.iter().any(|f| f.code == "fixture_failed"));
+
+    // Duplicate passing result ID must ALSO fail closed.
+    let mut dup_pass = valid_receipt.clone();
+    dup_pass.results.push(FixtureResult {
+        id: "types/loan_state".into(),
+        fixture_sha256: f1_sha.clone(),
+        passed: true,
+    });
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&dup_pass).unwrap(),
+    )
+    .unwrap();
+    let r2b = check_fixtures(&repo, &receipt_path, true, true).unwrap();
+    assert!(!r2b.ok, "duplicate passing ID must fail closed");
+    assert!(
+        r2b.findings
+            .iter()
+            .any(|f| f.code == "duplicate_fixture_result")
+    );
+
+    // Regression (3): empty suites: [] with both results MUST FAIL.
+    let empty_suites = ConformanceReceipt {
+        suites: vec![],
+        ..valid_receipt.clone()
+    };
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&empty_suites).unwrap(),
+    )
+    .unwrap();
+    let r3 = check_fixtures(&repo, &receipt_path, true, true).unwrap();
+    assert!(!r3.ok, "empty suites must fail closed");
+    assert!(
+        r3.findings
+            .iter()
+            .any(|f| f.code == "missing_receipt_suites")
+    );
+    assert!(
+        r3.findings
+            .iter()
+            .any(|f| f.code == "missing_required_suite")
+    );
+
+    // Unexpected extra fixture ID + malformed digest MUST FAIL.
+    let mut extra_bad = valid_receipt.clone();
+    extra_bad.results.push(FixtureResult {
+        id: "types/nonexistent".into(),
+        fixture_sha256: "not-a-sha".into(),
+        passed: true,
+    });
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&extra_bad).unwrap(),
+    )
+    .unwrap();
+    let r4 = check_fixtures(&repo, &receipt_path, true, true).unwrap();
+    assert!(!r4.ok);
+    assert!(
+        r4.findings
+            .iter()
+            .any(|f| f.code == "unexpected_fixture_result")
+    );
+    assert!(
+        r4.findings
+            .iter()
+            .any(|f| f.code == "malformed_fixture_result")
+    );
+
+    // Consumer config [fixtures].language + explicit caller --language / --suite enforcement.
+    write_pin("language = \"typescript\"\n");
+    fetch_or_sync(&repo, true, true, false, true).unwrap();
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&valid_receipt).unwrap(),
+    )
+    .unwrap();
+    let r5_ok = check_fixtures_with_options(
+        &repo,
+        &receipt_path,
+        true,
+        true,
+        Some("typescript"),
+        &["types".into()],
+    )
+    .unwrap();
+    assert!(r5_ok.ok, "unexpected findings: {:?}", r5_ok.findings);
+
+    let r5_conflict = check_fixtures_with_options(
+        &repo,
+        &receipt_path,
+        true,
+        true,
+        Some("rust"),
+        &[],
+    )
+    .unwrap();
+    assert!(!r5_conflict.ok);
+    assert!(
+        r5_conflict
+            .findings
+            .iter()
+            .any(|f| f.code == "conflicting_expected_language")
+    );
+
+    let wrong_lang = ConformanceReceipt {
+        language: "rust".into(),
+        ..valid_receipt
+    };
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&wrong_lang).unwrap(),
+    )
+    .unwrap();
+    let r5_mismatch = check_fixtures(&repo, &receipt_path, true, true).unwrap();
+    assert!(!r5_mismatch.ok);
+    assert!(
+        r5_mismatch
+            .findings
+            .iter()
+            .any(|f| f.code == "receipt_language_mismatch")
+    );
+
+    unsafe {
+        std::env::remove_var("HACHI_CACHE_DIR");
+    }
     let _ = fs::remove_dir_all(work);
 }
 

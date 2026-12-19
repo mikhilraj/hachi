@@ -235,6 +235,12 @@ enum ContractsAction {
         receipt: PathBuf,
         #[arg(long)]
         strict_pin: bool,
+        /// Optional expected consumer language (must match receipt.language and any configured fixtures.language).
+        #[arg(long)]
+        language: Option<String>,
+        /// Optional additional required fixture suite(s) to enforce alongside configured required_suites.
+        #[arg(long = "suite")]
+        suites: Vec<String>,
     },
 }
 
@@ -419,9 +425,16 @@ fn run_contracts_action(
         ContractsAction::CheckFixtures {
             receipt,
             strict_pin,
+            language,
+            suites,
         } => {
-            let report = hachi::contracts_artifact::check_fixtures(
-                repo_dir, &receipt, offline, strict_pin,
+            let report = hachi::contracts_artifact::check_fixtures_with_options(
+                repo_dir,
+                &receipt,
+                offline,
+                strict_pin,
+                language.as_deref(),
+                &suites,
             )?;
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             Ok(if report.ok { 0 } else { 1 })
