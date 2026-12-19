@@ -482,3 +482,139 @@ fn kotlin_file_patterns_use_the_shipped_skeleton_contents() {
     }
     session.finish();
 }
+
+#[test]
+fn render_compilable_newtype_and_entry_point_and_resolve_elisions() {
+    let tmp = library_repo();
+    let repo = tmp.path().join("examples/library");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(&repo);
+    });
+    for (template, path, kind, expected, values) in [
+        (
+            "rust/modules/_template/domain/models/types/identifiers.toml",
+            "loan.rs",
+            "lib",
+            "pub struct LoanId([u8; 16]);",
+            json!({"Name":"Loan"}),
+        ),
+        (
+            "rust/composition_root/main.toml",
+            "main.rs",
+            "bin",
+            "fn main() {\n    todo!()\n}",
+            json!({}),
+        ),
+    ] {
+        let args = json!({"target":"rust-backend","template_path":template,"mode":"stub","output_path":path,"substitutions":values});
+        let plan = preview(&mut session, &repo, "hachi_render_artifact", args);
+        assert_eq!(plan["next_questions"], json!([]));
+        assert!(
+            plan["operations"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+        let result = Command::new("rustc")
+            .current_dir(&repo)
+            .args([
+                "--edition=2024",
+                "-D",
+                "warnings",
+                "--emit=metadata",
+                "--crate-type",
+                kind,
+                path,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    for template in [
+        "rust/composition_root/bootstrap/mod.toml",
+        "rust/shared/_template/dependency_owner/tier1_facade.toml",
+    ] {
+        let result = session.call(
+            "hachi_render_artifact",
+            json!({"target":"rust-backend","template_path":template,"mode":"stub","output_path":"lib.rs",
+                   "substitutions":{"capability":"time","layer":"domain"}}),
+        );
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        assert!(
+            tool_text(&result).contains("unsupported Rust template"),
+            "{result}"
+        );
+    }
+
+    for mode in ["complete", "stub"] {
+        let mut args = json!({"target":"kotlin-sdk","template_path":"kotlin/modules/_template/application/orchestration/handlers.toml","mode":mode,"output_path":format!("out/{mode}/Handler.kt"),
+        "substitutions":{"Verb":"Get","Noun":"Loan","module":"dueback","call":"get","core":"core","CoreContract":"Core","gate":"gate","GateContract":"Gate","mapper":"mapper","Dto":"LoanDto"}});
+        let plan = tool_payload(&session.call("hachi_render_artifact", args.clone()));
+        for (i, answer) in ["command", "command.id"].iter().enumerate() {
+            let key = format!("expression_{}", i + 1);
+            assert_eq!(plan["next_questions"][i]["prompt"], key);
+            args["substitutions"][&key] = json!(answer);
+        }
+        let plan = preview(&mut session, &repo, "hachi_render_artifact", args);
+        assert_eq!(plan["next_questions"], json!([]));
+        let output = plan["operations"][0]["content"].as_str().unwrap();
+        assert!(
+            output.contains("gate.check(command)")
+                && output.contains("core.get(command.id)")
+                && !output.contains("...")
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn render_preserves_swift_ranges_and_typescript_spread_and_interpolation() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let config = repo.join(".code-generation-config");
+    write_file(
+        &config.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.swift-app]\nstatus='active'\n[targets.react-web]\nstatus='active'\n",
+    );
+    write_file(
+        &config.join("product/product.toml"),
+        "[targets]\nactive=['swift-app','react-web']\n",
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    for (target, template, output) in [
+        (
+            "swift-app",
+            "swift/core/_template/common/platform.toml",
+            "AppInfo.swift",
+        ),
+        (
+            "react-web",
+            "typescript/i18n/_template/format_timestamp.toml",
+            "formatTimestamp.ts",
+        ),
+    ] {
+        let source = format!("{target}/code-structures/{template}");
+        let text = fs::read_to_string(real_stack_root().join(&source)).unwrap();
+        write_file(&config.join("stack").join(&source), &text);
+        let doc: toml::Value = text.parse().unwrap();
+        let plan = preview(
+            &mut session,
+            repo,
+            "hachi_render_artifact",
+            json!({"target":target,"template_path":template,"mode":"complete","output_path":output}),
+        );
+        assert_eq!(plan["next_questions"], json!([]));
+        assert_eq!(
+            plan["operations"][0]["content"],
+            doc["template"]["body"].as_str().unwrap()
+        );
+    }
+    session.finish();
+}
