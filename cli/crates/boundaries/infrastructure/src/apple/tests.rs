@@ -42,6 +42,26 @@ fn checker_and_manifest_must_be_paired_without_script_execution() {
 }
 
 #[test]
+fn standalone_paths_are_checked_without_inventing_a_package_graph() {
+    for fragment in [
+        r#"let folder = "../sdk-baselines""#,
+        r#".package(path: "Vendor/c-sdk")"#,
+    ] {
+        assert!(scan(&[(SDK, fragment), (CHECKER, "pass")]).is_empty());
+    }
+    for manifest in [
+        "let package = loadFromEnvironment()",
+        "let package = Package(",
+    ] {
+        assert!(
+            scan(&[(SDK, manifest), (CHECKER, "pass")])
+                .iter()
+                .any(|(_, f)| f.message.contains("unresolved"))
+        );
+    }
+}
+
+#[test]
 fn literal_paths_use_registry_and_language_specific_comments() {
     let source = r#"// .package(path: "../../sdk")
 .package(path: "../../ios/swift-sdk")

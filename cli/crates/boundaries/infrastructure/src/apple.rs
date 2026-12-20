@@ -143,6 +143,11 @@ pub fn check<'a, 'r>(
                     );
                 }
             }
+            // A path-only manifest fragment still has source edges, but does
+            // not declare a package whose dependency graph can be verified.
+            if !doc.declares_package && !doc.unresolved {
+                continue;
+            }
             let graph = graph::Graph::check(&doc, dir, report);
             if path == SDK {
                 sdk_graph = Some(graph);

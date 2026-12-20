@@ -14,6 +14,7 @@ pub(super) struct Row {
 
 #[derive(Default)]
 pub(super) struct Manifest {
+    pub declares_package: bool,
     pub targets: Vec<Row>,
     pub products: Vec<Row>,
     pub paths: Vec<Row>,
@@ -227,6 +228,9 @@ pub(super) fn parse(source: &str) -> Manifest {
     }
     let mut package = false;
     for (i, t) in tokens.iter().enumerate() {
+        if matches!(t.raw, "let" | "var") && tokens.get(i + 1).is_some_and(|t| t.raw == "package") {
+            doc.declares_package = true;
+        }
         if t.raw == "path" && tokens.get(i + 1).is_some_and(|t| t.raw == ":") {
             let rest = &tokens[i + 2..];
             let end = position(rest, |s| matches!(s, "," | ")")).unwrap_or(rest.len());
@@ -240,6 +244,7 @@ pub(super) fn parse(source: &str) -> Manifest {
         if t.raw != "Package" || tokens.get(i + 1).is_none_or(|t| t.raw != "(") {
             continue;
         }
+        doc.declares_package = true;
         let rest = &tokens[i + 2..];
         let Some(end) = position(rest, |s| s == ")") else {
             doc.unresolved = true;
