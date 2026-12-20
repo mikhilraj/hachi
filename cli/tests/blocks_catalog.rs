@@ -7897,3 +7897,431 @@ mod tests {
     assert_eq!(vb["ok"], false, "{vb}");
     assert!(vb["wiring_drift_count"].as_u64().unwrap() >= 1, "{vb}");
 }
+
+#[test]
+fn syn_kernel_inspector_rejects_compiler_disagreement_and_unrelated_timestamps_and_verifies_real_compiles()
+ {
+    let tmp = TempDir::new("syn-kernel-compiler-agreement");
+    let (clock_dist, clock_rev, clock_digests, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_digests,
+        &clock_tree,
+    );
+    let (id_dist, id_cat) = setup_identity_fixture_catalog(tmp.path());
+
+    // 1. Positive control: canonical re-exports with extra defaulted methods AND an unrelated
+    //    `Timestamp` struct in a second module MUST pass install, verify, AND real `cargo test`!
+    let control = tmp.path().join("positive-control");
+    init_consumer_repo(&control, &["rust-backend"]);
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let control_lib = r#"
+mod real_time;
+mod unrelated_time;
+mod id_mod;
+
+pub use crate::real_time::{Clock, Timestamp};
+pub use crate::id_mod::IdFactory;
+
+pub fn unrelated_check() -> u64 {
+    unrelated_time::Timestamp::new(42).raw()
+}
+"#;
+    let control_real_time = r#"
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Timestamp(i64);
+impl Timestamp {
+    pub const fn from_unix_millis(millis: i64) -> Self { Self(millis) }
+    pub const fn as_unix_millis(&self) -> i64 { self.0 }
+}
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+    fn default_millis(&self) -> i64 { self.now().as_unix_millis() }
+}
+"#;
+    let control_unrelated_time = r#"
+pub struct Timestamp(u64);
+impl Timestamp {
+    pub const fn new(raw: u64) -> Self { Self(raw) }
+    pub const fn raw(&self) -> u64 { self.0 }
+}
+"#;
+    let control_id_mod = r#"
+pub trait IdFactory: Send + Sync {
+    fn new_id(&self) -> [u8; 16];
+    fn default_tag(&self) -> u8 { 7 }
+}
+"#;
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        control_lib,
+    );
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/src/real_time.rs"),
+        control_real_time,
+    );
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/src/unrelated_time.rs"),
+        control_unrelated_time,
+    );
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/src/id_mod.rs"),
+        control_id_mod,
+    );
+    write_file(
+        &control.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/consumer_check\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &control.join("backend/crates/consumer_check/Cargo.toml"),
+        "[package]\nname = \"consumer-check\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nshared-kernel-domain.workspace = true\nshared-time-infrastructure.workspace = true\nshared-id-infrastructure.workspace = true\n",
+    );
+    write_file(
+        &control.join("backend/crates/consumer_check/src/lib.rs"),
+        r#"
+#[cfg(test)]
+mod tests {
+    use shared_id_infrastructure::{SequenceIdFactory, UlidIdFactory, UuidIdFactory, UuidV4IdFactory};
+    use shared_kernel_domain::{Clock, IdFactory, Timestamp};
+    use shared_time_infrastructure::{FixedClock, SystemClock};
+
+    #[test]
+    fn defaulted_trait_methods_and_unrelated_timestamp_module_compile_and_pass() {
+        let fixed = FixedClock::new(Timestamp::from_unix_millis(1234));
+        let c: &dyn Clock = &fixed;
+        assert_eq!(c.default_millis(), 1234);
+        assert!(SystemClock::new().now().as_unix_millis() > 1_577_836_800_000);
+        let factories: [&dyn IdFactory; 4] = [
+            &UuidIdFactory::new(),
+            &UuidV4IdFactory::new(),
+            &UlidIdFactory::new(),
+            &SequenceIdFactory::new(1, 2),
+        ];
+        for f in factories {
+            assert_eq!(f.default_tag(), 7);
+            assert_ne!(f.new_id(), [0u8; 16]);
+        }
+        assert_eq!(shared_kernel_domain::unrelated_check(), 42);
+    }
+}
+"#,
+    );
+
+    for (block_id, cat_dir, dist_dir) in [
+        ("rust-clock", &clock_cat, &clock_dist),
+        ("rust-identity", &id_cat, &id_dist),
+    ] {
+        let (ok, out, err) = run_hachi(
+            &control,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok, "control install {block_id} failed:\n{out}\n{err}");
+    }
+
+    let verify_control = || {
+        run_hachi(
+            &control,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &clock_cat.display().to_string(),
+                "--extra-catalog",
+                &id_cat.display().to_string(),
+                "--cache-dir",
+                &clock_dist.display().to_string(),
+                "--cache-dir",
+                &id_dist.display().to_string(),
+                "--format",
+                "json",
+            ],
+        )
+    };
+    let (ok_vc, out_vc, err_vc) = verify_control();
+    assert!(ok_vc, "control verify failed:\n{out_vc}\n{err_vc}");
+
+    let status = Command::new("cargo")
+        .current_dir(control.join("backend"))
+        .args(["test", "--workspace"])
+        .status()
+        .expect("run control cargo test");
+    assert!(status.success(), "control cargo test failed");
+
+    // 2. Post-install mutations matching every compiler-disagreement case MUST fail `blocks verify`!
+    let id_mutations: [(&str, &str); 7] = [
+        (
+            "assoc-type",
+            "pub trait IdFactory: Send + Sync { type Kind; fn new_id(&self) -> [u8; 16]; }",
+        ),
+        (
+            "assoc-const-no-default",
+            "pub trait IdFactory: Send + Sync { const BITS: u32; fn new_id(&self) -> [u8; 16]; }",
+        ),
+        (
+            "async-fn",
+            "pub trait IdFactory: Send + Sync { async fn new_id(&self) -> [u8; 16]; }",
+        ),
+        (
+            "unsafe-fn",
+            "pub trait IdFactory: Send + Sync { unsafe fn new_id(&self) -> [u8; 16]; }",
+        ),
+        (
+            "cfg-any-method",
+            "pub trait IdFactory: Send + Sync { #[cfg(any())] fn new_id(&self) -> [u8; 16]; }",
+        ),
+        (
+            "unsafe-trait",
+            "pub unsafe trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }",
+        ),
+        (
+            "lifetime-receiver",
+            "pub trait IdFactory: Send + Sync { fn new_id(&'static self) -> [u8; 16]; }",
+        ),
+    ];
+    for (label, mutated_id_mod) in id_mutations {
+        write_file(
+            &control.join("contracts/crates/shared/kernel/domain/src/id_mod.rs"),
+            mutated_id_mod,
+        );
+        let (ok_m, out_m, _) = verify_control();
+        assert!(
+            !ok_m,
+            "blocks verify MUST reject IdFactory mutation '{label}':\n{out_m}"
+        );
+        let j: Value = serde_json::from_str(&out_m).unwrap();
+        assert_eq!(j["ok"], false, "mutation '{label}': {j}");
+
+        // Also confirm fresh pre-install preview refuses BEFORE writes!
+        let fresh = tmp.path().join(format!("fresh-id-{label}"));
+        init_consumer_repo(&fresh, &["rust-backend"]);
+        write_file(
+            &fresh.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+            "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(
+            &fresh.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            mutated_id_mod,
+        );
+        write_file(
+            &fresh.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let before = snapshot_tree_digests(&fresh);
+        let (ok_p, out_p, _) = run_hachi(
+            &fresh,
+            &[
+                "blocks",
+                "install",
+                "rust-identity",
+                "--target",
+                "rust-backend",
+                "--extra-catalog",
+                &id_cat.display().to_string(),
+                "--cache-dir",
+                &id_dist.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_p,
+            "fresh install preview MUST reject IdFactory mutation '{label}':\n{out_p}"
+        );
+        let pj: Value = serde_json::from_str(&out_p).unwrap();
+        assert_eq!(
+            pj["conflicts"][0]["code"], "incompatible_kernel_port",
+            "{pj}"
+        );
+        assert_eq!(snapshot_tree_digests(&fresh), before);
+    }
+    // Restore clean id_mod.rs and verify green again.
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/src/id_mod.rs"),
+        control_id_mod,
+    );
+    assert!(verify_control().0, "restored control must verify clean");
+
+    // Conditional re-export `#[cfg(any())] pub use ...` MUST also fail both verify & pre-install!
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        "mod real_time;\nmod unrelated_time;\nmod id_mod;\npub use crate::real_time::{Clock, Timestamp};\n#[cfg(any())]\npub use crate::id_mod::IdFactory;\n",
+    );
+    assert!(
+        !verify_control().0,
+        "blocks verify MUST reject #[cfg(any())] pub use IdFactory"
+    );
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        control_lib,
+    );
+    assert!(verify_control().0, "restored control_lib must verify clean");
+
+    // 3. Same compiler-disagreement guards on Clock + Timestamp + unrelated Timestamp in another module!
+    let clock_mutations: [(&str, &str); 7] = [
+        (
+            "clock-assoc-type",
+            "pub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { type Instant; fn now(&self) -> Timestamp; }",
+        ),
+        (
+            "clock-assoc-const",
+            "pub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { const SCALE: u32; fn now(&self) -> Timestamp; }",
+        ),
+        (
+            "clock-async-now",
+            "pub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { async fn now(&self) -> Timestamp; }",
+        ),
+        (
+            "clock-cfg-now",
+            "pub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { #[cfg(any())] fn now(&self) -> Timestamp; }",
+        ),
+        (
+            "ts-cfg-from",
+            "pub struct Timestamp(i64);\nimpl Timestamp { #[cfg(any())] pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }",
+        ),
+        (
+            "ts-async-as",
+            "pub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub async fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }",
+        ),
+        (
+            "ts-cfg-impl",
+            "pub struct Timestamp(i64);\n#[cfg(any())]\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }",
+        ),
+    ];
+    for (label, mutated_time) in clock_mutations {
+        write_file(
+            &control.join("contracts/crates/shared/kernel/domain/src/real_time.rs"),
+            mutated_time,
+        );
+        let (ok_m, out_m, _) = verify_control();
+        assert!(
+            !ok_m,
+            "blocks verify MUST reject Clock/Timestamp mutation '{label}':\n{out_m}"
+        );
+
+        let fresh = tmp.path().join(format!("fresh-clock-{label}"));
+        init_consumer_repo(&fresh, &["rust-backend"]);
+        write_file(
+            &fresh.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+            "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(
+            &fresh.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            mutated_time,
+        );
+        write_file(
+            &fresh.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let before = snapshot_tree_digests(&fresh);
+        let (ok_p, out_p, _) = run_hachi(
+            &fresh,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-backend",
+                "--extra-catalog",
+                &clock_cat.display().to_string(),
+                "--cache-dir",
+                &clock_dist.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_p,
+            "fresh install MUST reject Clock/Timestamp mutation '{label}':\n{out_p}"
+        );
+        let pj: Value = serde_json::from_str(&out_p).unwrap();
+        assert_eq!(
+            pj["conflicts"][0]["code"], "incompatible_kernel_port",
+            "{pj}"
+        );
+        assert_eq!(snapshot_tree_digests(&fresh), before);
+    }
+
+    // 4. Unrelated `Timestamp` in a second module MUST NEVER satisfy root `Timestamp` methods
+    //    AND `Clock::now` returning a different module's `Timestamp` MUST be rejected!
+    let unrelated_cases: [(&str, &str, &str); 2] = [
+        (
+            "methods-only-on-other-timestamp",
+            "mod other;\npub struct Timestamp(i64);\npub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }\n",
+            "pub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\n",
+        ),
+        (
+            "clock-returns-other-timestamp",
+            "mod other;\npub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { fn now(&self) -> other::Timestamp; }\n",
+            "pub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\n",
+        ),
+    ];
+    for (label, lib_src, other_src) in unrelated_cases {
+        let dir = tmp.path().join(format!("unrelated-ts-{label}"));
+        init_consumer_repo(&dir, &["rust-backend"]);
+        write_file(
+            &dir.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+            "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(
+            &dir.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            lib_src,
+        );
+        write_file(
+            &dir.join("contracts/crates/shared/kernel/domain/src/other.rs"),
+            other_src,
+        );
+        write_file(
+            &dir.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let before = snapshot_tree_digests(&dir);
+        let (ok_u, out_u, _) = run_hachi(
+            &dir,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-backend",
+                "--extra-catalog",
+                &clock_cat.display().to_string(),
+                "--cache-dir",
+                &clock_dist.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_u,
+            "unrelated Timestamp case '{label}' MUST fail before writes:\n{out_u}"
+        );
+        let uj: Value = serde_json::from_str(&out_u).unwrap();
+        assert_eq!(
+            uj["conflicts"][0]["code"], "incompatible_kernel_port",
+            "{uj}"
+        );
+        assert_eq!(snapshot_tree_digests(&dir), before);
+    }
+}

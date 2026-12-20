@@ -3,4 +3,5 @@
 pub mod catalog_fs;
 pub mod digest;
 pub mod json;
+pub mod kernel_syntax;
 pub mod workspace_fs;

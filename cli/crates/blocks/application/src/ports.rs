@@ -97,6 +97,140 @@ pub struct KernelManifestObserved {
     pub parse_error: Option<String>,
 }
 
+/// Normalized path reference inside a kernel Rust AST (never executes macros or project code).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct KernelPath {
+    pub leading_colon: bool,
+    pub segments: Vec<String>,
+}
+
+/// Normalized type reference for the supported bounded kernel port subset.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KernelType {
+    Unit,
+    I64,
+    ByteArray16,
+    SelfType,
+    NamedPath(KernelPath),
+    Unsupported(String),
+}
+
+/// Normalized method receiver kind for kernel traits and inherent `impl` methods.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KernelReceiver {
+    None,
+    /// Unqualified `&self` with no explicit lifetime annotation.
+    RefSelf,
+    /// `&'a self` (explicit lifetime on receiver).
+    RefSelfWithLifetime,
+    MutRefSelf,
+    ValSelf,
+    Arbitrary,
+}
+
+/// Normalized function/method signature extracted from `syn` AST.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelFnSig {
+    pub name: String,
+    pub public: bool,
+    pub is_async: bool,
+    pub is_unsafe: bool,
+    pub is_const: bool,
+    pub has_abi: bool,
+    pub is_variadic: bool,
+    pub has_generics: bool,
+    pub receiver: KernelReceiver,
+    pub param_types: Vec<KernelType>,
+    pub return_type: KernelType,
+    pub has_body: bool,
+    pub unsupported_attr: Option<String>,
+}
+
+/// Normalized item inside a kernel `trait { ... }` block.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KernelTraitItem {
+    Fn(KernelFnSig),
+    AssocType {
+        name: String,
+        has_default: bool,
+        unsupported_attr: Option<String>,
+    },
+    AssocConst {
+        name: String,
+        has_default: bool,
+        unsupported_attr: Option<String>,
+    },
+    Unsupported(String),
+}
+
+/// Normalized `trait` definition extracted from a kernel module.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelTraitApi {
+    pub public: bool,
+    pub is_unsafe: bool,
+    pub is_auto: bool,
+    pub has_generics: bool,
+    pub supertraits: Vec<String>,
+    pub has_unsupported_supertrait: Option<String>,
+    pub items: Vec<KernelTraitItem>,
+    pub unsupported_attr: Option<String>,
+}
+
+/// Normalized `struct` definition extracted from a kernel module.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelStructApi {
+    pub public: bool,
+    pub has_generics: bool,
+    pub unsupported_attr: Option<String>,
+}
+
+/// Normalized inherent `impl TargetPath { ... }` block extracted from a kernel module.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelInherentImpl {
+    pub target_path: KernelPath,
+    pub is_unsafe: bool,
+    pub has_generics: bool,
+    pub unsupported_attr: Option<String>,
+    pub methods: Vec<KernelFnSig>,
+}
+
+/// Target leaf of a flattened Rust `use` statement.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KernelUseTarget {
+    Named { orig: String, exported_as: String },
+    Glob,
+}
+
+/// Normalized unconditional `use` or `pub use` edge inside a kernel module.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelUseEdge {
+    pub leading_colon: bool,
+    pub leading_crate: bool,
+    pub super_count: usize,
+    pub leading_self: bool,
+    pub path_segments: Vec<String>,
+    pub target: KernelUseTarget,
+}
+
+/// Normalized public and local-resolution API surface of one kernel Rust module.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct KernelModuleApi {
+    pub traits: BTreeMap<String, KernelTraitApi>,
+    pub structs: BTreeMap<String, KernelStructApi>,
+    /// Public non-trait/non-struct definitions (enum, type, fn, static, const, union) or
+    /// conditional/unsupported declarations occupying a name in this module.
+    pub other_items: BTreeMap<String, String>,
+    pub pub_uses: Vec<KernelUseEdge>,
+    pub local_uses: Vec<KernelUseEdge>,
+    pub inherent_impls: Vec<KernelInherentImpl>,
+}
+
+/// Normalized AST API surface across all unconditionally loaded modules of `shared-kernel-domain`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct KernelCrateApi {
+    pub modules: BTreeMap<Vec<String>, KernelModuleApi>,
+}
+
 /// Observed live Cargo & owner wiring for one installed block (used by `verify` and install).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceWiringSnapshot {
@@ -184,6 +318,10 @@ pub trait WorkspaceStore {
     ) -> Result<String>;
     fn inspect_workspace_wiring(&self, workspace_root: &str) -> Result<WorkspaceWiringSnapshot>;
     fn inspect_canonical_kernel_manifest(&self) -> Result<Option<KernelManifestObserved>>;
+    fn inspect_canonical_kernel_api(
+        &self,
+        root_file: &str,
+    ) -> Result<std::result::Result<KernelCrateApi, String>>;
 }
 
 /// Cryptographic SHA-256 hashing port.

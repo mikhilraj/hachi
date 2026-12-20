@@ -1,11 +1,13 @@
 //! Read-only consumer workspace scanner, non-destructive `toml_edit` patchers, and wiring inspector.
 
 use crate::catalog_fs::read_dir_string_optional;
+use crate::kernel_syntax::extract_canonical_kernel_api;
 use blocks_application::install::LOCK_REL_PATH;
 use blocks_application::ports::{
-    CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, CratePackageObserved, KernelManifestObserved,
-    LocalCrateObserved, OwnerEntryObserved, OwnerEntrySpec, WorkspaceDepObserved, WorkspaceDepSpec,
-    WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
+    CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, CratePackageObserved, KernelCrateApi,
+    KernelManifestObserved, LocalCrateObserved, OwnerEntryObserved, OwnerEntrySpec,
+    WorkspaceDepObserved, WorkspaceDepSpec, WorkspacePackageFields, WorkspaceStore,
+    WorkspaceWiringSnapshot,
 };
 use blocks_domain::model::{
     BlocksLock, CatalogSourceKind, InstallMode, LocalOwner, LockedBlock, LockedFile, UpdatePolicy,
@@ -655,6 +657,13 @@ impl WorkspaceStore for FsWorkspaceStore {
                 ..Default::default()
             })),
         }
+    }
+
+    fn inspect_canonical_kernel_api(
+        &self,
+        root_file: &str,
+    ) -> Result<std::result::Result<KernelCrateApi, String>> {
+        extract_canonical_kernel_api(|rel| self.read_file(rel), root_file)
     }
 }
 
