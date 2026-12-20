@@ -62,9 +62,7 @@ fn choice<T>(args: &Args, key: &str, parse: impl Fn(&str) -> Option<T>) -> Call<
 }
 fn base_ref(args: &Args, scope: Scope) -> Call<Option<&str>> {
     let base = string(args, "base_ref")?;
-    if scope != Scope::Diff && base.is_some() {
-        return Err(invalid("base_ref is only allowed for diff scope"));
-    }
+    scope.validate_base(base).map_err(invalid)?;
     graph::validate_base(base).map_err(|_| invalid("invalid base_ref"))?;
     Ok(base)
 }

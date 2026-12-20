@@ -35,6 +35,15 @@ choices!(Kind {
     Text => "string", Layout => "enum", Boolean => "boolean", Audience => "string_array"
 });
 
+impl Scope {
+    pub fn validate_base(self, base: Option<&str>) -> Result<(), &'static str> {
+        if self != Self::Diff && base.is_some() {
+            return Err("base_ref is only allowed for diff scope");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub workflow: Workflow,
@@ -49,6 +58,7 @@ pub struct Spec {
 impl Spec {
     pub fn validate(&self, plain: impl Fn(&str) -> bool) -> Result<(), &'static str> {
         let scope = self.scope;
+        scope.validate_base(self.base.as_deref())?;
         let target = self.target.as_deref();
         let module = self.module.as_deref();
         let artifact = self.artifact.as_deref();
