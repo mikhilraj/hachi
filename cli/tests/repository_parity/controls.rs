@@ -163,3 +163,45 @@ fn bare_rename_reports_the_plan_and_preserves_the_tree() {
     );
     assert_eq!(fs::read_to_string(repo.0.join("notes.md")).unwrap(), source);
 }
+
+#[test]
+fn current_descriptors_require_a_versioned_policy_and_script_pins_keep_their_behavior() {
+    use boundaries_infrastructure::{
+        registry::{LAYOUT, REPO},
+        repository::{run, run_current},
+    };
+    let repo = project();
+    repo.write(
+        "backend/crates/books/domain/Cargo.toml",
+        "[dependencies]\ntokio = '1'",
+    );
+    repo.git(&["add", "backend"]);
+    let layout = fs::read_to_string(stack().join(LAYOUT)).unwrap();
+    let marker = r#"module_policy = "ddd-v1""#;
+    assert_eq!(layout.matches(marker).count(), 1);
+    let pin = Repo::new(&Case::default());
+    pin.write(REPO, fs::read_to_string(stack().join(REPO)).unwrap());
+    pin.write(LAYOUT, layout.replace(marker, ""));
+    assert!(run(&repo.0, &pin.0).unwrap().violations.is_empty());
+    assert!(
+        run_current(&repo.0, &pin.0)
+            .unwrap_err()
+            .to_string()
+            .contains("module_policy")
+    );
+    for bad in ["module_policy = 'unknown'", "module_policy = false"] {
+        pin.write(LAYOUT, layout.replace(marker, bad));
+        for check in [run, run_current] {
+            assert!(
+                check(&repo.0, &pin.0)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("module_policy")
+            );
+        }
+    }
+    pin.write(LAYOUT, &layout);
+    let issues = run_current(&repo.0, &pin.0).unwrap().violations;
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0].contains("tokio"));
+}

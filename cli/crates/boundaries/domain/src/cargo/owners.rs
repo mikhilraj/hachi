@@ -1,0 +1,217 @@
+//! Production dependencies belong to a first-party layer, a shared adapter
+//! or an explicitly named site. Workspace pins describe versions and paths.
+//! Ownership is checked at the consuming manifest, using the resolved package.
+use super::{Edge, Kind, Sanctions, Unit, normalized, role};
+use std::collections::BTreeMap;
+
+fn workspace(dir: &str) -> Option<&str> {
+    let root = dir.split('/').next()?;
+    matches!(
+        root,
+        "backend" | "sdk" | "runtime" | "wasm" | "graphics" | "contracts" | "desktop"
+    )
+    .then_some(root)
+}
+
+pub fn workspace_placement(dir: &str) -> Option<String> {
+    let root = workspace(dir)?;
+    if dir == root
+        || role(dir).is_some()
+        || matches!(dir, "desktop/tests" | "sdk/host")
+        || dir.starts_with("sdk/host/crates/")
+        || dir.strip_prefix(root)?.starts_with("/crates/")
+    {
+        return None;
+    }
+    Some(format!(
+        "Cargo manifest outside {root}/crates/ and registered composition or tooling roots (S-65)"
+    ))
+}
+
+#[derive(Default)]
+pub struct Ownership {
+    owners: BTreeMap<(String, String), String>,
+}
+
+impl Ownership {
+    pub fn check(&mut self, edge: &Edge<'_>, sanctioned: &Sanctions) -> Option<String> {
+        let dir = edge.directory;
+        let root = workspace(dir)?;
+        let dep = edge.declaration;
+        let kind = dep.kind;
+        let name = normalized(&edge.effective.name);
+        if !matches!(kind, Kind::Normal | Kind::Build) {
+            return None;
+        }
+        // Contract identities are fixed by the stack even in a partial
+        // inventory that lacks the consumer's workspace root.
+        let contract = matches!(
+            name.as_str(),
+            "shared-kernel-domain"
+                | "shared-api-domain"
+                | "shared-api-application"
+                | "shared-api-infrastructure"
+                | "shared-api-presentation"
+                | "shared-serialization-infrastructure"
+                | "shared-serialization-presentation"
+        );
+        if dep.inherit && std::ptr::eq(dep, edge.effective) && !contract {
+            return Some(format!("unresolved workspace dependency '{}'", dep.key));
+        }
+        if let Some(dst) = edge.effective.destination.as_deref() {
+            if Unit::path(dst).is_some() || role(dst).is_some() || dst == "desktop/tests" {
+                return None;
+            }
+            return Some(format!(
+                "dependency '{}' has no Cargo layer owner at '{dst}'",
+                dep.key
+            ));
+        }
+        // A local crate, a versioned contract or an explicitly sanctioned
+        // application is first-party. A layer-like suffix alone is insufficient.
+        if edge
+            .destination
+            .and_then(Unit::path)
+            .is_some_and(|owner| owner.id() == name)
+            || contract
+            || Unit::path(dir).is_some_and(|src| sanctioned.contains(&(src.id(), name.clone())))
+        {
+            return None;
+        }
+        let cli = dep.cli || edge.effective.cli;
+        let allowed = match grant(root, dir, &name, kind, cli) {
+            Some(granted) => granted,
+            None if dir.starts_with(&format!("{root}/crates/shared/"))
+                && dir.ends_with("/infrastructure") =>
+            {
+                let first = self
+                    .owners
+                    .entry((root.into(), name.clone()))
+                    .or_insert_with(|| dir.into());
+                if dir != first {
+                    return Some(format!(
+                        "external crate '{name}' already owned by {first} in {root}/ (S-65)"
+                    ));
+                }
+                true
+            }
+            None => false,
+        };
+        (!allowed).then(|| format!("external crate '{name}' (via '{}') is not owned by {dir} in this dependency table (S-65)", dep.key))
+    }
+}
+
+// Some(true/false) fixes a named grant or exclusion. None delegates to the
+// one-owner rule for product-specific driven libraries.
+fn grant(root: &str, dir: &str, name: &str, kind: Kind, cli: bool) -> Option<bool> {
+    let normal = kind == Kind::Normal;
+    let serialization = matches!(
+        dir,
+        "contracts/crates/shared/serialization/presentation"
+            | "contracts/crates/shared/serialization/infrastructure"
+    );
+    Some(match name {
+        "cc" => dir == "sdk/crates/shared/native/infrastructure" && kind == Kind::Build,
+        "cbindgen" => dir == "sdk/xtask" && normal,
+        "uniffi" => {
+            normal
+                && if cli {
+                    dir == "sdk/xtask"
+                } else {
+                    matches!(dir, "sdk" | "sdk/crates/shared/common/presentation")
+                        || dir
+                            .strip_prefix("sdk/crates/")
+                            .and_then(|p| p.split_once('/'))
+                            .is_some_and(|(owner, layer)| {
+                                owner != "shared" && layer == "presentation"
+                            })
+                }
+        }
+        _ if dir.ends_with("/xtask") => root != "contracts",
+        "thiserror" => {
+            !serialization
+                && !matches!(
+                    dir,
+                    "desktop/crates/shared/logging/domain"
+                        | "desktop/crates/shared/logging/application"
+                )
+        }
+        "serde" | "serde-json" => {
+            normal
+                && (serialization
+                    || matches!(
+                        dir,
+                        "desktop/crates/shared/json/presentation"
+                            | "desktop/crates/shared/json/infrastructure"
+                    ))
+        }
+        "ts-rs" => normal && dir == "contracts/crates/shared/serialization/presentation",
+        "wasm-bindgen" => {
+            normal
+                && matches!(
+                    dir,
+                    "sdk/crates/shared/wasm/presentation"
+                        | "wasm/crates/shared/wasm/presentation"
+                        | "wasm/cdylib"
+                        | "graphics/crates/webgpu/presentation"
+                        | "graphics/webgpu-cdylib"
+                )
+        }
+        "tauri-build" => kind == Kind::Build && dir == "desktop/src-tauri",
+        "tauri" => {
+            normal
+                && matches!(
+                    dir,
+                    "desktop/src-tauri" | "desktop/crates/shared/tauri/presentation"
+                )
+        }
+        "axum" | "tower" | "tower-http" => {
+            normal && dir == "backend/crates/shared/web/presentation"
+        }
+        _ if root == "contracts" => false,
+        _ if root == "graphics" => normal && graphics(dir, name),
+        "webpki-roots" if root == "sdk" => {
+            normal
+                && matches!(
+                    dir,
+                    "sdk/crates/shared/http/infrastructure"
+                        | "sdk/crates/shared/websocket/infrastructure"
+                )
+        }
+        _ => {
+            let capability = match (root, name) {
+                ("backend" | "sdk", "tokio" | "tokio-util") => "async",
+                ("backend" | "sdk", "uuid") => "id",
+                ("backend" | "sdk", "reqwest") => "http",
+                ("backend" | "sdk", "tracing" | "tracing-subscriber") => "observability",
+                ("backend", "sqlx") => "persistence",
+                ("sdk", "rusqlite") => "sqlite",
+                ("sdk", "tokio-tungstenite" | "futures-util") => "websocket",
+                ("sdk", "image") => "image",
+                ("sdk", "audiopus" | "ogg") => "codec",
+                ("sdk", "blake3") => "hash",
+                ("sdk", "zeroize") => "secrets",
+                ("sdk", "ed25519-dalek") => "signature",
+                _ => return None,
+            };
+            dir == format!("{root}/crates/shared/{capability}/infrastructure")
+        }
+    })
+}
+
+fn graphics(dir: &str, name: &str) -> bool {
+    match dir {
+        "graphics/crates/shared/math/infrastructure" => matches!(name, "glam" | "bytemuck"),
+        "graphics/crates/vulkan/infrastructure" => matches!(name, "ash" | "log"),
+        "graphics/crates/android/presentation" => {
+            matches!(name, "jni" | "ndk" | "android-logger" | "log")
+        }
+        "graphics/crates/metal/infrastructure" => name == "objc2-metal",
+        "graphics/crates/webgpu/infrastructure" => {
+            matches!(name, "web-sys" | "js-sys" | "wasm-bindgen-futures")
+        }
+        "graphics/crates/webgpu/presentation" => name == "wasm-bindgen-futures",
+        "graphics/crates/shared/testing/infrastructure" => name == "png",
+        _ => false,
+    }
+}

@@ -1,10 +1,12 @@
 //! Cargo ownership follows physical paths. Names provide an additional check
 //! for version-only contracts and cannot override the physical destination.
 mod layout;
+mod owners;
 mod wire;
 
 use crate::registry::Registry;
 pub use layout::{Unit, enclosure, role};
+pub use owners::{Ownership, workspace_placement};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +27,7 @@ pub struct Dependency {
     pub kind: Kind,
     pub inherit: bool,
     pub cabi: bool,
+    pub cli: bool,
     /// Path as declared and its normalized, repository-relative destination.
     /// A missing destination with a declared path means outside the repository.
     pub path: Option<String>,

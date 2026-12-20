@@ -1,35 +1,7 @@
-use boundaries_infrastructure::{
-    inspect::{Snapshot, check, is_input},
-    registry::parse,
-};
-use std::collections::{BTreeMap, BTreeSet};
-
-fn inspect(files: &[(&str, &str)]) -> Vec<String> {
-    let rules = parse(
-        include_str!("../../../../../_cross_target/folder-structures/repo.toml"),
-        include_str!("../../../../../_cross_target/design-rules/organization/monorepo-layout.toml"),
-    )
-    .unwrap();
-    let sources = files
-        .iter()
-        .filter(|(p, _)| is_input(p))
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect::<BTreeMap<_, _>>();
-    let paths = files.iter().map(|(k, _)| k.to_string()).collect();
-    let empty = BTreeSet::new();
-    check(
-        &Snapshot {
-            root: "/repo",
-            paths: &paths,
-            missing: &empty,
-            reserved: &empty,
-            sources: &sources,
-            links: &BTreeMap::new(),
-        },
-        &rules,
-    )
-    .violations
-}
+#[path = "support/inspection.rs"]
+mod inspection;
+use boundaries_infrastructure::inspect::is_input;
+use inspection::inspect;
 
 const APPLICATION: &str = "backend/crates/orders/application/Cargo.toml";
 const ROOT: &str = "backend/Cargo.toml";
@@ -156,7 +128,7 @@ fn explicit_workspace_uses_its_own_aliases_and_cannot_cross_targets() {
 #[test]
 fn sanctioned_edges_are_exact_and_directional() {
     let control = ".hachi/product/overrides/rust-backend/design-rules/agent-split.toml";
-    let sanction = "[sanctioned_edges.lookup]\nfrom='orders-application'\nto='invoices-application'\nreason='Read a published invoice total'\nread_only=true";
+    let sanction = "[sanctioned_edges.lookup]\nfrom='orders-application'\nto='invoices-application'\nreason='Read a published invoice total'\nactive=true\nread_only=true";
     let dep = "[dependencies]\ninvoices-application = '1'";
     assert!(inspect(&[(APPLICATION, dep)])[0].contains("cross-module"));
     assert!(inspect(&[(control, sanction), (APPLICATION, dep)]).is_empty());
@@ -177,7 +149,10 @@ fn sanctioned_edges_are_exact_and_directional() {
     }
     assert!(
         inspect(&[
-            (control, &sanction.replace("true", "false")),
+            (
+                control,
+                &sanction.replace("read_only=true", "read_only=false")
+            ),
             (APPLICATION, dep)
         ])
         .iter()
@@ -242,4 +217,59 @@ fn contract_mode_applies_to_both_cargo_and_c_includes_and_malformed_modes_fail_c
         inspect(&[("backend/crates/shared/kernel/src/foo.rs", "")])[0]
             .contains("kernel belongs only")
     );
+}
+
+#[test]
+fn only_active_canonical_read_only_queries_can_grant_a_normal_edge() {
+    let dep = "[dependencies]\ninvoices-application='1'";
+    let build = dep.replace("dependencies", "build-dependencies");
+    let active = "[sanctioned_edges.lookup]\nfrom='orders-application'\nto='invoices-application'\nreason='Read total'\nread_only=true\nactive=true";
+    for cfg in [".hachi", ".code-generation-config"] {
+        let canonical =
+            format!("{cfg}/product/overrides/rust-backend/design-rules/agent-split.toml");
+        assert!(inspect(&[(&canonical, active), (APPLICATION, dep)]).is_empty());
+        let bound = format!("[metadata]\nbinds=['rust-backend']\n{active}");
+        let conditional = dep.replace("dependencies", "target.'cfg(unix)'.dependencies");
+        assert!(inspect(&[(&canonical, &bound), (APPLICATION, &conditional)]).is_empty());
+        for (path, row, source) in [
+            (
+                canonical.clone(),
+                bound.replace("rust-backend", "absent"),
+                dep,
+            ),
+            (
+                canonical.clone(),
+                format!("[metadata]\nactive=false\n{active}"),
+                dep,
+            ),
+            (
+                canonical.clone(),
+                active.replace("active=true", "active=false"),
+                dep,
+            ),
+            (
+                canonical.clone(),
+                active.replace("active=true", "active='true'"),
+                dep,
+            ),
+            (canonical.clone(), active.replace("active=true", ""), dep),
+            (canonical.clone(), active.into(), build.as_str()),
+            (
+                canonical.replace("design-rules", "archive/design-rules"),
+                active.into(),
+                dep,
+            ),
+            (
+                canonical.replace("design-rules", "unrelated"),
+                active.into(),
+                dep,
+            ),
+        ] {
+            let findings = inspect(&[(&path, &row), (APPLICATION, source)]);
+            assert!(
+                findings.iter().any(|s| s.contains("cross-module")),
+                "{path}: {row}: {findings:?}"
+            );
+        }
+    }
 }

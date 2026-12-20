@@ -5,7 +5,7 @@ use crate::{
     registry,
 };
 use boundaries_application::audit::Report;
-use boundaries_domain::registry::is_configuration;
+use boundaries_domain::registry::{ModulePolicy, is_configuration};
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::{Dir, EntryKind};
 use shared_repository_infrastructure::tracked::{Worktree, read_bytes};
@@ -93,12 +93,28 @@ fn required(dir: &Dir, path: &str) -> Result<String> {
 }
 
 pub fn run(root: &Path, stack: &Path) -> Result<Report> {
+    run_with_policy(root, stack, false)
+}
+
+/// Native descriptors must opt into the current module policy. A missing
+/// field is only legitimate for the script-era entry point.
+pub fn run_current(root: &Path, stack: &Path) -> Result<Report> {
+    run_with_policy(root, stack, true)
+}
+
+fn run_with_policy(root: &Path, stack: &Path, require_current: bool) -> Result<Report> {
     let stack = Dir::open(stack)?;
     let rules = registry::parse(
         &required(&stack, registry::REPO)?,
         &required(&stack, registry::LAYOUT)?,
     )
     .map_err(HachiError::InvalidManifest)?;
+    if require_current && rules.module_policy != ModulePolicy::DddV1 {
+        return Err(HachiError::InvalidManifest(format!(
+            "{}: native descriptors require dependency_flow.module_policy = \"ddd-v1\"",
+            registry::LAYOUT
+        )));
+    }
     let worktree = Worktree::open(root)?;
     let dir = Dir::open(root)?;
     let mut reserved = BTreeSet::new();

@@ -109,21 +109,23 @@ Shared DDD module order (lower never names higher; recorded in `sdk/crates/READM
 
 ## 3. Layer model
 
-`design-rules/_cross_cutting/layer-dependencies.toml` keeps the rust-backend key schema (`[dependency_flow]`, one table per layer with `can_import_from`, `cannot_import_from`, `allowed_external_crates`, `allowed_workspace_crates`, `[quick_check]`) and states:
+The current layer rules are in `rust-sdk/design-rules/_cross_cutting/layer-dependencies.toml`
+(S-65 and S-66). Earlier examples call the public FFI layer “bindings”. Its Cargo directory and
+crate suffix are `presentation`. It exposes application facades and DTOs. It cannot import
+domain or infrastructure crates directly. No SDK crate consumes `shared-api-presentation`.
 
-`allowed = "bindings → application → domain ← infrastructure"`; forbidden: domain → anything, application → infrastructure | bindings, infrastructure → bindings, bindings → infrastructure. The composition root may depend on every first-party crate. `allowed_workspace_crates` lists first-party crates of this workspace AND the four contracts crates (declared in `[workspace.dependencies]` as path dependencies; they are first-party code of this repo). The root package is the one exception: it declares none of the four contracts crates in its own `[dependencies]` and reaches them only through the re-exports of sdk crates (`_cross_target` §3.1; `cargo xtask check` greps `sdk/Cargo.toml`'s `[dependencies]`).
-
-| Layer | can_import_from | cannot_import_from | allowed_external_crates | allowed_workspace_crates |
+| Layer | Can import from | Cannot import from | Direct external dependencies | First-party dependencies |
 |---|---|---|---|---|
-| domain | — | application, infrastructure, bindings | `thiserror` | `shared-kernel`, `shared-api-domain`, `shared-{module}-domain` (in the shared order above); never an owner crate, never `shared-api-presentation` |
-| application | domain | infrastructure, bindings | `thiserror` | `{module}-domain`, `shared-kernel`, `shared-api-domain`, `shared-{module}-domain`, `shared-{module}-application`, non-I/O owners: `shared-serialization`, `shared-async`, `shared-id`, `shared-observability`, `shared-hash`. Never `shared-api-presentation` (a presentation artefact: application produces application DTOs, the gateway adapter maps them). **`policy-application` is the exception: no owner crate at all** (deterministic-policy rule) |
-| infrastructure | domain, application | bindings | `thiserror` | `{module}-domain`, `{module}-application`, `shared-kernel`, `shared-api-domain`, `shared-{module}-domain/-application/-infrastructure`, any owner; `shared-api-presentation` ONLY in `shared-gateway-infrastructure` (`_cross_target` §2.2) |
-| bindings | application, domain | infrastructure | `thiserror`, `uniffi` (named exception) | `{module}-application` (the `{Resource}Facade` trait, DTOs, commands), `{module}-domain`, `shared-kernel`, `shared-api-domain`, `shared-{module}-domain/-application` (read-only), `shared-common-bindings` (custom FFI types, shared records), `shared-async` (the runtime handle, `spawn_blocking`), `shared-observability`; never `shared-sqlite`, `shared-http`, `shared-websocket`, `shared-image`, `shared-codec`, `shared-api-presentation`. `shared-cabi-bindings` (the C ABI, no UniFFI) is the one bindings crate that may import EVERY `{module}-application` facade (it fronts the whole core through one handle, as the root does); it imports no infrastructure crate, no `uniffi` and no `libc` (`core::ffi` provides `c_void` and the C integer types) |
-| composition root | every first-party sdk crate | — | `thiserror`, `uniffi` (`setup_scaffolding!` in `src/lib.rs`; the `{Project}Core` object and the free version functions in `src/core.rs`) | every sdk crate; the four contracts crates only through the re-exports of sdk crates, never in its own `[dependencies]` (`_cross_target` §3.1) |
+| Domain | — | application, infrastructure, presentation | `thiserror` | `shared-kernel-domain`, `shared-api-domain` and shared domain ports |
+| Application | domain | infrastructure, presentation | `thiserror` | Own domain, shared domain ports and shared application bridges. The deterministic policy crate has no capability dependencies |
+| Infrastructure | domain, application | presentation | `thiserror` and each driven library in its shared infrastructure owner | Own domain and application, shared domain, application and infrastructure including `shared-serialization-infrastructure`. Only `shared-gateway-infrastructure` consumes `shared-api-infrastructure` |
+| Presentation | application | domain, infrastructure | `thiserror` and the named export grants below | Own application, `shared-api-application`, shared application bridges and `shared-common-presentation` |
+| Composition root | every first-party SDK layer | — | `thiserror`, `uniffi` | SDK crates. The six consumed contracts crates are reached through SDK re-exports |
 
-Named firewall exceptions (the `[thiserror_exception]` table of `external-dependency-wrapping.toml` becomes `[named_exceptions]` with two entries; its `scope` sentence is rewritten: "two named exceptions, thiserror and uniffi; any other derive that cannot be redirected is hand-implemented through its owner's facade"):
-1. `thiserror`: any crate, any layer (derive output names `::thiserror::`).
-2. `uniffi`: ONLY `crates/*/bindings/`, `crates/shared/common/bindings/` and the root package (`setup_scaffolding!("{project}_core")` in `src/lib.rs`; the `{Project}Core` object with its `#[uniffi::export]` impl and the free version functions in `src/core.rs`; `_cross_target` §5.2) (`shared-cabi-bindings` is a bindings crate without UniFFI: it never names `uniffi`). Reason: `#[uniffi::export]`, `#[derive(uniffi::Record | Enum | Object | Error)]`, `uniffi::custom_type!` and `uniffi::setup_scaffolding!()` expand to `::uniffi::` paths with no crate-path redirect, and the scaffolding macro must run in each exporting crate (it defines that crate's `UniFfiTag` and checksum symbols), so hand-implementing the traits behind an owner is impossible. Any `uniffi` mention in a domain, application or infrastructure crate is a violation.
+Only `shared-cabi-presentation` can import every feature's application facade and
+`shared-serialization-presentation` for C ABI records. It uses `core::ffi` and has no UniFFI dependency.
+Runtime `uniffi` is confined to `crates/*/presentation/`, `crates/shared/common/presentation/`
+and the SDK root package. Only `shared-wasm-presentation` may name `wasm-bindgen`.
 
 `xtask` is a workspace member that is a dependency of nothing; it names `cbindgen`, `uniffi` (feature `cli`), `toml` and `walkdir` directly and is excluded from the firewall scan roots (as `contracts/xtask` is in its workspace). The cargo-fuzz package `sdk/fuzz/` is excluded from the firewall in the same way (its own `[workspace]`, naming `libfuzzer-sys`, a dependency of nothing), and stays in the compliance scan roots as test code.
 

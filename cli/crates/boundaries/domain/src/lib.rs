@@ -3,6 +3,7 @@ pub mod abi;
 pub mod android;
 mod finding;
 pub mod mobile;
+pub mod modules;
 pub use finding::Finding;
 pub mod apple;
 pub mod cargo;

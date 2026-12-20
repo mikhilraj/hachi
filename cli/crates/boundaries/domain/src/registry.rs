@@ -4,8 +4,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModulePolicy {
+    Legacy,
+    DddV1,
+}
+
 #[derive(Debug)]
 pub struct Registry {
+    pub module_policy: ModulePolicy,
     pub roots: BTreeMap<String, String>,
     pub top_level: BTreeSet<String>,
     pub reserved: BTreeSet<String>,

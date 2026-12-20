@@ -1,7 +1,7 @@
 //! Decode both documents once per checkout. Invalid registries must not
 //! silently disable checks, especially when the Git index is empty.
 
-use boundaries_domain::registry::Registry;
+use boundaries_domain::registry::{ModulePolicy, Registry};
 use shared_serialization_infrastructure::toml::{Table, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,6 +55,18 @@ pub fn parse(repo: &str, layout: &str) -> Result<Registry, String> {
     let layout = layout
         .parse::<Table>()
         .map_err(|e| format!("{LAYOUT}: {e}"))?;
+    let module_policy = match layout
+        .get("dependency_flow")
+        .and_then(|v| v.get("module_policy"))
+    {
+        None => ModulePolicy::Legacy,
+        Some(v) if v.as_str() == Some("ddd-v1") => ModulePolicy::DddV1,
+        Some(_) => {
+            return Err(format!(
+                "{LAYOUT}: unsupported dependency_flow.module_policy (expected ddd-v1)"
+            ));
+        }
+    };
     let flow = layout
         .get("dependency_flow")
         .and_then(|n| n.get("edges"))
@@ -70,6 +82,7 @@ pub fn parse(repo: &str, layout: &str) -> Result<Registry, String> {
         })
         .collect::<Result<_, String>>()?;
     Ok(Registry {
+        module_policy,
         roots,
         top_level,
         reserved,

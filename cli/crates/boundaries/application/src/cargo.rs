@@ -3,7 +3,7 @@
 use boundaries_domain::{
     Finding,
     cargo::{self, Dependency, Edge, Kind, Manifest, Sanctions},
-    registry::Registry,
+    registry::{ModulePolicy, Registry},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -112,10 +112,15 @@ pub fn evaluate<'a>(
 ) -> Vec<(&'a str, Finding)> {
     let index = Index::build(manifests);
     let mut result = Vec::new();
+    let current = rules.module_policy == ModulePolicy::DddV1;
+    let mut owners = cargo::Ownership::default();
+    let none = Sanctions::new();
     for (&path, m) in manifests {
         let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
         let mut report = |line, message| result.push((path, Finding { line, message }));
-        if let Some(message) = cargo::enclosure(dir, m) {
+        if let Some(message) = cargo::enclosure(dir, m)
+            .or_else(|| current.then(|| cargo::workspace_placement(dir)).flatten())
+        {
             report(0, message);
         }
         if let Some(owner) = &m.workspace
@@ -136,7 +141,19 @@ pub fn evaluate<'a>(
                     report(dep.line, message);
                 }
             }
-            for message in edge.findings(sanctioned) {
+            let allowed = if current && dep.kind != Kind::Normal {
+                &none
+            } else {
+                sanctioned
+            };
+            let findings = edge.findings(allowed);
+            if current
+                && findings.is_empty()
+                && let Some(message) = owners.check(&edge, allowed)
+            {
+                report(dep.line, message);
+            }
+            for message in findings {
                 report(dep.line, message);
             }
         }

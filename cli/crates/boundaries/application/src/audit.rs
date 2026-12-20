@@ -3,8 +3,8 @@
 //! untracked and configuration files cannot add project dependencies.
 
 use boundaries_domain::{
-    Finding,
-    registry::{Registry, is_configuration},
+    Finding, modules,
+    registry::{ModulePolicy, Registry, is_configuration},
 };
 use std::collections::BTreeSet;
 
@@ -44,7 +44,13 @@ impl Report {
                     .violations
                     .push(format!("cannot read tracked file '{path}'"));
             }
-            if registry.owner(path).is_none() {
+            if let Some(target) = registry.owner(path) {
+                if registry.module_policy == ModulePolicy::DddV1
+                    && let Some(problem) = modules::placement(target, path)
+                {
+                    report.violations.push(format!("{path}: {problem}"));
+                }
+            } else {
                 report.violations.push(format!(
                     "tracked file '{path}' is under no registry row root (repo.toml [targets])"
                 ));

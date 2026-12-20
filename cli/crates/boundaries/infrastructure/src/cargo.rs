@@ -3,7 +3,11 @@
 mod manifest;
 mod sanctions;
 use crate::inspect::Snapshot;
-use boundaries_domain::{Finding, cargo::Sanctions, registry::Registry};
+use boundaries_domain::{
+    Finding,
+    cargo::Sanctions,
+    registry::{ModulePolicy, Registry},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn is_input(path: &str) -> bool {
@@ -41,7 +45,11 @@ pub fn check<'a>(
             continue;
         }
         if sanctions::is_input(path) {
-            if let Err(message) = sanctions::add(source, &mut sanctioned) {
+            let current = rules.module_policy == ModulePolicy::DddV1;
+            if current && !sanctions::canonical(path) {
+                continue;
+            }
+            if let Err(message) = sanctions::add(source, &mut sanctioned, current) {
                 findings.push((path.as_str(), Finding { line: 0, message }));
             }
             continue;

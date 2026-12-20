@@ -685,19 +685,23 @@ order.
 
 ### 3. Layer model
 
-Unchanged shape from `layer-dependencies.toml` (E1 and E14 applied); reproduced with `{project}`'s owners
-and the four `contracts/` path dependencies (`_cross_target` §3.1):
+The S-65 and S-66 rules in `rust-backend/design-rules/_cross_cutting/layer-dependencies.toml`
+govern current projects. They supersede the earlier E14 wire exception. For example, structured
+LLM validation uses `shared-api-infrastructure` inside `shared-llm-infrastructure`.
+Presentation accesses domain data through application DTOs.
 
-| Layer | can_import_from | cannot_import_from | allowed_external_crates | allowed_workspace_crates |
+| Layer | Can import from | Cannot import from | Direct external dependencies | First-party dependencies |
 |---|---|---|---|---|
-| domain | — | application, infrastructure, presentation | `thiserror` | `shared-kernel`, `shared-api-domain` (read-only vocabulary), `shared-{module}-domain` |
-| application | domain | infrastructure, presentation | `thiserror` | `{module}-domain`, `shared-kernel`, `shared-api-domain`, `shared-{module}-domain`, `shared-{module}-application`, `shared-serialization`, `shared-async`, `shared-id`, `shared-time`, `shared-observability`, `shared-regex`, `shared-crypto`; never `shared-api-presentation` |
-| infrastructure | domain, application | presentation | `thiserror` | `{module}-domain`, `{module}-application`, `shared-kernel`, `shared-api-domain`, `shared-{module}-{domain,application,infrastructure}`, every owner except `shared-web`; `shared-api-presentation` only in `crates/shared/llm/infrastructure` (`[named_exceptions]`, E14) |
-| presentation | application, domain | infrastructure | `thiserror` | `{module}-application`, `{module}-domain`, `shared-kernel`, `shared-api-domain`, `shared-{module}-{domain,application}` (read-only), `shared-{module}-presentation`, `shared-api-presentation` (the `shared-{module}-presentation` of module `api`), `shared-web`, `shared-serialization`, `shared-async`, `shared-id`, `shared-time`, `shared-observability`, `shared-crypto` |
-| composition root | every first-party crate | — | `thiserror` | all, the four contracts crates included |
+| Domain | — | application, infrastructure, presentation | `thiserror` | `shared-kernel-domain`, `shared-api-domain` and shared domain ports |
+| Application | domain | infrastructure, presentation | `thiserror` | Own domain, shared domain ports and shared application bridges including `shared-api-application` |
+| Infrastructure | domain, application | presentation | `thiserror` and each driven library in its shared infrastructure owner | Own domain and application, shared domain, application and infrastructure, including `shared-serialization-infrastructure`. Only `shared-llm-infrastructure` consumes `shared-api-infrastructure` among production crates |
+| Presentation | application | domain, infrastructure | `thiserror` and HTTP frameworks in `shared-web-presentation` | Own application, shared application and presentation crates including `shared-api-presentation` and `shared-serialization-presentation` |
+| Composition root | every first-party layer | — | `thiserror` | First-party crates for wiring |
 
-Cross-module application → application stays forbidden; `SANCTIONED_APPLICATION_EDGES` in
-`backend/xtask` starts empty. Modules meet through `crates/shared/*` contracts (pattern 2) and events.
+Business modules communicate through shared contracts and events. An active read-only query
+in the product's `agent-split.toml` can authorize one directed application dependency.
+The default set is empty.
+
 Three shared contracts are declared in the object-safe companion form that `async-patterns.toml
 [when_to_use] when_dyn_is_needed` already sanctions (`SessionVerifier`, `JobHandler`, `IdempotencyStore`; D23); every
 other port is RPITIT.

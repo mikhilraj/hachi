@@ -110,7 +110,7 @@ impl<'a> Unit<'a> {
             "shell-domain" | "shared-platform-domain" | "shared-logging-domain"
         )
     }
-    fn id(self) -> String {
+    pub(super) fn id(self) -> String {
         format!(
             "{}-{}",
             normalized(self.owner).replace('/', "-"),

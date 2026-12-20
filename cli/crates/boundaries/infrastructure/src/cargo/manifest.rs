@@ -66,6 +66,7 @@ impl Reader<'_> {
                 kind,
                 inherit: false,
                 cabi: false,
+                cli: false,
                 path: None,
                 destination: None,
             };
@@ -78,10 +79,13 @@ impl Reader<'_> {
                     dep.path = Some(raw);
                 }
                 dep.inherit = t.get("workspace").and_then(Item::as_bool) == Some(true);
-                dep.cabi = t
-                    .get("features")
-                    .and_then(Item::as_array)
-                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("cabi")));
+                let feature = |name| {
+                    t.get("features")
+                        .and_then(Item::as_array)
+                        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)))
+                };
+                dep.cabi = feature("cabi");
+                dep.cli = feature("cli");
             } else if value.as_str().is_none() {
                 return Err(self.error(value));
             }
@@ -158,6 +162,21 @@ pub(super) fn read(
     }
     if let Some(table) = top.get("replace") {
         r.section(table, Kind::Replace)?;
+    }
+    // Cargo also enables dependency features via a package's [features].
+    if let Some(features) = item(top, "features") {
+        let requests = features
+            .iter()
+            .filter_map(|(_, value)| value.as_array())
+            .flat_map(|array| array.iter())
+            .filter_map(|entry| entry.as_str()?.strip_suffix("/cli"))
+            .map(|name| name.trim_end_matches('?'))
+            .collect::<std::collections::BTreeSet<_>>();
+        for dep in &mut r.out.dependencies {
+            if dep.kind != Kind::Workspace && requests.contains(dep.key.as_str()) {
+                dep.cli = true;
+            }
+        }
     }
     Ok(r.out)
 }
