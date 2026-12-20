@@ -481,6 +481,16 @@ contracts and cannot import sibling contract sources by path. Before generating
 release files, [sync and commit the neutral lock](README.md#contract-ownership).
 The exported verifier reads that lock in a fresh checkout.
 
+Android has two ways to see public SDK types. A feature can import a
+kernel type via `:sdk:runtime` without declaring a direct kernel dependency.
+On `ddd-v1`, Hachi checks the Gradle owner and the Kotlin import separately.
+
+| Direct SDK dependency | Phone owners | Wear owners |
+|---|---|---|
+| `:sdk:runtime` | App, features, core UI and core testing | App, features, core UI and core testing |
+| `:sdk:kernel` | Core common | Core common, core data and tile |
+| Feature API or shared common API | None. Use the runtime's exports. | None. Use the runtime's exports. |
+
 Mobile test support has explicit owners. Phone tests use `:core:testing`.
 Wear app and feature tests can declare Android SDK fakes in their approved
 test configurations. Only the Wear app can use them for instrumented tests.

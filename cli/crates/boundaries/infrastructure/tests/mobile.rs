@@ -12,6 +12,98 @@ fn current_only(path: &str, text: &str, evidence: &str) {
 }
 
 #[test]
+fn host_gradle_declarations_are_narrower_than_reexported_kotlin_types() {
+    let settings =
+        r#"include(":sdk:kernel", ":sdk:runtime", ":sdk:books:api", ":sdk:shared:common:api")"#;
+    let runtime = r#"dependencies {
+        api(project(":sdk:kernel"))
+        api(project(":sdk:books:api"))
+        api(project(":sdk:shared:common:api"))
+    }"#;
+    let manifest = "android/sdk/runtime/build.gradle.kts";
+    for owner in [
+        "app",
+        "feature/books",
+        "core/testing",
+        "core/ui",
+        "wear/app",
+        "wear/feature/books",
+        "wear/core/ui",
+        "wear/core/testing",
+    ] {
+        let path = format!("android/{owner}/build.gradle.kts");
+        let source = format!("android/{owner}/src/main/kotlin/Reader.kt");
+        let imports = format!(
+            "package demo.{}\nimport demo.sdk.kernel.Id\nimport demo.sdk.books.api.Book\nimport demo.sdk.shared.common.api.Error",
+            owner.replace('/', ".")
+        );
+        let files = |script| {
+            [
+                ("android/settings.gradle.kts", settings),
+                (manifest, runtime),
+                (path.as_str(), script),
+                (source.as_str(), imports.as_str()),
+            ]
+        };
+        assert_eq!(
+            inspect(&files("implementation(projects.sdk.runtime)")),
+            Vec::<String>::new(),
+            "{owner}"
+        );
+        for (dep, script) in [
+            (":sdk:kernel", "api(projects.sdk.kernel)"),
+            (
+                ":sdk:books:api",
+                r#"implementation(project(":sdk:books:api"))"#,
+            ),
+            (
+                ":sdk:shared:common:api",
+                "implementation(projects.sdk.shared.common.api)",
+            ),
+        ] {
+            let cases = files(script);
+            let issues = inspect(&cases);
+            assert_eq!(issues.len(), 1, "{owner} {dep}: {issues:?}");
+            assert!(
+                issues[0].starts_with(&path) && issues[0].contains(dep),
+                "{issues:?}"
+            );
+            if !owner.starts_with("wear/") || dep == ":sdk:kernel" {
+                assert!(
+                    inspect_with_policy(&cases, false).is_empty(),
+                    "{owner} {dep}"
+                );
+            }
+        }
+    }
+    for owner in [
+        "core/common",
+        "wear/core/common",
+        "wear/core/data",
+        "wear/tile",
+    ] {
+        let path = format!("android/{owner}/build.gradle.kts");
+        let script = if owner == "wear/tile" {
+            "implementation(projects.sdk.kernel)"
+        } else {
+            "api(projects.sdk.kernel)"
+        };
+        let files = [(manifest, runtime), (path.as_str(), script)];
+        assert_eq!(inspect(&files), Vec::<String>::new(), "{owner}");
+        let issues = inspect(&[(&path, "implementation(projects.sdk.runtime)")]);
+        assert_eq!(issues.len(), 1, "{owner} {issues:?}");
+    }
+    for owner in ["core/unknown", "wear/feature/books/nested"] {
+        let path = format!("android/{owner}/build.gradle.kts");
+        current_only(
+            &path,
+            "implementation(projects.sdk.runtime)",
+            ":sdk:runtime",
+        );
+    }
+}
+
+#[test]
 fn kotlin_production_roots_and_sdk_package_aliases() {
     let source =
         |pkg: &str, import: &str| format!("package com.demo.{pkg}\nimport com.demo.{import}\n");

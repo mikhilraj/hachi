@@ -107,7 +107,7 @@ fn historical_pin_replays_the_original_owners_and_test_exceptions() {
     matrix::layers(&check, false);
     for (cases, ids) in [
         (read(SELF_TESTS, 745), &[98, 169, 176, 177, 239][..]),
-        (read(REPOSITORIES, 88), &[38, 39][..]),
+        (read(REPOSITORIES, 88), &[22, 38, 39][..]),
     ] {
         for id in ids {
             let case = cases.iter().find(|case| case.id == *id).unwrap();
@@ -116,6 +116,47 @@ fn historical_pin_replays_the_original_owners_and_test_exceptions() {
             assert_eq!(findings, case.findings, "historical case {id}");
         }
     }
+}
+
+// These successful parser fixtures exercise runtime exports through a
+// direct app dependency. Keep the original export check on the older pin.
+// The current app must select the runtime even when the type is public.
+fn app_reexport_cases(cases: &mut [Case], ids: &[usize], expected: usize) {
+    const APP: &str = "android/app/build.gradle.kts";
+    let legacy = policy_reader(false);
+    let current = reader();
+    let mut edges = 0;
+    for id in ids {
+        let case = cases.iter_mut().find(|c| c.id == *id).unwrap();
+        assert!(case.findings.is_empty() && case.contains.is_none());
+        let mut legal = case.files.clone();
+        if case.needs_git() {
+            // The original settings fixture includes non-UTF-8 bytes. The
+            // full current replay below also checks the raw Git input.
+            let repo = Repo::new(case);
+            let settings = "android/settings.gradle.kts";
+            let raw = fs::read(repo.0.join(settings)).unwrap();
+            legal.insert(settings.into(), String::from_utf8_lossy(&raw).into_owned());
+        }
+        assert!(legacy(&legal).is_empty(), "historical case {id}");
+        for (i, line) in case.files[APP].lines().enumerate() {
+            let Some(dep) = line
+                .split('"')
+                .find(|s| *s == ":sdk:kernel" || s.ends_with(":api"))
+            else {
+                continue;
+            };
+            case.findings.push(format!(
+                "{APP}:{}: :app may declare only :sdk:runtime directly, not {dep}",
+                i + 1
+            ));
+            legal.insert(APP.into(), legal[APP].replace(dep, ":sdk:runtime"));
+            edges += 1;
+        }
+        assert!(!case.findings.is_empty(), "missing direct edge in {id}");
+        assert!(current(&legal).is_empty(), "runtime case {id}");
+    }
+    assert_eq!(edges, expected);
 }
 
 // The parser corpus used direct SDK fakes in successful client tests. Replay
@@ -176,6 +217,14 @@ fn client_fake_cases(cases: &mut [Case], expected: usize) {
 #[test]
 fn self_test_repositories() {
     let mut cases = read(SELF_TESTS, 745);
+    app_reexport_cases(
+        &mut cases,
+        &[
+            104, 118, 123, 129, 130, 132, 134, 139, 140, 141, 144, 146, 148, 150, 151, 154, 155,
+            167,
+        ],
+        23,
+    );
     client_fake_cases(&mut cases, 31);
     for (id, finding) in [
         (
@@ -223,6 +272,12 @@ fn shared_lexer_and_additional_expressions() {
 fn repository_boundaries() {
     matrix::layers(reader(), true);
     let mut cases = read(REPOSITORIES, 88);
+    app_reexport_cases(&mut cases, &[17], 1);
+    // The first three dependencies are still private. The fourth is
+    // re-exported, but only the runtime may declare it for the phone app.
+    cases.iter_mut().find(|c| c.id == 22).unwrap().findings.push(
+        "android/app/build.gradle.kts:4: :app may declare only :sdk:runtime directly, not :sdk:device:api".into(),
+    );
     // These fixtures place a generic shared clock in every workspace. The two
     // fixed-owner workspaces reject it independently of the deep-shared checks.
     for id in [38, 39] {

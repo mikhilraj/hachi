@@ -40,6 +40,17 @@ fn android_owner(project: &str) -> Option<(bool, Android)> {
     Some((wear, role))
 }
 
+/// First-party SDK declaration for each host role, excluding test fakes.
+/// The runtime also makes kernel types and the public APIs visible.
+pub(super) fn android_host_sdk(project: &str) -> Option<&'static str> {
+    use Android::*;
+    match android_owner(project)?.1 {
+        App | Feature | Ui | Testing => Some(":sdk:runtime"),
+        Common | Data | Tile => Some(":sdk:kernel"),
+        Design | Preferences | Graphics => None,
+    }
+}
+
 /// Only Wear's Android plugins install the lint checks. Common and the
 /// detector itself use the JVM plugin.
 pub(super) fn wear_lint_consumer(project: &str) -> bool {

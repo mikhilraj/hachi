@@ -3,7 +3,10 @@ pub mod config;
 pub mod libraries;
 mod sdk;
 
-use crate::{mobile::android_violation, registry::ModulePolicy};
+use crate::{
+    mobile::{android_host_sdk, android_violation},
+    registry::ModulePolicy,
+};
 use std::collections::BTreeSet;
 
 pub fn target(project: &str) -> Option<&'static str> {
@@ -183,6 +186,15 @@ pub fn violations_with_policy(
         {
             Some(format!("{to} is not a public sdk project"))
         }
+        _ if current && to.starts_with(":sdk:") && matches!(source, "kotlin-app" | "wear-app") => {
+            match android_host_sdk(from) {
+                Some(owner) if owner == to => None,
+                Some(owner) => Some(format!(
+                    "{from} may declare only {owner} directly, not {to}"
+                )),
+                None => Some(format!("{from} may not declare SDK project {to}")),
+            }
+        }
         _ => android_violation(from, to, test).map(|msg| format!("{from} -> {to}: {msg}")),
     };
     errors.extend(extra);
@@ -259,10 +271,12 @@ pub fn source_problem(
     if project == to || to.starts_with(":sdk:") && !sdk::valid(&to) {
         return None;
     }
-    // Runtime re-exports the public API types. Importing one is not evidence
-    // of a direct Gradle dependency on the feature's API project.
+    // Importing a re-exported public type does not imply a direct project
+    // dependency. Kernel-only roles still resolve kernel imports directly.
     let dep = if !project.starts_with(":sdk:")
-        && (sdk::feature_api(&to) || to == ":sdk:shared:common:api")
+        && (sdk::feature_api(&to)
+            || to == ":sdk:shared:common:api"
+            || to == ":sdk:kernel" && android_host_sdk(project) == Some(":sdk:runtime"))
     {
         ":sdk:runtime"
     } else {

@@ -65,6 +65,10 @@ finding as `file:line`, grouped by module and by rule.
 
 ---
 
+Check direct Gradle declarations separately from Kotlin imports. The app,
+features, core UI and core testing import public kernel and API types through
+`:sdk:runtime`. Only core common, core data and tile declare `:sdk:kernel`.
+
 Check the build tools separately. Only Wear Android modules consume `:wear:lint`
 through `lintChecks`. The lint project declares no project dependencies and uses
 `compileOnly` for the lint API. Check both JVM projects, `:wear:lint` and
