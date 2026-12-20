@@ -39,6 +39,111 @@ fn is_reserved_config(path: &str) -> bool {
     crate::pin::strip_config_prefix(path).is_some()
 }
 
+// Return repository-root suggestions. Only fixed workspace names are shell
+// fragments here, never a command read from project or stack metadata.
+fn review_checks(target: &str) -> Option<(&str, &'static [&'static str])> {
+    const CARGO: &[&str] = &[
+        "cargo fmt --check",
+        "cargo clippy --all-targets -- -D warnings",
+        "cargo test --workspace",
+    ];
+    // Xcode test plans depend on generated project names. Only the SDK
+    // can use swift test without selecting an app workspace and scheme.
+    const APP_CHECKS: &str = "./scripts/check-manifests.sh && ./scripts/check-boundaries.sh";
+    Some(match target {
+        "rust-backend" => ("backend", CARGO),
+        "rust-sdk" => ("sdk", CARGO),
+        "desktop" => ("desktop", CARGO),
+        "graphics" => (
+            "graphics",
+            &[
+                "cargo fmt --all --check",
+                "cargo clippy --workspace --exclude android-presentation --exclude android-cdylib --exclude webgpu-infrastructure --exclude webgpu-presentation --exclude webgpu-cdylib --all-targets -- -D warnings",
+                "cargo test --workspace --exclude android-presentation --exclude android-cdylib --exclude webgpu-infrastructure --exclude webgpu-presentation --exclude webgpu-cdylib",
+            ],
+        ),
+        "rust-runtime" => ("runtime", super::target_checks(target)),
+        "wasm-runtime" => ("wasm", super::target_checks(target)),
+        "typescript-sdk" => ("ts-sdk", super::target_checks(target)),
+        "python-worker" => (
+            "workers",
+            &["ruff check . && ruff format --check .", "python3 -m pytest"],
+        ),
+        "browser-extension" => (
+            "web/extensions/browser-extension",
+            &["pnpm run typecheck", "pnpm test"],
+        ),
+        "react-web" => (
+            "web",
+            &[
+                "pnpm -r run typecheck && pnpm exec eslint .",
+                "pnpm -r run test",
+            ],
+        ),
+        "kotlin-app" | "kotlin-sdk" | "wear-app" => {
+            ("android", &["./gradlew lint ktlintCheck test"])
+        }
+        "swift-sdk" => (
+            "ios/swift-sdk",
+            &[
+                "xcrun swift-format lint --strict --recursive Sources Tests Fixture Package.swift && python3 Scripts/check_boundaries.py",
+                "swift test",
+            ],
+        ),
+        "swift-app" => (
+            "ios/swift-app",
+            &[
+                "xcrun swift-format lint --strict --recursive Sources Tests App Extensions UITests Package.swift",
+                APP_CHECKS,
+            ],
+        ),
+        "macos-app" => (
+            "macos/macos-app",
+            &[
+                "xcrun swift-format lint --strict --recursive App Sources Tests UITests Package.swift",
+                APP_CHECKS,
+                "./scripts/check-entitlements.sh",
+            ],
+        ),
+        "watchos-app" => (
+            "ios/watchos-app",
+            &[
+                "xcrun swift-format lint --strict --recursive App Sources Tests Widgets Package.swift",
+                APP_CHECKS,
+            ],
+        ),
+        "c-lib" => (
+            "c",
+            &[
+                "cmake -S . -B build && cmake --build build --target check-format",
+                "cmake -S . -B build && cmake --build build --config Release && ctest --test-dir build -C Release --output-on-failure",
+            ],
+        ),
+        "cpp-backend" | "cpp-sdk" | "cpp-runtime" | "c-backend" | "c-sdk" | "c-runtime" => (
+            target,
+            &[
+                "cmake --preset lint && cmake --build --preset lint",
+                "cmake --preset test && cmake --build --preset test && ctest --preset test --output-on-failure",
+            ],
+        ),
+        "goose-backend" | "goose-runtime" => (
+            target,
+            &[
+                "goose format --check . && goose check main.goose",
+                "goose build main.goose && goose run tests/all_tests.goose",
+            ],
+        ),
+        "goose-sdk" => (
+            target,
+            &[
+                "goose format --check . && goose check sdk.goose",
+                "goose build --shared --header api/generated_sdk.h sdk.goose && goose run tests/all_tests.goose",
+            ],
+        ),
+        _ => return None,
+    })
+}
+
 fn is_resource_path(path: &str) -> bool {
     let mut parts = path.rsplit('/');
     let file = parts.next().unwrap_or_default();
@@ -622,36 +727,15 @@ impl<'a> Review<'a> {
         let mut seen = BTreeSet::new();
         for &target in &self.selection.targets {
             out.push("affected_targets", json!(target));
-            let commands: &[&str] = match target {
-                "rust-sdk" | "rust-backend" | "desktop" | "graphics" => &[
-                    "cargo fmt --check",
-                    "cargo clippy --all-targets -- -D warnings",
-                    "cargo test --workspace",
-                ],
-                "rust-runtime" | "wasm-runtime" | "typescript-sdk" => super::target_checks(target),
-                "python-worker" => &["ruff format --check .", "ruff check .", "pytest"],
-                "react-web" | "browser-extension" => &["pnpm lint", "pnpm test"],
-                "kotlin-app" | "kotlin-sdk" | "wear-app" => &["./gradlew lint test"],
-                "swift-sdk" | "swift-app" | "macos-app" | "watchos-app" => {
-                    &["swiftlint", "swift test"]
-                }
-                "c-lib" | "cpp-backend" | "cpp-sdk" | "cpp-runtime" | "c-backend" | "c-sdk"
-                | "c-runtime" => &["cmake --build build", "ctest --test-dir build"],
-                "goose-backend" | "goose-runtime" => &[
-                    "goose format --check .",
-                    "goose check main.goose",
-                    "goose build main.goose",
-                ],
-                "goose-sdk" => &[
-                    "goose format --check .",
-                    "goose check sdk.goose",
-                    "goose build --shared --header api/generated_sdk.h sdk.goose",
-                ],
-                _ => &[],
+            let Some((dir, commands)) = review_checks(target) else {
+                continue;
             };
             for command in commands {
-                if seen.insert(command) {
-                    out.push("recommended_commands", json!(command));
+                if seen.insert((dir, command)) {
+                    out.push(
+                        "recommended_commands",
+                        json!(format!("cd {dir} && {command}")),
+                    );
                 }
             }
         }

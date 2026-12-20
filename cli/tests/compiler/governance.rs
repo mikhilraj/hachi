@@ -2112,9 +2112,12 @@ fn diff_reuses_source_layout_findings_and_recommends_workspace_checks_once() {
     assert_eq!(
         diff["recommended_commands"],
         json!([
-            "cargo fmt --check",
-            "cargo clippy --all-targets -- -D warnings",
-            "cargo test --workspace"
+            "cd backend && cargo fmt --check",
+            "cd backend && cargo clippy --all-targets -- -D warnings",
+            "cd backend && cargo test --workspace",
+            "cd sdk && cargo fmt --check",
+            "cd sdk && cargo clippy --all-targets -- -D warnings",
+            "cd sdk && cargo test --workspace"
         ])
     );
     review_revision(root, Some("HEAD"));
@@ -2122,6 +2125,129 @@ fn diff_reuses_source_layout_findings_and_recommends_workspace_checks_once() {
     let diff = call(&mut s, root, "hachi_review_diff", json!({}));
     assert!(!has(&diff, "undeclared_file"));
     s.finish();
+}
+
+#[test]
+fn diff_keeps_native_recipes_separate_and_deduplicates_shared_android_builds() {
+    let tmp = TempDir::new("review-workspaces");
+    let root = tmp.path();
+    write_legacy_app(root, &[]);
+    let app = root.join(".code-generation-config");
+    let registry = "_cross_target/folder-structures/repo.toml";
+    let source = fs::read_to_string(real_stack_root().join(registry)).unwrap();
+    write_file(&app.join("stack").join(registry), &source);
+    let data = source.parse::<toml::Value>().unwrap();
+    let recipes = &data["justfile_recipes"]["fan_out"];
+    let native = [
+        "cpp-backend",
+        "cpp-sdk",
+        "cpp-runtime",
+        "c-backend",
+        "c-sdk",
+        "c-runtime",
+        "goose-backend",
+        "goose-sdk",
+        "goose-runtime",
+    ];
+    let workspaces = [
+        ("swift-sdk", "ios/swift-sdk", "Sources/Item.swift"),
+        ("swift-app", "ios/swift-app", "App/Item.swift"),
+        ("watchos-app", "ios/watchos-app", "App/Item.swift"),
+        ("macos-app", "macos/macos-app", "App/Item.swift"),
+        ("graphics", "graphics", "crates/pixel/src/lib.rs"),
+        ("python-worker", "workers", "catalog_worker/src/item.py"),
+        (
+            "browser-extension",
+            "web/extensions/browser-extension",
+            "src/item.ts",
+        ),
+    ];
+    let mut active = native.to_vec();
+    active.extend(workspaces.map(|(target, _, _)| target));
+    active.extend(["_cross_target", "kotlin-app", "kotlin-sdk"]);
+    write_file(
+        &app.join("product/product.toml"),
+        &format!("[targets]\nactive={}\n", json!(active)),
+    );
+    init_review_repo(root);
+    review_revision(root, None);
+    for target in native {
+        let ext = target.split_once('-').unwrap().0;
+        write_file(
+            &root.join(format!("{target}/modules/books/domain/item.{ext}")),
+            "",
+        );
+    }
+    for (_, dir, path) in workspaces {
+        write_file(&root.join(dir).join(path), "");
+    }
+    for path in [
+        "android/feature/catalog/Item.kt",
+        "android/sdk/catalog/Item.kt",
+    ] {
+        write_file(&root.join(path), "class Item");
+    }
+    let mut session = McpSession::spawn(|_| {});
+    let diff = call(
+        &mut session,
+        root,
+        "hachi_review_diff",
+        json!({"include_untracked":true,"max_bytes":65536}),
+    );
+    let commands = diff["recommended_commands"].as_array().unwrap();
+    for target in native {
+        for role in ["lint", "test"] {
+            let expected = &recipes[target.replace('-', "_")][role];
+            assert!(
+                expected.is_str() && commands.contains(&json!(expected)),
+                "{target} {role}: {commands:?}"
+            );
+        }
+    }
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| c.as_str().unwrap().starts_with("cd android && "))
+            .count(),
+        1
+    );
+    for (_, dir, _) in workspaces {
+        let prefix = format!("cd {dir} && ");
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.as_str().unwrap().starts_with(&prefix)),
+            "{dir}: {commands:?}"
+        );
+    }
+    assert!(commands.contains(&json!("cd ios/swift-sdk && swift test")));
+    for (dir, check) in [
+        ("ios/swift-app", "Extensions UITests"),
+        ("macos/macos-app", "UITests"),
+        ("macos/macos-app", "./scripts/check-entitlements.sh"),
+        ("ios/watchos-app", "Widgets"),
+    ] {
+        let prefix = format!("cd {dir} && ");
+        assert!(
+            commands
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|c| { c.starts_with(&prefix) && c.contains(check) }),
+            "{dir} lacks {check}: {commands:?}"
+        );
+    }
+    for command in commands {
+        let command = command.as_str().unwrap();
+        assert!(!command.contains("xtask"), "{command}");
+        if command.ends_with("swift test") {
+            assert!(command.starts_with("cd ios/swift-sdk && "));
+        }
+        if command.starts_with("cd graphics && cargo test") {
+            assert!(command.contains("--exclude android-cdylib"));
+            assert!(command.contains("--exclude webgpu-cdylib"));
+        }
+    }
+    session.finish();
 }
 
 #[test]
