@@ -299,7 +299,7 @@ All four revisions support read-only JSON resources. Call a graph tool, then use
 | `hachi://snapshot/{snapshot_id}/target/{target}` | Modules, applicable rules and templates in `_cross_target` precedence order, compliance count and declared contracts |
 | `hachi://snapshot/{snapshot_id}/contract/{contract}` | Contract ID, path, producers, consumers and binding provenance |
 
-The session keeps the eight most recently used distinct graph snapshots in memory. Resource reads use the saved graph even if files change. Run a graph tool again to load the current files. Identical graphs share a content-based ID, and the summary shows the most recently loaded repository.
+A session watches up to two repository and stack pairs and revalidates each graph before reuse. It also keeps the eight most recently used distinct graph snapshots available as resources. Resource reads use the saved graph even if files change. Run a graph tool again to load the current files. Identical graphs share a content-based ID, and the summary shows the most recently loaded repository.
 
 For large inventories, pass `nextCursor` back as `cursor` to get the next page. Use the listed URIs directly. Duplicate, oversized or unsafe contract IDs can have short aliases such as `~1`. The contract resource includes the original ID and path.
 

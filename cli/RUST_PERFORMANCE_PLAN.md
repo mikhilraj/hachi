@@ -134,6 +134,52 @@ Twenty alternating pairs used one offline consumer with a cached `5fc8eb3e` stac
 
 The slowest requests varied. MCP startup p95 rose from 6.07 to 8.64 ms. Even a cached task pack pays the pinned tree check. A separate 20-pair test of `ee4f821a` cancelled 25 ms after observing the lease and polled for release every 0.25 ms. Median time from cancellation to release fell from 351.49 to 0.435 ms, with p95 falling from 411.60 to 0.449 ms. This measures when another request can acquire the lease.
 
+### Two projects in one MCP session
+
+A single live watch made alternating projects rebuild their graphs on every switch.
+A session now keeps up to two live repository and stack pairs, including builds in
+progress. Calls for the same key wait for one validation. An independent key can
+proceed. At capacity a new key replaces the least recently used idle pair or waits
+if both are busy. Waiters check cancellation at least once per 10 ms timeout.
+A failed rebuild discards its old watch. The eight immutable resource snapshots
+have separate storage. Each pinned request still obtains and releases its own
+lease and verifies the stack.
+
+Eight alternating pairs compared this change with `70b3e8e8` on the same Mac
+using Rust 1.97.1 release builds, an offline pin of that revision and two copies
+of the same consumer. Each run used a fresh MCP process. The 4 KiB Rust backend
+task packs matched across runs after excluding the cache-hit flag and the two
+size counters. Each reply's actual size and estimated token count were checked
+separately. Times include pin validation and transport. They exclude startup.
+
+| Task pack requests | One live project, median | Two live projects, median |
+|---|---:|---:|
+| One warm request before loading a second project | 202 ms | 209 ms |
+| Four switches A, B, A, B after warming both | 2,465 ms | 765 ms |
+| Concurrent first requests for A and B, first reply | 726 ms | 934 ms |
+| Concurrent first requests for A and B, both replies | 1,138 ms | 934 ms |
+| Same concurrent pair repeated, both replies | 1,142 ms | 386 ms |
+
+All eight switching comparisons improved, as did all eight simultaneous repeat
+comparisons. The first reply on two cold projects took longer. Concurrent
+compilation competes for CPU and file handles. On macOS the median descriptor
+count after the switching workload rose from 2,889 to 3,894 with a soft limit
+of 4,096. The watcher falls back to metadata checks as it approaches the limit.
+At a limit of 1,024, five further pairs took 2,344 → 761 ms for the switches
+with 822 → 825 descriptors open afterward. Peak counts may be higher.
+
+A separate check changed the active targets in B without changing the file size.
+A remained a hit throughout. B rejected the removed target and rebuilt on both
+the edit and its reversal. In three fresh sessions with four requests, each
+repository built once and served its other request from the current graph.
+
+Eight additional pairs compared sending eight identical project-context requests
+together with sending two waves of four. The waves finished sooner in all eight
+pairs, with a median of 791 ms versus 870 ms. All responses matched. This
+measures contention during pin verification on this machine. It leaves the
+server limit at eight concurrent requests so callers can choose a smaller batch
+for their own workload.
+
 ## Scoped MCP search
 
 Full Unicode case folding now uses the standard ASCII lowercase operation for ASCII text and for ASCII characters inside mixed text. A direct comparison covered every Unicode scalar individually and all of them concatenated. The change leaves the graph, ranking and cache keys unchanged.

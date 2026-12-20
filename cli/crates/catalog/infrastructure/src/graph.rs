@@ -8,7 +8,7 @@ use shared_graph_infrastructure::{self as directed, DiGraph, EdgeRef, NodeIndex}
 use shared_platform_infrastructure::proc::check_cancelled;
 use shared_serialization_infrastructure::{serde_json, toml};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 #[path = "graph/bindings.rs"]
 mod bindings;
@@ -70,7 +70,8 @@ pub fn expand_sections(
 
 #[derive(Debug, Default)]
 pub struct GraphCache {
-    cached: Mutex<Option<Cached>>,
+    live: Mutex<Live>,
+    free: Condvar,
     // Resource reads never wait for filesystem validation or a new compilation.
     snapshots: Mutex<VecDeque<Arc<ArchGraph>>>,
 }
@@ -92,15 +93,87 @@ pub fn guidance_root(repo: &Path, allow_example: bool) -> Result<PathBuf> {
     Ok(root)
 }
 
+// Never retain a ResolvedStack here. Its shared pin lease belongs to the request.
+type ProjectKey = (PathBuf, PathBuf);
+const MAX_LIVE_PROJECTS: usize = 2;
+
 #[derive(Debug)]
 struct Cached {
-    repo: PathBuf,
-    stack: PathBuf,
+    key: ProjectKey,
     graph: Arc<ArchGraph>,
     watch: Watch,
 }
 
+#[derive(Debug, Default)]
+struct Live {
+    // A key is either ready (least recently used first) or active. Both count
+    // toward the limit, including while a new watch is being built.
+    ready: VecDeque<Cached>,
+    active: Vec<ProjectKey>,
+    #[cfg(test)]
+    on_wait: Option<std::sync::mpsc::Sender<()>>,
+}
+
+// Own the watch during validation and compilation, without holding the mutex.
+// Errors and cancellation must also release the key and wake other requests.
+struct Reservation<'a> {
+    owner: &'a GraphCache,
+    key: ProjectKey,
+    entry: Option<Cached>,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut live = self.owner.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.active.retain(|k| *k != self.key);
+        if let Some(entry) = self.entry.take() {
+            live.ready.push_back(entry);
+        }
+        drop(live);
+        self.owner.free.notify_all();
+    }
+}
+
 impl GraphCache {
+    fn reserve(&self, resolved: &ResolvedStack) -> Result<Reservation<'_>> {
+        let key = (resolved.repo_root.clone(), resolved.stack_root.clone());
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        while live.active.len() >= MAX_LIVE_PROJECTS || live.active.contains(&key) {
+            check_cancelled()?;
+            #[cfg(test)]
+            if let Some(tx) = live.on_wait.take() {
+                let _ = tx.send(());
+            }
+            // A cancellation sets a request-local flag without notifying this condvar.
+            live = self
+                .free
+                .wait_timeout(live, std::time::Duration::from_millis(10))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        check_cancelled()?;
+        let entry = live
+            .ready
+            .iter()
+            .position(|e| e.key == key)
+            .and_then(|i| live.ready.remove(i));
+        let retired = if live.ready.len() + live.active.len() >= MAX_LIVE_PROJECTS {
+            live.ready.pop_front()
+        } else {
+            None
+        };
+        live.active.push(key.clone());
+        let slot = Reservation {
+            owner: self,
+            key,
+            entry,
+        };
+        drop(live);
+        // Closing a watch can release thousands of descriptors.
+        drop(retired);
+        Ok(slot)
+    }
+
     pub fn pack(&self, repo_dir: &Path, filter: &TaskPackFilter<'_>) -> Result<String> {
         check_cancelled()?;
         filter.validate()?;
@@ -170,38 +243,42 @@ impl GraphCache {
     }
 
     fn load(&self, resolved: &ResolvedStack) -> Result<(Arc<ArchGraph>, bool)> {
-        let repo = &resolved.repo_root;
-        // One bounded slot shared by all the session's worker snapshots. Never
-        // retain the pin's shared lease while the session is idle.
-        let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.reserve(resolved)?;
         check_cancelled()?;
-        let (graph, hit) = if let Some(entry) = cached.as_ref()
-            && entry.repo == *repo
-            && entry.stack == resolved.stack_root
+        let (graph, hit) = if let Some(entry) = &slot.entry
             && entry.watch.current(resolved)?
         {
             (entry.graph.clone(), true)
         } else {
-            *cached = None;
+            // A watched change may have consumed a notification. Never put a
+            // known-stale entry back if the rebuild fails or is cancelled.
+            slot.entry = None;
             let ctx = query_context(resolved.clone())?;
             let mut watch = Watch::new(resolved)?;
             let graph = Arc::new(ArchGraph::compile(&ctx, &mut watch)?);
-            *cached = Some(Cached {
-                repo: repo.clone(),
-                stack: resolved.stack_root.clone(),
+            check_cancelled()?;
+            slot.entry = Some(Cached {
+                key: slot.key.clone(),
                 graph: graph.clone(),
                 watch,
             });
             (graph, false)
         };
-        // Register at the common load point, before another worker can replace
-        // the cache slot. Only immutable graph data survives invalidation.
+        // Publish before releasing this key. Identical content across repositories
+        // shares a resource ID, with the latest repository supplying the summary.
         let mut snapshots = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-        snapshots.retain(|g| g.snapshot_id != graph.snapshot_id);
-        if snapshots.len() == MAX_SNAPSHOTS {
-            snapshots.pop_front();
-        }
+        let retired = match snapshots
+            .iter()
+            .position(|g| g.snapshot_id == graph.snapshot_id)
+        {
+            Some(i) => snapshots.remove(i),
+            None if snapshots.len() == MAX_SNAPSHOTS => snapshots.pop_front(),
+            None => None,
+        };
         snapshots.push_back(graph.clone());
+        drop(snapshots);
+        drop(slot);
+        drop(retired);
         Ok((graph, hit))
     }
 

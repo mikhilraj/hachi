@@ -201,8 +201,9 @@ fn canonical_nodes_edges_provenance_and_two_hop_frontier() {
         assert!(warnings.contains(term), "{warnings}");
     }
     assert!(!warnings.contains("private-value"));
-    let slot = cache.cached.lock().unwrap();
-    let arch = &slot.as_ref().unwrap().graph;
+    let arch = cache
+        .resource_snapshot(payload["snapshot_id"].as_str().unwrap())
+        .unwrap();
     assert_eq!(arch.index.len(), arch.graph.node_count());
     let item = arch.index["Template:api:api/code-structures/item.toml"];
     assert_eq!(
@@ -3167,4 +3168,112 @@ fn compact_pack_prefers_a_distinct_rule_over_a_repeated_summary() {
         doc["sections"][1]["snippet"],
         "Storage dependencies and storage checks"
     );
+}
+
+#[test]
+fn two_projects_revalidate_independently_and_evict_only_idle_entries() {
+    let (a, b, c) = (Repo::new(), Repo::new(), Repo::new());
+    let cache = GraphCache::default();
+    let call = |repo: &Repo, hit: bool| {
+        let r = repo.pack(&cache, MAX_BYTES);
+        assert_eq!(r["graph_stats"]["cache_hit"], hit);
+        r["snapshot_id"].clone()
+    };
+    let before = call(&a, false);
+    let original = cache.snapshots().pop().unwrap();
+    assert_eq!(before, call(&b, false));
+    assert_eq!(cache.snapshots().len(), 1);
+    assert_ne!(cache.snapshots()[0].repo_dir, original.repo_dir);
+    call(&a, true);
+    assert!(Arc::ptr_eq(&cache.snapshots()[0], &original));
+    call(&b, true);
+    a.write("stack/api/design-rules/c.toml", "must_read='z.toml'");
+    call(&b, true);
+    assert_ne!(before, call(&a, false));
+    call(&c, false);
+    call(&a, true);
+    call(&b, false);
+    assert_eq!(cache.live.lock().unwrap().ready.len(), 2);
+}
+
+fn next_wait(cache: &GraphCache) -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    cache.live.lock().unwrap().on_wait = Some(tx);
+    rx
+}
+
+#[test]
+fn same_key_waits_even_with_room_for_an_independent_warm_read() {
+    let (a, b) = (Repo::new(), Repo::new());
+    let cache = GraphCache::default();
+    let first = cache.snapshot(&a.0).unwrap();
+    b.pack(&cache, MAX_BYTES);
+    let held = cache.reserve(&GraphCache::resolve(&a.0).unwrap()).unwrap();
+    let waiting = next_wait(&cache);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let timeout = std::time::Duration::from_secs(5);
+    std::thread::scope(|scope| {
+        let same = scope.spawn(|| cache.snapshot(&a.0).unwrap());
+        let entered = waiting.recv_timeout(timeout);
+        scope.spawn(|| tx.send(b.pack(&cache, MAX_BYTES)).unwrap());
+        let warm = rx.recv_timeout(timeout);
+        // Unblock both callers before any assertion, even if the keys were serialized.
+        drop(held);
+        entered.unwrap();
+        assert_eq!(warm.unwrap()["graph_stats"]["cache_hit"], true);
+        assert!(Arc::ptr_eq(&first, &same.join().unwrap()));
+    });
+}
+
+#[test]
+fn cancelling_a_third_project_does_not_release_either_active_key() {
+    use shared_platform_infrastructure::proc::CancelScope;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    let (a, b, c) = (Repo::new(), Repo::new(), Repo::new());
+    let cache = GraphCache::default();
+    let first = cache.reserve(&GraphCache::resolve(&a.0).unwrap()).unwrap();
+    let second = cache.reserve(&GraphCache::resolve(&b.0).unwrap()).unwrap();
+    let waiting = next_wait(&cache);
+    let flag = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _scope = CancelScope::enter(flag.clone());
+            tx.send(matches!(cache.snapshot(&c.0), Err(HachiError::Cancelled)))
+                .unwrap();
+        });
+        let entered = waiting.recv_timeout(Duration::from_secs(5));
+        flag.store(true, Ordering::SeqCst);
+        let cancelled = rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(cache.live.lock().unwrap().active.len(), 2);
+        drop(first);
+        drop(second);
+        entered.unwrap();
+        assert!(cancelled.unwrap());
+    });
+    assert_eq!(c.pack(&cache, MAX_BYTES)["graph_stats"]["cache_hit"], false);
+}
+
+#[test]
+fn failed_rebuild_releases_the_key_without_restoring_the_stale_watch() {
+    let a = Repo::new();
+    let cache = GraphCache::default();
+    let first = cache.snapshot(&a.0).unwrap();
+    let invalid = a.0.join(".code-generation-config/contracts.toml");
+    fs::create_dir(&invalid).unwrap();
+    assert!(cache.snapshot(&a.0).is_err());
+    {
+        let live = cache.live.lock().unwrap();
+        assert!(live.active.is_empty());
+        assert!(live.ready.is_empty());
+    }
+    assert!(Arc::ptr_eq(
+        &first,
+        &cache.resource_snapshot(&first.snapshot_id).unwrap()
+    ));
+    fs::remove_dir(invalid).unwrap();
+    let rebuilt = cache.snapshot(&a.0).unwrap();
+    assert!(!Arc::ptr_eq(&first, &rebuilt));
+    assert!(Arc::ptr_eq(&rebuilt, &cache.snapshot(&a.0).unwrap()));
 }
